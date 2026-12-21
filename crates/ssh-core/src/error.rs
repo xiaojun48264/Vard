@@ -1,0 +1,35 @@
+//! Typed errors surfaced by `ssh-core`.
+
+use thiserror::Error;
+
+/// Errors returned during SSH2 transport handshake, `known_hosts` verification, authentication,
+/// or PTY channel I/O.
+#[derive(Debug, Error)]
+pub enum SshError {
+    #[error("SSH protocol error: {0}")]
+    Protocol(#[from] russh::Error),
+
+    #[error("SSH key error: {0}")]
+    Key(#[from] russh::keys::Error),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("could not resolve default ~/.ssh/known_hosts path")]
+    NoKnownHostsPath,
+
+    #[error("server host key rejected by user")]
+    HostKeyRejected,
+
+    #[error("server host key mismatch (expected {expected}, got {actual})")]
+    HostKeyMismatch { expected: String, actual: String },
+
+    #[error("interactive handshake cancelled")]
+    HandshakeCancelled,
+
+    #[error("authentication failed: {0}")]
+    AuthenticationFailed(String),
+
+    #[error("SSH agent unavailable: {0}")]
+    AgentUnavailable(String),
+}

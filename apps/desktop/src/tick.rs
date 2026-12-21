@@ -10,7 +10,10 @@ use app_kernel::{
 };
 use app_kit::EnvironmentTokens;
 use feature_terminal_surface::{HoverLinkAction, TerminalSurfaceState};
+use ssh_core::{AuthChallenge, SshEvent, TransportSessionState};
 use vt_core::{GridPos, PtyOutbound, TerminalKey, TerminalModifiers, VtControl};
+
+use crate::auth_dialog::{AuthDialogAction, AuthDialogState};
 
 /// Default persistence debounce window (`docs/architecture.md` §5 Phase 4).
 pub const PERSIST_DEBOUNCE_SECS: f64 = 0.5;
@@ -61,6 +64,7 @@ pub enum TickInput {
     },
     PointerLeave,
     HoverLinkAction(HoverLinkAction),
+    AuthDialog(AuthDialogAction),
     Command(AppCommand),
 }
 
@@ -77,6 +81,16 @@ pub trait TickHost: TerminalHost + WorkspaceHost {
     fn take_layout_dirty(&mut self) -> bool;
     /// Schedules asynchronous background persistence (never performs sync I/O on the UI thread).
     fn schedule_async_persist(&mut self);
+    /// Non-blocking drain of pending `AuthChallenge` handshakes from `ssh-core`.
+    fn drain_auth_challenges(&mut self) -> Vec<AuthChallenge> {
+        Vec::new()
+    }
+    /// Non-blocking drain of `ssh-core` session lifecycle events.
+    fn drain_ssh_events(&mut self) -> Vec<SshEvent> {
+        Vec::new()
+    }
+    /// Updates the Pane's connected indicator in workspace metadata.
+    fn set_pane_connected(&mut self, _pane_id: PaneId, _connected: bool) {}
 }
 
 /// Root desktop state aggregating `app-kernel` derived state and Tier-2 feature slices.
@@ -84,6 +98,9 @@ pub trait TickHost: TerminalHost + WorkspaceHost {
 pub struct AppState {
     pub terminal: TerminalSurfaceState,
     pub active_tokens: EnvironmentTokens,
+    pub auth_dialog: AuthDialogState,
+    pub transport_state: TransportSessionState,
+    pub last_transport_error: Option<String>,
     pending_inputs: VecDeque<TickInput>,
     layout_dirty_since: Option<f64>,
 }
@@ -93,6 +110,9 @@ impl AppState {
         Self {
             terminal: TerminalSurfaceState::new(pane_id),
             active_tokens: EnvironmentTokens::for_environment(Environment::Dev, true),
+            auth_dialog: AuthDialogState::default(),
+            transport_state: TransportSessionState::Disconnected,
+            last_transport_error: None,
             pending_inputs: VecDeque::new(),
             layout_dirty_since: None,
         }
@@ -120,6 +140,32 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost) -> bool {
         if !text.is_empty() {
             host.emit_event(AppEvent::ClipboardCopyReady { pane_id, text });
             changed = true;
+        }
+    }
+
+    for challenge in host.drain_auth_challenges() {
+        changed |= state.auth_dialog.enqueue(challenge);
+    }
+
+    let pane_id = state.terminal.pane_id();
+    for event in host.drain_ssh_events() {
+        changed = true;
+        match event {
+            SshEvent::StateChanged {
+                state: next_state, ..
+            } => {
+                state.transport_state = next_state;
+                host.set_pane_connected(pane_id, next_state == TransportSessionState::Connected);
+                if next_state == TransportSessionState::Connected {
+                    state.last_transport_error = None;
+                }
+            }
+            SshEvent::Error { message, .. } => {
+                state.last_transport_error = Some(message);
+            }
+            SshEvent::ChannelClosed { .. } => {
+                host.set_pane_connected(pane_id, false);
+            }
         }
     }
     changed
@@ -151,7 +197,11 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost) -> bool {
     while let Some(input) = state.pending_inputs.pop_front() {
         match input {
             TickInput::Key { key, mods } => {
-                changed |= state.terminal.react_key(&key, mods, host);
+                if state.auth_dialog.is_open() {
+                    changed |= state.auth_dialog.handle_key(&key, mods);
+                } else {
+                    changed |= state.terminal.react_key(&key, mods, host);
+                }
             }
             TickInput::ScrollLines(delta) => {
                 changed |= state.terminal.react_scroll_lines(delta, host);
@@ -168,13 +218,19 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost) -> bool {
                 changed |= state.terminal.react_set_visible(visible, host);
             }
             TickInput::Paste(text) => {
-                changed |= state.terminal.react_paste(&text, host);
+                if !state.auth_dialog.is_open() {
+                    changed |= state.terminal.react_paste(&text, host);
+                }
             }
             TickInput::ImePreedit { text, cursor_range } => {
-                changed |= state.terminal.react_ime_preedit(text, cursor_range);
+                if !state.auth_dialog.is_open() {
+                    changed |= state.terminal.react_ime_preedit(text, cursor_range);
+                }
             }
             TickInput::ImeCommit(text) => {
-                changed |= state.terminal.react_ime_commit(&text, host);
+                if !state.auth_dialog.is_open() {
+                    changed |= state.terminal.react_ime_commit(&text, host);
+                }
             }
             TickInput::ImeCancel => {
                 changed |= state.terminal.react_ime_cancel();
@@ -203,6 +259,9 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost) -> bool {
             TickInput::HoverLinkAction(action) => {
                 changed |= state.terminal.react_hover_card_action(action, host);
             }
+            TickInput::AuthDialog(action) => {
+                changed |= state.auth_dialog.apply_action(action);
+            }
             TickInput::Command(cmd) => {
                 host.push_command(cmd);
                 changed = true;
@@ -223,9 +282,16 @@ fn send_pty_nonblocking(
     pane_id: PaneId,
     outbound: PtyOutbound,
 ) {
-    if host.try_send_pty(pane_id, outbound) == PtySendResult::Full {
-        state.terminal.record_backpressure_drop();
-        host.emit_event(AppEvent::PtyBackpressure { pane_id });
+    match host.try_send_pty(pane_id, outbound) {
+        PtySendResult::Sent => {}
+        PtySendResult::Full => {
+            state.terminal.record_backpressure_drop();
+            host.emit_event(AppEvent::PtyBackpressure { pane_id });
+        }
+        PtySendResult::Disconnected => {
+            state.terminal.record_backpressure_drop();
+            host.emit_event(AppEvent::PtyDisconnected { pane_id });
+        }
     }
 }
 

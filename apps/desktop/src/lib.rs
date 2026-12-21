@@ -6,10 +6,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod auth_dialog;
 pub mod host;
+pub mod ssh_launch;
 pub mod tick;
 
 pub use host::DesktopHost;
+pub use ssh_launch::SshLaunchConfig;
 pub use tick::AppState;
 
 use app_kernel::{AppEvent, Environment, PaneId};
@@ -32,9 +35,30 @@ pub struct DesktopApp {
 
 impl DesktopApp {
     pub fn new() -> Self {
+        if let Some(launch) = SshLaunchConfig::from_env_and_args() {
+            return Self::new_ssh(launch);
+        }
+        Self::new_loopback()
+    }
+
+    /// Creates the local loopback demo Pane (default when no `--ssh` target is provided).
+    pub fn new_loopback() -> Self {
         Self {
             app_state: AppState::new(INITIAL_PANE_ID),
             host: DesktopHost::new(INITIAL_PANE_ID, "local-dev", Environment::Dev),
+            last_now: 0.0,
+            last_dark: true,
+        }
+    }
+
+    /// Creates a real `russh` SSH2 PTY Pane backed by `DesktopHost::connect_ssh`.
+    pub fn new_ssh(launch: SshLaunchConfig) -> Self {
+        let mut app_state = AppState::new(INITIAL_PANE_ID);
+        app_state.active_tokens =
+            app_kit::EnvironmentTokens::for_environment(launch.environment, true);
+        Self {
+            app_state,
+            host: DesktopHost::connect_ssh(INITIAL_PANE_ID, launch),
             last_now: 0.0,
             last_dark: true,
         }
@@ -67,6 +91,7 @@ impl DesktopApp {
                 | AppEvent::PaneCwdChanged { .. }
                 | AppEvent::PaneBell { .. }
                 | AppEvent::PtyBackpressure { .. }
+                | AppEvent::PtyDisconnected { .. }
                 | AppEvent::QuickConnectRequested => {}
             }
         }
@@ -199,32 +224,7 @@ pub fn view(app: &DesktopApp, _cx: &mut Cx<DesktopApp>) -> El {
         .terminal
         .build_pane_frame(summary, tokens, viewport);
 
-    let mut overlays = Vec::new();
-    let hover_handlers = HoverCardHandlers {
-        on_copy: Some(TxHandler::new(|app: &mut DesktopApp, tx: &mut Tx| {
-            app.app_state
-                .push_input(TickInput::HoverLinkAction(HoverLinkAction::CopyTarget));
-            app.step_tick(app.last_now, app.last_dark);
-            app.flush_platform_effects(tx);
-        })),
-        on_open_url: Some(TxHandler::new(|app: &mut DesktopApp, tx: &mut Tx| {
-            app.app_state
-                .push_input(TickInput::HoverLinkAction(HoverLinkAction::OpenUrl));
-            app.step_tick(app.last_now, app.last_dark);
-            app.flush_platform_effects(tx);
-        })),
-        on_insert_path: Some(TxHandler::new(|app: &mut DesktopApp, tx: &mut Tx| {
-            app.app_state
-                .push_input(TickInput::HoverLinkAction(HoverLinkAction::InsertPath));
-            app.step_tick(app.last_now, app.last_dark);
-            app.flush_platform_effects(tx);
-        })),
-    };
-    app.app_state
-        .terminal
-        .build_hover_card_overlay(tokens, hover_handlers, &mut overlays);
-
-    let mut root = col()
+    let base = col()
         .key("vard-root")
         .w_full()
         .h_full()
@@ -238,18 +238,62 @@ pub fn view(app: &DesktopApp, _cx: &mut Cx<DesktopApp>) -> El {
         })
         .child(pane);
 
-    for overlay in overlays {
-        let overlay = overlay.on_hover_change(|app: &mut DesktopApp, over, _tx: &mut Tx| {
-            app.app_state.terminal.set_hover_card_hovered(over);
-            if !over {
-                app.app_state.push_input(TickInput::PointerLeave);
+    let mut overlays = Vec::new();
+    if !app.app_state.auth_dialog.is_open() {
+        let mut hover_overlays = Vec::new();
+        let hover_handlers = HoverCardHandlers {
+            on_copy: Some(TxHandler::new(|app: &mut DesktopApp, tx: &mut Tx| {
+                app.app_state
+                    .push_input(TickInput::HoverLinkAction(HoverLinkAction::CopyTarget));
                 app.step_tick(app.last_now, app.last_dark);
-            }
-        });
-        root = root.child(overlay);
+                app.flush_platform_effects(tx);
+            })),
+            on_open_url: Some(TxHandler::new(|app: &mut DesktopApp, tx: &mut Tx| {
+                app.app_state
+                    .push_input(TickInput::HoverLinkAction(HoverLinkAction::OpenUrl));
+                app.step_tick(app.last_now, app.last_dark);
+                app.flush_platform_effects(tx);
+            })),
+            on_insert_path: Some(TxHandler::new(|app: &mut DesktopApp, tx: &mut Tx| {
+                app.app_state
+                    .push_input(TickInput::HoverLinkAction(HoverLinkAction::InsertPath));
+                app.step_tick(app.last_now, app.last_dark);
+                app.flush_platform_effects(tx);
+            })),
+        };
+        app.app_state.terminal.build_hover_card_overlay(
+            tokens,
+            hover_handlers,
+            &mut hover_overlays,
+        );
+        for overlay in hover_overlays {
+            let overlay = overlay.on_hover_change(|app: &mut DesktopApp, over, _tx: &mut Tx| {
+                app.app_state.terminal.set_hover_card_hovered(over);
+                if !over {
+                    app.app_state.push_input(TickInput::PointerLeave);
+                    app.step_tick(app.last_now, app.last_dark);
+                }
+            });
+            overlays.push(overlay);
+        }
     }
 
-    root
+    auth_dialog::build_auth_dialog(
+        &app.app_state.auth_dialog,
+        &summary.host_label,
+        tokens,
+        |app: &mut DesktopApp, action| {
+            app.app_state.push_input(TickInput::AuthDialog(action));
+            app.step_tick(app.last_now, app.last_dark);
+        },
+        &mut overlays,
+    );
+
+    if overlays.is_empty() {
+        base
+    } else {
+        rune_kit::root(base, overlays)
+    }
 }
 
 fn translate_rune_key(event: &KeyEvent) -> Option<(TerminalKey, TerminalModifiers)> {

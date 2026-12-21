@@ -133,6 +133,7 @@ pub enum AppEvent {
     PaneCwdChanged { pane_id: PaneId, cwd: String },
     PaneBell { pane_id: PaneId },
     PtyBackpressure { pane_id: PaneId },
+    PtyDisconnected { pane_id: PaneId },
     ClipboardCopyReady { pane_id: PaneId, text: String },
     ClipboardPasteRequested { pane_id: PaneId },
     OpenExternalUrlRequested { url: String },
