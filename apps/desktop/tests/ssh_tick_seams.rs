@@ -383,7 +383,7 @@ fn auth_challenge_secret_input_cancel_for_host_and_nonblocking_pty_full_or_disco
     });
     run_tick(&mut state, &mut host, &frame(0.5));
     assert_eq!(state.pending_pty_outbound_len(), 1);
-    assert_eq!(state.terminal.backpressure_drops(), 0);
+    assert_eq!(state.terminal(pane).unwrap().backpressure_drops(), 0);
 
     host.pty_send_mode = PtySendResult::Disconnected;
     state.push_input(TickInput::Key {
@@ -396,7 +396,7 @@ fn auth_challenge_secret_input_cancel_for_host_and_nonblocking_pty_full_or_disco
             .contains(&AppEvent::PtyDisconnected { pane_id: pane })
     );
     assert_eq!(state.pending_pty_outbound_len(), 0);
-    assert_eq!(state.terminal.backpressure_drops(), 0);
+    assert_eq!(state.terminal(pane).unwrap().backpressure_drops(), 0);
 }
 
 #[test]

@@ -15,7 +15,7 @@ pub use render::{HOVER_CARD_KEY, HoverCardHandlers, IME_PREEDIT_KEY};
 
 use app_kernel::{
     AppCommand, AppEvent, BindAction, DEFAULT_BINDS, KeyRouteOutcome, PaneId, PaneSummary,
-    TerminalHost, route_key_layered,
+    SplitAxis, TerminalHost, route_key_layered,
 };
 use app_kit::EnvironmentTokens;
 use bytes::Bytes;
@@ -33,6 +33,41 @@ use crate::render::{
 pub const VIEWPORT_KEY: &str = "terminal-viewport";
 pub const HEADER_KEY: &str = "terminal-header";
 pub const GRID_KEY: &str = "terminal-grid";
+
+/// Returns a stable Rune element key for a specific **Pane**'s outer frame.
+pub fn pane_frame_key(pane_id: PaneId) -> String {
+    format!("pane-{}-frame", pane_id.0)
+}
+
+/// Returns a stable Rune element key for a specific **Pane**'s header bar.
+pub fn pane_header_key(pane_id: PaneId) -> String {
+    format!("pane-{}-{HEADER_KEY}", pane_id.0)
+}
+
+/// Returns a stable Rune element key for a specific **Pane**'s interactive viewport.
+pub fn pane_viewport_key(pane_id: PaneId) -> String {
+    format!("pane-{}-{VIEWPORT_KEY}", pane_id.0)
+}
+
+/// Returns a stable Rune element key for a specific **Pane**'s cell grid.
+pub fn pane_grid_key(pane_id: PaneId) -> String {
+    format!("pane-{}-{GRID_KEY}", pane_id.0)
+}
+
+/// Returns a stable Rune element key for a specific **Pane**'s environment badge.
+pub fn pane_env_badge_key(pane_id: PaneId) -> String {
+    format!("pane-{}-environment-badge", pane_id.0)
+}
+
+/// Returns a stable Rune element key for a specific **Pane**'s title text.
+pub fn pane_title_key(pane_id: PaneId) -> String {
+    format!("pane-{}-title", pane_id.0)
+}
+
+/// Returns a stable Rune element key for a specific **Pane**'s metadata text.
+pub fn pane_meta_key(pane_id: PaneId) -> String {
+    format!("pane-{}-meta", pane_id.0)
+}
 
 const TERMINAL_FONT_SIZE: f32 = 13.0;
 const DEFAULT_CELL_H: f32 = 18.0;
@@ -102,12 +137,18 @@ pub struct TerminalSurfaceState {
 
 impl TerminalSurfaceState {
     pub fn new(pane_id: PaneId) -> Self {
+        Self::with_initial_state(pane_id, true, true)
+    }
+
+    /// Creates a Pane UI state with explicit initial visibility and focus (used when restoring
+    /// multi-Tab / split layouts where background Tabs start hidden).
+    pub fn with_initial_state(pane_id: PaneId, visible: bool, focused: bool) -> Self {
         let cell_h = DEFAULT_CELL_H;
         let cell_w = measure_cell_width(cell_h);
         Self {
             pane_id,
-            focused: true,
-            visible: true,
+            focused,
+            visible,
             snapshot: RenderSnapshot {
                 cols: 80,
                 rows: 24,
@@ -359,6 +400,36 @@ impl TerminalSurfaceState {
             }
             BindAction::QuickConnect => {
                 host.push_command(AppCommand::RequestQuickConnect);
+                true
+            }
+            BindAction::NewTab => {
+                host.push_command(AppCommand::CreateTab { title: None });
+                true
+            }
+            BindAction::ClosePane => {
+                host.push_command(AppCommand::ClosePane(self.pane_id));
+                true
+            }
+            BindAction::SplitHorizontal => {
+                host.push_command(AppCommand::SplitPane {
+                    pane_id: self.pane_id,
+                    axis: SplitAxis::Horizontal,
+                });
+                true
+            }
+            BindAction::SplitVertical => {
+                host.push_command(AppCommand::SplitPane {
+                    pane_id: self.pane_id,
+                    axis: SplitAxis::Vertical,
+                });
+                true
+            }
+            BindAction::FocusNextPane => {
+                host.push_command(AppCommand::FocusNextPane { reverse: false });
+                true
+            }
+            BindAction::FocusPrevPane => {
+                host.push_command(AppCommand::FocusNextPane { reverse: true });
                 true
             }
         }
@@ -821,11 +892,9 @@ impl TerminalSurfaceState {
         let pixel_w = (inner_w.round().max(1.0) as u32).min(u32::from(u16::MAX)) as u16;
         let pixel_h = (inner_h.round().max(1.0) as u32).min(u32::from(u16::MAX)) as u16;
 
-        if cols == self.requested_cols
-            && rows == self.requested_rows
-            && pixel_w == self.requested_pixel_w
-            && pixel_h == self.requested_pixel_h
-        {
+        if cols == self.requested_cols && rows == self.requested_rows {
+            self.requested_pixel_w = pixel_w;
+            self.requested_pixel_h = pixel_h;
             return false;
         }
 
@@ -851,7 +920,7 @@ impl TerminalSurfaceState {
         let meta_style = TextStyle::new(11.5, 400.0).mono();
 
         let environment_badge = el()
-            .key("pane-environment-badge")
+            .key(pane_env_badge_key(self.pane_id))
             .px(6.0)
             .py(2.0)
             .radius(4.0)
@@ -863,7 +932,7 @@ impl TerminalSurfaceState {
             );
 
         let title_label = text(format!("{} — {}", summary.host_label, summary.title))
-            .key("pane-title")
+            .key(pane_title_key(self.pane_id))
             .font(header_style)
             .color(tokens.terminal_fg);
 
@@ -886,12 +955,12 @@ impl TerminalSurfaceState {
             self.snapshot.cols, self.snapshot.rows
         );
         let meta_label = text(dims_text)
-            .key("pane-meta")
+            .key(pane_meta_key(self.pane_id))
             .font(meta_style)
             .color(tokens.status_fg);
 
         row()
-            .key(HEADER_KEY)
+            .key(pane_header_key(self.pane_id))
             .w_full()
             .h(32.0)
             .px(12.0)
@@ -933,7 +1002,11 @@ impl TerminalSurfaceState {
             accent_color: tokens.accent_border,
         };
 
-        let mut rows_col = col().key(GRID_KEY).w_full().grow(1.0).min_h(0.0);
+        let mut rows_col = col()
+            .key(pane_grid_key(self.pane_id))
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0);
 
         for (row_idx, vrow) in self.snapshot.grid.rows.iter().enumerate() {
             let screen_row = viewport_top + row_idx;
@@ -960,6 +1033,7 @@ impl TerminalSurfaceState {
                 .map(|link| (usize::from(link.start_col), usize::from(link.end_col)));
 
             rows_col = rows_col.child(render_terminal_row(
+                self.pane_id,
                 row_idx,
                 vrow,
                 &row_style,
@@ -971,7 +1045,7 @@ impl TerminalSurfaceState {
         }
 
         let mut surface = el()
-            .key("terminal-surface-canvas")
+            .key(format!("pane-{}-surface-canvas", self.pane_id.0))
             .w_full()
             .grow(1.0)
             .min_h(0.0)
@@ -987,6 +1061,7 @@ impl TerminalSurfaceState {
                 .map(rgb_to_color)
                 .unwrap_or(tokens.cursor_color);
             surface = surface.child(render_cursor(
+                self.pane_id,
                 cursor,
                 self.cell_w,
                 self.cell_h,
@@ -1007,7 +1082,7 @@ impl TerminalSurfaceState {
         }
 
         col()
-            .key(VIEWPORT_KEY)
+            .key(pane_viewport_key(self.pane_id))
             .role("region")
             .label("Terminal")
             .focusable(true)
@@ -1042,6 +1117,7 @@ impl TerminalSurfaceState {
         build_link_hover_card_overlay(
             link,
             [x, y, w, self.cell_h],
+            pane_viewport_key(self.pane_id),
             tokens,
             handlers,
             overlay_layer,
@@ -1055,13 +1131,19 @@ impl TerminalSurfaceState {
         tokens: &EnvironmentTokens,
         viewport: El,
     ) -> El {
+        let (border_w, border_color) = if self.focused {
+            (1.5, tokens.accent_border)
+        } else {
+            (1.0, tokens.accent_border.alpha(0.35))
+        };
         col()
-            .key("terminal-pane-frame")
+            .key(pane_frame_key(self.pane_id))
             .w_full()
             .h_full()
+            .min_w(0.0)
             .min_h(0.0)
             .radius(8.0)
-            .border(1.5, tokens.accent_border)
+            .border(border_w, border_color)
             .fill(tokens.terminal_bg)
             .clip_soft(8.0)
             .child(self.build_header(summary, tokens))

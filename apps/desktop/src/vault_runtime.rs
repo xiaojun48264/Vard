@@ -63,9 +63,20 @@ impl VaultBootstrapConfig {
             argon2_params: Argon2Params::fast_for_tests(),
         }
     }
+    /// Default sibling path for atomic workspace layout JSON persistence alongside `vault_path`.
+    pub fn default_layout_path(&self) -> PathBuf {
+        self.vault_path
+            .parent()
+            .unwrap_or(&self.home_dir)
+            .join("workspace-layout.json")
+    }
 }
 
 enum PersistJob {
+    WriteLayout {
+        path: PathBuf,
+        bytes: Vec<u8>,
+    },
     WriteVault {
         path: PathBuf,
         bytes: Vec<u8>,
@@ -78,6 +89,7 @@ enum PersistJob {
 }
 
 enum PersistOutcome {
+    LayoutSaved,
     VaultSaved,
     VardSshConfigSaved {
         include_configured: bool,
@@ -104,6 +116,15 @@ impl PersistWorker {
             .spawn(move || {
                 while let Ok(job) = rx_jobs.recv() {
                     let outcome = match job {
+                        PersistJob::WriteLayout { path, bytes } => {
+                            match atomic_write_private(&path, &bytes) {
+                                Ok(()) => PersistOutcome::LayoutSaved,
+                                Err(err) => PersistOutcome::Failed {
+                                    target: PersistTarget::Layout,
+                                    reason: err.to_string(),
+                                },
+                            }
+                        }
                         PersistJob::WriteVault { path, bytes } => {
                             match atomic_write_private(&path, &bytes) {
                                 Ok(()) => PersistOutcome::VaultSaved,
@@ -373,6 +394,9 @@ impl VaultRuntime {
         while let Ok(outcome) = self.persist_worker.rx_outcomes.try_recv() {
             changed = true;
             match outcome {
+                PersistOutcome::LayoutSaved => {
+                    out_events.push(AppEvent::LayoutPersisted);
+                }
                 PersistOutcome::VaultSaved => {
                     self.last_error = None;
                     out_events.push(AppEvent::VaultPersisted);
@@ -522,6 +546,26 @@ impl VaultRuntime {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// Submits a serialized workspace layout snapshot to the background atomic `PersistWorker`
+    /// non-blockingly (`try_send`, zero sync I/O on the UI thread).
+    pub fn schedule_layout_persist(
+        &mut self,
+        path: PathBuf,
+        bytes: Vec<u8>,
+        out_events: &mut Vec<AppEvent>,
+    ) {
+        if let Err(reason) = self
+            .persist_worker
+            .try_submit(PersistJob::WriteLayout { path, bytes })
+        {
+            self.last_error = Some(reason.clone());
+            out_events.push(AppEvent::PersistFailed {
+                target: PersistTarget::Layout,
+                reason,
+            });
         }
     }
 

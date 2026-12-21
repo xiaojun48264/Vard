@@ -329,7 +329,7 @@ fn locked_vault_captures_unlock_password_without_leaking_keystrokes_to_pty() {
         "keystrokes, pastes, and IME commits while Vault is locked must NEVER leak to remote PTY"
     );
     assert!(
-        state.terminal.ime_preedit().is_none(),
+        state.terminal(pane).unwrap().ime_preedit().is_none(),
         "IME preedit while Vault is locked must not leak to terminal surface"
     );
     assert!(
@@ -601,7 +601,8 @@ fn headless_locked_vault_screen_renders_and_unlocks_into_terminal_workspace() {
         "expected headless Argon2id fallback initialization to unlock desktop"
     );
     assert!(
-        rt.presented("terminal-pane-frame").is_some(),
+        rt.presented(&feature_terminal_surface::pane_frame_key(PaneId(1)))
+            .is_some(),
         "expected terminal workspace to render once Vault is unlocked"
     );
 }

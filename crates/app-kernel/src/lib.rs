@@ -2,13 +2,21 @@
 //! `AppCommand`/`AppEvent` queues, and the compile-time `Bind` shortcut whitelist.
 
 mod binds;
+pub mod layout;
 
 pub use binds::{
     Bind, BindAction, BindLayer, DEFAULT_BINDS, KeyChord, KeyRouteOutcome, KeySpec, resolve_bind,
     route_key_layered,
 };
+pub use layout::{
+    ClosePaneOutcome, CloseTabOutcome, CreateTabOutcome, DetachedWindowId, DetachedWindowLayout,
+    LayoutDecodeError, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, ReattachTabOutcome, SplitAxis, SplitId,
+    SplitNode, SplitPaneOutcome, TabLayout, TabSummary, TearOffTabOutcome,
+    WORKSPACE_LAYOUT_VERSION, WorkspaceLayout, WorkspaceVisibilityDiff, clamp_split_ratio,
+};
 
 use bytes::Bytes;
+use serde::{Deserialize, Serialize};
 use vt_core::{GridPos, PtySignal, RenderSnapshot, VtEffectEvent};
 
 pub mod vault;
@@ -22,10 +30,10 @@ pub use vault::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct HostId(pub u64);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct TabId(pub u64);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PaneId(pub u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -129,6 +137,37 @@ pub enum AppCommand {
         url: String,
     },
     RequestQuickConnect,
+    CreateTab {
+        title: Option<String>,
+    },
+    SwitchTab(TabId),
+    CloseTab(TabId),
+    ReorderTab {
+        from_index: usize,
+        to_index: usize,
+    },
+    TearOffTab {
+        tab_id: TabId,
+        /// Window coordinates in tenths of a point (`(x * 10, y * 10)`) to keep `AppCommand: Eq`.
+        drop_position_tenths: Option<[i32; 2]>,
+    },
+    ReattachTab {
+        window_id: DetachedWindowId,
+        tab_id: TabId,
+    },
+    SplitPane {
+        pane_id: PaneId,
+        axis: SplitAxis,
+    },
+    ClosePane(PaneId),
+    SetSplitRatio {
+        split_id: SplitId,
+        /// Split ratio in basis points (`0..=10000` representing `0.0..=1.0`).
+        ratio_bps: u16,
+    },
+    FocusNextPane {
+        reverse: bool,
+    },
     UnlockVaultWithPassword {
         password: RedactedString,
     },
@@ -178,6 +217,41 @@ pub enum AppEvent {
         url: String,
     },
     QuickConnectRequested,
+    TabCreated {
+        tab_id: TabId,
+        pane_id: PaneId,
+    },
+    TabSwitched {
+        tab_id: TabId,
+        focused_pane_id: PaneId,
+    },
+    TabClosed {
+        tab_id: TabId,
+    },
+    TabReordered {
+        from_index: usize,
+        to_index: usize,
+    },
+    TabTornOff {
+        window_id: DetachedWindowId,
+        tab_id: TabId,
+    },
+    TabReattached {
+        window_id: DetachedWindowId,
+        tab_id: TabId,
+    },
+    PaneSplit {
+        tab_id: TabId,
+        split_id: SplitId,
+        parent_pane_id: PaneId,
+        new_pane_id: PaneId,
+        axis: SplitAxis,
+    },
+    PaneClosed {
+        pane_id: PaneId,
+        tab_id: TabId,
+    },
+    LayoutPersisted,
     VaultUnlocked {
         mode: VaultUnlockMode,
     },
@@ -218,7 +292,7 @@ pub trait TerminalHost {
     fn emit_event(&mut self, event: AppEvent);
 }
 
-/// Narrow non-generic host interface for workspace-level focus and metadata updates.
+/// Narrow non-generic host interface for workspace-level focus, Tab/Split layout, and metadata updates.
 pub trait WorkspaceHost {
     fn workspace_summary(&self) -> WorkspaceSummary;
     fn focused_pane(&self) -> Option<PaneId>;
@@ -227,4 +301,82 @@ pub trait WorkspaceHost {
     fn update_pane_title(&mut self, pane_id: PaneId, title: String);
     fn update_pane_cwd(&mut self, pane_id: PaneId, cwd: String);
     fn mark_layout_dirty(&mut self);
+
+    /// Read-only **Tab** summary projections in tab-strip order.
+    fn tab_summaries(&self) -> Vec<TabSummary> {
+        let ws = self.workspace_summary();
+        let Some(pane_id) = ws.focused_pane_id else {
+            return Vec::new();
+        };
+        let title = self
+            .pane_summary(pane_id)
+            .map(|p| p.title)
+            .unwrap_or_else(|| format!("Tab {}", ws.active_tab_id.0));
+        vec![TabSummary {
+            tab_id: ws.active_tab_id,
+            title,
+            pane_count: 1,
+            focused_pane_id: pane_id,
+            active: true,
+        }]
+    }
+
+    /// Snapshot of the current workspace **Tab** & split-tree layout projection.
+    fn workspace_layout(&self) -> WorkspaceLayout {
+        let ws = self.workspace_summary();
+        let pane_id = ws.focused_pane_id.unwrap_or(PaneId(1));
+        let title = self
+            .pane_summary(pane_id)
+            .map(|p| p.title)
+            .unwrap_or_else(|| format!("Tab {}", ws.active_tab_id.0));
+        WorkspaceLayout::single_pane(ws.active_tab_id, pane_id, title)
+    }
+
+    fn create_tab(&mut self, _title: Option<String>) -> Option<CreateTabOutcome> {
+        None
+    }
+
+    fn switch_tab(&mut self, _tab_id: TabId) -> Option<WorkspaceVisibilityDiff> {
+        None
+    }
+
+    fn close_tab(&mut self, _tab_id: TabId) -> Option<CloseTabOutcome> {
+        None
+    }
+
+    fn reorder_tab(&mut self, _from_index: usize, _to_index: usize) -> bool {
+        false
+    }
+
+    fn tear_off_tab(
+        &mut self,
+        _tab_id: TabId,
+        _drop_position: Option<[f32; 2]>,
+    ) -> Option<TearOffTabOutcome> {
+        None
+    }
+
+    fn reattach_tab(
+        &mut self,
+        _window_id: DetachedWindowId,
+        _tab_id: TabId,
+    ) -> Option<ReattachTabOutcome> {
+        None
+    }
+
+    fn split_pane(&mut self, _pane_id: PaneId, _axis: SplitAxis) -> Option<SplitPaneOutcome> {
+        None
+    }
+
+    fn close_pane(&mut self, _pane_id: PaneId) -> Option<ClosePaneOutcome> {
+        None
+    }
+
+    fn set_split_ratio(&mut self, _split_id: SplitId, _ratio: f32) -> Option<Vec<PaneId>> {
+        None
+    }
+
+    fn focus_next_pane(&mut self, _reverse: bool) -> Option<PaneId> {
+        None
+    }
 }

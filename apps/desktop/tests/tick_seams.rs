@@ -248,11 +248,11 @@ fn tick_ingest_swaps_snapshot_only_when_dirty_and_skips_when_hidden() {
 
     run_tick(&mut state, &mut host, &frame);
 
-    assert_eq!(state.terminal.snapshot().cols, 90);
-    assert_eq!(state.terminal.snapshot().rows, 30);
+    assert_eq!(state.terminal(pane).unwrap().snapshot().cols, 90);
+    assert_eq!(state.terminal(pane).unwrap().snapshot().rows, 30);
     assert_eq!(host.summary.title, "prod-shell");
     assert_eq!(host.summary.cwd.as_deref(), Some("/etc/nginx"));
-    assert_eq!(state.terminal.bell_count(), 1);
+    assert_eq!(state.terminal(pane).unwrap().bell_count(), 1);
     assert!(
         host.events
             .contains(&AppEvent::PaneSnapshotUpdated { pane_id: pane })
@@ -371,7 +371,7 @@ fn tick_react_routes_resize_scroll_keys_focus_and_debounced_persist() {
         },
     );
     assert_eq!(state.pending_pty_outbound_len(), 1);
-    assert_eq!(state.terminal.backpressure_drops(), 0);
+    assert_eq!(state.terminal(pane).unwrap().backpressure_drops(), 0);
     assert!(
         !host
             .events
@@ -416,7 +416,7 @@ fn tick_react_routes_resize_scroll_keys_focus_and_debounced_persist() {
         state.pending_pty_outbound_len(),
         PENDING_PTY_OUTBOUND_CAPACITY
     );
-    assert_eq!(state.terminal.backpressure_drops(), 1);
+    assert_eq!(state.terminal(pane).unwrap().backpressure_drops(), 1);
     assert!(
         host.events
             .contains(&AppEvent::PtyBackpressure { pane_id: pane }),
@@ -435,7 +435,7 @@ fn tick_react_routes_resize_scroll_keys_focus_and_debounced_persist() {
     );
     assert_eq!(state.pending_pty_outbound_len(), 0);
     assert_eq!(
-        state.terminal.backpressure_drops(),
+        state.terminal(pane).unwrap().backpressure_drops(),
         1,
         "Disconnected must discard pending outbound bytes without incrementing backpressure_drops"
     );
@@ -457,7 +457,7 @@ fn tick_react_routes_resize_scroll_keys_focus_and_debounced_persist() {
             dark: true,
         },
     );
-    assert!(!state.terminal.focused());
+    assert!(!state.terminal(pane).unwrap().focused());
     assert_eq!(host.pane_summary(pane).map(|s| s.pane_id), Some(pane));
 
     state.push_input(TickInput::Key {
@@ -597,14 +597,18 @@ fn tick_react_enforces_whitelist_passthrough_bracketed_paste_ime_copy_and_hover_
     });
     run_tick(&mut state, &mut host, &frame);
     assert_eq!(
-        state.terminal.ime_preedit().map(|p| p.text.as_str()),
+        state
+            .terminal(pane)
+            .unwrap()
+            .ime_preedit()
+            .map(|p| p.text.as_str()),
         Some("ceshi")
     );
     assert!(host.sent_pty_outbounds.is_empty());
 
     state.push_input(TickInput::ImeCommit("测试".to_owned()));
     run_tick(&mut state, &mut host, &frame);
-    assert!(state.terminal.ime_preedit().is_none());
+    assert!(state.terminal(pane).unwrap().ime_preedit().is_none());
     assert_eq!(
         host.sent_pty_outbounds,
         vec![PtyOutbound::Bytes(Bytes::from("测试"))]
@@ -612,7 +616,7 @@ fn tick_react_enforces_whitelist_passthrough_bracketed_paste_ime_copy_and_hover_
     host.sent_pty_outbounds.clear();
 
     // 4. Selection + Ctrl+Shift+C dispatches VtControl::CopySelection and drains reply non-blockingly.
-    let (cell_w, cell_h) = state.terminal.cell_size();
+    let (cell_w, cell_h) = state.terminal(pane).unwrap().cell_size();
     state.push_input(TickInput::PointerSelectStart {
         x_pt: 12.0 + 0.5 * cell_w,
         y_pt: 10.0 + 0.5 * cell_h,
@@ -723,7 +727,7 @@ fn tick_react_routes_remote_mouse_events_viewport_origin_and_hover_card_state() 
     });
     run_tick(&mut state, &mut host, &frame);
 
-    let (cell_w, cell_h) = state.terminal.cell_size();
+    let (cell_w, cell_h) = state.terminal(pane).unwrap().cell_size();
     let x = 12.0 + 2.5 * cell_w; // col 2 -> 1-based 3
     let y = 10.0 + 1.5 * cell_h; // row 1 -> 1-based 2
 

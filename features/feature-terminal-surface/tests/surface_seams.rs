@@ -490,3 +490,79 @@ fn remote_mouse_reporting_forwards_pointer_and_wheel_to_pty_with_shift_local_ove
         })
     );
 }
+
+#[test]
+fn resize_emits_only_when_cols_or_rows_change_and_workspace_shortcuts_emit_commands() {
+    use app_kernel::SplitAxis;
+    use feature_terminal_surface::{
+        pane_frame_key, pane_grid_key, pane_header_key, pane_viewport_key,
+    };
+
+    let pane = PaneId(7);
+    let mut surface = TerminalSurfaceState::new(pane);
+    let mut host = FakeTerminalHost::default();
+    let (cell_w, cell_h) = surface.cell_size();
+
+    // 1. Initial resize to 50x15 emits ResizePane.
+    let w50 = 24.0 + 50.0 * cell_w + 1.0;
+    let h15 = 20.0 + 15.0 * cell_h + 1.0;
+    assert!(surface.react_viewport_resize(w50, h15, &mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::ResizePane {
+            pane_id: pane,
+            cols: 50,
+            rows: 15,
+            pixel_w: (w50 - 24.0).round() as u16,
+            pixel_h: (h15 - 20.0).round() as u16,
+        })
+    );
+
+    // 2. Sub-cell pixel jitter that keeps (cols=50, rows=15) MUST NOT emit a redundant ResizePane.
+    assert!(!surface.react_viewport_resize(w50 + 2.0, h15 + 2.0, &mut host));
+    assert!(
+        host.commands.is_empty(),
+        "sub-cell pixel change without (cols, rows) change must not emit ResizePane"
+    );
+
+    // 3. Workspace shortcuts route via AppCommand while bare Ctrl+D/Ctrl+W pass losslessly to PTY.
+    let ctrl_shift = TerminalModifiers {
+        ctrl: true,
+        shift: true,
+        ..TerminalModifiers::NONE
+    };
+    assert!(surface.react_key(&TerminalKey::Text("d".into()), ctrl_shift, &mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SplitPane {
+            pane_id: pane,
+            axis: SplitAxis::Horizontal,
+        })
+    );
+    assert!(surface.react_key(&TerminalKey::Text("e".into()), ctrl_shift, &mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SplitPane {
+            pane_id: pane,
+            axis: SplitAxis::Vertical,
+        })
+    );
+    assert!(surface.react_key(&TerminalKey::Text("t".into()), ctrl_shift, &mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::CreateTab { title: None })
+    );
+    assert!(surface.react_key(&TerminalKey::Text("w".into()), ctrl_shift, &mut host));
+    assert_eq!(host.commands.pop(), Some(AppCommand::ClosePane(pane)));
+    assert!(surface.react_key(&TerminalKey::Text("]".into()), ctrl_shift, &mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::FocusNextPane { reverse: false })
+    );
+
+    // 4. Pane-scoped element keys are unique per PaneId.
+    assert_ne!(pane_frame_key(PaneId(1)), pane_frame_key(PaneId(2)));
+    assert_ne!(pane_header_key(PaneId(1)), pane_header_key(PaneId(2)));
+    assert_ne!(pane_viewport_key(PaneId(1)), pane_viewport_key(PaneId(2)));
+    assert_ne!(pane_grid_key(PaneId(1)), pane_grid_key(PaneId(2)));
+}

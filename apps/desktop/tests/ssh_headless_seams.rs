@@ -189,7 +189,8 @@ fn headless_ssh_renders_tofu_dialog_within_bounds_accepts_and_echoes_over_real_s
         if rt
             .state
             .app_state
-            .terminal
+            .focused_terminal()
+            .unwrap()
             .snapshot()
             .grid
             .plain_text()
@@ -226,7 +227,8 @@ fn headless_ssh_renders_tofu_dialog_within_bounds_accepts_and_echoes_over_real_s
         if rt
             .state
             .app_state
-            .terminal
+            .focused_terminal()
+            .unwrap()
             .snapshot()
             .grid
             .plain_text()
