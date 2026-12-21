@@ -1,0 +1,19 @@
+[package]
+name = "vt-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[dependencies]
+bytes.workspace = true
+crossbeam-channel.workspace = true
+parking_lot.workspace = true
+tokio.workspace = true
+
+[build-dependencies]
+sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[lints]
+workspace = true

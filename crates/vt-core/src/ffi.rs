@@ -1,0 +1,1037 @@
+//! Raw C ABI bindings and safe `!Send + !Sync` RAII wrappers for prebuilt `libghostty-vt 1.1.0`.
+//!
+//! Per ADR-0001, none of the wrapper types implement `Send` or `Sync` (`PhantomData<*const ()>`
+//! guarantees thread confinement at compile time with zero `unsafe impl Send` / `unsafe impl Sync`).
+
+use std::ffi::{c_int, c_void};
+use std::marker::PhantomData;
+use std::ptr;
+
+use crate::{
+    Cell, CellStyle, CellWidth, CursorShape, CursorSnapshot, RenderSnapshot, Rgb, UnderlineStyle,
+    ViewportGrid, ViewportRow,
+};
+
+// ---- Result codes (types.h) ----
+pub const GHOSTTY_SUCCESS: c_int = 0;
+pub const GHOSTTY_OUT_OF_SPACE: c_int = -3;
+pub const GHOSTTY_NO_VALUE: c_int = -4;
+
+// ---- Terminal options (terminal.h) ----
+pub const GHOSTTY_TERMINAL_OPT_USERDATA: c_int = 1;
+pub const GHOSTTY_TERMINAL_OPT_WRITE_PTY: c_int = 2;
+pub const GHOSTTY_TERMINAL_OPT_BELL: c_int = 3;
+pub const GHOSTTY_TERMINAL_OPT_TITLE_CHANGED: c_int = 6;
+pub const GHOSTTY_TERMINAL_OPT_DEVICE_ATTRIBUTES: c_int = 9;
+pub const GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND: c_int = 12;
+pub const GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND: c_int = 13;
+pub const GHOSTTY_TERMINAL_OPT_PWD_CHANGED: c_int = 26;
+
+// ---- Terminal data queries (terminal.h) ----
+pub const GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN: c_int = 6;
+pub const GHOSTTY_TERMINAL_DATA_SCROLLBAR: c_int = 9;
+pub const GHOSTTY_TERMINAL_DATA_TITLE: c_int = 12;
+pub const GHOSTTY_TERMINAL_DATA_PWD: c_int = 13;
+pub const GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS: c_int = 15;
+
+pub const GHOSTTY_TERMINAL_SCREEN_ALTERNATE: c_int = 1;
+
+// ---- Scroll viewport tags (terminal.h) ----
+pub const GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM: c_int = 1;
+pub const GHOSTTY_TERMINAL_SCROLL_VIEWPORT_ROW: c_int = 3;
+
+// ---- Render state data queries (render.h) ----
+pub const GHOSTTY_RENDER_STATE_DATA_COLS: c_int = 1;
+pub const GHOSTTY_RENDER_STATE_DATA_ROWS: c_int = 2;
+pub const GHOSTTY_RENDER_STATE_DATA_DIRTY: c_int = 3;
+pub const GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR: c_int = 4;
+pub const GHOSTTY_RENDER_STATE_DATA_CURSOR: c_int = 18;
+pub const GHOSTTY_RENDER_STATE_DATA_COLORS: c_int = 19;
+
+pub const GHOSTTY_RENDER_STATE_DIRTY_FALSE: c_int = 0;
+pub const GHOSTTY_RENDER_STATE_DIRTY_FULL: c_int = 2;
+
+// ---- Render state row data (render.h) ----
+pub const GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY: c_int = 1;
+pub const GHOSTTY_RENDER_STATE_ROW_DATA_RAW: c_int = 2;
+pub const GHOSTTY_RENDER_STATE_ROW_DATA_CELLS: c_int = 3;
+
+// ---- Render state row cells data (render.h) ----
+pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW: c_int = 1;
+pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE: c_int = 2;
+pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR: c_int = 5;
+pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR: c_int = 6;
+pub const GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8: c_int = 9;
+
+// ---- Screen cell / row data (screen.h) ----
+pub const GHOSTTY_CELL_DATA_WIDE: c_int = 3;
+pub const GHOSTTY_CELL_DATA_SEMANTIC_CONTENT: c_int = 9;
+
+pub const GHOSTTY_CELL_WIDE_NARROW: c_int = 0;
+pub const GHOSTTY_CELL_WIDE_WIDE: c_int = 1;
+pub const GHOSTTY_CELL_WIDE_SPACER_TAIL: c_int = 2;
+pub const GHOSTTY_CELL_WIDE_SPACER_HEAD: c_int = 3;
+
+pub const GHOSTTY_CELL_SEMANTIC_INPUT: c_int = 1;
+pub const GHOSTTY_CELL_SEMANTIC_PROMPT: c_int = 2;
+
+pub const GHOSTTY_ROW_DATA_WRAP: c_int = 1;
+pub const GHOSTTY_ROW_DATA_WRAP_CONTINUATION: c_int = 2;
+
+// ---- Style flags (style.h) ----
+const GHOSTTY_STYLE_FLAG_BOLD: u16 = 1 << 0;
+const GHOSTTY_STYLE_FLAG_ITALIC: u16 = 1 << 1;
+const GHOSTTY_STYLE_FLAG_FAINT: u16 = 1 << 2;
+const GHOSTTY_STYLE_FLAG_INVERSE: u16 = 1 << 4;
+const GHOSTTY_STYLE_FLAG_INVISIBLE: u16 = 1 << 5;
+const GHOSTTY_STYLE_FLAG_STRIKETHROUGH: u16 = 1 << 6;
+const GHOSTTY_STYLE_UNDERLINE_SHIFT: u16 = 8;
+const GHOSTTY_STYLE_UNDERLINE_MASK: u16 = 0x7 << GHOSTTY_STYLE_UNDERLINE_SHIFT;
+
+// ---- Cursor styles (types.h) ----
+const GHOSTTY_CURSOR_STYLE_BAR: c_int = 0;
+const GHOSTTY_CURSOR_STYLE_BLOCK: c_int = 1;
+const GHOSTTY_CURSOR_STYLE_UNDERLINE: c_int = 2;
+const GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW: c_int = 3;
+
+// ---- DA1/DA2 defaults (device.h) ----
+const GHOSTTY_DA_CONFORMANCE_VT220: u16 = 62;
+const GHOSTTY_DA_FEATURE_ANSI_COLOR: u16 = 22;
+const GHOSTTY_DA_DEVICE_TYPE_VT220: u16 = 1;
+
+#[repr(C)]
+pub struct GhosttyTerminalImpl {
+    _private: [u8; 0],
+}
+pub type GhosttyTerminalRaw = *mut GhosttyTerminalImpl;
+
+#[repr(C)]
+pub struct GhosttyRenderStateImpl {
+    _private: [u8; 0],
+}
+pub type GhosttyRenderStateRaw = *mut GhosttyRenderStateImpl;
+
+#[repr(C)]
+pub struct GhosttyRowIteratorImpl {
+    _private: [u8; 0],
+}
+pub type GhosttyRowIteratorRaw = *mut GhosttyRowIteratorImpl;
+
+#[repr(C)]
+pub struct GhosttyRowCellsImpl {
+    _private: [u8; 0],
+}
+pub type GhosttyRowCellsRaw = *mut GhosttyRowCellsImpl;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GhosttyColorRgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl From<Rgb> for GhosttyColorRgb {
+    fn from(c: Rgb) -> Self {
+        Self {
+            r: c.r,
+            g: c.g,
+            b: c.b,
+        }
+    }
+}
+
+impl From<GhosttyColorRgb> for Rgb {
+    fn from(c: GhosttyColorRgb) -> Self {
+        Self {
+            r: c.r,
+            g: c.g,
+            b: c.b,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GhosttyString {
+    pub ptr: *const u8,
+    pub len: usize,
+}
+
+#[repr(C)]
+pub struct GhosttyBuffer {
+    pub ptr: *mut u8,
+    pub cap: usize,
+    pub len: usize,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union GhosttyStyleColorValue {
+    pub palette: u8,
+    pub rgb: GhosttyColorRgb,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GhosttyStyleColor {
+    pub tag: u8,
+    pub value: GhosttyStyleColorValue,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GhosttyStyle {
+    pub fg_color: GhosttyStyleColor,
+    pub bg_color: GhosttyStyleColor,
+    pub underline_color: GhosttyStyleColor,
+    pub flags: u16,
+    pub reserved: u16,
+}
+
+impl Default for GhosttyStyle {
+    fn default() -> Self {
+        let none = GhosttyStyleColor {
+            tag: 0,
+            value: GhosttyStyleColorValue {
+                rgb: GhosttyColorRgb::default(),
+            },
+        };
+        Self {
+            fg_color: none,
+            bg_color: none,
+            underline_color: none,
+            flags: 0,
+            reserved: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GhosttyTerminalScrollbar {
+    pub total: u64,
+    pub offset: u64,
+    pub len: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union GhosttyTerminalScrollViewportValue {
+    pub delta: isize,
+    pub row: usize,
+    pub delta_prompt: isize,
+    pub _padding: [u64; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GhosttyTerminalScrollViewport {
+    pub tag: c_int,
+    pub value: GhosttyTerminalScrollViewportValue,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GhosttyRenderStateCursor {
+    pub size: usize,
+    pub viewport_has_value: bool,
+    pub viewport_x: u16,
+    pub viewport_y: u16,
+    pub wide_tail: bool,
+    pub visible: bool,
+    pub blinking: bool,
+    pub password_input: bool,
+    pub visual_style: c_int,
+}
+
+impl Default for GhosttyRenderStateCursor {
+    fn default() -> Self {
+        Self {
+            size: size_of::<Self>(),
+            viewport_has_value: false,
+            viewport_x: 0,
+            viewport_y: 0,
+            wide_tail: false,
+            visible: true,
+            blinking: false,
+            password_input: false,
+            visual_style: GHOSTTY_CURSOR_STYLE_BLOCK,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GhosttyRenderStateColors {
+    pub size: usize,
+    pub background: GhosttyColorRgb,
+    pub foreground: GhosttyColorRgb,
+    pub cursor: GhosttyColorRgb,
+    pub cursor_has_value: bool,
+    pub palette: [GhosttyColorRgb; 256],
+}
+
+impl Default for GhosttyRenderStateColors {
+    fn default() -> Self {
+        Self {
+            size: size_of::<Self>(),
+            background: GhosttyColorRgb::default(),
+            foreground: GhosttyColorRgb::default(),
+            cursor: GhosttyColorRgb::default(),
+            cursor_has_value: false,
+            palette: [GhosttyColorRgb::default(); 256],
+        }
+    }
+}
+
+#[repr(C)]
+pub struct GhosttyDeviceAttributesPrimary {
+    pub conformance_level: u16,
+    pub features: [u16; 64],
+    pub num_features: usize,
+}
+
+#[repr(C)]
+pub struct GhosttyDeviceAttributesSecondary {
+    pub device_type: u16,
+    pub firmware_version: u16,
+    pub rom_cartridge: u16,
+}
+
+#[repr(C)]
+pub struct GhosttyDeviceAttributesTertiary {
+    pub unit_id: u32,
+}
+
+#[repr(C)]
+pub struct GhosttyDeviceAttributes {
+    pub primary: GhosttyDeviceAttributesPrimary,
+    pub secondary: GhosttyDeviceAttributesSecondary,
+    pub tertiary: GhosttyDeviceAttributesTertiary,
+}
+
+pub type GhosttyTerminalWritePtyFn =
+    unsafe extern "C" fn(GhosttyTerminalRaw, *mut c_void, *const u8, usize);
+pub type GhosttyTerminalBellFn = unsafe extern "C" fn(GhosttyTerminalRaw, *mut c_void);
+pub type GhosttyTerminalTitleChangedFn = unsafe extern "C" fn(GhosttyTerminalRaw, *mut c_void);
+pub type GhosttyTerminalPwdChangedFn = unsafe extern "C" fn(GhosttyTerminalRaw, *mut c_void);
+
+unsafe extern "C" {
+    pub fn ghostty_terminal_new(
+        allocator: *const c_void,
+        terminal: *mut GhosttyTerminalRaw,
+        cols: u16,
+        rows: u16,
+    ) -> c_int;
+    pub fn ghostty_terminal_free(terminal: GhosttyTerminalRaw);
+    pub fn ghostty_terminal_resize(
+        terminal: GhosttyTerminalRaw,
+        cols: u16,
+        rows: u16,
+        cell_width_px: u32,
+        cell_height_px: u32,
+    ) -> c_int;
+    pub fn ghostty_terminal_set(
+        terminal: GhosttyTerminalRaw,
+        option: c_int,
+        value: *const c_void,
+    ) -> c_int;
+    pub fn ghostty_terminal_get(
+        terminal: GhosttyTerminalRaw,
+        data: c_int,
+        out: *mut c_void,
+    ) -> c_int;
+    pub fn ghostty_terminal_vt_write(terminal: GhosttyTerminalRaw, data: *const u8, len: usize);
+    pub fn ghostty_terminal_scroll_viewport(
+        terminal: GhosttyTerminalRaw,
+        behavior: GhosttyTerminalScrollViewport,
+    ) -> c_int;
+
+    pub fn ghostty_render_state_new(
+        allocator: *const c_void,
+        state: *mut GhosttyRenderStateRaw,
+    ) -> c_int;
+    pub fn ghostty_render_state_free(state: GhosttyRenderStateRaw);
+    pub fn ghostty_render_state_update(
+        state: GhosttyRenderStateRaw,
+        terminal: GhosttyTerminalRaw,
+    ) -> c_int;
+    pub fn ghostty_render_state_clean(state: GhosttyRenderStateRaw) -> c_int;
+    pub fn ghostty_render_state_get(
+        state: GhosttyRenderStateRaw,
+        data: c_int,
+        out: *mut c_void,
+    ) -> c_int;
+
+    pub fn ghostty_render_state_row_iterator_new(
+        allocator: *const c_void,
+        out_iterator: *mut GhosttyRowIteratorRaw,
+    ) -> c_int;
+    pub fn ghostty_render_state_row_iterator_free(iterator: GhosttyRowIteratorRaw);
+    pub fn ghostty_render_state_row_iterator_next(iterator: GhosttyRowIteratorRaw) -> bool;
+    pub fn ghostty_render_state_row_get(
+        iterator: GhosttyRowIteratorRaw,
+        data: c_int,
+        out: *mut c_void,
+    ) -> c_int;
+
+    pub fn ghostty_render_state_row_cells_new(
+        allocator: *const c_void,
+        out_cells: *mut GhosttyRowCellsRaw,
+    ) -> c_int;
+    pub fn ghostty_render_state_row_cells_free(cells: GhosttyRowCellsRaw);
+    pub fn ghostty_render_state_row_cells_next(cells: GhosttyRowCellsRaw) -> bool;
+    pub fn ghostty_render_state_row_cells_get(
+        cells: GhosttyRowCellsRaw,
+        data: c_int,
+        out: *mut c_void,
+    ) -> c_int;
+
+    pub fn ghostty_cell_get(cell: u64, data: c_int, out: *mut c_void) -> c_int;
+    pub fn ghostty_row_get(row: u64, data: c_int, out: *mut c_void) -> c_int;
+}
+
+/// Callback handlers invoked synchronously during `GhosttyTerminal::vt_write`.
+pub struct TerminalCallbacks {
+    pub userdata: *mut c_void,
+    pub write_pty: GhosttyTerminalWritePtyFn,
+    pub bell: GhosttyTerminalBellFn,
+    pub title_changed: GhosttyTerminalTitleChangedFn,
+    pub pwd_changed: GhosttyTerminalPwdChangedFn,
+}
+
+/// `!Send + !Sync` RAII wrapper around `GhosttyTerminal` and its reusable render state handles.
+pub struct GhosttyTerminal {
+    raw: GhosttyTerminalRaw,
+    render_state: GhosttyRenderStateRaw,
+    row_iter: GhosttyRowIteratorRaw,
+    row_cells: GhosttyRowCellsRaw,
+    // Statically prevents `Send` and `Sync` (ADR-0001).
+    _not_send_sync: PhantomData<*const ()>,
+}
+
+impl GhosttyTerminal {
+    pub fn new(config: &crate::VtWorkerConfig) -> Result<Self, c_int> {
+        let cols = config.cols.max(1);
+        let rows = config.rows.max(1);
+
+        let mut raw = ptr::null_mut();
+        // SAFETY: Passing NULL allocator uses libghostty-vt's default allocator.
+        let rc = unsafe { ghostty_terminal_new(ptr::null(), &mut raw, cols, rows) };
+        if rc != GHOSTTY_SUCCESS || raw.is_null() {
+            return Err(rc);
+        }
+
+        let mut render_state = ptr::null_mut();
+        // SAFETY: `render_state` out-pointer is valid.
+        let rc = unsafe { ghostty_render_state_new(ptr::null(), &mut render_state) };
+        if rc != GHOSTTY_SUCCESS || render_state.is_null() {
+            unsafe { ghostty_terminal_free(raw) };
+            return Err(rc);
+        }
+
+        let mut row_iter = ptr::null_mut();
+        let rc = unsafe { ghostty_render_state_row_iterator_new(ptr::null(), &mut row_iter) };
+        if rc != GHOSTTY_SUCCESS || row_iter.is_null() {
+            unsafe {
+                ghostty_render_state_free(render_state);
+                ghostty_terminal_free(raw);
+            }
+            return Err(rc);
+        }
+
+        let mut row_cells = ptr::null_mut();
+        let rc = unsafe { ghostty_render_state_row_cells_new(ptr::null(), &mut row_cells) };
+        if rc != GHOSTTY_SUCCESS || row_cells.is_null() {
+            unsafe {
+                ghostty_render_state_row_iterator_free(row_iter);
+                ghostty_render_state_free(render_state);
+                ghostty_terminal_free(raw);
+            }
+            return Err(rc);
+        }
+
+        let mut term = Self {
+            raw,
+            render_state,
+            row_iter,
+            row_cells,
+            _not_send_sync: PhantomData,
+        };
+
+        let fg: GhosttyColorRgb = config.default_fg.into();
+        let bg: GhosttyColorRgb = config.default_bg.into();
+        // SAFETY: `raw` is valid and `fg`/`bg` point to `GhosttyColorRgb`.
+        unsafe {
+            let _ = ghostty_terminal_set(
+                term.raw,
+                GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND,
+                (&raw const fg).cast(),
+            );
+            let _ = ghostty_terminal_set(
+                term.raw,
+                GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND,
+                (&raw const bg).cast(),
+            );
+            let _ = ghostty_terminal_set(
+                term.raw,
+                GHOSTTY_TERMINAL_OPT_DEVICE_ATTRIBUTES,
+                default_device_attributes as *const c_void,
+            );
+        }
+        term.resize(cols, rows, config.cell_width_px, config.cell_height_px);
+        Ok(term)
+    }
+
+    /// Registers synchronous VT callbacks. The caller guarantees `callbacks.userdata` stays alive
+    /// and unmoved until `clear_callbacks()` or `Drop`.
+    pub unsafe fn set_callbacks(&mut self, callbacks: TerminalCallbacks) {
+        // SAFETY: Caller upholds userdata lifetime and thread confinement.
+        unsafe {
+            let _ = ghostty_terminal_set(
+                self.raw,
+                GHOSTTY_TERMINAL_OPT_USERDATA,
+                callbacks.userdata.cast_const(),
+            );
+            let _ = ghostty_terminal_set(
+                self.raw,
+                GHOSTTY_TERMINAL_OPT_WRITE_PTY,
+                callbacks.write_pty as *const c_void,
+            );
+            let _ = ghostty_terminal_set(
+                self.raw,
+                GHOSTTY_TERMINAL_OPT_BELL,
+                callbacks.bell as *const c_void,
+            );
+            let _ = ghostty_terminal_set(
+                self.raw,
+                GHOSTTY_TERMINAL_OPT_TITLE_CHANGED,
+                callbacks.title_changed as *const c_void,
+            );
+            let _ = ghostty_terminal_set(
+                self.raw,
+                GHOSTTY_TERMINAL_OPT_PWD_CHANGED,
+                callbacks.pwd_changed as *const c_void,
+            );
+        }
+    }
+
+    pub fn clear_callbacks(&mut self) {
+        // SAFETY: Passing NULL removes callbacks and userdata per terminal.h.
+        unsafe {
+            let _ = ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_WRITE_PTY, ptr::null());
+            let _ = ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_BELL, ptr::null());
+            let _ = ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_TITLE_CHANGED, ptr::null());
+            let _ = ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_PWD_CHANGED, ptr::null());
+            let _ = ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_USERDATA, ptr::null());
+        }
+    }
+
+    pub fn vt_write(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        // SAFETY: `self.raw` is valid and `bytes` is a live byte slice.
+        unsafe {
+            ghostty_terminal_vt_write(self.raw, bytes.as_ptr(), bytes.len());
+        }
+    }
+
+    pub fn resize(&mut self, cols: u16, rows: u16, cell_width_px: u32, cell_height_px: u32) {
+        let cols = cols.max(1);
+        let rows = rows.max(1);
+        // SAFETY: `self.raw` is valid and dimensions are non-zero.
+        unsafe {
+            let _ = ghostty_terminal_resize(
+                self.raw,
+                cols,
+                rows,
+                cell_width_px.max(1),
+                cell_height_px.max(1),
+            );
+        }
+    }
+
+    /// Sets the viewport scrollback offset expressed as rows scrolled UP from the live bottom
+    /// (`0` = live bottom / active area, `scrollback_len` = top of scrollback).
+    pub fn set_scroll_offset_from_bottom(&mut self, offset_from_bottom: usize) {
+        let scrollbar = self.scrollbar();
+        let max_offset = scrollbar.total.saturating_sub(scrollbar.len) as usize;
+        if offset_from_bottom == 0 || max_offset == 0 {
+            let behavior = GhosttyTerminalScrollViewport {
+                tag: GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM,
+                value: GhosttyTerminalScrollViewportValue { _padding: [0; 2] },
+            };
+            // SAFETY: `self.raw` is valid.
+            unsafe {
+                let _ = ghostty_terminal_scroll_viewport(self.raw, behavior);
+            }
+            return;
+        }
+        let clamped = offset_from_bottom.min(max_offset);
+        let top_row = max_offset - clamped;
+        let behavior = GhosttyTerminalScrollViewport {
+            tag: GHOSTTY_TERMINAL_SCROLL_VIEWPORT_ROW,
+            value: GhosttyTerminalScrollViewportValue { row: top_row },
+        };
+        // SAFETY: `self.raw` is valid.
+        unsafe {
+            let _ = ghostty_terminal_scroll_viewport(self.raw, behavior);
+        }
+    }
+
+    pub fn scrollbar(&self) -> GhosttyTerminalScrollbar {
+        let mut sb = GhosttyTerminalScrollbar::default();
+        // SAFETY: `self.raw` is valid and `sb` matches `GHOSTTY_TERMINAL_DATA_SCROLLBAR`.
+        unsafe {
+            let _ = ghostty_terminal_get(
+                self.raw,
+                GHOSTTY_TERMINAL_DATA_SCROLLBAR,
+                (&raw mut sb).cast(),
+            );
+        }
+        sb
+    }
+
+    pub fn scrollback_rows(&self) -> usize {
+        let mut rows: usize = 0;
+        // SAFETY: `self.raw` is valid and `rows` matches `GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS`.
+        unsafe {
+            let _ = ghostty_terminal_get(
+                self.raw,
+                GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS,
+                (&raw mut rows).cast(),
+            );
+        }
+        rows
+    }
+
+    pub fn is_alt_screen(&self) -> bool {
+        let mut screen: c_int = 0;
+        // SAFETY: `self.raw` is valid.
+        unsafe {
+            let _ = ghostty_terminal_get(
+                self.raw,
+                GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN,
+                (&raw mut screen).cast(),
+            );
+        }
+        screen == GHOSTTY_TERMINAL_SCREEN_ALTERNATE
+    }
+
+    unsafe fn read_string_data(raw: GhosttyTerminalRaw, data: c_int) -> Option<String> {
+        let mut s = GhosttyString::default();
+        // SAFETY: Caller guarantees `raw` is valid on the owning thread.
+        let rc = unsafe { ghostty_terminal_get(raw, data, (&raw mut s).cast()) };
+        if rc != GHOSTTY_SUCCESS || s.ptr.is_null() {
+            return None;
+        }
+        let slice = unsafe { std::slice::from_raw_parts(s.ptr, s.len) };
+        Some(String::from_utf8_lossy(slice).into_owned())
+    }
+
+    /// Reads the current terminal title (`GHOSTTY_TERMINAL_DATA_TITLE`).
+    pub unsafe fn read_title_raw(raw: GhosttyTerminalRaw) -> Option<String> {
+        // SAFETY: Forwarded from caller precondition.
+        unsafe { Self::read_string_data(raw, GHOSTTY_TERMINAL_DATA_TITLE) }
+    }
+
+    /// Reads the current terminal PWD (`GHOSTTY_TERMINAL_DATA_PWD`).
+    pub unsafe fn read_pwd_raw(raw: GhosttyTerminalRaw) -> Option<String> {
+        // SAFETY: Forwarded from caller precondition.
+        unsafe { Self::read_string_data(raw, GHOSTTY_TERMINAL_DATA_PWD) }
+    }
+
+    /// Updates `GhosttyRenderState` and extracts a thread-safe `RenderSnapshot`.
+    /// When `force_full` is true (e.g. pane just became visible again), returns a snapshot even if
+    /// `libghostty-vt` reports not dirty and marks all rows dirty.
+    pub fn extract_snapshot(&mut self, force_full: bool) -> Option<RenderSnapshot> {
+        // SAFETY: `self.render_state` and `self.raw` are valid and thread-confined.
+        let rc = unsafe { ghostty_render_state_update(self.render_state, self.raw) };
+        if rc != GHOSTTY_SUCCESS {
+            return None;
+        }
+
+        let mut dirty_kind: c_int = GHOSTTY_RENDER_STATE_DIRTY_FALSE;
+        unsafe {
+            let _ = ghostty_render_state_get(
+                self.render_state,
+                GHOSTTY_RENDER_STATE_DATA_DIRTY,
+                (&raw mut dirty_kind).cast(),
+            );
+        }
+
+        if dirty_kind == GHOSTTY_RENDER_STATE_DIRTY_FALSE && !force_full {
+            return None;
+        }
+
+        let mut cols: u16 = 0;
+        let mut rows: u16 = 0;
+        let mut colors = GhosttyRenderStateColors::default();
+        let mut cursor_raw = GhosttyRenderStateCursor::default();
+        unsafe {
+            let _ = ghostty_render_state_get(
+                self.render_state,
+                GHOSTTY_RENDER_STATE_DATA_COLS,
+                (&raw mut cols).cast(),
+            );
+            let _ = ghostty_render_state_get(
+                self.render_state,
+                GHOSTTY_RENDER_STATE_DATA_ROWS,
+                (&raw mut rows).cast(),
+            );
+            let _ = ghostty_render_state_get(
+                self.render_state,
+                GHOSTTY_RENDER_STATE_DATA_COLORS,
+                (&raw mut colors).cast(),
+            );
+            let _ = ghostty_render_state_get(
+                self.render_state,
+                GHOSTTY_RENDER_STATE_DATA_CURSOR,
+                (&raw mut cursor_raw).cast(),
+            );
+            let _ = ghostty_render_state_get(
+                self.render_state,
+                GHOSTTY_RENDER_STATE_DATA_ROW_ITERATOR,
+                (&raw mut self.row_iter).cast(),
+            );
+        }
+
+        let default_fg: Rgb = colors.foreground.into();
+        let default_bg: Rgb = colors.background.into();
+        let cursor_color = colors.cursor_has_value.then(|| colors.cursor.into());
+        let full_dirty = force_full || dirty_kind == GHOSTTY_RENDER_STATE_DIRTY_FULL;
+
+        let mut viewport_rows = Vec::with_capacity(usize::from(rows));
+        let mut dirty_rows = Vec::with_capacity(usize::from(rows));
+        let mut row_semantic_kinds: Vec<Vec<c_int>> = Vec::with_capacity(usize::from(rows));
+        let mut row_wrap_continuations: Vec<bool> = Vec::with_capacity(usize::from(rows));
+        let mut utf8_buf = vec![0u8; 64];
+
+        // SAFETY: `self.row_iter` was just populated from `self.render_state` before any update.
+        while unsafe { ghostty_render_state_row_iterator_next(self.row_iter) } {
+            let mut row_dirty = false;
+            let mut raw_row: u64 = 0;
+            unsafe {
+                let _ = ghostty_render_state_row_get(
+                    self.row_iter,
+                    GHOSTTY_RENDER_STATE_ROW_DATA_DIRTY,
+                    (&raw mut row_dirty).cast(),
+                );
+                let _ = ghostty_render_state_row_get(
+                    self.row_iter,
+                    GHOSTTY_RENDER_STATE_ROW_DATA_RAW,
+                    (&raw mut raw_row).cast(),
+                );
+                let _ = ghostty_render_state_row_get(
+                    self.row_iter,
+                    GHOSTTY_RENDER_STATE_ROW_DATA_CELLS,
+                    (&raw mut self.row_cells).cast(),
+                );
+            }
+
+            let mut wrapped = false;
+            let mut wrap_continuation = false;
+            unsafe {
+                let _ = ghostty_row_get(raw_row, GHOSTTY_ROW_DATA_WRAP, (&raw mut wrapped).cast());
+                let _ = ghostty_row_get(
+                    raw_row,
+                    GHOSTTY_ROW_DATA_WRAP_CONTINUATION,
+                    (&raw mut wrap_continuation).cast(),
+                );
+            }
+
+            let mut cells = Vec::with_capacity(usize::from(cols));
+            let mut semantic_kinds = Vec::with_capacity(usize::from(cols));
+
+            while unsafe { ghostty_render_state_row_cells_next(self.row_cells) } {
+                let mut raw_cell: u64 = 0;
+                let mut style_raw = GhosttyStyle::default();
+                let mut fg_raw = colors.foreground;
+                let mut bg_raw = colors.background;
+
+                unsafe {
+                    let _ = ghostty_render_state_row_cells_get(
+                        self.row_cells,
+                        GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_RAW,
+                        (&raw mut raw_cell).cast(),
+                    );
+                    let _ = ghostty_render_state_row_cells_get(
+                        self.row_cells,
+                        GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_STYLE,
+                        (&raw mut style_raw).cast(),
+                    );
+                    let fg_rc = ghostty_render_state_row_cells_get(
+                        self.row_cells,
+                        GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_FG_COLOR,
+                        (&raw mut fg_raw).cast(),
+                    );
+                    if fg_rc == GHOSTTY_NO_VALUE {
+                        fg_raw = colors.foreground;
+                    }
+                    let bg_rc = ghostty_render_state_row_cells_get(
+                        self.row_cells,
+                        GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_BG_COLOR,
+                        (&raw mut bg_raw).cast(),
+                    );
+                    if bg_rc == GHOSTTY_NO_VALUE {
+                        bg_raw = colors.background;
+                    }
+                }
+
+                let mut wide_raw: c_int = GHOSTTY_CELL_WIDE_NARROW;
+                let mut semantic_raw: c_int = 0;
+                unsafe {
+                    let _ = ghostty_cell_get(
+                        raw_cell,
+                        GHOSTTY_CELL_DATA_WIDE,
+                        (&raw mut wide_raw).cast(),
+                    );
+                    let _ = ghostty_cell_get(
+                        raw_cell,
+                        GHOSTTY_CELL_DATA_SEMANTIC_CONTENT,
+                        (&raw mut semantic_raw).cast(),
+                    );
+                }
+
+                let text = read_cell_utf8(self.row_cells, &mut utf8_buf);
+                let width = match wide_raw {
+                    GHOSTTY_CELL_WIDE_WIDE => CellWidth::Wide,
+                    GHOSTTY_CELL_WIDE_SPACER_TAIL => CellWidth::WideTail,
+                    GHOSTTY_CELL_WIDE_SPACER_HEAD => CellWidth::SpacerHead,
+                    _ => CellWidth::Narrow,
+                };
+
+                let flags = style_raw.flags;
+                let inverse = (flags & GHOSTTY_STYLE_FLAG_INVERSE) != 0;
+                let (fg, bg) = if inverse {
+                    (bg_raw.into(), fg_raw.into())
+                } else {
+                    (fg_raw.into(), bg_raw.into())
+                };
+                let underline = match (flags & GHOSTTY_STYLE_UNDERLINE_MASK)
+                    >> GHOSTTY_STYLE_UNDERLINE_SHIFT
+                {
+                    1 => UnderlineStyle::Single,
+                    2 => UnderlineStyle::Double,
+                    3 => UnderlineStyle::Curly,
+                    4 => UnderlineStyle::Dotted,
+                    5 => UnderlineStyle::Dashed,
+                    _ => UnderlineStyle::None,
+                };
+
+                cells.push(Cell {
+                    text,
+                    width,
+                    style: CellStyle {
+                        fg,
+                        bg,
+                        bold: (flags & GHOSTTY_STYLE_FLAG_BOLD) != 0,
+                        italic: (flags & GHOSTTY_STYLE_FLAG_ITALIC) != 0,
+                        faint: (flags & GHOSTTY_STYLE_FLAG_FAINT) != 0,
+                        inverse,
+                        invisible: (flags & GHOSTTY_STYLE_FLAG_INVISIBLE) != 0,
+                        strikethrough: (flags & GHOSTTY_STYLE_FLAG_STRIKETHROUGH) != 0,
+                        underline,
+                    },
+                });
+                semantic_kinds.push(semantic_raw);
+            }
+
+            dirty_rows.push(full_dirty || row_dirty);
+            viewport_rows.push(ViewportRow { cells, wrapped });
+            row_semantic_kinds.push(semantic_kinds);
+            row_wrap_continuations.push(wrap_continuation);
+        }
+
+        // Clear dirty flags now that we extracted the frame.
+        unsafe {
+            let _ = ghostty_render_state_clean(self.render_state);
+        }
+
+        let cursor = CursorSnapshot {
+            col: if cursor_raw.viewport_has_value {
+                cursor_raw.viewport_x
+            } else {
+                0
+            },
+            row: if cursor_raw.viewport_has_value {
+                cursor_raw.viewport_y
+            } else {
+                0
+            },
+            visible: cursor_raw.visible,
+            blinking: cursor_raw.blinking,
+            in_viewport: cursor_raw.viewport_has_value,
+            wide_tail: cursor_raw.viewport_has_value && cursor_raw.wide_tail,
+            shape: match cursor_raw.visual_style {
+                GHOSTTY_CURSOR_STYLE_BAR => CursorShape::Bar,
+                GHOSTTY_CURSOR_STYLE_UNDERLINE => CursorShape::Underline,
+                GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW => CursorShape::HollowBlock,
+                _ => CursorShape::Block,
+            },
+        };
+
+        let is_alt_screen = self.is_alt_screen();
+        let sb = self.scrollbar();
+        let scrollback_len = self.scrollback_rows();
+        let max_top = sb.total.saturating_sub(sb.len);
+        let viewport_offset = max_top.saturating_sub(sb.offset) as usize;
+
+        let current_command_line = extract_current_command_line(
+            &viewport_rows,
+            &row_semantic_kinds,
+            &row_wrap_continuations,
+            cursor,
+        );
+
+        Some(RenderSnapshot {
+            cols,
+            rows,
+            viewport_offset,
+            scrollback_len,
+            is_alt_screen,
+            current_command_line,
+            dirty_rows,
+            grid: ViewportGrid {
+                rows: viewport_rows,
+                cursor,
+                default_fg,
+                default_bg,
+                cursor_color,
+            },
+        })
+    }
+}
+
+impl Drop for GhosttyTerminal {
+    fn drop(&mut self) {
+        self.clear_callbacks();
+        // SAFETY: All four handles were allocated in `new` and owned exclusively by `self`.
+        unsafe {
+            ghostty_render_state_row_cells_free(self.row_cells);
+            ghostty_render_state_row_iterator_free(self.row_iter);
+            ghostty_render_state_free(self.render_state);
+            ghostty_terminal_free(self.raw);
+        }
+    }
+}
+
+fn read_cell_utf8(cells: GhosttyRowCellsRaw, buf: &mut Vec<u8>) -> String {
+    let mut gbuf = GhosttyBuffer {
+        ptr: buf.as_mut_ptr(),
+        cap: buf.len(),
+        len: 0,
+    };
+    // SAFETY: `cells` is positioned on a valid cell and `gbuf` points to `buf`.
+    let rc = unsafe {
+        ghostty_render_state_row_cells_get(
+            cells,
+            GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8,
+            (&raw mut gbuf).cast(),
+        )
+    };
+    if rc == GHOSTTY_OUT_OF_SPACE && gbuf.len > buf.len() {
+        buf.resize(gbuf.len, 0);
+        gbuf.ptr = buf.as_mut_ptr();
+        gbuf.cap = buf.len();
+        let rc2 = unsafe {
+            ghostty_render_state_row_cells_get(
+                cells,
+                GHOSTTY_RENDER_STATE_ROW_CELLS_DATA_GRAPHEMES_UTF8,
+                (&raw mut gbuf).cast(),
+            )
+        };
+        if rc2 != GHOSTTY_SUCCESS {
+            return String::new();
+        }
+    } else if rc != GHOSTTY_SUCCESS || gbuf.len == 0 {
+        return String::new();
+    }
+    String::from_utf8_lossy(&buf[..gbuf.len]).into_owned()
+}
+
+/// Extracts the current command line:
+/// 1. When OSC 133 semantic prompt/input markers exist on the cursor's logical line, extract ONLY
+///    `INPUT` cells (returning `None` if the input zone is still empty, never returning the prompt).
+/// 2. Fall back to the full logical line containing the cursor only when OSC 133 is absent.
+fn extract_current_command_line(
+    rows: &[ViewportRow],
+    semantic_kinds: &[Vec<c_int>],
+    wrap_continuations: &[bool],
+    cursor: CursorSnapshot,
+) -> Option<String> {
+    if !cursor.in_viewport {
+        return None;
+    }
+    let cur_row = usize::from(cursor.row);
+    if cur_row >= rows.len() {
+        return None;
+    }
+
+    // Walk backward to the start of the soft-wrapped logical line.
+    let mut start_row = cur_row;
+    while start_row > 0 && wrap_continuations.get(start_row).copied().unwrap_or(false) {
+        start_row -= 1;
+    }
+    // Walk forward to the end of the soft-wrapped logical line.
+    let mut end_row = cur_row;
+    while end_row + 1 < rows.len() && wrap_continuations.get(end_row + 1).copied().unwrap_or(false)
+    {
+        end_row += 1;
+    }
+
+    // 1. Check whether OSC 133 semantic prompt or input markers are present on this logical line.
+    let mut osc_input = String::new();
+    let mut has_osc133 = false;
+    for r in start_row..=end_row {
+        let row = &rows[r];
+        let kinds = &semantic_kinds[r];
+        for (c_idx, cell) in row.cells.iter().enumerate() {
+            let kind = kinds.get(c_idx).copied().unwrap_or(0);
+            if kind == GHOSTTY_CELL_SEMANTIC_PROMPT {
+                has_osc133 = true;
+            } else if kind == GHOSTTY_CELL_SEMANTIC_INPUT {
+                has_osc133 = true;
+                cell.push_plain_text(&mut osc_input);
+            }
+        }
+    }
+    if has_osc133 {
+        let trimmed = osc_input.trim().to_owned();
+        return (!trimmed.is_empty()).then_some(trimmed);
+    }
+
+    // 2. Fallback: full logical line text at the cursor when OSC 133 is not in use.
+    let mut fallback = String::new();
+    for row in &rows[start_row..=end_row] {
+        for cell in &row.cells {
+            cell.push_plain_text(&mut fallback);
+        }
+    }
+    let trimmed = fallback.trim().to_owned();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+/// Default VT220 + ANSI color device attributes responder so DA1 (`CSI c`) and DA2 (`CSI > c`)
+/// queries complete in-place inside the VT Worker.
+unsafe extern "C" fn default_device_attributes(
+    _terminal: GhosttyTerminalRaw,
+    _userdata: *mut c_void,
+    out_attrs: *mut GhosttyDeviceAttributes,
+) -> bool {
+    if out_attrs.is_null() {
+        return false;
+    }
+    // SAFETY: `out_attrs` is non-null and zero-initialized by libghostty-vt.
+    let attrs = unsafe { &mut *out_attrs };
+    attrs.primary.conformance_level = GHOSTTY_DA_CONFORMANCE_VT220;
+    attrs.primary.features[0] = GHOSTTY_DA_FEATURE_ANSI_COLOR;
+    attrs.primary.num_features = 1;
+    attrs.secondary.device_type = GHOSTTY_DA_DEVICE_TYPE_VT220;
+    attrs.secondary.firmware_version = 1;
+    attrs.secondary.rom_cartridge = 0;
+    attrs.tertiary.unit_id = 0;
+    true
+}

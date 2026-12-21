@@ -1,0 +1,348 @@
+//! Exclusive VT Worker OS thread owning `!Send + !Sync` `GhosttyTerminal` (ADR-0001).
+
+use std::ffi::c_void;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread::{self, Thread};
+use std::time::Duration;
+
+use bytes::Bytes;
+use crossbeam_channel::{Receiver, Sender, TryRecvError};
+use parking_lot::FairMutex;
+use tokio::sync::mpsc;
+
+use crate::ffi::{GhosttyTerminal, GhosttyTerminalRaw, TerminalCallbacks};
+use crate::{
+    PtyOutbound, RenderSnapshot, TerminalBridge, VtControl, VtEffectEvent, VtWorkerConfig,
+    VtWorkerHandle,
+};
+
+const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(4);
+/// Bounded capacity for UI -> VT Worker control commands (Red Line #3).
+const VT_CTRL_CHANNEL_CAPACITY: usize = 256;
+/// Bounded capacity for VT Worker -> UI semantic events to prevent OOM under remote BEL/OSC floods.
+const VT_EVENTS_CHANNEL_CAPACITY: usize = 256;
+
+struct ThreadUnparker(Thread);
+
+impl Wake for ThreadUnparker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+
+    fn wake_by_ref(self: &Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+struct CallbackState {
+    tx_pty_input: mpsc::Sender<PtyOutbound>,
+    tx_vt_events: Sender<VtEffectEvent>,
+}
+
+struct WorkerEndpoints {
+    rx_pty_output: mpsc::Receiver<Bytes>,
+    rx_vt_ctrl: Receiver<VtControl>,
+    tx_pty_input: mpsc::Sender<PtyOutbound>,
+    tx_vt_events: Sender<VtEffectEvent>,
+    snapshot_slot: Arc<FairMutex<RenderSnapshot>>,
+    dirty_flag: Arc<AtomicBool>,
+}
+
+unsafe extern "C" fn on_write_pty(
+    _terminal: GhosttyTerminalRaw,
+    userdata: *mut c_void,
+    data: *const u8,
+    len: usize,
+) {
+    if userdata.is_null() || data.is_null() || len == 0 {
+        return;
+    }
+    // SAFETY: `userdata` points to the pinned `Box<CallbackState>` owned by this VT Worker thread.
+    let state = unsafe { &*(userdata.cast::<CallbackState>()) };
+    let slice = unsafe { std::slice::from_raw_parts(data, len) };
+    let _ = state
+        .tx_pty_input
+        .try_send(PtyOutbound::Bytes(Bytes::copy_from_slice(slice)));
+}
+
+unsafe extern "C" fn on_bell(_terminal: GhosttyTerminalRaw, userdata: *mut c_void) {
+    if userdata.is_null() {
+        return;
+    }
+    // SAFETY: `userdata` points to the pinned `Box<CallbackState>` owned by this VT Worker thread.
+    let state = unsafe { &*(userdata.cast::<CallbackState>()) };
+    let _ = state.tx_vt_events.try_send(VtEffectEvent::Bell);
+}
+
+unsafe extern "C" fn on_title_changed(terminal: GhosttyTerminalRaw, userdata: *mut c_void) {
+    if userdata.is_null() {
+        return;
+    }
+    // SAFETY: `userdata` and `terminal` belong exclusively to this VT Worker thread.
+    let state = unsafe { &*(userdata.cast::<CallbackState>()) };
+    if let Some(title) = unsafe { GhosttyTerminal::read_title_raw(terminal) } {
+        let _ = state
+            .tx_vt_events
+            .try_send(VtEffectEvent::TitleChanged(title));
+    }
+}
+
+unsafe extern "C" fn on_pwd_changed(terminal: GhosttyTerminalRaw, userdata: *mut c_void) {
+    if userdata.is_null() {
+        return;
+    }
+    // SAFETY: `userdata` and `terminal` belong exclusively to this VT Worker thread.
+    let state = unsafe { &*(userdata.cast::<CallbackState>()) };
+    if let Some(raw_pwd) = unsafe { GhosttyTerminal::read_pwd_raw(terminal) } {
+        let cwd = decode_osc7_pwd(&raw_pwd);
+        let _ = state.tx_vt_events.try_send(VtEffectEvent::CwdChanged(cwd));
+    }
+}
+
+/// Decodes an OSC 7 `file://host/path` URI into a plain path, preserving bare paths unchanged.
+fn decode_osc7_pwd(raw: &str) -> String {
+    let path_part = if let Some(rest) = raw.strip_prefix("file://") {
+        match rest.find('/') {
+            Some(idx) => &rest[idx..],
+            None => "",
+        }
+    } else {
+        raw
+    };
+    percent_decode(path_part)
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+pub fn spawn<W>(
+    config: VtWorkerConfig,
+    rx_pty_output: mpsc::Receiver<Bytes>,
+    tx_pty_input: mpsc::Sender<PtyOutbound>,
+    wake: W,
+) -> VtWorkerHandle
+where
+    W: Fn() + Send + 'static,
+{
+    let snapshot = Arc::new(FairMutex::new(RenderSnapshot {
+        cols: config.cols.max(1),
+        rows: config.rows.max(1),
+        ..RenderSnapshot::default()
+    }));
+    let dirty = Arc::new(AtomicBool::new(false));
+    let (tx_vt_ctrl, rx_vt_ctrl) = crossbeam_channel::bounded(VT_CTRL_CHANNEL_CAPACITY);
+    let (tx_vt_events, rx_vt_events) = crossbeam_channel::bounded(VT_EVENTS_CHANNEL_CAPACITY);
+
+    let endpoints = WorkerEndpoints {
+        rx_pty_output,
+        rx_vt_ctrl,
+        tx_pty_input: tx_pty_input.clone(),
+        tx_vt_events,
+        snapshot_slot: Arc::clone(&snapshot),
+        dirty_flag: Arc::clone(&dirty),
+    };
+
+    let handle = thread::Builder::new()
+        .name("vard-vt-worker".to_owned())
+        .spawn(move || {
+            run_worker_loop(config, endpoints, wake);
+        })
+        .expect("failed to spawn VT Worker OS thread");
+
+    VtWorkerHandle {
+        bridge: TerminalBridge {
+            snapshot,
+            dirty,
+            tx_vt_ctrl,
+            tx_pty_input,
+            rx_vt_events,
+        },
+        thread: Some(handle),
+    }
+}
+
+fn run_worker_loop<W>(config: VtWorkerConfig, mut endpoints: WorkerEndpoints, wake: W)
+where
+    W: Fn() + Send + 'static,
+{
+    let mut terminal =
+        GhosttyTerminal::new(&config).expect("libghostty-vt failed to initialize GhosttyTerminal");
+
+    let mut cb_state = Box::new(CallbackState {
+        tx_pty_input: endpoints.tx_pty_input,
+        tx_vt_events: endpoints.tx_vt_events,
+    });
+    // SAFETY: `cb_state` is heap-allocated and stays alive & unmoved until after `terminal`
+    // clears callbacks and drops at the end of this function.
+    unsafe {
+        terminal.set_callbacks(TerminalCallbacks {
+            userdata: (&raw mut *cb_state).cast(),
+            write_pty: on_write_pty,
+            bell: on_bell,
+            title_changed: on_title_changed,
+            pwd_changed: on_pwd_changed,
+        });
+    }
+
+    let waker = Waker::from(Arc::new(ThreadUnparker(thread::current())));
+    let mut visible = config.visible;
+    let mut force_full_snapshot = false;
+    let mut pty_closed = false;
+    let mut ctrl_closed = false;
+
+    loop {
+        let mut did_work = false;
+
+        // 1. Drain pending control commands (Resize, Scroll, Visibility).
+        loop {
+            match endpoints.rx_vt_ctrl.try_recv() {
+                Ok(ctrl) => {
+                    did_work = true;
+                    match ctrl {
+                        VtControl::Resize {
+                            cols,
+                            rows,
+                            pixel_w,
+                            pixel_h,
+                        } => {
+                            let cell_w = if cols > 0 && pixel_w > 0 {
+                                u32::from(pixel_w / cols).max(1)
+                            } else {
+                                config.cell_width_px
+                            };
+                            let cell_h = if rows > 0 && pixel_h > 0 {
+                                u32::from(pixel_h / rows).max(1)
+                            } else {
+                                config.cell_height_px
+                            };
+                            terminal.resize(cols, rows, cell_w, cell_h);
+                            force_full_snapshot = true;
+                        }
+                        VtControl::SetScrollOffset(offset) => {
+                            terminal.set_scroll_offset_from_bottom(offset);
+                            force_full_snapshot = true;
+                        }
+                        VtControl::CopySelection { reply, .. } => {
+                            // Cross-viewport selection copy is implemented in T3 without clearing
+                            // render-state dirty flags here.
+                            let _ = reply.try_send(String::new());
+                        }
+                        VtControl::SetVisible(next_visible) => {
+                            let became_visible = !visible && next_visible;
+                            visible = next_visible;
+                            if became_visible {
+                                force_full_snapshot = true;
+                            }
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    ctrl_closed = true;
+                    break;
+                }
+            }
+        }
+
+        // 2. Drain bounded PTY output chunks (backpressure applies naturally when we're busy).
+        if !pty_closed {
+            let mut cx = Context::from_waker(&waker);
+            let mut drained_chunks = 0usize;
+            while drained_chunks < 32 {
+                match endpoints.rx_pty_output.poll_recv(&mut cx) {
+                    Poll::Ready(Some(chunk)) => {
+                        did_work = true;
+                        drained_chunks += 1;
+                        terminal.vt_write(&chunk);
+                    }
+                    Poll::Ready(None) => {
+                        pty_closed = true;
+                        break;
+                    }
+                    Poll::Pending => break,
+                }
+            }
+        }
+
+        // 3. Publish `RenderSnapshot` only when visible (ADR-0001 / zero hidden-tab overhead).
+        if visible && (did_work || force_full_snapshot) {
+            if let Some(mut snap) = terminal.extract_snapshot(force_full_snapshot) {
+                force_full_snapshot = false;
+                let prev_snapshot = {
+                    let mut guard = endpoints.snapshot_slot.lock();
+                    // Preserve unconsumed dirty_rows when coalescing multiple worker snapshots
+                    // before the UI thread runs `Ingest`.
+                    if endpoints.dirty_flag.load(Ordering::Acquire) {
+                        merge_unconsumed_dirty_rows(&mut snap, &guard);
+                    }
+                    std::mem::replace(&mut *guard, snap)
+                };
+                // Drop replaced snapshot heap buffers outside `FairMutex` to keep lock microsecond-short.
+                drop(prev_snapshot);
+
+                // Coalesce wakeups: only wake the UI when transitioning dirty false -> true.
+                if !endpoints.dirty_flag.swap(true, Ordering::AcqRel) {
+                    wake();
+                }
+            } else {
+                force_full_snapshot = false;
+            }
+        }
+
+        // Exit immediately once the UI drops `TerminalBridge` (`ctrl_closed`), which also drops
+        // `cb_state.tx_pty_input` so upstream PTY writers shut down cleanly without a cycle.
+        if ctrl_closed {
+            break;
+        }
+
+        if !did_work {
+            thread::park_timeout(IDLE_POLL_INTERVAL);
+        }
+    }
+
+    terminal.clear_callbacks();
+    drop(terminal);
+    drop(cb_state);
+}
+
+fn merge_unconsumed_dirty_rows(next: &mut RenderSnapshot, prev: &RenderSnapshot) {
+    if next.cols == prev.cols
+        && next.rows == prev.rows
+        && next.viewport_offset == prev.viewport_offset
+        && next.is_alt_screen == prev.is_alt_screen
+        && next.dirty_rows.len() == prev.dirty_rows.len()
+    {
+        for (dst, &src) in next.dirty_rows.iter_mut().zip(&prev.dirty_rows) {
+            *dst |= src;
+        }
+    } else {
+        next.dirty_rows.fill(true);
+    }
+}

@@ -1,0 +1,175 @@
+//! Minimal M1 SSH transport contracts and local loopback byte source.
+//!
+//! Real `russh` network sessions, `known_hosts` verification, and `SessionPool` multiplexing
+//! are introduced in T2 / M2 per the progressive Milestone 1–4 roadmap.
+
+use std::thread::{self, JoinHandle};
+
+use app_kernel::{ChallengeId, HostId};
+use bytes::Bytes;
+use tokio::sync::{mpsc, oneshot};
+use vt_core::{PTY_OUTPUT_CHANNEL_CAPACITY, PtyOutbound, PtySignal};
+
+/// Unique key identifying a multiplexed SSH Transport Session.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct TransportKey {
+    pub host_id: HostId,
+    pub user: String,
+    pub host: String,
+    pub port: u16,
+    pub jump_chain: Vec<HostId>,
+}
+
+/// Observable lifecycle state of a Transport Session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TransportSessionState {
+    #[default]
+    Disconnected,
+    Connecting,
+    Connected,
+    Reconnecting {
+        attempt: u32,
+    },
+}
+
+/// Interactive handshake challenge bridged via `oneshot` from `ssh-core` to UI `Ingest`.
+#[derive(Debug)]
+pub struct AuthChallenge {
+    pub id: ChallengeId,
+    pub host_id: HostId,
+    pub kind: AuthChallengeKind,
+    pub reply: oneshot::Sender<AuthResponse>,
+}
+
+/// Supported interactive handshake challenge kinds (`docs/architecture.md` §4.4).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthChallengeKind {
+    HostKeyTofu { fingerprint: String },
+    HostKeyMismatch { expected: String, actual: String },
+    Passphrase { key_label: String },
+    KeyboardInteractive { prompt: String },
+    Totp,
+}
+
+/// User response to an `AuthChallenge`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AuthResponse {
+    Accept,
+    Reject,
+    Secret(String),
+}
+
+/// Local loopback byte producer driving a single Pane's VT Worker over the exact bounded
+/// `64 x 16 KiB` channel contract used by `ssh-core` in Milestone 1.
+pub struct LocalLoopbackPty {
+    thread: Option<JoinHandle<()>>,
+}
+
+impl LocalLoopbackPty {
+    /// Spawns a local loopback echo worker and returns `(handle, rx_pty_output, tx_pty_input)`.
+    pub fn spawn(
+        host_label: impl Into<String>,
+    ) -> (Self, mpsc::Receiver<Bytes>, mpsc::Sender<PtyOutbound>) {
+        let host_label = host_label.into();
+        let (tx_pty_output, rx_pty_output) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+        let (tx_pty_input, rx_pty_input) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+
+        let handle = thread::Builder::new()
+            .name("vard-local-loopback".to_owned())
+            .spawn(move || {
+                run_loopback(host_label, tx_pty_output, rx_pty_input);
+            })
+            .expect("failed to spawn local loopback thread");
+
+        (
+            Self {
+                thread: Some(handle),
+            },
+            rx_pty_output,
+            tx_pty_input,
+        )
+    }
+
+    pub fn join(mut self) {
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn run_loopback(
+    host_label: String,
+    tx_pty_output: mpsc::Sender<Bytes>,
+    mut rx_pty_input: mpsc::Receiver<PtyOutbound>,
+) {
+    let prompt = format!(
+        "\x1b]133;A\x07\x1b[38;2;121;192;255mvard@{host_label}\x1b[0m:\x1b[38;2;165;214;255m~/workspace\x1b[0m$ \x1b]133;B\x07"
+    );
+    let banner = format!(
+        "\x1b]2;~/workspace\x07\
+         \x1b]7;file://{host_label}/workspace\x07\
+         \x1b[1;38;2;88;166;255mVard Terminal\x1b[0m \x1b[38;2;139;148;158m(M1 local loopback · libghostty-vt 1.1.0)\x1b[0m\r\n\
+         \x1b[38;2;63;185;80m●\x1b[0m Connected to \x1b[1m{host_label}\x1b[0m · bounded channel 64x16KiB · Shift+PgUp/PgDn scrollback\r\n\
+         \r\n\
+         {prompt}"
+    );
+    if tx_pty_output.blocking_send(Bytes::from(banner)).is_err() {
+        return;
+    }
+
+    let mut line_buf = String::new();
+    while let Some(msg) = rx_pty_input.blocking_recv() {
+        match msg {
+            PtyOutbound::Bytes(bytes) => {
+                // Ignore terminal query replies echoed back (DA1/DSR/OSC replies start with ESC).
+                if bytes.starts_with(b"\x1b[?") || bytes.starts_with(b"\x1b]10;") {
+                    continue;
+                }
+                let mut out = Vec::new();
+                for &b in &bytes {
+                    match b {
+                        b'\r' | b'\n' => {
+                            let cmd = line_buf.trim().to_owned();
+                            line_buf.clear();
+                            out.extend_from_slice(b"\r\n");
+                            if !cmd.is_empty() {
+                                out.extend_from_slice(
+                                    format!("\x1b[38;2;139;148;158m[loopback]\x1b[0m {cmd}\r\n")
+                                        .as_bytes(),
+                                );
+                            }
+                            out.extend_from_slice(prompt.as_bytes());
+                        }
+                        0x03 => {
+                            line_buf.clear();
+                            out.extend_from_slice(b"^C\r\n");
+                            out.extend_from_slice(prompt.as_bytes());
+                        }
+                        0x7f | 0x08 => {
+                            if line_buf.pop().is_some() {
+                                out.extend_from_slice(b"\x08 \x08");
+                            }
+                        }
+                        0x20..=0x7e => {
+                            line_buf.push(b as char);
+                            out.push(b);
+                        }
+                        _ => {}
+                    }
+                }
+                if !out.is_empty() && tx_pty_output.blocking_send(Bytes::from(out)).is_err() {
+                    break;
+                }
+            }
+            PtyOutbound::Signal(PtySignal::Int) => {
+                line_buf.clear();
+                let mut out = b"^C\r\n".to_vec();
+                out.extend_from_slice(prompt.as_bytes());
+                if tx_pty_output.blocking_send(Bytes::from(out)).is_err() {
+                    break;
+                }
+            }
+            PtyOutbound::Resize { .. } | PtyOutbound::Signal(_) => {}
+        }
+    }
+}

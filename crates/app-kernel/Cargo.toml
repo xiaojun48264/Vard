@@ -1,0 +1,12 @@
+[package]
+name = "app-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+bytes.workspace = true
+vt-core.workspace = true
+
+[lints]
+workspace = true

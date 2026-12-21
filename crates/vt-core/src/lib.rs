@@ -1,0 +1,312 @@
+//! Terminal emulation core backed by prebuilt `libghostty-vt` C ABI.
+//!
+//! Enforces ADR-0001:
+//! - Each active Pane spawns an exclusive VT Worker OS thread that owns `!Send + !Sync`
+//!   `GhosttyTerminal` with zero `unsafe impl Send` / `unsafe impl Sync`.
+//! - Publishes thread-safe `RenderSnapshot` into a `FairMutex` slot with coalesced `AtomicBool`
+//!   waking so the Rune UI thread swaps snapshots in microseconds during `Ingest`.
+//! - Protocol-agnostic (`PtyOutbound` / `PtySignal`) with zero dependency on `russh`.
+
+mod ffi;
+mod keys;
+mod worker;
+
+pub use keys::{KeyEncoder, TerminalKey, TerminalModifiers};
+
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
+use std::thread::JoinHandle;
+
+use bytes::Bytes;
+use crossbeam_channel::{Receiver, Sender};
+use parking_lot::FairMutex;
+use tokio::sync::mpsc;
+
+/// Bounded output channel capacity between `ssh-core` and a Pane's VT Worker (`64 x 16 KiB`).
+pub const PTY_OUTPUT_CHANNEL_CAPACITY: usize = 64;
+/// Maximum byte chunk size per message on the bounded output channel.
+pub const PTY_OUTPUT_CHUNK_MAX_BYTES: usize = 16 * 1024;
+
+/// RGB color tuple used across terminal snapshots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
+
+impl Rgb {
+    pub const fn new(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+}
+
+/// Visual cursor style reported by `libghostty-vt`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CursorShape {
+    Bar,
+    #[default]
+    Block,
+    Underline,
+    HollowBlock,
+}
+
+/// Cursor state in viewport coordinates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CursorSnapshot {
+    pub col: u16,
+    pub row: u16,
+    pub visible: bool,
+    pub blinking: bool,
+    pub in_viewport: bool,
+    pub wide_tail: bool,
+    pub shape: CursorShape,
+}
+
+/// Underline decoration style for a cell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UnderlineStyle {
+    #[default]
+    None,
+    Single,
+    Double,
+    Curly,
+    Dotted,
+    Dashed,
+}
+
+/// Cell width classification.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CellWidth {
+    #[default]
+    Narrow,
+    Wide,
+    WideTail,
+    SpacerHead,
+}
+
+/// Visual style resolved for a terminal cell.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CellStyle {
+    pub fg: Rgb,
+    pub bg: Rgb,
+    pub bold: bool,
+    pub italic: bool,
+    pub faint: bool,
+    pub inverse: bool,
+    pub invisible: bool,
+    pub strikethrough: bool,
+    pub underline: UnderlineStyle,
+}
+
+/// Single rendered cell in a viewport row.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Cell {
+    pub text: String,
+    pub width: CellWidth,
+    pub style: CellStyle,
+}
+
+impl Cell {
+    /// Appends this cell's printable representation to `out`, skipping wide-character spacers.
+    pub fn push_plain_text(&self, out: &mut String) {
+        if matches!(self.width, CellWidth::WideTail | CellWidth::SpacerHead) {
+            return;
+        }
+        if self.text.is_empty() {
+            out.push(' ');
+        } else {
+            out.push_str(&self.text);
+        }
+    }
+}
+
+/// Single row of rendered cells in the viewport.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ViewportRow {
+    pub cells: Vec<Cell>,
+    pub wrapped: bool,
+}
+
+impl ViewportRow {
+    /// Returns the plain text of this row with trailing spaces trimmed.
+    pub fn plain_text(&self) -> String {
+        let mut out = String::with_capacity(self.cells.len());
+        for cell in &self.cells {
+            cell.push_plain_text(&mut out);
+        }
+        out.trim_end().to_owned()
+    }
+}
+
+/// Thread-safe snapshot of the visible terminal grid.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ViewportGrid {
+    pub rows: Vec<ViewportRow>,
+    pub cursor: CursorSnapshot,
+    pub default_fg: Rgb,
+    pub default_bg: Rgb,
+    pub cursor_color: Option<Rgb>,
+}
+
+impl ViewportGrid {
+    /// Returns the trimmed plain text of row `y`, if present.
+    pub fn row_text(&self, y: usize) -> Option<String> {
+        self.rows.get(y).map(ViewportRow::plain_text)
+    }
+
+    /// Returns all viewport rows joined by `\n`.
+    pub fn plain_text(&self) -> String {
+        self.rows
+            .iter()
+            .map(ViewportRow::plain_text)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+/// Thread-safe snapshot published by a Pane's VT Worker for microsecond UI swap during `Ingest`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RenderSnapshot {
+    pub cols: u16,
+    pub rows: u16,
+    pub viewport_offset: usize,
+    pub scrollback_len: usize,
+    /// Whether the terminal is currently on the Alternate Screen (`vim`/`htop`/`tmux`).
+    pub is_alt_screen: bool,
+    /// Current command line text (OSC 133 input zone preferred, fallback to cursor logical line).
+    pub current_command_line: Option<String>,
+    /// Dirty row mask aligned with `grid.rows`.
+    pub dirty_rows: Vec<bool>,
+    pub grid: ViewportGrid,
+}
+
+/// Grid coordinate for selection copy requests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GridPos {
+    pub col: u16,
+    pub row: u16,
+}
+
+/// Control messages sent from the UI thread to a Pane's VT Worker.
+#[derive(Debug)]
+pub enum VtControl {
+    Resize {
+        cols: u16,
+        rows: u16,
+        pixel_w: u16,
+        pixel_h: u16,
+    },
+    SetScrollOffset(usize),
+    CopySelection {
+        start: GridPos,
+        end: GridPos,
+        reply: Sender<String>,
+    },
+    SetVisible(bool),
+}
+
+/// Protocol-agnostic outbound traffic sent from UI or VT Worker toward `ssh-core`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PtyOutbound {
+    Bytes(Bytes),
+    Resize {
+        cols: u16,
+        rows: u16,
+        pixel_w: u16,
+        pixel_h: u16,
+    },
+    Signal(PtySignal),
+}
+
+/// Protocol-agnostic POSIX signal enum mapped to `russh::Sig` at the `ssh-core` boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PtySignal {
+    Int,
+    Term,
+    Kill,
+    Hup,
+    Quit,
+    Winch,
+}
+
+/// Semantic terminal events emitted from VT Worker to UI `Ingest`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VtEffectEvent {
+    CwdChanged(String),
+    TitleChanged(String),
+    Bell,
+    /// Plain output line emitted only when explicitly enabled (e.g. `auto-expect` in M4).
+    OutputLine(String),
+}
+
+/// Bridge held by the UI thread for one terminal Pane.
+#[derive(Debug)]
+pub struct TerminalBridge {
+    /// Read-only snapshot slot swapped in microseconds during `Ingest`.
+    pub snapshot: Arc<FairMutex<RenderSnapshot>>,
+    /// Coalescing dirty flag: multiple worker writes trigger only one UI wake.
+    pub dirty: Arc<AtomicBool>,
+    /// UI -> VT Worker control channel.
+    pub tx_vt_ctrl: Sender<VtControl>,
+    /// UI / VT Worker -> `ssh-core` outbound channel (UI must only use non-blocking `try_send`).
+    pub tx_pty_input: mpsc::Sender<PtyOutbound>,
+    /// VT Worker -> UI semantic event channel.
+    pub rx_vt_events: Receiver<VtEffectEvent>,
+}
+
+/// Initial geometry and palette configuration for a VT Worker.
+#[derive(Clone, Copy, Debug)]
+pub struct VtWorkerConfig {
+    pub cols: u16,
+    pub rows: u16,
+    pub cell_width_px: u32,
+    pub cell_height_px: u32,
+    pub default_fg: Rgb,
+    pub default_bg: Rgb,
+    pub visible: bool,
+}
+
+impl Default for VtWorkerConfig {
+    fn default() -> Self {
+        Self {
+            cols: 80,
+            rows: 24,
+            cell_width_px: 8,
+            cell_height_px: 16,
+            default_fg: Rgb::new(0xE6, 0xED, 0xF3),
+            default_bg: Rgb::new(0x0D, 0x11, 0x17),
+            visible: true,
+        }
+    }
+}
+
+/// Running VT Worker OS thread handle and its UI-side `TerminalBridge`.
+pub struct VtWorkerHandle {
+    pub bridge: TerminalBridge,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl VtWorkerHandle {
+    /// Drops the UI bridge channels and waits for the VT Worker thread to exit cleanly.
+    pub fn join(mut self) {
+        let thread = self.thread.take();
+        drop(self.bridge);
+        if let Some(handle) = thread {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Spawns a dedicated VT Worker OS thread for one Pane.
+pub fn spawn_vt_worker<W>(
+    config: VtWorkerConfig,
+    rx_pty_output: mpsc::Receiver<Bytes>,
+    tx_pty_input: mpsc::Sender<PtyOutbound>,
+    wake: W,
+) -> VtWorkerHandle
+where
+    W: Fn() + Send + 'static,
+{
+    worker::spawn(config, rx_pty_output, tx_pty_input, wake)
+}

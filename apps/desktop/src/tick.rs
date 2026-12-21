@@ -1,0 +1,250 @@
+//! Strict unidirectional 4-phase tick loop (`Ingest -> Derive -> React -> Persist`).
+//!
+//! Designed for deterministic unit testing via Fake `*Host` adapters without booting GPU or Tokio
+//! (`docs/architecture.md` §5, §8).
+
+use std::collections::VecDeque;
+
+use app_kernel::{
+    AppCommand, AppEvent, Environment, PaneId, PtySendResult, TerminalHost, WorkspaceHost,
+};
+use app_kit::EnvironmentTokens;
+use feature_terminal_surface::TerminalSurfaceState;
+use vt_core::{PtyOutbound, TerminalKey, TerminalModifiers, VtControl};
+
+/// Default persistence debounce window (`docs/architecture.md` §5 Phase 4).
+pub const PERSIST_DEBOUNCE_SECS: f64 = 0.5;
+
+/// Per-frame timing and appearance context passed into `run_tick`.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameCtx {
+    pub now_secs: f64,
+    pub dark: bool,
+}
+
+/// UI inputs buffered before `phase_react` runs.
+#[derive(Clone, Debug, PartialEq)]
+pub enum TickInput {
+    Key {
+        key: TerminalKey,
+        mods: TerminalModifiers,
+    },
+    ScrollLines(i32),
+    ViewportResized {
+        width_pt: f32,
+        height_pt: f32,
+    },
+    SetVisible(bool),
+    Command(AppCommand),
+}
+
+/// Tier-4 host seam required by the 4-phase tick loop and central `AppCommand` router.
+///
+/// Keeping `send_vt_control` and `try_send_pty` here (rather than on Tier-2 `TerminalHost`)
+/// guarantees features route all side-effecting PTY/VT traffic through `AppCommand`.
+pub trait TickHost: TerminalHost + WorkspaceHost {
+    fn send_vt_control(&mut self, pane_id: PaneId, ctrl: VtControl) -> bool;
+    fn try_send_pty(&mut self, pane_id: PaneId, outbound: PtyOutbound) -> PtySendResult;
+    fn pop_command(&mut self) -> Option<AppCommand>;
+    fn take_layout_dirty(&mut self) -> bool;
+    /// Schedules asynchronous background persistence (never performs sync I/O on the UI thread).
+    fn schedule_async_persist(&mut self);
+}
+
+/// Root desktop state aggregating `app-kernel` derived state and Tier-2 feature slices.
+#[derive(Debug)]
+pub struct AppState {
+    pub terminal: TerminalSurfaceState,
+    pub active_tokens: EnvironmentTokens,
+    pending_inputs: VecDeque<TickInput>,
+    layout_dirty_since: Option<f64>,
+}
+
+impl AppState {
+    pub fn new(pane_id: PaneId) -> Self {
+        Self {
+            terminal: TerminalSurfaceState::new(pane_id),
+            active_tokens: EnvironmentTokens::for_environment(Environment::Dev, true),
+            pending_inputs: VecDeque::new(),
+            layout_dirty_since: None,
+        }
+    }
+
+    pub fn push_input(&mut self, input: TickInput) {
+        self.pending_inputs.push_back(input);
+    }
+}
+
+/// Executes one complete unidirectional 4-phase tick and returns `true` if any visible state changed.
+pub fn run_tick(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameCtx) -> bool {
+    let mut changed = false;
+    changed |= phase_ingest(state, host);
+    changed |= phase_derive(state, host, frame);
+    changed |= phase_react(state, host);
+    phase_persist(state, host, frame);
+    changed
+}
+
+/// Phase 1 (`Ingest`): non-blocking drain of cross-thread facts and dirty-gated snapshot swap.
+pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost) -> bool {
+    state.terminal.ingest(host)
+}
+
+/// Phase 2 (`Derive`): pure computation of UI projections and focused-Pane environment tokens.
+pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameCtx) -> bool {
+    let focused_environment = host
+        .focused_pane()
+        .and_then(|id| host.pane_summary(id))
+        .map(|s| s.environment)
+        .unwrap_or(Environment::Dev);
+
+    if state.active_tokens.environment != focused_environment
+        || state.active_tokens.dark != frame.dark
+    {
+        state.active_tokens = EnvironmentTokens::for_environment(focused_environment, frame.dark);
+        true
+    } else {
+        false
+    }
+}
+
+/// Phase 3 (`React`): process inputs, emit `VtControl` / non-blocking `try_send` PTY traffic,
+/// and route queued `AppCommand`s deterministically.
+pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost) -> bool {
+    let mut changed = false;
+
+    while let Some(input) = state.pending_inputs.pop_front() {
+        match input {
+            TickInput::Key { key, mods } => {
+                changed |= state.terminal.react_key(&key, mods, host);
+            }
+            TickInput::ScrollLines(delta) => {
+                changed |= state.terminal.react_scroll_lines(delta, host);
+            }
+            TickInput::ViewportResized {
+                width_pt,
+                height_pt,
+            } => {
+                changed |= state.terminal.react_viewport_resize(width_pt, height_pt, host);
+            }
+            TickInput::SetVisible(visible) => {
+                changed |= state.terminal.react_set_visible(visible, host);
+            }
+            TickInput::Command(cmd) => {
+                host.push_command(cmd);
+                changed = true;
+            }
+        }
+    }
+
+    while let Some(cmd) = host.pop_command() {
+        changed |= route_command(state, host, cmd);
+    }
+
+    changed
+}
+
+fn send_pty_nonblocking(
+    state: &mut AppState,
+    host: &mut dyn TickHost,
+    pane_id: PaneId,
+    outbound: PtyOutbound,
+) {
+    if host.try_send_pty(pane_id, outbound) == PtySendResult::Full {
+        state.terminal.record_backpressure_drop();
+        host.emit_event(AppEvent::PtyBackpressure { pane_id });
+    }
+}
+
+fn route_command(state: &mut AppState, host: &mut dyn TickHost, cmd: AppCommand) -> bool {
+    match cmd {
+        AppCommand::FocusPane(pane_id) => {
+            host.set_focused_pane(pane_id);
+            state
+                .terminal
+                .set_focused(state.terminal.pane_id() == pane_id);
+            true
+        }
+        AppCommand::ResizePane {
+            pane_id,
+            cols,
+            rows,
+            pixel_w,
+            pixel_h,
+        } => {
+            let _ = host.send_vt_control(
+                pane_id,
+                VtControl::Resize {
+                    cols,
+                    rows,
+                    pixel_w,
+                    pixel_h,
+                },
+            );
+            send_pty_nonblocking(
+                state,
+                host,
+                pane_id,
+                PtyOutbound::Resize {
+                    cols,
+                    rows,
+                    pixel_w,
+                    pixel_h,
+                },
+            );
+            host.mark_layout_dirty();
+            true
+        }
+        AppCommand::ScrollPane {
+            pane_id,
+            offset_from_bottom,
+        } => {
+            let _ = host.send_vt_control(pane_id, VtControl::SetScrollOffset(offset_from_bottom));
+            true
+        }
+        AppCommand::SetPaneVisibility { pane_id, visible } => {
+            let _ = host.send_vt_control(pane_id, VtControl::SetVisible(visible));
+            true
+        }
+        AppCommand::SendPtyBytes { pane_id, bytes } => {
+            send_pty_nonblocking(state, host, pane_id, PtyOutbound::Bytes(bytes));
+            true
+        }
+        AppCommand::SendPtySignal { pane_id, signal } => {
+            send_pty_nonblocking(state, host, pane_id, PtyOutbound::Signal(signal));
+            true
+        }
+        AppCommand::UpdatePaneTitle { pane_id, title } => {
+            host.update_pane_title(pane_id, title.clone());
+            host.emit_event(AppEvent::PaneTitleChanged { pane_id, title });
+            true
+        }
+        AppCommand::UpdatePaneCwd { pane_id, cwd } => {
+            host.update_pane_cwd(pane_id, cwd.clone());
+            host.emit_event(AppEvent::PaneCwdChanged { pane_id, cwd });
+            true
+        }
+        AppCommand::RingBell { pane_id } => {
+            if state.terminal.pane_id() == pane_id {
+                state.terminal.record_bell();
+            }
+            host.emit_event(AppEvent::PaneBell { pane_id });
+            true
+        }
+    }
+}
+
+/// Phase 4 (`Persist`): debounces dirty layout/config flags by 500ms after the *last* dirty signal
+/// and dispatches async persist off the UI thread.
+pub fn phase_persist(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameCtx) {
+    if host.take_layout_dirty() {
+        state.layout_dirty_since = Some(frame.now_secs);
+    }
+
+    if let Some(since) = state.layout_dirty_since
+        && (frame.now_secs - since) >= PERSIST_DEBOUNCE_SECS
+    {
+        state.layout_dirty_since = None;
+        host.schedule_async_persist();
+    }
+}
