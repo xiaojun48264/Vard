@@ -4,6 +4,7 @@
 pub mod error;
 pub mod fido2;
 pub mod known_hosts;
+pub mod metrics;
 pub mod pool;
 pub mod session;
 pub mod totp;
@@ -12,6 +13,12 @@ pub use error::SshError;
 pub use fido2::{
     Fido2Assertion, Fido2AuthConfig, Fido2Authenticator, Fido2Pin, Fido2SignRequest,
     SSH_SK_USER_PRESENCE_REQD, SSH_SK_USER_VERIFICATION_REQD, SoftwareSkEd25519Authenticator,
+};
+pub use metrics::{
+    CpuTimes, DEFAULT_METRICS_POLL_INTERVAL, DEFAULT_METRICS_SAMPLE_TIMEOUT,
+    MAX_METRICS_EXEC_BYTES, MAX_PROCESS_ROWS, METRICS_EXEC_COMMAND,
+    METRICS_SAMPLE_CHANNEL_CAPACITY, MetricsCollector, MetricsPollerConfig, MetricsPollerHandle,
+    parse_metrics_output, spawn_metrics_poller,
 };
 pub use pool::{
     MultiplexedPtyChannel, MultiplexedPtyHandle, PendingPooledPty, PooledTransportHandle,

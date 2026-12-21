@@ -6,11 +6,12 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use app_kernel::{
-    AppCommand, AppEvent, Environment, PaneId, PersistTarget, PtySendResult, RedactedString, TabId,
-    TerminalHost, VaultHost, VaultLockState, VaultStatusProjection, VaultUnlockMode, WorkspaceHost,
-    WorkspaceLayout, WorkspaceVisibilityDiff,
+    AppCommand, AppEvent, Environment, MetricsHost, PaneId, PersistTarget, PtySendResult,
+    RedactedString, TabId, TerminalHost, VaultHost, VaultLockState, VaultStatusProjection,
+    VaultUnlockMode, WorkspaceHost, WorkspaceLayout, WorkspaceVisibilityDiff,
 };
 use app_kit::EnvironmentTokens;
+use feature_metrics_bar::MetricsBarState;
 use feature_terminal_surface::{HoverLinkAction, TerminalSurfaceState};
 use rune_kit::shell::TabDragState;
 use ssh_core::{AuthChallenge, SshEvent, TransportSessionState};
@@ -168,7 +169,7 @@ pub enum TickInput {
 ///
 /// Keeping `send_vt_control` and `try_send_pty` here (rather than on Tier-2 `TerminalHost`)
 /// guarantees features route all side-effecting PTY/VT traffic through `AppCommand`.
-pub trait TickHost: TerminalHost + WorkspaceHost + VaultHost {
+pub trait TickHost: TerminalHost + WorkspaceHost + VaultHost + MetricsHost {
     fn send_vt_control(&mut self, pane_id: PaneId, ctrl: VtControl) -> bool;
     fn try_send_pty(&mut self, pane_id: PaneId, outbound: PtyOutbound) -> PtySendResult;
     fn request_copy_selection(&mut self, pane_id: PaneId, start: GridPos, end: GridPos) -> bool;
@@ -214,6 +215,9 @@ pub trait TickHost: TerminalHost + WorkspaceHost + VaultHost {
     fn handle_vault_command(&mut self, _cmd: AppCommand, _now_secs: f64) -> bool {
         false
     }
+
+    /// Synchronizes background lightweight metrics collection with `(enabled, target_pane)`.
+    fn sync_metrics_collection(&mut self, _enabled: bool, _target_pane: Option<PaneId>) {}
 }
 
 /// Root desktop state aggregating `app-kernel` derived state and Tier-2 feature slices across
@@ -229,6 +233,7 @@ pub struct AppState {
     pub last_transport_error: Option<String>,
     pub vault_status: VaultStatusProjection,
     pub vault_password_input: RedactedString,
+    pub metrics_bar: MetricsBarState,
     active_tab_id: TabId,
     focused_pane_id: Option<PaneId>,
     pending_inputs: VecDeque<TickInput>,
@@ -280,6 +285,7 @@ impl AppState {
                 last_error: None,
             },
             vault_password_input: RedactedString::default(),
+            metrics_bar: MetricsBarState::new(),
             active_tab_id: layout.active_tab_id,
             focused_pane_id: layout.focused_pane_id,
             pending_inputs: VecDeque::new(),
@@ -403,6 +409,8 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         state.vault_status = latest_vault;
         changed = true;
     }
+
+    changed |= state.metrics_bar.ingest(host);
     changed
 }
 
@@ -431,6 +439,16 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         || state.active_tokens.dark != frame.dark
     {
         state.active_tokens = EnvironmentTokens::for_environment(focused_environment, frame.dark);
+        changed = true;
+    }
+
+    if state.metrics_bar.sync_target(host) {
+        let target_pane = if state.metrics_bar.is_enabled() {
+            state.metrics_bar.target().map(|t| t.pane_id)
+        } else {
+            None
+        };
+        host.sync_metrics_collection(state.metrics_bar.is_enabled(), target_pane);
         changed = true;
     }
 
@@ -1242,6 +1260,17 @@ fn route_command(
             let handled = host.handle_vault_command(cmd, now_secs);
             state.vault_status = host.vault_status();
             handled
+        }
+        AppCommand::SetMetricsEnabled(enabled) => {
+            let _ = state.metrics_bar.set_enabled(enabled);
+            let target_pane = if enabled {
+                state.metrics_bar.target().map(|t| t.pane_id)
+            } else {
+                None
+            };
+            host.sync_metrics_collection(enabled, target_pane);
+            host.emit_metrics_event(AppEvent::MetricsEnabledChanged { enabled });
+            true
         }
     }
 }

@@ -8,6 +8,7 @@
 
 pub mod auth_dialog;
 pub mod host;
+pub mod metrics_runtime;
 pub mod session_bridge;
 pub mod ssh_launch;
 pub mod tick;
@@ -222,7 +223,10 @@ impl DesktopApp {
                 | AppEvent::VaultKeyringUnavailable { .. }
                 | AppEvent::VaultPersisted
                 | AppEvent::VardSshConfigPersisted { .. }
-                | AppEvent::PersistFailed { .. } => {}
+                | AppEvent::PersistFailed { .. }
+                | AppEvent::MetricsEnabledChanged { .. }
+                | AppEvent::MetricsSampleIngested { .. }
+                | AppEvent::MetricsTargetChanged { .. } => {}
             }
         }
     }
@@ -657,13 +661,27 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         base = base.child(banner);
     }
 
-    let base = base.child(
-        el().key("vard-workspace-body")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .child(shell_main),
+    let metrics_panel = feature_metrics_bar::build_metrics_panel(
+        app,
+        |a: &DesktopApp| &a.app_state.metrics_bar,
+        |a: &mut DesktopApp| &mut a.app_state.metrics_bar,
+        tokens,
+        TxHandler::new(|app: &mut DesktopApp, tx: &mut Tx| {
+            let next = !app.app_state.metrics_bar.is_enabled();
+            tx.instant();
+            app.dispatch_input(TickInput::Command(AppCommand::SetMetricsEnabled(next)), tx);
+        }),
     );
+
+    let base = base
+        .child(
+            el().key("vard-workspace-body")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(shell_main),
+        )
+        .child(metrics_panel);
 
     if !app.app_state.auth_dialog.is_open()
         && let Some(focused_pane_id) = app.app_state.focused_pane_id()
