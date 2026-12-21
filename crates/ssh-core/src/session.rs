@@ -24,11 +24,14 @@ use tokio::task::JoinHandle;
 use vt_core::{PTY_OUTPUT_CHANNEL_CAPACITY, PTY_OUTPUT_CHUNK_MAX_BYTES, PtyOutbound, PtySignal};
 
 use crate::error::SshError;
+use crate::fido2::{Fido2AuthConfig, authenticate_fido2};
 use crate::known_hosts::{
     KnownHostStatus, append_known_host, check_known_host, default_known_hosts_path,
     replace_known_host,
 };
-use crate::{AuthChallenge, AuthChallengeKind, AuthResponse, TransportSessionState};
+use crate::pool::PtyChannelConfig;
+use crate::totp::TotpAuthMode;
+use crate::{AuthChallenge, AuthChallengeKind, AuthResponse, TransportKey, TransportSessionState};
 
 /// Default SSH2 channel receive window (256 KiB): small enough to propagate `WINDOW_ADJUST`
 /// backpressure rapidly when a Pane's bounded `64 x 16 KiB` queue fills, while maintaining high
@@ -64,7 +67,7 @@ pub enum AgentConnector {
     Tcp(SocketAddr),
 }
 
-/// Supported authentication methods for Milestone 1 SSH connections.
+/// Supported authentication methods for SSH connections.
 #[derive(Clone, PartialEq, Eq)]
 pub enum SshAuthMethod {
     Password(String),
@@ -79,6 +82,8 @@ pub enum SshAuthMethod {
     },
     Agent(AgentConnector),
     KeyboardInteractive,
+    Totp(TotpAuthMode),
+    Fido2(Fido2AuthConfig),
 }
 
 impl fmt::Debug for SshAuthMethod {
@@ -102,11 +107,71 @@ impl fmt::Debug for SshAuthMethod {
                 .finish(),
             Self::Agent(connector) => f.debug_tuple("Agent").field(connector).finish(),
             Self::KeyboardInteractive => f.write_str("KeyboardInteractive"),
+            Self::Totp(mode) => f.debug_tuple("Totp").field(mode).finish(),
+            Self::Fido2(cfg) => f.debug_tuple("Fido2").field(cfg).finish(),
         }
     }
 }
 
-/// Configuration for establishing a single-connection SSH2 PTY session.
+/// Configuration for one intermediate bastion **Host** in a `ProxyJump` **Jump Chain**.
+#[derive(Clone)]
+pub struct JumpHopConfig {
+    pub host_id: HostId,
+    pub host: String,
+    pub port: u16,
+    pub user: String,
+    pub auth: SshAuthMethod,
+    /// Optional second-factor TOTP when this bastion returns `partial_success`.
+    pub second_factor: Option<TotpAuthMode>,
+    /// Override for `~/.ssh/known_hosts` (falls back to destination `known_hosts_path`, then
+    /// `~/.ssh/known_hosts`).
+    pub known_hosts_path: Option<PathBuf>,
+    pub window_size: u32,
+    pub channel_buffer_size: usize,
+    pub keepalive_interval: Option<Duration>,
+}
+
+impl JumpHopConfig {
+    pub fn new(
+        host_id: HostId,
+        host: impl Into<String>,
+        port: u16,
+        user: impl Into<String>,
+        auth: SshAuthMethod,
+    ) -> Self {
+        Self {
+            host_id,
+            host: host.into(),
+            port,
+            user: user.into(),
+            auth,
+            second_factor: None,
+            known_hosts_path: None,
+            window_size: DEFAULT_SSH_WINDOW_SIZE,
+            channel_buffer_size: DEFAULT_SSH_CHANNEL_BUFFER_SIZE,
+            keepalive_interval: Some(Duration::from_secs(30)),
+        }
+    }
+}
+
+impl fmt::Debug for JumpHopConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("JumpHopConfig")
+            .field("host_id", &self.host_id)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("auth", &self.auth)
+            .field("second_factor", &self.second_factor)
+            .field("known_hosts_path", &self.known_hosts_path)
+            .field("window_size", &self.window_size)
+            .field("channel_buffer_size", &self.channel_buffer_size)
+            .field("keepalive_interval", &self.keepalive_interval)
+            .finish()
+    }
+}
+
+/// Configuration for establishing an SSH2 Transport Session (direct or via a `ProxyJump` **Jump Chain**).
 #[derive(Clone)]
 pub struct SshConnectConfig {
     pub host_id: HostId,
@@ -114,6 +179,10 @@ pub struct SshConnectConfig {
     pub port: u16,
     pub user: String,
     pub auth: SshAuthMethod,
+    /// Ordered intermediate bastion **Hosts** traversed to reach this destination **Host**.
+    pub jump_chain: Vec<JumpHopConfig>,
+    /// Optional second-factor TOTP when primary auth completes with `partial_success`.
+    pub second_factor: Option<TotpAuthMode>,
     /// Override for `~/.ssh/known_hosts` (defaults to `~/.ssh/known_hosts` when `None`).
     pub known_hosts_path: Option<PathBuf>,
     pub term: String,
@@ -134,6 +203,8 @@ impl fmt::Debug for SshConnectConfig {
             .field("port", &self.port)
             .field("user", &self.user)
             .field("auth", &self.auth)
+            .field("jump_chain", &self.jump_chain)
+            .field("second_factor", &self.second_factor)
             .field("known_hosts_path", &self.known_hosts_path)
             .field("term", &self.term)
             .field("initial_cols", &self.initial_cols)
@@ -161,6 +232,8 @@ impl SshConnectConfig {
             port,
             user: user.into(),
             auth,
+            jump_chain: Vec::new(),
+            second_factor: None,
             known_hosts_path: None,
             term: "xterm-256color".to_owned(),
             initial_cols: 80,
@@ -170,6 +243,17 @@ impl SshConnectConfig {
             window_size: DEFAULT_SSH_WINDOW_SIZE,
             channel_buffer_size: DEFAULT_SSH_CHANNEL_BUFFER_SIZE,
             keepalive_interval: Some(Duration::from_secs(30)),
+        }
+    }
+
+    /// Computes the canonical `TransportKey` indexing this endpoint and **Jump Chain** in `SessionPool`.
+    pub fn transport_key(&self) -> TransportKey {
+        TransportKey {
+            host_id: self.host_id,
+            user: self.user.clone(),
+            host: self.host.clone(),
+            port: self.port,
+            jump_chain: self.jump_chain.iter().map(|hop| hop.host_id).collect(),
         }
     }
 }
@@ -191,7 +275,7 @@ pub enum SshEvent {
     },
 }
 
-struct AbortOnDrop(JoinHandle<()>);
+pub(crate) struct AbortOnDrop(pub(crate) JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
@@ -275,7 +359,7 @@ where
     }
 }
 
-async fn emit_event(
+pub(crate) async fn emit_event(
     tx_events: &mpsc::Sender<SshEvent>,
     wake: &Arc<dyn Fn() + Send + Sync>,
     event: SshEvent,
@@ -284,7 +368,133 @@ async fn emit_event(
     wake();
 }
 
-async fn request_challenge(
+pub(crate) fn build_russh_client_config(
+    window_size: u32,
+    channel_buffer_size: usize,
+    keepalive_interval: Option<Duration>,
+) -> Arc<client::Config> {
+    Arc::new(client::Config {
+        window_size,
+        maximum_packet_size: PTY_OUTPUT_CHUNK_MAX_BYTES as u32,
+        channel_buffer_size: channel_buffer_size.max(1),
+        keepalive_interval,
+        nodelay: true,
+        ..Default::default()
+    })
+}
+
+pub(crate) fn resolve_known_hosts_path(
+    override_path: Option<&PathBuf>,
+) -> Result<PathBuf, SshError> {
+    match override_path {
+        Some(path) => Ok(path.clone()),
+        None => default_known_hosts_path().ok_or(SshError::NoKnownHostsPath),
+    }
+}
+
+/// Validates that `jump_chain` contains no duplicate hops and never cycles back to `dest_host_id`.
+pub(crate) fn validate_jump_chain(
+    dest_host_id: HostId,
+    jump_chain: &[JumpHopConfig],
+) -> Result<(), SshError> {
+    let mut seen = std::collections::HashSet::with_capacity(jump_chain.len() + 1);
+    seen.insert(dest_host_id);
+    for hop in jump_chain {
+        if !seen.insert(hop.host_id) {
+            return Err(SshError::InvalidJumpChain(format!(
+                "cycle or duplicate bastion HostId({}) detected in Jump Chain",
+                hop.host_id.0
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Opens a PTY + shell on `channel` and runs the bounded `64 x 16 KiB` reader + abort-on-drop
+/// writer loop until the channel closes or the local VT receiver is dropped.
+///
+/// Never disconnects the underlying `Transport Session`, so callers can safely multiplex multiple
+/// PTY **Channels** over one pooled `russh::client::Handle`.
+pub(crate) async fn run_pty_channel_io(
+    channel: russh::Channel<client::Msg>,
+    pty: &PtyChannelConfig,
+    tx_pty_output: mpsc::Sender<Bytes>,
+    mut rx_pty_input: mpsc::Receiver<PtyOutbound>,
+) -> Result<Option<u32>, SshError> {
+    let (mut read_half, write_half) = channel.split();
+
+    write_half
+        .request_pty(
+            true,
+            &pty.term,
+            u32::from(pty.cols.max(1)),
+            u32::from(pty.rows.max(1)),
+            u32::from(pty.pixel_w),
+            u32::from(pty.pixel_h),
+            &[],
+        )
+        .await?;
+    write_half.request_shell(true).await?;
+
+    let writer_guard = AbortOnDrop(tokio::spawn(async move {
+        while let Some(outbound) = rx_pty_input.recv().await {
+            let res = match outbound {
+                PtyOutbound::Bytes(bytes) => write_half.data_bytes(bytes).await,
+                PtyOutbound::Resize {
+                    cols,
+                    rows,
+                    pixel_w,
+                    pixel_h,
+                } => {
+                    write_half
+                        .window_change(
+                            u32::from(cols.max(1)),
+                            u32::from(rows.max(1)),
+                            u32::from(pixel_w),
+                            u32::from(pixel_h),
+                        )
+                        .await
+                }
+                PtyOutbound::Signal(sig) => write_half.signal(map_pty_signal(sig)).await,
+            };
+            if res.is_err() {
+                break;
+            }
+        }
+        let _ = write_half.eof().await;
+        let _ = write_half.close().await;
+    }));
+
+    // Bounded reader loop (Red Line #3):
+    // Splits any incoming payload into <= 16 KiB chunks and awaits `tx_pty_output.send(chunk)`.
+    // When the 64-slot channel fills, this loop suspends before calling `read_half.wait()` again,
+    // filling russh's bounded `channel_buffer_size` and halting SSH2 `WINDOW_ADJUST` updates.
+    let mut exit_status = None;
+    while let Some(msg) = read_half.wait().await {
+        match msg {
+            ChannelMsg::Data { mut data } | ChannelMsg::ExtendedData { mut data, .. } => {
+                while !data.is_empty() {
+                    let chunk_len = data.len().min(PTY_OUTPUT_CHUNK_MAX_BYTES);
+                    let chunk = data.split_to(chunk_len);
+                    if tx_pty_output.send(chunk).await.is_err() {
+                        drop(writer_guard);
+                        return Ok(exit_status);
+                    }
+                }
+            }
+            ChannelMsg::ExitStatus { exit_status: code } => {
+                exit_status = Some(code);
+            }
+            ChannelMsg::Eof | ChannelMsg::Close => break,
+            _ => {}
+        }
+    }
+
+    drop(writer_guard);
+    Ok(exit_status)
+}
+
+pub(crate) async fn request_challenge(
     host_id: HostId,
     kind: AuthChallengeKind,
     tx_challenges: &mpsc::Sender<AuthChallenge>,
@@ -305,13 +515,13 @@ async fn request_challenge(
     reply_rx.await.map_err(|_| SshError::HandshakeCancelled)
 }
 
-struct VardClientHandler {
-    host_id: HostId,
-    host: String,
-    port: u16,
-    known_hosts_path: PathBuf,
-    tx_challenges: mpsc::Sender<AuthChallenge>,
-    wake: Arc<dyn Fn() + Send + Sync>,
+pub(crate) struct VardClientHandler {
+    pub(crate) host_id: HostId,
+    pub(crate) host: String,
+    pub(crate) port: u16,
+    pub(crate) known_hosts_path: PathBuf,
+    pub(crate) tx_challenges: mpsc::Sender<AuthChallenge>,
+    pub(crate) wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl client::Handler for VardClientHandler {
@@ -455,25 +665,73 @@ async fn run_ssh_session(
 async fn run_ssh_session_inner(
     config: &SshConnectConfig,
     tx_pty_output: mpsc::Sender<Bytes>,
-    mut rx_pty_input: mpsc::Receiver<PtyOutbound>,
+    rx_pty_input: mpsc::Receiver<PtyOutbound>,
     tx_challenges: &mpsc::Sender<AuthChallenge>,
     tx_events: &mpsc::Sender<SshEvent>,
     wake: &Arc<dyn Fn() + Send + Sync>,
 ) -> Result<(), SshError> {
-    let known_hosts_path = match &config.known_hosts_path {
-        Some(path) => path.clone(),
-        None => default_known_hosts_path().ok_or(SshError::NoKnownHostsPath)?,
-    };
+    validate_jump_chain(config.host_id, &config.jump_chain)?;
 
-    let russh_cfg = Arc::new(client::Config {
-        window_size: config.window_size,
-        maximum_packet_size: PTY_OUTPUT_CHUNK_MAX_BYTES as u32,
-        channel_buffer_size: config.channel_buffer_size.max(1),
-        keepalive_interval: config.keepalive_interval,
-        nodelay: true,
-        ..Default::default()
-    });
+    // Establish any intermediate bastion hops in order (each verified against `known_hosts` and
+    // authenticated via `AuthChallenge`), keeping their handles alive while nested streams run.
+    let mut hop_handles: Vec<client::Handle<VardClientHandler>> =
+        Vec::with_capacity(config.jump_chain.len());
 
+    for hop in &config.jump_chain {
+        let hop_kh = resolve_known_hosts_path(
+            hop.known_hosts_path
+                .as_ref()
+                .or(config.known_hosts_path.as_ref()),
+        )?;
+        let hop_russh_cfg = build_russh_client_config(
+            hop.window_size,
+            hop.channel_buffer_size,
+            hop.keepalive_interval,
+        );
+        let hop_handler = VardClientHandler {
+            host_id: hop.host_id,
+            host: hop.host.clone(),
+            port: hop.port,
+            known_hosts_path: hop_kh,
+            tx_challenges: tx_challenges.clone(),
+            wake: Arc::clone(wake),
+        };
+
+        let mut hop_handle = if let Some(prev) = hop_handles.last() {
+            let tunnel = prev
+                .channel_open_direct_tcpip(&hop.host, u32::from(hop.port), "127.0.0.1", 0)
+                .await?;
+            client::connect_stream(hop_russh_cfg, tunnel.into_stream(), hop_handler).await?
+        } else {
+            client::connect(hop_russh_cfg, (hop.host.as_str(), hop.port), hop_handler).await?
+        };
+
+        if let Err(err) = authenticate_credentials(
+            &mut hop_handle,
+            hop.host_id,
+            &hop.user,
+            &hop.auth,
+            hop.second_factor.as_ref(),
+            tx_challenges,
+            wake,
+        )
+        .await
+        {
+            let _ = hop_handle
+                .disconnect(Disconnect::AuthCancelledByUser, "", "en")
+                .await;
+            disconnect_chain_handles(hop_handles).await;
+            return Err(err);
+        }
+        hop_handles.push(hop_handle);
+    }
+
+    let known_hosts_path = resolve_known_hosts_path(config.known_hosts_path.as_ref())?;
+    let russh_cfg = build_russh_client_config(
+        config.window_size,
+        config.channel_buffer_size,
+        config.keepalive_interval,
+    );
     let handler = VardClientHandler {
         host_id: config.host_id,
         host: config.host.clone(),
@@ -483,32 +741,34 @@ async fn run_ssh_session_inner(
         wake: Arc::clone(wake),
     };
 
-    let mut handle =
-        client::connect(russh_cfg, (config.host.as_str(), config.port), handler).await?;
+    let mut handle = match if let Some(last_hop) = hop_handles.last() {
+        let tunnel = last_hop
+            .channel_open_direct_tcpip(&config.host, u32::from(config.port), "127.0.0.1", 0)
+            .await;
+        match tunnel {
+            Ok(ch) => client::connect_stream(russh_cfg, ch.into_stream(), handler).await,
+            Err(err) => Err(SshError::Protocol(err)),
+        }
+    } else {
+        client::connect(russh_cfg, (config.host.as_str(), config.port), handler).await
+    } {
+        Ok(h) => h,
+        Err(err) => {
+            disconnect_chain_handles(hop_handles).await;
+            return Err(err);
+        }
+    };
 
     let auth_res = authenticate(&mut handle, config, tx_challenges, wake).await;
     if let Err(err) = auth_res {
         let _ = handle
             .disconnect(Disconnect::AuthCancelledByUser, "", "en")
             .await;
+        disconnect_chain_handles(hop_handles).await;
         return Err(err);
     }
 
     let channel = handle.channel_open_session().await?;
-    let (mut read_half, write_half) = channel.split();
-
-    write_half
-        .request_pty(
-            true,
-            &config.term,
-            u32::from(config.initial_cols.max(1)),
-            u32::from(config.initial_rows.max(1)),
-            u32::from(config.initial_pixel_w),
-            u32::from(config.initial_pixel_h),
-            &[],
-        )
-        .await?;
-    write_half.request_shell(true).await?;
 
     emit_event(
         tx_events,
@@ -520,66 +780,14 @@ async fn run_ssh_session_inner(
     )
     .await;
 
-    let writer_guard = AbortOnDrop(tokio::spawn(async move {
-        while let Some(outbound) = rx_pty_input.recv().await {
-            let res = match outbound {
-                PtyOutbound::Bytes(bytes) => write_half.data_bytes(bytes).await,
-                PtyOutbound::Resize {
-                    cols,
-                    rows,
-                    pixel_w,
-                    pixel_h,
-                } => {
-                    write_half
-                        .window_change(
-                            u32::from(cols.max(1)),
-                            u32::from(rows.max(1)),
-                            u32::from(pixel_w),
-                            u32::from(pixel_h),
-                        )
-                        .await
-                }
-                PtyOutbound::Signal(sig) => write_half.signal(map_pty_signal(sig)).await,
-            };
-            if res.is_err() {
-                break;
-            }
-        }
-        let _ = write_half.eof().await;
-    }));
+    let pty = PtyChannelConfig::from_connect_config(config);
+    let exit_status = run_pty_channel_io(channel, &pty, tx_pty_output, rx_pty_input).await?;
 
-    // Bounded reader loop (Red Line #3):
-    // Splits any incoming payload into <= 16 KiB chunks and awaits `tx_pty_output.send(chunk)`.
-    // When the 64-slot channel fills, this loop suspends before calling `read_half.wait()` again,
-    // filling russh's bounded `channel_buffer_size` and halting SSH2 `WINDOW_ADJUST` updates.
-    let mut exit_status = None;
-    while let Some(msg) = read_half.wait().await {
-        match msg {
-            ChannelMsg::Data { mut data } | ChannelMsg::ExtendedData { mut data, .. } => {
-                while !data.is_empty() {
-                    let chunk_len = data.len().min(PTY_OUTPUT_CHUNK_MAX_BYTES);
-                    let chunk = data.split_to(chunk_len);
-                    if tx_pty_output.send(chunk).await.is_err() {
-                        drop(writer_guard);
-                        let _ = handle
-                            .disconnect(Disconnect::ByApplication, "pane closed", "en")
-                            .await;
-                        return Ok(());
-                    }
-                }
-            }
-            ChannelMsg::ExitStatus { exit_status: code } => {
-                exit_status = Some(code);
-            }
-            ChannelMsg::Eof | ChannelMsg::Close => break,
-            _ => {}
-        }
-    }
-
-    drop(writer_guard);
     let _ = handle
         .disconnect(Disconnect::ByApplication, "session ended", "en")
         .await;
+    disconnect_chain_handles(hop_handles).await;
+
     emit_event(
         tx_events,
         wake,
@@ -593,22 +801,45 @@ async fn run_ssh_session_inner(
     Ok(())
 }
 
+async fn disconnect_chain_handles(handles: Vec<client::Handle<VardClientHandler>>) {
+    for h in handles.into_iter().rev() {
+        let _ = h
+            .disconnect(Disconnect::ByApplication, "jump chain closed", "en")
+            .await;
+    }
+}
+
 async fn authenticate(
     handle: &mut client::Handle<VardClientHandler>,
     config: &SshConnectConfig,
     tx_challenges: &mpsc::Sender<AuthChallenge>,
     wake: &Arc<dyn Fn() + Send + Sync>,
 ) -> Result<(), SshError> {
-    match &config.auth {
+    authenticate_credentials(
+        handle,
+        config.host_id,
+        &config.user,
+        &config.auth,
+        config.second_factor.as_ref(),
+        tx_challenges,
+        wake,
+    )
+    .await
+}
+
+pub(crate) async fn authenticate_credentials(
+    handle: &mut client::Handle<VardClientHandler>,
+    host_id: HostId,
+    user: &str,
+    auth: &SshAuthMethod,
+    second_factor: Option<&TotpAuthMode>,
+    tx_challenges: &mpsc::Sender<AuthChallenge>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+) -> Result<(), SshError> {
+    let primary_outcome = match auth {
         SshAuthMethod::Password(password) => {
-            let res = handle.authenticate_password(&config.user, password).await?;
-            if res.success() {
-                Ok(())
-            } else {
-                Err(SshError::AuthenticationFailed(
-                    "password authentication rejected".to_owned(),
-                ))
-            }
+            let res = handle.authenticate_password(user, password).await?;
+            eval_auth_result(res, "password authentication rejected")?
         }
         SshAuthMethod::PrivateKeyPem {
             pem,
@@ -616,7 +847,7 @@ async fn authenticate(
             key_label,
         } => {
             let key = load_private_key_with_challenge(
-                config.host_id,
+                host_id,
                 pem,
                 passphrase.as_deref(),
                 key_label,
@@ -624,7 +855,7 @@ async fn authenticate(
                 wake,
             )
             .await?;
-            authenticate_private_key(handle, &config.user, key).await
+            authenticate_private_key(handle, user, key).await?
         }
         SshAuthMethod::PrivateKeyFile { path, passphrase } => {
             let path_clone = path.clone();
@@ -637,7 +868,7 @@ async fn authenticate(
                 .unwrap_or("private key")
                 .to_owned();
             let key = load_private_key_with_challenge(
-                config.host_id,
+                host_id,
                 &pem,
                 passphrase.as_deref(),
                 &key_label,
@@ -645,21 +876,54 @@ async fn authenticate(
                 wake,
             )
             .await?;
-            authenticate_private_key(handle, &config.user, key).await
+            authenticate_private_key(handle, user, key).await?
         }
-        SshAuthMethod::Agent(connector) => {
-            authenticate_with_agent(handle, &config.user, connector).await
-        }
+        SshAuthMethod::Agent(connector) => authenticate_with_agent(handle, user, connector).await?,
         SshAuthMethod::KeyboardInteractive => {
-            authenticate_keyboard_interactive(
-                handle,
-                config.host_id,
-                &config.user,
-                tx_challenges,
-                wake,
-            )
-            .await
+            authenticate_keyboard_interactive(handle, host_id, user, tx_challenges, wake).await?;
+            PrimaryAuthOutcome::Complete
         }
+        SshAuthMethod::Totp(mode) => {
+            authenticate_totp(handle, host_id, user, mode, tx_challenges, wake).await?;
+            PrimaryAuthOutcome::Complete
+        }
+        SshAuthMethod::Fido2(fido_cfg) => {
+            let res =
+                authenticate_fido2(handle, host_id, user, fido_cfg, tx_challenges, wake).await?;
+            eval_auth_result(res, "FIDO2 hardware key authentication rejected")?
+        }
+    };
+
+    match primary_outcome {
+        PrimaryAuthOutcome::Complete => Ok(()),
+        PrimaryAuthOutcome::PartialSuccess => {
+            if let Some(totp_mode) = second_factor {
+                authenticate_totp(handle, host_id, user, totp_mode, tx_challenges, wake).await
+            } else {
+                Err(SshError::AuthenticationFailed(
+                    "server requires additional authentication factor".to_owned(),
+                ))
+            }
+        }
+    }
+}
+
+enum PrimaryAuthOutcome {
+    Complete,
+    PartialSuccess,
+}
+
+fn eval_auth_result(res: AuthResult, err_msg: &str) -> Result<PrimaryAuthOutcome, SshError> {
+    match res {
+        AuthResult::Success => Ok(PrimaryAuthOutcome::Complete),
+        AuthResult::Failure {
+            partial_success: true,
+            ..
+        } => Ok(PrimaryAuthOutcome::PartialSuccess),
+        AuthResult::Failure {
+            partial_success: false,
+            ..
+        } => Err(SshError::AuthenticationFailed(err_msg.to_owned())),
     }
 }
 
@@ -698,7 +962,7 @@ async fn authenticate_private_key(
     handle: &mut client::Handle<VardClientHandler>,
     user: &str,
     key: PrivateKey,
-) -> Result<(), SshError> {
+) -> Result<PrimaryAuthOutcome, SshError> {
     let hash_alg = if key.algorithm().is_rsa() {
         handle.best_supported_rsa_hash().await?.flatten()
     } else {
@@ -707,12 +971,59 @@ async fn authenticate_private_key(
     let res = handle
         .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg))
         .await?;
-    if res.success() {
-        Ok(())
-    } else {
-        Err(SshError::AuthenticationFailed(
-            "public key authentication rejected".to_owned(),
-        ))
+    eval_auth_result(res, "public key authentication rejected")
+}
+
+async fn authenticate_totp(
+    handle: &mut client::Handle<VardClientHandler>,
+    host_id: HostId,
+    user: &str,
+    mode: &TotpAuthMode,
+    tx_challenges: &mpsc::Sender<AuthChallenge>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+) -> Result<(), SshError> {
+    let mut step = handle
+        .authenticate_keyboard_interactive_start(user, None::<String>)
+        .await?;
+
+    loop {
+        match step {
+            KeyboardInteractiveAuthResponse::Success => return Ok(()),
+            KeyboardInteractiveAuthResponse::Failure { .. } => {
+                return Err(SshError::AuthenticationFailed(
+                    "TOTP verification rejected".to_owned(),
+                ));
+            }
+            KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                let mut responses = Vec::with_capacity(prompts.len());
+                for _prompt in prompts {
+                    let code = match mode {
+                        TotpAuthMode::Auto(cfg) => cfg.generate_now()?,
+                        TotpAuthMode::Interactive => {
+                            let answer = request_challenge(
+                                host_id,
+                                AuthChallengeKind::Totp,
+                                tx_challenges,
+                                wake,
+                            )
+                            .await?;
+                            match answer {
+                                AuthResponse::Secret(secret) => secret,
+                                AuthResponse::Reject
+                                | AuthResponse::Accept
+                                | AuthResponse::ConfirmHostKeyOverride => {
+                                    return Err(SshError::HandshakeCancelled);
+                                }
+                            }
+                        }
+                    };
+                    responses.push(code);
+                }
+                step = handle
+                    .authenticate_keyboard_interactive_respond(responses)
+                    .await?;
+            }
+        }
     }
 }
 
@@ -791,7 +1102,7 @@ async fn authenticate_with_agent(
     handle: &mut client::Handle<VardClientHandler>,
     user: &str,
     connector: &AgentConnector,
-) -> Result<(), SshError> {
+) -> Result<PrimaryAuthOutcome, SshError> {
     let mut agent = connect_agent(connector).await?;
     let identities = agent
         .request_identities()
@@ -821,8 +1132,15 @@ async fn authenticate_with_agent(
             .authenticate_publickey_with(user, pubkey, hash_alg, &mut agent)
             .await
         {
-            Ok(AuthResult::Success) => return Ok(()),
-            Ok(AuthResult::Failure { .. }) => continue,
+            Ok(AuthResult::Success) => return Ok(PrimaryAuthOutcome::Complete),
+            Ok(AuthResult::Failure {
+                partial_success: true,
+                ..
+            }) => return Ok(PrimaryAuthOutcome::PartialSuccess),
+            Ok(AuthResult::Failure {
+                partial_success: false,
+                ..
+            }) => continue,
             Err(err) => {
                 return Err(SshError::AgentUnavailable(err.to_string()));
             }

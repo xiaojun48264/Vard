@@ -35,4 +35,16 @@ pub enum SshError {
 
     #[error("SSH agent unavailable: {0}")]
     AgentUnavailable(String),
+
+    #[error("invalid TOTP configuration: {0}")]
+    InvalidTotpConfig(String),
+
+    #[error("FIDO2 authentication error: {0}")]
+    Fido2(String),
+
+    #[error("invalid ProxyJump jump chain: {0}")]
+    InvalidJumpChain(String),
+
+    #[error("pooled transport handshake failed: {0}")]
+    PoolHandshakeFailed(String),
 }

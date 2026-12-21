@@ -2,15 +2,27 @@
 //! bounded `64 x 16 KiB` backpressure, and M1 local loopback source.
 
 pub mod error;
+pub mod fido2;
 pub mod known_hosts;
+pub mod pool;
 pub mod session;
+pub mod totp;
 
 pub use error::SshError;
-pub use session::{
-    AgentConnector, DEFAULT_SSH_CHANNEL_BUFFER_SIZE, DEFAULT_SSH_WINDOW_SIZE, SshAuthMethod,
-    SshConnectConfig, SshEvent, SshSessionChannels, SshSessionHandle, map_pty_signal,
-    spawn_ssh_session,
+pub use fido2::{
+    Fido2Assertion, Fido2AuthConfig, Fido2Authenticator, Fido2Pin, Fido2SignRequest,
+    SSH_SK_USER_PRESENCE_REQD, SSH_SK_USER_VERIFICATION_REQD, SoftwareSkEd25519Authenticator,
 };
+pub use pool::{
+    MultiplexedPtyChannel, MultiplexedPtyHandle, PendingPooledPty, PooledTransportHandle,
+    PtyChannelConfig, SessionPool, SessionPoolFeed, transport_key_for,
+};
+pub use session::{
+    AgentConnector, DEFAULT_SSH_CHANNEL_BUFFER_SIZE, DEFAULT_SSH_WINDOW_SIZE, JumpHopConfig,
+    SshAuthMethod, SshConnectConfig, SshEvent, SshSessionChannels, SshSessionHandle,
+    map_pty_signal, spawn_ssh_session,
+};
+pub use totp::{TotpAlgorithm, TotpAuthMode, TotpConfig, TotpSecret};
 
 use std::fmt;
 use std::thread::{self, JoinHandle};
