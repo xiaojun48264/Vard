@@ -4,6 +4,12 @@
 use bytes::Bytes;
 use vt_core::{PtySignal, RenderSnapshot, TerminalKey, TerminalModifiers, VtEffectEvent};
 
+pub mod vault;
+pub use vault::{
+    HostSource, HostSummary, PersistTarget, RedactedString, VaultHost, VaultLockState,
+    VaultStatusProjection, VaultUnlockMode,
+};
+
 // ---- Canonical Domain IDs (GLOSSARY.md) ----
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -100,16 +106,61 @@ pub enum AppCommand {
     RingBell {
         pane_id: PaneId,
     },
+    UnlockVaultWithPassword {
+        password: RedactedString,
+    },
+    InitializeVaultArgon2 {
+        password: RedactedString,
+    },
+    LockVault,
+    SwitchVaultToArgon2 {
+        password: RedactedString,
+    },
+    SwitchVaultToKeyring,
+    ReloadSshConfig,
+    ExportManagedSshConfig,
 }
 
 /// Observable events produced during a tick cycle for telemetry, UI feedback, and deterministic tests.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AppEvent {
-    PaneSnapshotUpdated { pane_id: PaneId },
-    PaneTitleChanged { pane_id: PaneId, title: String },
-    PaneCwdChanged { pane_id: PaneId, cwd: String },
-    PaneBell { pane_id: PaneId },
-    PtyBackpressure { pane_id: PaneId },
+    PaneSnapshotUpdated {
+        pane_id: PaneId,
+    },
+    PaneTitleChanged {
+        pane_id: PaneId,
+        title: String,
+    },
+    PaneCwdChanged {
+        pane_id: PaneId,
+        cwd: String,
+    },
+    PaneBell {
+        pane_id: PaneId,
+    },
+    PtyBackpressure {
+        pane_id: PaneId,
+    },
+    VaultUnlocked {
+        mode: VaultUnlockMode,
+    },
+    VaultLocked {
+        auto_locked: bool,
+    },
+    VaultUnlockFailed {
+        reason: String,
+    },
+    VaultKeyringUnavailable {
+        reason: String,
+    },
+    VaultPersisted,
+    VardSshConfigPersisted {
+        include_configured: bool,
+    },
+    PersistFailed {
+        target: PersistTarget,
+        reason: String,
+    },
 }
 
 // ---- Narrow Dynamic Host Seams (ADR-0003) ----

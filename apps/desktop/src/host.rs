@@ -6,8 +6,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use app_kernel::{
-    AppCommand, AppEvent, Environment, HostId, PaneId, PaneSummary, PtySendResult, TabId,
-    TerminalHost, WorkspaceHost, WorkspaceSummary,
+    AppCommand, AppEvent, Environment, HostId, HostSummary, PaneId, PaneSummary, PersistTarget,
+    PtySendResult, TabId, TerminalHost, VaultHost, VaultStatusProjection, WorkspaceHost,
+    WorkspaceSummary,
 };
 use parking_lot::Mutex;
 use rune::Waker;
@@ -19,6 +20,7 @@ use vt_core::{
 };
 
 use crate::tick::TickHost;
+use crate::vault_runtime::{VaultBootstrapConfig, VaultRuntime};
 
 /// Production host implementation for the desktop shell.
 pub struct DesktopHost {
@@ -32,17 +34,33 @@ pub struct DesktopHost {
     events: Vec<AppEvent>,
     layout_dirty: bool,
     persist_scheduled_count: Arc<AtomicU64>,
+    vault: VaultRuntime,
 }
 
 impl DesktopHost {
-    pub fn new(
+    pub fn new(pane_id: PaneId, host_label: impl Into<String>, environment: Environment) -> Self {
+        Self::build(pane_id, host_label, environment, None)
+    }
+
+    pub fn new_with_vault(
         pane_id: PaneId,
         host_label: impl Into<String>,
         environment: Environment,
+        vault_config: VaultBootstrapConfig,
+    ) -> Self {
+        Self::build(pane_id, host_label, environment, Some(vault_config))
+    }
+
+    fn build(
+        pane_id: PaneId,
+        host_label: impl Into<String>,
+        environment: Environment,
+        vault_config: Option<VaultBootstrapConfig>,
     ) -> Self {
         let host_label = host_label.into();
         let waker_slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
         let waker_for_worker = Arc::clone(&waker_slot);
+        let waker_for_vault = Arc::clone(&waker_slot);
 
         let (loopback, rx_pty_out, tx_pty_in) = LocalLoopbackPty::spawn(host_label.clone());
         let worker = spawn_vt_worker(
@@ -55,6 +73,11 @@ impl DesktopHost {
                 }
             },
         );
+
+        let vault = match vault_config {
+            Some(cfg) => VaultRuntime::bootstrap(cfg, waker_for_vault, 0.0),
+            None => VaultRuntime::new_ephemeral(waker_for_vault),
+        };
 
         Self {
             owned_pane_id: pane_id,
@@ -76,6 +99,7 @@ impl DesktopHost {
             events: Vec::new(),
             layout_dirty: false,
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
+            vault,
         }
     }
 
@@ -86,6 +110,16 @@ impl DesktopHost {
 
     pub fn summary(&self) -> &PaneSummary {
         &self.summary
+    }
+
+    /// Drains recorded `AppEvent`s (used by integration tests verifying async tick outcomes).
+    pub fn drain_events_for_test(&mut self) -> Vec<AppEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// Reports whether the active Vault session currently holds an in-memory DEK.
+    pub fn vault_has_active_dek(&self) -> bool {
+        self.vault.has_active_dek()
     }
 }
 
@@ -175,6 +209,24 @@ impl WorkspaceHost for DesktopHost {
     }
 }
 
+impl VaultHost for DesktopHost {
+    fn vault_status(&self) -> VaultStatusProjection {
+        self.vault.status()
+    }
+
+    fn host_summaries(&self) -> Vec<HostSummary> {
+        self.vault.host_summaries()
+    }
+
+    fn mark_vault_dirty(&mut self) {
+        self.vault.mark_vault_dirty();
+    }
+
+    fn mark_vard_ssh_config_dirty(&mut self) {
+        self.vault.mark_vard_ssh_config_dirty();
+    }
+}
+
 impl TickHost for DesktopHost {
     fn send_vt_control(&mut self, pane_id: PaneId, ctrl: VtControl) -> bool {
         if pane_id != self.owned_pane_id {
@@ -208,9 +260,32 @@ impl TickHost for DesktopHost {
         std::mem::take(&mut self.layout_dirty)
     }
 
+    fn take_vault_dirty(&mut self) -> bool {
+        self.vault.take_vault_dirty()
+    }
+
+    fn take_vard_ssh_config_dirty(&mut self) -> bool {
+        self.vault.take_vard_ssh_config_dirty()
+    }
+
     fn schedule_async_persist(&mut self) {
-        // M1 has no on-disk layout/Vault persistence yet (M2 adds Vault/layout files).
-        // Record the debounced dispatch without performing any sync I/O on the UI thread.
         self.persist_scheduled_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn schedule_async_persist_target(&mut self, target: PersistTarget) {
+        self.persist_scheduled_count.fetch_add(1, Ordering::Relaxed);
+        self.vault.schedule_async_persist(target, &mut self.events);
+    }
+
+    fn ingest_vault(&mut self, now_secs: f64) -> bool {
+        self.vault.ingest(now_secs, &mut self.events)
+    }
+
+    fn record_vault_activity(&mut self, now_secs: f64) {
+        self.vault.record_activity(now_secs);
+    }
+
+    fn handle_vault_command(&mut self, cmd: AppCommand, now_secs: f64) -> bool {
+        self.vault.handle_command(cmd, now_secs, &mut self.events)
     }
 }

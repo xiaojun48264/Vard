@@ -4,6 +4,7 @@ members = [
     "crates/app-kernel",
     "crates/app-kit",
     "crates/ssh-core",
+    "crates/vault-core",
     "crates/vt-core",
     "features/feature-terminal-surface",
     "apps/desktop",
@@ -18,6 +19,7 @@ license = "MIT"
 app-kernel = { path = "crates/app-kernel" }
 app-kit = { path = "crates/app-kit" }
 ssh-core = { path = "crates/ssh-core" }
+vault-core = { path = "crates/vault-core" }
 vt-core = { path = "crates/vt-core" }
 feature-terminal-surface = { path = "features/feature-terminal-surface" }
 
