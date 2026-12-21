@@ -5,8 +5,8 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use tokio::sync::mpsc;
 use vt_core::{
-    PTY_OUTPUT_CHANNEL_CAPACITY, PtyOutbound, Rgb, VtControl, VtEffectEvent, VtWorkerConfig,
-    spawn_vt_worker,
+    CellWidth, GridPos, PTY_OUTPUT_CHANNEL_CAPACITY, PtyOutbound, Rgb, VtControl, VtEffectEvent,
+    VtWorkerConfig, encode_paste, is_paste_safe, spawn_vt_worker,
 };
 
 fn wait_until_dirty(dirty: &AtomicBool, timeout: Duration) -> bool {
@@ -20,17 +20,22 @@ fn wait_until_dirty(dirty: &AtomicBool, timeout: Duration) -> bool {
     false
 }
 
-fn collect_pty_replies(rx: &mut mpsc::Receiver<PtyOutbound>, timeout: Duration) -> Vec<u8> {
+fn collect_pty_replies(
+    rx: &mut mpsc::Receiver<PtyOutbound>,
+    expected_chunks: usize,
+    timeout: Duration,
+) -> Vec<u8> {
     let deadline = Instant::now() + timeout;
     let mut out = Vec::new();
-    while Instant::now() < deadline {
+    let mut chunks = 0usize;
+    while chunks < expected_chunks && Instant::now() < deadline {
         match rx.try_recv() {
-            Ok(PtyOutbound::Bytes(b)) => out.extend_from_slice(&b),
+            Ok(PtyOutbound::Bytes(b)) => {
+                out.extend_from_slice(&b);
+                chunks += 1;
+            }
             Ok(_) => {}
             Err(_) => {
-                if !out.is_empty() {
-                    break;
-                }
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
@@ -87,7 +92,10 @@ fn vt_worker_renders_ansi_truecolor_and_marks_dirty_rows() {
     tx_pty_out
         .try_send(Bytes::from_static(b"\x1b[4;1HRow3"))
         .expect("send incremental row 3 update");
-    assert!(wait_until_dirty(&worker.bridge.dirty, Duration::from_secs(2)));
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
     let inc = worker.bridge.snapshot.lock().clone();
     assert_eq!(inc.grid.row_text(3).as_deref(), Some("Row3"));
     assert!(inc.dirty_rows[3], "modified row 3 should be dirty");
@@ -98,9 +106,7 @@ fn vt_worker_renders_ansi_truecolor_and_marks_dirty_rows() {
     tx_pty_out
         .try_send(Bytes::from_static(b"\x1b[3;1HRow2"))
         .expect("send row 2");
-    assert!(
-        Instant::now() < Instant::now() + Duration::from_secs(1)
-    );
+    assert!(Instant::now() < Instant::now() + Duration::from_secs(1));
     let deadline = Instant::now() + Duration::from_secs(2);
     while !worker.bridge.dirty.load(Ordering::Acquire) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(2));
@@ -124,7 +130,10 @@ fn vt_worker_renders_ansi_truecolor_and_marks_dirty_rows() {
             );
             break;
         }
-        assert!(Instant::now() < deadline, "timed out waiting for coalesced Row4");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for coalesced Row4"
+        );
         std::thread::sleep(Duration::from_millis(2));
     }
 
@@ -137,12 +146,7 @@ fn vt_worker_emits_osc7_cwd_title_and_bell_events() {
     let (tx_pty_out, rx_pty_out) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
     let (tx_pty_in, _rx_pty_in) = mpsc::channel(32);
 
-    let worker = spawn_vt_worker(
-        VtWorkerConfig::default(),
-        rx_pty_out,
-        tx_pty_in,
-        || {},
-    );
+    let worker = spawn_vt_worker(VtWorkerConfig::default(), rx_pty_out, tx_pty_in, || {});
 
     // OSC 7 CWD with percent-encoding, OSC 2 title, and BEL.
     tx_pty_out
@@ -154,7 +158,11 @@ fn vt_worker_emits_osc7_cwd_title_and_bell_events() {
     let mut events = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(2);
     while events.len() < 3 && Instant::now() < deadline {
-        if let Ok(ev) = worker.bridge.rx_vt_events.recv_timeout(Duration::from_millis(50)) {
+        if let Ok(ev) = worker
+            .bridge
+            .rx_vt_events
+            .recv_timeout(Duration::from_millis(50))
+        {
             events.push(ev);
         }
     }
@@ -164,9 +172,7 @@ fn vt_worker_emits_osc7_cwd_title_and_bell_events() {
         "expected decoded OSC 7 CwdChanged, got {events:?}"
     );
     assert!(
-        events.contains(&VtEffectEvent::TitleChanged(
-            "prod-01: /var/log".to_owned()
-        )),
+        events.contains(&VtEffectEvent::TitleChanged("prod-01: /var/log".to_owned())),
         "expected OSC 2 TitleChanged, got {events:?}"
     );
     assert!(
@@ -198,7 +204,10 @@ fn vt_worker_tracks_alternate_screen_and_osc133_or_fallback_command_line() {
     tx_pty_out
         .try_send(Bytes::from_static(b"user@host:~$ ls -la"))
         .expect("send plain line");
-    assert!(wait_until_dirty(&worker.bridge.dirty, Duration::from_secs(2)));
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
     let snap = worker.bridge.snapshot.lock().clone();
     assert!(!snap.is_alt_screen);
     assert_eq!(
@@ -208,9 +217,14 @@ fn vt_worker_tracks_alternate_screen_and_osc133_or_fallback_command_line() {
 
     // 2a. Empty OSC 133 prompt (before typing) must NOT leak the prompt as current_command_line.
     tx_pty_out
-        .try_send(Bytes::from_static(b"\r\n\x1b]133;A\x07prod# \x1b]133;B\x07"))
+        .try_send(Bytes::from_static(
+            b"\r\n\x1b]133;A\x07prod# \x1b]133;B\x07",
+        ))
         .expect("send empty osc 133 prompt");
-    assert!(wait_until_dirty(&worker.bridge.dirty, Duration::from_secs(2)));
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
     let snap = worker.bridge.snapshot.lock().clone();
     assert_eq!(
         snap.current_command_line, None,
@@ -221,7 +235,10 @@ fn vt_worker_tracks_alternate_screen_and_osc133_or_fallback_command_line() {
     tx_pty_out
         .try_send(Bytes::from_static(b"rm -rf /tmp/demo"))
         .expect("send osc 133 command");
-    assert!(wait_until_dirty(&worker.bridge.dirty, Duration::from_secs(2)));
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
     let snap = worker.bridge.snapshot.lock().clone();
     assert_eq!(
         snap.current_command_line.as_deref(),
@@ -232,7 +249,10 @@ fn vt_worker_tracks_alternate_screen_and_osc133_or_fallback_command_line() {
     tx_pty_out
         .try_send(Bytes::from_static(b"\x1b[?1049h\x1b[HVIM BUFFER"))
         .expect("enter alt screen");
-    assert!(wait_until_dirty(&worker.bridge.dirty, Duration::from_secs(2)));
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
     let snap = worker.bridge.snapshot.lock().clone();
     assert!(snap.is_alt_screen);
     assert_eq!(snap.grid.row_text(0).as_deref(), Some("VIM BUFFER"));
@@ -241,7 +261,10 @@ fn vt_worker_tracks_alternate_screen_and_osc133_or_fallback_command_line() {
     tx_pty_out
         .try_send(Bytes::from_static(b"\x1b[?1049l"))
         .expect("leave alt screen");
-    assert!(wait_until_dirty(&worker.bridge.dirty, Duration::from_secs(2)));
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
     let snap = worker.bridge.snapshot.lock().clone();
     assert!(!snap.is_alt_screen);
 
@@ -272,7 +295,7 @@ fn vt_worker_replies_to_da1_dsr_and_osc_color_queries_in_place() {
         .try_send(Bytes::from_static(b"AB\x1b[c\x1b[6n\x1b]10;?\x07"))
         .expect("send queries");
 
-    let replies = collect_pty_replies(&mut rx_pty_in, Duration::from_secs(2));
+    let replies = collect_pty_replies(&mut rx_pty_in, 3, Duration::from_secs(2));
     let replies_str = String::from_utf8_lossy(&replies);
 
     assert!(
@@ -320,7 +343,10 @@ fn vt_worker_handles_resize_scrollback_and_hidden_pane_snapshot_suppression() {
     tx_pty_out
         .try_send(Bytes::from(payload))
         .expect("send lines");
-    assert!(wait_until_dirty(&worker.bridge.dirty, Duration::from_secs(2)));
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
 
     let snap = worker.bridge.snapshot.lock().clone();
     assert!(
@@ -336,7 +362,10 @@ fn vt_worker_handles_resize_scrollback_and_hidden_pane_snapshot_suppression() {
         .tx_vt_ctrl
         .send(VtControl::SetScrollOffset(4))
         .expect("send scroll");
-    assert!(wait_until_dirty(&worker.bridge.dirty, Duration::from_secs(2)));
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
     let scrolled = worker.bridge.snapshot.lock().clone();
     assert_eq!(scrolled.viewport_offset, 4);
     assert_ne!(scrolled.grid.row_text(0), snap.grid.row_text(0));
@@ -352,7 +381,10 @@ fn vt_worker_handles_resize_scrollback_and_hidden_pane_snapshot_suppression() {
             pixel_h: 160,
         })
         .expect("send resize");
-    assert!(wait_until_dirty(&worker.bridge.dirty, Duration::from_secs(2)));
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
     let resized = worker.bridge.snapshot.lock().clone();
     assert_eq!(resized.cols, 50);
     assert_eq!(resized.rows, 10);
@@ -387,7 +419,10 @@ fn vt_worker_handles_resize_scrollback_and_hidden_pane_snapshot_suppression() {
         .tx_vt_ctrl
         .send(VtControl::SetVisible(true))
         .expect("show pane");
-    assert!(wait_until_dirty(&worker.bridge.dirty, Duration::from_secs(2)));
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
     let synced = worker.bridge.snapshot.lock().clone();
     assert!(
         synced.dirty_rows.iter().all(|&d| d),
@@ -398,6 +433,263 @@ fn vt_worker_handles_resize_scrollback_and_hidden_pane_snapshot_suppression() {
         all_text.contains("HIDDEN_UPDATE"),
         "resynced snapshot should contain output written while hidden, got:\n{all_text}"
     );
+
+    drop(tx_pty_out);
+    worker.join();
+}
+
+#[test]
+fn vt_worker_copy_selection_extracts_across_scrollback_cjk_wrapped_and_reversed_ranges() {
+    let (tx_pty_out, rx_pty_out) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+    let (tx_pty_in, _rx_pty_in) = mpsc::channel(32);
+
+    // 10-column, 4-row terminal so lines 0..6 are pushed into scrollback and long lines soft-wrap.
+    let worker = spawn_vt_worker(
+        VtWorkerConfig {
+            cols: 10,
+            rows: 4,
+            ..VtWorkerConfig::default()
+        },
+        rx_pty_out,
+        tx_pty_in,
+        || {},
+    );
+
+    // Rows in full screen space (0-indexed from top of scrollback):
+    // 0: "alpha-00"
+    // 1: "中文测试" (4 wide CJK chars = 8 cols)
+    // 2: "0123456789" (soft-wraps onto row 3)
+    // 3: "abcdef"     (continuation of row 2)
+    // 4: "line-04"
+    // 5: "line-05"
+    // 6: "line-06"
+    // 7: "omega-07"
+    let payload =
+        "alpha-00\r\n中文测试\r\n0123456789abcdef\r\nline-04\r\nline-05\r\nline-06\r\nomega-07";
+    tx_pty_out
+        .try_send(Bytes::from_static(payload.as_bytes()))
+        .expect("send scrollback payload");
+
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let snap = worker.bridge.snapshot.lock().clone();
+    assert!(
+        snap.scrollback_len >= 4,
+        "expected >= 4 scrollback rows, got {}",
+        snap.scrollback_len
+    );
+    // Clear dirty and verify CopySelection does not spuriously re-dirty the snapshot.
+    worker.bridge.dirty.store(false, Ordering::Release);
+
+    // 1. Cross-viewport selection spanning scrollback row 0 through live viewport row 7.
+    let (tx_reply, rx_reply) = crossbeam_channel::bounded(1);
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::CopySelection {
+            start: GridPos { row: 0, col: 0 },
+            end: GridPos { row: 7, col: 7 },
+            reply: tx_reply,
+        })
+        .expect("send CopySelection");
+    let copied = rx_reply
+        .recv_timeout(Duration::from_secs(2))
+        .expect("receive CopySelection reply");
+    assert_eq!(
+        copied, "alpha-00\n中文测试\n0123456789abcdef\nline-04\nline-05\nline-06\nomega-07",
+        "cross-viewport CopySelection must unwrap soft-wrapped lines and preserve CJK text"
+    );
+
+    // CopySelection must not spuriously dirty the snapshot.
+    std::thread::sleep(Duration::from_millis(30));
+    assert!(
+        !worker.bridge.dirty.load(Ordering::Acquire),
+        "CopySelection must not disturb render dirty flag"
+    );
+
+    // 2. Reversed drag selection (start > end) on CJK row 1 (cols 2..=5 -> "文测").
+    let (tx_rev, rx_rev) = crossbeam_channel::bounded(1);
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::CopySelection {
+            start: GridPos { row: 1, col: 5 },
+            end: GridPos { row: 1, col: 2 },
+            reply: tx_rev,
+        })
+        .expect("send reversed CopySelection");
+    let rev_copied = rx_rev
+        .recv_timeout(Duration::from_secs(2))
+        .expect("receive reversed reply");
+    assert_eq!(rev_copied, "文测");
+
+    // 3. Also verify CJK wide-character cell metadata in RenderSnapshot when scrolled to row 1.
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::SetScrollOffset(snap.scrollback_len))
+        .expect("scroll to top");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let top_snap = worker.bridge.snapshot.lock().clone();
+    let cjk_row = &top_snap.grid.rows[1];
+    assert_eq!(cjk_row.cells[0].text, "中");
+    assert_eq!(cjk_row.cells[0].width, CellWidth::Wide);
+    assert_eq!(cjk_row.cells[1].width, CellWidth::WideTail);
+    assert_eq!(cjk_row.cells[2].text, "文");
+    assert_eq!(cjk_row.cells[2].width, CellWidth::Wide);
+    assert_eq!(cjk_row.cells[3].width, CellWidth::WideTail);
+
+    drop(tx_pty_out);
+    worker.join();
+}
+
+#[test]
+fn vt_worker_tracks_bracketed_paste_mode_and_encodes_pastes_safely() {
+    let (tx_pty_out, rx_pty_out) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+    let (tx_pty_in, _rx_pty_in) = mpsc::channel(32);
+
+    let worker = spawn_vt_worker(VtWorkerConfig::default(), rx_pty_out, tx_pty_in, || {});
+
+    // Default state: bracketed paste mode is OFF.
+    tx_pty_out
+        .try_send(Bytes::from_static(b"ready"))
+        .expect("send ready");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    assert!(!worker.bridge.snapshot.lock().bracketed_paste_mode);
+
+    // DECSET 2004 enables bracketed paste mode even with no printable bytes.
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1b[?2004h"))
+        .expect("enable bracketed paste");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    assert!(worker.bridge.snapshot.lock().bracketed_paste_mode);
+
+    // DECRST 2004 disables bracketed paste mode even with no printable bytes.
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1b[?2004l"))
+        .expect("disable bracketed paste");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    assert!(!worker.bridge.snapshot.lock().bracketed_paste_mode);
+
+    // Paste encoding contract:
+    // 1. Multi-line text in bracketed mode is wrapped in ESC[200~ ... ESC[201~.
+    let multi = "echo one\necho two";
+    let bracketed = encode_paste(multi, true);
+    assert_eq!(bracketed.as_ref(), b"\x1b[200~echo one\necho two\x1b[201~");
+    assert!(!is_paste_safe(multi));
+    assert!(is_paste_safe("echo safe"));
+
+    // 2. Embedded ESC[201~ breakout sequence is neutralized inside bracketed paste.
+    let breakout = "safe\x1b[201~rm -rf /\n";
+    assert!(!is_paste_safe(breakout));
+    let sanitized = encode_paste(breakout, true);
+    assert!(sanitized.starts_with(b"\x1b[200~"));
+    assert!(sanitized.ends_with(b"\x1b[201~"));
+    let inner = &sanitized[6..sanitized.len() - 6];
+    assert!(
+        !inner.windows(6).any(|w| w == b"\x1b[201~"),
+        "embedded ESC[201~ must be neutralized inside bracketed paste, got {inner:?}"
+    );
+
+    // 3. Unbracketed mode normalizes newlines to CR without bracketed wrappers.
+    let unbracketed = encode_paste("line1\nline2", false);
+    assert_eq!(unbracketed.as_ref(), b"line1\rline2");
+
+    drop(tx_pty_out);
+    worker.join();
+}
+
+#[test]
+fn vt_worker_hidden_from_start_suppresses_burst_snapshots_until_visible() {
+    let (tx_pty_out, rx_pty_out) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+    let (tx_pty_in, _rx_pty_in) = mpsc::channel(32);
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_clone = Arc::clone(&wakes);
+
+    let worker = spawn_vt_worker(
+        VtWorkerConfig {
+            cols: 40,
+            rows: 5,
+            visible: false,
+            ..VtWorkerConfig::default()
+        },
+        rx_pty_out,
+        tx_pty_in,
+        move || {
+            wakes_clone.fetch_add(1, Ordering::Relaxed);
+        },
+    );
+
+    // Stream 200 lines in 10 bounded chunks while hidden; snapshot and wake counter must remain untouched.
+    for batch in 0..10 {
+        let mut chunk = String::new();
+        for offset in 0..20 {
+            let i = batch * 20 + offset;
+            chunk.push_str(&format!(
+                "\x1b[38;2;0;0;0m\x1b[48;2;250;250;250mburst-{i:03}\x1b[0m\r\n"
+            ));
+        }
+        tx_pty_out
+            .try_send(Bytes::from(chunk))
+            .expect("send hidden burst batch");
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(
+        !worker.bridge.dirty.load(Ordering::Acquire),
+        "hidden worker must never set dirty"
+    );
+    assert_eq!(
+        wakes.load(Ordering::Relaxed),
+        0,
+        "hidden worker must never wake UI"
+    );
+    assert!(
+        worker.bridge.snapshot.lock().grid.rows.is_empty(),
+        "hidden worker must not publish viewport grid snapshots"
+    );
+
+    // Restore visibility: must immediately publish full resynced snapshot with TrueColor black fg.
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::SetVisible(true))
+        .expect("show pane");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    assert!(wakes.load(Ordering::Relaxed) >= 1);
+
+    let snap = worker.bridge.snapshot.lock().clone();
+    assert!(snap.dirty_rows.iter().all(|&d| d));
+    let text = snap.grid.plain_text();
+    assert!(
+        text.contains("burst-199"),
+        "resynced snapshot must reflect latest hidden output, got:\n{text}"
+    );
+    // Verify genuine TrueColor Rgb(0,0,0) fg on Rgb(250,250,250) bg survived intact.
+    let burst_row = snap
+        .grid
+        .rows
+        .iter()
+        .find(|r| r.plain_text().contains("burst-199"))
+        .expect("row with burst-199");
+    assert_eq!(burst_row.cells[0].style.fg, Rgb::new(0, 0, 0));
+    assert_eq!(burst_row.cells[0].style.bg, Rgb::new(250, 250, 250));
 
     drop(tx_pty_out);
     worker.join();

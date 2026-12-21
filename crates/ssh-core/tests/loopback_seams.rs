@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
+use app_kernel::HostId;
 use bytes::Bytes;
 use ssh_core::{LocalLoopbackPty, TransportKey};
-use app_kernel::HostId;
 use vt_core::{PtyOutbound, VtWorkerConfig, spawn_vt_worker};
 
 #[test]
@@ -45,7 +45,10 @@ fn loopback_pty_echoes_outbound_bytes_over_bounded_channel_into_vt_worker() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(saw_echo, "expected loopback PTY to echo typed input into VT snapshot");
+    assert!(
+        saw_echo,
+        "expected loopback PTY to echo typed input into VT snapshot"
+    );
 
     worker.join();
     loopback.join();

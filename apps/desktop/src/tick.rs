@@ -9,8 +9,8 @@ use app_kernel::{
     AppCommand, AppEvent, Environment, PaneId, PtySendResult, TerminalHost, WorkspaceHost,
 };
 use app_kit::EnvironmentTokens;
-use feature_terminal_surface::TerminalSurfaceState;
-use vt_core::{PtyOutbound, TerminalKey, TerminalModifiers, VtControl};
+use feature_terminal_surface::{HoverLinkAction, TerminalSurfaceState};
+use vt_core::{GridPos, PtyOutbound, TerminalKey, TerminalModifiers, VtControl};
 
 /// Default persistence debounce window (`docs/architecture.md` §5 Phase 4).
 pub const PERSIST_DEBOUNCE_SECS: f64 = 0.5;
@@ -35,6 +35,32 @@ pub enum TickInput {
         height_pt: f32,
     },
     SetVisible(bool),
+    Paste(String),
+    ImePreedit {
+        text: String,
+        cursor_range: Option<(usize, usize)>,
+    },
+    ImeCommit(String),
+    ImeCancel,
+    PointerSelectStart {
+        x_pt: f32,
+        y_pt: f32,
+    },
+    PointerSelectMove {
+        x_pt: f32,
+        y_pt: f32,
+    },
+    PointerSelectEnd {
+        x_pt: f32,
+        y_pt: f32,
+        cancelled: bool,
+    },
+    PointerHover {
+        x_pt: f32,
+        y_pt: f32,
+    },
+    PointerLeave,
+    HoverLinkAction(HoverLinkAction),
     Command(AppCommand),
 }
 
@@ -45,6 +71,8 @@ pub enum TickInput {
 pub trait TickHost: TerminalHost + WorkspaceHost {
     fn send_vt_control(&mut self, pane_id: PaneId, ctrl: VtControl) -> bool;
     fn try_send_pty(&mut self, pane_id: PaneId, outbound: PtyOutbound) -> PtySendResult;
+    fn request_copy_selection(&mut self, pane_id: PaneId, start: GridPos, end: GridPos) -> bool;
+    fn drain_completed_copies(&mut self) -> Vec<(PaneId, String)>;
     fn pop_command(&mut self) -> Option<AppCommand>;
     fn take_layout_dirty(&mut self) -> bool;
     /// Schedules asynchronous background persistence (never performs sync I/O on the UI thread).
@@ -87,7 +115,14 @@ pub fn run_tick(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameCtx)
 
 /// Phase 1 (`Ingest`): non-blocking drain of cross-thread facts and dirty-gated snapshot swap.
 pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost) -> bool {
-    state.terminal.ingest(host)
+    let mut changed = state.terminal.ingest(host);
+    for (pane_id, text) in host.drain_completed_copies() {
+        if !text.is_empty() {
+            host.emit_event(AppEvent::ClipboardCopyReady { pane_id, text });
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Phase 2 (`Derive`): pure computation of UI projections and focused-Pane environment tokens.
@@ -125,10 +160,48 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost) -> bool {
                 width_pt,
                 height_pt,
             } => {
-                changed |= state.terminal.react_viewport_resize(width_pt, height_pt, host);
+                changed |= state
+                    .terminal
+                    .react_viewport_resize(width_pt, height_pt, host);
             }
             TickInput::SetVisible(visible) => {
                 changed |= state.terminal.react_set_visible(visible, host);
+            }
+            TickInput::Paste(text) => {
+                changed |= state.terminal.react_paste(&text, host);
+            }
+            TickInput::ImePreedit { text, cursor_range } => {
+                changed |= state.terminal.react_ime_preedit(text, cursor_range);
+            }
+            TickInput::ImeCommit(text) => {
+                changed |= state.terminal.react_ime_commit(&text, host);
+            }
+            TickInput::ImeCancel => {
+                changed |= state.terminal.react_ime_cancel();
+            }
+            TickInput::PointerSelectStart { x_pt, y_pt } => {
+                changed |= state.terminal.react_pointer_select_start(x_pt, y_pt);
+            }
+            TickInput::PointerSelectMove { x_pt, y_pt } => {
+                changed |= state.terminal.react_pointer_select_move(x_pt, y_pt);
+            }
+            TickInput::PointerSelectEnd {
+                x_pt,
+                y_pt,
+                cancelled,
+            } => {
+                changed |= state
+                    .terminal
+                    .react_pointer_select_end(x_pt, y_pt, cancelled);
+            }
+            TickInput::PointerHover { x_pt, y_pt } => {
+                changed |= state.terminal.react_pointer_hover(x_pt, y_pt);
+            }
+            TickInput::PointerLeave => {
+                changed |= state.terminal.react_pointer_leave();
+            }
+            TickInput::HoverLinkAction(action) => {
+                changed |= state.terminal.react_hover_card_action(action, host);
             }
             TickInput::Command(cmd) => {
                 host.push_command(cmd);
@@ -229,6 +302,27 @@ fn route_command(state: &mut AppState, host: &mut dyn TickHost, cmd: AppCommand)
                 state.terminal.record_bell();
             }
             host.emit_event(AppEvent::PaneBell { pane_id });
+            true
+        }
+        AppCommand::CopySelection {
+            pane_id,
+            start,
+            end,
+        } => host.request_copy_selection(pane_id, start, end),
+        AppCommand::CopyText { pane_id, text } => {
+            host.emit_event(AppEvent::ClipboardCopyReady { pane_id, text });
+            true
+        }
+        AppCommand::RequestClipboardPaste { pane_id } => {
+            host.emit_event(AppEvent::ClipboardPasteRequested { pane_id });
+            true
+        }
+        AppCommand::OpenExternalUrl { url } => {
+            host.emit_event(AppEvent::OpenExternalUrlRequested { url });
+            true
+        }
+        AppCommand::RequestQuickConnect => {
+            host.emit_event(AppEvent::QuickConnectRequested);
             true
         }
     }

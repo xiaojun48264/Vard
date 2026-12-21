@@ -219,8 +219,9 @@ where
 
     loop {
         let mut did_work = false;
+        let mut visual_change = false;
 
-        // 1. Drain pending control commands (Resize, Scroll, Visibility).
+        // 1. Drain pending control commands (Resize, Scroll, CopySelection, Visibility).
         loop {
             match endpoints.rx_vt_ctrl.try_recv() {
                 Ok(ctrl) => {
@@ -244,21 +245,23 @@ where
                             };
                             terminal.resize(cols, rows, cell_w, cell_h);
                             force_full_snapshot = true;
+                            visual_change = true;
                         }
                         VtControl::SetScrollOffset(offset) => {
                             terminal.set_scroll_offset_from_bottom(offset);
                             force_full_snapshot = true;
+                            visual_change = true;
                         }
-                        VtControl::CopySelection { reply, .. } => {
-                            // Cross-viewport selection copy is implemented in T3 without clearing
-                            // render-state dirty flags here.
-                            let _ = reply.try_send(String::new());
+                        VtControl::CopySelection { start, end, reply } => {
+                            let text = terminal.extract_selection(start, end);
+                            let _ = reply.try_send(text);
                         }
                         VtControl::SetVisible(next_visible) => {
                             let became_visible = !visible && next_visible;
                             visible = next_visible;
                             if became_visible {
                                 force_full_snapshot = true;
+                                visual_change = true;
                             }
                         }
                     }
@@ -279,6 +282,7 @@ where
                 match endpoints.rx_pty_output.poll_recv(&mut cx) {
                     Poll::Ready(Some(chunk)) => {
                         did_work = true;
+                        visual_change = true;
                         drained_chunks += 1;
                         terminal.vt_write(&chunk);
                     }
@@ -292,7 +296,7 @@ where
         }
 
         // 3. Publish `RenderSnapshot` only when visible (ADR-0001 / zero hidden-tab overhead).
-        if visible && (did_work || force_full_snapshot) {
+        if visible && (visual_change || force_full_snapshot) {
             if let Some(mut snap) = terminal.extract_snapshot(force_full_snapshot) {
                 force_full_snapshot = false;
                 let prev_snapshot = {
