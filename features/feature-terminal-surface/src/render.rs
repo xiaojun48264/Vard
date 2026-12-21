@@ -1,6 +1,7 @@
 //! GPU rendering helpers for `feature-terminal-surface` (TrueColor, grid-aligned CJK wide chars,
 //! selection highlight, inline IME composition preedit, and `rune_kit::HoverCard` link overlays).
 
+use app_kernel::PaneId;
 use app_kit::EnvironmentTokens;
 use rune::{
     Color, El, ImePurpose, LineCap, Shape, Span, TextStyle, TxHandler, canvas, col, el, rich, row,
@@ -9,8 +10,8 @@ use rune::{
 use rune_kit::{HoverCard, Placement};
 use vt_core::{CellWidth, CursorShape, CursorSnapshot, Rgb, UnderlineStyle, ViewportRow};
 
+use crate::ImeComposition;
 use crate::links::{DetectedLink, LinkKind};
-use crate::{ImeComposition, VIEWPORT_KEY};
 
 pub const HOVER_CARD_KEY: &str = "terminal-link-hover-card";
 pub const IME_PREEDIT_KEY: &str = "terminal-ime-preedit";
@@ -57,11 +58,13 @@ pub struct HoverCardHandlers {
 /// Renders one terminal row with TrueColor fg/bg, grid-aligned CJK wide characters, selection
 /// highlighting, strikethrough bars, and hovered link underlines.
 pub fn render_terminal_row(
+    pane_id: PaneId,
     row_idx: usize,
     vrow: &ViewportRow,
     style: &RowRenderStyle,
     overlays: RowOverlays,
 ) -> El {
+    let pid = pane_id.0;
     let cell_w = style.cell_w;
     let cell_h = style.cell_h;
     let default_bg = style.default_bg;
@@ -116,7 +119,7 @@ pub fn render_terminal_row(
     }
 
     let mut row_el = el()
-        .key(format!("vt-row-{row_idx}"))
+        .key(format!("p{pid}-vt-row-{row_idx}"))
         .w_full()
         .h(cell_h)
         .clip_soft(0.0);
@@ -124,7 +127,7 @@ pub fn render_terminal_row(
     // 1. Cell background fills.
     for (idx, span) in bg_spans.into_iter().enumerate() {
         row_el = row_el.child(
-            el().key(format!("vt-bg-{row_idx}-{idx}"))
+            el().key(format!("p{pid}-vt-bg-{row_idx}-{idx}"))
                 .absolute(span.start_col as f32 * cell_w, 0.0)
                 .size((span.end_col - span.start_col) as f32 * cell_w, cell_h)
                 .fill(span.color)
@@ -137,7 +140,7 @@ pub fn render_terminal_row(
         && sel_end >= sel_start
     {
         row_el = row_el.child(
-            el().key(format!("vt-sel-{row_idx}"))
+            el().key(format!("p{pid}-vt-sel-{row_idx}"))
                 .absolute(sel_start as f32 * cell_w, 0.0)
                 .size((sel_end - sel_start + 1) as f32 * cell_w, cell_h)
                 .fill(accent_color.alpha(0.32))
@@ -178,7 +181,7 @@ pub fn render_terminal_row(
             let text_owned = std::mem::take(seg_text);
             let spans_owned = std::mem::take(seg_spans);
             let mut rich_el = rich(text_owned, spans_owned)
-                .key(format!("vt-text-{row_idx}-{}", *seg_idx))
+                .key(format!("p{pid}-vt-text-{row_idx}-{}", *seg_idx))
                 .font(mono_style)
                 .color(fallback_fg);
             if start_col > 0 {
@@ -226,7 +229,7 @@ pub fn render_terminal_row(
                 }
                 row_el = row_el.child(
                     rich(cell.text.clone(), vec![span])
-                        .key(format!("vt-wide-{row_idx}-{col_idx}"))
+                        .key(format!("p{pid}-vt-wide-{row_idx}-{col_idx}"))
                         .font(mono_style)
                         .color(fg)
                         .absolute(col_idx as f32 * cell_w, 0.0)
@@ -271,7 +274,7 @@ pub fn render_terminal_row(
     // 4. Strikethrough bars.
     for (idx, span) in strike_spans.into_iter().enumerate() {
         row_el = row_el.child(
-            el().key(format!("vt-strike-{row_idx}-{idx}"))
+            el().key(format!("p{pid}-vt-strike-{row_idx}-{idx}"))
                 .absolute(span.start_col as f32 * cell_w, (cell_h * 0.55).round())
                 .size((span.end_col - span.start_col) as f32 * cell_w, 1.0)
                 .fill(span.color)
@@ -284,7 +287,7 @@ pub fn render_terminal_row(
         && link_end >= link_start
     {
         row_el = row_el.child(
-            el().key(format!("vt-link-underline-{row_idx}"))
+            el().key(format!("p{pid}-vt-link-underline-{row_idx}"))
                 .absolute(link_start as f32 * cell_w, (cell_h - 1.5).max(0.0))
                 .size((link_end - link_start + 1) as f32 * cell_w, 1.5)
                 .fill(accent_color)
@@ -298,6 +301,7 @@ pub fn render_terminal_row(
 /// Renders the terminal cursor and marks it as Rune's `.ime_cursor()` while focused so the OS
 /// positions the system IME candidate window at the exact caret cell.
 pub fn render_cursor(
+    pane_id: PaneId,
     cursor: CursorSnapshot,
     cell_w: f32,
     cell_h: f32,
@@ -343,7 +347,7 @@ pub fn render_cursor(
     };
 
     let mut cursor_el = canvas(shape)
-        .key("terminal-cursor")
+        .key(format!("p{}-terminal-cursor", pane_id.0))
         .absolute(x, y)
         .size(w, cell_h)
         .inert();
@@ -387,6 +391,7 @@ pub fn render_ime_preedit(
 pub fn build_link_hover_card_overlay(
     link: &DetectedLink,
     anchor_rect: [f32; 4],
+    boundary_key: String,
     tokens: &EnvironmentTokens,
     handlers: HoverCardHandlers,
     layer: &mut Vec<El>,
@@ -485,7 +490,7 @@ pub fn build_link_hover_card_overlay(
 
     HoverCard::new(HOVER_CARD_KEY)
         .anchor_rect(anchor_rect)
-        .boundary(VIEWPORT_KEY)
+        .boundary(boundary_key)
         .placement(Placement::Top)
         .gutter(6.0)
         .min_width(180.0)

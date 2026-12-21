@@ -1,8 +1,8 @@
 //! Vard desktop application shell (Tier 4).
 //!
 //! Aggregates `AppState` and `DesktopHost`, runs the unidirectional 4-phase tick loop on every
-//! Rune frame (`Ingest -> Derive -> React -> Persist`), and renders the single Milestone 1
-//! terminal Pane via `feature-terminal-surface`.
+//! Rune frame (`Ingest -> Derive -> React -> Persist`), and renders the multi-**Tab**, arbitrarily
+//! nested `SplitPane` + `SplitView` + tear-off `TabStrip` terminal workspace.
 
 #![forbid(unsafe_code)]
 
@@ -17,12 +17,21 @@ pub use host::DesktopHost;
 pub use ssh_launch::SshLaunchConfig;
 pub use tick::AppState;
 
-use app_kernel::{AppEvent, Environment, PaneId, VaultHost, VaultLockState};
+use std::path::PathBuf;
+
+use app_kernel::{
+    AppCommand, AppEvent, Environment, PaneId, SplitAxis, SplitNode, TabId, VaultHost,
+    VaultLockState, WorkspaceHost,
+};
 use feature_terminal_surface::{HoverCardHandlers, HoverLinkAction};
 use rune::{
-    App, AppSpec, Color, Cx, El, Ime, Key, KeyEvent, Mods, PasteHandler, Phase, PointerButton,
-    TextStyle, Tx, TxHandler, Waker, col, el, row, text,
+    App, AppSpec, Color, Cx, El, Icon, Ime, Key, KeyEvent, Mods, PasteHandler, Phase,
+    PointerButton, TextStyle, Tx, TxHandler, Waker, col, el, row, text,
 };
+use rune_kit::shell::{
+    SplitView, TabItem, TabOrientation, TabReorder, TabStrip, TabTearOut, TearOutSpec,
+};
+use rune_kit::{SplitAxis as KitSplitAxis, SplitPane};
 use ssh_core::TransportSessionState;
 use vt_core::{MouseButton, TerminalKey, TerminalModifiers};
 
@@ -32,6 +41,31 @@ use crate::vault_runtime::VaultBootstrapConfig;
 const INITIAL_PANE_ID: PaneId = PaneId(1);
 const WINDOW_SIZE: (f32, f32) = (960.0, 620.0);
 pub const STATUS_BANNER_KEY: &str = "pane-status-banner";
+pub const TAB_STRIP_KEY: &str = "vard-tab-strip";
+pub const WORKSPACE_BAR_KEY: &str = "vard-workspace-bar";
+pub const NEW_TAB_BUTTON_KEY: &str = "vard-new-tab-btn";
+pub const SPLIT_H_BUTTON_KEY: &str = "vard-split-h-btn";
+pub const SPLIT_V_BUTTON_KEY: &str = "vard-split-v-btn";
+
+static TAB_CLOSE_ICON: Icon = Icon {
+    name: "vard-tab-close",
+    view: 16.0,
+    body: r#"<path d="M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,
+};
+
+/// Returns the stable `TabStrip` item ID string for a given [`TabId`].
+pub fn tab_item_id(tab_id: TabId) -> String {
+    format!("tab-{}", tab_id.0)
+}
+
+fn parse_tab_item_id(id: &str) -> Option<TabId> {
+    id.strip_prefix("tab-")?.parse::<u64>().ok().map(TabId)
+}
+
+/// Returns the stable Rune element key for a nested [`SplitPane`] node.
+pub fn split_node_key(split_id: app_kernel::SplitId) -> String {
+    format!("split-node-{}", split_id.0)
+}
 
 /// Root Rune application state pairing `AppState` with the live `DesktopHost`.
 pub struct DesktopApp {
@@ -51,11 +85,12 @@ impl DesktopApp {
 
     /// Creates the local loopback demo Pane (default when no `--ssh` host is provided).
     pub fn new_loopback() -> Self {
-        let mut app_state = AppState::new(INITIAL_PANE_ID);
+        let host = DesktopHost::new(INITIAL_PANE_ID, "local-dev", Environment::Dev);
+        let mut app_state = AppState::from_layout(&host.workspace_layout());
         app_state.transport_state = TransportSessionState::Connected;
         Self {
             app_state,
-            host: DesktopHost::new(INITIAL_PANE_ID, "local-dev", Environment::Dev),
+            host,
             last_now: 0.0,
             last_dark: true,
         }
@@ -64,13 +99,14 @@ impl DesktopApp {
     /// Creates a real `russh` SSH2 PTY Pane backed by `DesktopHost::connect_ssh` with an ephemeral
     /// in-memory Vault (safe for tests without touching OS Keyring or `~/.ssh/config`).
     pub fn new_ssh(launch: SshLaunchConfig) -> Self {
-        let mut app_state = AppState::new(INITIAL_PANE_ID);
+        let host = DesktopHost::connect_ssh(INITIAL_PANE_ID, launch);
+        let mut app_state = AppState::from_layout(&host.workspace_layout());
         app_state.transport_state = TransportSessionState::Connecting;
-        app_state.active_tokens =
-            app_kit::EnvironmentTokens::for_environment(launch.environment, true);
+        let env = host.summary().environment;
+        app_state.active_tokens = app_kit::EnvironmentTokens::for_environment(env, true);
         Self {
             app_state,
-            host: DesktopHost::connect_ssh(INITIAL_PANE_ID, launch),
+            host,
             last_now: 0.0,
             last_dark: true,
         }
@@ -81,7 +117,29 @@ impl DesktopApp {
     pub fn new_with_vault(config: VaultBootstrapConfig) -> Self {
         let host =
             DesktopHost::new_with_vault(INITIAL_PANE_ID, "local-dev", Environment::Dev, config);
-        let mut app_state = AppState::new(INITIAL_PANE_ID);
+        let mut app_state = AppState::from_layout(&host.workspace_layout());
+        app_state.transport_state = TransportSessionState::Connected;
+        app_state.vault_status = host.vault_status();
+        Self {
+            app_state,
+            host,
+            last_now: 0.0,
+            last_dark: true,
+        }
+    }
+
+    /// Creates a `DesktopApp` restoring persisted **Tabs** and nested splits from `layout_path`.
+    pub fn new_restoring_layout(
+        layout_path: PathBuf,
+        vault_config: Option<VaultBootstrapConfig>,
+    ) -> Self {
+        let host = DesktopHost::new_restoring_layout(
+            layout_path,
+            "local-dev",
+            Environment::Dev,
+            vault_config,
+        );
+        let mut app_state = AppState::from_layout(&host.workspace_layout());
         app_state.transport_state = TransportSessionState::Connected;
         app_state.vault_status = host.vault_status();
         Self {
@@ -94,11 +152,11 @@ impl DesktopApp {
 
     /// Creates a real `russh` SSH2 PTY Pane paired with an explicit **Vault** bootstrap config.
     pub fn new_ssh_with_vault(launch: SshLaunchConfig, config: VaultBootstrapConfig) -> Self {
-        let mut app_state = AppState::new(INITIAL_PANE_ID);
-        app_state.transport_state = TransportSessionState::Connecting;
-        app_state.active_tokens =
-            app_kit::EnvironmentTokens::for_environment(launch.environment, true);
         let host = DesktopHost::connect_ssh_with_vault(INITIAL_PANE_ID, launch, config);
+        let mut app_state = AppState::from_layout(&host.workspace_layout());
+        app_state.transport_state = TransportSessionState::Connecting;
+        let env = host.summary().environment;
+        app_state.active_tokens = app_kit::EnvironmentTokens::for_environment(env, true);
         app_state.vault_status = host.vault_status();
         Self {
             app_state,
@@ -149,6 +207,15 @@ impl DesktopApp {
                 | AppEvent::PtyBackpressure { .. }
                 | AppEvent::PtyDisconnected { .. }
                 | AppEvent::QuickConnectRequested
+                | AppEvent::TabCreated { .. }
+                | AppEvent::TabSwitched { .. }
+                | AppEvent::TabClosed { .. }
+                | AppEvent::TabReordered { .. }
+                | AppEvent::TabTornOff { .. }
+                | AppEvent::TabReattached { .. }
+                | AppEvent::PaneSplit { .. }
+                | AppEvent::PaneClosed { .. }
+                | AppEvent::LayoutPersisted
                 | AppEvent::VaultUnlocked { .. }
                 | AppEvent::VaultLocked { .. }
                 | AppEvent::VaultUnlockFailed { .. }
@@ -205,50 +272,261 @@ pub fn on_ime(app: &mut DesktopApp, event: &Ime, tx: &mut Tx) -> bool {
     true
 }
 
-pub fn view(app: &DesktopApp, _cx: &mut Cx<DesktopApp>) -> El {
-    let tokens = &app.app_state.active_tokens;
+fn build_workspace_tab_bar(
+    app: &DesktopApp,
+    cx: &mut Cx<DesktopApp>,
+    tokens: &app_kit::EnvironmentTokens,
+    overlays: &mut Vec<El>,
+) -> El {
+    let layout = &app.app_state.workspace_layout;
+    let can_close = layout.tabs.len() > 1;
+    let active_id = tab_item_id(layout.active_tab_id);
 
-    let paste_handler = PasteHandler::new(|app: &mut DesktopApp, text: &str, tx: &mut Tx| {
-        app.dispatch_input(TickInput::Paste(text.to_owned()), tx);
-    });
+    let tab_items: Vec<TabItem<'_, DesktopApp>> = layout
+        .tabs
+        .iter()
+        .map(|tab| {
+            let pane_count = tab.pane_ids().len();
+            let label = if pane_count > 1 {
+                format!("{} ({pane_count})", tab.title)
+            } else {
+                tab.title.clone()
+            };
+            TabItem::new(tab_item_id(tab.id), label).closable(can_close)
+        })
+        .collect();
 
-    if !app.app_state.vault_status.lock_state.is_unlocked() {
-        return build_vault_lock_screen(app).on_paste_handler(paste_handler);
+    let new_tab_btn = el()
+        .key(NEW_TAB_BUTTON_KEY)
+        .role("button")
+        .label("New Tab")
+        .px(8.0)
+        .py(4.0)
+        .radius(5.0)
+        .fill(tokens.header_bg)
+        .border(1.0, tokens.accent_border.alpha(0.35))
+        .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+            app.dispatch_input(
+                TickInput::Command(AppCommand::CreateTab { title: None }),
+                tx,
+            );
+        })
+        .child(
+            text("+")
+                .font(TextStyle::new(12.5, 700.0).mono())
+                .color(tokens.terminal_fg),
+        );
+
+    let strip = TabStrip::new(TAB_STRIP_KEY, TabOrientation::Horizontal)
+        .tabs(tab_items)
+        .active(Some(active_id.as_str()))
+        .viewport_width(cx.layout_size("vard-tab-strip-slot").map(|z| z[0]))
+        .drag_state(&app.app_state.tab_drag, |app: &mut DesktopApp| {
+            &mut app.app_state.tab_drag
+        })
+        .tear_out(Some(TearOutSpec::default()))
+        .close_icon(&TAB_CLOSE_ICON)
+        .trailing_action(new_tab_btn)
+        .on_select(|app: &mut DesktopApp, id: &str, tx: &mut Tx| {
+            if let Some(tab_id) = parse_tab_item_id(id) {
+                app.dispatch_input(TickInput::Command(AppCommand::SwitchTab(tab_id)), tx);
+            }
+        })
+        .on_close(|app: &mut DesktopApp, id: &str, tx: &mut Tx| {
+            if let Some(tab_id) = parse_tab_item_id(id) {
+                app.dispatch_input(TickInput::Command(AppCommand::CloseTab(tab_id)), tx);
+            }
+        })
+        .on_reorder(|app: &mut DesktopApp, r: TabReorder, tx: &mut Tx| {
+            app.dispatch_input(
+                TickInput::Command(AppCommand::ReorderTab {
+                    from_index: r.from,
+                    to_index: r.to,
+                }),
+                tx,
+            );
+        })
+        .on_tear_out(|app: &mut DesktopApp, t: TabTearOut, tx: &mut Tx| {
+            if let Some(tab_id) = parse_tab_item_id(&t.id) {
+                let drop_position_tenths = t
+                    .window_point
+                    .map(|[x, y]| [(x * 10.0).round() as i32, (y * 10.0).round() as i32]);
+                tx.instant();
+                app.dispatch_input(
+                    TickInput::Command(AppCommand::TearOffTab {
+                        tab_id,
+                        drop_position_tenths,
+                    }),
+                    tx,
+                );
+            }
+        })
+        .build_layered(&tokens.kit, overlays);
+
+    let focused_pane = app.app_state.focused_pane_id().unwrap_or(INITIAL_PANE_ID);
+
+    let split_h_btn = el()
+        .key(SPLIT_H_BUTTON_KEY)
+        .role("button")
+        .label("Split Horizontal")
+        .px(7.0)
+        .py(4.0)
+        .radius(5.0)
+        .fill(tokens.header_bg)
+        .border(1.0, tokens.accent_border.alpha(0.35))
+        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+            let target = app.app_state.focused_pane_id().unwrap_or(focused_pane);
+            app.dispatch_input(
+                TickInput::Command(AppCommand::SplitPane {
+                    pane_id: target,
+                    axis: SplitAxis::Horizontal,
+                }),
+                tx,
+            );
+        })
+        .child(
+            text("Split |")
+                .font(TextStyle::new(11.0, 600.0).mono())
+                .color(tokens.terminal_fg),
+        );
+
+    let split_v_btn = el()
+        .key(SPLIT_V_BUTTON_KEY)
+        .role("button")
+        .label("Split Vertical")
+        .px(7.0)
+        .py(4.0)
+        .radius(5.0)
+        .fill(tokens.header_bg)
+        .border(1.0, tokens.accent_border.alpha(0.35))
+        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+            let target = app.app_state.focused_pane_id().unwrap_or(focused_pane);
+            app.dispatch_input(
+                TickInput::Command(AppCommand::SplitPane {
+                    pane_id: target,
+                    axis: SplitAxis::Vertical,
+                }),
+                tx,
+            );
+        })
+        .child(
+            text("Split —")
+                .font(TextStyle::new(11.0, 600.0).mono())
+                .color(tokens.terminal_fg),
+        );
+
+    let mut actions = row()
+        .gap(6.0)
+        .items_center()
+        .child(split_h_btn)
+        .child(split_v_btn);
+
+    for detached in &layout.detached_windows {
+        for tab in &detached.tabs {
+            let win_id = detached.id;
+            let tab_id = tab.id;
+            let chip = el()
+                .key(format!("detached-tab-{}", tab_id.0))
+                .role("button")
+                .label(format!("Reattach {}", tab.title))
+                .px(7.0)
+                .py(4.0)
+                .radius(5.0)
+                .fill(tokens.badge_bg)
+                .border(1.0, tokens.accent_border)
+                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    tx.instant();
+                    app.dispatch_input(
+                        TickInput::Command(AppCommand::ReattachTab {
+                            window_id: win_id,
+                            tab_id,
+                        }),
+                        tx,
+                    );
+                })
+                .child(
+                    text(format!("↩ {}", tab.title))
+                        .font(TextStyle::new(11.0, 600.0).mono())
+                        .color(tokens.badge_fg),
+                );
+            actions = actions.child(chip);
+        }
     }
 
-    let summary = app.host.summary();
+    row()
+        .key(WORKSPACE_BAR_KEY)
+        .w_full()
+        .h(38.0)
+        .px(4.0)
+        .gap(8.0)
+        .items_center()
+        .fill(tokens.header_bg)
+        .radius(6.0)
+        .clip_soft(6.0)
+        .child(
+            el().key("vard-tab-strip-slot")
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .h_full()
+                .clip_soft(0.0)
+                .child(strip),
+        )
+        .child(actions)
+}
 
-    let viewport = app
-        .app_state
-        .terminal
+fn build_pane_element(
+    app: &DesktopApp,
+    pane_id: PaneId,
+    tokens: &app_kit::EnvironmentTokens,
+) -> El {
+    let Some(surface) = app.app_state.terminal(pane_id) else {
+        return el()
+            .key(format!("missing-pane-{}", pane_id.0))
+            .w_full()
+            .h_full();
+    };
+    let summary = app
+        .host
+        .summary_for_pane(pane_id)
+        .unwrap_or_else(|| app.host.summary());
+
+    let viewport = surface
         .build_viewport(tokens)
         .pointer_buttons([PointerButton::Secondary, PointerButton::Middle])
-        .on_layout(|app: &mut DesktopApp, [x, y, w, h]| {
-            app.app_state
-                .push_input(TickInput::ViewportOrigin { x_pt: x, y_pt: y });
-            app.dispatch_input_no_tx(TickInput::ViewportResized {
+        .on_layout(move |app: &mut DesktopApp, [x, y, w, h]| {
+            app.app_state.push_input(TickInput::PaneViewportOrigin {
+                pane_id,
+                x_pt: x,
+                y_pt: y,
+            });
+            app.dispatch_input_no_tx(TickInput::PaneViewportResized {
+                pane_id,
                 width_pt: w,
                 height_pt: h,
             });
         })
-        .on_drag(|app: &mut DesktopApp, drag, tx: &mut Tx| {
+        .on_drag(move |app: &mut DesktopApp, drag, tx: &mut Tx| {
             let Some(button) = translate_pointer_button(tx.button()) else {
                 return;
             };
             let input = match drag.phase {
-                Phase::Down => TickInput::PointerDown {
+                Phase::Down => TickInput::PanePointerDown {
+                    pane_id,
                     x_pt: drag.x,
                     y_pt: drag.y,
                     button,
                     mods: translate_rune_mods(drag.press_mods()),
                 },
-                Phase::Move => TickInput::PointerDrag {
+                Phase::Move => TickInput::PanePointerDrag {
+                    pane_id,
                     x_pt: drag.x,
                     y_pt: drag.y,
                     button,
                     mods: translate_rune_mods(tx.mods()),
                 },
-                Phase::Up => TickInput::PointerUp {
+                Phase::Up => TickInput::PanePointerUp {
+                    pane_id,
                     x_pt: drag.x,
                     y_pt: drag.y,
                     button,
@@ -258,9 +536,10 @@ pub fn view(app: &DesktopApp, _cx: &mut Cx<DesktopApp>) -> El {
             };
             app.dispatch_input(input, tx);
         })
-        .on_pointer_move_local(|app: &mut DesktopApp, ev, tx: &mut Tx| {
+        .on_pointer_move_local(move |app: &mut DesktopApp, ev, tx: &mut Tx| {
             app.dispatch_input(
-                TickInput::PointerMove {
+                TickInput::PanePointerMove {
+                    pane_id,
                     x_pt: ev.x,
                     y_pt: ev.y,
                     mods: translate_rune_mods(tx.mods()),
@@ -268,12 +547,12 @@ pub fn view(app: &DesktopApp, _cx: &mut Cx<DesktopApp>) -> El {
                 tx,
             );
         })
-        .on_hover_change(|app: &mut DesktopApp, over, tx: &mut Tx| {
+        .on_hover_change(move |app: &mut DesktopApp, over, tx: &mut Tx| {
             if !over {
-                app.dispatch_input(TickInput::PointerLeave, tx);
+                app.dispatch_input(TickInput::PanePointerLeave { pane_id }, tx);
             }
         })
-        .on_wheel(|app: &mut DesktopApp, ev, tx: &mut Tx| {
+        .on_wheel(move |app: &mut DesktopApp, ev, tx: &mut Tx| {
             // Positive dy moves content down (scrolling up into scrollback history / WheelUp).
             let lines = if ev.dy.abs() < 1.0 {
                 0
@@ -282,7 +561,8 @@ pub fn view(app: &DesktopApp, _cx: &mut Cx<DesktopApp>) -> El {
             };
             if lines != 0 {
                 app.dispatch_input(
-                    TickInput::Wheel {
+                    TickInput::PaneWheel {
+                        pane_id,
                         x_pt: ev.x,
                         y_pt: ev.y,
                         delta_lines: lines,
@@ -296,10 +576,72 @@ pub fn view(app: &DesktopApp, _cx: &mut Cx<DesktopApp>) -> El {
             }
         });
 
-    let pane = app
-        .app_state
-        .terminal
-        .build_pane_frame(summary, tokens, viewport);
+    surface.build_pane_frame(summary, tokens, viewport)
+}
+
+fn build_split_tree(app: &DesktopApp, node: &SplitNode, tokens: &app_kit::EnvironmentTokens) -> El {
+    match node {
+        SplitNode::Leaf(pane_id) => build_pane_element(app, *pane_id, tokens),
+        SplitNode::Split {
+            id,
+            axis,
+            ratio,
+            first,
+            second,
+        } => {
+            let split_id = *id;
+            let first_el = build_split_tree(app, first, tokens);
+            let second_el = build_split_tree(app, second, tokens);
+            let kit_axis = match axis {
+                SplitAxis::Horizontal => KitSplitAxis::Horizontal,
+                SplitAxis::Vertical => KitSplitAxis::Vertical,
+            };
+            SplitPane::new(kit_axis, *ratio, first_el, second_el)
+                .key(split_node_key(split_id))
+                .min_sizes(120.0, 90.0)
+                .on_change(move |app: &mut DesktopApp, next_ratio| {
+                    let ratio_bps = (next_ratio.clamp(0.0, 1.0) * 10_000.0).round() as u16;
+                    app.dispatch_input_no_tx(TickInput::Command(AppCommand::SetSplitRatio {
+                        split_id,
+                        ratio_bps,
+                    }));
+                })
+                .on_double_press(move |app: &mut DesktopApp| {
+                    app.dispatch_input_no_tx(TickInput::Command(AppCommand::SetSplitRatio {
+                        split_id,
+                        ratio_bps: 5_000,
+                    }));
+                })
+                .build(&tokens.kit)
+        }
+    }
+}
+
+pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
+    let tokens = &app.app_state.active_tokens;
+
+    let paste_handler = PasteHandler::new(|app: &mut DesktopApp, text: &str, tx: &mut Tx| {
+        app.dispatch_input(TickInput::Paste(text.to_owned()), tx);
+    });
+
+    if !app.app_state.vault_status.lock_state.is_unlocked() {
+        return build_vault_lock_screen(app).on_paste_handler(paste_handler);
+    }
+
+    let mut overlays = Vec::new();
+    let tab_bar = build_workspace_tab_bar(app, cx, tokens, &mut overlays);
+
+    let active_content = match app.app_state.workspace_layout.active_tab() {
+        Some(tab) => build_split_tree(app, &tab.root, tokens),
+        None => el().key("empty-workspace").w_full().h_full(),
+    };
+
+    let shell_main = SplitView::new(active_content)
+        .titlebar(false)
+        .flat_main(true)
+        .no_background()
+        .reduced_motion(true)
+        .build(&tokens.kit);
 
     let mut base = col()
         .key("vard-root")
@@ -308,41 +650,72 @@ pub fn view(app: &DesktopApp, _cx: &mut Cx<DesktopApp>) -> El {
         .px(8.0)
         .py(8.0)
         .gap(6.0)
-        .fill(tokens.surface_bg);
+        .fill(tokens.surface_bg)
+        .child(tab_bar);
 
     if let Some(banner) = build_status_banner(&app.app_state, tokens) {
         base = base.child(banner);
     }
 
-    let base = base.child(pane);
+    let base = base.child(
+        el().key("vard-workspace-body")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(shell_main),
+    );
 
-    let mut overlays = Vec::new();
-    if !app.app_state.auth_dialog.is_open() {
+    if !app.app_state.auth_dialog.is_open()
+        && let Some(focused_pane_id) = app.app_state.focused_pane_id()
+        && let Some(surface) = app.app_state.terminal(focused_pane_id)
+    {
         let mut hover_overlays = Vec::new();
         let hover_handlers = HoverCardHandlers {
-            on_copy: Some(TxHandler::new(|app: &mut DesktopApp, tx: &mut Tx| {
-                app.dispatch_input(TickInput::HoverLinkAction(HoverLinkAction::CopyTarget), tx);
+            on_copy: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
+                app.dispatch_input(
+                    TickInput::PaneHoverLinkAction {
+                        pane_id: focused_pane_id,
+                        action: HoverLinkAction::CopyTarget,
+                    },
+                    tx,
+                );
             })),
-            on_open_url: Some(TxHandler::new(|app: &mut DesktopApp, tx: &mut Tx| {
-                app.dispatch_input(TickInput::HoverLinkAction(HoverLinkAction::OpenUrl), tx);
+            on_open_url: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
+                app.dispatch_input(
+                    TickInput::PaneHoverLinkAction {
+                        pane_id: focused_pane_id,
+                        action: HoverLinkAction::OpenUrl,
+                    },
+                    tx,
+                );
             })),
-            on_insert_path: Some(TxHandler::new(|app: &mut DesktopApp, tx: &mut Tx| {
-                app.dispatch_input(TickInput::HoverLinkAction(HoverLinkAction::InsertPath), tx);
+            on_insert_path: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
+                app.dispatch_input(
+                    TickInput::PaneHoverLinkAction {
+                        pane_id: focused_pane_id,
+                        action: HoverLinkAction::InsertPath,
+                    },
+                    tx,
+                );
             })),
         };
-        app.app_state.terminal.build_hover_card_overlay(
-            tokens,
-            hover_handlers,
-            &mut hover_overlays,
-        );
+        surface.build_hover_card_overlay(tokens, hover_handlers, &mut hover_overlays);
         for overlay in hover_overlays {
-            let overlay = overlay.on_hover_change(|app: &mut DesktopApp, over, tx: &mut Tx| {
-                app.dispatch_input(TickInput::HoverCardHovered(over), tx);
-            });
+            let overlay =
+                overlay.on_hover_change(move |app: &mut DesktopApp, over, tx: &mut Tx| {
+                    app.dispatch_input(
+                        TickInput::PaneHoverCardHovered {
+                            pane_id: focused_pane_id,
+                            hovered: over,
+                        },
+                        tx,
+                    );
+                });
             overlays.push(overlay);
         }
     }
 
+    let summary = app.host.summary();
     let overlays_before_dialog = overlays.len();
     auth_dialog::build_auth_dialog(
         &app.app_state.auth_dialog,
@@ -363,14 +736,12 @@ pub fn view(app: &DesktopApp, _cx: &mut Cx<DesktopApp>) -> El {
         *panel = owned.on_paste_handler(paste_handler.clone());
     }
 
-    let root = if overlays.is_empty() {
-        base
-    } else {
-        rune_kit::root(base, overlays)
-    };
+    // Always wrap in `rune_kit::root` so mounting overlays (such as `TabStrip` tear-out ghosts,
+    // `HoverCard`, or `AuthDialog`) never alters root tree topology or cancels active pointer drags.
+    let root = rune_kit::root(base, overlays);
 
     // Attach paste handler to the outermost root so clipboard paste works even while non-modal
-    // overlays (such as `HoverCard`) are open.
+    // overlays (such as `HoverCard` or `TabStrip` drag ghosts) are open.
     root.on_paste_handler(paste_handler)
 }
 
@@ -397,7 +768,7 @@ fn build_status_banner(state: &AppState, tokens: &app_kit::EnvironmentTokens) ->
         is_error = true;
     }
 
-    let drops = state.terminal.backpressure_drops();
+    let drops = state.total_backpressure_drops();
     if drops > 0 {
         parts.push(format!("PTY backpressure: {drops} dropped"));
     }
@@ -583,7 +954,8 @@ pub fn run_native() {
                 if let Some(launch) = SshLaunchConfig::from_env_and_args() {
                     DesktopApp::new_ssh_with_vault(launch, vault)
                 } else {
-                    DesktopApp::new_with_vault(vault)
+                    let layout_path = vault.default_layout_path();
+                    DesktopApp::new_restoring_layout(layout_path, Some(vault))
                 }
             },
             view,

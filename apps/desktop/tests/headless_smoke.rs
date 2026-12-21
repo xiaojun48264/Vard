@@ -1,7 +1,10 @@
 use std::time::{Duration, Instant};
 
-use app_kernel::{ChallengeId, HostId};
-use feature_terminal_surface::{IME_PREEDIT_KEY, VIEWPORT_PAD_X, VIEWPORT_PAD_Y};
+use app_kernel::{ChallengeId, HostId, PaneId};
+use feature_terminal_surface::{
+    IME_PREEDIT_KEY, VIEWPORT_PAD_X, VIEWPORT_PAD_Y, pane_env_badge_key, pane_frame_key,
+    pane_grid_key, pane_header_key, pane_meta_key, pane_title_key, pane_viewport_key,
+};
 use rune::{Env, Ime, Key, KeyEvent, Mods, Runtime};
 use ssh_core::{AuthChallenge, AuthChallengeKind, AuthResponse, TransportSessionState};
 use tokio::sync::oneshot;
@@ -26,7 +29,8 @@ fn headless_single_pane_renders_without_overflow_and_echoes_keys() {
         if rt
             .state
             .app_state
-            .terminal
+            .focused_terminal()
+            .unwrap()
             .snapshot()
             .grid
             .plain_text()
@@ -37,16 +41,18 @@ fn headless_single_pane_renders_without_overflow_and_echoes_keys() {
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    for key in [
-        "vard-root",
-        "terminal-pane-frame",
-        "terminal-header",
-        "pane-environment-badge",
-        "pane-title",
-        "pane-meta",
-        "terminal-viewport",
-        "terminal-grid",
-    ] {
+    let p1 = PaneId(1);
+    let expected_keys = [
+        "vard-root".to_owned(),
+        pane_frame_key(p1),
+        pane_header_key(p1),
+        pane_env_badge_key(p1),
+        pane_title_key(p1),
+        pane_meta_key(p1),
+        pane_viewport_key(p1),
+        pane_grid_key(p1),
+    ];
+    for key in &expected_keys {
         let rect = rt
             .presented(key)
             .unwrap_or_else(|| panic!("expected element `{key}` in presented tree"))
@@ -85,7 +91,8 @@ fn headless_single_pane_renders_without_overflow_and_echoes_keys() {
         if rt
             .state
             .app_state
-            .terminal
+            .focused_terminal()
+            .unwrap()
             .snapshot()
             .grid
             .plain_text()
@@ -121,7 +128,8 @@ fn headless_ime_preedit_cjk_commit_and_link_hover_card_render_within_bounds() {
         if rt
             .state
             .app_state
-            .terminal
+            .focused_terminal()
+            .unwrap()
             .snapshot()
             .grid
             .plain_text()
@@ -182,7 +190,7 @@ fn headless_ime_preedit_cjk_commit_and_link_hover_card_render_within_bounds() {
         });
         rt.frame(t);
         t += 1.0 / 60.0;
-        let snap = rt.state.app_state.terminal.snapshot();
+        let snap = rt.state.app_state.focused_terminal().unwrap().snapshot();
         if let Some((idx, _)) = snap
             .grid
             .rows
@@ -198,7 +206,7 @@ fn headless_ime_preedit_cjk_commit_and_link_hover_card_render_within_bounds() {
     let url_row_idx = url_row_idx.expect("expected URL loopback echo in VT snapshot");
 
     // 3. Hover over the URL cell and verify HoverCard renders within window bounds.
-    let (cell_w, cell_h) = rt.state.app_state.terminal.cell_size();
+    let (cell_w, cell_h) = rt.state.app_state.focused_terminal().unwrap().cell_size();
     // "[loopback] " is 11 cols, so URL starts at col 11.
     rt.update(|app, _tx| {
         app.app_state.push_input(TickInput::PointerHover {
@@ -212,7 +220,8 @@ fn headless_ime_preedit_cjk_commit_and_link_hover_card_render_within_bounds() {
     assert_eq!(
         rt.state
             .app_state
-            .terminal
+            .focused_terminal()
+            .unwrap()
             .hovered_link()
             .map(|l| l.target.as_str()),
         Some("https://vard.dev/docs")
@@ -285,7 +294,10 @@ fn headless_on_key_returns_accurate_handled_and_status_banner_and_overlay_paste_
     rt.update(|app, _tx| {
         app.app_state.transport_state = TransportSessionState::Disconnected;
         app.app_state.last_transport_error = Some("connection reset by peer".to_owned());
-        app.app_state.terminal.record_backpressure_drop();
+        app.app_state
+            .focused_terminal_mut()
+            .unwrap()
+            .record_backpressure_drop();
     });
     rt.frame(1.0 / 60.0);
     let banner_rect = rt

@@ -39,6 +39,12 @@ pub enum BindAction {
     CopySelection,
     PasteClipboard,
     QuickConnect,
+    NewTab,
+    ClosePane,
+    SplitHorizontal,
+    SplitVertical,
+    FocusNextPane,
+    FocusPrevPane,
 }
 
 /// Compile-time shortcut binding entry.
@@ -80,6 +86,13 @@ const SUPER: TerminalModifiers = TerminalModifiers {
     ctrl: false,
     alt: false,
     shift: false,
+    super_key: true,
+};
+
+const SUPER_SHIFT: TerminalModifiers = TerminalModifiers {
+    ctrl: false,
+    alt: false,
+    shift: true,
     super_key: true,
 };
 
@@ -127,6 +140,115 @@ pub const DEFAULT_BINDS: &[Bind] = &[
             mods: SUPER,
         },
         action: BindAction::QuickConnect,
+        layer: BindLayer::WindowAccelerator,
+        takes_from_pane: true,
+    },
+    // Workspace Tab & Split accelerators (never bind bare Ctrl+<letter> so terminal PTY stays lossless)
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Char('t'),
+            mods: CTRL_SHIFT,
+        },
+        action: BindAction::NewTab,
+        layer: BindLayer::WindowAccelerator,
+        takes_from_pane: true,
+    },
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Char('t'),
+            mods: SUPER,
+        },
+        action: BindAction::NewTab,
+        layer: BindLayer::WindowAccelerator,
+        takes_from_pane: true,
+    },
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Char('w'),
+            mods: CTRL_SHIFT,
+        },
+        action: BindAction::ClosePane,
+        layer: BindLayer::WindowAccelerator,
+        takes_from_pane: true,
+    },
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Char('w'),
+            mods: SUPER,
+        },
+        action: BindAction::ClosePane,
+        layer: BindLayer::WindowAccelerator,
+        takes_from_pane: true,
+    },
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Char('d'),
+            mods: CTRL_SHIFT,
+        },
+        action: BindAction::SplitHorizontal,
+        layer: BindLayer::WindowAccelerator,
+        takes_from_pane: true,
+    },
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Char('d'),
+            mods: SUPER,
+        },
+        action: BindAction::SplitHorizontal,
+        layer: BindLayer::WindowAccelerator,
+        takes_from_pane: true,
+    },
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Char('e'),
+            mods: CTRL_SHIFT,
+        },
+        action: BindAction::SplitVertical,
+        layer: BindLayer::WindowAccelerator,
+        takes_from_pane: true,
+    },
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Char('d'),
+            mods: SUPER_SHIFT,
+        },
+        action: BindAction::SplitVertical,
+        layer: BindLayer::WindowAccelerator,
+        takes_from_pane: true,
+    },
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Char(']'),
+            mods: CTRL_SHIFT,
+        },
+        action: BindAction::FocusNextPane,
+        layer: BindLayer::WindowAccelerator,
+        takes_from_pane: true,
+    },
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Char('['),
+            mods: CTRL_SHIFT,
+        },
+        action: BindAction::FocusPrevPane,
+        layer: BindLayer::WindowAccelerator,
+        takes_from_pane: true,
+    },
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Char(']'),
+            mods: SUPER,
+        },
+        action: BindAction::FocusNextPane,
+        layer: BindLayer::WindowAccelerator,
+        takes_from_pane: true,
+    },
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Char('['),
+            mods: SUPER,
+        },
+        action: BindAction::FocusPrevPane,
         layer: BindLayer::WindowAccelerator,
         takes_from_pane: true,
     },
