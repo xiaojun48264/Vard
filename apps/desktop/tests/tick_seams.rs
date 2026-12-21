@@ -3,8 +3,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use app_kernel::{
-    AppCommand, AppEvent, Environment, HostId, PaneId, PaneSummary, PtySendResult, TabId,
-    TerminalHost, WorkspaceHost, WorkspaceSummary,
+    AppCommand, AppEvent, Environment, HostId, HostSummary, PaneId, PaneSummary, PtySendResult,
+    TabId, TerminalHost, VaultHost, VaultLockState, VaultStatusProjection, VaultUnlockMode,
+    WorkspaceHost, WorkspaceSummary,
 };
 use bytes::Bytes;
 use crossbeam_channel::{Receiver, TryRecvError};
@@ -124,6 +125,31 @@ impl WorkspaceHost for FakeHost {
     fn mark_layout_dirty(&mut self) {
         self.layout_dirty = true;
     }
+}
+
+impl VaultHost for FakeHost {
+    fn vault_status(&self) -> VaultStatusProjection {
+        VaultStatusProjection {
+            lock_state: VaultLockState::Unlocked {
+                mode: VaultUnlockMode::Keyring,
+            },
+            host_count: 0,
+            snippet_count: 0,
+            tunnel_count: 0,
+            ssh_config_diagnostics: Vec::new(),
+            managed_export_enabled: false,
+            managed_include_configured: false,
+            last_error: None,
+        }
+    }
+
+    fn host_summaries(&self) -> Vec<HostSummary> {
+        Vec::new()
+    }
+
+    fn mark_vault_dirty(&mut self) {}
+
+    fn mark_vard_ssh_config_dirty(&mut self) {}
 }
 
 impl TickHost for FakeHost {
