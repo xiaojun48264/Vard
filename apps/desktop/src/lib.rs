@@ -12,8 +12,9 @@ pub mod tick;
 pub use host::DesktopHost;
 pub use tick::AppState;
 
-use app_kernel::{Environment, PaneId};
-use rune::{AppSpec, Cx, El, Key, KeyEvent, Tx, Waker, col};
+use app_kernel::{AppEvent, Environment, PaneId};
+use feature_terminal_surface::{HoverCardHandlers, HoverLinkAction};
+use rune::{App, AppSpec, Cx, El, Ime, Key, KeyEvent, Phase, Tx, TxHandler, Waker, col};
 use vt_core::{TerminalKey, TerminalModifiers};
 
 use crate::tick::{FrameCtx, TickInput, run_tick};
@@ -49,6 +50,28 @@ impl DesktopApp {
         )
     }
 
+    fn flush_platform_effects(&mut self, tx: &mut Tx) {
+        for event in self.host.drain_events() {
+            match event {
+                AppEvent::ClipboardCopyReady { text, .. } => {
+                    tx.copy(text);
+                }
+                AppEvent::ClipboardPasteRequested { .. } => {
+                    tx.request_paste();
+                }
+                AppEvent::OpenExternalUrlRequested { url } => {
+                    let _ = tx.open_url(&url);
+                }
+                AppEvent::PaneSnapshotUpdated { .. }
+                | AppEvent::PaneTitleChanged { .. }
+                | AppEvent::PaneCwdChanged { .. }
+                | AppEvent::PaneBell { .. }
+                | AppEvent::PtyBackpressure { .. }
+                | AppEvent::QuickConnectRequested => {}
+            }
+        }
+    }
+
     /// Drives one 4-phase tick directly (used by Rune headless integration tests).
     pub fn step_tick_for_test(&mut self, now_secs: f64) -> bool {
         self.step_tick(now_secs, self.last_dark)
@@ -65,16 +88,41 @@ fn setup(app: &mut DesktopApp, waker: Waker) {
     app.host.set_waker(waker);
 }
 
-fn poll(app: &mut DesktopApp, now: f64, _tx: &mut Tx) -> bool {
-    app.step_tick(now, app.last_dark)
+fn poll(app: &mut DesktopApp, now: f64, tx: &mut Tx) -> bool {
+    let changed = app.step_tick(now, app.last_dark);
+    app.flush_platform_effects(tx);
+    changed
 }
 
-pub fn on_key(app: &mut DesktopApp, event: &KeyEvent, _tx: &mut Tx) -> bool {
+pub fn on_key(app: &mut DesktopApp, event: &KeyEvent, tx: &mut Tx) -> bool {
     let Some((key, mods)) = translate_rune_key(event) else {
         return false;
     };
     app.app_state.push_input(TickInput::Key { key, mods });
     app.step_tick(app.last_now, app.last_dark);
+    app.flush_platform_effects(tx);
+    true
+}
+
+pub fn on_ime(app: &mut DesktopApp, event: &Ime, tx: &mut Tx) -> bool {
+    match event {
+        Ime::Preedit(text, range, _clauses) => {
+            app.app_state.push_input(TickInput::ImePreedit {
+                text: text.clone(),
+                cursor_range: *range,
+            });
+        }
+        Ime::Commit(text) => {
+            app.app_state.push_input(TickInput::ImeCommit(text.clone()));
+        }
+        Ime::Disabled => {
+            app.app_state.push_input(TickInput::ImeCancel);
+        }
+        Ime::Enabled | Ime::Select(_) => return false,
+    }
+    tx.instant();
+    app.step_tick(app.last_now, app.last_dark);
+    app.flush_platform_effects(tx);
     true
 }
 
@@ -86,14 +134,50 @@ pub fn view(app: &DesktopApp, _cx: &mut Cx<DesktopApp>) -> El {
         .app_state
         .terminal
         .build_viewport(tokens)
-        .on_layout(|app: &mut DesktopApp, [_x, _y, w, h]| {
+        .on_layout(|app: &mut DesktopApp, [x, y, w, h]| {
+            app.app_state.terminal.set_viewport_origin(x, y);
             app.app_state.push_input(TickInput::ViewportResized {
                 width_pt: w,
                 height_pt: h,
             });
             app.step_tick(app.last_now, app.last_dark);
         })
-        .on_wheel(|app: &mut DesktopApp, ev, _tx: &mut Tx| {
+        .on_drag(|app: &mut DesktopApp, drag, tx: &mut Tx| {
+            let input = match drag.phase {
+                Phase::Down => TickInput::PointerSelectStart {
+                    x_pt: drag.x,
+                    y_pt: drag.y,
+                },
+                Phase::Move => TickInput::PointerSelectMove {
+                    x_pt: drag.x,
+                    y_pt: drag.y,
+                },
+                Phase::Up => TickInput::PointerSelectEnd {
+                    x_pt: drag.x,
+                    y_pt: drag.y,
+                    cancelled: drag.cancelled(),
+                },
+            };
+            app.app_state.push_input(input);
+            app.step_tick(app.last_now, app.last_dark);
+            app.flush_platform_effects(tx);
+        })
+        .on_pointer_move_local(|app: &mut DesktopApp, ev, tx: &mut Tx| {
+            app.app_state.push_input(TickInput::PointerHover {
+                x_pt: ev.x,
+                y_pt: ev.y,
+            });
+            app.step_tick(app.last_now, app.last_dark);
+            app.flush_platform_effects(tx);
+        })
+        .on_hover_change(|app: &mut DesktopApp, over, tx: &mut Tx| {
+            if !over {
+                app.app_state.push_input(TickInput::PointerLeave);
+                app.step_tick(app.last_now, app.last_dark);
+                app.flush_platform_effects(tx);
+            }
+        })
+        .on_wheel(|app: &mut DesktopApp, ev, tx: &mut Tx| {
             // Positive dy moves content down (scrolling up into scrollback history).
             let lines = if ev.dy.abs() < 1.0 {
                 0
@@ -103,6 +187,7 @@ pub fn view(app: &DesktopApp, _cx: &mut Cx<DesktopApp>) -> El {
             if lines != 0 {
                 app.app_state.push_input(TickInput::ScrollLines(lines));
                 app.step_tick(app.last_now, app.last_dark);
+                app.flush_platform_effects(tx);
                 true
             } else {
                 false
@@ -114,14 +199,57 @@ pub fn view(app: &DesktopApp, _cx: &mut Cx<DesktopApp>) -> El {
         .terminal
         .build_pane_frame(summary, tokens, viewport);
 
-    col()
+    let mut overlays = Vec::new();
+    let hover_handlers = HoverCardHandlers {
+        on_copy: Some(TxHandler::new(|app: &mut DesktopApp, tx: &mut Tx| {
+            app.app_state
+                .push_input(TickInput::HoverLinkAction(HoverLinkAction::CopyTarget));
+            app.step_tick(app.last_now, app.last_dark);
+            app.flush_platform_effects(tx);
+        })),
+        on_open_url: Some(TxHandler::new(|app: &mut DesktopApp, tx: &mut Tx| {
+            app.app_state
+                .push_input(TickInput::HoverLinkAction(HoverLinkAction::OpenUrl));
+            app.step_tick(app.last_now, app.last_dark);
+            app.flush_platform_effects(tx);
+        })),
+        on_insert_path: Some(TxHandler::new(|app: &mut DesktopApp, tx: &mut Tx| {
+            app.app_state
+                .push_input(TickInput::HoverLinkAction(HoverLinkAction::InsertPath));
+            app.step_tick(app.last_now, app.last_dark);
+            app.flush_platform_effects(tx);
+        })),
+    };
+    app.app_state
+        .terminal
+        .build_hover_card_overlay(tokens, hover_handlers, &mut overlays);
+
+    let mut root = col()
         .key("vard-root")
         .w_full()
         .h_full()
         .px(8.0)
         .py(8.0)
         .fill(tokens.surface_bg)
-        .child(pane)
+        .on_paste(|app: &mut DesktopApp, text: &str, tx: &mut Tx| {
+            app.app_state.push_input(TickInput::Paste(text.to_owned()));
+            app.step_tick(app.last_now, app.last_dark);
+            app.flush_platform_effects(tx);
+        })
+        .child(pane);
+
+    for overlay in overlays {
+        let overlay = overlay.on_hover_change(|app: &mut DesktopApp, over, _tx: &mut Tx| {
+            app.app_state.terminal.set_hover_card_hovered(over);
+            if !over {
+                app.app_state.push_input(TickInput::PointerLeave);
+                app.step_tick(app.last_now, app.last_dark);
+            }
+        });
+        root = root.child(overlay);
+    }
+
+    root
 }
 
 fn translate_rune_key(event: &KeyEvent) -> Option<(TerminalKey, TerminalModifiers)> {
@@ -175,5 +303,5 @@ pub fn app_spec() -> AppSpec<DesktopApp> {
 
 /// Launches the Vard native desktop application (or runs headless when passed `--snap`/`--tree`).
 pub fn run_native() {
-    rune::run(app_spec());
+    App::new(app_spec()).on_ime(on_ime).run();
 }

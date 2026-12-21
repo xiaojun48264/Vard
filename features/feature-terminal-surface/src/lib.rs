@@ -7,14 +7,27 @@
 
 #![forbid(unsafe_code)]
 
-use app_kernel::{AppCommand, AppEvent, BindAction, PaneId, PaneSummary, TerminalHost, resolve_bind};
-use app_kit::EnvironmentTokens;
-use rune::{
-    Color, El, LineCap, Shape, Span, TextStyle, canvas, col, el, rich, row, spacer, text,
+mod links;
+mod render;
+
+pub use links::{DetectedLink, HoverLinkAction, LinkKind, detect_links_in_row, link_at_col};
+pub use render::{HOVER_CARD_KEY, HoverCardHandlers, IME_PREEDIT_KEY, action_label};
+
+use app_kernel::{
+    AppCommand, AppEvent, BindAction, DEFAULT_BINDS, KeyRouteOutcome, PaneId, PaneSummary,
+    TerminalHost, route_key_layered,
 };
+use app_kit::EnvironmentTokens;
+use bytes::Bytes;
+use rune::{El, TextStyle, col, el, row, spacer, text};
 use vt_core::{
-    CellWidth, CursorShape, CursorSnapshot, KeyEncoder, RenderSnapshot, Rgb, TerminalKey,
-    TerminalModifiers, UnderlineStyle, VtEffectEvent,
+    GridPos, KeyEncoder, RenderSnapshot, Rgb, TerminalKey, TerminalModifiers, VtEffectEvent,
+    encode_paste,
+};
+
+use crate::render::{
+    RowOverlays, build_link_hover_card_overlay, render_cursor, render_ime_preedit,
+    render_terminal_row, rgb_to_color,
 };
 
 pub const VIEWPORT_KEY: &str = "terminal-viewport";
@@ -23,8 +36,8 @@ pub const GRID_KEY: &str = "terminal-grid";
 
 const TERMINAL_FONT_SIZE: f32 = 13.0;
 const DEFAULT_CELL_H: f32 = 18.0;
-const VIEWPORT_PAD_X: f32 = 12.0;
-const VIEWPORT_PAD_Y: f32 = 10.0;
+pub const VIEWPORT_PAD_X: f32 = 12.0;
+pub const VIEWPORT_PAD_Y: f32 = 10.0;
 
 fn terminal_mono_style(cell_h: f32) -> TextStyle {
     TextStyle::new(TERMINAL_FONT_SIZE, 400.0).mono().lh(cell_h)
@@ -34,10 +47,31 @@ fn measure_cell_width(cell_h: f32) -> f32 {
     rune::text::advance("M", terminal_mono_style(cell_h)).max(4.0)
 }
 
-struct BgSpan {
-    start_col: usize,
-    end_col: usize,
-    color: Color,
+/// Active mouse/keyboard text selection stored in full-screen coordinates so drags survive scrolling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TerminalSelection {
+    pub anchor: GridPos,
+    pub focus: GridPos,
+    pub active_drag: bool,
+}
+
+impl TerminalSelection {
+    /// Returns the top-left endpoint in full-screen order.
+    pub fn start(self) -> GridPos {
+        self.anchor.min(self.focus)
+    }
+
+    /// Returns the bottom-right endpoint in full-screen order.
+    pub fn end(self) -> GridPos {
+        self.anchor.max(self.focus)
+    }
+}
+
+/// Active OS input method (IME) preedit composition state.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImeComposition {
+    pub text: String,
+    pub cursor_range: Option<(usize, usize)>,
 }
 
 /// Private UI state slice owned by `feature-terminal-surface` for one Pane.
@@ -53,7 +87,13 @@ pub struct TerminalSurfaceState {
     requested_rows: u16,
     requested_pixel_w: u16,
     requested_pixel_h: u16,
+    viewport_origin: [f32; 2],
     scroll_offset: usize,
+    selection: Option<TerminalSelection>,
+    drag_moved: bool,
+    ime_preedit: Option<ImeComposition>,
+    hovered_link: Option<DetectedLink>,
+    hover_card_hovered: bool,
     bell_count: u64,
     backpressure_drops: u64,
 }
@@ -77,7 +117,13 @@ impl TerminalSurfaceState {
             requested_rows: 24,
             requested_pixel_w: 0,
             requested_pixel_h: 0,
+            viewport_origin: [0.0, 0.0],
             scroll_offset: 0,
+            selection: None,
+            drag_moved: false,
+            ime_preedit: None,
+            hovered_link: None,
+            hover_card_hovered: false,
             bell_count: 0,
             backpressure_drops: 0,
         }
@@ -93,6 +139,9 @@ impl TerminalSurfaceState {
 
     pub fn set_focused(&mut self, focused: bool) {
         self.focused = focused;
+        if !focused {
+            self.ime_preedit = None;
+        }
     }
 
     pub fn visible(&self) -> bool {
@@ -103,8 +152,37 @@ impl TerminalSurfaceState {
         &self.snapshot
     }
 
+    pub fn cell_size(&self) -> (f32, f32) {
+        (self.cell_w, self.cell_h)
+    }
+
     pub fn scroll_offset(&self) -> usize {
         self.scroll_offset
+    }
+
+    pub fn selection(&self) -> Option<TerminalSelection> {
+        self.selection
+    }
+
+    pub fn clear_selection(&mut self) -> bool {
+        self.drag_moved = false;
+        self.selection.take().is_some()
+    }
+
+    pub fn ime_preedit(&self) -> Option<&ImeComposition> {
+        self.ime_preedit.as_ref()
+    }
+
+    pub fn hovered_link(&self) -> Option<&DetectedLink> {
+        self.hovered_link.as_ref()
+    }
+
+    pub fn set_viewport_origin(&mut self, x: f32, y: f32) {
+        self.viewport_origin = [x, y];
+    }
+
+    pub fn set_hover_card_hovered(&mut self, hovered: bool) {
+        self.hover_card_hovered = hovered;
     }
 
     pub fn bell_count(&self) -> u64 {
@@ -121,6 +199,30 @@ impl TerminalSurfaceState {
 
     pub fn record_backpressure_drop(&mut self) {
         self.backpressure_drops = self.backpressure_drops.saturating_add(1);
+    }
+
+    fn viewport_top_screen_row(&self) -> usize {
+        self.snapshot
+            .scrollback_len
+            .saturating_sub(self.snapshot.viewport_offset)
+    }
+
+    fn point_to_viewport_cell(&self, x_pt: f32, y_pt: f32) -> (usize, u16) {
+        let local_x = (x_pt - VIEWPORT_PAD_X).max(0.0);
+        let local_y = (y_pt - VIEWPORT_PAD_Y).max(0.0);
+        let max_col = self.snapshot.cols.saturating_sub(1);
+        let max_row = usize::from(self.snapshot.rows.saturating_sub(1));
+        let col = ((local_x / self.cell_w).floor() as u16).min(max_col);
+        let vrow = ((local_y / self.cell_h).floor() as usize).min(max_row);
+        (vrow, col)
+    }
+
+    fn point_to_screen_pos(&self, x_pt: f32, y_pt: f32) -> GridPos {
+        let (vrow, col) = self.point_to_viewport_cell(x_pt, y_pt);
+        GridPos {
+            row: self.viewport_top_screen_row() + vrow,
+            col,
+        }
     }
 
     fn scroll_to_bottom(&mut self, host: &mut dyn TerminalHost) -> bool {
@@ -184,6 +286,10 @@ impl TerminalSurfaceState {
             return false;
         }
         self.visible = visible;
+        if !visible {
+            self.hovered_link = None;
+            self.hover_card_hovered = false;
+        }
         host.push_command(AppCommand::SetPaneVisibility {
             pane_id: self.pane_id,
             visible,
@@ -191,46 +297,276 @@ impl TerminalSurfaceState {
         true
     }
 
-    /// Phase 3 (`React`): handles a logical key press while respecting `Bind` (`takes_from_pane`)
-    /// so terminal keys such as `Ctrl+C` and `Ctrl+R` pass losslessly to the remote PTY while
-    /// focused, and unfocused Panes do not leak keystrokes to the PTY.
+    /// Phase 3 (`React`): routes a logical key press through the 4-layer compile-time `Bind`
+    /// pipeline (`WindowAccelerator -> BeforePlugins -> (Plugins) -> AfterPlugins -> Global`).
+    ///
+    /// While focused, only bindings marked `takes_from_pane = true` are intercepted; every other
+    /// keystroke (including `Ctrl+C` and `Ctrl+R`) passes losslessly to the remote PTY.
     pub fn react_key(
         &mut self,
         key: &TerminalKey,
         mods: TerminalModifiers,
         host: &mut dyn TerminalHost,
     ) -> bool {
-        if let Some(action) = resolve_bind(key, mods, self.focused) {
-            let page = usize::from(self.snapshot.rows.max(1)).saturating_sub(1).max(1);
-            match action {
-                BindAction::ScrollPageUp => {
-                    return self.react_scroll_lines(page as i32, host);
-                }
-                BindAction::ScrollPageDown => {
-                    return self.react_scroll_lines(-(page as i32), host);
-                }
-                BindAction::ScrollToBottom => {
-                    return self.scroll_to_bottom(host);
-                }
-                BindAction::QuickConnect => return false,
+        self.react_key_with_plugins(key, mods, host, |_, _| false)
+    }
+
+    /// Phase 3 (`React`): layered key routing with an explicit plugin-intercept seam between
+    /// `BeforePlugins` and `AfterPlugins` (M4 `plugin-runtime` hook).
+    pub fn react_key_with_plugins<F>(
+        &mut self,
+        key: &TerminalKey,
+        mods: TerminalModifiers,
+        host: &mut dyn TerminalHost,
+        plugin_intercept: F,
+    ) -> bool
+    where
+        F: FnMut(&TerminalKey, TerminalModifiers) -> bool,
+    {
+        match route_key_layered(DEFAULT_BINDS, key, mods, self.focused, plugin_intercept) {
+            KeyRouteOutcome::Bound { action, .. } => self.execute_bind_action(action, host),
+            KeyRouteOutcome::PluginConsumed | KeyRouteOutcome::Unhandled => false,
+            KeyRouteOutcome::PassToTerminal => {
+                let Some(bytes) = KeyEncoder::encode(key, mods) else {
+                    return false;
+                };
+                let _ = self.scroll_to_bottom(host);
+                self.hovered_link = None;
+                host.push_command(AppCommand::SendPtyBytes {
+                    pane_id: self.pane_id,
+                    bytes,
+                });
+                true
             }
         }
+    }
 
-        if !self.focused {
+    fn execute_bind_action(&mut self, action: BindAction, host: &mut dyn TerminalHost) -> bool {
+        let page = usize::from(self.snapshot.rows.max(1))
+            .saturating_sub(1)
+            .max(1);
+        match action {
+            BindAction::ScrollPageUp => self.react_scroll_lines(page as i32, host),
+            BindAction::ScrollPageDown => self.react_scroll_lines(-(page as i32), host),
+            BindAction::ScrollToTop => {
+                let target = self.snapshot.scrollback_len;
+                if self.scroll_offset == target {
+                    return false;
+                }
+                self.scroll_offset = target;
+                host.push_command(AppCommand::ScrollPane {
+                    pane_id: self.pane_id,
+                    offset_from_bottom: target,
+                });
+                true
+            }
+            BindAction::ScrollToBottom => self.scroll_to_bottom(host),
+            BindAction::CopySelection => self.react_copy_selection(host),
+            BindAction::PasteClipboard => {
+                host.push_command(AppCommand::RequestClipboardPaste {
+                    pane_id: self.pane_id,
+                });
+                true
+            }
+            BindAction::QuickConnect => {
+                host.push_command(AppCommand::RequestQuickConnect);
+                true
+            }
+        }
+    }
+
+    /// Phase 3 (`React`): encodes pasted text with Bracketed Paste Protection (`DECSET 2004`) and
+    /// emits `AppCommand::SendPtyBytes`.
+    pub fn react_paste(&mut self, text: &str, host: &mut dyn TerminalHost) -> bool {
+        if !self.focused || text.is_empty() {
             return false;
         }
-
-        let Some(bytes) = KeyEncoder::encode(key, mods) else {
+        let encoded = encode_paste(text, self.snapshot.bracketed_paste_mode);
+        if encoded.is_empty() {
             return false;
-        };
-
+        }
         let _ = self.scroll_to_bottom(host);
-
         host.push_command(AppCommand::SendPtyBytes {
             pane_id: self.pane_id,
-            bytes,
+            bytes: encoded,
         });
         true
+    }
+
+    /// Phase 3 (`React`): updates or clears the inline IME preedit overlay without sending bytes.
+    pub fn react_ime_preedit(
+        &mut self,
+        text: String,
+        cursor_range: Option<(usize, usize)>,
+    ) -> bool {
+        if !self.focused {
+            return self.ime_preedit.take().is_some();
+        }
+        let next = (!text.is_empty()).then_some(ImeComposition { text, cursor_range });
+        if self.ime_preedit == next {
+            return false;
+        }
+        self.ime_preedit = next;
+        true
+    }
+
+    /// Phase 3 (`React`): commits composed IME text (e.g. CJK characters) to the PTY and clears
+    /// the preedit overlay.
+    pub fn react_ime_commit(&mut self, text: &str, host: &mut dyn TerminalHost) -> bool {
+        let cleared = self.ime_preedit.take().is_some();
+        if !self.focused || text.is_empty() {
+            return cleared;
+        }
+        let _ = self.scroll_to_bottom(host);
+        host.push_command(AppCommand::SendPtyBytes {
+            pane_id: self.pane_id,
+            bytes: Bytes::copy_from_slice(text.as_bytes()),
+        });
+        true
+    }
+
+    /// Phase 3 (`React`): cancels any active IME composition (e.g. `Ime::Disabled`).
+    pub fn react_ime_cancel(&mut self) -> bool {
+        self.ime_preedit.take().is_some()
+    }
+
+    /// Phase 3 (`React`): starts a pointer drag selection in full-screen coordinates.
+    pub fn react_pointer_select_start(&mut self, x_pt: f32, y_pt: f32) -> bool {
+        let pos = self.point_to_screen_pos(x_pt, y_pt);
+        self.drag_moved = false;
+        self.selection = Some(TerminalSelection {
+            anchor: pos,
+            focus: pos,
+            active_drag: true,
+        });
+        true
+    }
+
+    /// Phase 3 (`React`): extends an active drag selection (survives mid-drag scrolling because
+    /// `anchor` is stored in absolute screen coordinates).
+    pub fn react_pointer_select_move(&mut self, x_pt: f32, y_pt: f32) -> bool {
+        let pos = self.point_to_screen_pos(x_pt, y_pt);
+        let Some(sel) = self.selection.as_mut() else {
+            return false;
+        };
+        if !sel.active_drag {
+            return false;
+        }
+        if sel.focus != pos {
+            sel.focus = pos;
+            self.drag_moved = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Phase 3 (`React`): completes or cancels a pointer drag selection.
+    pub fn react_pointer_select_end(&mut self, x_pt: f32, y_pt: f32, cancelled: bool) -> bool {
+        if cancelled {
+            return self.clear_selection();
+        }
+        let pos = self.point_to_screen_pos(x_pt, y_pt);
+        let Some(mut sel) = self.selection else {
+            return false;
+        };
+        if sel.focus != pos {
+            sel.focus = pos;
+            self.drag_moved = true;
+        }
+        sel.active_drag = false;
+        if !self.drag_moved && sel.anchor == sel.focus {
+            self.selection = None;
+        } else {
+            self.selection = Some(sel);
+        }
+        true
+    }
+
+    /// Phase 3 (`React`): emits `AppCommand::CopySelection` for the active selection range.
+    pub fn react_copy_selection(&mut self, host: &mut dyn TerminalHost) -> bool {
+        let Some(sel) = self.selection else {
+            return false;
+        };
+        host.push_command(AppCommand::CopySelection {
+            pane_id: self.pane_id,
+            start: sel.start(),
+            end: sel.end(),
+        });
+        true
+    }
+
+    /// Phase 3 (`React`): updates hovered interactive link (URL / file path / error location).
+    pub fn react_pointer_hover(&mut self, x_pt: f32, y_pt: f32) -> bool {
+        if self.selection.is_some_and(|s| s.active_drag) {
+            return self.hovered_link.take().is_some();
+        }
+        let (vrow_idx, col) = self.point_to_viewport_cell(x_pt, y_pt);
+        let next = self
+            .snapshot
+            .grid
+            .rows
+            .get(vrow_idx)
+            .and_then(|vrow| link_at_col(vrow_idx, vrow, col));
+        if self.hovered_link == next {
+            return false;
+        }
+        self.hovered_link = next;
+        true
+    }
+
+    /// Phase 3 (`React`): clears hovered link when pointer leaves the viewport (unless over card).
+    pub fn react_pointer_leave(&mut self) -> bool {
+        if self.hover_card_hovered {
+            return false;
+        }
+        self.hovered_link.take().is_some()
+    }
+
+    /// Phase 3 (`React`): executes a quick action from the active link `HoverCard`.
+    pub fn react_hover_card_action(
+        &mut self,
+        action: HoverLinkAction,
+        host: &mut dyn TerminalHost,
+    ) -> bool {
+        let Some(link) = self.hovered_link.clone() else {
+            return false;
+        };
+        match action {
+            HoverLinkAction::OpenUrl => {
+                if link.kind != LinkKind::Url {
+                    return false;
+                }
+                host.push_command(AppCommand::OpenExternalUrl { url: link.target });
+                true
+            }
+            HoverLinkAction::CopyTarget => {
+                host.push_command(AppCommand::CopyText {
+                    pane_id: self.pane_id,
+                    text: link.target,
+                });
+                true
+            }
+            HoverLinkAction::InsertPath => {
+                // Safe insertion into the active input line WITHOUT trailing Enter (Red Line #6).
+                let path = match link.kind {
+                    LinkKind::ErrorLocation => link
+                        .target
+                        .split_once(':')
+                        .map(|(p, _)| p)
+                        .unwrap_or(&link.target),
+                    LinkKind::FilePath | LinkKind::Url => link.target.as_str(),
+                };
+                if !self.focused || path.is_empty() {
+                    return false;
+                }
+                host.push_command(AppCommand::SendPtyBytes {
+                    pane_id: self.pane_id,
+                    bytes: Bytes::copy_from_slice(path.as_bytes()),
+                });
+                true
+            }
+        }
     }
 
     /// Phase 3 (`React`): adjusts scrollback offset (`delta_lines > 0` scrolls UP into history,
@@ -250,6 +586,7 @@ impl TerminalSurfaceState {
             return false;
         }
         self.scroll_offset = next;
+        self.hovered_link = None;
         host.push_command(AppCommand::ScrollPane {
             pane_id: self.pane_id,
             offset_from_bottom: next,
@@ -327,8 +664,13 @@ impl TerminalSurfaceState {
         } else {
             String::new()
         };
+        let paste_text = if self.snapshot.bracketed_paste_mode {
+            " · BP"
+        } else {
+            ""
+        };
         let dims_text = format!(
-            "{cwd_text} · {}×{}{scroll_text}",
+            "{cwd_text} · {}×{}{scroll_text}{paste_text}",
             self.snapshot.cols, self.snapshot.rows
         );
         let meta_label = text(dims_text)
@@ -353,27 +695,63 @@ impl TerminalSurfaceState {
     /// Builds the Rune GPU terminal viewport element from the cached `RenderSnapshot`.
     ///
     /// Returns the viewport `El` (keyed as `VIEWPORT_KEY`) so `apps/desktop` can attach
-    /// platform layout/wheel/focus handlers without introducing generics in Tier 2.
+    /// platform layout/wheel/drag/pointer/focus handlers without introducing generics in Tier 2.
     pub fn build_viewport(&self, tokens: &EnvironmentTokens) -> El {
         let mono_style = terminal_mono_style(self.cell_h);
+        let default_fg = self.snapshot.grid.default_fg;
         let default_bg = self.snapshot.grid.default_bg;
-        let bg_fill = if default_bg == Rgb::default() {
+        let has_grid_palette = default_fg != Rgb::default() || default_bg != Rgb::default();
+        let bg_fill = if !has_grid_palette {
             tokens.terminal_bg
         } else {
             rgb_to_color(default_bg)
         };
 
+        let viewport_top = self.viewport_top_screen_row();
+        let max_col = usize::from(self.snapshot.cols.saturating_sub(1));
+        let sel_ordered = self.selection.map(|s| (s.start(), s.end()));
+
         let mut rows_col = col().key(GRID_KEY).w_full().grow(1.0).min_h(0.0);
 
         for (row_idx, vrow) in self.snapshot.grid.rows.iter().enumerate() {
+            let screen_row = viewport_top + row_idx;
+            let selection_cols = sel_ordered.and_then(|(start, end)| {
+                if screen_row < start.row || screen_row > end.row {
+                    return None;
+                }
+                let col_start = if screen_row == start.row {
+                    usize::from(start.col)
+                } else {
+                    0
+                };
+                let col_end = if screen_row == end.row {
+                    usize::from(end.col)
+                } else {
+                    max_col
+                };
+                Some((col_start, col_end))
+            });
+            let hovered_link_cols = self
+                .hovered_link
+                .as_ref()
+                .filter(|link| link.row == row_idx)
+                .map(|link| (usize::from(link.start_col), usize::from(link.end_col)));
+
             rows_col = rows_col.child(render_terminal_row(
                 row_idx,
                 vrow,
                 self.cell_w,
                 self.cell_h,
+                default_fg,
                 default_bg,
+                has_grid_palette,
                 mono_style,
                 tokens.terminal_fg,
+                tokens.accent_border,
+                RowOverlays {
+                    selection_cols,
+                    hovered_link_cols,
+                },
             ));
         }
 
@@ -400,6 +778,17 @@ impl TerminalSurfaceState {
                 self.focused,
                 cursor_color,
             ));
+
+            if let Some(preedit) = self.ime_preedit.as_ref() {
+                surface = surface.child(render_ime_preedit(
+                    preedit,
+                    cursor,
+                    self.cell_w,
+                    self.cell_h,
+                    mono_style,
+                    tokens,
+                ));
+            }
         }
 
         col()
@@ -415,6 +804,33 @@ impl TerminalSurfaceState {
             .fill(bg_fill)
             .clip_soft(0.0)
             .child(surface)
+    }
+
+    /// Appends the active link `HoverCard` (if any) into `overlay_layer` anchored to the hovered
+    /// link's window-point rect.
+    pub fn build_hover_card_overlay(
+        &self,
+        tokens: &EnvironmentTokens,
+        handlers: HoverCardHandlers,
+        overlay_layer: &mut Vec<El>,
+    ) {
+        let Some(link) = self.hovered_link.as_ref() else {
+            return;
+        };
+        let x = self.viewport_origin[0] + VIEWPORT_PAD_X + f32::from(link.start_col) * self.cell_w;
+        let y = self.viewport_origin[1] + VIEWPORT_PAD_Y + (link.row as f32) * self.cell_h;
+        let cols = link
+            .end_col
+            .saturating_sub(link.start_col)
+            .saturating_add(1);
+        let w = f32::from(cols) * self.cell_w;
+        build_link_hover_card_overlay(
+            link,
+            [x, y, w, self.cell_h],
+            tokens,
+            handlers,
+            overlay_layer,
+        );
     }
 
     /// Composes the complete Pane frame (header + viewport) styled with `EnvironmentTokens`.
@@ -436,167 +852,4 @@ impl TerminalSurfaceState {
             .child(self.build_header(summary, tokens))
             .child(viewport)
     }
-}
-
-fn render_terminal_row(
-    row_idx: usize,
-    vrow: &vt_core::ViewportRow,
-    cell_w: f32,
-    cell_h: f32,
-    default_bg: Rgb,
-    mono_style: TextStyle,
-    fallback_fg: Color,
-) -> El {
-    let mut line_text = String::with_capacity(vrow.cells.len());
-    let mut spans = Vec::new();
-    let mut bg_spans: Vec<BgSpan> = Vec::new();
-
-    for (col_idx, cell) in vrow.cells.iter().enumerate() {
-        if cell.style.bg != default_bg {
-            let color = rgb_to_color(cell.style.bg);
-            if let Some(last) = bg_spans.last_mut()
-                && last.end_col == col_idx
-                && last.color == color
-            {
-                last.end_col = col_idx + 1;
-            } else {
-                bg_spans.push(BgSpan {
-                    start_col: col_idx,
-                    end_col: col_idx + 1,
-                    color,
-                });
-            }
-        }
-
-        if matches!(cell.width, CellWidth::WideTail | CellWidth::SpacerHead) {
-            continue;
-        }
-
-        let start = line_text.len();
-        if cell.text.is_empty() || cell.style.invisible {
-            line_text.push(' ');
-        } else {
-            line_text.push_str(&cell.text);
-        }
-        let end = line_text.len();
-
-        let fg = if cell.style.fg == Rgb::default() {
-            fallback_fg
-        } else {
-            let c = rgb_to_color(cell.style.fg);
-            if cell.style.faint { c.alpha(0.6) } else { c }
-        };
-
-        let mut span = Span::new(start, end).color(fg);
-        if cell.style.bold {
-            span = span.bold();
-        }
-        if cell.style.italic {
-            span = span.italic();
-        }
-        if cell.style.underline != UnderlineStyle::None {
-            span.underline = Some(fg);
-        }
-        spans.push(span);
-    }
-
-    // Trim trailing default-background spaces to avoid unnecessary shaping work.
-    let trimmed_len = line_text.trim_end().len();
-    line_text.truncate(trimmed_len);
-    spans.retain_mut(|s| {
-        if (s.start as usize) >= trimmed_len {
-            false
-        } else {
-            if (s.end as usize) > trimmed_len {
-                s.end = trimmed_len as u32;
-            }
-            s.start < s.end
-        }
-    });
-
-    let mut row_el = el()
-        .key(format!("vt-row-{row_idx}"))
-        .w_full()
-        .h(cell_h)
-        .clip_soft(0.0);
-
-    for (idx, span) in bg_spans.into_iter().enumerate() {
-        row_el = row_el.child(
-            el().key(format!("vt-bg-{row_idx}-{idx}"))
-                .absolute(span.start_col as f32 * cell_w, 0.0)
-                .size((span.end_col - span.start_col) as f32 * cell_w, cell_h)
-                .fill(span.color)
-                .inert(),
-        );
-    }
-
-    if !line_text.is_empty() {
-        row_el = row_el.child(
-            rich(line_text, spans)
-                .key(format!("vt-text-{row_idx}"))
-                .font(mono_style)
-                .color(fallback_fg),
-        );
-    }
-
-    row_el
-}
-
-fn render_cursor(
-    cursor: CursorSnapshot,
-    cell_w: f32,
-    cell_h: f32,
-    focused: bool,
-    color: Color,
-) -> El {
-    let x = f32::from(cursor.col) * cell_w;
-    let y = f32::from(cursor.row) * cell_h;
-    let w = if cursor.wide_tail {
-        cell_w * 2.0
-    } else {
-        cell_w
-    };
-
-    let shape = if !focused || cursor.shape == CursorShape::HollowBlock {
-        Shape::new().stroke_with(
-            vec![
-                [0.5, 0.5],
-                [w - 0.5, 0.5],
-                [w - 0.5, cell_h - 0.5],
-                [0.5, cell_h - 0.5],
-            ],
-            true,
-            1.0,
-            LineCap::Butt,
-            color.alpha(0.85),
-        )
-    } else {
-        match cursor.shape {
-            CursorShape::Bar => Shape::new().fill(
-                vec![[0.0, 0.0], [2.0, 0.0], [2.0, cell_h], [0.0, cell_h]],
-                color,
-            ),
-            CursorShape::Underline => {
-                let uy = (cell_h - 2.0).max(0.0);
-                Shape::new().fill(
-                    vec![[0.0, uy], [w, uy], [w, cell_h], [0.0, cell_h]],
-                    color,
-                )
-            }
-            CursorShape::Block | CursorShape::HollowBlock => Shape::new().fill(
-                vec![[0.0, 0.0], [w, 0.0], [w, cell_h], [0.0, cell_h]],
-                color.alpha(0.45),
-            ),
-        }
-    };
-
-    canvas(shape)
-        .key("terminal-cursor")
-        .absolute(x, y)
-        .size(w, cell_h)
-        .inert()
-}
-
-fn rgb_to_color(rgb: Rgb) -> Color {
-    Color::srgb_u8(rgb.r, rgb.g, rgb.b)
 }

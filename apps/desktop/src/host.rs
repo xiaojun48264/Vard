@@ -9,12 +9,13 @@ use app_kernel::{
     AppCommand, AppEvent, Environment, HostId, PaneId, PaneSummary, PtySendResult, TabId,
     TerminalHost, WorkspaceHost, WorkspaceSummary,
 };
+use crossbeam_channel::{Receiver, TryRecvError};
 use parking_lot::Mutex;
 use rune::Waker;
 use ssh_core::LocalLoopbackPty;
 use tokio::sync::mpsc::error::TrySendError;
 use vt_core::{
-    PtyOutbound, RenderSnapshot, VtControl, VtEffectEvent, VtWorkerConfig, VtWorkerHandle,
+    GridPos, PtyOutbound, RenderSnapshot, VtControl, VtEffectEvent, VtWorkerConfig, VtWorkerHandle,
     spawn_vt_worker,
 };
 
@@ -30,16 +31,13 @@ pub struct DesktopHost {
     waker_slot: Arc<Mutex<Option<Waker>>>,
     commands: VecDeque<AppCommand>,
     events: Vec<AppEvent>,
+    pending_copy_replies: VecDeque<(PaneId, Receiver<String>)>,
     layout_dirty: bool,
     persist_scheduled_count: Arc<AtomicU64>,
 }
 
 impl DesktopHost {
-    pub fn new(
-        pane_id: PaneId,
-        host_label: impl Into<String>,
-        environment: Environment,
-    ) -> Self {
+    pub fn new(pane_id: PaneId, host_label: impl Into<String>, environment: Environment) -> Self {
         let host_label = host_label.into();
         let waker_slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
         let waker_for_worker = Arc::clone(&waker_slot);
@@ -74,6 +72,7 @@ impl DesktopHost {
             waker_slot,
             commands: VecDeque::new(),
             events: Vec::new(),
+            pending_copy_replies: VecDeque::new(),
             layout_dirty: false,
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
         }
@@ -86,6 +85,12 @@ impl DesktopHost {
 
     pub fn summary(&self) -> &PaneSummary {
         &self.summary
+    }
+
+    /// Drains observable `AppEvent`s produced during ticks so the Rune shell can dispatch
+    /// clipboard/URL side effects cleanly via `Tx`.
+    pub fn drain_events(&mut self) -> Vec<AppEvent> {
+        std::mem::take(&mut self.events)
     }
 }
 
@@ -198,6 +203,40 @@ impl TickHost for DesktopHost {
             Err(TrySendError::Full(_)) => PtySendResult::Full,
             Err(TrySendError::Closed(_)) => PtySendResult::Disconnected,
         }
+    }
+
+    fn request_copy_selection(&mut self, pane_id: PaneId, start: GridPos, end: GridPos) -> bool {
+        if pane_id != self.owned_pane_id {
+            return false;
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        if self.send_vt_control(
+            pane_id,
+            VtControl::CopySelection {
+                start,
+                end,
+                reply: tx,
+            },
+        ) {
+            self.pending_copy_replies.push_back((pane_id, rx));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn drain_completed_copies(&mut self) -> Vec<(PaneId, String)> {
+        let mut completed = Vec::new();
+        let mut remaining = VecDeque::with_capacity(self.pending_copy_replies.len());
+        while let Some((pane_id, rx)) = self.pending_copy_replies.pop_front() {
+            match rx.try_recv() {
+                Ok(text) => completed.push((pane_id, text)),
+                Err(TryRecvError::Empty) => remaining.push_back((pane_id, rx)),
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+        self.pending_copy_replies = remaining;
+        completed
     }
 
     fn pop_command(&mut self) -> Option<AppCommand> {

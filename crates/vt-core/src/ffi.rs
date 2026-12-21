@@ -3,13 +3,15 @@
 //! Per ADR-0001, none of the wrapper types implement `Send` or `Sync` (`PhantomData<*const ()>`
 //! guarantees thread confinement at compile time with zero `unsafe impl Send` / `unsafe impl Sync`).
 
-use std::ffi::{c_int, c_void};
+use std::ffi::{c_char, c_int, c_void};
 use std::marker::PhantomData;
 use std::ptr;
 
+use bytes::Bytes;
+
 use crate::{
-    Cell, CellStyle, CellWidth, CursorShape, CursorSnapshot, RenderSnapshot, Rgb, UnderlineStyle,
-    ViewportGrid, ViewportRow,
+    Cell, CellStyle, CellWidth, CursorShape, CursorSnapshot, GridPos, RenderSnapshot, Rgb,
+    UnderlineStyle, ViewportGrid, ViewportRow,
 };
 
 // ---- Result codes (types.h) ----
@@ -28,13 +30,27 @@ pub const GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND: c_int = 13;
 pub const GHOSTTY_TERMINAL_OPT_PWD_CHANGED: c_int = 26;
 
 // ---- Terminal data queries (terminal.h) ----
+pub const GHOSTTY_TERMINAL_DATA_COLS: c_int = 1;
 pub const GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN: c_int = 6;
 pub const GHOSTTY_TERMINAL_DATA_SCROLLBAR: c_int = 9;
 pub const GHOSTTY_TERMINAL_DATA_TITLE: c_int = 12;
 pub const GHOSTTY_TERMINAL_DATA_PWD: c_int = 13;
 pub const GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS: c_int = 15;
+pub const GHOSTTY_TERMINAL_DATA_MODE: c_int = 37;
 
 pub const GHOSTTY_TERMINAL_SCREEN_ALTERNATE: c_int = 1;
+
+// Packed DEC private mode 2004 (bit 15 = 0 for DEC private mode, modes.h).
+const GHOSTTY_MODE_BRACKETED_PASTE: u16 = 2004;
+
+// ---- Point & Formatter constants (point.h, formatter.h, types.h) ----
+pub const GHOSTTY_POINT_TAG_SCREEN: c_int = 2;
+
+pub const GHOSTTY_FORMATTER_FORMAT_PLAIN: c_int = 0;
+pub const GHOSTTY_FORMATTER_OPT_EMIT: c_int = 1;
+pub const GHOSTTY_FORMATTER_OPT_UNWRAP: c_int = 2;
+pub const GHOSTTY_FORMATTER_OPT_TRIM: c_int = 3;
+pub const GHOSTTY_FORMATTER_OPT_SELECTION: c_int = 4;
 
 // ---- Scroll viewport tags (terminal.h) ----
 pub const GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM: c_int = 1;
@@ -122,6 +138,66 @@ pub struct GhosttyRowCellsImpl {
     _private: [u8; 0],
 }
 pub type GhosttyRowCellsRaw = *mut GhosttyRowCellsImpl;
+
+#[repr(C)]
+pub struct GhosttyFormatterImpl {
+    _private: [u8; 0],
+}
+pub type GhosttyFormatterRaw = *mut GhosttyFormatterImpl;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GhosttyPointCoordinate {
+    pub x: u16,
+    pub y: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union GhosttyPointValue {
+    pub coordinate: GhosttyPointCoordinate,
+    pub _padding: [u64; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GhosttyPoint {
+    pub tag: c_int,
+    pub value: GhosttyPointValue,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GhosttyGridRef {
+    pub node: *mut c_void,
+    pub x: u16,
+    pub y: u16,
+}
+
+impl Default for GhosttyGridRef {
+    fn default() -> Self {
+        Self {
+            node: ptr::null_mut(),
+            x: 0,
+            y: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GhosttySelection {
+    pub start: GhosttyGridRef,
+    pub end: GhosttyGridRef,
+    pub rectangle: bool,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GhosttyTerminalModeConfig {
+    pub mode: u16,
+    pub value: bool,
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -390,6 +466,95 @@ unsafe extern "C" {
 
     pub fn ghostty_cell_get(cell: u64, data: c_int, out: *mut c_void) -> c_int;
     pub fn ghostty_row_get(row: u64, data: c_int, out: *mut c_void) -> c_int;
+
+    pub fn ghostty_terminal_grid_ref(
+        terminal: GhosttyTerminalRaw,
+        point: GhosttyPoint,
+        out_ref: *mut GhosttyGridRef,
+    ) -> c_int;
+
+    pub fn ghostty_formatter_terminal_new(
+        allocator: *const c_void,
+        formatter: *mut GhosttyFormatterRaw,
+        terminal: GhosttyTerminalRaw,
+    ) -> c_int;
+    pub fn ghostty_formatter_set(
+        formatter: GhosttyFormatterRaw,
+        option: c_int,
+        value: *const c_void,
+    ) -> c_int;
+    pub fn ghostty_formatter_format_buf(
+        formatter: GhosttyFormatterRaw,
+        buf: *mut u8,
+        buf_len: usize,
+        out_written: *mut usize,
+    ) -> c_int;
+    pub fn ghostty_formatter_free(formatter: GhosttyFormatterRaw);
+
+    pub fn ghostty_paste_is_safe(data: *const c_char, len: usize) -> bool;
+    pub fn ghostty_paste_encode(
+        data: *mut c_char,
+        data_len: usize,
+        bracketed: bool,
+        buf: *mut u8,
+        buf_len: usize,
+        out_written: *mut usize,
+    ) -> c_int;
+}
+
+/// Returns `true` if `text` contains no line terminators (`\r`, `\n`) and no bracketed-paste end
+/// escape sequence (`\x1b[201~`), matching `libghostty-vt`'s `ghostty_paste_is_safe`.
+pub fn is_paste_safe(text: &str) -> bool {
+    // SAFETY: `ghostty_paste_is_safe` is a stateless pure utility taking a borrowed byte slice.
+    unsafe { ghostty_paste_is_safe(text.as_ptr().cast(), text.len()) }
+}
+
+/// Encodes clipboard text for PTY transmission using `libghostty-vt`'s `ghostty_paste_encode`:
+/// - Strips unsafe control bytes (including ESC / `\x1b[201~` breakout attempts).
+/// - Wraps in `\x1b[200~` ... `\x1b[201~` when `bracketed` is `true`.
+/// - Normalizes newlines to `\r` when `bracketed` is `false`.
+pub fn encode_paste(text: &str, bracketed: bool) -> Bytes {
+    if text.is_empty() && !bracketed {
+        return Bytes::new();
+    }
+    let mut mutable = text.as_bytes().to_vec();
+    let mut needed: usize = 0;
+    // SAFETY: `ghostty_paste_encode` modifies `mutable` in place and writes required size to `needed`.
+    let size_rc = unsafe {
+        ghostty_paste_encode(
+            mutable.as_mut_ptr().cast(),
+            mutable.len(),
+            bracketed,
+            ptr::null_mut(),
+            0,
+            &mut needed,
+        )
+    };
+    if size_rc == GHOSTTY_SUCCESS && needed == 0 {
+        return Bytes::new();
+    }
+    if size_rc != GHOSTTY_OUT_OF_SPACE || needed == 0 {
+        return Bytes::new();
+    }
+
+    let mut out = vec![0u8; needed];
+    let mut written: usize = 0;
+    // SAFETY: `out` has capacity `needed`; re-encoding sanitized `mutable` is idempotent per paste.h.
+    let rc = unsafe {
+        ghostty_paste_encode(
+            mutable.as_mut_ptr().cast(),
+            mutable.len(),
+            bracketed,
+            out.as_mut_ptr(),
+            out.len(),
+            &mut written,
+        )
+    };
+    if rc != GHOSTTY_SUCCESS {
+        return Bytes::new();
+    }
+    out.truncate(written);
+    Bytes::from(out)
 }
 
 /// Callback handlers invoked synchronously during `GhosttyTerminal::vt_write`.
@@ -407,6 +572,7 @@ pub struct GhosttyTerminal {
     render_state: GhosttyRenderStateRaw,
     row_iter: GhosttyRowIteratorRaw,
     row_cells: GhosttyRowCellsRaw,
+    last_bracketed_paste_mode: bool,
     // Statically prevents `Send` and `Sync` (ADR-0001).
     _not_send_sync: PhantomData<*const ()>,
 }
@@ -457,6 +623,7 @@ impl GhosttyTerminal {
             render_state,
             row_iter,
             row_cells,
+            last_bracketed_paste_mode: false,
             _not_send_sync: PhantomData,
         };
 
@@ -620,6 +787,158 @@ impl GhosttyTerminal {
         screen == GHOSTTY_TERMINAL_SCREEN_ALTERNATE
     }
 
+    pub fn is_bracketed_paste_mode(&self) -> bool {
+        let mut cfg = GhosttyTerminalModeConfig {
+            mode: GHOSTTY_MODE_BRACKETED_PASTE,
+            value: false,
+        };
+        // SAFETY: `self.raw` is valid and `cfg` matches `GHOSTTY_TERMINAL_DATA_MODE`.
+        let rc = unsafe {
+            ghostty_terminal_get(self.raw, GHOSTTY_TERMINAL_DATA_MODE, (&raw mut cfg).cast())
+        };
+        rc == GHOSTTY_SUCCESS && cfg.value
+    }
+
+    pub fn cols(&self) -> u16 {
+        let mut cols: u16 = 0;
+        // SAFETY: `self.raw` is valid and `cols` matches `GHOSTTY_TERMINAL_DATA_COLS`.
+        unsafe {
+            let _ =
+                ghostty_terminal_get(self.raw, GHOSTTY_TERMINAL_DATA_COLS, (&raw mut cols).cast());
+        }
+        cols
+    }
+
+    /// Extracts plain UTF-8 text across scrollback and active viewport between `start` and `end`
+    /// (inclusive, automatically ordering reversed drag ranges) using Ghostty's formatter without
+    /// mutating `render_state` or dirty flags.
+    pub fn extract_selection(&self, start: GridPos, end: GridPos) -> String {
+        let cols = self.cols();
+        let sb = self.scrollbar();
+        if cols == 0 || sb.total == 0 {
+            return String::new();
+        }
+
+        let max_col = cols.saturating_sub(1);
+        let max_row = sb.total.saturating_sub(1) as usize;
+        let clamped_start = GridPos {
+            row: start.row.min(max_row),
+            col: start.col.min(max_col),
+        };
+        let clamped_end = GridPos {
+            row: end.row.min(max_row),
+            col: end.col.min(max_col),
+        };
+        let (a, b) = if clamped_start <= clamped_end {
+            (clamped_start, clamped_end)
+        } else {
+            (clamped_end, clamped_start)
+        };
+
+        let mut start_ref = GhosttyGridRef::default();
+        let mut end_ref = GhosttyGridRef::default();
+        let start_pt = GhosttyPoint {
+            tag: GHOSTTY_POINT_TAG_SCREEN,
+            value: GhosttyPointValue {
+                coordinate: GhosttyPointCoordinate {
+                    x: a.col,
+                    y: a.row as u32,
+                },
+            },
+        };
+        let end_pt = GhosttyPoint {
+            tag: GHOSTTY_POINT_TAG_SCREEN,
+            value: GhosttyPointValue {
+                coordinate: GhosttyPointCoordinate {
+                    x: b.col,
+                    y: b.row as u32,
+                },
+            },
+        };
+
+        // SAFETY: `self.raw` is valid on this thread; refs are used before any terminal mutation.
+        let rc_start = unsafe { ghostty_terminal_grid_ref(self.raw, start_pt, &mut start_ref) };
+        let rc_end = unsafe { ghostty_terminal_grid_ref(self.raw, end_pt, &mut end_ref) };
+        if rc_start != GHOSTTY_SUCCESS || rc_end != GHOSTTY_SUCCESS {
+            return String::new();
+        }
+
+        let selection = GhosttySelection {
+            start: start_ref,
+            end: end_ref,
+            rectangle: false,
+        };
+
+        let mut formatter: GhosttyFormatterRaw = ptr::null_mut();
+        // SAFETY: Default allocator (`NULL`), `self.raw` outlives `formatter`.
+        let rc = unsafe { ghostty_formatter_terminal_new(ptr::null(), &mut formatter, self.raw) };
+        if rc != GHOSTTY_SUCCESS || formatter.is_null() {
+            return String::new();
+        }
+
+        struct FormatterGuard(GhosttyFormatterRaw);
+        impl Drop for FormatterGuard {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` was created by `ghostty_formatter_terminal_new`.
+                unsafe { ghostty_formatter_free(self.0) };
+            }
+        }
+        let _guard = FormatterGuard(formatter);
+
+        let emit = GHOSTTY_FORMATTER_FORMAT_PLAIN;
+        let unwrap = true;
+        let trim = true;
+        // SAFETY: `formatter` is valid and all option pointers match formatter.h types.
+        unsafe {
+            let _ = ghostty_formatter_set(
+                formatter,
+                GHOSTTY_FORMATTER_OPT_EMIT,
+                (&raw const emit).cast(),
+            );
+            let _ = ghostty_formatter_set(
+                formatter,
+                GHOSTTY_FORMATTER_OPT_UNWRAP,
+                (&raw const unwrap).cast(),
+            );
+            let _ = ghostty_formatter_set(
+                formatter,
+                GHOSTTY_FORMATTER_OPT_TRIM,
+                (&raw const trim).cast(),
+            );
+            let sel_rc = ghostty_formatter_set(
+                formatter,
+                GHOSTTY_FORMATTER_OPT_SELECTION,
+                (&raw const selection).cast(),
+            );
+            if sel_rc != GHOSTTY_SUCCESS {
+                return String::new();
+            }
+        }
+
+        let mut needed: usize = 0;
+        // SAFETY: `NULL` buffer with `0` length queries exact byte count per formatter.h.
+        let size_rc =
+            unsafe { ghostty_formatter_format_buf(formatter, ptr::null_mut(), 0, &mut needed) };
+        if size_rc == GHOSTTY_SUCCESS && needed == 0 {
+            return String::new();
+        }
+        if size_rc != GHOSTTY_OUT_OF_SPACE || needed == 0 {
+            return String::new();
+        }
+
+        let mut out = vec![0u8; needed];
+        let mut written: usize = 0;
+        // SAFETY: `out` has capacity `needed`.
+        let fmt_rc = unsafe {
+            ghostty_formatter_format_buf(formatter, out.as_mut_ptr(), out.len(), &mut written)
+        };
+        if fmt_rc != GHOSTTY_SUCCESS {
+            return String::new();
+        }
+        out.truncate(written);
+        String::from_utf8_lossy(&out).into_owned()
+    }
+
     unsafe fn read_string_data(raw: GhosttyTerminalRaw, data: c_int) -> Option<String> {
         let mut s = GhosttyString::default();
         // SAFETY: Caller guarantees `raw` is valid on the owning thread.
@@ -662,9 +981,13 @@ impl GhosttyTerminal {
             );
         }
 
-        if dirty_kind == GHOSTTY_RENDER_STATE_DIRTY_FALSE && !force_full {
+        let bracketed_paste_mode = self.is_bracketed_paste_mode();
+        let mode_changed = bracketed_paste_mode != self.last_bracketed_paste_mode;
+
+        if dirty_kind == GHOSTTY_RENDER_STATE_DIRTY_FALSE && !force_full && !mode_changed {
             return None;
         }
+        self.last_bracketed_paste_mode = bracketed_paste_mode;
 
         let mut cols: u16 = 0;
         let mut rows: u16 = 0;
@@ -810,16 +1133,15 @@ impl GhosttyTerminal {
                 } else {
                     (fg_raw.into(), bg_raw.into())
                 };
-                let underline = match (flags & GHOSTTY_STYLE_UNDERLINE_MASK)
-                    >> GHOSTTY_STYLE_UNDERLINE_SHIFT
-                {
-                    1 => UnderlineStyle::Single,
-                    2 => UnderlineStyle::Double,
-                    3 => UnderlineStyle::Curly,
-                    4 => UnderlineStyle::Dotted,
-                    5 => UnderlineStyle::Dashed,
-                    _ => UnderlineStyle::None,
-                };
+                let underline =
+                    match (flags & GHOSTTY_STYLE_UNDERLINE_MASK) >> GHOSTTY_STYLE_UNDERLINE_SHIFT {
+                        1 => UnderlineStyle::Single,
+                        2 => UnderlineStyle::Double,
+                        3 => UnderlineStyle::Curly,
+                        4 => UnderlineStyle::Dotted,
+                        5 => UnderlineStyle::Dashed,
+                        _ => UnderlineStyle::None,
+                    };
 
                 cells.push(Cell {
                     text,
@@ -892,6 +1214,7 @@ impl GhosttyTerminal {
             viewport_offset,
             scrollback_len,
             is_alt_screen,
+            bracketed_paste_mode,
             current_command_line,
             dirty_rows,
             grid: ViewportGrid {
@@ -977,7 +1300,11 @@ fn extract_current_command_line(
     }
     // Walk forward to the end of the soft-wrapped logical line.
     let mut end_row = cur_row;
-    while end_row + 1 < rows.len() && wrap_continuations.get(end_row + 1).copied().unwrap_or(false)
+    while end_row + 1 < rows.len()
+        && wrap_continuations
+            .get(end_row + 1)
+            .copied()
+            .unwrap_or(false)
     {
         end_row += 1;
     }

@@ -11,6 +11,7 @@ mod ffi;
 mod keys;
 mod worker;
 
+pub use ffi::{encode_paste, is_paste_safe};
 pub use keys::{KeyEncoder, TerminalKey, TerminalModifiers};
 
 use std::sync::Arc;
@@ -174,6 +175,8 @@ pub struct RenderSnapshot {
     pub scrollback_len: usize,
     /// Whether the terminal is currently on the Alternate Screen (`vim`/`htop`/`tmux`).
     pub is_alt_screen: bool,
+    /// Whether DEC private mode 2004 (Bracketed Paste Mode) is currently enabled.
+    pub bracketed_paste_mode: bool,
     /// Current command line text (OSC 133 input zone preferred, fallback to cursor logical line).
     pub current_command_line: Option<String>,
     /// Dirty row mask aligned with `grid.rows`.
@@ -181,11 +184,14 @@ pub struct RenderSnapshot {
     pub grid: ViewportGrid,
 }
 
-/// Grid coordinate for selection copy requests.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Grid coordinate in full-screen space (0-indexed row from top of scrollback) for selection copy.
+///
+/// For any visible viewport cell `(viewport_row, col)` in a `RenderSnapshot`, its screen row is
+/// `snapshot.scrollback_len.saturating_sub(snapshot.viewport_offset) + viewport_row`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GridPos {
+    pub row: usize,
     pub col: u16,
-    pub row: u16,
 }
 
 /// Control messages sent from the UI thread to a Pane's VT Worker.
