@@ -21,8 +21,11 @@ pub enum SshError {
     #[error("server host key rejected by user")]
     HostKeyRejected,
 
-    #[error("server host key mismatch (expected {expected}, got {actual})")]
+    #[error("host key mismatch (expected {expected}, got {actual})")]
     HostKeyMismatch { expected: String, actual: String },
+
+    #[error("host key is revoked in known_hosts ({fingerprint})")]
+    HostKeyRevoked { fingerprint: String },
 
     #[error("interactive handshake cancelled")]
     HandshakeCancelled,

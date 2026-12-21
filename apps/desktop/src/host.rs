@@ -159,9 +159,13 @@ impl DesktopHost {
         }
     }
 
-    /// Registers the Rune UI `Waker` from `AppSpec::setup` so VT Worker snapshots wake frames.
+    /// Registers the Rune UI `Waker` from `AppSpec::setup` so VT Worker snapshots and SSH events
+    /// wake frames, and immediately triggers one wake to prevent lost-wakeup races for any early
+    /// `AuthChallenge`, `SshEvent`, or coalesced `dirty` snapshot produced before `setup`.
     pub fn set_waker(&self, waker: Waker) {
+        let initial_wake = Arc::clone(&waker);
         *self.waker_slot.lock() = Some(waker);
+        initial_wake();
     }
 
     pub fn summary(&self) -> &PaneSummary {

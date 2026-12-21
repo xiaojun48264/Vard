@@ -12,6 +12,7 @@ pub use session::{
     spawn_ssh_session,
 };
 
+use std::fmt;
 use std::thread::{self, JoinHandle};
 
 use app_kernel::{ChallengeId, HostId};
@@ -61,7 +62,7 @@ pub enum AuthChallengeKind {
 }
 
 /// User response to an `AuthChallenge`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum AuthResponse {
     /// Accepts a `HostKeyTofu` challenge (never accepted for `HostKeyMismatch`).
     Accept,
@@ -72,6 +73,17 @@ pub enum AuthResponse {
     /// Explicit second-step override for `HostKeyMismatch`, replacing the conflicting entry in
     /// `known_hosts`.
     ConfirmHostKeyOverride,
+}
+
+impl fmt::Debug for AuthResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Accept => f.write_str("Accept"),
+            Self::Reject => f.write_str("Reject"),
+            Self::Secret(_) => f.debug_tuple("Secret").field(&"<redacted>").finish(),
+            Self::ConfirmHostKeyOverride => f.write_str("ConfirmHostKeyOverride"),
+        }
+    }
 }
 
 /// Local loopback byte producer driving a single Pane's VT Worker over the exact bounded

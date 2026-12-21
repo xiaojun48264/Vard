@@ -255,6 +255,9 @@ where
                         VtControl::CopySelection { start, end, reply } => {
                             let text = terminal.extract_selection(start, end);
                             let _ = reply.try_send(text);
+                            // Wake an idle UI immediately so `pending_copy_replies` drains without
+                            // requiring a snapshot rebuild (`dirty` remains untouched).
+                            wake();
                         }
                         VtControl::SetVisible(next_visible) => {
                             let became_visible = !visible && next_visible;

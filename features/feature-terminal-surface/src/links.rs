@@ -209,6 +209,14 @@ fn classify_token(raw: &str, base_offset: usize) -> Option<ClassifiedToken> {
     None
 }
 
+/// Strips trailing `:line` / `:line:col` from a compiler/runtime error location using
+/// `rsplit_once(':')`, preserving any colons inside the path itself (e.g. drive letters or names).
+pub(crate) fn error_location_path(target: &str) -> &str {
+    split_error_location(target)
+        .map(|(path, _, _)| path)
+        .unwrap_or(target)
+}
+
 fn split_error_location(token: &str) -> Option<(&str, u32, Option<u32>)> {
     // Strip trailing ':' if present (e.g. "src/main.rs:42:")
     let trimmed = token.strip_suffix(':').unwrap_or(token);

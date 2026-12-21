@@ -9,7 +9,7 @@ use rune::{
 use rune_kit::{HoverCard, Placement};
 use vt_core::{CellWidth, CursorShape, CursorSnapshot, Rgb, UnderlineStyle, ViewportRow};
 
-use crate::links::{DetectedLink, HoverLinkAction, LinkKind};
+use crate::links::{DetectedLink, LinkKind};
 use crate::{ImeComposition, VIEWPORT_KEY};
 
 pub const HOVER_CARD_KEY: &str = "terminal-link-hover-card";
@@ -25,6 +25,18 @@ struct LineOverlaySpan {
     start_col: usize,
     end_col: usize,
     color: Color,
+}
+
+/// Shared per-viewport style parameters for rendering terminal rows.
+#[derive(Clone, Copy, Debug)]
+pub struct RowRenderStyle {
+    pub cell_w: f32,
+    pub cell_h: f32,
+    pub default_bg: Rgb,
+    pub has_grid_palette: bool,
+    pub mono_style: TextStyle,
+    pub fallback_fg: Color,
+    pub accent_color: Color,
 }
 
 /// Optional row-level overlay metadata (selection column range & hovered link column range).
@@ -44,20 +56,19 @@ pub struct HoverCardHandlers {
 
 /// Renders one terminal row with TrueColor fg/bg, grid-aligned CJK wide characters, selection
 /// highlighting, strikethrough bars, and hovered link underlines.
-#[allow(clippy::too_many_arguments)]
 pub fn render_terminal_row(
     row_idx: usize,
     vrow: &ViewportRow,
-    cell_w: f32,
-    cell_h: f32,
-    default_fg: Rgb,
-    default_bg: Rgb,
-    has_grid_palette: bool,
-    mono_style: TextStyle,
-    fallback_fg: Color,
-    accent_color: Color,
+    style: &RowRenderStyle,
     overlays: RowOverlays,
 ) -> El {
+    let cell_w = style.cell_w;
+    let cell_h = style.cell_h;
+    let default_bg = style.default_bg;
+    let has_grid_palette = style.has_grid_palette;
+    let mono_style = style.mono_style;
+    let fallback_fg = style.fallback_fg;
+    let accent_color = style.accent_color;
     let mut bg_spans: Vec<BgSpan> = Vec::new();
     let mut strike_spans: Vec<LineOverlaySpan> = Vec::new();
 
@@ -84,7 +95,6 @@ pub fn render_terminal_row(
             let fg = resolve_cell_fg(
                 cell.style.fg,
                 cell.style.faint,
-                default_fg,
                 has_grid_palette,
                 fallback_fg,
             );
@@ -191,7 +201,6 @@ pub fn render_terminal_row(
         let fg = resolve_cell_fg(
             cell.style.fg,
             cell.style.faint,
-            default_fg,
             has_grid_palette,
             fallback_fg,
         );
@@ -487,22 +496,7 @@ pub fn build_link_hover_card_overlay(
         .build_overlay(&tokens.kit, layer);
 }
 
-/// Maps a `HoverLinkAction` to its display label (used in tests and accessibility).
-pub const fn action_label(action: HoverLinkAction) -> &'static str {
-    match action {
-        HoverLinkAction::OpenUrl => "Open URL",
-        HoverLinkAction::CopyTarget => "Copy",
-        HoverLinkAction::InsertPath => "Insert Path",
-    }
-}
-
-fn resolve_cell_fg(
-    fg: Rgb,
-    faint: bool,
-    _default_fg: Rgb,
-    has_grid_palette: bool,
-    fallback_fg: Color,
-) -> Color {
+fn resolve_cell_fg(fg: Rgb, faint: bool, has_grid_palette: bool, fallback_fg: Color) -> Color {
     // Only substitute fallback_fg when the snapshot has no initialized palette (default placeholder);
     // once Ghostty has populated the grid palette, genuine TrueColor `Rgb(0, 0, 0)` stays black!
     let base = if !has_grid_palette && fg == Rgb::default() {

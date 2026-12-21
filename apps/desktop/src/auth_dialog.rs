@@ -9,8 +9,9 @@
 //! - Dropping/cancelling a challenge drops its `oneshot::Sender`, aborting the handshake cleanly.
 
 use std::collections::VecDeque;
+use std::fmt;
 
-use app_kernel::{ChallengeId, HostId};
+use app_kernel::HostId;
 use app_kit::EnvironmentTokens;
 use rune::{Color, El, TextStyle, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Dialog};
@@ -40,8 +41,6 @@ pub enum AuthDialogAction {
 
 #[derive(Debug)]
 struct ActiveChallenge {
-    #[allow(dead_code)]
-    id: ChallengeId,
     host_id: HostId,
     kind: AuthChallengeKind,
     reply: Option<oneshot::Sender<AuthResponse>>,
@@ -50,7 +49,6 @@ struct ActiveChallenge {
 impl ActiveChallenge {
     fn from_challenge(challenge: AuthChallenge) -> Self {
         Self {
-            id: challenge.id,
             host_id: challenge.host_id,
             kind: challenge.kind,
             reply: Some(challenge.reply),
@@ -65,12 +63,23 @@ impl ActiveChallenge {
 }
 
 /// Modal state slice held in `AppState` managing pending SSH `AuthChallenge` prompts.
-#[derive(Debug, Default)]
+#[derive(Default)]
 pub struct AuthDialogState {
     active: Option<ActiveChallenge>,
     queued: VecDeque<AuthChallenge>,
     secret_input: String,
     mismatch_override_armed: bool,
+}
+
+impl fmt::Debug for AuthDialogState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AuthDialogState")
+            .field("active", &self.active)
+            .field("queued_len", &self.queued.len())
+            .field("secret_input", &"<redacted>")
+            .field("mismatch_override_armed", &self.mismatch_override_armed)
+            .finish()
+    }
 }
 
 impl AuthDialogState {
@@ -141,15 +150,7 @@ impl AuthDialogState {
                 true
             }
             AuthDialogAction::SubmitSecret => {
-                let is_secret = matches!(
-                    self.active.as_ref().map(|a| &a.kind),
-                    Some(
-                        AuthChallengeKind::Passphrase { .. }
-                            | AuthChallengeKind::KeyboardInteractive { .. }
-                            | AuthChallengeKind::Totp
-                    )
-                );
-                if !is_secret {
+                if !self.accepts_secret_text() {
                     return false;
                 }
                 let secret = std::mem::take(&mut self.secret_input);
@@ -215,17 +216,36 @@ impl AuthDialogState {
             TerminalKey::Text(text_input)
                 if self.accepts_secret_text() && !mods.ctrl && !mods.alt && !mods.super_key =>
             {
-                let mut pushed = false;
-                for ch in text_input.chars() {
-                    if !ch.is_control() {
-                        self.secret_input.push(ch);
-                        pushed = true;
-                    }
-                }
-                pushed
+                self.append_secret_text(text_input)
             }
             _ => false,
         }
+    }
+
+    /// Feeds pasted text into the active secret prompt (stripping control characters), or ignores
+    /// it when the active challenge does not accept secret text.
+    pub fn handle_paste(&mut self, text: &str) -> bool {
+        self.append_secret_text(text)
+    }
+
+    /// Feeds committed IME text into the active secret prompt (stripping control characters), or
+    /// ignores it when the active challenge does not accept secret text.
+    pub fn handle_ime_commit(&mut self, text: &str) -> bool {
+        self.append_secret_text(text)
+    }
+
+    fn append_secret_text(&mut self, text_input: &str) -> bool {
+        if !self.accepts_secret_text() {
+            return false;
+        }
+        let mut pushed = false;
+        for ch in text_input.chars() {
+            if !ch.is_control() {
+                self.secret_input.push(ch);
+                pushed = true;
+            }
+        }
+        pushed
     }
 
     fn accepts_secret_text(&self) -> bool {
@@ -327,7 +347,7 @@ pub fn build_auth_dialog<S: 'static>(
                         .w_full()
                         .gap(8.0)
                         .child(
-                            text("Server SHA-256 Fingerprint")
+                            text("Host SHA-256 Fingerprint")
                                 .font(label_style)
                                 .color(tokens.status_fg),
                         )

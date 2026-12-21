@@ -961,3 +961,175 @@ async fn ssh_agent_auth_authenticates_against_in_process_agent_server() {
     agent_task.abort();
     let _ = fs::remove_dir_all(kh_path.parent().unwrap());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dropping_connected_session_handle_aborts_writer_task_and_closes_pty_input() {
+    let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("host key");
+    let (addr, server_task) = start_test_server(
+        host_key.clone(),
+        TestSshServer {
+            allowed_user: "frank".to_owned(),
+            allowed_password: Some("pw".to_owned()),
+            allowed_pubkey: None,
+            ki_expected: None,
+            obs: Arc::new(Mutex::new(ServerObservations::default())),
+        },
+    )
+    .await;
+
+    let kh_path = temp_known_hosts_path("abort-writer");
+    ssh_core::known_hosts::append_known_host(
+        &addr.ip().to_string(),
+        addr.port(),
+        host_key.public_key(),
+        &kh_path,
+    )
+    .expect("seed known_hosts");
+
+    let mut cfg = SshConnectConfig::new(
+        HostId(25),
+        addr.ip().to_string(),
+        addr.port(),
+        "frank",
+        SshAuthMethod::Password("pw".to_owned()),
+    );
+    cfg.known_hosts_path = Some(kh_path.clone());
+
+    let mut session = spawn_ssh_session(&tokio::runtime::Handle::current(), cfg, || {});
+    wait_connected(&mut session.rx_events).await;
+    assert!(!session.tx_pty_input.is_closed());
+
+    // Dropping the handle while connected MUST abort the spawned writer_task immediately so
+    // `rx_pty_input` is dropped and `tx_pty_input` closes with zero leaked tasks.
+    drop(session.handle);
+    tokio::time::timeout(Duration::from_secs(2), session.tx_pty_input.closed())
+        .await
+        .expect("writer_task must abort on SshSessionHandle drop and close tx_pty_input");
+
+    server_task.abort();
+    let _ = fs::remove_dir_all(kh_path.parent().unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn revoked_host_key_is_rejected_without_challenge() {
+    let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("host key");
+    let (addr, server_task) = start_test_server(
+        host_key.clone(),
+        TestSshServer {
+            allowed_user: "grace".to_owned(),
+            allowed_password: Some("pw".to_owned()),
+            allowed_pubkey: None,
+            ki_expected: None,
+            obs: Arc::new(Mutex::new(ServerObservations::default())),
+        },
+    )
+    .await;
+
+    let kh_path = temp_known_hosts_path("revoked-handshake");
+    fs::create_dir_all(kh_path.parent().unwrap()).expect("mkdir");
+    let host_ip = addr.ip().to_string();
+    let host_pat = ssh_core::known_hosts::format_host_pattern(&host_ip, addr.port());
+    fs::write(
+        &kh_path,
+        format!(
+            "@revoked {host_pat} {}\n",
+            host_key.public_key().to_openssh().expect("openssh")
+        ),
+    )
+    .expect("write revoked known_hosts");
+
+    let mut cfg = SshConnectConfig::new(
+        HostId(26),
+        addr.ip().to_string(),
+        addr.port(),
+        "grace",
+        SshAuthMethod::Password("pw".to_owned()),
+    );
+    cfg.known_hosts_path = Some(kh_path.clone());
+
+    let mut session = spawn_ssh_session(&tokio::runtime::Handle::current(), cfg, || {});
+
+    let mut saw_revoked_err = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(500), session.rx_events.recv()).await {
+            Ok(Some(SshEvent::Error { message, .. })) => {
+                if message.contains("revoked") {
+                    saw_revoked_err = true;
+                }
+            }
+            Ok(Some(SshEvent::StateChanged {
+                state: TransportSessionState::Disconnected,
+                ..
+            })) => break,
+            Ok(Some(SshEvent::StateChanged {
+                state: TransportSessionState::Connected,
+                ..
+            })) => panic!("revoked host key must never connect"),
+            _ => {}
+        }
+    }
+    assert!(saw_revoked_err, "expected revoked host key error event");
+    assert!(
+        session.rx_auth_challenges.try_recv().is_err(),
+        "revoked host key must not issue an AuthChallenge"
+    );
+
+    server_task.abort();
+    let _ = fs::remove_dir_all(kh_path.parent().unwrap());
+}
+
+#[test]
+fn ssh_secret_types_redact_credentials_in_debug_output() {
+    let pw_secret = "super-secret-password-999";
+    let pem_secret = "-----BEGIN OPENSSH PRIVATE KEY-----\nTOPSECRETKEYMATERIAL";
+    let pass_secret = "ultra-secret-passphrase-777";
+    let resp_secret = "totp-secret-123456";
+
+    let auth_pw = SshAuthMethod::Password(pw_secret.to_owned());
+    let dbg_pw = format!("{auth_pw:?}");
+    assert!(
+        !dbg_pw.contains(pw_secret),
+        "Password leaked in Debug: {dbg_pw}"
+    );
+
+    let auth_pem = SshAuthMethod::PrivateKeyPem {
+        pem: pem_secret.to_owned(),
+        passphrase: Some(pass_secret.to_owned()),
+        key_label: "id_ed25519".to_owned(),
+    };
+    let dbg_pem = format!("{auth_pem:?}");
+    assert!(
+        !dbg_pem.contains(pem_secret),
+        "PEM leaked in Debug: {dbg_pem}"
+    );
+    assert!(
+        !dbg_pem.contains(pass_secret),
+        "PEM passphrase leaked in Debug: {dbg_pem}"
+    );
+    assert!(dbg_pem.contains("id_ed25519"));
+
+    let auth_file = SshAuthMethod::PrivateKeyFile {
+        path: PathBuf::from("/keys/id_ed25519"),
+        passphrase: Some(pass_secret.to_owned()),
+    };
+    let dbg_file = format!("{auth_file:?}");
+    assert!(
+        !dbg_file.contains(pass_secret),
+        "file passphrase leaked in Debug: {dbg_file}"
+    );
+
+    let cfg = SshConnectConfig::new(HostId(1), "example.com", 22, "ops", auth_pw);
+    let dbg_cfg = format!("{cfg:?}");
+    assert!(
+        !dbg_cfg.contains(pw_secret),
+        "SshConnectConfig leaked password in Debug: {dbg_cfg}"
+    );
+
+    let resp = AuthResponse::Secret(resp_secret.to_owned());
+    let dbg_resp = format!("{resp:?}");
+    assert!(
+        !dbg_resp.contains(resp_secret),
+        "AuthResponse::Secret leaked in Debug: {dbg_resp}"
+    );
+}

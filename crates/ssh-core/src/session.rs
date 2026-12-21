@@ -6,6 +6,7 @@
 //! - Bounded `64 x 16 KiB` PTY output channel with end-to-end SSH2 `WINDOW_ADJUST` backpressure
 //! - `PtySignal` -> `russh::Sig` mapping at the `ssh-core` boundary
 
+use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -64,7 +65,7 @@ pub enum AgentConnector {
 }
 
 /// Supported authentication methods for Milestone 1 SSH connections.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum SshAuthMethod {
     Password(String),
     PrivateKeyPem {
@@ -80,8 +81,33 @@ pub enum SshAuthMethod {
     KeyboardInteractive,
 }
 
+impl fmt::Debug for SshAuthMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Password(_) => f.debug_tuple("Password").field(&"<redacted>").finish(),
+            Self::PrivateKeyPem {
+                passphrase,
+                key_label,
+                ..
+            } => f
+                .debug_struct("PrivateKeyPem")
+                .field("pem", &"<redacted>")
+                .field("passphrase", &passphrase.as_ref().map(|_| "<redacted>"))
+                .field("key_label", key_label)
+                .finish(),
+            Self::PrivateKeyFile { path, passphrase } => f
+                .debug_struct("PrivateKeyFile")
+                .field("path", path)
+                .field("passphrase", &passphrase.as_ref().map(|_| "<redacted>"))
+                .finish(),
+            Self::Agent(connector) => f.debug_tuple("Agent").field(connector).finish(),
+            Self::KeyboardInteractive => f.write_str("KeyboardInteractive"),
+        }
+    }
+}
+
 /// Configuration for establishing a single-connection SSH2 PTY session.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SshConnectConfig {
     pub host_id: HostId,
     pub host: String,
@@ -98,6 +124,27 @@ pub struct SshConnectConfig {
     pub window_size: u32,
     pub channel_buffer_size: usize,
     pub keepalive_interval: Option<Duration>,
+}
+
+impl fmt::Debug for SshConnectConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SshConnectConfig")
+            .field("host_id", &self.host_id)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("auth", &self.auth)
+            .field("known_hosts_path", &self.known_hosts_path)
+            .field("term", &self.term)
+            .field("initial_cols", &self.initial_cols)
+            .field("initial_rows", &self.initial_rows)
+            .field("initial_pixel_w", &self.initial_pixel_w)
+            .field("initial_pixel_h", &self.initial_pixel_h)
+            .field("window_size", &self.window_size)
+            .field("channel_buffer_size", &self.channel_buffer_size)
+            .field("keepalive_interval", &self.keepalive_interval)
+            .finish()
+    }
 }
 
 impl SshConnectConfig {
@@ -142,6 +189,14 @@ pub enum SshEvent {
         host_id: HostId,
         exit_status: Option<u32>,
     },
+}
+
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Owns the running Tokio SSH session task; dropping or aborting cancels any in-flight handshake
@@ -305,6 +360,9 @@ impl client::Handler for VardClientHandler {
                     | AuthResponse::ConfirmHostKeyOverride => Err(SshError::HostKeyRejected),
                 }
             }
+            KnownHostStatus::Revoked { fingerprint, .. } => {
+                Err(SshError::HostKeyRevoked { fingerprint })
+            }
             KnownHostStatus::Mismatch {
                 expected,
                 actual,
@@ -462,7 +520,7 @@ async fn run_ssh_session_inner(
     )
     .await;
 
-    let writer_task = tokio::spawn(async move {
+    let writer_guard = AbortOnDrop(tokio::spawn(async move {
         while let Some(outbound) = rx_pty_input.recv().await {
             let res = match outbound {
                 PtyOutbound::Bytes(bytes) => write_half.data_bytes(bytes).await,
@@ -488,7 +546,7 @@ async fn run_ssh_session_inner(
             }
         }
         let _ = write_half.eof().await;
-    });
+    }));
 
     // Bounded reader loop (Red Line #3):
     // Splits any incoming payload into <= 16 KiB chunks and awaits `tx_pty_output.send(chunk)`.
@@ -502,7 +560,7 @@ async fn run_ssh_session_inner(
                     let chunk_len = data.len().min(PTY_OUTPUT_CHUNK_MAX_BYTES);
                     let chunk = data.split_to(chunk_len);
                     if tx_pty_output.send(chunk).await.is_err() {
-                        writer_task.abort();
+                        drop(writer_guard);
                         let _ = handle
                             .disconnect(Disconnect::ByApplication, "pane closed", "en")
                             .await;
@@ -518,7 +576,7 @@ async fn run_ssh_session_inner(
         }
     }
 
-    writer_task.abort();
+    drop(writer_guard);
     let _ = handle
         .disconnect(Disconnect::ByApplication, "session ended", "en")
         .await;

@@ -4,8 +4,9 @@ use feature_terminal_surface::{
     HoverLinkAction, LinkKind, TerminalSurfaceState, detect_links_in_row,
 };
 use vt_core::{
-    Cell, CellStyle, CellWidth, GridPos, RenderSnapshot, TerminalKey, TerminalModifiers,
-    ViewportGrid, ViewportRow, VtEffectEvent,
+    Cell, CellStyle, CellWidth, GridPos, MouseButton, MouseEncodingFormat, MouseModeState,
+    MouseTrackingMode, RenderSnapshot, TerminalKey, TerminalModifiers, ViewportGrid, ViewportRow,
+    VtEffectEvent,
 };
 
 #[derive(Default)]
@@ -269,5 +270,223 @@ fn link_detection_handles_urls_paths_errors_cjk_columns_and_hover_card_actions()
             bytes: Bytes::from("/var/log/app.log"),
         }),
         "InsertPath must insert path without trailing Enter (Red Line #6)"
+    );
+}
+
+#[test]
+fn insert_path_uses_rsplit_for_error_locations_with_colons_in_path() {
+    let pane = PaneId(1);
+    let mut surface = TerminalSurfaceState::new(pane);
+    let row = make_row("failed at /tmp/foo:bar/main.rs:42:10 now");
+    let mut host = FakeTerminalHost {
+        dirty_snapshot: Some(RenderSnapshot {
+            cols: 80,
+            rows: 4,
+            grid: ViewportGrid {
+                rows: vec![row],
+                ..ViewportGrid::default()
+            },
+            ..RenderSnapshot::default()
+        }),
+        ..FakeTerminalHost::default()
+    };
+    assert!(surface.ingest(&mut host));
+
+    let (cell_w, cell_h) = surface.cell_size();
+    // "failed at " is 10 cols; hover col 15 inside `/tmp/foo:bar/main.rs:42:10`.
+    assert!(surface.react_pointer_hover(12.0 + 15.5 * cell_w, 10.0 + 0.5 * cell_h));
+    assert_eq!(
+        surface.hovered_link().map(|l| (l.kind, l.target.as_str())),
+        Some((LinkKind::ErrorLocation, "/tmp/foo:bar/main.rs:42:10"))
+    );
+
+    assert!(surface.react_hover_card_action(HoverLinkAction::InsertPath, &mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SendPtyBytes {
+            pane_id: pane,
+            bytes: Bytes::from("/tmp/foo:bar/main.rs"),
+        }),
+        "InsertPath must strip only :line[:col] from the right, preserving colons in the path"
+    );
+}
+
+#[test]
+fn remote_mouse_reporting_forwards_pointer_and_wheel_to_pty_with_shift_local_override() {
+    let pane = PaneId(1);
+    let mut surface = TerminalSurfaceState::new(pane);
+    let mut host = FakeTerminalHost {
+        dirty_snapshot: Some(RenderSnapshot {
+            cols: 80,
+            rows: 24,
+            scrollback_len: 20,
+            is_alt_screen: true,
+            mouse_mode: MouseModeState {
+                tracking: MouseTrackingMode::ButtonEvent,
+                format: MouseEncodingFormat::Sgr,
+                alternate_scroll: true,
+            },
+            ..RenderSnapshot::default()
+        }),
+        ..FakeTerminalHost::default()
+    };
+    assert!(surface.ingest(&mut host));
+    let (cell_w, cell_h) = surface.cell_size();
+
+    let x1 = 12.0 + 3.5 * cell_w; // col 3 -> 1-based 4
+    let y1 = 10.0 + 2.5 * cell_h; // row 2 -> 1-based 3
+    let x2 = 12.0 + 5.5 * cell_w; // col 5 -> 1-based 6
+
+    // 1. Focused + mouse reporting ON (no Shift): press, drag, release forward to PTY, no local selection.
+    assert!(surface.react_pointer_down(
+        x1,
+        y1,
+        MouseButton::Left,
+        TerminalModifiers::NONE,
+        &mut host
+    ));
+    assert!(surface.selection().is_none());
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SendPtyBytes {
+            pane_id: pane,
+            bytes: Bytes::from_static(b"\x1b[<0;4;3M"),
+        })
+    );
+
+    assert!(surface.react_pointer_drag(
+        x2,
+        y1,
+        MouseButton::Left,
+        TerminalModifiers::NONE,
+        &mut host
+    ));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SendPtyBytes {
+            pane_id: pane,
+            bytes: Bytes::from_static(b"\x1b[<32;6;3M"),
+        })
+    );
+
+    assert!(surface.react_pointer_up(
+        x2,
+        y1,
+        MouseButton::Left,
+        TerminalModifiers::NONE,
+        false,
+        &mut host
+    ));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SendPtyBytes {
+            pane_id: pane,
+            bytes: Bytes::from_static(b"\x1b[<0;6;3m"),
+        })
+    );
+
+    // 2. Wheel while mouse reporting ON (no Shift) forwards SGR wheel to PTY, not local scrollback.
+    assert!(surface.react_wheel(x1, y1, 2, TerminalModifiers::NONE, &mut host));
+    assert_eq!(surface.scroll_offset(), 0);
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SendPtyBytes {
+            pane_id: pane,
+            bytes: Bytes::from_static(b"\x1b[<64;4;3M\x1b[<64;4;3M"),
+        })
+    );
+
+    // 3. Shift override bypasses remote mouse reporting for local selection and local scrollback.
+    assert!(surface.react_pointer_down(
+        x1,
+        y1,
+        MouseButton::Left,
+        TerminalModifiers::SHIFT,
+        &mut host
+    ));
+    assert!(surface.selection().is_some());
+    assert!(host.commands.is_empty());
+    // Releasing Shift mid-drag keeps the gesture in local selection mode until release.
+    assert!(surface.react_pointer_drag(
+        x2,
+        y1,
+        MouseButton::Left,
+        TerminalModifiers::NONE,
+        &mut host
+    ));
+    assert!(surface.react_pointer_up(
+        x2,
+        y1,
+        MouseButton::Left,
+        TerminalModifiers::NONE,
+        false,
+        &mut host
+    ));
+    assert!(host.commands.is_empty());
+    assert!(surface.selection().is_some());
+
+    assert!(surface.react_wheel(x1, y1, 3, TerminalModifiers::SHIFT, &mut host));
+    assert_eq!(surface.scroll_offset(), 3);
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::ScrollPane {
+            pane_id: pane,
+            offset_from_bottom: 3,
+        })
+    );
+
+    // 4. AnyEvent (1003) forwards hover pointer motion and deduplicates within the same cell.
+    host.dirty_snapshot = Some(RenderSnapshot {
+        cols: 80,
+        rows: 24,
+        is_alt_screen: true,
+        mouse_mode: MouseModeState {
+            tracking: MouseTrackingMode::AnyEvent,
+            format: MouseEncodingFormat::Sgr,
+            alternate_scroll: true,
+        },
+        ..RenderSnapshot::default()
+    });
+    assert!(surface.ingest(&mut host));
+    assert!(surface.react_pointer_move(x1, y1, TerminalModifiers::NONE, &mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SendPtyBytes {
+            pane_id: pane,
+            bytes: Bytes::from_static(b"\x1b[<35;4;3M"),
+        })
+    );
+    assert!(!surface.react_pointer_move(x1 + 1.0, y1, TerminalModifiers::NONE, &mut host));
+    assert!(host.commands.is_empty());
+
+    // 5. Alternate Scroll (1007) on alt screen with tracking=None converts wheel -> Up/Down arrows.
+    host.dirty_snapshot = Some(RenderSnapshot {
+        cols: 80,
+        rows: 24,
+        scrollback_len: 20,
+        is_alt_screen: true,
+        mouse_mode: MouseModeState {
+            tracking: MouseTrackingMode::None,
+            format: MouseEncodingFormat::X10,
+            alternate_scroll: true,
+        },
+        ..RenderSnapshot::default()
+    });
+    assert!(surface.ingest(&mut host));
+    assert!(surface.react_wheel(x1, y1, 1, TerminalModifiers::NONE, &mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SendPtyBytes {
+            pane_id: pane,
+            bytes: Bytes::from_static(b"\x1b[A"),
+        })
+    );
+    assert!(surface.react_wheel(x1, y1, -2, TerminalModifiers::NONE, &mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SendPtyBytes {
+            pane_id: pane,
+            bytes: Bytes::from_static(b"\x1b[B\x1b[B"),
+        })
     );
 }

@@ -9,10 +9,15 @@
 
 mod ffi;
 mod keys;
+mod mouse;
 mod worker;
 
 pub use ffi::{encode_paste, is_paste_safe};
 pub use keys::{KeyEncoder, TerminalKey, TerminalModifiers};
+pub use mouse::{
+    MouseButton, MouseEncoder, MouseEncodingFormat, MouseEvent, MouseEventKind, MouseModeState,
+    MouseTrackingMode,
+};
 
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -177,6 +182,8 @@ pub struct RenderSnapshot {
     pub is_alt_screen: bool,
     /// Whether DEC private mode 2004 (Bracketed Paste Mode) is currently enabled.
     pub bracketed_paste_mode: bool,
+    /// Active mouse reporting and alternate-scroll modes (DEC private modes 9/1000/1002/1003/1006/1007).
+    pub mouse_mode: MouseModeState,
     /// Current command line text (OSC 133 input zone preferred, fallback to cursor logical line).
     pub current_command_line: Option<String>,
     /// Dirty row mask aligned with `grid.rows`.

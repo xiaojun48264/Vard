@@ -348,17 +348,16 @@ fn auth_challenge_secret_input_cancel_for_host_and_nonblocking_pty_full_or_disco
     assert_eq!(state.transport_state, TransportSessionState::Connected);
     assert!(host.summary.connected);
 
-    // 4. Non-blocking try_send when Full or Disconnected emits observable events without blocking.
+    // 4. Transient Full buffers without dropping; Disconnected discards pending bytes without
+    //    counting as backpressure.
     host.pty_send_mode = PtySendResult::Full;
     state.push_input(TickInput::Key {
         key: TerminalKey::Text("k".into()),
         mods: TerminalModifiers::NONE,
     });
     run_tick(&mut state, &mut host, &frame(0.5));
-    assert!(
-        host.events
-            .contains(&AppEvent::PtyBackpressure { pane_id: pane })
-    );
+    assert_eq!(state.pending_pty_outbound_len(), 1);
+    assert_eq!(state.terminal.backpressure_drops(), 0);
 
     host.pty_send_mode = PtySendResult::Disconnected;
     state.push_input(TickInput::Key {
@@ -370,5 +369,68 @@ fn auth_challenge_secret_input_cancel_for_host_and_nonblocking_pty_full_or_disco
         host.events
             .contains(&AppEvent::PtyDisconnected { pane_id: pane })
     );
-    assert_eq!(state.terminal.backpressure_drops(), 2);
+    assert_eq!(state.pending_pty_outbound_len(), 0);
+    assert_eq!(state.terminal.backpressure_drops(), 0);
+}
+
+#[test]
+fn auth_dialog_accepts_paste_and_ime_commit_for_secrets_without_leaking_or_debug_exposure() {
+    let pane = PaneId(1);
+    let host_id = HostId(45);
+    let mut state = AppState::new(pane);
+    let mut host = FakeSshHost::new(pane, host_id);
+
+    // 1. Passphrase dialog accepts Paste and ImeCommit, redacts Debug, and traps from PTY.
+    let (tx1, mut rx1) = oneshot::channel();
+    host.pending_challenges.push(AuthChallenge {
+        id: ChallengeId(10),
+        host_id,
+        kind: AuthChallengeKind::Passphrase {
+            key_label: "id_ed25519".to_owned(),
+        },
+        reply: tx1,
+    });
+    run_tick(&mut state, &mut host, &frame(0.0));
+
+    state.push_input(TickInput::Paste("pasted-secret\n".to_owned()));
+    state.push_input(TickInput::ImeCommit("-汉字".to_owned()));
+    run_tick(&mut state, &mut host, &frame(0.1));
+
+    assert!(
+        host.sent_pty_outbounds.is_empty(),
+        "Paste and ImeCommit while AuthDialog is open must never leak to PTY"
+    );
+    let dbg = format!("{:?}", state.auth_dialog);
+    assert!(
+        !dbg.contains("pasted-secret") && !dbg.contains("汉字"),
+        "AuthDialogState Debug must redact secret_input, got: {dbg}"
+    );
+
+    state.push_input(TickInput::Key {
+        key: TerminalKey::Enter,
+        mods: TerminalModifiers::NONE,
+    });
+    run_tick(&mut state, &mut host, &frame(0.2));
+    assert_eq!(
+        rx1.try_recv().expect("submitted secret"),
+        AuthResponse::Secret("pasted-secret-汉字".to_owned())
+    );
+
+    // 2. HostKeyTofu does NOT accept secret text via Paste/ImeCommit, and still traps from PTY.
+    let (tx2, _rx2) = oneshot::channel();
+    host.pending_challenges.push(AuthChallenge {
+        id: ChallengeId(11),
+        host_id,
+        kind: AuthChallengeKind::HostKeyTofu {
+            fingerprint: "SHA256:xyz".to_owned(),
+        },
+        reply: tx2,
+    });
+    run_tick(&mut state, &mut host, &frame(0.3));
+
+    state.push_input(TickInput::Paste("ignored".to_owned()));
+    state.push_input(TickInput::ImeCommit("ignored".to_owned()));
+    run_tick(&mut state, &mut host, &frame(0.4));
+    assert_eq!(state.auth_dialog.secret_len(), 0);
+    assert!(host.sent_pty_outbounds.is_empty());
 }

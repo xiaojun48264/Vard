@@ -1,4 +1,6 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use app_kernel::{
     AppCommand, AppEvent, Environment, HostId, PaneId, PaneSummary, PtySendResult, TabId,
@@ -7,11 +9,12 @@ use app_kernel::{
 use bytes::Bytes;
 use crossbeam_channel::{Receiver, TryRecvError};
 use feature_terminal_surface::HoverLinkAction;
-use vard_desktop::AppState;
-use vard_desktop::tick::{FrameCtx, TickHost, TickInput, run_tick};
+use vard_desktop::tick::{FrameCtx, PENDING_PTY_OUTBOUND_CAPACITY, TickHost, TickInput, run_tick};
+use vard_desktop::{AppState, DesktopHost};
 use vt_core::{
-    Cell, CellStyle, CellWidth, GridPos, PtyOutbound, RenderSnapshot, TerminalKey,
-    TerminalModifiers, ViewportGrid, ViewportRow, VtControl, VtEffectEvent,
+    Cell, CellStyle, CellWidth, GridPos, MouseButton, MouseEncodingFormat, MouseModeState,
+    MouseTrackingMode, PtyOutbound, RenderSnapshot, TerminalKey, TerminalModifiers, ViewportGrid,
+    ViewportRow, VtControl, VtEffectEvent,
 };
 
 struct FakeHost {
@@ -326,7 +329,8 @@ fn tick_react_routes_resize_scroll_keys_focus_and_debounced_persist() {
         "Shift+PageUp must scroll into scrollback"
     );
 
-    // Non-blocking backpressure when PTY outbound channel is full.
+    // Non-blocking bounded retry queue when PTY outbound channel is transiently full:
+    // buffers without dropping and flushes FIFO once channel accepts writes again.
     host.pty_send_mode = PtySendResult::Full;
     state.push_input(TickInput::Key {
         key: TerminalKey::Text("x".into()),
@@ -340,10 +344,78 @@ fn tick_react_routes_resize_scroll_keys_focus_and_debounced_persist() {
             dark: true,
         },
     );
+    assert_eq!(state.pending_pty_outbound_len(), 1);
+    assert_eq!(state.terminal.backpressure_drops(), 0);
+    assert!(
+        !host
+            .events
+            .contains(&AppEvent::PtyBackpressure { pane_id: pane }),
+        "transient Full within bounded retry queue capacity must buffer instead of dropping"
+    );
+
+    // Recover: next tick flushes the queued byte non-blockingly in FIFO order.
+    host.pty_send_mode = PtySendResult::Sent;
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: 0.21,
+            dark: true,
+        },
+    );
+    assert_eq!(state.pending_pty_outbound_len(), 0);
+    assert!(
+        host.sent_pty_outbounds
+            .contains(&PtyOutbound::Bytes(Bytes::from_static(b"x"))),
+        "buffered outbound bytes must flush non-blockingly once PTY channel accepts sends"
+    );
+
+    // Sustained Full past PENDING_PTY_OUTBOUND_CAPACITY drops excess and emits PtyBackpressure.
+    host.pty_send_mode = PtySendResult::Full;
+    for _ in 0..=PENDING_PTY_OUTBOUND_CAPACITY {
+        state.push_input(TickInput::Key {
+            key: TerminalKey::Text("y".into()),
+            mods: TerminalModifiers::NONE,
+        });
+    }
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: 0.22,
+            dark: true,
+        },
+    );
+    assert_eq!(
+        state.pending_pty_outbound_len(),
+        PENDING_PTY_OUTBOUND_CAPACITY
+    );
+    assert_eq!(state.terminal.backpressure_drops(), 1);
     assert!(
         host.events
             .contains(&AppEvent::PtyBackpressure { pane_id: pane }),
-        "full outbound channel must never block and must emit PtyBackpressure"
+        "exceeding bounded outbound queue capacity must emit PtyBackpressure"
+    );
+
+    // Disconnected discards pending outbound bytes cleanly without counting as backpressure.
+    host.pty_send_mode = PtySendResult::Disconnected;
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: 0.25,
+            dark: true,
+        },
+    );
+    assert_eq!(state.pending_pty_outbound_len(), 0);
+    assert_eq!(
+        state.terminal.backpressure_drops(),
+        1,
+        "Disconnected must discard pending outbound bytes without incrementing backpressure_drops"
+    );
+    assert!(
+        host.events
+            .contains(&AppEvent::PtyDisconnected { pane_id: pane })
     );
 
     // FocusPane to another Pane unfocuses this Pane without breaking owned-pane lookups,
@@ -586,4 +658,81 @@ fn tick_react_enforces_whitelist_passthrough_bracketed_paste_ime_copy_and_hover_
     assert!(host.events.contains(&AppEvent::OpenExternalUrlRequested {
         url: "https://example.com/status".to_owned(),
     }));
+}
+
+#[test]
+fn desktop_host_set_waker_triggers_immediate_wake_for_early_startup_events() {
+    let host = DesktopHost::new(PaneId(1), "startup-race", Environment::Dev);
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_clone = Arc::clone(&wakes);
+    host.set_waker(Arc::new(move || {
+        wakes_clone.fetch_add(1, Ordering::Relaxed);
+    }));
+    assert!(
+        wakes.load(Ordering::Relaxed) >= 1,
+        "DesktopHost::set_waker must wake once immediately after registration to avoid lost startup wakeups"
+    );
+}
+
+#[test]
+fn tick_react_routes_remote_mouse_events_viewport_origin_and_hover_card_state() {
+    let pane = PaneId(1);
+    let mut state = AppState::new(pane);
+    let mut host = FakeHost::new(pane, Environment::Dev);
+    let frame = FrameCtx {
+        now_secs: 0.0,
+        dark: true,
+    };
+
+    host.dirty_snapshot = Some(RenderSnapshot {
+        cols: 80,
+        rows: 24,
+        is_alt_screen: true,
+        mouse_mode: MouseModeState {
+            tracking: MouseTrackingMode::AnyEvent,
+            format: MouseEncodingFormat::Sgr,
+            alternate_scroll: true,
+        },
+        ..RenderSnapshot::default()
+    });
+    run_tick(&mut state, &mut host, &frame);
+
+    let (cell_w, cell_h) = state.terminal.cell_size();
+    let x = 12.0 + 2.5 * cell_w; // col 2 -> 1-based 3
+    let y = 10.0 + 1.5 * cell_h; // row 1 -> 1-based 2
+
+    state.push_input(TickInput::ViewportOrigin {
+        x_pt: 8.0,
+        y_pt: 40.0,
+    });
+    state.push_input(TickInput::HoverCardHovered(false));
+    state.push_input(TickInput::PointerDown {
+        x_pt: x,
+        y_pt: y,
+        button: MouseButton::Left,
+        mods: TerminalModifiers::NONE,
+    });
+    state.push_input(TickInput::PointerUp {
+        x_pt: x,
+        y_pt: y,
+        button: MouseButton::Left,
+        mods: TerminalModifiers::NONE,
+        cancelled: false,
+    });
+    state.push_input(TickInput::Wheel {
+        x_pt: x,
+        y_pt: y,
+        delta_lines: -1,
+        mods: TerminalModifiers::NONE,
+    });
+    run_tick(&mut state, &mut host, &frame);
+
+    assert_eq!(
+        host.sent_pty_outbounds,
+        vec![
+            PtyOutbound::Bytes(Bytes::from_static(b"\x1b[<0;3;2M")),
+            PtyOutbound::Bytes(Bytes::from_static(b"\x1b[<0;3;2m")),
+            PtyOutbound::Bytes(Bytes::from_static(b"\x1b[<65;3;2M")),
+        ]
+    );
 }
