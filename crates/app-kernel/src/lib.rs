@@ -110,6 +110,7 @@ pub enum AppEvent {
     PaneCwdChanged { pane_id: PaneId, cwd: String },
     PaneBell { pane_id: PaneId },
     PtyBackpressure { pane_id: PaneId },
+    PtyDisconnected { pane_id: PaneId },
 }
 
 // ---- Narrow Dynamic Host Seams (ADR-0003) ----

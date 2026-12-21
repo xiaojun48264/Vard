@@ -6,10 +6,13 @@
 
 #![forbid(unsafe_code)]
 
+pub mod auth_dialog;
 pub mod host;
+pub mod ssh_launch;
 pub mod tick;
 
 pub use host::DesktopHost;
+pub use ssh_launch::SshLaunchConfig;
 pub use tick::AppState;
 
 use app_kernel::{Environment, PaneId};
@@ -31,9 +34,30 @@ pub struct DesktopApp {
 
 impl DesktopApp {
     pub fn new() -> Self {
+        if let Some(launch) = SshLaunchConfig::from_env_and_args() {
+            return Self::new_ssh(launch);
+        }
+        Self::new_loopback()
+    }
+
+    /// Creates the local loopback demo Pane (default when no `--ssh` target is provided).
+    pub fn new_loopback() -> Self {
         Self {
             app_state: AppState::new(INITIAL_PANE_ID),
             host: DesktopHost::new(INITIAL_PANE_ID, "local-dev", Environment::Dev),
+            last_now: 0.0,
+            last_dark: true,
+        }
+    }
+
+    /// Creates a real `russh` SSH2 PTY Pane backed by `DesktopHost::connect_ssh`.
+    pub fn new_ssh(launch: SshLaunchConfig) -> Self {
+        let mut app_state = AppState::new(INITIAL_PANE_ID);
+        app_state.active_tokens =
+            app_kit::EnvironmentTokens::for_environment(launch.environment, true);
+        Self {
+            app_state,
+            host: DesktopHost::connect_ssh(INITIAL_PANE_ID, launch),
             last_now: 0.0,
             last_dark: true,
         }
@@ -114,14 +138,32 @@ pub fn view(app: &DesktopApp, _cx: &mut Cx<DesktopApp>) -> El {
         .terminal
         .build_pane_frame(summary, tokens, viewport);
 
-    col()
+    let base = col()
         .key("vard-root")
         .w_full()
         .h_full()
         .px(8.0)
         .py(8.0)
         .fill(tokens.surface_bg)
-        .child(pane)
+        .child(pane);
+
+    let mut overlays = Vec::new();
+    auth_dialog::build_auth_dialog(
+        &app.app_state.auth_dialog,
+        &summary.host_label,
+        tokens,
+        |app: &mut DesktopApp, action| {
+            app.app_state.push_input(TickInput::AuthDialog(action));
+            app.step_tick(app.last_now, app.last_dark);
+        },
+        &mut overlays,
+    );
+
+    if overlays.is_empty() {
+        base
+    } else {
+        rune_kit::root(base, overlays)
+    }
 }
 
 fn translate_rune_key(event: &KeyEvent) -> Option<(TerminalKey, TerminalModifiers)> {

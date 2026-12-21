@@ -1,5 +1,6 @@
-//! Live `DesktopHost` wiring `vt-core` VT Worker and `ssh-core` local loopback channel to the
-//! 4-phase tick loop with zero blocking I/O and zero `blocking_send` on the Rune GPU thread.
+//! Live `DesktopHost` wiring `vt-core` VT Worker and `ssh-core` (real `russh` session or local
+//! loopback channel) to the 4-phase tick loop with zero blocking I/O and zero `blocking_send` on
+//! the Rune GPU thread.
 
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -11,14 +12,27 @@ use app_kernel::{
 };
 use parking_lot::Mutex;
 use rune::Waker;
-use ssh_core::LocalLoopbackPty;
+use ssh_core::{AuthChallenge, LocalLoopbackPty, SshEvent, SshSessionHandle, spawn_ssh_session};
+use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use vt_core::{
     PtyOutbound, RenderSnapshot, VtControl, VtEffectEvent, VtWorkerConfig, VtWorkerHandle,
     spawn_vt_worker,
 };
 
+use crate::ssh_launch::SshLaunchConfig;
 use crate::tick::TickHost;
+
+enum TransportBackend {
+    Loopback(LocalLoopbackPty),
+    Ssh {
+        session: SshSessionHandle,
+        rx_auth_challenges: mpsc::Receiver<AuthChallenge>,
+        rx_ssh_events: mpsc::Receiver<SshEvent>,
+        // Dropped last so background SSH tasks are aborted before the Tokio runtime shuts down.
+        _runtime: tokio::runtime::Runtime,
+    },
+}
 
 /// Production host implementation for the desktop shell.
 pub struct DesktopHost {
@@ -26,7 +40,7 @@ pub struct DesktopHost {
     focused_pane_id: Option<PaneId>,
     summary: PaneSummary,
     worker: Option<VtWorkerHandle>,
-    loopback: Option<LocalLoopbackPty>,
+    backend: Option<TransportBackend>,
     waker_slot: Arc<Mutex<Option<Waker>>>,
     commands: VecDeque<AppCommand>,
     events: Vec<AppEvent>,
@@ -35,11 +49,7 @@ pub struct DesktopHost {
 }
 
 impl DesktopHost {
-    pub fn new(
-        pane_id: PaneId,
-        host_label: impl Into<String>,
-        environment: Environment,
-    ) -> Self {
+    pub fn new(pane_id: PaneId, host_label: impl Into<String>, environment: Environment) -> Self {
         let host_label = host_label.into();
         let waker_slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
         let waker_for_worker = Arc::clone(&waker_slot);
@@ -70,7 +80,73 @@ impl DesktopHost {
                 connected: true,
             },
             worker: Some(worker),
-            loopback: Some(loopback),
+            backend: Some(TransportBackend::Loopback(loopback)),
+            waker_slot,
+            commands: VecDeque::new(),
+            events: Vec::new(),
+            layout_dirty: false,
+            persist_scheduled_count: Arc::new(AtomicU64::new(0)),
+        }
+    }
+
+    /// Launches a real `russh` SSH2 PTY session on a background Tokio runtime (zero sync I/O or
+    /// `block_on` on the Rune UI thread) wired into a dedicated `vt-core` VT Worker.
+    pub fn connect_ssh(pane_id: PaneId, launch: SshLaunchConfig) -> Self {
+        let waker_slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+        let waker_for_ssh = Arc::clone(&waker_slot);
+        let waker_for_worker = Arc::clone(&waker_slot);
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("vard-ssh-tokio")
+            .enable_all()
+            .build()
+            .expect("failed to build background Tokio runtime for ssh-core");
+
+        let host_id = launch.connect.host_id;
+        let vt_cfg = VtWorkerConfig {
+            cols: launch.connect.initial_cols.max(1),
+            rows: launch.connect.initial_rows.max(1),
+            ..VtWorkerConfig::default()
+        };
+
+        let channels = spawn_ssh_session(runtime.handle(), launch.connect, move || {
+            if let Some(waker) = waker_for_ssh.lock().as_ref() {
+                waker();
+            }
+        });
+
+        let worker = spawn_vt_worker(
+            vt_cfg,
+            channels.rx_pty_output,
+            channels.tx_pty_input,
+            move || {
+                if let Some(waker) = waker_for_worker.lock().as_ref() {
+                    waker();
+                }
+            },
+        );
+
+        Self {
+            owned_pane_id: pane_id,
+            focused_pane_id: Some(pane_id),
+            summary: PaneSummary {
+                pane_id,
+                tab_id: TabId(1),
+                host_id,
+                host_label: launch.host_label,
+                environment: launch.environment,
+                title: "connecting...".to_owned(),
+                cwd: None,
+                connected: false,
+            },
+            worker: Some(worker),
+            backend: Some(TransportBackend::Ssh {
+                session: channels.handle,
+                rx_auth_challenges: channels.rx_auth_challenges,
+                rx_ssh_events: channels.rx_events,
+                _runtime: runtime,
+            }),
             waker_slot,
             commands: VecDeque::new(),
             events: Vec::new(),
@@ -94,8 +170,21 @@ impl Drop for DesktopHost {
         if let Some(worker) = self.worker.take() {
             worker.join();
         }
-        if let Some(loopback) = self.loopback.take() {
-            loopback.join();
+        if let Some(backend) = self.backend.take() {
+            match backend {
+                TransportBackend::Loopback(loopback) => loopback.join(),
+                TransportBackend::Ssh {
+                    mut session,
+                    rx_auth_challenges,
+                    rx_ssh_events,
+                    _runtime,
+                } => {
+                    session.abort();
+                    drop(rx_auth_challenges);
+                    drop(rx_ssh_events);
+                    _runtime.shutdown_background();
+                }
+            }
         }
     }
 }
@@ -212,5 +301,39 @@ impl TickHost for DesktopHost {
         // M1 has no on-disk layout/Vault persistence yet (M2 adds Vault/layout files).
         // Record the debounced dispatch without performing any sync I/O on the UI thread.
         self.persist_scheduled_count.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn drain_auth_challenges(&mut self) -> Vec<AuthChallenge> {
+        let Some(TransportBackend::Ssh {
+            rx_auth_challenges, ..
+        }) = self.backend.as_mut()
+        else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        while let Ok(challenge) = rx_auth_challenges.try_recv() {
+            out.push(challenge);
+        }
+        out
+    }
+
+    fn drain_ssh_events(&mut self) -> Vec<SshEvent> {
+        let Some(TransportBackend::Ssh { rx_ssh_events, .. }) = self.backend.as_mut() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        while let Ok(event) = rx_ssh_events.try_recv() {
+            out.push(event);
+        }
+        out
+    }
+
+    fn set_pane_connected(&mut self, pane_id: PaneId, connected: bool) {
+        if pane_id == self.owned_pane_id {
+            self.summary.connected = connected;
+            if connected && self.summary.title == "connecting..." {
+                self.summary.title = "ssh".to_owned();
+            }
+        }
     }
 }

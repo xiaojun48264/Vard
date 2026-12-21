@@ -1,7 +1,16 @@
-//! Minimal M1 SSH transport contracts and local loopback byte source.
-//!
-//! Real `russh` network sessions, `known_hosts` verification, and `SessionPool` multiplexing
-//! are introduced in T2 / M2 per the progressive Milestone 1–4 roadmap.
+//! SSH2 transport core (`russh`), `known_hosts` verification, `AuthChallenge` handshake bridge,
+//! bounded `64 x 16 KiB` backpressure, and M1 local loopback source.
+
+pub mod error;
+pub mod known_hosts;
+pub mod session;
+
+pub use error::SshError;
+pub use session::{
+    AgentConnector, DEFAULT_SSH_CHANNEL_BUFFER_SIZE, DEFAULT_SSH_WINDOW_SIZE, SshAuthMethod,
+    SshConnectConfig, SshEvent, SshSessionChannels, SshSessionHandle, map_pty_signal,
+    spawn_ssh_session,
+};
 
 use std::thread::{self, JoinHandle};
 
@@ -54,9 +63,15 @@ pub enum AuthChallengeKind {
 /// User response to an `AuthChallenge`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthResponse {
+    /// Accepts a `HostKeyTofu` challenge (never accepted for `HostKeyMismatch`).
     Accept,
+    /// Rejects the challenge and aborts the handshake safely.
     Reject,
+    /// Supplies a secret (`Passphrase`, `KeyboardInteractive`, or `Totp`).
     Secret(String),
+    /// Explicit second-step override for `HostKeyMismatch`, replacing the conflicting entry in
+    /// `known_hosts`.
+    ConfirmHostKeyOverride,
 }
 
 /// Local loopback byte producer driving a single Pane's VT Worker over the exact bounded
