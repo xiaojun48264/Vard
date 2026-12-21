@@ -3235,12 +3235,15 @@ dependencies = [
  "data-encoding",
  "futures",
  "hmac 0.13.0",
+ "parking_lot",
  "rand 0.10.5",
  "russh",
  "sha1 0.11.0",
+ "sha2 0.11.3",
  "thiserror",
  "tokio",
  "vt-core",
+ "zeroize",
 ]
 
 [[package]]

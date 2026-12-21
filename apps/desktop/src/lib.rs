@@ -8,6 +8,7 @@
 
 pub mod auth_dialog;
 pub mod host;
+pub mod session_bridge;
 pub mod ssh_launch;
 pub mod tick;
 pub mod vault_runtime;
