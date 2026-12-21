@@ -138,3 +138,102 @@ fn known_hosts_matches_hashed_openssh_host_entries() {
 
     let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
 }
+
+#[test]
+fn known_hosts_rejects_revoked_host_key_even_when_plain_entry_exists() {
+    let path = temp_known_hosts_path("revoked");
+    fs::create_dir_all(path.parent().unwrap()).expect("mkdir");
+    let revoked_key = gen_ed25519_pubkey();
+    let other_key = gen_ed25519_pubkey();
+    let revoked_fp = pubkey_fingerprint(&revoked_key);
+
+    // Even if a plain entry exists BEFORE the @revoked entry, @revoked must reject the key.
+    let contents = format!(
+        "prod.example {}\n@revoked prod.example {}\n",
+        revoked_key.to_openssh().expect("openssh"),
+        revoked_key.to_openssh().expect("openssh"),
+    );
+    fs::write(&path, contents).expect("write revoked known_hosts");
+
+    assert_eq!(
+        check_known_host("prod.example", 22, &revoked_key, &path).expect("check revoked"),
+        KnownHostStatus::Revoked {
+            fingerprint: revoked_fp.clone(),
+            line: 2,
+        }
+    );
+
+    // A revoked-only entry for key_a must reject key_a, and treat an unrelated key_b as Unknown.
+    fs::write(
+        &path,
+        format!(
+            "@revoked [10.0.0.5]:2222 {}\n",
+            revoked_key.to_openssh().expect("openssh")
+        ),
+    )
+    .expect("write revoked-only known_hosts");
+    assert_eq!(
+        check_known_host("10.0.0.5", 2222, &revoked_key, &path).expect("check revoked-only"),
+        KnownHostStatus::Revoked {
+            fingerprint: revoked_fp,
+            line: 1,
+        }
+    );
+    assert_eq!(
+        check_known_host("10.0.0.5", 2222, &other_key, &path).expect("check non-revoked key"),
+        KnownHostStatus::Unknown {
+            fingerprint: pubkey_fingerprint(&other_key),
+        }
+    );
+
+    let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+}
+
+#[test]
+fn replace_known_host_preserves_revoked_and_cert_authority_lines_untouched() {
+    let path = temp_known_hosts_path("preserve-markers");
+    fs::create_dir_all(path.parent().unwrap()).expect("mkdir");
+    let revoked_key = gen_ed25519_pubkey();
+    let ca_key = gen_ed25519_pubkey();
+    let old_key = gen_ed25519_pubkey();
+    let new_key = gen_ed25519_pubkey();
+
+    let revoked_line = format!(
+        "@revoked prod.example {}",
+        revoked_key.to_openssh().expect("openssh")
+    );
+    let ca_line = format!(
+        "@cert-authority prod.example {}",
+        ca_key.to_openssh().expect("openssh")
+    );
+    let old_line = format!("prod.example {}", old_key.to_openssh().expect("openssh"));
+
+    fs::write(&path, format!("{revoked_line}\n{ca_line}\n{old_line}\n"))
+        .expect("write marked known_hosts");
+
+    replace_known_host("prod.example", 22, &new_key, &path).expect("replace known_host");
+
+    let after = fs::read_to_string(&path).expect("read replaced known_hosts");
+    assert!(
+        after.lines().any(|l| l == revoked_line),
+        "replace_known_host must preserve @revoked line untouched:\n{after}"
+    );
+    assert!(
+        after.lines().any(|l| l == ca_line),
+        "replace_known_host must preserve @cert-authority line untouched:\n{after}"
+    );
+    assert!(
+        !after.lines().any(|l| l == old_line),
+        "old plain host key line should be replaced:\n{after}"
+    );
+    assert_eq!(
+        check_known_host("prod.example", 22, &new_key, &path).expect("check new key"),
+        KnownHostStatus::Match
+    );
+    assert!(matches!(
+        check_known_host("prod.example", 22, &revoked_key, &path).expect("check revoked key"),
+        KnownHostStatus::Revoked { .. }
+    ));
+
+    let _ = fs::remove_dir_all(path.parent().unwrap().parent().unwrap());
+}

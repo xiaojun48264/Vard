@@ -5,8 +5,9 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use tokio::sync::mpsc;
 use vt_core::{
-    CellWidth, GridPos, PTY_OUTPUT_CHANNEL_CAPACITY, PtyOutbound, Rgb, VtControl, VtEffectEvent,
-    VtWorkerConfig, encode_paste, is_paste_safe, spawn_vt_worker,
+    CellWidth, GridPos, MouseEncodingFormat, MouseModeState, MouseTrackingMode,
+    PTY_OUTPUT_CHANNEL_CAPACITY, PtyOutbound, Rgb, VtControl, VtEffectEvent, VtWorkerConfig,
+    encode_paste, is_paste_safe, spawn_vt_worker,
 };
 
 fn wait_until_dirty(dirty: &AtomicBool, timeout: Duration) -> bool {
@@ -442,6 +443,8 @@ fn vt_worker_handles_resize_scrollback_and_hidden_pane_snapshot_suppression() {
 fn vt_worker_copy_selection_extracts_across_scrollback_cjk_wrapped_and_reversed_ranges() {
     let (tx_pty_out, rx_pty_out) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
     let (tx_pty_in, _rx_pty_in) = mpsc::channel(32);
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_clone = Arc::clone(&wakes);
 
     // 10-column, 4-row terminal so lines 0..6 are pushed into scrollback and long lines soft-wrap.
     let worker = spawn_vt_worker(
@@ -452,7 +455,9 @@ fn vt_worker_copy_selection_extracts_across_scrollback_cjk_wrapped_and_reversed_
         },
         rx_pty_out,
         tx_pty_in,
-        || {},
+        move || {
+            wakes_clone.fetch_add(1, Ordering::Relaxed);
+        },
     );
 
     // Rows in full screen space (0-indexed from top of scrollback):
@@ -480,8 +485,9 @@ fn vt_worker_copy_selection_extracts_across_scrollback_cjk_wrapped_and_reversed_
         "expected >= 4 scrollback rows, got {}",
         snap.scrollback_len
     );
-    // Clear dirty and verify CopySelection does not spuriously re-dirty the snapshot.
+    // Clear dirty and verify CopySelection wakes an idle UI without spuriously re-dirtying the snapshot.
     worker.bridge.dirty.store(false, Ordering::Release);
+    let wakes_before_copy = wakes.load(Ordering::Relaxed);
 
     // 1. Cross-viewport selection spanning scrollback row 0 through live viewport row 7.
     let (tx_reply, rx_reply) = crossbeam_channel::bounded(1);
@@ -502,8 +508,15 @@ fn vt_worker_copy_selection_extracts_across_scrollback_cjk_wrapped_and_reversed_
         "cross-viewport CopySelection must unwrap soft-wrapped lines and preserve CJK text"
     );
 
-    // CopySelection must not spuriously dirty the snapshot.
-    std::thread::sleep(Duration::from_millis(30));
+    // CopySelection must wake the UI so pending_copy_replies drains promptly, without setting dirty.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while wakes.load(Ordering::Relaxed) == wakes_before_copy && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        wakes.load(Ordering::Relaxed) > wakes_before_copy,
+        "CopySelection reply must invoke wake() so idle UI drains pending_copy_replies"
+    );
     assert!(
         !worker.bridge.dirty.load(Ordering::Acquire),
         "CopySelection must not disturb render dirty flag"
@@ -690,6 +703,100 @@ fn vt_worker_hidden_from_start_suppresses_burst_snapshots_until_visible() {
         .expect("row with burst-199");
     assert_eq!(burst_row.cells[0].style.fg, Rgb::new(0, 0, 0));
     assert_eq!(burst_row.cells[0].style.bg, Rgb::new(250, 250, 250));
+
+    drop(tx_pty_out);
+    worker.join();
+}
+
+#[test]
+fn vt_worker_tracks_mouse_tracking_sgr_format_and_alternate_scroll_modes() {
+    let (tx_pty_out, rx_pty_out) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+    let (tx_pty_in, _rx_pty_in) = mpsc::channel(32);
+
+    let worker = spawn_vt_worker(VtWorkerConfig::default(), rx_pty_out, tx_pty_in, || {});
+
+    // Initial state: mouse tracking off, X10 format, alternate scroll defaults to ON in libghostty-vt.
+    tx_pty_out
+        .try_send(Bytes::from_static(b"init"))
+        .expect("send init");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    assert_eq!(
+        worker.bridge.snapshot.lock().mouse_mode,
+        MouseModeState {
+            tracking: MouseTrackingMode::None,
+            format: MouseEncodingFormat::X10,
+            alternate_scroll: true,
+        }
+    );
+
+    // DECSET 1000 (Normal) + 1006 (SGR) + DECRST 1007 with no printable output must still publish a snapshot.
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1b[?1000h\x1b[?1006h\x1b[?1007l"))
+        .expect("enable normal+sgr and disable alt-scroll");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    assert_eq!(
+        worker.bridge.snapshot.lock().mouse_mode,
+        MouseModeState {
+            tracking: MouseTrackingMode::Normal,
+            format: MouseEncodingFormat::Sgr,
+            alternate_scroll: false,
+        }
+    );
+
+    // Upgrade to DECSET 1002 (ButtonEvent) + 1007 (Alternate Scroll).
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1b[?1002h\x1b[?1007h"))
+        .expect("enable button+alt-scroll");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    assert_eq!(
+        worker.bridge.snapshot.lock().mouse_mode,
+        MouseModeState {
+            tracking: MouseTrackingMode::ButtonEvent,
+            format: MouseEncodingFormat::Sgr,
+            alternate_scroll: true,
+        }
+    );
+
+    // Upgrade to DECSET 1003 (AnyEvent).
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1b[?1003h"))
+        .expect("enable any-event");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    assert_eq!(
+        worker.bridge.snapshot.lock().mouse_mode.tracking,
+        MouseTrackingMode::AnyEvent
+    );
+
+    // Resetting only 1003 falls back to 1002 (still enabled); resetting all disables tracking.
+    tx_pty_out
+        .try_send(Bytes::from_static(
+            b"\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1006l\x1b[?1007l",
+        ))
+        .expect("disable mouse modes");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    assert_eq!(
+        worker.bridge.snapshot.lock().mouse_mode,
+        MouseModeState {
+            tracking: MouseTrackingMode::None,
+            format: MouseEncodingFormat::X10,
+            alternate_scroll: false,
+        }
+    );
 
     drop(tx_pty_out);
     worker.join();

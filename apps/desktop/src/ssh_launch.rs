@@ -19,7 +19,7 @@ pub struct SshLaunchConfig {
 impl SshLaunchConfig {
     /// Parses optional SSH connection arguments from CLI flags (`--ssh user@host[:port]`,
     /// `--identity <path>`, `--password-env <VAR>`, `--agent`, `--keyboard-interactive`,
-    /// `--known-hosts <path>`, `--env dev|staging|prod`) or `VARD_SSH_TARGET`.
+    /// `--known-hosts <path>`, `--env dev|staging|prod`) or `VARD_SSH_HOST`.
     pub fn from_env_and_args() -> Option<Self> {
         let args: Vec<String> = std::env::args().skip(1).collect();
         Self::parse_from(&args, |var| std::env::var(var).ok())
@@ -29,7 +29,7 @@ impl SshLaunchConfig {
     where
         F: Fn(&str) -> Option<String>,
     {
-        let mut target: Option<String> = None;
+        let mut host_spec: Option<String> = None;
         let mut identity: Option<PathBuf> = None;
         let mut password_env: Option<String> = None;
         let mut use_agent = false;
@@ -41,7 +41,7 @@ impl SshLaunchConfig {
         while i < args.len() {
             match args[i].as_str() {
                 "--ssh" if i + 1 < args.len() => {
-                    target = Some(args[i + 1].clone());
+                    host_spec = Some(args[i + 1].clone());
                     i += 2;
                 }
                 "--identity" | "-i" if i + 1 < args.len() => {
@@ -74,8 +74,8 @@ impl SshLaunchConfig {
             }
         }
 
-        let target = target.or_else(|| get_env("VARD_SSH_TARGET"))?;
-        let (user, host, port) = parse_target(&target)?;
+        let host_spec = host_spec.or_else(|| get_env("VARD_SSH_HOST"))?;
+        let (user, host, port) = parse_host_spec(&host_spec)?;
         let host_label = if port == 22 {
             format!("{user}@{host}")
         } else {
@@ -114,13 +114,13 @@ impl SshLaunchConfig {
 fn parse_environment(raw: &str) -> Environment {
     match raw.trim().to_ascii_lowercase().as_str() {
         "prod" | "production" => Environment::Prod,
-        "staging" | "stage" => Environment::Staging,
+        "staging" => Environment::Staging,
         _ => Environment::Dev,
     }
 }
 
-fn parse_target(target: &str) -> Option<(String, String, u16)> {
-    let trimmed = target.trim();
+fn parse_host_spec(host_spec: &str) -> Option<(String, String, u16)> {
+    let trimmed = host_spec.trim();
     let (user, host_port) = trimmed.split_once('@')?;
     if user.is_empty() || host_port.is_empty() {
         return None;
@@ -154,7 +154,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_cli_ssh_target_port_identity_and_environment() {
+    fn parses_cli_ssh_host_port_identity_and_environment() {
         let args: Vec<String> = [
             "--ssh",
             "ops@10.0.0.5:2222",
@@ -177,5 +177,12 @@ mod tests {
             cfg.connect.auth,
             SshAuthMethod::PrivateKeyFile { .. }
         ));
+
+        let env_cfg = SshLaunchConfig::parse_from(&[], |var| {
+            (var == "VARD_SSH_HOST").then(|| "dev@host.internal".to_owned())
+        })
+        .expect("parsed VARD_SSH_HOST config");
+        assert_eq!(env_cfg.host_label, "dev@host.internal");
+        assert_eq!(env_cfg.connect.port, 22);
     }
 }

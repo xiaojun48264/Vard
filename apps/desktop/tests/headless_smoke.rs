@@ -1,9 +1,12 @@
 use std::time::{Duration, Instant};
 
+use app_kernel::{ChallengeId, HostId};
 use feature_terminal_surface::{IME_PREEDIT_KEY, VIEWPORT_PAD_X, VIEWPORT_PAD_Y};
 use rune::{Env, Ime, Key, KeyEvent, Mods, Runtime};
+use ssh_core::{AuthChallenge, AuthChallengeKind, AuthResponse, TransportSessionState};
+use tokio::sync::oneshot;
 use vard_desktop::tick::TickInput;
-use vard_desktop::{DesktopApp, on_ime, on_key, view};
+use vard_desktop::{DesktopApp, STATUS_BANNER_KEY, on_ime, on_key, view};
 
 #[test]
 fn headless_single_pane_renders_without_overflow_and_echoes_keys() {
@@ -226,4 +229,104 @@ fn headless_ime_preedit_cjk_commit_and_link_hover_card_render_within_bounds() {
         );
         assert!(w > 0.0 && h > 0.0);
     }
+}
+
+#[test]
+fn headless_on_key_returns_accurate_handled_and_status_banner_and_overlay_paste_work() {
+    let win_w = 960.0;
+    let win_h = 620.0;
+    let mut rt = Runtime::new(
+        DesktopApp::new_loopback(),
+        view,
+        (win_w, win_h),
+        Env::new(true, 1.0),
+    );
+    rt.on_key = Some(on_key);
+    rt.frame(0.0);
+
+    // 1. on_key returns true for consumed key and false for unhandled Super+q.
+    let mut consumed_a = false;
+    let mut consumed_super_q = true;
+    rt.update(|app, tx| {
+        consumed_a = on_key(
+            app,
+            &KeyEvent {
+                key: Key::Text("a".to_owned()),
+                mods: Mods::NONE,
+            },
+            tx,
+        );
+        consumed_super_q = on_key(
+            app,
+            &KeyEvent {
+                key: Key::Text("q".to_owned()),
+                mods: Mods {
+                    logo: true,
+                    ..Mods::NONE
+                },
+            },
+            tx,
+        );
+    });
+    assert!(
+        consumed_a,
+        "normal key on focused terminal must return true"
+    );
+    assert!(
+        !consumed_super_q,
+        "unhandled Super+q must return false from on_key"
+    );
+
+    // 2. Visible status banner renders within bounds when disconnected/error/backpressure occurs.
+    assert!(
+        rt.presented(STATUS_BANNER_KEY).is_none(),
+        "healthy connected loopback pane should not show status banner"
+    );
+    rt.update(|app, _tx| {
+        app.app_state.transport_state = TransportSessionState::Disconnected;
+        app.app_state.last_transport_error = Some("connection reset by peer".to_owned());
+        app.app_state.terminal.record_backpressure_drop();
+    });
+    rt.frame(1.0 / 60.0);
+    let banner_rect = rt
+        .presented(STATUS_BANNER_KEY)
+        .expect("expected visible status banner when disconnected/error/backpressure")
+        .0;
+    let [bx, by, bw, bh] = banner_rect;
+    assert!(
+        bx >= -0.5 && by >= -0.5 && bx + bw <= win_w + 0.5 && by + bh <= win_h + 0.5,
+        "status banner overflowed window: {banner_rect:?}"
+    );
+    assert!(bw > 0.0 && bh > 0.0);
+
+    // 3. Outermost root handles paste even while AuthDialog overlay is open, feeding secret input.
+    let (reply_tx, mut reply_rx) = oneshot::channel();
+    rt.update(|app, _tx| {
+        app.app_state.auth_dialog.enqueue(AuthChallenge {
+            id: ChallengeId(99),
+            host_id: HostId(1),
+            kind: AuthChallengeKind::Passphrase {
+                key_label: "id_ed25519".to_owned(),
+            },
+            reply: reply_tx,
+        });
+    });
+    rt.frame(2.0 / 60.0);
+    assert!(rt.state.app_state.auth_dialog.is_open());
+
+    rt.paste("overlay-pasted-passphrase");
+    rt.frame(3.0 / 60.0);
+    assert_eq!(
+        rt.state.app_state.auth_dialog.secret_len(),
+        "overlay-pasted-passphrase".len()
+    );
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::NONE,
+    });
+    rt.frame(4.0 / 60.0);
+    assert_eq!(
+        reply_rx.try_recv().expect("pasted passphrase reply"),
+        AuthResponse::Secret("overlay-pasted-passphrase".to_owned())
+    );
 }

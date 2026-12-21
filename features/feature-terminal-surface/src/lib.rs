@@ -11,7 +11,7 @@ mod links;
 mod render;
 
 pub use links::{DetectedLink, HoverLinkAction, LinkKind, detect_links_in_row, link_at_col};
-pub use render::{HOVER_CARD_KEY, HoverCardHandlers, IME_PREEDIT_KEY, action_label};
+pub use render::{HOVER_CARD_KEY, HoverCardHandlers, IME_PREEDIT_KEY};
 
 use app_kernel::{
     AppCommand, AppEvent, BindAction, DEFAULT_BINDS, KeyRouteOutcome, PaneId, PaneSummary,
@@ -21,12 +21,12 @@ use app_kit::EnvironmentTokens;
 use bytes::Bytes;
 use rune::{El, TextStyle, col, el, row, spacer, text};
 use vt_core::{
-    GridPos, KeyEncoder, RenderSnapshot, Rgb, TerminalKey, TerminalModifiers, VtEffectEvent,
-    encode_paste,
+    GridPos, KeyEncoder, MouseButton, MouseEncoder, MouseEvent, MouseEventKind, MouseTrackingMode,
+    RenderSnapshot, Rgb, TerminalKey, TerminalModifiers, VtEffectEvent, encode_paste,
 };
 
 use crate::render::{
-    RowOverlays, build_link_hover_card_overlay, render_cursor, render_ime_preedit,
+    RowOverlays, RowRenderStyle, build_link_hover_card_overlay, render_cursor, render_ime_preedit,
     render_terminal_row, rgb_to_color,
 };
 
@@ -91,6 +91,8 @@ pub struct TerminalSurfaceState {
     scroll_offset: usize,
     selection: Option<TerminalSelection>,
     drag_moved: bool,
+    remote_mouse_button: Option<MouseButton>,
+    last_reported_mouse_cell: Option<(usize, u16)>,
     ime_preedit: Option<ImeComposition>,
     hovered_link: Option<DetectedLink>,
     hover_card_hovered: bool,
@@ -121,6 +123,8 @@ impl TerminalSurfaceState {
             scroll_offset: 0,
             selection: None,
             drag_moved: false,
+            remote_mouse_button: None,
+            last_reported_mouse_cell: None,
             ime_preedit: None,
             hovered_link: None,
             hover_card_hovered: false,
@@ -308,22 +312,7 @@ impl TerminalSurfaceState {
         mods: TerminalModifiers,
         host: &mut dyn TerminalHost,
     ) -> bool {
-        self.react_key_with_plugins(key, mods, host, |_, _| false)
-    }
-
-    /// Phase 3 (`React`): layered key routing with an explicit plugin-intercept seam between
-    /// `BeforePlugins` and `AfterPlugins` (M4 `plugin-runtime` hook).
-    pub fn react_key_with_plugins<F>(
-        &mut self,
-        key: &TerminalKey,
-        mods: TerminalModifiers,
-        host: &mut dyn TerminalHost,
-        plugin_intercept: F,
-    ) -> bool
-    where
-        F: FnMut(&TerminalKey, TerminalModifiers) -> bool,
-    {
-        match route_key_layered(DEFAULT_BINDS, key, mods, self.focused, plugin_intercept) {
+        match route_key_layered(DEFAULT_BINDS, key, mods, self.focused, |_, _| false) {
             KeyRouteOutcome::Bound { action, .. } => self.execute_bind_action(action, host),
             KeyRouteOutcome::PluginConsumed | KeyRouteOutcome::Unhandled => false,
             KeyRouteOutcome::PassToTerminal => {
@@ -428,6 +417,233 @@ impl TerminalSurfaceState {
     /// Phase 3 (`React`): cancels any active IME composition (e.g. `Ime::Disabled`).
     pub fn react_ime_cancel(&mut self) -> bool {
         self.ime_preedit.take().is_some()
+    }
+
+    fn should_forward_mouse(&self, mods: TerminalModifiers) -> bool {
+        self.focused && self.snapshot.mouse_mode.is_mouse_reporting_active() && !mods.shift
+    }
+
+    /// Phase 3 (`React`): handles pointer press, forwarding to remote PTY via `MouseEncoder` when
+    /// remote mouse reporting is enabled (unless Shift override is held for local selection).
+    pub fn react_pointer_down(
+        &mut self,
+        x_pt: f32,
+        y_pt: f32,
+        button: MouseButton,
+        mods: TerminalModifiers,
+        host: &mut dyn TerminalHost,
+    ) -> bool {
+        if self.should_forward_mouse(mods) {
+            let (vrow, col) = self.point_to_viewport_cell(x_pt, y_pt);
+            self.hovered_link = None;
+            self.remote_mouse_button = Some(button);
+            self.last_reported_mouse_cell = Some((vrow, col));
+            if let Some(bytes) = MouseEncoder::encode(
+                MouseEvent {
+                    kind: MouseEventKind::Press(button),
+                    col,
+                    row: vrow as u16,
+                    mods,
+                },
+                self.snapshot.mouse_mode,
+                self.snapshot.is_alt_screen,
+            ) {
+                host.push_command(AppCommand::SendPtyBytes {
+                    pane_id: self.pane_id,
+                    bytes,
+                });
+                return true;
+            }
+            return false;
+        }
+        self.remote_mouse_button = None;
+        self.last_reported_mouse_cell = None;
+        if button == MouseButton::Left {
+            self.react_pointer_select_start(x_pt, y_pt)
+        } else {
+            false
+        }
+    }
+
+    /// Phase 3 (`React`): handles pointer drag motion, continuing either remote mouse drag
+    /// reporting or local text selection based on how the gesture began.
+    pub fn react_pointer_drag(
+        &mut self,
+        x_pt: f32,
+        y_pt: f32,
+        button: MouseButton,
+        mods: TerminalModifiers,
+        host: &mut dyn TerminalHost,
+    ) -> bool {
+        if let Some(active_btn) = self.remote_mouse_button {
+            let (vrow, col) = self.point_to_viewport_cell(x_pt, y_pt);
+            if self.last_reported_mouse_cell == Some((vrow, col)) {
+                return false;
+            }
+            self.last_reported_mouse_cell = Some((vrow, col));
+            if let Some(bytes) = MouseEncoder::encode(
+                MouseEvent {
+                    kind: MouseEventKind::Drag(active_btn),
+                    col,
+                    row: vrow as u16,
+                    mods,
+                },
+                self.snapshot.mouse_mode,
+                self.snapshot.is_alt_screen,
+            ) {
+                host.push_command(AppCommand::SendPtyBytes {
+                    pane_id: self.pane_id,
+                    bytes,
+                });
+                return true;
+            }
+            return false;
+        }
+        if button == MouseButton::Left {
+            self.react_pointer_select_move(x_pt, y_pt)
+        } else {
+            false
+        }
+    }
+
+    /// Phase 3 (`React`): handles pointer release, completing either remote mouse reporting or
+    /// local text selection.
+    pub fn react_pointer_up(
+        &mut self,
+        x_pt: f32,
+        y_pt: f32,
+        button: MouseButton,
+        mods: TerminalModifiers,
+        cancelled: bool,
+        host: &mut dyn TerminalHost,
+    ) -> bool {
+        if let Some(active_btn) = self.remote_mouse_button.take() {
+            self.last_reported_mouse_cell = None;
+            if cancelled {
+                return false;
+            }
+            let (vrow, col) = self.point_to_viewport_cell(x_pt, y_pt);
+            if let Some(bytes) = MouseEncoder::encode(
+                MouseEvent {
+                    kind: MouseEventKind::Release(active_btn),
+                    col,
+                    row: vrow as u16,
+                    mods,
+                },
+                self.snapshot.mouse_mode,
+                self.snapshot.is_alt_screen,
+            ) {
+                host.push_command(AppCommand::SendPtyBytes {
+                    pane_id: self.pane_id,
+                    bytes,
+                });
+                return true;
+            }
+            return false;
+        }
+        if button == MouseButton::Left {
+            self.react_pointer_select_end(x_pt, y_pt, cancelled)
+        } else {
+            false
+        }
+    }
+
+    /// Phase 3 (`React`): handles unpressed pointer motion — forwards to remote PTY when AnyEvent
+    /// mode (1003) is active (unless Shift override is held), otherwise updates link hover state.
+    pub fn react_pointer_move(
+        &mut self,
+        x_pt: f32,
+        y_pt: f32,
+        mods: TerminalModifiers,
+        host: &mut dyn TerminalHost,
+    ) -> bool {
+        if self.should_forward_mouse(mods)
+            && self.snapshot.mouse_mode.tracking == MouseTrackingMode::AnyEvent
+            && self.remote_mouse_button.is_none()
+        {
+            let (vrow, col) = self.point_to_viewport_cell(x_pt, y_pt);
+            let cleared_hover = self.hovered_link.take().is_some();
+            if self.last_reported_mouse_cell == Some((vrow, col)) {
+                return cleared_hover;
+            }
+            self.last_reported_mouse_cell = Some((vrow, col));
+            if let Some(bytes) = MouseEncoder::encode(
+                MouseEvent {
+                    kind: MouseEventKind::Move,
+                    col,
+                    row: vrow as u16,
+                    mods,
+                },
+                self.snapshot.mouse_mode,
+                self.snapshot.is_alt_screen,
+            ) {
+                host.push_command(AppCommand::SendPtyBytes {
+                    pane_id: self.pane_id,
+                    bytes,
+                });
+                return true;
+            }
+            return cleared_hover;
+        }
+        self.last_reported_mouse_cell = None;
+        self.react_pointer_hover(x_pt, y_pt)
+    }
+
+    /// Phase 3 (`React`): handles wheel scrolling — forwards via `MouseEncoder` when remote mouse
+    /// reporting or Alternate Scroll (DEC mode 1007 on Alternate Screen) is active (unless Shift
+    /// override is held), otherwise scrolls local scrollback.
+    pub fn react_wheel(
+        &mut self,
+        x_pt: f32,
+        y_pt: f32,
+        delta_lines: i32,
+        mods: TerminalModifiers,
+        host: &mut dyn TerminalHost,
+    ) -> bool {
+        if delta_lines == 0 {
+            return false;
+        }
+        let wants_remote_wheel = self.focused
+            && !mods.shift
+            && (self.snapshot.mouse_mode.is_mouse_reporting_active()
+                || (self.snapshot.is_alt_screen && self.snapshot.mouse_mode.alternate_scroll));
+
+        if wants_remote_wheel {
+            let (vrow, col) = self.point_to_viewport_cell(x_pt, y_pt);
+            let button = if delta_lines > 0 {
+                MouseButton::WheelUp
+            } else {
+                MouseButton::WheelDown
+            };
+            if let Some(one) = MouseEncoder::encode(
+                MouseEvent {
+                    kind: MouseEventKind::Press(button),
+                    col,
+                    row: vrow as u16,
+                    mods,
+                },
+                self.snapshot.mouse_mode,
+                self.snapshot.is_alt_screen,
+            ) {
+                let steps = delta_lines.unsigned_abs().min(32) as usize;
+                let bytes = if steps <= 1 {
+                    one
+                } else {
+                    let mut buf = Vec::with_capacity(one.len() * steps);
+                    for _ in 0..steps {
+                        buf.extend_from_slice(&one);
+                    }
+                    Bytes::from(buf)
+                };
+                host.push_command(AppCommand::SendPtyBytes {
+                    pane_id: self.pane_id,
+                    bytes,
+                });
+                return true;
+            }
+        }
+
+        self.react_scroll_lines(delta_lines, host)
     }
 
     /// Phase 3 (`React`): starts a pointer drag selection in full-screen coordinates.
@@ -550,11 +766,7 @@ impl TerminalSurfaceState {
             HoverLinkAction::InsertPath => {
                 // Safe insertion into the active input line WITHOUT trailing Enter (Red Line #6).
                 let path = match link.kind {
-                    LinkKind::ErrorLocation => link
-                        .target
-                        .split_once(':')
-                        .map(|(p, _)| p)
-                        .unwrap_or(&link.target),
+                    LinkKind::ErrorLocation => crate::links::error_location_path(&link.target),
                     LinkKind::FilePath | LinkKind::Url => link.target.as_str(),
                 };
                 if !self.focused || path.is_empty() {
@@ -711,6 +923,16 @@ impl TerminalSurfaceState {
         let max_col = usize::from(self.snapshot.cols.saturating_sub(1));
         let sel_ordered = self.selection.map(|s| (s.start(), s.end()));
 
+        let row_style = RowRenderStyle {
+            cell_w: self.cell_w,
+            cell_h: self.cell_h,
+            default_bg,
+            has_grid_palette,
+            mono_style,
+            fallback_fg: tokens.terminal_fg,
+            accent_color: tokens.accent_border,
+        };
+
         let mut rows_col = col().key(GRID_KEY).w_full().grow(1.0).min_h(0.0);
 
         for (row_idx, vrow) in self.snapshot.grid.rows.iter().enumerate() {
@@ -740,14 +962,7 @@ impl TerminalSurfaceState {
             rows_col = rows_col.child(render_terminal_row(
                 row_idx,
                 vrow,
-                self.cell_w,
-                self.cell_h,
-                default_fg,
-                default_bg,
-                has_grid_palette,
-                mono_style,
-                tokens.terminal_fg,
-                tokens.accent_border,
+                &row_style,
                 RowOverlays {
                     selection_cols,
                     hovered_link_cols,

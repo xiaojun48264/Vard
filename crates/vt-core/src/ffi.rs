@@ -10,8 +10,9 @@ use std::ptr;
 use bytes::Bytes;
 
 use crate::{
-    Cell, CellStyle, CellWidth, CursorShape, CursorSnapshot, GridPos, RenderSnapshot, Rgb,
-    UnderlineStyle, ViewportGrid, ViewportRow,
+    Cell, CellStyle, CellWidth, CursorShape, CursorSnapshot, GridPos, MouseEncodingFormat,
+    MouseModeState, MouseTrackingMode, RenderSnapshot, Rgb, UnderlineStyle, ViewportGrid,
+    ViewportRow,
 };
 
 // ---- Result codes (types.h) ----
@@ -40,7 +41,13 @@ pub const GHOSTTY_TERMINAL_DATA_MODE: c_int = 37;
 
 pub const GHOSTTY_TERMINAL_SCREEN_ALTERNATE: c_int = 1;
 
-// Packed DEC private mode 2004 (bit 15 = 0 for DEC private mode, modes.h).
+// Packed DEC private modes (bit 15 = 0 for DEC private modes, modes.h).
+const GHOSTTY_MODE_MOUSE_EVENT_X10: u16 = 9;
+const GHOSTTY_MODE_MOUSE_EVENT_NORMAL: u16 = 1000;
+const GHOSTTY_MODE_MOUSE_EVENT_BUTTON: u16 = 1002;
+const GHOSTTY_MODE_MOUSE_EVENT_ANY: u16 = 1003;
+const GHOSTTY_MODE_MOUSE_FORMAT_SGR: u16 = 1006;
+const GHOSTTY_MODE_MOUSE_ALTERNATE_SCROLL: u16 = 1007;
 const GHOSTTY_MODE_BRACKETED_PASTE: u16 = 2004;
 
 // ---- Point & Formatter constants (point.h, formatter.h, types.h) ----
@@ -573,6 +580,7 @@ pub struct GhosttyTerminal {
     row_iter: GhosttyRowIteratorRaw,
     row_cells: GhosttyRowCellsRaw,
     last_bracketed_paste_mode: bool,
+    last_mouse_mode: MouseModeState,
     // Statically prevents `Send` and `Sync` (ADR-0001).
     _not_send_sync: PhantomData<*const ()>,
 }
@@ -624,6 +632,7 @@ impl GhosttyTerminal {
             row_iter,
             row_cells,
             last_bracketed_paste_mode: false,
+            last_mouse_mode: MouseModeState::default(),
             _not_send_sync: PhantomData,
         };
 
@@ -648,6 +657,8 @@ impl GhosttyTerminal {
             );
         }
         term.resize(cols, rows, config.cell_width_px, config.cell_height_px);
+        term.last_bracketed_paste_mode = term.is_bracketed_paste_mode();
+        term.last_mouse_mode = term.mouse_mode();
         Ok(term)
     }
 
@@ -787,16 +798,42 @@ impl GhosttyTerminal {
         screen == GHOSTTY_TERMINAL_SCREEN_ALTERNATE
     }
 
-    pub fn is_bracketed_paste_mode(&self) -> bool {
-        let mut cfg = GhosttyTerminalModeConfig {
-            mode: GHOSTTY_MODE_BRACKETED_PASTE,
-            value: false,
-        };
+    fn query_dec_mode(&self, mode: u16) -> bool {
+        let mut cfg = GhosttyTerminalModeConfig { mode, value: false };
         // SAFETY: `self.raw` is valid and `cfg` matches `GHOSTTY_TERMINAL_DATA_MODE`.
         let rc = unsafe {
             ghostty_terminal_get(self.raw, GHOSTTY_TERMINAL_DATA_MODE, (&raw mut cfg).cast())
         };
         rc == GHOSTTY_SUCCESS && cfg.value
+    }
+
+    pub fn is_bracketed_paste_mode(&self) -> bool {
+        self.query_dec_mode(GHOSTTY_MODE_BRACKETED_PASTE)
+    }
+
+    pub fn mouse_mode(&self) -> MouseModeState {
+        let tracking = if self.query_dec_mode(GHOSTTY_MODE_MOUSE_EVENT_ANY) {
+            MouseTrackingMode::AnyEvent
+        } else if self.query_dec_mode(GHOSTTY_MODE_MOUSE_EVENT_BUTTON) {
+            MouseTrackingMode::ButtonEvent
+        } else if self.query_dec_mode(GHOSTTY_MODE_MOUSE_EVENT_NORMAL) {
+            MouseTrackingMode::Normal
+        } else if self.query_dec_mode(GHOSTTY_MODE_MOUSE_EVENT_X10) {
+            MouseTrackingMode::X10
+        } else {
+            MouseTrackingMode::None
+        };
+        let format = if self.query_dec_mode(GHOSTTY_MODE_MOUSE_FORMAT_SGR) {
+            MouseEncodingFormat::Sgr
+        } else {
+            MouseEncodingFormat::X10
+        };
+        let alternate_scroll = self.query_dec_mode(GHOSTTY_MODE_MOUSE_ALTERNATE_SCROLL);
+        MouseModeState {
+            tracking,
+            format,
+            alternate_scroll,
+        }
     }
 
     pub fn cols(&self) -> u16 {
@@ -982,12 +1019,15 @@ impl GhosttyTerminal {
         }
 
         let bracketed_paste_mode = self.is_bracketed_paste_mode();
-        let mode_changed = bracketed_paste_mode != self.last_bracketed_paste_mode;
+        let mouse_mode = self.mouse_mode();
+        let mode_changed = bracketed_paste_mode != self.last_bracketed_paste_mode
+            || mouse_mode != self.last_mouse_mode;
 
         if dirty_kind == GHOSTTY_RENDER_STATE_DIRTY_FALSE && !force_full && !mode_changed {
             return None;
         }
         self.last_bracketed_paste_mode = bracketed_paste_mode;
+        self.last_mouse_mode = mouse_mode;
 
         let mut cols: u16 = 0;
         let mut rows: u16 = 0;
@@ -1215,6 +1255,7 @@ impl GhosttyTerminal {
             scrollback_len,
             is_alt_screen,
             bracketed_paste_mode,
+            mouse_mode,
             current_command_line,
             dirty_rows,
             grid: ViewportGrid {

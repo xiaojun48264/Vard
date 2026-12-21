@@ -11,12 +11,14 @@ use app_kernel::{
 use app_kit::EnvironmentTokens;
 use feature_terminal_surface::{HoverLinkAction, TerminalSurfaceState};
 use ssh_core::{AuthChallenge, SshEvent, TransportSessionState};
-use vt_core::{GridPos, PtyOutbound, TerminalKey, TerminalModifiers, VtControl};
+use vt_core::{GridPos, MouseButton, PtyOutbound, TerminalKey, TerminalModifiers, VtControl};
 
 use crate::auth_dialog::{AuthDialogAction, AuthDialogState};
 
 /// Default persistence debounce window (`docs/architecture.md` §5 Phase 4).
 pub const PERSIST_DEBOUNCE_SECS: f64 = 0.5;
+/// Bounded UI-side retry queue capacity when `tx_pty_input` returns `PtySendResult::Full`.
+pub const PENDING_PTY_OUTBOUND_CAPACITY: usize = 64;
 
 /// Per-frame timing and appearance context passed into `run_tick`.
 #[derive(Clone, Copy, Debug)]
@@ -33,6 +35,10 @@ pub enum TickInput {
         mods: TerminalModifiers,
     },
     ScrollLines(i32),
+    ViewportOrigin {
+        x_pt: f32,
+        y_pt: f32,
+    },
     ViewportResized {
         width_pt: f32,
         height_pt: f32,
@@ -45,6 +51,36 @@ pub enum TickInput {
     },
     ImeCommit(String),
     ImeCancel,
+    PointerDown {
+        x_pt: f32,
+        y_pt: f32,
+        button: MouseButton,
+        mods: TerminalModifiers,
+    },
+    PointerDrag {
+        x_pt: f32,
+        y_pt: f32,
+        button: MouseButton,
+        mods: TerminalModifiers,
+    },
+    PointerUp {
+        x_pt: f32,
+        y_pt: f32,
+        button: MouseButton,
+        mods: TerminalModifiers,
+        cancelled: bool,
+    },
+    PointerMove {
+        x_pt: f32,
+        y_pt: f32,
+        mods: TerminalModifiers,
+    },
+    Wheel {
+        x_pt: f32,
+        y_pt: f32,
+        delta_lines: i32,
+        mods: TerminalModifiers,
+    },
     PointerSelectStart {
         x_pt: f32,
         y_pt: f32,
@@ -63,6 +99,7 @@ pub enum TickInput {
         y_pt: f32,
     },
     PointerLeave,
+    HoverCardHovered(bool),
     HoverLinkAction(HoverLinkAction),
     AuthDialog(AuthDialogAction),
     Command(AppCommand),
@@ -102,6 +139,8 @@ pub struct AppState {
     pub transport_state: TransportSessionState,
     pub last_transport_error: Option<String>,
     pending_inputs: VecDeque<TickInput>,
+    pending_pty_outbound: VecDeque<(PaneId, PtyOutbound)>,
+    last_key_handled: bool,
     layout_dirty_since: Option<f64>,
 }
 
@@ -114,12 +153,25 @@ impl AppState {
             transport_state: TransportSessionState::Disconnected,
             last_transport_error: None,
             pending_inputs: VecDeque::new(),
+            pending_pty_outbound: VecDeque::new(),
+            last_key_handled: false,
             layout_dirty_since: None,
         }
     }
 
     pub fn push_input(&mut self, input: TickInput) {
         self.pending_inputs.push_back(input);
+    }
+
+    /// Number of outbound PTY messages currently buffered in the bounded retry queue.
+    pub fn pending_pty_outbound_len(&self) -> usize {
+        self.pending_pty_outbound.len()
+    }
+
+    /// Whether the most recently processed `TickInput::Key` was consumed by either the active
+    /// `AuthDialog` or the focused terminal Pane.
+    pub fn last_key_handled(&self) -> bool {
+        self.last_key_handled
     }
 }
 
@@ -192,19 +244,26 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
 /// Phase 3 (`React`): process inputs, emit `VtControl` / non-blocking `try_send` PTY traffic,
 /// and route queued `AppCommand`s deterministically.
 pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost) -> bool {
-    let mut changed = false;
+    let mut changed = flush_pending_pty_outbound(state, host);
 
     while let Some(input) = state.pending_inputs.pop_front() {
         match input {
             TickInput::Key { key, mods } => {
-                if state.auth_dialog.is_open() {
-                    changed |= state.auth_dialog.handle_key(&key, mods);
+                let handled = if state.auth_dialog.is_open() {
+                    state.auth_dialog.handle_key(&key, mods)
                 } else {
-                    changed |= state.terminal.react_key(&key, mods, host);
-                }
+                    state.terminal.react_key(&key, mods, host)
+                };
+                state.last_key_handled = handled;
+                changed |= handled;
             }
             TickInput::ScrollLines(delta) => {
-                changed |= state.terminal.react_scroll_lines(delta, host);
+                if !state.auth_dialog.is_open() {
+                    changed |= state.terminal.react_scroll_lines(delta, host);
+                }
+            }
+            TickInput::ViewportOrigin { x_pt, y_pt } => {
+                state.terminal.set_viewport_origin(x_pt, y_pt);
             }
             TickInput::ViewportResized {
                 width_pt,
@@ -218,7 +277,9 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost) -> bool {
                 changed |= state.terminal.react_set_visible(visible, host);
             }
             TickInput::Paste(text) => {
-                if !state.auth_dialog.is_open() {
+                if state.auth_dialog.is_open() {
+                    changed |= state.auth_dialog.handle_paste(&text);
+                } else {
                     changed |= state.terminal.react_paste(&text, host);
                 }
             }
@@ -228,33 +289,103 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost) -> bool {
                 }
             }
             TickInput::ImeCommit(text) => {
-                if !state.auth_dialog.is_open() {
+                if state.auth_dialog.is_open() {
+                    changed |= state.auth_dialog.handle_ime_commit(&text);
+                } else {
                     changed |= state.terminal.react_ime_commit(&text, host);
                 }
             }
             TickInput::ImeCancel => {
                 changed |= state.terminal.react_ime_cancel();
             }
+            TickInput::PointerDown {
+                x_pt,
+                y_pt,
+                button,
+                mods,
+            } => {
+                if !state.auth_dialog.is_open() {
+                    changed |= state
+                        .terminal
+                        .react_pointer_down(x_pt, y_pt, button, mods, host);
+                }
+            }
+            TickInput::PointerDrag {
+                x_pt,
+                y_pt,
+                button,
+                mods,
+            } => {
+                if !state.auth_dialog.is_open() {
+                    changed |= state
+                        .terminal
+                        .react_pointer_drag(x_pt, y_pt, button, mods, host);
+                }
+            }
+            TickInput::PointerUp {
+                x_pt,
+                y_pt,
+                button,
+                mods,
+                cancelled,
+            } => {
+                if !state.auth_dialog.is_open() {
+                    changed |= state
+                        .terminal
+                        .react_pointer_up(x_pt, y_pt, button, mods, cancelled, host);
+                }
+            }
+            TickInput::PointerMove { x_pt, y_pt, mods } => {
+                if !state.auth_dialog.is_open() {
+                    changed |= state.terminal.react_pointer_move(x_pt, y_pt, mods, host);
+                }
+            }
+            TickInput::Wheel {
+                x_pt,
+                y_pt,
+                delta_lines,
+                mods,
+            } => {
+                if !state.auth_dialog.is_open() {
+                    changed |= state
+                        .terminal
+                        .react_wheel(x_pt, y_pt, delta_lines, mods, host);
+                }
+            }
             TickInput::PointerSelectStart { x_pt, y_pt } => {
-                changed |= state.terminal.react_pointer_select_start(x_pt, y_pt);
+                if !state.auth_dialog.is_open() {
+                    changed |= state.terminal.react_pointer_select_start(x_pt, y_pt);
+                }
             }
             TickInput::PointerSelectMove { x_pt, y_pt } => {
-                changed |= state.terminal.react_pointer_select_move(x_pt, y_pt);
+                if !state.auth_dialog.is_open() {
+                    changed |= state.terminal.react_pointer_select_move(x_pt, y_pt);
+                }
             }
             TickInput::PointerSelectEnd {
                 x_pt,
                 y_pt,
                 cancelled,
             } => {
-                changed |= state
-                    .terminal
-                    .react_pointer_select_end(x_pt, y_pt, cancelled);
+                if !state.auth_dialog.is_open() {
+                    changed |= state
+                        .terminal
+                        .react_pointer_select_end(x_pt, y_pt, cancelled);
+                }
             }
             TickInput::PointerHover { x_pt, y_pt } => {
-                changed |= state.terminal.react_pointer_hover(x_pt, y_pt);
+                if !state.auth_dialog.is_open() {
+                    changed |= state.terminal.react_pointer_hover(x_pt, y_pt);
+                }
             }
             TickInput::PointerLeave => {
                 changed |= state.terminal.react_pointer_leave();
+            }
+            TickInput::HoverCardHovered(hovered) => {
+                state.terminal.set_hover_card_hovered(hovered);
+                if !hovered {
+                    changed |= state.terminal.react_pointer_leave();
+                }
             }
             TickInput::HoverLinkAction(action) => {
                 changed |= state.terminal.react_hover_card_action(action, host);
@@ -276,22 +407,70 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost) -> bool {
     changed
 }
 
+fn flush_pending_pty_outbound(state: &mut AppState, host: &mut dyn TickHost) -> bool {
+    let mut changed = false;
+    while let Some((pane_id, outbound)) = state.pending_pty_outbound.pop_front() {
+        match host.try_send_pty(pane_id, outbound.clone()) {
+            PtySendResult::Sent => {
+                changed = true;
+            }
+            PtySendResult::Full => {
+                state.pending_pty_outbound.push_front((pane_id, outbound));
+                break;
+            }
+            PtySendResult::Disconnected => {
+                state
+                    .pending_pty_outbound
+                    .retain(|(queued_pane, _)| *queued_pane != pane_id);
+                host.emit_event(AppEvent::PtyDisconnected { pane_id });
+                changed = true;
+            }
+        }
+    }
+    changed
+}
+
 fn send_pty_nonblocking(
     state: &mut AppState,
     host: &mut dyn TickHost,
     pane_id: PaneId,
     outbound: PtyOutbound,
 ) {
-    match host.try_send_pty(pane_id, outbound) {
+    // Preserve FIFO ordering if this Pane already has buffered outbound messages waiting for space.
+    if state
+        .pending_pty_outbound
+        .iter()
+        .any(|(queued_pane, _)| *queued_pane == pane_id)
+    {
+        enqueue_pending_pty_outbound(state, host, pane_id, outbound);
+        return;
+    }
+
+    match host.try_send_pty(pane_id, outbound.clone()) {
         PtySendResult::Sent => {}
         PtySendResult::Full => {
-            state.terminal.record_backpressure_drop();
-            host.emit_event(AppEvent::PtyBackpressure { pane_id });
+            enqueue_pending_pty_outbound(state, host, pane_id, outbound);
         }
         PtySendResult::Disconnected => {
-            state.terminal.record_backpressure_drop();
+            state
+                .pending_pty_outbound
+                .retain(|(queued_pane, _)| *queued_pane != pane_id);
             host.emit_event(AppEvent::PtyDisconnected { pane_id });
         }
+    }
+}
+
+fn enqueue_pending_pty_outbound(
+    state: &mut AppState,
+    host: &mut dyn TickHost,
+    pane_id: PaneId,
+    outbound: PtyOutbound,
+) {
+    if state.pending_pty_outbound.len() < PENDING_PTY_OUTBOUND_CAPACITY {
+        state.pending_pty_outbound.push_back((pane_id, outbound));
+    } else {
+        state.terminal.record_backpressure_drop();
+        host.emit_event(AppEvent::PtyBackpressure { pane_id });
     }
 }
 

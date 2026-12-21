@@ -31,6 +31,8 @@ pub enum KnownHostStatus {
         actual: String,
         line: usize,
     },
+    /// A `@revoked` entry matches `(host, port)` and the presented key; must never be accepted.
+    Revoked { fingerprint: String, line: usize },
 }
 
 /// Computes the canonical OpenSSH SHA-256 fingerprint (`SHA256:...`) for `pubkey`.
@@ -74,11 +76,12 @@ pub fn check_known_host(
     };
 
     let host_port = format_host_pattern(host, port);
+    let mut matched = false;
     let mut first_mismatch: Option<(usize, String)> = None;
 
     for (idx, raw_line) in contents.lines().enumerate() {
         let line_no = idx + 1;
-        let Some((hosts_field, key_field)) = parse_known_hosts_line(raw_line) else {
+        let Some((marker, hosts_field, key_field)) = split_known_hosts_line(raw_line) else {
             continue;
         };
         if !matches_host_list(&host_port, hosts_field) {
@@ -87,15 +90,31 @@ pub fn check_known_host(
         let Ok(recorded) = PublicKey::from_openssh(key_field) else {
             continue;
         };
-        if recorded.key_data() == pubkey.key_data() {
-            return Ok(KnownHostStatus::Match);
-        }
-        if first_mismatch.is_none() {
-            first_mismatch = Some((line_no, pubkey_fingerprint(&recorded)));
+        match marker {
+            Some("@revoked") => {
+                if recorded.key_data() == pubkey.key_data() {
+                    return Ok(KnownHostStatus::Revoked {
+                        fingerprint: actual_fp,
+                        line: line_no,
+                    });
+                }
+            }
+            Some(_) => {
+                // Skip `@cert-authority` and unknown markers for plain host-key checks.
+            }
+            None => {
+                if recorded.key_data() == pubkey.key_data() {
+                    matched = true;
+                } else if first_mismatch.is_none() {
+                    first_mismatch = Some((line_no, pubkey_fingerprint(&recorded)));
+                }
+            }
         }
     }
 
-    if let Some((line, expected)) = first_mismatch {
+    if matched {
+        Ok(KnownHostStatus::Match)
+    } else if let Some((line, expected)) = first_mismatch {
         Ok(KnownHostStatus::Mismatch {
             expected,
             actual: actual_fp,
@@ -157,6 +176,7 @@ pub fn replace_known_host(
 
     for raw_line in existing.lines() {
         if let Some((marker, hosts_field, rest)) = split_known_hosts_line(raw_line)
+            && marker.is_none()
             && matches_host_list(&host_port, hosts_field)
         {
             let remaining: Vec<&str> = hosts_field
@@ -164,10 +184,6 @@ pub fn replace_known_host(
                 .filter(|entry| !match_single_host_pattern(&host_port, entry))
                 .collect();
             if !remaining.is_empty() {
-                if let Some(m) = marker {
-                    output.push_str(m);
-                    output.push(' ');
-                }
                 output.push_str(&remaining.join(","));
                 output.push(' ');
                 output.push_str(rest);
@@ -192,15 +208,6 @@ fn format_known_hosts_entry(host: &str, port: u16, pubkey: &PublicKey) -> io::Re
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     let host_pattern = format_host_pattern(host, port);
     Ok(format!("{host_pattern} {openssh}"))
-}
-
-fn parse_known_hosts_line(line: &str) -> Option<(&str, &str)> {
-    let (marker, hosts, rest) = split_known_hosts_line(line)?;
-    // Skip `@revoked` and `@cert-authority` lines for plain host-key checks.
-    if marker.is_some() {
-        return None;
-    }
-    Some((hosts, rest))
 }
 
 /// Splits a non-comment `known_hosts` line into `(optional_marker, hosts_field, key_and_comment)`.
@@ -291,11 +298,8 @@ fn atomic_write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
     }
     set_private_file_permissions(&tmp_path)?;
 
-    #[cfg(windows)]
-    if path.exists() {
-        let _ = fs::remove_file(path);
-    }
-
+    // Rely on `fs::rename` atomic replace (including `ReplaceIfExists` on Windows) without
+    // unlinking the existing `known_hosts` first so a failed rename always leaves the original intact.
     if let Err(err) = fs::rename(&tmp_path, path) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
