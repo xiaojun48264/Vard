@@ -64,6 +64,9 @@ pub struct HostSummary {
     pub jump_chain: Vec<String>,
     pub identity_file: Option<String>,
     pub export_to_ssh_config: bool,
+    pub strict_danger_guard: bool,
+    pub auto_expect: bool,
+    pub auto_tmux_session: Option<String>,
     pub tags: Vec<String>,
     pub source: HostSource,
 }
@@ -88,6 +91,9 @@ pub struct HostDraft {
     pub identity_file: Option<String>,
     pub password: Option<RedactedString>,
     pub export_to_ssh_config: bool,
+    pub strict_danger_guard: bool,
+    pub auto_expect: bool,
+    pub auto_tmux_session: Option<String>,
 }
 
 /// Read-only **Vault** status projection exposed to UI shells and Tier-2 features.

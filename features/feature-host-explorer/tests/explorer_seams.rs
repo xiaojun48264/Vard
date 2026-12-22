@@ -124,6 +124,9 @@ impl VaultHost for FakeHostExplorerHost {
             existing.jump_chain = draft.jump_chain.unwrap_or_default();
             existing.identity_file = draft.identity_file;
             existing.export_to_ssh_config = draft.export_to_ssh_config;
+            existing.strict_danger_guard = draft.strict_danger_guard;
+            existing.auto_expect = draft.auto_expect;
+            existing.auto_tmux_session = draft.auto_tmux_session;
             existing.tags = draft.tags;
             return Ok(existing_id);
         }
@@ -144,6 +147,9 @@ impl VaultHost for FakeHostExplorerHost {
             jump_chain: draft.jump_chain.unwrap_or_default(),
             identity_file: draft.identity_file,
             export_to_ssh_config: draft.export_to_ssh_config,
+            strict_danger_guard: draft.strict_danger_guard,
+            auto_expect: draft.auto_expect,
+            auto_tmux_session: draft.auto_tmux_session,
             tags: draft.tags,
             source: HostSource::Vault,
         });
@@ -234,6 +240,9 @@ fn merged_tree_displays_nested_groups_vault_precedence_and_routes_crud_strictly_
         jump_chain: vec!["bastion-eu".to_owned()],
         identity_file: None,
         export_to_ssh_config: true,
+        strict_danger_guard: false,
+        auto_expect: false,
+        auto_tmux_session: None,
         tags: vec!["api".to_owned()],
         source: HostSource::Vault,
     });
@@ -251,6 +260,9 @@ fn merged_tree_displays_nested_groups_vault_precedence_and_routes_crud_strictly_
         jump_chain: Vec::new(),
         identity_file: None,
         export_to_ssh_config: true,
+        strict_danger_guard: false,
+        auto_expect: false,
+        auto_tmux_session: None,
         tags: Vec::new(),
         source: HostSource::SshConfigReadOnly,
     });
@@ -266,6 +278,9 @@ fn merged_tree_displays_nested_groups_vault_precedence_and_routes_crud_strictly_
         jump_chain: Vec::new(),
         identity_file: None,
         export_to_ssh_config: true,
+        strict_danger_guard: false,
+        auto_expect: false,
+        auto_tmux_session: None,
         tags: Vec::new(),
         source: HostSource::SshConfigReadOnly,
     });
@@ -335,7 +350,7 @@ fn merged_tree_displays_nested_groups_vault_precedence_and_routes_crud_strictly_
     // Creating a new Host routes through VaultHost and triggers vault_dirty + vard_ssh_config_dirty.
     let readonly_snapshot = host.ssh_readonly_hosts.clone();
     assert!(explorer.react_action(
-        HostExplorerAction::SaveHostDraft(HostDraft {
+        HostExplorerAction::SaveHostDraft(Box::new(HostDraft {
             host_id: None,
             alias: "staging-db".to_owned(),
             label: Some("Staging Postgres".to_owned()),
@@ -349,7 +364,10 @@ fn merged_tree_displays_nested_groups_vault_precedence_and_routes_crud_strictly_
             identity_file: None,
             password: None,
             export_to_ssh_config: true,
-        }),
+            strict_danger_guard: false,
+            auto_expect: false,
+            auto_tmux_session: None,
+        })),
         &mut host,
     ));
     assert_eq!(host.vault_dirty_calls, 1);
@@ -365,7 +383,7 @@ fn merged_tree_displays_nested_groups_vault_precedence_and_routes_crud_strictly_
 
     // Overriding read-only `legacy-box` via VaultHost preserves `~/.ssh/config` and shows VaultOverridingSshConfig.
     assert!(explorer.react_action(
-        HostExplorerAction::SaveHostDraft(HostDraft {
+        HostExplorerAction::SaveHostDraft(Box::new(HostDraft {
             host_id: None,
             alias: "legacy-box".to_owned(),
             label: Some("Legacy Box (Prod Override)".to_owned()),
@@ -379,7 +397,10 @@ fn merged_tree_displays_nested_groups_vault_precedence_and_routes_crud_strictly_
             identity_file: None,
             password: None,
             export_to_ssh_config: false,
-        }),
+            strict_danger_guard: false,
+            auto_expect: false,
+            auto_tmux_session: None,
+        })),
         &mut host,
     ));
     assert_eq!(host.vault_dirty_calls, 2);
@@ -433,6 +454,9 @@ fn quick_connect_fuzzy_matches_and_filters_by_prod_and_jump_pills_and_emits_open
             jump_chain: vec!["bastion-us".to_owned()],
             identity_file: None,
             export_to_ssh_config: true,
+            strict_danger_guard: false,
+            auto_expect: false,
+            auto_tmux_session: None,
             tags: vec!["edge".to_owned()],
             source: HostSource::Vault,
         },
@@ -448,6 +472,9 @@ fn quick_connect_fuzzy_matches_and_filters_by_prod_and_jump_pills_and_emits_open
             jump_chain: Vec::new(),
             identity_file: None,
             export_to_ssh_config: true,
+            strict_danger_guard: false,
+            auto_expect: false,
+            auto_tmux_session: None,
             tags: vec!["db".to_owned()],
             source: HostSource::Vault,
         },
@@ -463,6 +490,9 @@ fn quick_connect_fuzzy_matches_and_filters_by_prod_and_jump_pills_and_emits_open
             jump_chain: vec!["bastion-dev".to_owned()],
             identity_file: None,
             export_to_ssh_config: true,
+            strict_danger_guard: false,
+            auto_expect: false,
+            auto_tmux_session: None,
             tags: vec!["sandbox".to_owned()],
             source: HostSource::Vault,
         },
@@ -566,6 +596,9 @@ fn host_editor_keyboard_flow_creates_vault_override_for_readonly_ssh_host_withou
         jump_chain: vec!["bastion-eu".to_owned()],
         identity_file: None,
         export_to_ssh_config: true,
+        strict_danger_guard: false,
+        auto_expect: false,
+        auto_tmux_session: None,
         tags: Vec::new(),
         source: HostSource::SshConfigReadOnly,
     });
@@ -636,7 +669,7 @@ fn group_management_creates_nested_groups_updates_quick_connect_paths_and_ungrou
 
     // Save a Host inside the nested child group.
     assert!(explorer.react_action(
-        HostExplorerAction::SaveHostDraft(HostDraft {
+        HostExplorerAction::SaveHostDraft(Box::new(HostDraft {
             host_id: None,
             alias: "ap-worker-1".to_owned(),
             label: Some("AP Worker 1".to_owned()),
@@ -650,7 +683,10 @@ fn group_management_creates_nested_groups_updates_quick_connect_paths_and_ungrou
             identity_file: None,
             password: None,
             export_to_ssh_config: false,
-        }),
+            strict_danger_guard: false,
+            auto_expect: false,
+            auto_tmux_session: None,
+        })),
         &mut host,
     ));
 
@@ -700,6 +736,9 @@ fn host_editor_open_existing_preserves_identity_file_and_export_to_ssh_config() 
         jump_chain: Vec::new(),
         identity_file: Some("~/.ssh/id_priv_db".to_owned()),
         export_to_ssh_config: false,
+        strict_danger_guard: true,
+        auto_expect: true,
+        auto_tmux_session: Some("db-ops".to_owned()),
         tags: vec!["db".to_owned()],
         source: HostSource::Vault,
     });
@@ -715,6 +754,12 @@ fn host_editor_open_existing_preserves_identity_file_and_export_to_ssh_config() 
     assert!(
         !explorer.editor().export_to_ssh_config,
         "open_existing must preserve export_to_ssh_config = false instead of resetting to true"
+    );
+    assert!(explorer.editor().strict_danger_guard);
+    assert!(explorer.editor().auto_expect);
+    assert_eq!(
+        explorer.editor().auto_tmux_session.as_deref(),
+        Some("db-ops")
     );
 }
 
@@ -733,6 +778,9 @@ fn react_quick_connect_never_calls_derive_inside_react_phase() {
         jump_chain: Vec::new(),
         identity_file: None,
         export_to_ssh_config: true,
+        strict_danger_guard: false,
+        auto_expect: false,
+        auto_tmux_session: None,
         tags: Vec::new(),
         source: HostSource::Vault,
     });

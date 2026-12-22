@@ -481,8 +481,8 @@ fn auto_expect_matches_bastion_prompts_stays_inactive_by_default_rate_limits_loo
         "exceeding sliding window max fires must rate-limit, got {third:?}"
     );
 
-    // 5. Continue connecting prompt & verification code prompt (with totp_code) match cleanly.
-    let cont = rt
+    // 5. Security Red Line #7/#6: Unknown OpenSSH host key prompt MUST NEVER be auto-accepted!
+    let host_key_prompt = rt
         .evaluate_auto_expect(
             &expect_ctx(
                 AutoExpectStage::BoundHost,
@@ -490,10 +490,36 @@ fn auto_expect_matches_bastion_prompts_stays_inactive_by_default_rate_limits_loo
             ),
             5.0,
         )
-        .expect("continue connecting eval");
+        .expect("host key prompt eval");
+    assert_eq!(
+        host_key_prompt,
+        AutoExpectDecision::NoMatch,
+        "default auto-expect MUST NEVER auto-answer yes to unknown OpenSSH host key prompts"
+    );
+
+    // Safe bastion prompts (press-enter, 2FA method, and TOTP verification code) match cleanly.
+    let press_enter = rt
+        .evaluate_auto_expect(
+            &expect_ctx(AutoExpectStage::BoundHost, "Press Enter to continue"),
+            5.0,
+        )
+        .expect("press enter eval");
     assert!(matches!(
-        cont,
-        AutoExpectDecision::Send { ref response, .. } if response == "yes\r"
+        press_enter,
+        AutoExpectDecision::Send { ref rule_id, ref response, .. }
+            if rule_id == "bastion-press-enter" && response == "\r"
+    ));
+
+    let method = rt
+        .evaluate_auto_expect(
+            &expect_ctx(AutoExpectStage::BastionInteraction, "Choose a 2FA method:"),
+            5.05,
+        )
+        .expect("2fa method eval");
+    assert!(matches!(
+        method,
+        AutoExpectDecision::Send { ref rule_id, ref response, .. }
+            if rule_id == "bastion-2fa-method" && response == "1\r"
     ));
 
     let mut totp_ctx = expect_ctx(
@@ -502,7 +528,7 @@ fn auto_expect_matches_bastion_prompts_stays_inactive_by_default_rate_limits_loo
     );
     totp_ctx.totp_code = Some("123456".to_owned());
     let totp = rt
-        .evaluate_auto_expect(&totp_ctx, 5.1)
+        .evaluate_auto_expect(&totp_ctx, 15.1)
         .expect("verification code eval");
     assert!(matches!(
         totp,

@@ -472,6 +472,9 @@ fn desktop_host_async_atomic_persist_and_unlock_lock_lifecycle_end_to_end() {
             totp_secret: Some(SecretString::new("SECRET_TOTP")),
             forward_agent: Some(false),
             export_to_ssh_config: true,
+            strict_danger_guard: false,
+            auto_expect: false,
+            auto_tmux_session: None,
         });
         seed.save().expect("save seed");
     }
@@ -801,6 +804,9 @@ fn lock_and_auto_lock_flush_dirty_vault_edits_inside_debounce_window_before_drop
         identity_file: None,
         password: None,
         export_to_ssh_config: true,
+        strict_danger_guard: false,
+        auto_expect: false,
+        auto_tmux_session: None,
     })
     .expect("upsert host 1");
     host.mark_vault_dirty();
@@ -899,6 +905,9 @@ fn lock_and_auto_lock_flush_dirty_vault_edits_inside_debounce_window_before_drop
         identity_file: None,
         password: None,
         export_to_ssh_config: true,
+        strict_danger_guard: false,
+        auto_expect: false,
+        auto_tmux_session: None,
     })
     .expect("upsert host 2");
     host.mark_vault_dirty();
@@ -998,6 +1007,9 @@ fn opt_in_managed_export_and_encrypted_backup_commands_execute_off_thread_withou
         identity_file: Some("~/.ssh/id_prod".to_owned()),
         password: Some(RedactedString::new("super-secret-pw")),
         export_to_ssh_config: true,
+        strict_danger_guard: false,
+        auto_expect: false,
+        auto_tmux_session: None,
     })
     .expect("upsert");
 
@@ -1206,6 +1218,9 @@ fn off_thread_envelope_switch_flushes_dirty_edits_and_reload_ssh_config_complete
         identity_file: None,
         password: None,
         export_to_ssh_config: true,
+        strict_danger_guard: false,
+        auto_expect: false,
+        auto_tmux_session: None,
     })
     .expect("upsert");
     host.mark_vault_dirty();

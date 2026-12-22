@@ -86,17 +86,18 @@ impl PluginHotReloader {
                         if !changed {
                             continue;
                         }
-                        last_seen.insert(kind, source.clone());
                         let event = ReloadedPluginSource {
                             kind,
                             path: entry_path,
-                            source,
+                            source: source.clone(),
                         };
-                        if tx_reloads.try_send(event).is_ok()
-                            && let Ok(guard) = waker_for_thread.lock()
-                            && let Some(waker) = guard.as_ref()
-                        {
-                            waker();
+                        if tx_reloads.try_send(event).is_ok() {
+                            last_seen.insert(kind, source);
+                            if let Ok(guard) = waker_for_thread.lock()
+                                && let Some(waker) = guard.as_ref()
+                            {
+                                waker();
+                            }
                         }
                     }
                 }
@@ -139,5 +140,61 @@ impl Drop for PluginHotReloader {
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn full_reload_channel_retries_latest_source_on_next_poll_instead_of_dropping() {
+        let temp = tempfile::tempdir().expect("temp plugins dir");
+        let dir = temp.path().join("auto-expect");
+        std::fs::create_dir_all(&dir).expect("create auto-expect dir");
+        let entry = dir.join("index.js");
+        std::fs::write(&entry, "// v0").expect("seed v0");
+
+        let mut initial = HashMap::new();
+        initial.insert(PluginKind::AutoExpect, "// v0".to_owned());
+
+        let reloader = PluginHotReloader::spawn(
+            temp.path().to_path_buf(),
+            vec![PluginKind::AutoExpect],
+            Duration::from_millis(10),
+            initial,
+            None,
+        );
+
+        // Saturate the bounded channel (capacity 16) without draining, then write a 17th version
+        // while full so `try_send` must fail at least once before we drain.
+        for version in 1..=(HOT_RELOAD_CHANNEL_CAPACITY + 2) {
+            let body = format!("// v{version}");
+            std::fs::write(&entry, &body).expect("write version");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let final_source = format!("// v{}", HOT_RELOAD_CHANNEL_CAPACITY + 2);
+        let mut saw_final = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            for ev in reloader.drain_nonblocking() {
+                if ev.source == final_source {
+                    saw_final = true;
+                }
+            }
+            if saw_final {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        assert!(
+            saw_final,
+            "hot reloader must retry and deliver `{final_source}` after a transiently full channel drains"
+        );
     }
 }

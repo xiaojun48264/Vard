@@ -85,6 +85,8 @@ struct FakePluginsHost {
     focused: Option<PaneId>,
     dirty_snapshots: BTreeMap<PaneId, RenderSnapshot>,
     vt_events: BTreeMap<PaneId, Vec<VtEffectEvent>>,
+    ssh_events: Vec<ssh_core::SshEvent>,
+    totp_codes: BTreeMap<HostId, String>,
     vt_controls: Vec<(PaneId, VtControl)>,
     sent_pty: Vec<(PaneId, PtyOutbound)>,
     commands: VecDeque<AppCommand>,
@@ -112,6 +114,8 @@ impl FakePluginsHost {
             focused: Some(PaneId(1)),
             dirty_snapshots: BTreeMap::new(),
             vt_events: BTreeMap::new(),
+            ssh_events: Vec::new(),
+            totp_codes: BTreeMap::new(),
             vt_controls: Vec::new(),
             sent_pty: Vec::new(),
             commands: VecDeque::new(),
@@ -287,6 +291,12 @@ impl TickHost for FakePluginsHost {
         false
     }
     fn schedule_async_persist(&mut self) {}
+    fn drain_ssh_events(&mut self) -> Vec<ssh_core::SshEvent> {
+        std::mem::take(&mut self.ssh_events)
+    }
+    fn current_totp_for_host(&self, host_id: HostId) -> Option<String> {
+        self.totp_codes.get(&host_id).cloned()
+    }
 }
 
 fn frame(now_secs: f64) -> FrameCtx {
@@ -761,4 +771,277 @@ fn headless_log_highlight_overlays_and_auto_expect_notice_render_within_bounds()
         rt.find(AUTO_EXPECT_NOTICE_KEY).is_none(),
         "clicking dismiss must hide the auto-expect trigger notice"
     );
+}
+
+#[test]
+fn auto_expect_injects_live_totp_code_from_tick_host_for_verification_code_prompt() {
+    let mut host = FakePluginsHost::single_pane(Environment::Prod);
+    host.totp_codes.insert(HostId(77), "482913".to_owned());
+    let mut state = AppState::new(PaneId(1));
+
+    state.push_input(TickInput::Command(AppCommand::SetPaneBastionInteraction {
+        pane_id: PaneId(1),
+        active: true,
+    }));
+    run_tick(&mut state, &mut host, &frame(1.0));
+
+    host.push_vt_event(
+        PaneId(1),
+        VtEffectEvent::OutputLine("Enter verification code:".to_owned()),
+    );
+    run_tick(&mut state, &mut host, &frame(1.1));
+
+    assert_eq!(
+        host.sent_pty,
+        vec![(
+            PaneId(1),
+            PtyOutbound::Bytes(Bytes::from_static(b"482913\r"))
+        )],
+        "auto-expect must inject live TOTP code supplied by TickHost::current_totp_for_host"
+    );
+    assert!(host.events.iter().any(|e| matches!(
+        e,
+        AppEvent::AutoExpectTriggered {
+            pane_id: PaneId(1),
+            rule_id,
+            ..
+        } if rule_id == "bastion-verification-code"
+    )));
+}
+
+#[test]
+fn post_connect_ssh_channel_opened_arms_bastion_interaction_and_disarms_on_first_user_input() {
+    use ssh_core::{SshEvent, TransportSessionState};
+    use vt_core::{TerminalKey, TerminalModifiers};
+
+    let mut host = FakePluginsHost::single_pane(Environment::Prod);
+    let mut state = AppState::new(PaneId(1));
+
+    // 1. Newly opened SSH channel arms post-connect BastionInteraction -> enables OutputLine streaming.
+    host.ssh_events.push(SshEvent::ChannelOpened {
+        host_id: HostId(77),
+        pane_id: Some(PaneId(1)),
+    });
+    run_tick(&mut state, &mut host, &frame(1.0));
+    assert!(
+        state.is_pane_bastion_interaction(PaneId(1)),
+        "ChannelOpened must arm post-connect BastionInteraction"
+    );
+    assert_eq!(host.output_line_controls(), vec![(PaneId(1), true)]);
+
+    // 2. Bastion prompt printed right after PTY open is caught by auto-expect.
+    host.push_vt_event(
+        PaneId(1),
+        VtEffectEvent::OutputLine("Select bastion host [1-3]:".to_owned()),
+    );
+    run_tick(&mut state, &mut host, &frame(1.1));
+    assert_eq!(
+        host.sent_pty,
+        vec![(PaneId(1), PtyOutbound::Bytes(Bytes::from_static(b"1\r")))]
+    );
+
+    // 3. First user keystroke on the Pane disarms post-connect BastionInteraction immediately!
+    host.sent_pty.clear();
+    host.events.clear();
+    state.push_input(TickInput::Key {
+        key: TerminalKey::Text("l".to_owned()),
+        mods: TerminalModifiers::NONE,
+    });
+    run_tick(&mut state, &mut host, &frame(2.5));
+    assert!(
+        !state.is_pane_bastion_interaction(PaneId(1)),
+        "first user keystroke must disarm post-connect BastionInteraction"
+    );
+    assert_eq!(
+        host.output_line_controls(),
+        vec![(PaneId(1), true), (PaneId(1), false)]
+    );
+
+    // 4. Subsequent bastion-like output in the interactive shell stays silent.
+    host.sent_pty.clear();
+    host.push_vt_event(
+        PaneId(1),
+        VtEffectEvent::OutputLine("Select bastion host [1-3]:".to_owned()),
+    );
+    run_tick(&mut state, &mut host, &frame(5.0));
+    assert!(
+        host.sent_pty.is_empty(),
+        "disarmed shell must NOT auto-respond to bastion-like lines"
+    );
+
+    // 5. Re-arm via StateChanged(Connected) from Connecting -> Paste disarms; re-arm -> ImeCommit disarms.
+    host.ssh_events.push(SshEvent::StateChanged {
+        host_id: HostId(77),
+        state: TransportSessionState::Connecting,
+    });
+    run_tick(&mut state, &mut host, &frame(6.0));
+    host.ssh_events.push(SshEvent::StateChanged {
+        host_id: HostId(77),
+        state: TransportSessionState::Connected,
+    });
+    run_tick(&mut state, &mut host, &frame(6.1));
+    assert!(state.is_pane_bastion_interaction(PaneId(1)));
+    state.push_input(TickInput::Paste("ls".to_owned()));
+    run_tick(&mut state, &mut host, &frame(6.2));
+    assert!(
+        !state.is_pane_bastion_interaction(PaneId(1)),
+        "user Paste must disarm post-connect BastionInteraction"
+    );
+
+    host.ssh_events.push(SshEvent::ChannelOpened {
+        host_id: HostId(77),
+        pane_id: Some(PaneId(1)),
+    });
+    run_tick(&mut state, &mut host, &frame(7.0));
+    assert!(state.is_pane_bastion_interaction(PaneId(1)));
+    state.push_input(TickInput::ImeCommit("你好".to_owned()));
+    run_tick(&mut state, &mut host, &frame(7.1));
+    assert!(
+        !state.is_pane_bastion_interaction(PaneId(1)),
+        "user ImeCommit must disarm post-connect BastionInteraction"
+    );
+}
+
+#[test]
+fn vault_host_policies_persist_strict_danger_guard_auto_expect_auto_tmux_and_live_totp() {
+    use std::sync::Arc;
+
+    use ssh_core::{TotpConfig, TotpSecret};
+    use vard_desktop::host::DesktopHost;
+    use vard_desktop::vault_runtime::VaultBootstrapConfig;
+    use vault_core::{
+        Argon2Params, InMemorySecretStore, SecretString, VaultHostEntry, VaultSession,
+    };
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    std::fs::create_dir_all(home_dir.join(".ssh")).expect("create .ssh");
+    let vault_path = tmp.path().join("vault.vard");
+    let secret_store = Arc::new(InMemorySecretStore::new());
+
+    // Seed an encrypted Vault host with all M4 policies + RFC 6238 TOTP secret.
+    {
+        let mut session =
+            VaultSession::init_default(&vault_path, secret_store.clone(), 0.0).expect("init vault");
+        session.data_mut().unwrap().hosts.push(VaultHostEntry {
+            id: HostId(1),
+            alias: "prod-bastion".to_owned(),
+            label: Some("Prod Bastion".to_owned()),
+            hostname: "10.0.0.10".to_owned(),
+            port: Some(2222),
+            user: Some("ops".to_owned()),
+            environment: Environment::Prod,
+            group_id: None,
+            tags: vec!["prod".to_owned()],
+            jump_chain: None,
+            identity_file: None,
+            password: None,
+            passphrase: None,
+            totp_secret: Some(SecretString::new("JBSWY3DPEHPK3PXP")),
+            forward_agent: None,
+            export_to_ssh_config: true,
+            strict_danger_guard: true,
+            auto_expect: true,
+            auto_tmux_session: Some("ops-prod".to_owned()),
+        });
+        session.save().expect("save seed vault");
+    }
+
+    let vault_cfg = VaultBootstrapConfig {
+        vault_path: vault_path.clone(),
+        home_dir,
+        secret_store: secret_store.clone(),
+        argon2_params: Argon2Params::fast_for_tests(),
+    };
+    // PaneId(1) on loopback host gets HostId(1), matching our seeded Vault host.
+    let mut host =
+        DesktopHost::new_with_vault(PaneId(1), "prod-bastion", Environment::Prod, vault_cfg);
+    let mut state = AppState::from_layout(&host.workspace_layout());
+
+    // 1. DesktopHost honors persisted Vault flags & populates SshConnectConfig.auto_tmux_session.
+    let launch = host
+        .resolve_host_launch_for_test(HostId(1))
+        .expect("resolve host launch");
+    assert_eq!(
+        launch.connect.auto_tmux_session.as_deref(),
+        Some("ops-prod")
+    );
+    assert!(
+        host.is_pane_strict_danger_guard(PaneId(1)),
+        "DesktopHost must honor persisted Vault strict_danger_guard=true"
+    );
+    assert!(
+        host.is_host_auto_expect(HostId(1)),
+        "DesktopHost must honor persisted Vault auto_expect=true"
+    );
+
+    // 2. DesktopHost generates live RFC 6238 TOTP code from the Vault host's totp_secret.
+    let live_code = host
+        .current_totp_for_host(HostId(1))
+        .expect("expected live RFC 6238 TOTP code for Vault host");
+    assert_eq!(live_code.len(), 6);
+    assert!(live_code.chars().all(|c| c.is_ascii_digit()));
+    let expected_cfg =
+        TotpConfig::new_sha1_6digit(TotpSecret::from_base32("JBSWY3DPEHPK3PXP").unwrap());
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let expected_now = expected_cfg.generate_at(now_unix).unwrap();
+    let expected_prev = expected_cfg
+        .generate_at(now_unix.saturating_sub(30))
+        .unwrap();
+    assert!(
+        live_code == expected_now || live_code == expected_prev,
+        "live TOTP code `{live_code}` must match RFC 6238 TOTP (`{expected_now}` or `{expected_prev}`)"
+    );
+
+    // 3. Toggling via AppCommand::SetHostStrictDangerGuard / SetHostAutoExpect updates runtime AND
+    //    persists the change back to the encrypted Vault on disk!
+    state.push_input(TickInput::Command(AppCommand::SetHostStrictDangerGuard {
+        host_id: HostId(1),
+        enabled: false,
+    }));
+    state.push_input(TickInput::Command(AppCommand::SetHostAutoExpect {
+        host_id: HostId(1),
+        enabled: false,
+    }));
+    run_tick(&mut state, &mut host, &frame(1.0));
+    assert!(
+        !host.is_pane_strict_danger_guard(PaneId(1)),
+        "runtime strict_danger_guard must immediately reflect false"
+    );
+    assert!(
+        !host.is_host_auto_expect(HostId(1)),
+        "runtime auto_expect must immediately reflect false"
+    );
+
+    // Advance past 500ms Persist debounce and wait for VaultPersisted.
+    run_tick(&mut state, &mut host, &frame(1.6));
+    let mut vault_saved = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut t = 1.65;
+    while Instant::now() < deadline && !vault_saved {
+        run_tick(&mut state, &mut host, &frame(t));
+        if host
+            .drain_events_for_test()
+            .contains(&AppEvent::VaultPersisted)
+        {
+            vault_saved = true;
+            break;
+        }
+        t += 0.02;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        vault_saved,
+        "SetHostStrictDangerGuard / SetHostAutoExpect for a Vault host must mark vault_dirty and persist"
+    );
+
+    // Reopen encrypted Vault from disk and verify updated policy flags persisted!
+    let reopened = VaultSession::open(&vault_path, secret_store, 2.0).expect("reopen vault");
+    let reloaded = &reopened.data().unwrap().hosts[0];
+    assert!(!reloaded.strict_danger_guard);
+    assert!(!reloaded.auto_expect);
+    assert_eq!(reloaded.auto_tmux_session.as_deref(), Some("ops-prod"));
 }

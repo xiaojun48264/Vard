@@ -21,6 +21,9 @@ pub struct HostEditorState {
     pub tags: String,
     pub identity_file: String,
     pub export_to_ssh_config: bool,
+    pub strict_danger_guard: bool,
+    pub auto_expect: bool,
+    pub auto_tmux_session: Option<String>,
     pub active_field: HostEditorField,
     pub validation_error: Option<String>,
 }
@@ -42,6 +45,9 @@ impl HostEditorState {
             tags: String::new(),
             identity_file: String::new(),
             export_to_ssh_config: true,
+            strict_danger_guard: false,
+            auto_expect: false,
+            auto_tmux_session: None,
             active_field: HostEditorField::Alias,
             validation_error: None,
         };
@@ -69,6 +75,9 @@ impl HostEditorState {
             tags: host.tags.join(", "),
             identity_file: host.identity_file.clone().unwrap_or_default(),
             export_to_ssh_config: host.export_to_ssh_config,
+            strict_danger_guard: host.strict_danger_guard,
+            auto_expect: host.auto_expect,
+            auto_tmux_session: host.auto_tmux_session.clone(),
             active_field: HostEditorField::Label,
             validation_error: None,
         };
@@ -214,6 +223,14 @@ impl HostEditorState {
             identity_file,
             password: None,
             export_to_ssh_config: self.export_to_ssh_config,
+            strict_danger_guard: self.strict_danger_guard,
+            auto_expect: self.auto_expect,
+            auto_tmux_session: self
+                .auto_tmux_session
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
         })
     }
 }

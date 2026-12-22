@@ -24,13 +24,6 @@ const STATIC_RULES = [
     summary: "Selected default bastion host option (1)",
   },
   {
-    id: "ssh-continue-connecting",
-    pattern:
-      /are\s+you\s+sure\s+you\s+want\s+to\s+continue\s+connecting\s*\(yes\/no(?:\/\[fingerprint\])?\)\??/i,
-    response: "yes\r",
-    summary: "Confirmed bastion continuation prompt (yes)",
-  },
-  {
     id: "bastion-2fa-method",
     pattern: /(?:choose|select)\s+(?:a\s+)?(?:2fa|mfa|verification)\s+(?:method|option)/i,
     response: "1\r",

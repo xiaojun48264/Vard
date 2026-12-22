@@ -113,6 +113,9 @@ fn headless_sidebar_virtual_rows_and_cmdk_popup_list_render_within_bounds_withou
                 totp_secret: None,
                 forward_agent: None,
                 export_to_ssh_config: true,
+                strict_danger_guard: false,
+                auto_expect: false,
+                auto_tmux_session: None,
             });
         }
         session.save().expect("save vault");
