@@ -434,7 +434,7 @@ fn desktop_host_async_atomic_persist_and_unlock_lock_lifecycle_end_to_end() {
         }
     );
 
-    // 2. Wrong password keeps Vault locked and records error.
+    // 2. Wrong password runs off UI thread -> returns immediately and reports error in Ingest.
     state.push_input(TickInput::Command(AppCommand::UnlockVaultWithPassword {
         password: RedactedString::new("wrong-pw"),
     }));
@@ -446,10 +446,24 @@ fn desktop_host_async_atomic_persist_and_unlock_lock_lifecycle_end_to_end() {
             dark: true,
         },
     );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut t_unlock = 1.15;
+    while Instant::now() < deadline && state.vault_status.last_error.is_none() {
+        run_tick(
+            &mut state,
+            &mut host,
+            &FrameCtx {
+                now_secs: t_unlock,
+                dark: true,
+            },
+        );
+        t_unlock += 0.02;
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert!(!state.vault_status.lock_state.is_unlocked());
     assert!(state.vault_status.last_error.is_some());
 
-    // 3. Correct password unlocks Vault and exposes merged Vault + ~/.ssh/config Host summaries.
+    // 3. Correct password runs off UI thread -> unlocks in Ingest and exposes merged Host summaries.
     state.push_input(TickInput::Command(AppCommand::UnlockVaultWithPassword {
         password: RedactedString::new("desktop-master-pw"),
     }));
@@ -461,6 +475,20 @@ fn desktop_host_async_atomic_persist_and_unlock_lock_lifecycle_end_to_end() {
             dark: true,
         },
     );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut t_unlock = 2.02;
+    while Instant::now() < deadline && !state.vault_status.lock_state.is_unlocked() {
+        run_tick(
+            &mut state,
+            &mut host,
+            &FrameCtx {
+                now_secs: t_unlock,
+                dark: true,
+            },
+        );
+        t_unlock += 0.02;
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert_eq!(
         state.vault_status.lock_state,
         VaultLockState::Unlocked {
@@ -602,9 +630,20 @@ fn headless_locked_vault_screen_renders_and_unlocks_into_terminal_workspace() {
         key: Key::Enter,
         mods: Mods::NONE,
     });
+    // Flush queued Rune key events so `on_key` submits `InitializeVaultArgon2` non-blockingly.
+    rt.frame(0.05);
 
-    rt.state.step_tick_for_test(0.1);
-    rt.frame(0.1);
+    // Wait for off-thread Argon2id initialization to complete and drain in Phase 1 Ingest.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut t = 0.1;
+    while Instant::now() < deadline && !rt.state.app_state.vault_status.lock_state.is_unlocked() {
+        rt.state.step_tick_for_test(t);
+        rt.frame(t);
+        t += 0.02;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    rt.settle_all();
+    rt.frame(t + 0.02);
 
     assert!(
         rt.state.app_state.vault_status.lock_state.is_unlocked(),
@@ -613,6 +652,626 @@ fn headless_locked_vault_screen_renders_and_unlocks_into_terminal_workspace() {
     assert!(
         rt.presented(&feature_terminal_surface::pane_frame_key(PaneId(1)))
             .is_some(),
-        "expected terminal workspace to render once Vault is unlocked"
+        "expected terminal workspace to render once Vault is unlocked; keys={:?}",
+        rt.elements()
+            .iter()
+            .filter_map(|e| e.key.as_deref())
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn lock_and_auto_lock_flush_dirty_vault_edits_inside_debounce_window_before_dropping_dek() {
+    let dir = TempDir::new().expect("tempdir");
+    let home_dir = dir.path().join("home");
+    std::fs::create_dir_all(home_dir.join(".ssh")).expect("create .ssh");
+    let vault_path = dir.path().join("vault.vard");
+    let store = Arc::new(InMemorySecretStore::new());
+
+    {
+        let mut seed = VaultSession::init_argon2id(
+            &vault_path,
+            store.clone(),
+            "flush-lock-pw",
+            Argon2Params::fast_for_tests(),
+            0.0,
+        )
+        .expect("init argon2");
+        seed.data_mut().unwrap().settings.auto_lock_timeout_secs = Some(20);
+        seed.save().expect("save");
+    }
+
+    let config = VaultBootstrapConfig {
+        vault_path: vault_path.clone(),
+        home_dir,
+        secret_store: store.clone(),
+        argon2_params: Argon2Params::fast_for_tests(),
+    };
+    let mut state = AppState::new(PaneId(1));
+    let mut host = DesktopHost::new_with_vault(PaneId(1), "local-dev", Environment::Dev, config);
+
+    // Unlock asynchronously via worker.
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: 0.0,
+            dark: true,
+        },
+    );
+    state.push_input(TickInput::Command(AppCommand::UnlockVaultWithPassword {
+        password: RedactedString::new("flush-lock-pw"),
+    }));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut t = 0.1;
+    while Instant::now() < deadline && !state.vault_status.lock_state.is_unlocked() {
+        run_tick(
+            &mut state,
+            &mut host,
+            &FrameCtx {
+                now_secs: t,
+                dark: true,
+            },
+        );
+        t += 0.02;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(state.vault_status.lock_state.is_unlocked());
+
+    // 1. Add a Host (marks vault_dirty), tick once inside 500ms debounce window, then IMMEDIATELY LockVault!
+    host.upsert_host(app_kernel::HostDraft {
+        host_id: None,
+        alias: "saved-before-manual-lock".to_owned(),
+        label: Some("Saved Before Manual Lock".to_owned()),
+        hostname: "10.1.1.1".to_owned(),
+        port: Some(22),
+        user: Some("ops".to_owned()),
+        environment: Environment::Prod,
+        group_id: None,
+        tags: Vec::new(),
+        jump_chain: None,
+        identity_file: None,
+        password: None,
+        export_to_ssh_config: true,
+    })
+    .expect("upsert host 1");
+    host.mark_vault_dirty();
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: 1.0,
+            dark: true,
+        },
+    );
+
+    // Still inside the 500ms debounce window (t = 1.1) -> LockVault MUST flush encrypted bytes before dropping DEK!
+    state.push_input(TickInput::Command(AppCommand::LockVault));
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: 1.1,
+            dark: true,
+        },
+    );
+    assert!(!host.vault_has_active_dek());
+
+    let mut persisted = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut poll_t = 1.15;
+    while Instant::now() < deadline && !persisted {
+        run_tick(
+            &mut state,
+            &mut host,
+            &FrameCtx {
+                now_secs: poll_t,
+                dark: true,
+            },
+        );
+        if host
+            .drain_events_for_test()
+            .contains(&AppEvent::VaultPersisted)
+        {
+            persisted = true;
+        }
+        poll_t += 0.02;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(persisted, "LockVault must flush dirty edits to disk");
+
+    // Reopen from disk to prove edit was NOT lost!
+    let mut check = VaultSession::open(&vault_path, store.clone(), 2.0).expect("open");
+    check
+        .unlock_with_password("flush-lock-pw", 2.0)
+        .expect("unlock");
+    assert!(
+        check
+            .data()
+            .unwrap()
+            .hosts
+            .iter()
+            .any(|h| h.alias == "saved-before-manual-lock"),
+        "edit made within 500ms debounce before LockVault must survive on disk"
+    );
+    drop(check);
+
+    // 2. Re-unlock, make another edit inside debounce window, then trigger idle auto-lock!
+    state.push_input(TickInput::Command(AppCommand::UnlockVaultWithPassword {
+        password: RedactedString::new("flush-lock-pw"),
+    }));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut t2 = 3.0;
+    while Instant::now() < deadline && !state.vault_status.lock_state.is_unlocked() {
+        run_tick(
+            &mut state,
+            &mut host,
+            &FrameCtx {
+                now_secs: t2,
+                dark: true,
+            },
+        );
+        t2 += 0.02;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(state.vault_status.lock_state.is_unlocked());
+    let _ = host.drain_events_for_test();
+
+    host.upsert_host(app_kernel::HostDraft {
+        host_id: None,
+        alias: "saved-before-auto-lock".to_owned(),
+        label: Some("Saved Before Auto Lock".to_owned()),
+        hostname: "10.2.2.2".to_owned(),
+        port: Some(22),
+        user: Some("ops".to_owned()),
+        environment: Environment::Staging,
+        group_id: None,
+        tags: Vec::new(),
+        jump_chain: None,
+        identity_file: None,
+        password: None,
+        export_to_ssh_config: true,
+    })
+    .expect("upsert host 2");
+    host.mark_vault_dirty();
+    // Jump directly past auto-lock timeout (20s) without flushing the 500ms debounce first.
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: 30.0,
+            dark: true,
+        },
+    );
+    assert!(!host.vault_has_active_dek());
+
+    let mut auto_persisted = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut poll_t = 30.05;
+    while Instant::now() < deadline && !auto_persisted {
+        run_tick(
+            &mut state,
+            &mut host,
+            &FrameCtx {
+                now_secs: poll_t,
+                dark: true,
+            },
+        );
+        if host
+            .drain_events_for_test()
+            .contains(&AppEvent::VaultPersisted)
+        {
+            auto_persisted = true;
+        }
+        poll_t += 0.02;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(auto_persisted, "auto-lock must flush dirty edits to disk");
+
+    let mut check2 = VaultSession::open(&vault_path, store, 31.0).expect("open");
+    check2
+        .unlock_with_password("flush-lock-pw", 31.0)
+        .expect("unlock");
+    assert!(
+        check2
+            .data()
+            .unwrap()
+            .hosts
+            .iter()
+            .any(|h| h.alias == "saved-before-auto-lock"),
+        "edit made before auto-lock must survive on disk"
+    );
+}
+
+#[test]
+fn opt_in_managed_export_and_encrypted_backup_commands_execute_off_thread_without_modifying_ssh_config()
+ {
+    let dir = TempDir::new().expect("tempdir");
+    let home_dir = dir.path().join("home");
+    let ssh_dir = home_dir.join(".ssh");
+    std::fs::create_dir_all(&ssh_dir).expect("create .ssh");
+    let ssh_config_path = ssh_dir.join("config");
+    let original_ssh = "# User config\nHost existing\n  HostName 10.0.0.1\n";
+    std::fs::write(&ssh_config_path, original_ssh).expect("write ssh config");
+
+    let vault_path = dir.path().join("vault.vard");
+    let backup_path = dir.path().join("backup.vard");
+    let store = Arc::new(InMemorySecretStore::new());
+    let config = VaultBootstrapConfig {
+        vault_path,
+        home_dir,
+        secret_store: store,
+        argon2_params: Argon2Params::fast_for_tests(),
+    };
+    let mut state = AppState::new(PaneId(1));
+    let mut host = DesktopHost::new_with_vault(PaneId(1), "local-dev", Environment::Dev, config);
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: 0.0,
+            dark: true,
+        },
+    );
+    assert!(!state.vault_status.managed_export_enabled);
+
+    // Add a host and opt-in to managed `vard.conf` export via AppCommand.
+    host.upsert_host(app_kernel::HostDraft {
+        host_id: None,
+        alias: "optin-prod".to_owned(),
+        label: Some("Opt-In Prod".to_owned()),
+        hostname: "10.99.0.1".to_owned(),
+        port: Some(2222),
+        user: Some("ops".to_owned()),
+        environment: Environment::Prod,
+        group_id: None,
+        tags: Vec::new(),
+        jump_chain: None,
+        identity_file: Some("~/.ssh/id_prod".to_owned()),
+        password: Some(RedactedString::new("super-secret-pw")),
+        export_to_ssh_config: true,
+    })
+    .expect("upsert");
+
+    state.push_input(TickInput::Command(AppCommand::SetManagedSshConfigExport {
+        enabled: true,
+    }));
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: 0.1,
+            dark: true,
+        },
+    );
+    assert!(state.vault_status.managed_export_enabled);
+    assert!(!state.vault_status.managed_include_configured);
+
+    // Advance past 500ms debounce and wait for async VardSshConfigPersisted.
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: 0.7,
+            dark: true,
+        },
+    );
+    let mut saw_export = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut t = 0.75;
+    while Instant::now() < deadline && !saw_export {
+        run_tick(
+            &mut state,
+            &mut host,
+            &FrameCtx {
+                now_secs: t,
+                dark: true,
+            },
+        );
+        for ev in host.drain_events_for_test() {
+            if matches!(
+                ev,
+                AppEvent::VardSshConfigPersisted {
+                    include_configured: false
+                }
+            ) {
+                saw_export = true;
+            }
+        }
+        t += 0.02;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(saw_export, "expected async VardSshConfigPersisted");
+    let vard_conf = std::fs::read_to_string(ssh_dir.join("config.d").join("vard.conf"))
+        .expect("read vard.conf");
+    assert!(vard_conf.contains("Host optin-prod"));
+    assert!(!vard_conf.contains("super-secret-pw"));
+    assert_eq!(
+        std::fs::read_to_string(&ssh_config_path).expect("read ssh config"),
+        original_ssh,
+        "~/.ssh/config must NEVER be modified"
+    );
+
+    // Export encrypted backup off UI thread, delete host, then import encrypted backup off UI thread.
+    state.push_input(TickInput::Command(AppCommand::ExportEncryptedBackup {
+        path: backup_path.to_string_lossy().into_owned(),
+        password: RedactedString::new("backup-pw-42"),
+    }));
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: 1.0,
+            dark: true,
+        },
+    );
+    let mut exported = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut t = 1.05;
+    while Instant::now() < deadline && !exported {
+        run_tick(
+            &mut state,
+            &mut host,
+            &FrameCtx {
+                now_secs: t,
+                dark: true,
+            },
+        );
+        if host
+            .drain_events_for_test()
+            .iter()
+            .any(|e| matches!(e, AppEvent::VaultBackupExported { .. }))
+        {
+            exported = true;
+        }
+        t += 0.02;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(exported, "expected async VaultBackupExported");
+    let backup_raw = std::fs::read_to_string(&backup_path).expect("read backup");
+    assert!(!backup_raw.contains("super-secret-pw"));
+
+    // Delete the Vault host, then restore via async ImportEncryptedBackup.
+    let target_id = host
+        .host_summaries()
+        .into_iter()
+        .find(|h| h.alias == "optin-prod")
+        .unwrap()
+        .host_id;
+    assert!(host.delete_host(target_id).expect("delete"));
+    assert!(
+        !host
+            .host_summaries()
+            .iter()
+            .any(|h| h.alias == "optin-prod")
+    );
+
+    state.push_input(TickInput::Command(AppCommand::ImportEncryptedBackup {
+        path: backup_path.to_string_lossy().into_owned(),
+        password: RedactedString::new("backup-pw-42"),
+    }));
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: 2.0,
+            dark: true,
+        },
+    );
+    let mut imported = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut t = 2.05;
+    while Instant::now() < deadline && !imported {
+        run_tick(
+            &mut state,
+            &mut host,
+            &FrameCtx {
+                now_secs: t,
+                dark: true,
+            },
+        );
+        if host
+            .drain_events_for_test()
+            .iter()
+            .any(|e| matches!(e, AppEvent::VaultBackupImported { host_count: 1 }))
+        {
+            imported = true;
+        }
+        t += 0.02;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(imported, "expected async VaultBackupImported");
+    assert!(
+        host.host_summaries()
+            .iter()
+            .any(|h| h.alias == "optin-prod")
+    );
+}
+
+#[test]
+fn off_thread_envelope_switch_flushes_dirty_edits_and_reload_ssh_config_completes_in_ingest() {
+    let dir = TempDir::new().expect("tempdir");
+    let home_dir = dir.path().join("home");
+    let ssh_dir = home_dir.join(".ssh");
+    std::fs::create_dir_all(&ssh_dir).expect("create .ssh");
+    let ssh_config_path = ssh_dir.join("config");
+    std::fs::write(&ssh_config_path, "Host initial-ssh\n  HostName 10.0.0.1\n")
+        .expect("write initial ssh config");
+
+    let vault_path = dir.path().join("vault.vard");
+    let store = Arc::new(InMemorySecretStore::new());
+    let config = VaultBootstrapConfig {
+        vault_path: vault_path.clone(),
+        home_dir,
+        secret_store: store.clone(),
+        argon2_params: Argon2Params::fast_for_tests(),
+    };
+    let mut state = AppState::new(PaneId(1));
+    let mut host = DesktopHost::new_with_vault(PaneId(1), "local-dev", Environment::Dev, config);
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: 0.0,
+            dark: true,
+        },
+    );
+    assert_eq!(
+        state.vault_status.lock_state,
+        VaultLockState::Unlocked {
+            mode: VaultUnlockMode::Keyring
+        }
+    );
+
+    // 1. Mutate Vault inside 500ms debounce window (no save yet!), then SwitchVaultToArgon2 off-thread!
+    host.upsert_host(app_kernel::HostDraft {
+        host_id: None,
+        alias: "dirty-before-switch".to_owned(),
+        label: None,
+        hostname: "10.33.0.1".to_owned(),
+        port: Some(22),
+        user: Some("ops".to_owned()),
+        environment: Environment::Prod,
+        group_id: None,
+        tags: Vec::new(),
+        jump_chain: None,
+        identity_file: None,
+        password: None,
+        export_to_ssh_config: true,
+    })
+    .expect("upsert");
+    host.mark_vault_dirty();
+    state.push_input(TickInput::Command(AppCommand::SwitchVaultToArgon2 {
+        password: RedactedString::new("switched-pw-99"),
+    }));
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: 0.1,
+            dark: true,
+        },
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut t = 0.15;
+    while Instant::now() < deadline
+        && state.vault_status.lock_state
+            != (VaultLockState::Unlocked {
+                mode: VaultUnlockMode::Argon2id,
+            })
+    {
+        run_tick(
+            &mut state,
+            &mut host,
+            &FrameCtx {
+                now_secs: t,
+                dark: true,
+            },
+        );
+        t += 0.02;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        state.vault_status.lock_state,
+        VaultLockState::Unlocked {
+            mode: VaultUnlockMode::Argon2id
+        }
+    );
+
+    // Reopen from disk to prove the dirty edit was encrypted and persisted during envelope switch!
+    let mut check = VaultSession::open(&vault_path, store.clone(), 1.0).expect("open argon2");
+    check
+        .unlock_with_password("switched-pw-99", 1.0)
+        .expect("unlock switched");
+    assert!(
+        check
+            .data()
+            .unwrap()
+            .hosts
+            .iter()
+            .any(|h| h.alias == "dirty-before-switch"),
+        "off-thread SwitchVaultToArgon2 must flush dirty in-memory VaultData before writing file"
+    );
+    drop(check);
+
+    // 2. Switch back to Keyring off-thread.
+    state.push_input(TickInput::Command(AppCommand::SwitchVaultToKeyring));
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: 2.0,
+            dark: true,
+        },
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut t = 2.05;
+    while Instant::now() < deadline
+        && state.vault_status.lock_state
+            != (VaultLockState::Unlocked {
+                mode: VaultUnlockMode::Keyring,
+            })
+    {
+        run_tick(
+            &mut state,
+            &mut host,
+            &FrameCtx {
+                now_secs: t,
+                dark: true,
+            },
+        );
+        t += 0.02;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        state.vault_status.lock_state,
+        VaultLockState::Unlocked {
+            mode: VaultUnlockMode::Keyring
+        }
+    );
+
+    // 3. Externally edit ~/.ssh/config and trigger off-thread ReloadSshConfig -> reflected in Ingest!
+    std::fs::write(
+        &ssh_config_path,
+        "Host initial-ssh\n  HostName 10.0.0.1\n\nHost external-added\n  HostName 10.0.0.2\n",
+    )
+    .expect("update ssh config");
+    state.push_input(TickInput::Command(AppCommand::ReloadSshConfig));
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: 3.0,
+            dark: true,
+        },
+    );
+    let mut reloaded = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut t = 3.05;
+    while Instant::now() < deadline && !reloaded {
+        run_tick(
+            &mut state,
+            &mut host,
+            &FrameCtx {
+                now_secs: t,
+                dark: true,
+            },
+        );
+        if host
+            .drain_events_for_test()
+            .iter()
+            .any(|e| matches!(e, AppEvent::SshConfigReloaded { host_count: 2 }))
+        {
+            reloaded = true;
+        }
+        t += 0.02;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(reloaded, "expected off-thread SshConfigReloaded event");
+    assert!(
+        host.host_summaries()
+            .iter()
+            .any(|h| h.alias == "external-added")
     );
 }

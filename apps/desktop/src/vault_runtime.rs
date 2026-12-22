@@ -15,7 +15,7 @@ use std::thread::{self, JoinHandle};
 
 use app_kernel::{
     AppCommand, AppEvent, GroupId, HostDraft, HostGroupSummary, HostId, HostSummary, PersistTarget,
-    VaultLockState, VaultStatusProjection, VaultUnlockMode,
+    RedactedString, VaultLockState, VaultStatusProjection, VaultUnlockMode,
 };
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use parking_lot::Mutex;
@@ -25,10 +25,10 @@ use ssh_core::{
     TotpSecret,
 };
 use vault_core::{
-    Argon2Params, HostGroup, InMemorySecretStore, MergedHost, OsKeyringSecretStore, SecretStore,
-    SecretString, SshConfigImportResult, UnlockMode, VaultData, VaultError, VaultHostEntry,
-    VaultSession, atomic_write_private, export_managed_ssh_config_atomic,
-    import_ssh_config_readonly, merge_vault_and_ssh_hosts,
+    Argon2Params, EnvelopeSwitchContext, HostGroup, InMemorySecretStore, MergedHost,
+    OsKeyringSecretStore, SecretStore, SecretString, SshConfigImportResult, UnlockMode, VaultData,
+    VaultEnvelope, VaultError, VaultHostEntry, VaultSession, atomic_write_private,
+    export_managed_ssh_config_atomic, import_ssh_config_readonly, merge_vault_and_ssh_hosts,
 };
 
 use crate::ssh_launch::SshLaunchConfig;
@@ -93,6 +93,39 @@ enum PersistJob {
         ssh_dir: PathBuf,
         hosts: Vec<VaultHostEntry>,
     },
+    UnlockWithPassword {
+        session: Box<VaultSession>,
+        password: RedactedString,
+        now_secs: f64,
+    },
+    InitializeArgon2 {
+        vault_path: PathBuf,
+        secret_store: Arc<dyn SecretStore>,
+        password: RedactedString,
+        params: Argon2Params,
+        now_secs: f64,
+    },
+    SwitchToArgon2 {
+        ctx: EnvelopeSwitchContext,
+        password: RedactedString,
+        params: Argon2Params,
+    },
+    SwitchToKeyring {
+        ctx: EnvelopeSwitchContext,
+    },
+    ReloadSshConfig {
+        home_dir: PathBuf,
+    },
+    ExportEncryptedBackup {
+        path: PathBuf,
+        data: VaultData,
+        password: RedactedString,
+        params: Argon2Params,
+    },
+    ImportEncryptedBackup {
+        path: PathBuf,
+        password: RedactedString,
+    },
     Shutdown,
 }
 
@@ -102,6 +135,29 @@ enum PersistOutcome {
     VardSshConfigSaved {
         include_configured: bool,
     },
+    UnlockCompleted {
+        session: Box<VaultSession>,
+        result: Result<VaultUnlockMode, String>,
+    },
+    InitArgon2Completed {
+        result: Result<Box<VaultSession>, String>,
+    },
+    SwitchToArgon2Completed {
+        result: Result<VaultEnvelope, String>,
+    },
+    SwitchToKeyringCompleted {
+        result: Result<VaultEnvelope, VaultError>,
+    },
+    SshConfigReloaded(SshConfigImportResult),
+    BackupExported {
+        path: String,
+    },
+    BackupImported {
+        result: Result<VaultData, String>,
+    },
+    BackupFailed {
+        reason: String,
+    },
     Failed {
         target: PersistTarget,
         reason: String,
@@ -109,7 +165,7 @@ enum PersistOutcome {
 }
 
 struct PersistWorker {
-    tx_jobs: Sender<PersistJob>,
+    tx_jobs: Option<Sender<PersistJob>>,
     rx_outcomes: Receiver<PersistOutcome>,
     handle: Option<JoinHandle<()>>,
 }
@@ -117,7 +173,7 @@ struct PersistWorker {
 impl PersistWorker {
     fn spawn(waker_slot: Arc<Mutex<Option<Waker>>>) -> Self {
         let (tx_jobs, rx_jobs) = bounded::<PersistJob>(PERSIST_QUEUE_CAPACITY);
-        let (tx_outcomes, rx_outcomes) = bounded::<PersistOutcome>(PERSIST_QUEUE_CAPACITY * 2);
+        let (tx_outcomes, rx_outcomes) = bounded::<PersistOutcome>(PERSIST_QUEUE_CAPACITY * 4);
 
         let handle = thread::Builder::new()
             .name("vard-persist-worker".to_owned())
@@ -153,6 +209,85 @@ impl PersistWorker {
                                 },
                             }
                         }
+                        PersistJob::UnlockWithPassword {
+                            mut session,
+                            password,
+                            now_secs,
+                        } => {
+                            let result = session
+                                .unlock_with_password(password.expose(), now_secs)
+                                .map(|()| map_unlock_mode(session.mode()))
+                                .map_err(|err| err.to_string());
+                            PersistOutcome::UnlockCompleted { session, result }
+                        }
+                        PersistJob::InitializeArgon2 {
+                            vault_path,
+                            secret_store,
+                            password,
+                            params,
+                            now_secs,
+                        } => {
+                            let result = VaultSession::init_argon2id(
+                                &vault_path,
+                                secret_store,
+                                password.expose(),
+                                params,
+                                now_secs,
+                            )
+                            .map(Box::new)
+                            .map_err(|err| err.to_string());
+                            PersistOutcome::InitArgon2Completed { result }
+                        }
+                        PersistJob::SwitchToArgon2 {
+                            ctx,
+                            password,
+                            params,
+                        } => {
+                            let result = ctx
+                                .execute_switch_to_argon2id(password.expose(), params)
+                                .map_err(|err| err.to_string());
+                            PersistOutcome::SwitchToArgon2Completed { result }
+                        }
+                        PersistJob::SwitchToKeyring { ctx } => {
+                            let result = ctx.execute_switch_to_keyring();
+                            PersistOutcome::SwitchToKeyringCompleted { result }
+                        }
+                        PersistJob::ReloadSshConfig { home_dir } => {
+                            PersistOutcome::SshConfigReloaded(import_ssh_config_readonly(&home_dir))
+                        }
+                        PersistJob::ExportEncryptedBackup {
+                            path,
+                            data,
+                            password,
+                            params,
+                        } => {
+                            match VaultSession::export_encrypted_backup_from_data(
+                                &data,
+                                password.expose(),
+                                params,
+                            ) {
+                                Ok(bytes) => match atomic_write_private(&path, &bytes) {
+                                    Ok(()) => PersistOutcome::BackupExported {
+                                        path: path.to_string_lossy().into_owned(),
+                                    },
+                                    Err(err) => PersistOutcome::BackupFailed {
+                                        reason: err.to_string(),
+                                    },
+                                },
+                                Err(err) => PersistOutcome::BackupFailed {
+                                    reason: err.to_string(),
+                                },
+                            }
+                        }
+                        PersistJob::ImportEncryptedBackup { path, password } => {
+                            let result = std::fs::read(&path)
+                                .map_err(|err| err.to_string())
+                                .and_then(|bytes| {
+                                    VaultSession::import_encrypted_backup(&bytes, password.expose())
+                                        .map_err(|err| err.to_string())
+                                });
+                            PersistOutcome::BackupImported { result }
+                        }
                         PersistJob::Shutdown => break,
                     };
 
@@ -165,23 +300,40 @@ impl PersistWorker {
             .expect("failed to spawn vard-persist-worker thread");
 
         Self {
-            tx_jobs,
+            tx_jobs: Some(tx_jobs),
             rx_outcomes,
             handle: Some(handle),
         }
     }
 
     fn try_submit(&self, job: PersistJob) -> Result<(), String> {
-        self.tx_jobs.try_send(job).map_err(|err| match err {
+        let Some(tx) = self.tx_jobs.as_ref() else {
+            return Err("persist worker stopped".to_owned());
+        };
+        tx.try_send(job).map_err(|err| match err {
             TrySendError::Full(_) => "persist queue full".to_owned(),
             TrySendError::Disconnected(_) => "persist worker stopped".to_owned(),
+        })
+    }
+
+    fn try_submit_returning(&self, job: PersistJob) -> Result<(), Box<(PersistJob, String)>> {
+        let Some(tx) = self.tx_jobs.as_ref() else {
+            return Err(Box::new((job, "persist worker stopped".to_owned())));
+        };
+        tx.try_send(job).map_err(|err| match err {
+            TrySendError::Full(j) => Box::new((j, "persist queue full".to_owned())),
+            TrySendError::Disconnected(j) => Box::new((j, "persist worker stopped".to_owned())),
         })
     }
 }
 
 impl Drop for PersistWorker {
     fn drop(&mut self) {
-        let _ = self.tx_jobs.try_send(PersistJob::Shutdown);
+        if let Some(tx) = self.tx_jobs.take() {
+            let _ = tx.try_send(PersistJob::Shutdown);
+            // Drop sender BEFORE joining so a full bounded queue never deadlocks shutdown.
+            drop(tx);
+        }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -198,7 +350,11 @@ pub struct VaultRuntime {
     ssh_import: SshConfigImportResult,
     last_error: Option<String>,
     vault_dirty: bool,
+    vault_persist_pending: bool,
     vard_ssh_config_dirty: bool,
+    unlock_in_flight: bool,
+    envelope_switch_in_flight: bool,
+    jump_hop_labels: Mutex<HashMap<HostId, String>>,
     pending_events: Vec<AppEvent>,
     persist_worker: PersistWorker,
 }
@@ -219,7 +375,11 @@ impl VaultRuntime {
             ssh_import: SshConfigImportResult::default(),
             last_error: None,
             vault_dirty: false,
+            vault_persist_pending: false,
             vard_ssh_config_dirty: false,
+            unlock_in_flight: false,
+            envelope_switch_in_flight: false,
+            jump_hop_labels: Mutex::new(HashMap::new()),
             pending_events: Vec::new(),
             persist_worker: PersistWorker::spawn(waker_slot),
         }
@@ -314,7 +474,11 @@ impl VaultRuntime {
             ssh_import,
             last_error,
             vault_dirty: false,
+            vault_persist_pending: false,
             vard_ssh_config_dirty: false,
+            unlock_in_flight: false,
+            envelope_switch_in_flight: false,
+            jump_hop_labels: Mutex::new(HashMap::new()),
             pending_events,
             persist_worker: PersistWorker::spawn(waker_slot),
         }
@@ -420,6 +584,15 @@ impl VaultRuntime {
             .or_else(|| data.hosts.iter().position(|h| h.alias == alias));
 
         if let Some(idx) = existing_idx {
+            // Guard against renaming an existing Host to an alias already owned by another Host.
+            if data
+                .hosts
+                .iter()
+                .enumerate()
+                .any(|(other_idx, h)| other_idx != idx && h.alias == alias)
+            {
+                return Err(format!("Host alias `{alias}` already exists in Vault"));
+            }
             let entry = &mut data.hosts[idx];
             entry.alias = alias;
             entry.label = draft.label;
@@ -430,9 +603,7 @@ impl VaultRuntime {
             entry.group_id = draft.group_id;
             entry.tags = draft.tags;
             entry.jump_chain = draft.jump_chain;
-            if draft.identity_file.is_some() {
-                entry.identity_file = draft.identity_file;
-            }
+            entry.identity_file = draft.identity_file;
             if let Some(pw) = draft.password {
                 entry.password = (!pw.is_empty()).then(|| SecretString::new(pw.expose()));
             }
@@ -444,7 +615,7 @@ impl VaultRuntime {
             .hosts
             .iter()
             .map(|h| h.id.0)
-            .filter(|id| *id < (1u64 << 63))
+            .filter(|id| *id < (1u64 << 62))
             .max()
             .unwrap_or(0)
             .saturating_add(1);
@@ -564,21 +735,30 @@ impl VaultRuntime {
         connect.second_factor = second_factor;
         connect.known_hosts_path = known_hosts_path.clone();
 
-        for (idx, hop_spec) in target.jump_chain.iter().enumerate() {
+        for hop_spec in &target.jump_chain {
             let hop = if let Some(hop_merged) = merged_by_alias.get(hop_spec.as_str()) {
                 let (hop_auth, hop_2fa) = resolve_auth_for_host(
                     hop_merged,
                     vault_by_alias.get(hop_merged.alias.as_str()).copied(),
                     &self.config.home_dir,
                 );
+                let hop_user = hop_merged
+                    .user
+                    .clone()
+                    .unwrap_or_else(|| default_user.clone());
+                let hop_label = if !hop_merged.label.is_empty() {
+                    hop_merged.label.clone()
+                } else {
+                    format!("{hop_user}@{}:{}", hop_merged.hostname, hop_merged.port)
+                };
+                self.jump_hop_labels
+                    .lock()
+                    .insert(hop_merged.host_id, hop_label);
                 let mut h = JumpHopConfig::new(
                     hop_merged.host_id,
                     hop_merged.hostname.clone(),
                     hop_merged.port,
-                    hop_merged
-                        .user
-                        .clone()
-                        .unwrap_or_else(|| default_user.clone()),
+                    hop_user,
                     hop_auth,
                 );
                 h.second_factor = hop_2fa;
@@ -586,8 +766,15 @@ impl VaultRuntime {
                 h
             } else {
                 let (hop_user, hop_host, hop_port) = parse_inline_hop(hop_spec, &default_user);
+                let hop_id = synthetic_inline_hop_host_id(&hop_user, &hop_host, hop_port);
+                let hop_label = if hop_port == 22 {
+                    format!("{hop_user}@{hop_host}")
+                } else {
+                    format!("{hop_user}@{hop_host}:{hop_port}")
+                };
+                self.jump_hop_labels.lock().insert(hop_id, hop_label);
                 let mut h = JumpHopConfig::new(
-                    HostId((1u64 << 62) | (idx as u64 + 1)),
+                    hop_id,
                     hop_host,
                     hop_port,
                     hop_user,
@@ -614,6 +801,22 @@ impl VaultRuntime {
         })
     }
 
+    /// Resolves a human-readable host label for `host_id` from merged **Host** summaries or
+    /// previously resolved `ProxyJump` bastion/inline hop entries (used by `AuthDialog`).
+    pub fn resolve_host_label(&self, host_id: HostId) -> Option<String> {
+        if let Some(summary) = self
+            .merged_hosts()
+            .into_iter()
+            .find(|h| h.host_id == host_id)
+        {
+            if !summary.label.is_empty() {
+                return Some(summary.label);
+            }
+            return Some(summary.alias);
+        }
+        self.jump_hop_labels.lock().get(&host_id).cloned()
+    }
+
     pub fn has_active_dek(&self) -> bool {
         self.session
             .as_ref()
@@ -622,6 +825,7 @@ impl VaultRuntime {
 
     pub fn mark_vault_dirty(&mut self) {
         self.vault_dirty = true;
+        self.vault_persist_pending = true;
     }
 
     pub fn mark_vard_ssh_config_dirty(&mut self) {
@@ -642,7 +846,29 @@ impl VaultRuntime {
         }
     }
 
-    /// Non-blocking `Ingest` step: drains background persist outcomes and evaluates auto-lock.
+    /// Snapshots and enqueues encrypted Vault bytes to the background `PersistWorker` BEFORE
+    /// dropping/zeroizing the in-memory DEK so edits within the 500ms debounce window are never lost.
+    fn flush_dirty_vault_before_lock(&mut self, out_events: &mut Vec<AppEvent>) {
+        if self.ephemeral {
+            self.vault_dirty = false;
+            self.vault_persist_pending = false;
+            return;
+        }
+        let needs_flush = self.vault_persist_pending
+            || self
+                .session
+                .as_ref()
+                .is_some_and(VaultSession::is_payload_dirty);
+        if !needs_flush {
+            return;
+        }
+        self.vault_dirty = false;
+        self.vault_persist_pending = false;
+        self.schedule_async_persist(PersistTarget::Vault, out_events);
+    }
+
+    /// Non-blocking `Ingest` step: drains background persist/Vault worker outcomes and evaluates
+    /// auto-lock (flushing any dirty edits before dropping the DEK).
     pub fn ingest(&mut self, now_secs: f64, out_events: &mut Vec<AppEvent>) -> bool {
         let mut changed = false;
 
@@ -666,6 +892,123 @@ impl VaultRuntime {
                     self.last_error = None;
                     out_events.push(AppEvent::VardSshConfigPersisted { include_configured });
                 }
+                PersistOutcome::UnlockCompleted { session, result } => {
+                    self.unlock_in_flight = false;
+                    self.session = Some(*session);
+                    match result {
+                        Ok(mode) => {
+                            self.lock_state = VaultLockState::Unlocked { mode };
+                            self.last_error = None;
+                            out_events.push(AppEvent::VaultUnlocked { mode });
+                        }
+                        Err(reason) => {
+                            self.last_error = Some(reason.clone());
+                            out_events.push(AppEvent::VaultUnlockFailed { reason });
+                        }
+                    }
+                }
+                PersistOutcome::InitArgon2Completed { result } => {
+                    self.unlock_in_flight = false;
+                    match result {
+                        Ok(session) => {
+                            self.session = Some(*session);
+                            self.lock_state = VaultLockState::Unlocked {
+                                mode: VaultUnlockMode::Argon2id,
+                            };
+                            self.last_error = None;
+                            out_events.push(AppEvent::VaultUnlocked {
+                                mode: VaultUnlockMode::Argon2id,
+                            });
+                        }
+                        Err(reason) => {
+                            self.last_error = Some(reason.clone());
+                            out_events.push(AppEvent::VaultUnlockFailed { reason });
+                        }
+                    }
+                }
+                PersistOutcome::SwitchToArgon2Completed { result } => {
+                    self.envelope_switch_in_flight = false;
+                    match result {
+                        Ok(new_envelope) => {
+                            if let Some(session) = self.session.as_mut() {
+                                session.commit_envelope_switch(new_envelope);
+                            }
+                            self.lock_state = VaultLockState::Unlocked {
+                                mode: VaultUnlockMode::Argon2id,
+                            };
+                            self.last_error = None;
+                            if self.vault_persist_pending {
+                                self.vault_dirty = true;
+                            }
+                        }
+                        Err(reason) => {
+                            self.last_error = Some(reason);
+                        }
+                    }
+                }
+                PersistOutcome::SwitchToKeyringCompleted { result } => {
+                    self.envelope_switch_in_flight = false;
+                    match result {
+                        Ok(new_envelope) => {
+                            if let Some(session) = self.session.as_mut() {
+                                session.commit_envelope_switch(new_envelope);
+                            }
+                            self.lock_state = VaultLockState::Unlocked {
+                                mode: VaultUnlockMode::Keyring,
+                            };
+                            self.last_error = None;
+                            if self.vault_persist_pending {
+                                self.vault_dirty = true;
+                            }
+                        }
+                        Err(VaultError::KeyringUnavailable(reason)) => {
+                            self.last_error = Some(reason.clone());
+                            out_events.push(AppEvent::VaultKeyringUnavailable { reason });
+                        }
+                        Err(err) => {
+                            self.last_error = Some(err.to_string());
+                        }
+                    }
+                }
+                PersistOutcome::SshConfigReloaded(imported) => {
+                    let host_count = imported.hosts.len();
+                    self.ssh_import = imported;
+                    out_events.push(AppEvent::SshConfigReloaded { host_count });
+                }
+                PersistOutcome::BackupExported { path } => {
+                    self.last_error = None;
+                    out_events.push(AppEvent::VaultBackupExported { path });
+                }
+                PersistOutcome::BackupImported { result } => match result {
+                    Ok(imported_data) => {
+                        let host_count = imported_data.hosts.len();
+                        match self.current_data_mut() {
+                            Ok(data) => {
+                                let export_enabled =
+                                    imported_data.settings.managed_ssh_config_export_enabled;
+                                *data = imported_data;
+                                self.mark_vault_dirty();
+                                if export_enabled {
+                                    self.mark_vard_ssh_config_dirty();
+                                }
+                                self.last_error = None;
+                                out_events.push(AppEvent::VaultBackupImported { host_count });
+                            }
+                            Err(reason) => {
+                                self.last_error = Some(reason.clone());
+                                out_events.push(AppEvent::VaultBackupFailed { reason });
+                            }
+                        }
+                    }
+                    Err(reason) => {
+                        self.last_error = Some(reason.clone());
+                        out_events.push(AppEvent::VaultBackupFailed { reason });
+                    }
+                },
+                PersistOutcome::BackupFailed { reason } => {
+                    self.last_error = Some(reason.clone());
+                    out_events.push(AppEvent::VaultBackupFailed { reason });
+                }
                 PersistOutcome::Failed { target, reason } => {
                     self.last_error = Some(reason.clone());
                     out_events.push(AppEvent::PersistFailed { target, reason });
@@ -673,12 +1016,18 @@ impl VaultRuntime {
             }
         }
 
-        if let Some(session) = self.session.as_mut()
-            && session.check_auto_lock(now_secs)
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.should_auto_lock(now_secs))
         {
-            self.lock_state = VaultLockState::Locked {
-                mode: map_unlock_mode(session.mode()),
-            };
+            self.flush_dirty_vault_before_lock(out_events);
+            if let Some(session) = self.session.as_mut() {
+                session.lock();
+                self.lock_state = VaultLockState::Locked {
+                    mode: map_unlock_mode(session.mode()),
+                };
+            }
             out_events.push(AppEvent::VaultLocked { auto_locked: true });
             changed = true;
         }
@@ -686,7 +1035,8 @@ impl VaultRuntime {
         changed
     }
 
-    /// Handles Vault lifecycle `AppCommand`s during `React`.
+    /// Handles Vault lifecycle `AppCommand`s during `React` strictly non-blockingly (`try_send`
+    /// onto the background worker thread for all KDF, keyring IPC, and disk I/O operations).
     pub fn handle_command(
         &mut self,
         cmd: AppCommand,
@@ -695,54 +1045,55 @@ impl VaultRuntime {
     ) -> bool {
         match cmd {
             AppCommand::UnlockVaultWithPassword { password } => {
-                let Some(session) = self.session.as_mut() else {
+                if self.unlock_in_flight {
+                    return false;
+                }
+                let Some(session) = self.session.take() else {
                     let reason = "no initialized vault available to unlock".to_owned();
                     self.last_error = Some(reason.clone());
                     out_events.push(AppEvent::VaultUnlockFailed { reason });
                     return true;
                 };
-                match session.unlock_with_password(password.expose(), now_secs) {
-                    Ok(()) => {
-                        let mode = map_unlock_mode(session.mode());
-                        self.lock_state = VaultLockState::Unlocked { mode };
-                        self.last_error = None;
-                        out_events.push(AppEvent::VaultUnlocked { mode });
+                self.unlock_in_flight = true;
+                self.last_error = None;
+                let job = PersistJob::UnlockWithPassword {
+                    session: Box::new(session),
+                    password,
+                    now_secs,
+                };
+                if let Err(err) = self.persist_worker.try_submit_returning(job) {
+                    let (job, reason) = *err;
+                    if let PersistJob::UnlockWithPassword { session, .. } = job {
+                        self.session = Some(*session);
                     }
-                    Err(err) => {
-                        let reason = err.to_string();
-                        self.last_error = Some(reason.clone());
-                        out_events.push(AppEvent::VaultUnlockFailed { reason });
-                    }
+                    self.unlock_in_flight = false;
+                    self.last_error = Some(reason.clone());
+                    out_events.push(AppEvent::VaultUnlockFailed { reason });
                 }
                 true
             }
             AppCommand::InitializeVaultArgon2 { password } => {
-                match VaultSession::init_argon2id(
-                    &self.config.vault_path,
-                    self.config.secret_store.clone(),
-                    password.expose(),
-                    self.config.argon2_params,
+                if self.unlock_in_flight {
+                    return false;
+                }
+                self.unlock_in_flight = true;
+                self.last_error = None;
+                let job = PersistJob::InitializeArgon2 {
+                    vault_path: self.config.vault_path.clone(),
+                    secret_store: Arc::clone(&self.config.secret_store),
+                    password,
+                    params: self.config.argon2_params,
                     now_secs,
-                ) {
-                    Ok(session) => {
-                        self.session = Some(session);
-                        self.lock_state = VaultLockState::Unlocked {
-                            mode: VaultUnlockMode::Argon2id,
-                        };
-                        self.last_error = None;
-                        out_events.push(AppEvent::VaultUnlocked {
-                            mode: VaultUnlockMode::Argon2id,
-                        });
-                    }
-                    Err(err) => {
-                        let reason = err.to_string();
-                        self.last_error = Some(reason.clone());
-                        out_events.push(AppEvent::VaultUnlockFailed { reason });
-                    }
+                };
+                if let Err(reason) = self.persist_worker.try_submit(job) {
+                    self.unlock_in_flight = false;
+                    self.last_error = Some(reason.clone());
+                    out_events.push(AppEvent::VaultUnlockFailed { reason });
                 }
                 true
             }
             AppCommand::LockVault => {
+                self.flush_dirty_vault_before_lock(out_events);
                 if let Some(session) = self.session.as_mut() {
                     session.lock();
                     self.lock_state = VaultLockState::Locked {
@@ -758,51 +1109,127 @@ impl VaultRuntime {
                 true
             }
             AppCommand::SwitchVaultToArgon2 { password } => {
+                if self.envelope_switch_in_flight {
+                    return false;
+                }
                 let Some(session) = self.session.as_mut() else {
                     return false;
                 };
-                match session.switch_to_argon2id(password.expose(), self.config.argon2_params) {
-                    Ok(()) => {
-                        self.lock_state = VaultLockState::Unlocked {
-                            mode: VaultUnlockMode::Argon2id,
-                        };
-                        self.last_error = None;
-                    }
+                let ctx = match session.prepare_envelope_switch() {
+                    Ok(ctx) => ctx,
                     Err(err) => {
                         self.last_error = Some(err.to_string());
+                        return true;
                     }
+                };
+                // Payload was re-encrypted into `ctx` and will be written atomically by the worker.
+                self.vault_dirty = false;
+                self.vault_persist_pending = false;
+                self.envelope_switch_in_flight = true;
+                self.last_error = None;
+                let job = PersistJob::SwitchToArgon2 {
+                    ctx,
+                    password,
+                    params: self.config.argon2_params,
+                };
+                if let Err(reason) = self.persist_worker.try_submit(job) {
+                    self.envelope_switch_in_flight = false;
+                    self.last_error = Some(reason);
                 }
                 true
             }
             AppCommand::SwitchVaultToKeyring => {
+                if self.envelope_switch_in_flight {
+                    return false;
+                }
                 let Some(session) = self.session.as_mut() else {
                     return false;
                 };
-                match session.switch_to_keyring() {
-                    Ok(()) => {
-                        self.lock_state = VaultLockState::Unlocked {
-                            mode: VaultUnlockMode::Keyring,
-                        };
-                        self.last_error = None;
-                    }
-                    Err(VaultError::KeyringUnavailable(reason)) => {
-                        self.last_error = Some(reason.clone());
-                        out_events.push(AppEvent::VaultKeyringUnavailable { reason });
-                    }
+                let ctx = match session.prepare_envelope_switch() {
+                    Ok(ctx) => ctx,
                     Err(err) => {
                         self.last_error = Some(err.to_string());
+                        return true;
                     }
+                };
+                self.vault_dirty = false;
+                self.vault_persist_pending = false;
+                self.envelope_switch_in_flight = true;
+                self.last_error = None;
+                if let Err(reason) = self
+                    .persist_worker
+                    .try_submit(PersistJob::SwitchToKeyring { ctx })
+                {
+                    self.envelope_switch_in_flight = false;
+                    self.last_error = Some(reason);
                 }
                 true
             }
             AppCommand::ReloadSshConfig => {
                 if !self.ephemeral {
-                    self.ssh_import = import_ssh_config_readonly(&self.config.home_dir);
+                    let job = PersistJob::ReloadSshConfig {
+                        home_dir: self.config.home_dir.clone(),
+                    };
+                    if let Err(reason) = self.persist_worker.try_submit(job) {
+                        self.last_error = Some(reason);
+                    }
                 }
                 true
             }
             AppCommand::ExportManagedSshConfig => {
                 self.mark_vard_ssh_config_dirty();
+                true
+            }
+            AppCommand::SetManagedSshConfigExport { enabled } => {
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        data.settings.managed_ssh_config_export_enabled = enabled;
+                        self.mark_vault_dirty();
+                        if enabled {
+                            self.mark_vard_ssh_config_dirty();
+                        }
+                        self.last_error = None;
+                    }
+                    Err(reason) => {
+                        self.last_error = Some(reason);
+                    }
+                }
+                true
+            }
+            AppCommand::ExportEncryptedBackup { path, password } => {
+                let Some(data) = self.current_data().cloned() else {
+                    let reason = "vault must be unlocked to export an encrypted backup".to_owned();
+                    self.last_error = Some(reason.clone());
+                    out_events.push(AppEvent::VaultBackupFailed { reason });
+                    return true;
+                };
+                let job = PersistJob::ExportEncryptedBackup {
+                    path: PathBuf::from(path),
+                    data,
+                    password,
+                    params: self.config.argon2_params,
+                };
+                if let Err(reason) = self.persist_worker.try_submit(job) {
+                    self.last_error = Some(reason.clone());
+                    out_events.push(AppEvent::VaultBackupFailed { reason });
+                }
+                true
+            }
+            AppCommand::ImportEncryptedBackup { path, password } => {
+                if !self.lock_state.is_unlocked() {
+                    let reason = "vault must be unlocked to import an encrypted backup".to_owned();
+                    self.last_error = Some(reason.clone());
+                    out_events.push(AppEvent::VaultBackupFailed { reason });
+                    return true;
+                }
+                let job = PersistJob::ImportEncryptedBackup {
+                    path: PathBuf::from(path),
+                    password,
+                };
+                if let Err(reason) = self.persist_worker.try_submit(job) {
+                    self.last_error = Some(reason.clone());
+                    out_events.push(AppEvent::VaultBackupFailed { reason });
+                }
                 true
             }
             _ => false,
@@ -841,16 +1268,25 @@ impl VaultRuntime {
         match target {
             PersistTarget::Layout => {}
             PersistTarget::Vault => {
+                if self.envelope_switch_in_flight {
+                    // Defer regular Vault persistence until the in-flight envelope switch commits
+                    // the new envelope so we never overwrite disk with the previous envelope.
+                    self.vault_dirty = true;
+                    self.vault_persist_pending = true;
+                    return;
+                }
                 let Some(session) = self.session.as_mut() else {
                     return;
                 };
                 match session.snapshot_encrypted_bytes() {
                     Ok(bytes) => {
+                        self.vault_persist_pending = false;
                         let path = session.path().to_path_buf();
                         if let Err(reason) = self
                             .persist_worker
                             .try_submit(PersistJob::WriteVault { path, bytes })
                         {
+                            self.vault_persist_pending = true;
                             self.last_error = Some(reason.clone());
                             out_events.push(AppEvent::PersistFailed { target, reason });
                         }
@@ -977,4 +1413,53 @@ fn parse_inline_hop(spec: &str, default_user: &str) -> (String, String, u16) {
         (host_port.to_owned(), 22)
     };
     (user, host, port)
+}
+
+/// Deterministic FNV-1a 64-bit synthetic `HostId` for inline `ProxyJump` hops (`user@host:port`).
+///
+/// Uses bit 62 (`1u64 << 62`) with bit 63 clear so inline hops never collide with sequential
+/// Vault `HostId`s (`< 2^62`) or read-only `~/.ssh/config` `HostId`s (`1u64 << 63`).
+fn synthetic_inline_hop_host_id(user: &str, host: &str, port: u16) -> HostId {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    for chunk in [
+        user.as_bytes(),
+        b"\0",
+        host.as_bytes(),
+        b"\0",
+        &port.to_be_bytes(),
+    ] {
+        for &byte in chunk {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+    }
+    let masked = (hash & ((1u64 << 62) - 1)) | (1u64 << 62);
+    HostId(masked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn persist_worker_drop_never_deadlocks_even_when_bounded_queue_is_full() {
+        let worker = PersistWorker::spawn(Arc::new(Mutex::new(None)));
+        // Fill the bounded queue completely with no-op layout writes into an invalid/temp path.
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        for i in 0..(PERSIST_QUEUE_CAPACITY * 2) {
+            let _ = worker.try_submit(PersistJob::WriteLayout {
+                path: dir.path().join(format!("l-{i}.json")),
+                bytes: b"{}".to_vec(),
+            });
+        }
+        // Dropping while saturated must complete promptly (no deadlock on Shutdown send).
+        let start = std::time::Instant::now();
+        drop(worker);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(3),
+            "PersistWorker::drop must never deadlock when queue is saturated"
+        );
+    }
 }

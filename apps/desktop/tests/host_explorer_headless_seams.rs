@@ -1,16 +1,23 @@
 use std::fs;
 use std::sync::Arc;
 
-use app_kernel::{Environment, GroupId, HostId};
+use app_kernel::{ChallengeId, Environment, GroupId, HostId};
 use feature_host_explorer::{
-    HOST_EDITOR_PANEL_KEY, HOST_SIDEBAR_NEW_HOST_BTN_KEY, HOST_SIDEBAR_ROOT_KEY,
-    QUICK_CONNECT_LIST_KEY, QUICK_CONNECT_PANEL_KEY, QUICK_CONNECT_PILL_JUMP_KEY,
-    QUICK_CONNECT_PILL_PROD_KEY, QUICK_CONNECT_QUERY_KEY,
+    HOST_EDITOR_EXPORT_TOGGLE_KEY, HOST_EDITOR_GROUP_ROW_KEY, HOST_EDITOR_PANEL_KEY,
+    HOST_GROUP_EDITOR_PANEL_KEY, HOST_SIDEBAR_NEW_GROUP_BTN_KEY, HOST_SIDEBAR_NEW_HOST_BTN_KEY,
+    HOST_SIDEBAR_ROOT_KEY, QUICK_CONNECT_LIST_KEY, QUICK_CONNECT_PANEL_KEY,
+    QUICK_CONNECT_PILL_JUMP_KEY, QUICK_CONNECT_PILL_PROD_KEY, QUICK_CONNECT_QUERY_KEY,
+    host_group_delete_btn_key,
 };
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
+use ssh_core::{AuthChallenge, AuthChallengeKind};
 use tempfile::TempDir;
+use tokio::sync::oneshot;
 use vard_desktop::vault_runtime::VaultBootstrapConfig;
-use vard_desktop::{DesktopApp, on_key, view};
+use vard_desktop::{
+    DesktopApp, VARD_CONF_EXPORT_TOGGLE_KEY, VARD_CONF_INCLUDE_BANNER_KEY, VAULT_LOCK_BUTTON_KEY,
+    on_key, view,
+};
 use vault_core::{Argon2Params, HostGroup, InMemorySecretStore, VaultHostEntry, VaultSession};
 
 fn assert_within_window(rt: &Runtime<DesktopApp>, key: &str, win_w: f32, win_h: f32) -> [f32; 4] {
@@ -39,6 +46,12 @@ fn click_key(rt: &mut Runtime<DesktopApp>, key: &str, t: &mut f64) {
     rt.pointer_up(x, y);
     *t += 1.0 / 60.0;
     rt.frame(*t);
+    // Run the subsequent frame tick so Phase 2 (`Derive`) projects mutations made during Phase 3 (`React`).
+    if rt.state.app_state.needs_derive() {
+        *t += 1.0 / 60.0;
+        rt.state.step_tick_for_test(*t);
+        rt.frame(*t);
+    }
 }
 
 #[test]
@@ -147,6 +160,7 @@ fn headless_sidebar_virtual_rows_and_cmdk_popup_list_render_within_bounds_withou
         },
     });
     t += 1.0 / 60.0;
+    rt.state.step_tick_for_test(t);
     rt.frame(t);
 
     assert!(rt.state.app_state.host_explorer.is_quick_connect_open());
@@ -188,8 +202,76 @@ fn headless_sidebar_virtual_rows_and_cmdk_popup_list_render_within_bounds_withou
     assert!(!rt.state.app_state.host_explorer.is_quick_connect_open());
     assert!(rt.presented(QUICK_CONNECT_PANEL_KEY).is_none());
 
-    // 5. Click `+ Host` -> opens Host Editor modal strictly within window bounds.
+    // 5. Click `+ Host` -> opens Host Editor modal strictly within window bounds, including
+    //    IdentityFile, Group chips, and Export to vard.conf toggle.
     click_key(&mut rt, HOST_SIDEBAR_NEW_HOST_BTN_KEY, &mut t);
     assert!(rt.state.app_state.host_explorer.is_editor_open());
     assert_within_window(&rt, HOST_EDITOR_PANEL_KEY, win_w, win_h);
+    assert_within_window(&rt, "host-editor-field-IdentityFile", win_w, win_h);
+    assert_within_window(&rt, HOST_EDITOR_GROUP_ROW_KEY, win_w, win_h);
+    assert_within_window(&rt, HOST_EDITOR_EXPORT_TOGGLE_KEY, win_w, win_h);
+
+    // Close Host Editor via Escape.
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::NONE,
+    });
+    t += 1.0 / 60.0;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+    assert!(!rt.state.app_state.host_explorer.is_editor_open());
+
+    // 6. Click `+ Grp` -> opens Group Editor modal strictly within bounds and creates a group;
+    //    verify group delete button renders on group rows.
+    assert_within_window(&rt, &host_group_delete_btn_key(GroupId(1)), win_w, win_h);
+    click_key(&mut rt, HOST_SIDEBAR_NEW_GROUP_BTN_KEY, &mut t);
+    assert!(rt.state.app_state.host_explorer.is_group_editor_open());
+    assert_within_window(&rt, HOST_GROUP_EDITOR_PANEL_KEY, win_w, win_h);
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::NONE,
+    });
+    t += 1.0 / 60.0;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+
+    // 7. AuthDialog resolves host label from `challenge.host_id` (NOT focused Pane's `local-dev`)!
+    let (tx_reply, _rx_reply) = oneshot::channel();
+    rt.state.app_state.auth_dialog.enqueue(AuthChallenge {
+        id: ChallengeId(99),
+        host_id: HostId(2),
+        kind: AuthChallengeKind::HostKeyTofu {
+            fingerprint: "SHA256:test-bastion-fp".to_owned(),
+        },
+        reply: tx_reply,
+    });
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    let tree_text = format!("{:?}", rt.elements());
+    assert!(
+        tree_text.contains("Prod API 02"),
+        "AuthDialog must resolve host label from challenge.host_id (Prod API 02), not focused Pane"
+    );
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::NONE,
+    });
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    rt.settle_all();
+    t += 1.0 / 60.0;
+    rt.frame(t);
+
+    // 8. Click `vard.conf` opt-in toggle -> enables export and renders `Include config.d/vard.conf`
+    //    guidance banner within bounds without modifying `~/.ssh/config`!
+    assert_within_window(&rt, VARD_CONF_EXPORT_TOGGLE_KEY, win_w, win_h);
+    click_key(&mut rt, VARD_CONF_EXPORT_TOGGLE_KEY, &mut t);
+    assert!(rt.state.app_state.vault_status.managed_export_enabled);
+    assert_within_window(&rt, VARD_CONF_INCLUDE_BANNER_KEY, win_w, win_h);
+
+    // 9. Click `Lock` button -> locks Vault and shows vault-lock-screen cleanly within bounds.
+    assert_within_window(&rt, VAULT_LOCK_BUTTON_KEY, win_w, win_h);
+    click_key(&mut rt, VAULT_LOCK_BUTTON_KEY, &mut t);
+    assert!(!rt.state.app_state.vault_status.lock_state.is_unlocked());
+    assert_within_window(&rt, "vault-lock-screen", win_w, win_h);
 }

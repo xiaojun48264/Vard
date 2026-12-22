@@ -13,7 +13,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use app_kernel::{ChallengeId, HostId};
+use app_kernel::{ChallengeId, HostId, PaneId};
 use bytes::Bytes;
 use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
 use russh::keys::agent::client::AgentClient;
@@ -22,6 +22,7 @@ use russh::{ChannelMsg, Disconnect, Sig};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use vt_core::{PTY_OUTPUT_CHANNEL_CAPACITY, PTY_OUTPUT_CHUNK_MAX_BYTES, PtyOutbound, PtySignal};
+use zeroize::Zeroizing;
 
 use crate::error::SshError;
 use crate::fido2::{Fido2AuthConfig, authenticate_fido2};
@@ -256,6 +257,16 @@ impl SshConnectConfig {
             jump_chain: self.jump_chain.iter().map(|hop| hop.host_id).collect(),
         }
     }
+
+    /// Returns the ordered effective `(host_id, user, host, port)` endpoints of every intermediate
+    /// bastion in `jump_chain` so `SessionPool` never reuses a stale tunneled session if a Vault
+    /// bastion's endpoint changes while keeping the same `HostId`.
+    pub fn jump_endpoints(&self) -> Vec<(HostId, String, String, u16)> {
+        self.jump_chain
+            .iter()
+            .map(|hop| (hop.host_id, hop.user.clone(), hop.host.clone(), hop.port))
+            .collect()
+    }
 }
 
 /// Non-blocking lifecycle events emitted from the Tokio SSH task to UI `Ingest`.
@@ -269,8 +280,13 @@ pub enum SshEvent {
         host_id: HostId,
         message: String,
     },
+    ChannelOpened {
+        host_id: HostId,
+        pane_id: Option<PaneId>,
+    },
     ChannelClosed {
         host_id: HostId,
+        pane_id: Option<PaneId>,
         exit_status: Option<u32>,
     },
 }
@@ -410,8 +426,20 @@ pub(crate) fn validate_jump_chain(
     Ok(())
 }
 
+/// Notification context passed to `run_pty_channel_io` to emit `SshEvent::ChannelOpened`
+/// once `request_pty` and `request_shell` succeed.
+pub(crate) struct ChannelOpenedNotifier<'a> {
+    pub(crate) tx_events: &'a mpsc::Sender<SshEvent>,
+    pub(crate) wake: &'a Arc<dyn Fn() + Send + Sync>,
+    pub(crate) host_id: HostId,
+    pub(crate) pane_id: Option<PaneId>,
+}
+
 /// Opens a PTY + shell on `channel` and runs the bounded `64 x 16 KiB` reader + abort-on-drop
 /// writer loop until the channel closes or the local VT receiver is dropped.
+///
+/// If `on_opened` is provided, it is emitted as `SshEvent::ChannelOpened` immediately after
+/// `request_pty` and `request_shell` succeed.
 ///
 /// Never disconnects the underlying `Transport Session`, so callers can safely multiplex multiple
 /// PTY **Channels** over one pooled `russh::client::Handle`.
@@ -420,6 +448,7 @@ pub(crate) async fn run_pty_channel_io(
     pty: &PtyChannelConfig,
     tx_pty_output: mpsc::Sender<Bytes>,
     mut rx_pty_input: mpsc::Receiver<PtyOutbound>,
+    on_opened: Option<ChannelOpenedNotifier<'_>>,
 ) -> Result<Option<u32>, SshError> {
     let (mut read_half, write_half) = channel.split();
 
@@ -435,6 +464,18 @@ pub(crate) async fn run_pty_channel_io(
         )
         .await?;
     write_half.request_shell(true).await?;
+
+    if let Some(notifier) = on_opened {
+        emit_event(
+            notifier.tx_events,
+            notifier.wake,
+            SshEvent::ChannelOpened {
+                host_id: notifier.host_id,
+                pane_id: notifier.pane_id,
+            },
+        )
+        .await;
+    }
 
     let writer_guard = AbortOnDrop(tokio::spawn(async move {
         while let Some(outbound) = rx_pty_input.recv().await {
@@ -781,7 +822,7 @@ async fn run_ssh_session_inner(
     .await;
 
     let pty = PtyChannelConfig::from_connect_config(config);
-    let exit_status = run_pty_channel_io(channel, &pty, tx_pty_output, rx_pty_input).await?;
+    let exit_status = run_pty_channel_io(channel, &pty, tx_pty_output, rx_pty_input, None).await?;
 
     let _ = handle
         .disconnect(Disconnect::ByApplication, "session ended", "en")
@@ -793,6 +834,7 @@ async fn run_ssh_session_inner(
         wake,
         SshEvent::ChannelClosed {
             host_id: config.host_id,
+            pane_id: None,
             exit_status,
         },
     )
@@ -859,9 +901,11 @@ pub(crate) async fn authenticate_credentials(
         }
         SshAuthMethod::PrivateKeyFile { path, passphrase } => {
             let path_clone = path.clone();
-            let pem = tokio::task::spawn_blocking(move || std::fs::read_to_string(&path_clone))
-                .await
-                .map_err(|e| SshError::Io(std::io::Error::other(e.to_string())))??;
+            let pem = Zeroizing::new(
+                tokio::task::spawn_blocking(move || std::fs::read_to_string(&path_clone))
+                    .await
+                    .map_err(|e| SshError::Io(std::io::Error::other(e.to_string())))??,
+            );
             let key_label = path
                 .file_name()
                 .and_then(|n| n.to_str())

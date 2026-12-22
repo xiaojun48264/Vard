@@ -637,3 +637,31 @@ fn layout_dirty_debounces_500ms_persists_atomically_off_ui_thread_and_restores_o
         "restored background Tab 2 pane must start hidden"
     );
 }
+
+#[test]
+fn focus_pane_within_same_tab_marks_layout_dirty() {
+    let mut host = FakeWorkspaceHost::new(PaneId(1));
+    let mut state = AppState::from_layout(&host.workspace_layout());
+
+    state.push_input(TickInput::Command(AppCommand::SplitPane {
+        pane_id: PaneId(1),
+        axis: SplitAxis::Horizontal,
+    }));
+    run_tick(&mut state, &mut host, &frame(0.1));
+    let pane2 = state.focused_pane_id().expect("pane 2 focused");
+    assert_ne!(pane2, PaneId(1));
+
+    // Clear layout_dirty by letting Persist flush.
+    run_tick(&mut state, &mut host, &frame(0.7));
+    let persists_before = host.layout_persist_count;
+
+    // Switching focus back to Pane 1 within the SAME Tab must mark layout_dirty and persist!
+    state.push_input(TickInput::Command(AppCommand::FocusPane(PaneId(1))));
+    run_tick(&mut state, &mut host, &frame(0.8));
+    run_tick(&mut state, &mut host, &frame(1.4));
+    assert_eq!(
+        host.layout_persist_count,
+        persists_before + 1,
+        "FocusPane within the same Tab must mark layout_dirty for debounced persistence"
+    );
+}

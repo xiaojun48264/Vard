@@ -3,7 +3,8 @@ use std::sync::Arc;
 use app_kernel::{Environment, HostId};
 use tempfile::TempDir;
 use vault_core::{
-    Argon2Params, GroupId, HostGroup, InMemorySecretStore, SecretString, SnippetId, SnippetRecord,
+    Argon2Params, DEFAULT_KEYRING_ACCOUNT, DEFAULT_KEYRING_SERVICE, GroupId, HostGroup,
+    InMemorySecretStore, SecretStore, SecretStoreError, SecretString, SnippetId, SnippetRecord,
     TunnelId, TunnelKind, TunnelRecord, UnlockMode, VaultError, VaultHostEntry, VaultSession,
 };
 
@@ -382,5 +383,116 @@ fn encrypted_backup_export_and_import_round_trip_without_keyring() {
             .as_ref()
             .map(SecretString::expose),
         Some("super-secret-prod-password")
+    );
+}
+
+#[test]
+fn switch_to_keyring_rolls_back_previous_keyring_secret_and_envelope_when_disk_write_fails() {
+    let dir = TempDir::new().expect("tempdir");
+    let vault_path = dir.path().join("vault.vard");
+    let store = Arc::new(InMemorySecretStore::new());
+
+    let mut session = VaultSession::init_argon2id(
+        &vault_path,
+        store.clone(),
+        "master-pw-rollback",
+        Argon2Params::fast_for_tests(),
+        0.0,
+    )
+    .expect("init argon2id");
+    session.data_mut().unwrap().hosts.push(sample_host());
+    session.save().expect("save");
+
+    // Force atomic_write_private(&vault_path) to fail by replacing the file with a non-empty directory.
+    std::fs::remove_file(&vault_path).expect("remove vault file");
+    std::fs::create_dir(&vault_path).expect("create blocking dir");
+    std::fs::write(vault_path.join("blocker"), b"block").expect("write blocker");
+
+    // Case A: no prior keyring secret -> failed switch must NOT leave an orphaned secret behind.
+    let err = session
+        .switch_to_keyring()
+        .expect_err("disk write failure must fail switch_to_keyring");
+    assert!(matches!(err, VaultError::Io(_)));
+    assert_eq!(
+        session.mode(),
+        UnlockMode::Argon2id,
+        "envelope mode must roll back on disk write failure"
+    );
+    assert!(
+        matches!(
+            store.get_secret(DEFAULT_KEYRING_SERVICE, DEFAULT_KEYRING_ACCOUNT),
+            Err(SecretStoreError::NotFound { .. })
+        ),
+        "failed switch_to_keyring must delete newly written secret when none existed before"
+    );
+
+    // Case B: pre-existing keyring secret -> failed switch must restore the exact previous secret.
+    let prior_secret = [0x5Au8; 32];
+    store
+        .set_secret(
+            DEFAULT_KEYRING_SERVICE,
+            DEFAULT_KEYRING_ACCOUNT,
+            &prior_secret,
+        )
+        .expect("seed prior secret");
+    let err = session
+        .switch_to_keyring()
+        .expect_err("disk write failure must fail switch_to_keyring");
+    assert!(matches!(err, VaultError::Io(_)));
+    assert_eq!(session.mode(), UnlockMode::Argon2id);
+    let restored_secret = store
+        .get_secret(DEFAULT_KEYRING_SERVICE, DEFAULT_KEYRING_ACCOUNT)
+        .expect("previous keyring secret must be restored after failed disk write");
+    assert_eq!(restored_secret.as_slice(), &prior_secret);
+}
+
+#[test]
+fn switch_envelope_flushes_unsaved_in_memory_edits_so_disk_never_has_stale_ciphertext() {
+    let dir = TempDir::new().expect("tempdir");
+    let vault_path = dir.path().join("vault.vard");
+    let store = Arc::new(InMemorySecretStore::new());
+
+    let mut session =
+        VaultSession::init_default(&vault_path, store.clone(), 0.0).expect("init keyring");
+
+    // Mutate in-memory VaultData WITHOUT calling `save()`, then switch to Argon2id.
+    session.data_mut().unwrap().hosts.push(sample_host());
+    session
+        .switch_to_argon2id("flush-on-switch-pw", Argon2Params::fast_for_tests())
+        .expect("switch to argon2id");
+    drop(session);
+
+    let mut reopened = VaultSession::open(&vault_path, store.clone(), 1.0).expect("open argon2id");
+    reopened
+        .unlock_with_password("flush-on-switch-pw", 2.0)
+        .expect("unlock");
+    assert_eq!(
+        reopened.data().unwrap().hosts.len(),
+        1,
+        "switch_to_argon2id must persist dirty in-memory edits instead of writing stale ciphertext"
+    );
+    assert_eq!(reopened.data().unwrap().hosts[0].alias, "prod-web-01");
+
+    // Now mutate again WITHOUT calling `save()`, then switch back to Keyring.
+    let mut second = sample_host();
+    second.id = HostId(2);
+    second.alias = "prod-db-02".to_owned();
+    reopened.data_mut().unwrap().hosts.push(second);
+    reopened.switch_to_keyring().expect("switch to keyring");
+    drop(reopened);
+
+    let reopened_kr = VaultSession::open(&vault_path, store, 3.0).expect("open keyring");
+    assert_eq!(
+        reopened_kr.data().unwrap().hosts.len(),
+        2,
+        "switch_to_keyring must persist dirty in-memory edits instead of writing stale ciphertext"
+    );
+    assert!(
+        reopened_kr
+            .data()
+            .unwrap()
+            .hosts
+            .iter()
+            .any(|h| h.alias == "prod-db-02")
     );
 }

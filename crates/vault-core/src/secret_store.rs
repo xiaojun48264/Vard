@@ -22,7 +22,11 @@ pub enum SecretStoreError {
 
 /// Thin adapter seam over OS credential storage (production: `keyring`; tests: `InMemorySecretStore`).
 pub trait SecretStore: Send + Sync {
-    fn get_secret(&self, service: &str, account: &str) -> Result<Vec<u8>, SecretStoreError>;
+    fn get_secret(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<Zeroizing<Vec<u8>>, SecretStoreError>;
     fn set_secret(
         &self,
         service: &str,
@@ -56,7 +60,11 @@ impl OsKeyringSecretStore {
 }
 
 impl SecretStore for OsKeyringSecretStore {
-    fn get_secret(&self, service: &str, account: &str) -> Result<Vec<u8>, SecretStoreError> {
+    fn get_secret(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<Zeroizing<Vec<u8>>, SecretStoreError> {
         let entry = keyring::Entry::new(service, account)
             .map_err(|e| Self::map_err(e, service, account))?;
         let encoded = Zeroizing::new(
@@ -66,6 +74,7 @@ impl SecretStore for OsKeyringSecretStore {
         );
         BASE64
             .decode(encoded.as_bytes())
+            .map(Zeroizing::new)
             .map_err(|e| SecretStoreError::Backend(format!("corrupt keyring payload: {e}")))
     }
 
@@ -144,12 +153,16 @@ impl InMemorySecretStore {
 }
 
 impl SecretStore for InMemorySecretStore {
-    fn get_secret(&self, service: &str, account: &str) -> Result<Vec<u8>, SecretStoreError> {
+    fn get_secret(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<Zeroizing<Vec<u8>>, SecretStoreError> {
         self.check_available()?;
         let guard = self.entries.lock();
         guard
             .get(&(service.to_owned(), account.to_owned()))
-            .map(|v| (**v).clone())
+            .cloned()
             .ok_or_else(|| SecretStoreError::NotFound {
                 service: service.to_owned(),
                 account: account.to_owned(),

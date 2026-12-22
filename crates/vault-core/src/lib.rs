@@ -29,4 +29,7 @@ pub use ssh_config::{
     check_ssh_config_includes_vard, export_managed_ssh_config_atomic, import_ssh_config_readonly,
     merge_vault_and_ssh_hosts, render_managed_ssh_config,
 };
-pub use vault::{DEFAULT_KEYRING_ACCOUNT, DEFAULT_KEYRING_SERVICE, VaultError, VaultSession};
+pub use vault::{
+    DEFAULT_KEYRING_ACCOUNT, DEFAULT_KEYRING_SERVICE, EnvelopeSwitchContext, VaultError,
+    VaultSession,
+};

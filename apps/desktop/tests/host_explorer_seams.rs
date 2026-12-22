@@ -243,6 +243,8 @@ fn cmdk_connecting_same_host_twice_opens_two_workspace_panes_with_single_ssh_aut
             mods: TerminalModifiers::NONE,
         });
     }
+    now += 0.05;
+    run_tick(&mut state, &mut host, &frame(now));
     state.push_input(TickInput::Key {
         key: TerminalKey::Enter,
         mods: TerminalModifiers::NONE,
@@ -303,6 +305,8 @@ fn cmdk_connecting_same_host_twice_opens_two_workspace_panes_with_single_ssh_aut
             mods: TerminalModifiers::NONE,
         });
     }
+    now += 0.05;
+    run_tick(&mut state, &mut host, &frame(now));
     state.push_input(TickInput::Key {
         key: TerminalKey::Enter,
         mods: TerminalModifiers::NONE,
@@ -343,6 +347,24 @@ fn cmdk_connecting_same_host_twice_opens_two_workspace_panes_with_single_ssh_aut
     assert!(
         second_pane_ready,
         "second Cmd/Ctrl+K pane must receive CH2 banner"
+    );
+
+    // Spec #2(c): BOTH Panes on the reused pooled Transport Session must be marked `connected = true`
+    // and transition their title out of `"connecting..."`.
+    let first_summary = host.pane_summary(first_ssh_pane).expect("first summary");
+    let second_summary = host.pane_summary(second_ssh_pane).expect("second summary");
+    assert!(
+        first_summary.connected,
+        "first pooled pane must be connected"
+    );
+    assert_ne!(first_summary.title, "connecting...");
+    assert!(
+        second_summary.connected,
+        "second pooled pane reusing an active Transport Session must immediately transition to connected = true"
+    );
+    assert_ne!(
+        second_summary.title, "connecting...",
+        "second pooled pane must transition title out of connecting..."
     );
 
     // Verify workspace has 2 new SSH Panes (plus initial loopback pane = 3 total in active Tab),
@@ -436,4 +458,122 @@ fn cmdk_connecting_same_host_twice_opens_two_workspace_panes_with_single_ssh_aut
     drop(host);
     server_task.abort();
     server_rt.shutdown_background();
+}
+
+#[test]
+fn inline_proxyjump_hops_use_deterministic_endpoint_host_ids_and_upsert_rejects_duplicate_alias_rename()
+ {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    fs::create_dir_all(home_dir.join(".ssh")).expect("create .ssh");
+    let vault_cfg = VaultBootstrapConfig {
+        vault_path: tmp.path().join("vault.vard"),
+        home_dir,
+        secret_store: Arc::new(InMemorySecretStore::new()),
+        argon2_params: Argon2Params::fast_for_tests(),
+    };
+
+    let mut host = DesktopHost::new_with_vault(PaneId(1), "local-dev", Environment::Dev, vault_cfg);
+
+    // 1. Two hosts with different inline hops at the same position (idx 0) MUST produce distinct
+    //    hop HostIds and distinct TransportKeys.
+    let id_a = host
+        .upsert_host(HostDraft {
+            host_id: None,
+            alias: "app-via-a".to_owned(),
+            label: None,
+            hostname: "10.0.1.10".to_owned(),
+            port: Some(22),
+            user: Some("ops".to_owned()),
+            environment: Environment::Prod,
+            group_id: None,
+            tags: Vec::new(),
+            jump_chain: Some(vec!["jump@bastion-a.internal:2222".to_owned()]),
+            identity_file: None,
+            password: None,
+            export_to_ssh_config: true,
+        })
+        .expect("create app-via-a");
+
+    let launch_a = host.resolve_host_launch_for_test(id_a).expect("launch a");
+    let hop_a_id = launch_a.connect.jump_chain[0].host_id;
+
+    // Change inline hop to bastion-b on the same host -> distinct hop HostId & TransportKey!
+    host.upsert_host(HostDraft {
+        host_id: Some(id_a),
+        alias: "app-via-a".to_owned(),
+        label: None,
+        hostname: "10.0.1.10".to_owned(),
+        port: Some(22),
+        user: Some("ops".to_owned()),
+        environment: Environment::Prod,
+        group_id: None,
+        tags: Vec::new(),
+        jump_chain: Some(vec!["jump@bastion-b.internal:2222".to_owned()]),
+        identity_file: None,
+        password: None,
+        export_to_ssh_config: true,
+    })
+    .expect("update jump hop");
+
+    let launch_b = host.resolve_host_launch_for_test(id_a).expect("launch b");
+    let hop_b_id = launch_b.connect.jump_chain[0].host_id;
+    assert_ne!(
+        hop_a_id, hop_b_id,
+        "distinct inline ProxyJump hops must produce distinct synthetic HostIds"
+    );
+    assert_ne!(
+        launch_a.connect.transport_key(),
+        launch_b.connect.transport_key(),
+        "changing inline ProxyJump hop must differentiate TransportKey"
+    );
+
+    // 2. Duplicate inline hops (`bastion-dup, bastion-dup`) produce identical HostId -> rejected by SessionPool!
+    let id_dup = host
+        .upsert_host(HostDraft {
+            host_id: None,
+            alias: "app-dup-hop".to_owned(),
+            label: None,
+            hostname: "10.0.1.20".to_owned(),
+            port: Some(22),
+            user: Some("ops".to_owned()),
+            environment: Environment::Dev,
+            group_id: None,
+            tags: Vec::new(),
+            jump_chain: Some(vec![
+                "jump@bastion-dup:22".to_owned(),
+                "jump@bastion-dup:22".to_owned(),
+            ]),
+            identity_file: None,
+            password: None,
+            export_to_ssh_config: true,
+        })
+        .expect("create dup hop host");
+    let launch_dup = host
+        .resolve_host_launch_for_test(id_dup)
+        .expect("launch dup");
+    assert_eq!(
+        launch_dup.connect.jump_chain[0].host_id, launch_dup.connect.jump_chain[1].host_id,
+        "identical inline hops must hash to identical HostId so cycle/duplicate validation catches them"
+    );
+
+    // 3. Renaming `app-dup-hop` to existing alias `app-via-a` must be rejected!
+    let dup_err = host
+        .upsert_host(HostDraft {
+            host_id: Some(id_dup),
+            alias: "app-via-a".to_owned(),
+            label: None,
+            hostname: "10.0.1.20".to_owned(),
+            port: Some(22),
+            user: Some("ops".to_owned()),
+            environment: Environment::Dev,
+            group_id: None,
+            tags: Vec::new(),
+            jump_chain: None,
+            identity_file: None,
+            password: None,
+            export_to_ssh_config: true,
+        })
+        .expect_err("renaming to an existing Vault alias must be rejected");
+    assert!(dup_err.contains("already exists"));
 }

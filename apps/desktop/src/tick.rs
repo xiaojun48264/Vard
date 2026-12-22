@@ -259,6 +259,8 @@ pub struct AppState {
     pub auth_dialog: AuthDialogState,
     pub transport_state: TransportSessionState,
     pub last_transport_error: Option<String>,
+    pub host_transport_states: BTreeMap<HostId, TransportSessionState>,
+    pub host_transport_errors: BTreeMap<HostId, String>,
     pub vault_status: VaultStatusProjection,
     pub vault_password_input: RedactedString,
     active_tab_id: TabId,
@@ -300,6 +302,8 @@ impl AppState {
             auth_dialog: AuthDialogState::default(),
             transport_state: TransportSessionState::Disconnected,
             last_transport_error: None,
+            host_transport_states: BTreeMap::new(),
+            host_transport_errors: BTreeMap::new(),
             vault_status: VaultStatusProjection {
                 lock_state: VaultLockState::Unlocked {
                     mode: VaultUnlockMode::Keyring,
@@ -364,6 +368,11 @@ impl AppState {
         self.last_key_handled
     }
 
+    /// Whether Phase 2 (`Derive`) has pending UI projection updates invalidated by Phase 3 (`React`).
+    pub fn needs_derive(&self) -> bool {
+        self.host_explorer.needs_derive()
+    }
+
     /// Total backpressure drop counter aggregated across all live **Pane**s.
     pub fn total_backpressure_drops(&self) -> u64 {
         self.terminals
@@ -412,33 +421,72 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
             SshEvent::StateChanged {
                 host_id,
                 state: next_state,
-                ..
             } => {
-                state.transport_state = next_state;
+                state.host_transport_states.insert(host_id, next_state);
                 host.set_host_connected(
                     host_id,
                     ssh_target_pane,
                     next_state == TransportSessionState::Connected,
                 );
                 if next_state == TransportSessionState::Connected {
-                    state.last_transport_error = None;
+                    state.host_transport_errors.remove(&host_id);
                 }
             }
-            SshEvent::Error { message, .. } => {
-                state.last_transport_error = Some(message);
+            SshEvent::Error { host_id, message } => {
+                state.host_transport_errors.insert(host_id, message);
             }
-            SshEvent::ChannelClosed { host_id, .. } => {
-                host.set_host_connected(host_id, ssh_target_pane, false);
+            SshEvent::ChannelOpened { host_id, pane_id } => {
+                state
+                    .host_transport_states
+                    .insert(host_id, TransportSessionState::Connected);
+                state.host_transport_errors.remove(&host_id);
+                if let Some(pid) = pane_id {
+                    host.set_pane_connected(pid, true);
+                } else {
+                    host.set_host_connected(host_id, ssh_target_pane, true);
+                }
+            }
+            SshEvent::ChannelClosed {
+                host_id, pane_id, ..
+            } => {
+                if let Some(pid) = pane_id {
+                    host.set_pane_connected(pid, false);
+                } else {
+                    host.set_host_connected(host_id, ssh_target_pane, false);
+                }
             }
         }
     }
+    changed |= sync_focused_transport_status(state, host);
 
     changed |= host.ingest_vault(frame.now_secs);
     let latest_vault = host.vault_status();
     if state.vault_status != latest_vault {
+        if !latest_vault.lock_state.is_unlocked() {
+            state.vault_dirty_since = None;
+        }
         state.vault_status = latest_vault;
         changed = true;
     }
+    changed
+}
+
+fn sync_focused_transport_status(state: &mut AppState, host: &dyn TickHost) -> bool {
+    let Some(focused_pane) = state.focused_pane_id.or_else(|| host.focused_pane()) else {
+        return false;
+    };
+    let Some(summary) = host.pane_summary(focused_pane) else {
+        return false;
+    };
+    let next_state = match state.host_transport_states.get(&summary.host_id).copied() {
+        Some(st) => st,
+        None if summary.connected => TransportSessionState::Connected,
+        None => state.transport_state,
+    };
+    let next_err = state.host_transport_errors.get(&summary.host_id).cloned();
+    let changed = state.transport_state != next_state || state.last_transport_error != next_err;
+    state.transport_state = next_state;
+    state.last_transport_error = next_err;
     changed
 }
 
@@ -470,6 +518,7 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         changed = true;
     }
 
+    changed |= sync_focused_transport_status(state, host);
     changed |= state.host_explorer.derive(host);
 
     changed
@@ -494,11 +543,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     state.auth_dialog.handle_key(&key, mods)
                 } else if state.host_explorer.is_modal_open() {
                     host.record_vault_activity(frame.now_secs);
-                    let h = state.host_explorer.react_key(&key, mods, host);
-                    if h {
-                        state.host_explorer.derive(host);
-                    }
-                    h
+                    state.host_explorer.react_key(&key, mods, host)
                 } else {
                     host.record_vault_activity(frame.now_secs);
                     if let Some(surface) = state.focused_terminal_mut() {
@@ -565,7 +610,6 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.host_explorer.is_modal_open() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.host_explorer.react_paste(&text, host);
-                    state.host_explorer.derive(host);
                 } else if let Some(surface) = state.focused_terminal_mut() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= surface.react_paste(&text, host);
@@ -589,7 +633,6 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.host_explorer.is_modal_open() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.host_explorer.react_ime_commit(&text, host);
-                    state.host_explorer.derive(host);
                 } else if let Some(surface) = state.focused_terminal_mut() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= surface.react_ime_commit(&text, host);
@@ -845,10 +888,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             TickInput::HostExplorer(action) => {
                 if vault_unlocked && !state.auth_dialog.is_open() {
                     host.record_vault_activity(frame.now_secs);
-                    if state.host_explorer.react_action(action, host) {
-                        state.host_explorer.derive(host);
-                        changed = true;
-                    }
+                    changed |= state.host_explorer.react_action(action, host);
                 }
             }
             TickInput::Command(cmd) => {
@@ -1044,6 +1084,7 @@ fn route_command(
 ) -> bool {
     match cmd {
         AppCommand::FocusPane(pane_id) => {
+            let prev_focused = state.focused_pane_id;
             let prev_visible = state.workspace_layout.visible_pane_ids();
             host.set_focused_pane(pane_id);
             sync_layout_projection(state, host);
@@ -1063,8 +1104,11 @@ fn route_command(
                 };
                 apply_visibility_diff(state, host, &diff);
                 host.mark_layout_dirty();
+            } else if prev_focused != Some(pane_id) {
+                host.mark_layout_dirty();
             }
             sync_focus_flags(state, Some(pane_id));
+            sync_focused_transport_status(state, host);
             true
         }
         AppCommand::CreateTab { title } => {
@@ -1333,7 +1377,6 @@ fn route_command(
         }
         AppCommand::RequestQuickConnect => {
             state.host_explorer.open_quick_connect();
-            state.host_explorer.derive(host);
             TerminalHost::emit_event(host, AppEvent::QuickConnectRequested);
             true
         }
@@ -1349,9 +1392,11 @@ fn route_command(
                     sync_layout_projection(state, host);
                     sync_focus_flags(state, Some(out.pane_id));
                     host.mark_layout_dirty();
-                    if state.transport_state == TransportSessionState::Disconnected {
-                        state.transport_state = TransportSessionState::Connecting;
-                    }
+                    state
+                        .host_transport_states
+                        .entry(out.host_id)
+                        .or_insert(TransportSessionState::Connecting);
+                    sync_focused_transport_status(state, host);
                     if out.created_tab {
                         TerminalHost::emit_event(
                             host,
@@ -1399,9 +1444,13 @@ fn route_command(
         | AppCommand::SwitchVaultToArgon2 { .. }
         | AppCommand::SwitchVaultToKeyring
         | AppCommand::ReloadSshConfig
-        | AppCommand::ExportManagedSshConfig) => {
+        | AppCommand::ExportManagedSshConfig
+        | AppCommand::SetManagedSshConfigExport { .. }
+        | AppCommand::ExportEncryptedBackup { .. }
+        | AppCommand::ImportEncryptedBackup { .. }) => {
             if matches!(cmd, AppCommand::LockVault) {
                 state.vault_password_input.clear();
+                state.vault_dirty_since = None;
             }
             let handled = host.handle_vault_command(cmd, now_secs);
             state.vault_status = host.vault_status();

@@ -154,9 +154,11 @@ pub fn unwrap_dek_keyring(
     wrapped_nonce_b64: &str,
     wrapped_ciphertext_b64: &str,
 ) -> Result<Zeroizing<[u8; DEK_LEN]>, String> {
-    let kek: [u8; DEK_LEN] = keyring_kek
-        .try_into()
-        .map_err(|_| "keyring KEK has invalid length".to_owned())?;
+    if keyring_kek.len() != DEK_LEN {
+        return Err("keyring KEK has invalid length".to_owned());
+    }
+    let mut kek = Zeroizing::new([0u8; DEK_LEN]);
+    kek.copy_from_slice(keyring_kek);
     let nonce = decode_fixed::<NONCE_LEN>(wrapped_nonce_b64, "wrapped DEK nonce")?;
     let ciphertext = BASE64
         .decode(wrapped_ciphertext_b64)

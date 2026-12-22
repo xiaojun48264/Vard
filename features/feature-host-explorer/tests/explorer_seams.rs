@@ -19,6 +19,7 @@ struct FakeHostExplorerHost {
     managed_export_enabled: bool,
     vault_dirty_calls: usize,
     vard_ssh_config_dirty_calls: usize,
+    host_summaries_calls: std::cell::Cell<usize>,
     commands: Vec<AppCommand>,
     events: Vec<AppEvent>,
 }
@@ -34,6 +35,7 @@ impl FakeHostExplorerHost {
             managed_export_enabled: true,
             vault_dirty_calls: 0,
             vard_ssh_config_dirty_calls: 0,
+            host_summaries_calls: std::cell::Cell::new(0),
             commands: Vec::new(),
             events: Vec::new(),
         }
@@ -93,6 +95,8 @@ impl VaultHost for FakeHostExplorerHost {
     }
 
     fn host_summaries(&self) -> Vec<HostSummary> {
+        self.host_summaries_calls
+            .set(self.host_summaries_calls.get() + 1);
         self.merged_hosts()
     }
 
@@ -118,6 +122,8 @@ impl VaultHost for FakeHostExplorerHost {
             existing.environment = draft.environment;
             existing.group_id = draft.group_id;
             existing.jump_chain = draft.jump_chain.unwrap_or_default();
+            existing.identity_file = draft.identity_file;
+            existing.export_to_ssh_config = draft.export_to_ssh_config;
             existing.tags = draft.tags;
             return Ok(existing_id);
         }
@@ -136,6 +142,8 @@ impl VaultHost for FakeHostExplorerHost {
             environment: draft.environment,
             group_id: draft.group_id,
             jump_chain: draft.jump_chain.unwrap_or_default(),
+            identity_file: draft.identity_file,
+            export_to_ssh_config: draft.export_to_ssh_config,
             tags: draft.tags,
             source: HostSource::Vault,
         });
@@ -224,6 +232,8 @@ fn merged_tree_displays_nested_groups_vault_precedence_and_routes_crud_strictly_
         environment: Environment::Prod,
         group_id: Some(g_eu),
         jump_chain: vec!["bastion-eu".to_owned()],
+        identity_file: None,
+        export_to_ssh_config: true,
         tags: vec!["api".to_owned()],
         source: HostSource::Vault,
     });
@@ -239,6 +249,8 @@ fn merged_tree_displays_nested_groups_vault_precedence_and_routes_crud_strictly_
         environment: Environment::Dev,
         group_id: None,
         jump_chain: Vec::new(),
+        identity_file: None,
+        export_to_ssh_config: true,
         tags: Vec::new(),
         source: HostSource::SshConfigReadOnly,
     });
@@ -252,6 +264,8 @@ fn merged_tree_displays_nested_groups_vault_precedence_and_routes_crud_strictly_
         environment: Environment::Dev,
         group_id: None,
         jump_chain: Vec::new(),
+        identity_file: None,
+        export_to_ssh_config: true,
         tags: Vec::new(),
         source: HostSource::SshConfigReadOnly,
     });
@@ -417,6 +431,8 @@ fn quick_connect_fuzzy_matches_and_filters_by_prod_and_jump_pills_and_emits_open
             environment: Environment::Prod,
             group_id: Some(g_core),
             jump_chain: vec!["bastion-us".to_owned()],
+            identity_file: None,
+            export_to_ssh_config: true,
             tags: vec!["edge".to_owned()],
             source: HostSource::Vault,
         },
@@ -430,6 +446,8 @@ fn quick_connect_fuzzy_matches_and_filters_by_prod_and_jump_pills_and_emits_open
             environment: Environment::Prod,
             group_id: Some(g_core),
             jump_chain: Vec::new(),
+            identity_file: None,
+            export_to_ssh_config: true,
             tags: vec!["db".to_owned()],
             source: HostSource::Vault,
         },
@@ -443,6 +461,8 @@ fn quick_connect_fuzzy_matches_and_filters_by_prod_and_jump_pills_and_emits_open
             environment: Environment::Dev,
             group_id: None,
             jump_chain: vec!["bastion-dev".to_owned()],
+            identity_file: None,
+            export_to_ssh_config: true,
             tags: vec!["sandbox".to_owned()],
             source: HostSource::Vault,
         },
@@ -544,6 +564,8 @@ fn host_editor_keyboard_flow_creates_vault_override_for_readonly_ssh_host_withou
         environment: Environment::Dev,
         group_id: None,
         jump_chain: vec!["bastion-eu".to_owned()],
+        identity_file: None,
+        export_to_ssh_config: true,
         tags: Vec::new(),
         source: HostSource::SshConfigReadOnly,
     });
@@ -661,4 +683,76 @@ fn group_management_creates_nested_groups_updates_quick_connect_paths_and_ungrou
     assert!(explorer.tree_rows().iter().any(
         |row| matches!(row, ExplorerTreeRow::Host { host: h, .. } if h.alias == "ap-worker-1")
     ));
+}
+
+#[test]
+fn host_editor_open_existing_preserves_identity_file_and_export_to_ssh_config() {
+    let mut host = FakeHostExplorerHost::new();
+    host.vault_hosts.push(HostSummary {
+        host_id: HostId(77),
+        alias: "priv-db".to_owned(),
+        label: "Private DB".to_owned(),
+        hostname: "10.77.0.1".to_owned(),
+        port: 2222,
+        user: Some("dba".to_owned()),
+        environment: Environment::Prod,
+        group_id: None,
+        jump_chain: Vec::new(),
+        identity_file: Some("~/.ssh/id_priv_db".to_owned()),
+        export_to_ssh_config: false,
+        tags: vec!["db".to_owned()],
+        source: HostSource::Vault,
+    });
+
+    let mut explorer = HostExplorerState::new();
+    explorer.derive(&host);
+
+    assert!(explorer.react_action(
+        HostExplorerAction::OpenEditHostEditor(HostId(77)),
+        &mut host
+    ));
+    assert_eq!(explorer.editor().identity_file, "~/.ssh/id_priv_db");
+    assert!(
+        !explorer.editor().export_to_ssh_config,
+        "open_existing must preserve export_to_ssh_config = false instead of resetting to true"
+    );
+}
+
+#[test]
+fn react_quick_connect_never_calls_derive_inside_react_phase() {
+    let mut host = FakeHostExplorerHost::new();
+    host.vault_hosts.push(HostSummary {
+        host_id: HostId(1),
+        alias: "alpha".to_owned(),
+        label: "Alpha".to_owned(),
+        hostname: "10.0.0.1".to_owned(),
+        port: 22,
+        user: Some("ops".to_owned()),
+        environment: Environment::Dev,
+        group_id: None,
+        jump_chain: Vec::new(),
+        identity_file: None,
+        export_to_ssh_config: true,
+        tags: Vec::new(),
+        source: HostSource::Vault,
+    });
+
+    let mut explorer = HostExplorerState::new();
+    explorer.open_quick_connect();
+    explorer.derive(&host);
+    let calls_after_derive = host.host_summaries_calls.get();
+
+    // Mutate query in React (sets derive_dirty = true), then press Enter in React without calling derive().
+    // Strict 4-phase tick contract: React MUST NOT invoke derive(host) / host.host_summaries().
+    explorer.react_key(
+        &TerminalKey::Text("a".into()),
+        TerminalModifiers::NONE,
+        &mut host,
+    );
+    explorer.react_key(&TerminalKey::Enter, TerminalModifiers::NONE, &mut host);
+    assert_eq!(
+        host.host_summaries_calls.get(),
+        calls_after_derive,
+        "React phase must NEVER call derive(host) or query host.host_summaries()"
+    );
 }

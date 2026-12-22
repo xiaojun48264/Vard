@@ -67,8 +67,8 @@ impl HostEditorState {
             group_id: host.group_id,
             jump_chain: host.jump_chain.join(", "),
             tags: host.tags.join(", "),
-            identity_file: String::new(),
-            export_to_ssh_config: true,
+            identity_file: host.identity_file.clone().unwrap_or_default(),
+            export_to_ssh_config: host.export_to_ssh_config,
             active_field: HostEditorField::Label,
             validation_error: None,
         };
@@ -215,5 +215,52 @@ impl HostEditorState {
             password: None,
             export_to_ssh_config: self.export_to_ssh_config,
         })
+    }
+}
+
+/// Lightweight modal state for creating a new **Host** group inside the **Vault**.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GroupEditorState {
+    pub open: bool,
+    pub name: String,
+    pub parent_id: Option<GroupId>,
+    pub validation_error: Option<String>,
+}
+
+impl GroupEditorState {
+    pub fn open_new(&mut self, parent_id: Option<GroupId>) {
+        *self = Self {
+            open: true,
+            name: String::new(),
+            parent_id,
+            validation_error: None,
+        };
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.validation_error = None;
+    }
+
+    pub fn push_text(&mut self, input: &str) -> bool {
+        let mut pushed = false;
+        for ch in input.chars() {
+            if !ch.is_control() {
+                self.name.push(ch);
+                pushed = true;
+            }
+        }
+        if pushed {
+            self.validation_error = None;
+        }
+        pushed
+    }
+
+    pub fn backspace(&mut self) -> bool {
+        let popped = self.name.pop().is_some();
+        if popped {
+            self.validation_error = None;
+        }
+        popped
     }
 }

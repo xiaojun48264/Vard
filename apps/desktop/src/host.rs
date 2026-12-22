@@ -2,7 +2,7 @@
 //! sessions or local loopback channels) to the 4-phase tick loop with zero blocking I/O and zero
 //! `blocking_send` on the Rune GPU thread.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -96,6 +96,7 @@ pub struct DesktopHost {
     layout_dirty: bool,
     persist_scheduled_count: Arc<AtomicU64>,
     vault: VaultRuntime,
+    extra_host_labels: HashMap<HostId, String>,
     session_bridge: Option<DesktopSessionBridge>,
 }
 
@@ -202,6 +203,7 @@ impl DesktopHost {
             layout_dirty: false,
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
             vault,
+            extra_host_labels: HashMap::new(),
             session_bridge: None,
         }
     }
@@ -290,6 +292,7 @@ impl DesktopHost {
             layout_dirty: false,
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
             vault,
+            extra_host_labels: HashMap::new(),
             session_bridge: None,
         }
     }
@@ -333,6 +336,16 @@ impl DesktopHost {
             rows: launch.connect.initial_rows.max(1),
             ..VtWorkerConfig::default()
         };
+
+        let mut extra_host_labels = HashMap::new();
+        for hop in &launch.connect.jump_chain {
+            let label = if hop.port == 22 {
+                format!("{}@{}", hop.user, hop.host)
+            } else {
+                format!("{}@{}:{}", hop.user, hop.host, hop.port)
+            };
+            extra_host_labels.insert(hop.host_id, label);
+        }
 
         let channels = spawn_ssh_session(runtime.handle(), launch.connect, move || {
             if let Some(waker) = waker_for_ssh.lock().as_ref() {
@@ -400,6 +413,7 @@ impl DesktopHost {
             layout_dirty: false,
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
             vault,
+            extra_host_labels,
             session_bridge: None,
         }
     }
@@ -425,6 +439,27 @@ impl DesktopHost {
 
     pub fn summary_for_pane(&self, pane_id: PaneId) -> Option<&PaneSummary> {
         self.panes.get(&pane_id).map(|p| &p.summary)
+    }
+
+    /// Resolves a human-readable host label for `host_id` (used by `AuthDialog` so challenges from
+    /// background Panes or intermediate `ProxyJump` bastion hops display the true target host).
+    pub fn resolve_host_label(&self, host_id: HostId) -> String {
+        if let Some(pane) = self.panes.values().find(|p| p.summary.host_id == host_id) {
+            return pane.summary.host_label.clone();
+        }
+        if let Some(label) = self.vault.resolve_host_label(host_id) {
+            return label;
+        }
+        if let Some(label) = self.extra_host_labels.get(&host_id) {
+            return label.clone();
+        }
+        format!("Host #{}", host_id.0)
+    }
+
+    /// Resolves a merged **Host** into an [`SshLaunchConfig`] via the internal `VaultRuntime`
+    /// (used by integration tests verifying `ProxyJump` inline hop IDs & `TransportKey`s).
+    pub fn resolve_host_launch_for_test(&self, host_id: HostId) -> Result<SshLaunchConfig, String> {
+        self.vault.resolve_host_launch(host_id)
     }
 
     /// Drains observable `AppEvent`s produced during ticks so the Rune shell can dispatch

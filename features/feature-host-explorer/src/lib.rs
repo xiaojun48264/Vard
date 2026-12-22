@@ -18,15 +18,17 @@ use app_kernel::{
 use rune_kit::shell::PaneState;
 use vt_core::{TerminalKey, TerminalModifiers};
 
-pub use editor::HostEditorState;
+pub use editor::{GroupEditorState, HostEditorState};
 pub use search::{compute_quick_connect_matches, fuzzy_score};
 pub use view::{
-    HOST_EDITOR_PANEL_KEY, HOST_SIDEBAR_NEW_HOST_BTN_KEY, HOST_SIDEBAR_QUICK_CONNECT_BTN_KEY,
-    HOST_SIDEBAR_ROOT_KEY, QUICK_CONNECT_LIST_KEY, QUICK_CONNECT_OVERLAY_KEY,
-    QUICK_CONNECT_PANEL_KEY, QUICK_CONNECT_PILL_DEV_KEY, QUICK_CONNECT_PILL_JUMP_KEY,
-    QUICK_CONNECT_PILL_PROD_KEY, QUICK_CONNECT_PILL_STAGING_KEY, QUICK_CONNECT_QUERY_KEY,
-    SIDEBAR_ROW_HEIGHT, build_host_editor_overlay, build_host_sidebar, build_quick_connect_overlay,
-    host_tree_row_key, quick_connect_item_id,
+    HOST_EDITOR_EXPORT_TOGGLE_KEY, HOST_EDITOR_GROUP_ROW_KEY, HOST_EDITOR_PANEL_KEY,
+    HOST_GROUP_EDITOR_PANEL_KEY, HOST_SIDEBAR_NEW_GROUP_BTN_KEY, HOST_SIDEBAR_NEW_HOST_BTN_KEY,
+    HOST_SIDEBAR_QUICK_CONNECT_BTN_KEY, HOST_SIDEBAR_ROOT_KEY, QUICK_CONNECT_LIST_KEY,
+    QUICK_CONNECT_OVERLAY_KEY, QUICK_CONNECT_PANEL_KEY, QUICK_CONNECT_PILL_DEV_KEY,
+    QUICK_CONNECT_PILL_JUMP_KEY, QUICK_CONNECT_PILL_PROD_KEY, QUICK_CONNECT_PILL_STAGING_KEY,
+    QUICK_CONNECT_QUERY_KEY, SIDEBAR_ROW_HEIGHT, build_host_editor_overlay, build_host_sidebar,
+    build_quick_connect_overlay, host_group_delete_btn_key, host_tree_row_key,
+    quick_connect_item_id,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -120,6 +122,11 @@ pub enum HostExplorerAction {
         parent_id: Option<GroupId>,
     },
     DeleteGroup(GroupId),
+    OpenNewGroupEditor {
+        parent_id: Option<GroupId>,
+    },
+    CloseGroupEditor,
+    SaveGroupEditor,
 }
 
 /// Private UI state slice owned exclusively by `feature-host-explorer` (`ADR-0003`).
@@ -139,6 +146,7 @@ pub struct HostExplorerState {
     quick_connect_active: usize,
     quick_connect_matches: Vec<QuickConnectMatch>,
     editor: HostEditorState,
+    group_editor: GroupEditorState,
     last_feedback: Option<String>,
     derive_dirty: bool,
 }
@@ -166,6 +174,7 @@ impl HostExplorerState {
             quick_connect_active: 0,
             quick_connect_matches: Vec::new(),
             editor: HostEditorState::default(),
+            group_editor: GroupEditorState::default(),
             last_feedback: None,
             derive_dirty: true,
         }
@@ -227,6 +236,7 @@ impl HostExplorerState {
     /// Opens the `Cmd/Ctrl+K` Quick Connect modal (resets query and active selection).
     pub fn open_quick_connect(&mut self) -> bool {
         self.editor.close();
+        self.group_editor.close();
         self.quick_connect_open = true;
         self.quick_connect_query.clear();
         self.active_pills.clear();
@@ -243,6 +253,10 @@ impl HostExplorerState {
         true
     }
 
+    pub fn needs_derive(&self) -> bool {
+        self.derive_dirty
+    }
+
     pub fn is_quick_connect_open(&self) -> bool {
         self.quick_connect_open
     }
@@ -251,14 +265,22 @@ impl HostExplorerState {
         self.editor.open
     }
 
-    /// Returns `true` whenever a Host Explorer modal (`Cmd/Ctrl+K` or Host Editor) is open and
-    /// must trap keyboard/paste/IME input away from the focused terminal PTY.
+    pub fn is_group_editor_open(&self) -> bool {
+        self.group_editor.open
+    }
+
+    /// Returns `true` whenever a Host Explorer modal (`Cmd/Ctrl+K`, Host Editor, or Group Editor)
+    /// is open and must trap keyboard/paste/IME input away from the focused terminal PTY.
     pub fn is_modal_open(&self) -> bool {
-        self.quick_connect_open || self.editor.open
+        self.quick_connect_open || self.editor.open || self.group_editor.open
     }
 
     pub fn tree_rows(&self) -> &[ExplorerTreeRow] {
         &self.tree_rows
+    }
+
+    pub fn groups(&self) -> &[HostGroupSummary] {
+        &self.groups
     }
 
     pub fn host_count(&self) -> usize {
@@ -287,6 +309,10 @@ impl HostExplorerState {
 
     pub fn editor(&self) -> &HostEditorState {
         &self.editor
+    }
+
+    pub fn group_editor(&self) -> &GroupEditorState {
+        &self.group_editor
     }
 
     pub fn last_feedback(&self) -> Option<&str> {
@@ -370,21 +396,14 @@ impl HostExplorerState {
             }
             HostExplorerAction::OpenNewHostEditor { group_id } => {
                 self.quick_connect_open = false;
+                self.group_editor.close();
                 self.editor.open_new(group_id);
                 true
             }
             HostExplorerAction::OpenEditHostEditor(host_id) => {
                 self.quick_connect_open = false;
-                let summary = self
-                    .hosts
-                    .iter()
-                    .find(|h| h.host_id == host_id)
-                    .cloned()
-                    .or_else(|| {
-                        host.host_summaries()
-                            .into_iter()
-                            .find(|h| h.host_id == host_id)
-                    });
+                self.group_editor.close();
+                let summary = self.hosts.iter().find(|h| h.host_id == host_id).cloned();
                 if let Some(summary) = summary {
                     self.editor.open_existing(&summary);
                     true
@@ -483,6 +502,9 @@ impl HostExplorerState {
                 Ok(true) => {
                     host.mark_vault_dirty();
                     self.collapsed_groups.remove(&group_id);
+                    if self.editor.group_id == Some(group_id) {
+                        self.editor.group_id = None;
+                    }
                     self.last_feedback = Some("Group removed from Vault".to_owned());
                     self.derive_dirty = true;
                     true
@@ -493,6 +515,43 @@ impl HostExplorerState {
                     true
                 }
             },
+            HostExplorerAction::OpenNewGroupEditor { parent_id } => {
+                self.quick_connect_open = false;
+                self.editor.close();
+                self.group_editor.open_new(parent_id);
+                true
+            }
+            HostExplorerAction::CloseGroupEditor => {
+                if !self.group_editor.open {
+                    return false;
+                }
+                self.group_editor.close();
+                true
+            }
+            HostExplorerAction::SaveGroupEditor => self.save_group_editor(host),
+        }
+    }
+
+    fn save_group_editor(&mut self, host: &mut dyn HostExplorerHost) -> bool {
+        let name = self.group_editor.name.trim().to_owned();
+        if name.is_empty() {
+            self.group_editor.validation_error = Some("Group name is required".to_owned());
+            return true;
+        }
+        let parent_id = self.group_editor.parent_id;
+        match host.create_group(name, parent_id) {
+            Ok(_) => {
+                host.mark_vault_dirty();
+                self.group_editor.close();
+                self.last_feedback = Some("Group created in Vault".to_owned());
+                self.derive_dirty = true;
+                true
+            }
+            Err(err) => {
+                self.group_editor.validation_error = Some(err.clone());
+                self.last_feedback = Some(err);
+                true
+            }
         }
     }
 
@@ -522,8 +581,8 @@ impl HostExplorerState {
         }
     }
 
-    /// Phase 3 (`React`): traps keyboard input when Quick Connect (`Cmd/Ctrl+K`) or the Host
-    /// Editor modal is open so zero keystrokes leak to the terminal PTY.
+    /// Phase 3 (`React`): traps keyboard input when Quick Connect (`Cmd/Ctrl+K`), Host Editor,
+    /// or Group Editor modal is open so zero keystrokes leak to the terminal PTY.
     pub fn react_key(
         &mut self,
         key: &TerminalKey,
@@ -535,6 +594,9 @@ impl HostExplorerState {
         }
         if self.editor.open {
             return self.react_editor_key(key, mods, host);
+        }
+        if self.group_editor.open {
+            return self.react_group_editor_key(key, mods, host);
         }
         false
     }
@@ -556,6 +618,10 @@ impl HostExplorerState {
         }
         if self.editor.open {
             self.editor.push_text(text);
+            return true;
+        }
+        if self.group_editor.open {
+            self.group_editor.push_text(text);
             return true;
         }
         false
@@ -625,10 +691,8 @@ impl HostExplorerState {
                 true
             }
             TerminalKey::Enter => {
-                // Ensure matches reflect the latest query even if typing + Enter happen in the same frame.
-                if self.derive_dirty {
-                    self.derive(host);
-                }
+                // Strictly consume the matches already computed in Phase 2 (`Derive`):
+                // never invoke `derive(host)` inside Phase 3 (`React`).
                 if let Some(selected) = self.quick_connect_matches.get(self.quick_connect_active) {
                     let host_id = selected.host.host_id;
                     let target = if mods.shift || mods.super_key {
@@ -699,6 +763,30 @@ impl HostExplorerState {
             },
             TerminalKey::Text(s) if !mods.ctrl && !mods.alt && !mods.super_key => {
                 self.editor.push_text(s);
+                true
+            }
+            _ => true,
+        }
+    }
+
+    fn react_group_editor_key(
+        &mut self,
+        key: &TerminalKey,
+        mods: TerminalModifiers,
+        host: &mut dyn HostExplorerHost,
+    ) -> bool {
+        match key {
+            TerminalKey::Escape => {
+                self.group_editor.close();
+                true
+            }
+            TerminalKey::Backspace => {
+                self.group_editor.backspace();
+                true
+            }
+            TerminalKey::Enter => self.save_group_editor(host),
+            TerminalKey::Text(s) if !mods.ctrl && !mods.alt && !mods.super_key => {
+                self.group_editor.push_text(s);
                 true
             }
             _ => true,

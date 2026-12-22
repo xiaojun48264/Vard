@@ -3,6 +3,8 @@
 
 use std::fmt;
 
+use zeroize::Zeroize;
+
 use crate::{AppCommand, AppEvent, Environment, GroupId, HostId};
 
 /// Unlock mode governing how the **Vault** DEK is wrapped.
@@ -57,6 +59,8 @@ pub struct HostSummary {
     pub environment: Environment,
     pub group_id: Option<GroupId>,
     pub jump_chain: Vec<String>,
+    pub identity_file: Option<String>,
+    pub export_to_ssh_config: bool,
     pub tags: Vec<String>,
     pub source: HostSource,
 }
@@ -134,7 +138,13 @@ impl RedactedString {
     }
 
     pub fn clear(&mut self) {
-        self.0.clear();
+        self.0.zeroize();
+    }
+}
+
+impl Drop for RedactedString {
+    fn drop(&mut self) {
+        self.0.zeroize();
     }
 }
 

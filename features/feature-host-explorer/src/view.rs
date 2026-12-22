@@ -7,7 +7,7 @@
 use std::borrow::Cow;
 use std::rc::Rc;
 
-use app_kernel::{Environment, HostId, HostSource, HostSummary, OpenHostTarget};
+use app_kernel::{Environment, GroupId, HostId, HostSource, HostSummary, OpenHostTarget};
 use app_kit::EnvironmentTokens;
 use rune::{Color, El, TextStyle, Tx, col, el, row, text};
 use rune_kit::shell::{Sidebar, SidebarRow};
@@ -21,6 +21,7 @@ use crate::{
 pub const HOST_SIDEBAR_ROOT_KEY: &str = "host-explorer-sidebar";
 pub const HOST_SIDEBAR_QUICK_CONNECT_BTN_KEY: &str = "host-explorer-quick-connect-btn";
 pub const HOST_SIDEBAR_NEW_HOST_BTN_KEY: &str = "host-explorer-new-host-btn";
+pub const HOST_SIDEBAR_NEW_GROUP_BTN_KEY: &str = "host-explorer-new-group-btn";
 pub const QUICK_CONNECT_OVERLAY_KEY: &str = "quick-connect-overlay";
 pub const QUICK_CONNECT_PANEL_KEY: &str = "quick-connect-panel";
 pub const QUICK_CONNECT_QUERY_KEY: &str = "quick-connect-query";
@@ -30,6 +31,13 @@ pub const QUICK_CONNECT_PILL_STAGING_KEY: &str = "quick-connect-pill-staging";
 pub const QUICK_CONNECT_PILL_DEV_KEY: &str = "quick-connect-pill-dev";
 pub const QUICK_CONNECT_PILL_JUMP_KEY: &str = "quick-connect-pill-jump";
 pub const HOST_EDITOR_PANEL_KEY: &str = "host-editor-panel";
+pub const HOST_EDITOR_GROUP_ROW_KEY: &str = "host-editor-group-row";
+pub const HOST_EDITOR_EXPORT_TOGGLE_KEY: &str = "host-editor-export-toggle";
+pub const HOST_GROUP_EDITOR_PANEL_KEY: &str = "host-group-editor-panel";
+
+pub fn host_group_delete_btn_key(group_id: GroupId) -> String {
+    format!("host-group-delete-btn-{}", group_id.0)
+}
 
 pub const SIDEBAR_ROW_HEIGHT: f32 = 42.0;
 
@@ -176,17 +184,41 @@ pub fn build_host_sidebar<S: 'static>(
                 .color(fg),
         );
 
+    let dispatch_new_group = Rc::clone(&dispatch);
+    let new_group_btn = el()
+        .key(HOST_SIDEBAR_NEW_GROUP_BTN_KEY)
+        .role("button")
+        .label("New Group")
+        .px(6.0)
+        .py(3.5)
+        .radius(5.0)
+        .fill(header_bg)
+        .border(1.0, accent.alpha(0.35))
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            dispatch_new_group(
+                s,
+                HostExplorerAction::OpenNewGroupEditor { parent_id: None },
+                tx,
+            );
+        })
+        .child(
+            text("+ Grp")
+                .font(TextStyle::new(10.0, 700.0).mono())
+                .color(fg),
+        );
+
     let title_bar = row()
         .key("host-explorer-title-bar")
         .w_full()
         .items_center()
-        .gap(6.0)
+        .gap(4.0)
         .child(
             text("HOSTS")
                 .font(TextStyle::new(11.0, 700.0).mono())
                 .color(muted)
                 .grow(1.0),
         )
+        .child(new_group_btn)
         .child(new_host_btn);
 
     let row_count = explorer.tree_rows().len();
@@ -265,12 +297,30 @@ fn build_tree_row_el<S: 'static>(
         } => {
             let gid = *group_id;
             let dispatch_toggle = Rc::clone(dispatch);
+            let dispatch_delete = Rc::clone(dispatch);
             let glyph = if *collapsed { "▸" } else { "▾" };
             let title = format!("{glyph} {name}");
+            let delete_btn = el()
+                .key(host_group_delete_btn_key(gid))
+                .role("button")
+                .label(format!("Delete group {name}"))
+                .px(4.0)
+                .py(1.5)
+                .radius(4.0)
+                .fill(kit.c.layer_03)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch_delete(s, HostExplorerAction::DeleteGroup(gid), tx);
+                })
+                .child(
+                    text("×")
+                        .font(TextStyle::new(10.0, 700.0).mono())
+                        .color(kit.c.text_muted),
+                );
             SidebarRow::new(title)
                 .depth(*depth)
                 .height(SIDEBAR_ROW_HEIGHT)
                 .badge(host_count.to_string())
+                .trailing(delete_btn)
                 .on_select(move |s: &mut S, tx: &mut Tx| {
                     dispatch_toggle(s, HostExplorerAction::ToggleGroup(gid), tx);
                 })
@@ -599,19 +649,24 @@ pub fn build_quick_connect_overlay<S: 'static>(
     overlays.push(container);
 }
 
-/// Mounts the centered Host Editor overlay when creating or editing a **Host** in the **Vault**.
+/// Mounts the centered Host Editor (or Group Editor) overlay when creating or editing records in
+/// the **Vault**.
 pub fn build_host_editor_overlay<S: 'static>(
     explorer: &HostExplorerState,
     tokens: &EnvironmentTokens,
     dispatch: impl Fn(&mut S, HostExplorerAction, &mut Tx) + 'static,
     overlays: &mut Vec<El>,
 ) {
+    let dispatch = Rc::new(dispatch);
+    if explorer.is_group_editor_open() {
+        build_group_editor_overlay_inner(explorer, tokens, &dispatch, overlays);
+        return;
+    }
+
     let editor = explorer.editor();
     if !editor.open {
         return;
     }
-
-    let dispatch = Rc::new(dispatch);
     let title = match editor.editing_source {
         Some(HostSource::SshConfigReadOnly) => "Override ~/.ssh/config Host in Vault",
         Some(_) => "Edit Vault Host",
@@ -643,16 +698,16 @@ pub fn build_host_editor_overlay<S: 'static>(
             .items_center()
             .child(
                 text(label)
-                    .font(TextStyle::new(11.5, 600.0).mono())
+                    .font(TextStyle::new(11.0, 600.0).mono())
                     .color(tokens.status_fg)
-                    .w(96.0),
+                    .w(104.0),
             )
             .child(
                 el().role("button")
                     .label(label)
                     .grow(1.0)
                     .px(8.0)
-                    .py(5.0)
+                    .py(3.5)
                     .radius(5.0)
                     .fill(tokens.surface_bg)
                     .border(1.0, border)
@@ -661,7 +716,7 @@ pub fn build_host_editor_overlay<S: 'static>(
                     })
                     .child(
                         text(display)
-                            .font(TextStyle::new(12.0, 500.0).mono())
+                            .font(TextStyle::new(11.5, 500.0).mono())
                             .color(text_color)
                             .truncate(),
                     ),
@@ -676,7 +731,7 @@ pub fn build_host_editor_overlay<S: 'static>(
             .role("button")
             .label(label)
             .px(8.0)
-            .py(4.0)
+            .py(3.5)
             .radius(5.0)
             .fill(if active { bg } else { tokens.surface_bg })
             .border(
@@ -697,25 +752,163 @@ pub fn build_host_editor_overlay<S: 'static>(
             )
     };
 
+    let mut group_chips = row()
+        .key(HOST_EDITOR_GROUP_ROW_KEY)
+        .w_full()
+        .gap(6.0)
+        .items_center()
+        .child(
+            text("Group")
+                .font(TextStyle::new(11.0, 600.0).mono())
+                .color(tokens.status_fg)
+                .w(104.0),
+        );
+
+    {
+        let active = editor.group_id.is_none();
+        let d = Rc::clone(&dispatch);
+        group_chips =
+            group_chips.child(
+                el().key("host-editor-group-none")
+                    .role("button")
+                    .label("Group None")
+                    .px(7.0)
+                    .py(3.0)
+                    .radius(5.0)
+                    .fill(if active {
+                        tokens.accent_border.alpha(0.25)
+                    } else {
+                        tokens.surface_bg
+                    })
+                    .border(
+                        1.0,
+                        if active {
+                            tokens.accent_border
+                        } else {
+                            tokens.accent_border.alpha(0.25)
+                        },
+                    )
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        d(s, HostExplorerAction::SetEditorGroup(None), tx);
+                    })
+                    .child(text("None").font(TextStyle::new(10.5, 600.0).mono()).color(
+                        if active {
+                            tokens.terminal_fg
+                        } else {
+                            tokens.status_fg
+                        },
+                    )),
+            );
+    }
+
+    for grp in explorer.groups().iter().take(4) {
+        let gid = grp.id;
+        let active = editor.group_id == Some(gid);
+        let d = Rc::clone(&dispatch);
+        group_chips = group_chips.child(
+            el().key(format!("host-editor-group-{}", gid.0))
+                .role("button")
+                .label(format!("Group {}", grp.name))
+                .px(7.0)
+                .py(3.0)
+                .radius(5.0)
+                .fill(if active {
+                    tokens.accent_border.alpha(0.25)
+                } else {
+                    tokens.surface_bg
+                })
+                .border(
+                    1.0,
+                    if active {
+                        tokens.accent_border
+                    } else {
+                        tokens.accent_border.alpha(0.25)
+                    },
+                )
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    d(s, HostExplorerAction::SetEditorGroup(Some(gid)), tx);
+                })
+                .child(
+                    text(grp.name.clone())
+                        .font(TextStyle::new(10.5, 600.0).mono())
+                        .color(if active {
+                            tokens.terminal_fg
+                        } else {
+                            tokens.status_fg
+                        })
+                        .truncate(),
+                ),
+        );
+    }
+
+    let d_export = Rc::clone(&dispatch);
+    let export_row = row()
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .child(
+            text("vard.conf")
+                .font(TextStyle::new(11.0, 600.0).mono())
+                .color(tokens.status_fg)
+                .w(104.0),
+        )
+        .child(
+            el().key(HOST_EDITOR_EXPORT_TOGGLE_KEY)
+                .role("button")
+                .label("Toggle Export to vard.conf")
+                .px(8.0)
+                .py(3.5)
+                .radius(5.0)
+                .fill(if editor.export_to_ssh_config {
+                    tokens.accent_border.alpha(0.25)
+                } else {
+                    tokens.surface_bg
+                })
+                .border(
+                    1.0,
+                    if editor.export_to_ssh_config {
+                        tokens.accent_border
+                    } else {
+                        tokens.accent_border.alpha(0.25)
+                    },
+                )
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    d_export(s, HostExplorerAction::ToggleEditorExportToSshConfig, tx);
+                })
+                .child(
+                    text(if editor.export_to_ssh_config {
+                        "Export to vard.conf: ON"
+                    } else {
+                        "Export to vard.conf: OFF"
+                    })
+                    .font(TextStyle::new(10.5, 600.0).mono())
+                    .color(if editor.export_to_ssh_config {
+                        tokens.terminal_fg
+                    } else {
+                        tokens.status_fg
+                    }),
+                ),
+        );
+
     let mut card = col()
         .key(HOST_EDITOR_PANEL_KEY)
-        .w(520.0)
-        .px(16.0)
-        .py(14.0)
-        .gap(8.0)
+        .w(540.0)
+        .px(14.0)
+        .py(10.0)
+        .gap(5.0)
         .radius(10.0)
         .fill(tokens.header_bg)
         .border(1.0, tokens.accent_border.alpha(0.65))
         .child(
             text(title)
-                .font(TextStyle::new(14.5, 700.0))
+                .font(TextStyle::new(14.0, 700.0))
                 .color(tokens.terminal_fg),
         );
 
     if editor.editing_source == Some(HostSource::SshConfigReadOnly) {
         card = card.child(
             text("Saving stores an override in the encrypted Vault. ~/.ssh/config is NEVER modified.")
-                .font(TextStyle::new(11.0, 500.0))
+                .font(TextStyle::new(10.5, 500.0))
                 .color(tokens.status_fg),
         );
     }
@@ -736,6 +929,13 @@ pub fn build_host_editor_overlay<S: 'static>(
             &editor.jump_chain,
         ))
         .child(field_row("Tags", HostEditorField::Tags, &editor.tags))
+        .child(field_row(
+            "IdentityFile",
+            HostEditorField::IdentityFile,
+            &editor.identity_file,
+        ))
+        .child(group_chips)
+        .child(export_row)
         .child(
             row()
                 .w_full()
@@ -743,9 +943,9 @@ pub fn build_host_editor_overlay<S: 'static>(
                 .items_center()
                 .child(
                     text("Environment")
-                        .font(TextStyle::new(11.5, 600.0).mono())
+                        .font(TextStyle::new(11.0, 600.0).mono())
                         .color(tokens.status_fg)
-                        .w(96.0),
+                        .w(104.0),
                 )
                 .child(env_btn(Environment::Dev, "DEV"))
                 .child(env_btn(Environment::Staging, "STAGING"))
@@ -844,7 +1044,136 @@ pub fn build_host_editor_overlay<S: 'static>(
             col()
                 .w_full()
                 .h_full()
-                .pt(48.0)
+                .pt(24.0)
+                .px(16.0)
+                .items_center()
+                .child(card),
+        );
+
+    overlays.push(container);
+}
+
+fn build_group_editor_overlay_inner<S: 'static>(
+    explorer: &HostExplorerState,
+    tokens: &EnvironmentTokens,
+    dispatch: &Rc<impl Fn(&mut S, HostExplorerAction, &mut Tx) + 'static>,
+    overlays: &mut Vec<El>,
+) {
+    let ge = explorer.group_editor();
+    let display = if ge.name.is_empty() {
+        "Enter group name...".to_owned()
+    } else {
+        ge.name.clone()
+    };
+    let text_color = if ge.name.is_empty() {
+        tokens.status_fg
+    } else {
+        tokens.terminal_fg
+    };
+
+    let mut card = col()
+        .key(HOST_GROUP_EDITOR_PANEL_KEY)
+        .w(420.0)
+        .px(16.0)
+        .py(14.0)
+        .gap(10.0)
+        .radius(10.0)
+        .fill(tokens.header_bg)
+        .border(1.0, tokens.accent_border.alpha(0.65))
+        .child(
+            text("New Vault Group")
+                .font(TextStyle::new(14.5, 700.0))
+                .color(tokens.terminal_fg),
+        )
+        .child(
+            el().key("host-group-editor-name-input")
+                .w_full()
+                .px(10.0)
+                .py(7.0)
+                .radius(6.0)
+                .fill(tokens.surface_bg)
+                .border(1.0, tokens.accent_border)
+                .child(
+                    text(display)
+                        .font(TextStyle::new(12.5, 500.0).mono())
+                        .color(text_color)
+                        .truncate(),
+                ),
+        );
+
+    if let Some(err) = &ge.validation_error {
+        card = card.child(
+            text(err.clone())
+                .key("host-group-editor-error")
+                .font(TextStyle::new(11.5, 600.0))
+                .color(Color::srgb(0xFCA5A5)),
+        );
+    }
+
+    let d_cancel = Rc::clone(dispatch);
+    let d_save = Rc::clone(dispatch);
+    card = card.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .child(el().grow(1.0))
+            .child(
+                el().key("host-group-editor-cancel-btn")
+                    .role("button")
+                    .label("Cancel")
+                    .px(10.0)
+                    .py(5.0)
+                    .radius(5.0)
+                    .fill(tokens.surface_bg)
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        d_cancel(s, HostExplorerAction::CloseGroupEditor, tx);
+                    })
+                    .child(
+                        text("Cancel")
+                            .font(TextStyle::new(11.5, 600.0))
+                            .color(tokens.terminal_fg),
+                    ),
+            )
+            .child(
+                el().key("host-group-editor-save-btn")
+                    .role("button")
+                    .label("Create Group")
+                    .px(12.0)
+                    .py(5.0)
+                    .radius(5.0)
+                    .fill(tokens.accent_border)
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        d_save(s, HostExplorerAction::SaveGroupEditor, tx);
+                    })
+                    .child(
+                        text("Create")
+                            .font(TextStyle::new(11.5, 700.0))
+                            .color(Color::srgb(0xFFFFFF)),
+                    ),
+            ),
+    );
+
+    let d_scrim = Rc::clone(dispatch);
+    let container = el()
+        .key("host-group-editor-overlay")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .child(
+            el().w_full()
+                .h_full()
+                .fill(Color::srgb(0x000000).alpha(0.48))
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    d_scrim(s, HostExplorerAction::CloseGroupEditor, tx);
+                })
+                .absolute(0.0, 0.0),
+        )
+        .child(
+            col()
+                .w_full()
+                .h_full()
+                .pt(80.0)
                 .px(16.0)
                 .items_center()
                 .child(card),
