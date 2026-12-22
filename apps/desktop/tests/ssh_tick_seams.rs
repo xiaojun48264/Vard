@@ -1,9 +1,9 @@
 use std::collections::VecDeque;
 
 use app_kernel::{
-    AppCommand, AppEvent, ChallengeId, Environment, HostId, HostSummary, PaneId, PaneSummary,
-    PtySendResult, TabId, TerminalHost, VaultHost, VaultLockState, VaultStatusProjection,
-    VaultUnlockMode, WorkspaceHost, WorkspaceSummary,
+    AppCommand, AppEvent, ChallengeId, Environment, HostExplorerHost, HostId, HostSummary, PaneId,
+    PaneSummary, PtySendResult, TabId, TerminalHost, VaultHost, VaultLockState,
+    VaultStatusProjection, VaultUnlockMode, WorkspaceHost, WorkspaceSummary,
 };
 use ssh_core::{AuthChallenge, AuthChallengeKind, AuthResponse, SshEvent, TransportSessionState};
 use tokio::sync::oneshot;
@@ -123,6 +123,16 @@ impl VaultHost for FakeSshHost {
     fn mark_vault_dirty(&mut self) {}
 
     fn mark_vard_ssh_config_dirty(&mut self) {}
+}
+
+impl HostExplorerHost for FakeSshHost {
+    fn push_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+
+    fn emit_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
 }
 
 impl TickHost for FakeSshHost {

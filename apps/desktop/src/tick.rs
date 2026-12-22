@@ -6,11 +6,13 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use app_kernel::{
-    AppCommand, AppEvent, Environment, PaneId, PersistTarget, PtySendResult, RedactedString, TabId,
-    TerminalHost, VaultHost, VaultLockState, VaultStatusProjection, VaultUnlockMode, WorkspaceHost,
+    AppCommand, AppEvent, Environment, HostExplorerHost, HostId, OpenHostTarget, PaneId,
+    PersistTarget, PtySendResult, RedactedString, SplitAxis, SplitId, TabId, TerminalHost,
+    VaultHost, VaultLockState, VaultStatusProjection, VaultUnlockMode, WorkspaceHost,
     WorkspaceLayout, WorkspaceVisibilityDiff,
 };
 use app_kit::EnvironmentTokens;
+use feature_host_explorer::{HostExplorerAction, HostExplorerState};
 use feature_terminal_surface::{HoverLinkAction, TerminalSurfaceState};
 use rune_kit::shell::TabDragState;
 use ssh_core::{AuthChallenge, SshEvent, TransportSessionState};
@@ -161,14 +163,28 @@ pub enum TickInput {
     HoverCardHovered(bool),
     HoverLinkAction(HoverLinkAction),
     AuthDialog(AuthDialogAction),
+    HostExplorer(HostExplorerAction),
     Command(AppCommand),
+}
+
+/// Result of opening a **Host** into a new workspace **Pane** (split or new **Tab**).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenHostPaneOutcome {
+    pub host_id: HostId,
+    pub tab_id: TabId,
+    pub pane_id: PaneId,
+    pub split_id: Option<SplitId>,
+    pub parent_pane_id: Option<PaneId>,
+    pub split_axis: Option<SplitAxis>,
+    pub created_tab: bool,
+    pub visibility: WorkspaceVisibilityDiff,
 }
 
 /// Tier-4 host seam required by the 4-phase tick loop and central `AppCommand` router.
 ///
 /// Keeping `send_vt_control` and `try_send_pty` here (rather than on Tier-2 `TerminalHost`)
 /// guarantees features route all side-effecting PTY/VT traffic through `AppCommand`.
-pub trait TickHost: TerminalHost + WorkspaceHost + VaultHost {
+pub trait TickHost: TerminalHost + WorkspaceHost + VaultHost + HostExplorerHost {
     fn send_vt_control(&mut self, pane_id: PaneId, ctrl: VtControl) -> bool;
     fn try_send_pty(&mut self, pane_id: PaneId, outbound: PtyOutbound) -> PtySendResult;
     fn request_copy_selection(&mut self, pane_id: PaneId, start: GridPos, end: GridPos) -> bool;
@@ -187,6 +203,21 @@ pub trait TickHost: TerminalHost + WorkspaceHost + VaultHost {
     }
     /// Updates the Pane's connected indicator in workspace metadata.
     fn set_pane_connected(&mut self, _pane_id: PaneId, _connected: bool) {}
+
+    /// Updates connected state across all Panes targeting `host_id` (falling back to
+    /// `fallback_pane` for single-pane fake hosts).
+    fn set_host_connected(&mut self, _host_id: HostId, fallback_pane: PaneId, connected: bool) {
+        self.set_pane_connected(fallback_pane, connected);
+    }
+
+    /// Opens a **Host** into a new workspace **Pane** reusing `SessionPool`.
+    fn open_host_pane(
+        &mut self,
+        _host_id: HostId,
+        _target: OpenHostTarget,
+    ) -> Result<OpenHostPaneOutcome, String> {
+        Err("opening host pane is not supported by this host".to_owned())
+    }
 
     fn take_vault_dirty(&mut self) -> bool {
         false
@@ -221,6 +252,7 @@ pub trait TickHost: TerminalHost + WorkspaceHost + VaultHost {
 #[derive(Debug)]
 pub struct AppState {
     pub terminals: BTreeMap<PaneId, TerminalSurfaceState>,
+    pub host_explorer: HostExplorerState,
     pub workspace_layout: WorkspaceLayout,
     pub tab_drag: TabDragState,
     pub active_tokens: EnvironmentTokens,
@@ -261,6 +293,7 @@ impl AppState {
 
         Self {
             terminals,
+            host_explorer: HostExplorerState::new(),
             workspace_layout: layout.clone(),
             tab_drag: TabDragState::default(),
             active_tokens: EnvironmentTokens::for_environment(Environment::Dev, true),
@@ -360,7 +393,7 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
 
     for (pane_id, text) in host.drain_completed_copies() {
         if !text.is_empty() {
-            host.emit_event(AppEvent::ClipboardCopyReady { pane_id, text });
+            TerminalHost::emit_event(host, AppEvent::ClipboardCopyReady { pane_id, text });
             changed = true;
         }
     }
@@ -377,10 +410,13 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         changed = true;
         match event {
             SshEvent::StateChanged {
-                state: next_state, ..
+                host_id,
+                state: next_state,
+                ..
             } => {
                 state.transport_state = next_state;
-                host.set_pane_connected(
+                host.set_host_connected(
+                    host_id,
                     ssh_target_pane,
                     next_state == TransportSessionState::Connected,
                 );
@@ -391,8 +427,8 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
             SshEvent::Error { message, .. } => {
                 state.last_transport_error = Some(message);
             }
-            SshEvent::ChannelClosed { .. } => {
-                host.set_pane_connected(ssh_target_pane, false);
+            SshEvent::ChannelClosed { host_id, .. } => {
+                host.set_host_connected(host_id, ssh_target_pane, false);
             }
         }
     }
@@ -434,6 +470,8 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         changed = true;
     }
 
+    changed |= state.host_explorer.derive(host);
+
     changed
 }
 
@@ -454,6 +492,13 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.auth_dialog.is_open() {
                     host.record_vault_activity(frame.now_secs);
                     state.auth_dialog.handle_key(&key, mods)
+                } else if state.host_explorer.is_modal_open() {
+                    host.record_vault_activity(frame.now_secs);
+                    let h = state.host_explorer.react_key(&key, mods, host);
+                    if h {
+                        state.host_explorer.derive(host);
+                    }
+                    h
                 } else {
                     host.record_vault_activity(frame.now_secs);
                     if let Some(surface) = state.focused_terminal_mut() {
@@ -468,6 +513,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             TickInput::ScrollLines(delta) => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.host_explorer.is_modal_open()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
                     host.record_vault_activity(frame.now_secs);
@@ -516,6 +562,10 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.auth_dialog.is_open() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.auth_dialog.handle_paste(&text);
+                } else if state.host_explorer.is_modal_open() {
+                    host.record_vault_activity(frame.now_secs);
+                    changed |= state.host_explorer.react_paste(&text, host);
+                    state.host_explorer.derive(host);
                 } else if let Some(surface) = state.focused_terminal_mut() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= surface.react_paste(&text, host);
@@ -524,6 +574,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             TickInput::ImePreedit { text, cursor_range } => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.host_explorer.is_modal_open()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
                     changed |= surface.react_ime_preedit(text, cursor_range);
@@ -535,6 +586,10 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.auth_dialog.is_open() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.auth_dialog.handle_ime_commit(&text);
+                } else if state.host_explorer.is_modal_open() {
+                    host.record_vault_activity(frame.now_secs);
+                    changed |= state.host_explorer.react_ime_commit(&text, host);
+                    state.host_explorer.derive(host);
                 } else if let Some(surface) = state.focused_terminal_mut() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= surface.react_ime_commit(&text, host);
@@ -553,6 +608,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             } => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.host_explorer.is_modal_open()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
                     host.record_vault_activity(frame.now_secs);
@@ -567,6 +623,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             } => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.host_explorer.is_modal_open()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
                     changed |= surface.react_pointer_drag(x_pt, y_pt, button, mods, host);
@@ -581,6 +638,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             } => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.host_explorer.is_modal_open()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
                     changed |= surface.react_pointer_up(x_pt, y_pt, button, mods, cancelled, host);
@@ -589,6 +647,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             TickInput::PointerMove { x_pt, y_pt, mods } => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.host_explorer.is_modal_open()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
                     changed |= surface.react_pointer_move(x_pt, y_pt, mods, host);
@@ -602,6 +661,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             } => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.host_explorer.is_modal_open()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
                     host.record_vault_activity(frame.now_secs);
@@ -615,10 +675,13 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 button,
                 mods,
             } => {
-                if vault_unlocked && !state.auth_dialog.is_open() {
+                if vault_unlocked
+                    && !state.auth_dialog.is_open()
+                    && !state.host_explorer.is_modal_open()
+                {
                     host.record_vault_activity(frame.now_secs);
                     if state.focused_pane_id != Some(pane_id) {
-                        host.push_command(AppCommand::FocusPane(pane_id));
+                        TerminalHost::push_command(host, AppCommand::FocusPane(pane_id));
                         changed |= drain_commands(state, host, frame.now_secs);
                     }
                     if let Some(surface) = state.terminal_mut(pane_id) {
@@ -635,6 +698,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             } => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.host_explorer.is_modal_open()
                     && let Some(surface) = state.terminal_mut(pane_id)
                 {
                     changed |= surface.react_pointer_drag(x_pt, y_pt, button, mods, host);
@@ -650,6 +714,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             } => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.host_explorer.is_modal_open()
                     && let Some(surface) = state.terminal_mut(pane_id)
                 {
                     changed |= surface.react_pointer_up(x_pt, y_pt, button, mods, cancelled, host);
@@ -663,6 +728,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             } => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.host_explorer.is_modal_open()
                     && let Some(surface) = state.terminal_mut(pane_id)
                 {
                     changed |= surface.react_pointer_move(x_pt, y_pt, mods, host);
@@ -682,6 +748,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             } => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.host_explorer.is_modal_open()
                     && let Some(surface) = state.terminal_mut(pane_id)
                 {
                     host.record_vault_activity(frame.now_secs);
@@ -699,6 +766,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             TickInput::PaneHoverLinkAction { pane_id, action } => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.host_explorer.is_modal_open()
                     && let Some(surface) = state.terminal_mut(pane_id)
                 {
                     host.record_vault_activity(frame.now_secs);
@@ -708,6 +776,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             TickInput::PointerSelectStart { x_pt, y_pt } => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.host_explorer.is_modal_open()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
                     changed |= surface.react_pointer_select_start(x_pt, y_pt);
@@ -716,6 +785,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             TickInput::PointerSelectMove { x_pt, y_pt } => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.host_explorer.is_modal_open()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
                     changed |= surface.react_pointer_select_move(x_pt, y_pt);
@@ -728,6 +798,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             } => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.host_explorer.is_modal_open()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
                     changed |= surface.react_pointer_select_end(x_pt, y_pt, cancelled);
@@ -736,6 +807,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             TickInput::PointerHover { x_pt, y_pt } => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.host_explorer.is_modal_open()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
                     changed |= surface.react_pointer_hover(x_pt, y_pt);
@@ -757,6 +829,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             TickInput::HoverLinkAction(action) => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.host_explorer.is_modal_open()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
                     host.record_vault_activity(frame.now_secs);
@@ -769,8 +842,17 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     changed |= state.auth_dialog.apply_action(action);
                 }
             }
+            TickInput::HostExplorer(action) => {
+                if vault_unlocked && !state.auth_dialog.is_open() {
+                    host.record_vault_activity(frame.now_secs);
+                    if state.host_explorer.react_action(action, host) {
+                        state.host_explorer.derive(host);
+                        changed = true;
+                    }
+                }
+            }
             TickInput::Command(cmd) => {
-                host.push_command(cmd);
+                TerminalHost::push_command(host, cmd);
                 changed = true;
             }
         }
@@ -813,20 +895,26 @@ fn apply_visibility_diff(
             surface.set_focused(false);
             let _ = surface.react_set_visible(false, host);
         } else {
-            host.push_command(AppCommand::SetPaneVisibility {
-                pane_id,
-                visible: false,
-            });
+            TerminalHost::push_command(
+                host,
+                AppCommand::SetPaneVisibility {
+                    pane_id,
+                    visible: false,
+                },
+            );
         }
     }
     for &pane_id in &diff.shown {
         if let Some(surface) = state.terminals.get_mut(&pane_id) {
             let _ = surface.react_set_visible(true, host);
         } else {
-            host.push_command(AppCommand::SetPaneVisibility {
-                pane_id,
-                visible: true,
-            });
+            TerminalHost::push_command(
+                host,
+                AppCommand::SetPaneVisibility {
+                    pane_id,
+                    visible: true,
+                },
+            );
         }
     }
 }
@@ -846,7 +934,7 @@ fn flush_pending_pty_outbound(state: &mut AppState, host: &mut dyn TickHost) -> 
                 state
                     .pending_pty_outbound
                     .retain(|(queued_pane, _)| *queued_pane != pane_id);
-                host.emit_event(AppEvent::PtyDisconnected { pane_id });
+                TerminalHost::emit_event(host, AppEvent::PtyDisconnected { pane_id });
                 changed = true;
             }
         }
@@ -895,7 +983,7 @@ fn react_vault_lock_key(
                     AppCommand::UnlockVaultWithPassword { password }
                 }
             };
-            host.push_command(cmd);
+            TerminalHost::push_command(host, cmd);
             true
         }
         _ => false,
@@ -927,7 +1015,7 @@ fn send_pty_nonblocking(
             state
                 .pending_pty_outbound
                 .retain(|(queued_pane, _)| *queued_pane != pane_id);
-            host.emit_event(AppEvent::PtyDisconnected { pane_id });
+            TerminalHost::emit_event(host, AppEvent::PtyDisconnected { pane_id });
         }
     }
 }
@@ -944,7 +1032,7 @@ fn enqueue_pending_pty_outbound(
         if let Some(surface) = state.terminals.get_mut(&pane_id) {
             surface.record_backpressure_drop();
         }
-        host.emit_event(AppEvent::PtyBackpressure { pane_id });
+        TerminalHost::emit_event(host, AppEvent::PtyBackpressure { pane_id });
     }
 }
 
@@ -991,10 +1079,13 @@ fn route_command(
             sync_layout_projection(state, host);
             sync_focus_flags(state, Some(out.pane_id));
             host.mark_layout_dirty();
-            host.emit_event(AppEvent::TabCreated {
-                tab_id: out.tab_id,
-                pane_id: out.pane_id,
-            });
+            TerminalHost::emit_event(
+                host,
+                AppEvent::TabCreated {
+                    tab_id: out.tab_id,
+                    pane_id: out.pane_id,
+                },
+            );
             true
         }
         AppCommand::SwitchTab(tab_id) => {
@@ -1007,10 +1098,13 @@ fn route_command(
             sync_focus_flags(state, focused);
             host.mark_layout_dirty();
             if let Some(focused_pane_id) = focused {
-                host.emit_event(AppEvent::TabSwitched {
-                    tab_id,
-                    focused_pane_id,
-                });
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::TabSwitched {
+                        tab_id,
+                        focused_pane_id,
+                    },
+                );
             }
             true
         }
@@ -1028,7 +1122,7 @@ fn route_command(
             sync_layout_projection(state, host);
             sync_focus_flags(state, Some(out.new_focused_pane_id));
             host.mark_layout_dirty();
-            host.emit_event(AppEvent::TabClosed { tab_id });
+            TerminalHost::emit_event(host, AppEvent::TabClosed { tab_id });
             true
         }
         AppCommand::ReorderTab {
@@ -1040,10 +1134,13 @@ fn route_command(
             }
             sync_layout_projection(state, host);
             host.mark_layout_dirty();
-            host.emit_event(AppEvent::TabReordered {
-                from_index,
-                to_index,
-            });
+            TerminalHost::emit_event(
+                host,
+                AppEvent::TabReordered {
+                    from_index,
+                    to_index,
+                },
+            );
             true
         }
         AppCommand::TearOffTab {
@@ -1058,10 +1155,13 @@ fn route_command(
             sync_layout_projection(state, host);
             sync_focus_flags(state, Some(out.new_focused_pane_id));
             host.mark_layout_dirty();
-            host.emit_event(AppEvent::TabTornOff {
-                window_id: out.window_id,
-                tab_id: out.tab_id,
-            });
+            TerminalHost::emit_event(
+                host,
+                AppEvent::TabTornOff {
+                    window_id: out.window_id,
+                    tab_id: out.tab_id,
+                },
+            );
             true
         }
         AppCommand::ReattachTab { window_id, tab_id } => {
@@ -1072,7 +1172,7 @@ fn route_command(
             sync_layout_projection(state, host);
             sync_focus_flags(state, Some(out.focused_pane_id));
             host.mark_layout_dirty();
-            host.emit_event(AppEvent::TabReattached { window_id, tab_id });
+            TerminalHost::emit_event(host, AppEvent::TabReattached { window_id, tab_id });
             true
         }
         AppCommand::SplitPane { pane_id, axis } => {
@@ -1087,13 +1187,16 @@ fn route_command(
             sync_layout_projection(state, host);
             sync_focus_flags(state, host.focused_pane());
             host.mark_layout_dirty();
-            host.emit_event(AppEvent::PaneSplit {
-                tab_id: out.tab_id,
-                split_id: out.split_id,
-                parent_pane_id: pane_id,
-                new_pane_id: out.new_pane_id,
-                axis,
-            });
+            TerminalHost::emit_event(
+                host,
+                AppEvent::PaneSplit {
+                    tab_id: out.tab_id,
+                    split_id: out.split_id,
+                    parent_pane_id: pane_id,
+                    new_pane_id: out.new_pane_id,
+                    axis,
+                },
+            );
             true
         }
         AppCommand::ClosePane(pane_id) => {
@@ -1112,12 +1215,15 @@ fn route_command(
             sync_layout_projection(state, host);
             sync_focus_flags(state, out.new_focused_pane_id);
             host.mark_layout_dirty();
-            host.emit_event(AppEvent::PaneClosed {
-                pane_id,
-                tab_id: owning_tab,
-            });
+            TerminalHost::emit_event(
+                host,
+                AppEvent::PaneClosed {
+                    pane_id,
+                    tab_id: owning_tab,
+                },
+            );
             if let Some(closed_tab) = out.closed_tab_id {
-                host.emit_event(AppEvent::TabClosed { tab_id: closed_tab });
+                TerminalHost::emit_event(host, AppEvent::TabClosed { tab_id: closed_tab });
             }
             true
         }
@@ -1193,19 +1299,19 @@ fn route_command(
         }
         AppCommand::UpdatePaneTitle { pane_id, title } => {
             host.update_pane_title(pane_id, title.clone());
-            host.emit_event(AppEvent::PaneTitleChanged { pane_id, title });
+            TerminalHost::emit_event(host, AppEvent::PaneTitleChanged { pane_id, title });
             true
         }
         AppCommand::UpdatePaneCwd { pane_id, cwd } => {
             host.update_pane_cwd(pane_id, cwd.clone());
-            host.emit_event(AppEvent::PaneCwdChanged { pane_id, cwd });
+            TerminalHost::emit_event(host, AppEvent::PaneCwdChanged { pane_id, cwd });
             true
         }
         AppCommand::RingBell { pane_id } => {
             if let Some(surface) = state.terminals.get_mut(&pane_id) {
                 surface.record_bell();
             }
-            host.emit_event(AppEvent::PaneBell { pane_id });
+            TerminalHost::emit_event(host, AppEvent::PaneBell { pane_id });
             true
         }
         AppCommand::CopySelection {
@@ -1214,20 +1320,78 @@ fn route_command(
             end,
         } => host.request_copy_selection(pane_id, start, end),
         AppCommand::CopyText { pane_id, text } => {
-            host.emit_event(AppEvent::ClipboardCopyReady { pane_id, text });
+            TerminalHost::emit_event(host, AppEvent::ClipboardCopyReady { pane_id, text });
             true
         }
         AppCommand::RequestClipboardPaste { pane_id } => {
-            host.emit_event(AppEvent::ClipboardPasteRequested { pane_id });
+            TerminalHost::emit_event(host, AppEvent::ClipboardPasteRequested { pane_id });
             true
         }
         AppCommand::OpenExternalUrl { url } => {
-            host.emit_event(AppEvent::OpenExternalUrlRequested { url });
+            TerminalHost::emit_event(host, AppEvent::OpenExternalUrlRequested { url });
             true
         }
         AppCommand::RequestQuickConnect => {
-            host.emit_event(AppEvent::QuickConnectRequested);
+            state.host_explorer.open_quick_connect();
+            state.host_explorer.derive(host);
+            TerminalHost::emit_event(host, AppEvent::QuickConnectRequested);
             true
+        }
+        AppCommand::OpenHostPane { host_id, target } => {
+            match host.open_host_pane(host_id, target) {
+                Ok(out) => {
+                    let visible = host.workspace_summary().active_tab_id == out.tab_id;
+                    state.terminals.insert(
+                        out.pane_id,
+                        TerminalSurfaceState::with_initial_state(out.pane_id, visible, visible),
+                    );
+                    apply_visibility_diff(state, host, &out.visibility);
+                    sync_layout_projection(state, host);
+                    sync_focus_flags(state, Some(out.pane_id));
+                    host.mark_layout_dirty();
+                    if state.transport_state == TransportSessionState::Disconnected {
+                        state.transport_state = TransportSessionState::Connecting;
+                    }
+                    if out.created_tab {
+                        TerminalHost::emit_event(
+                            host,
+                            AppEvent::TabCreated {
+                                tab_id: out.tab_id,
+                                pane_id: out.pane_id,
+                            },
+                        );
+                    } else if let (Some(split_id), Some(parent_pane_id), Some(axis)) =
+                        (out.split_id, out.parent_pane_id, out.split_axis)
+                    {
+                        TerminalHost::emit_event(
+                            host,
+                            AppEvent::PaneSplit {
+                                tab_id: out.tab_id,
+                                split_id,
+                                parent_pane_id,
+                                new_pane_id: out.pane_id,
+                                axis,
+                            },
+                        );
+                    }
+                    TerminalHost::emit_event(
+                        host,
+                        AppEvent::HostPaneOpened {
+                            host_id: out.host_id,
+                            tab_id: out.tab_id,
+                            pane_id: out.pane_id,
+                        },
+                    );
+                    true
+                }
+                Err(reason) => {
+                    TerminalHost::emit_event(
+                        host,
+                        AppEvent::HostPaneOpenFailed { host_id, reason },
+                    );
+                    true
+                }
+            }
         }
         cmd @ (AppCommand::UnlockVaultWithPassword { .. }
         | AppCommand::InitializeVaultArgon2 { .. }

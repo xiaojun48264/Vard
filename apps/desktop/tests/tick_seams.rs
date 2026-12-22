@@ -3,9 +3,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use app_kernel::{
-    AppCommand, AppEvent, Environment, HostId, HostSummary, PaneId, PaneSummary, PtySendResult,
-    TabId, TerminalHost, VaultHost, VaultLockState, VaultStatusProjection, VaultUnlockMode,
-    WorkspaceHost, WorkspaceSummary,
+    AppCommand, AppEvent, Environment, HostExplorerHost, HostId, HostSummary, PaneId, PaneSummary,
+    PtySendResult, TabId, TerminalHost, VaultHost, VaultLockState, VaultStatusProjection,
+    VaultUnlockMode, WorkspaceHost, WorkspaceSummary,
 };
 use bytes::Bytes;
 use crossbeam_channel::{Receiver, TryRecvError};
@@ -150,6 +150,16 @@ impl VaultHost for FakeHost {
     fn mark_vault_dirty(&mut self) {}
 
     fn mark_vard_ssh_config_dirty(&mut self) {}
+}
+
+impl HostExplorerHost for FakeHost {
+    fn push_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+
+    fn emit_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
 }
 
 impl TickHost for FakeHost {
@@ -553,7 +563,8 @@ fn tick_react_enforces_whitelist_passthrough_bracketed_paste_ime_copy_and_hover_
     });
     run_tick(&mut state, &mut host, &frame);
 
-    // 1. Ctrl+C, Ctrl+R, and Global Ctrl+K (takes_from_pane = false) MUST pass losslessly to PTY.
+    // 1. Ctrl+C and Ctrl+R MUST pass losslessly to PTY, while Ctrl+K (`takes_from_pane = true`)
+    //    opens Quick Connect without leaking bytes to PTY (Issue #8).
     state.push_input(TickInput::Key {
         key: TerminalKey::Text("c".into()),
         mods: TerminalModifiers::CTRL,
@@ -573,10 +584,20 @@ fn tick_react_enforces_whitelist_passthrough_bracketed_paste_ime_copy_and_hover_
         vec![
             PtyOutbound::Bytes(Bytes::from_static(b"\x03")),
             PtyOutbound::Bytes(Bytes::from_static(b"\x12")),
-            PtyOutbound::Bytes(Bytes::from_static(b"\x0b")),
         ],
-        "Ctrl+C, Ctrl+R, and unfocused-only Ctrl+K must pass losslessly to focused terminal PTY"
+        "Ctrl+C and Ctrl+R must pass losslessly to focused terminal PTY; Ctrl+K must not leak"
     );
+    assert!(
+        state.host_explorer.is_quick_connect_open(),
+        "Ctrl+K must open Quick Connect modal even when terminal Pane is focused"
+    );
+    // Close Quick Connect before continuing terminal paste / IME checks below.
+    state.push_input(TickInput::Key {
+        key: TerminalKey::Escape,
+        mods: TerminalModifiers::NONE,
+    });
+    run_tick(&mut state, &mut host, &frame);
+    assert!(!state.host_explorer.is_quick_connect_open());
     host.sent_pty_outbounds.clear();
 
     // 2. Multi-line paste in bracketed paste mode wraps in ESC[200~ ... ESC[201~.

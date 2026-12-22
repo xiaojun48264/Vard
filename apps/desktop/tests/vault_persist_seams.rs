@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use app_kernel::{
-    AppCommand, AppEvent, Environment, HostId, HostSummary, PaneId, PaneSummary, PersistTarget,
-    PtySendResult, RedactedString, TabId, TerminalHost, VaultHost, VaultLockState,
+    AppCommand, AppEvent, Environment, HostExplorerHost, HostId, HostSummary, PaneId, PaneSummary,
+    PersistTarget, PtySendResult, RedactedString, TabId, TerminalHost, VaultHost, VaultLockState,
     VaultStatusProjection, VaultUnlockMode, WorkspaceHost, WorkspaceSummary,
 };
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
@@ -117,6 +117,16 @@ impl VaultHost for FakeVaultTickHost {
     }
     fn mark_vard_ssh_config_dirty(&mut self) {
         self.vard_ssh_config_dirty = true;
+    }
+}
+
+impl HostExplorerHost for FakeVaultTickHost {
+    fn push_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+
+    fn emit_event(&mut self, event: AppEvent) {
+        self.events.push(event);
     }
 }
 

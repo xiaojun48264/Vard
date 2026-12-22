@@ -3,7 +3,7 @@
 
 use std::fmt;
 
-use crate::{Environment, HostId};
+use crate::{AppCommand, AppEvent, Environment, GroupId, HostId};
 
 /// Unlock mode governing how the **Vault** DEK is wrapped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -37,6 +37,14 @@ pub enum HostSource {
     VaultOverridingSshConfig,
 }
 
+/// Read-only hierarchical **Host** group projection shared across Tier-2 features.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostGroupSummary {
+    pub id: GroupId,
+    pub name: String,
+    pub parent_id: Option<GroupId>,
+}
+
 /// Read-only **Host** summary projection shared across Tier-2 features.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostSummary {
@@ -47,9 +55,32 @@ pub struct HostSummary {
     pub port: u16,
     pub user: Option<String>,
     pub environment: Environment,
+    pub group_id: Option<GroupId>,
     pub jump_chain: Vec<String>,
     pub tags: Vec<String>,
     pub source: HostSource,
+}
+
+/// Input payload for creating or updating a **Host** strictly inside the encrypted **Vault**.
+///
+/// Editing an `~/.ssh/config` read-only host passes `host_id: None` with its matching `alias` so
+/// the **Vault** creates an override record (`HostSource::VaultOverridingSshConfig`) without ever
+/// modifying `~/.ssh/config` (`ADR-0002`, Red Line #7).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostDraft {
+    pub host_id: Option<HostId>,
+    pub alias: String,
+    pub label: Option<String>,
+    pub hostname: String,
+    pub port: Option<u16>,
+    pub user: Option<String>,
+    pub environment: Environment,
+    pub group_id: Option<GroupId>,
+    pub tags: Vec<String>,
+    pub jump_chain: Option<Vec<String>>,
+    pub identity_file: Option<String>,
+    pub password: Option<RedactedString>,
+    pub export_to_ssh_config: bool,
 }
 
 /// Read-only **Vault** status projection exposed to UI shells and Tier-2 features.
@@ -113,10 +144,36 @@ impl fmt::Debug for RedactedString {
     }
 }
 
-/// Narrow non-generic host interface for **Vault** status and dirty signaling (`ADR-0003`).
+/// Narrow non-generic host interface for **Vault** status, **Host**/group CRUD, and dirty
+/// signaling (`ADR-0002`, `ADR-0003`).
 pub trait VaultHost {
     fn vault_status(&self) -> VaultStatusProjection;
     fn host_summaries(&self) -> Vec<HostSummary>;
+    fn group_summaries(&self) -> Vec<HostGroupSummary> {
+        Vec::new()
+    }
+    fn upsert_host(&mut self, _draft: HostDraft) -> Result<HostId, String> {
+        Err("vault host editing is not supported by this host".to_owned())
+    }
+    fn delete_host(&mut self, _host_id: HostId) -> Result<bool, String> {
+        Err("vault host deletion is not supported by this host".to_owned())
+    }
+    fn create_group(
+        &mut self,
+        _name: String,
+        _parent_id: Option<GroupId>,
+    ) -> Result<GroupId, String> {
+        Err("vault group creation is not supported by this host".to_owned())
+    }
+    fn delete_group(&mut self, _group_id: GroupId) -> Result<bool, String> {
+        Err("vault group deletion is not supported by this host".to_owned())
+    }
     fn mark_vault_dirty(&mut self);
     fn mark_vard_ssh_config_dirty(&mut self);
+}
+
+/// Narrow non-generic host interface for `feature-host-explorer` (`ADR-0003`).
+pub trait HostExplorerHost: VaultHost {
+    fn push_command(&mut self, cmd: AppCommand);
+    fn emit_event(&mut self, event: AppEvent);
 }
