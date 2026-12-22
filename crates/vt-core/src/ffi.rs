@@ -581,8 +581,76 @@ pub struct GhosttyTerminal {
     row_cells: GhosttyRowCellsRaw,
     last_bracketed_paste_mode: bool,
     last_mouse_mode: MouseModeState,
+    alt_osc133_tracker: AltScreenOsc133Tracker,
     // Statically prevents `Send` and `Sync` (ADR-0001).
     _not_send_sync: PhantomData<*const ()>,
+}
+
+/// Lightweight byte-stream tracker distinguishing true OSC 133 passthrough emitted *inside*
+/// Alternate Screen (e.g. `tmux`) from stale primary-screen `OSC 133;B` state carried across
+/// `\x1b[?1049h` when a remote shell omits `OSC 133;C` before launching `vim`/`htop`.
+#[derive(Default)]
+struct AltScreenOsc133Tracker {
+    in_alt_screen: bool,
+    osc133_seen_on_alt: bool,
+    tail: Vec<u8>,
+}
+
+impl AltScreenOsc133Tracker {
+    fn feed(&mut self, bytes: &[u8]) {
+        // Combine up to 16 trailing bytes from the previous chunk so split escape sequences match.
+        let mut combined = Vec::with_capacity(self.tail.len() + bytes.len());
+        combined.extend_from_slice(&self.tail);
+        combined.extend_from_slice(bytes);
+
+        let start_scan = 0usize;
+        let len = combined.len();
+        let mut i = start_scan;
+        while i < len {
+            if combined[i] == 0x1b && i + 1 < len {
+                let rest = &combined[i..];
+                if rest.starts_with(b"\x1b[?1049h")
+                    || rest.starts_with(b"\x1b[?1047h")
+                    || rest.starts_with(b"\x1b[?47h")
+                {
+                    self.in_alt_screen = true;
+                    self.osc133_seen_on_alt = false;
+                    i += 2;
+                    continue;
+                }
+                if rest.starts_with(b"\x1b[?1049l")
+                    || rest.starts_with(b"\x1b[?1047l")
+                    || rest.starts_with(b"\x1b[?47l")
+                {
+                    self.in_alt_screen = false;
+                    self.osc133_seen_on_alt = false;
+                    i += 2;
+                    continue;
+                }
+                if rest.starts_with(b"\x1b]133;") && rest.len() >= 7 {
+                    match rest[6] {
+                        b'A' | b'B' => {
+                            if self.in_alt_screen {
+                                self.osc133_seen_on_alt = true;
+                            }
+                        }
+                        b'C' | b'D' => {
+                            self.osc133_seen_on_alt = false;
+                        }
+                        _ => {}
+                    }
+                    i += 7;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+
+        const KEEP_TAIL: usize = 16;
+        let keep_from = len.saturating_sub(KEEP_TAIL);
+        self.tail.clear();
+        self.tail.extend_from_slice(&combined[keep_from..]);
+    }
 }
 
 impl GhosttyTerminal {
@@ -633,6 +701,7 @@ impl GhosttyTerminal {
             row_cells,
             last_bracketed_paste_mode: false,
             last_mouse_mode: MouseModeState::default(),
+            alt_osc133_tracker: AltScreenOsc133Tracker::default(),
             _not_send_sync: PhantomData,
         };
 
@@ -710,6 +779,7 @@ impl GhosttyTerminal {
         if bytes.is_empty() {
             return;
         }
+        self.alt_osc133_tracker.feed(bytes);
         // SAFETY: `self.raw` is valid and `bytes` is a live byte slice.
         unsafe {
             ghostty_terminal_vt_write(self.raw, bytes.as_ptr(), bytes.len());
@@ -1236,17 +1306,26 @@ impl GhosttyTerminal {
         };
 
         let is_alt_screen = self.is_alt_screen();
+        if !is_alt_screen {
+            self.alt_osc133_tracker.in_alt_screen = false;
+            self.alt_osc133_tracker.osc133_seen_on_alt = false;
+        }
         let sb = self.scrollbar();
         let scrollback_len = self.scrollback_rows();
         let max_top = sb.total.saturating_sub(sb.len);
         let viewport_offset = max_top.saturating_sub(sb.offset) as usize;
 
-        let current_command_line = extract_current_command_line(
+        let (current_command_line, has_osc133) = extract_current_command_line(
             &viewport_rows,
             &row_semantic_kinds,
             &row_wrap_continuations,
             cursor,
         );
+        let osc133_command_active = if is_alt_screen {
+            has_osc133 && self.alt_osc133_tracker.osc133_seen_on_alt
+        } else {
+            has_osc133
+        };
 
         Some(RenderSnapshot {
             cols,
@@ -1257,6 +1336,7 @@ impl GhosttyTerminal {
             bracketed_paste_mode,
             mouse_mode,
             current_command_line,
+            osc133_command_active,
             dirty_rows,
             grid: ViewportGrid {
                 rows: viewport_rows,
@@ -1316,22 +1396,24 @@ fn read_cell_utf8(cells: GhosttyRowCellsRaw, buf: &mut Vec<u8>) -> String {
     String::from_utf8_lossy(&buf[..gbuf.len]).into_owned()
 }
 
-/// Extracts the current command line:
+/// Extracts the current command line and whether OSC 133 semantic markers are active on the
+/// cursor's logical line:
 /// 1. When OSC 133 semantic prompt/input markers exist on the cursor's logical line, extract ONLY
-///    `INPUT` cells (returning `None` if the input zone is still empty, never returning the prompt).
+///    `INPUT` cells (returning `(None, true)` if the input zone is still empty, never returning
+///    the prompt).
 /// 2. Fall back to the full logical line containing the cursor only when OSC 133 is absent.
 fn extract_current_command_line(
     rows: &[ViewportRow],
     semantic_kinds: &[Vec<c_int>],
     wrap_continuations: &[bool],
     cursor: CursorSnapshot,
-) -> Option<String> {
+) -> (Option<String>, bool) {
     if !cursor.in_viewport {
-        return None;
+        return (None, false);
     }
     let cur_row = usize::from(cursor.row);
     if cur_row >= rows.len() {
-        return None;
+        return (None, false);
     }
 
     // Walk backward to the start of the soft-wrapped logical line.
@@ -1368,7 +1450,7 @@ fn extract_current_command_line(
     }
     if has_osc133 {
         let trimmed = osc_input.trim().to_owned();
-        return (!trimmed.is_empty()).then_some(trimmed);
+        return ((!trimmed.is_empty()).then_some(trimmed), true);
     }
 
     // 2. Fallback: full logical line text at the cursor when OSC 133 is not in use.
@@ -1379,7 +1461,7 @@ fn extract_current_command_line(
         }
     }
     let trimmed = fallback.trim().to_owned();
-    (!trimmed.is_empty()).then_some(trimmed)
+    ((!trimmed.is_empty()).then_some(trimmed), false)
 }
 
 /// Default VT220 + ANSI color device attributes responder so DA1 (`CSI c`) and DA2 (`CSI > c`)

@@ -88,6 +88,7 @@ pub struct DesktopHost {
     sftp: DesktopSftpRuntime,
     metrics: DesktopMetricsRuntime,
     tunnel: DesktopTunnelRuntime,
+    strict_danger_guard_hosts: HashSet<HostId>,
 }
 
 impl DesktopHost {
@@ -202,6 +203,7 @@ impl DesktopHost {
             sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
             metrics,
             tunnel: DesktopTunnelRuntime::new_disconnected(waker_for_tunnel),
+            strict_danger_guard_hosts: HashSet::new(),
         }
     }
 
@@ -299,6 +301,7 @@ impl DesktopHost {
             sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
             metrics,
             tunnel: DesktopTunnelRuntime::new_disconnected(waker_for_tunnel),
+            strict_danger_guard_hosts: HashSet::new(),
         }
     }
 
@@ -390,6 +393,7 @@ impl DesktopHost {
             sftp,
             metrics,
             tunnel,
+            strict_danger_guard_hosts: HashSet::new(),
         }
     }
 
@@ -441,6 +445,15 @@ impl DesktopHost {
         if let Some(pane) = self.panes.get_mut(&pane_id) {
             pane.summary.host_label = host_label.into();
             pane.summary.environment = environment;
+        }
+    }
+
+    /// Enables or disables per-**Host** strict screen-scraping mode on Alternate Screen (`ADR-0004`).
+    pub fn set_host_strict_danger_guard(&mut self, host_id: HostId, enabled: bool) {
+        if enabled {
+            self.strict_danger_guard_hosts.insert(host_id);
+        } else {
+            self.strict_danger_guard_hosts.remove(&host_id);
         }
     }
 
@@ -1244,5 +1257,11 @@ impl TickHost for DesktopHost {
             return;
         };
         self.sync_metrics_for_pane(pane_id);
+    }
+
+    fn is_pane_strict_danger_guard(&self, pane_id: PaneId) -> bool {
+        self.panes
+            .get(&pane_id)
+            .is_some_and(|p| self.strict_danger_guard_hosts.contains(&p.summary.host_id))
     }
 }

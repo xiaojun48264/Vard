@@ -186,6 +186,9 @@ pub struct RenderSnapshot {
     pub mouse_mode: MouseModeState,
     /// Current command line text (OSC 133 input zone preferred, fallback to cursor logical line).
     pub current_command_line: Option<String>,
+    /// Whether OSC 133 semantic prompt/input markers are active on the cursor's logical line
+    /// (enables Danger Guard Enter inspection even on Alternate Screen via OSC 133 passthrough).
+    pub osc133_command_active: bool,
     /// Dirty row mask aligned with `grid.rows`.
     pub dirty_rows: Vec<bool>,
     pub grid: ViewportGrid,
