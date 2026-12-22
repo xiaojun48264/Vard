@@ -3,11 +3,41 @@
 
 use std::path::PathBuf;
 
-use crate::{AppCommand, AppEvent, HostId, PaneId};
+use crate::{AppCommand, AppEvent, HostId, PaneId, TabId};
 
 /// Unique identifier for a queued, running, or historical SFTP file transfer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct SftpTransferId(pub u64);
+
+/// Unique identifier for an isolated local safe-edit session of a remote SFTP file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct SftpEditId(pub u64);
+
+/// Lifecycle state of an active SFTP remote-file local safe-edit session.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SftpEditStatus {
+    #[default]
+    Opening,
+    Editing,
+    Modified,
+    Uploading,
+    Conflict,
+    Closed,
+}
+
+/// Optimistic concurrency conflict details captured when the remote file changed while being
+/// edited locally.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SftpEditConflict {
+    pub baseline_hash: String,
+    pub baseline_mtime: Option<u64>,
+    pub baseline_size: u64,
+    pub remote_hash: String,
+    pub remote_mtime: Option<u64>,
+    pub remote_size: u64,
+    pub local_content: String,
+    pub remote_content: String,
+}
 
 /// Remote filesystem entry kind reported by SFTP `readdir` / `stat`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -130,6 +160,60 @@ pub enum SftpEvent {
         refresh_path: String,
     },
     TransferUpdated(SftpTransferItem),
+    EditSessionOpened {
+        edit_id: SftpEditId,
+        host_id: HostId,
+        tab_id: Option<TabId>,
+        pane_id: Option<PaneId>,
+        remote_path: String,
+        local_path: PathBuf,
+        baseline_content: String,
+        baseline_hash: String,
+        baseline_mtime: Option<u64>,
+        baseline_size: u64,
+    },
+    EditLocalChanged {
+        edit_id: SftpEditId,
+        host_id: HostId,
+        remote_path: String,
+        local_content: String,
+        local_hash: String,
+    },
+    EditUploadCompleted {
+        edit_id: SftpEditId,
+        host_id: HostId,
+        remote_path: String,
+        new_baseline_content: String,
+        new_baseline_hash: String,
+        new_mtime: Option<u64>,
+        new_size: u64,
+    },
+    EditConflictDetected {
+        edit_id: SftpEditId,
+        host_id: HostId,
+        remote_path: String,
+        conflict: SftpEditConflict,
+    },
+    EditReloadedFromRemote {
+        edit_id: SftpEditId,
+        host_id: HostId,
+        remote_path: String,
+        baseline_content: String,
+        baseline_hash: String,
+        baseline_mtime: Option<u64>,
+        baseline_size: u64,
+    },
+    EditSessionClosed {
+        edit_id: SftpEditId,
+        host_id: HostId,
+        remote_path: String,
+    },
+    EditError {
+        edit_id: Option<SftpEditId>,
+        host_id: HostId,
+        remote_path: String,
+        message: String,
+    },
     Error {
         host_id: HostId,
         message: String,

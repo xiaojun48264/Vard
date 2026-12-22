@@ -10,17 +10,43 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use app_kernel::{
-    AppCommand, AppEvent, HostId, PaneId, SftpConnectionStatus, SftpEntry, SftpEntryKind,
-    SftpEvent, SftpHost, SftpTargetContext, SftpTransferId, SftpTransferItem, join_remote_path,
-    normalize_remote_path, parent_remote_path,
+    AppCommand, AppEvent, HostId, PaneId, SftpConnectionStatus, SftpEditConflict, SftpEditId,
+    SftpEditStatus, SftpEntry, SftpEntryKind, SftpEvent, SftpHost, SftpTargetContext,
+    SftpTransferId, SftpTransferItem, TabId, join_remote_path, normalize_remote_path,
+    parent_remote_path,
 };
+use rune_kit::diff::{DiffMode, DiffState, FileDiff};
 use rune_kit::{SortDir, TableState};
 
 pub use view::{
-    SFTP_DELETE_BTN_KEY, SFTP_DOWNLOAD_BTN_KEY, SFTP_FILE_TABLE_KEY, SFTP_FOLLOW_CWD_BTN_KEY,
-    SFTP_MKDIR_BTN_KEY, SFTP_PANEL_KEY, SFTP_REFRESH_BTN_KEY, SFTP_TRANSFER_QUEUE_KEY,
-    SFTP_UP_BTN_KEY, build_sftp_panel,
+    SFTP_DELETE_BTN_KEY, SFTP_DIFF_CANCEL_BTN_KEY, SFTP_DIFF_CLOSE_SESSION_BTN_KEY,
+    SFTP_DIFF_CONFIRM_BTN_KEY, SFTP_DIFF_CONFLICT_BANNER_KEY, SFTP_DIFF_DIALOG_KEY,
+    SFTP_DIFF_DIALOG_PANEL_KEY, SFTP_DIFF_FORCE_BTN_KEY, SFTP_DIFF_MODE_BTN_KEY,
+    SFTP_DIFF_RELOAD_BTN_KEY, SFTP_DIFF_VIEW_KEY, SFTP_DOWNLOAD_BTN_KEY, SFTP_EDIT_BANNER_KEY,
+    SFTP_EDIT_BTN_KEY, SFTP_FILE_TABLE_KEY, SFTP_FOLLOW_CWD_BTN_KEY, SFTP_MKDIR_BTN_KEY,
+    SFTP_PANEL_KEY, SFTP_REFRESH_BTN_KEY, SFTP_TRANSFER_QUEUE_KEY, SFTP_UP_BTN_KEY,
+    build_sftp_diff_overlay, build_sftp_panel,
 };
+
+/// UI projection of a single active isolated remote-file safe-edit session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SftpEditSessionUi {
+    pub edit_id: SftpEditId,
+    pub host_id: HostId,
+    pub tab_id: Option<TabId>,
+    pub pane_id: Option<PaneId>,
+    pub remote_path: String,
+    pub local_path: PathBuf,
+    pub baseline_content: String,
+    pub baseline_hash: String,
+    pub baseline_mtime: Option<u64>,
+    pub baseline_size: u64,
+    pub local_content: String,
+    pub local_hash: String,
+    pub status: SftpEditStatus,
+    pub conflict: Option<SftpEditConflict>,
+    pub last_error: Option<String>,
+}
 
 /// Private Tier-2 UI state for the virtualized SFTP browser and concurrent transfer queue.
 pub struct SftpBrowserState {
@@ -37,6 +63,10 @@ pub struct SftpBrowserState {
     last_error: Option<String>,
     entries: Vec<SftpEntry>,
     transfers: Vec<SftpTransferItem>,
+    active_edits: Vec<SftpEditSessionUi>,
+    active_diff_edit_id: Option<SftpEditId>,
+    diff_state: DiffState,
+    diff_mode: DiffMode,
     pub file_table: TableState,
     sort_col: String,
     sort_dir: SortDir,
@@ -58,6 +88,8 @@ impl fmt::Debug for SftpBrowserState {
             .field("loading", &self.loading)
             .field("entry_count", &self.entries.len())
             .field("transfer_count", &self.transfers.len())
+            .field("active_edit_count", &self.active_edits.len())
+            .field("active_diff_edit_id", &self.active_diff_edit_id)
             .finish()
     }
 }
@@ -94,6 +126,10 @@ impl SftpBrowserState {
             last_error: None,
             entries: Vec::new(),
             transfers: Vec::new(),
+            active_edits: Vec::new(),
+            active_diff_edit_id: None,
+            diff_state: DiffState::default(),
+            diff_mode: DiffMode::Unified,
             file_table,
             sort_col: "name".to_owned(),
             sort_dir: SortDir::Ascending,
@@ -149,6 +185,57 @@ impl SftpBrowserState {
 
     pub fn transfers(&self) -> &[SftpTransferItem] {
         &self.transfers
+    }
+
+    pub fn active_edit_sessions(&self) -> &[SftpEditSessionUi] {
+        &self.active_edits
+    }
+
+    pub fn is_diff_modal_open(&self) -> bool {
+        self.active_diff_session().is_some()
+    }
+
+    pub fn active_diff_session(&self) -> Option<&SftpEditSessionUi> {
+        let id = self.active_diff_edit_id?;
+        self.active_edits.iter().find(|s| s.edit_id == id)
+    }
+
+    pub fn diff_state(&self) -> &DiffState {
+        &self.diff_state
+    }
+
+    pub fn diff_state_mut(&mut self) -> &mut DiffState {
+        &mut self.diff_state
+    }
+
+    pub fn diff_mode(&self) -> DiffMode {
+        self.diff_mode
+    }
+
+    pub fn set_diff_mode(&mut self, mode: DiffMode) {
+        self.diff_mode = mode;
+        self.diff_state.set_mode(mode);
+    }
+
+    /// Marks an edit session as uploading when triggered directly via an `AppCommand` from the UI.
+    pub fn note_edit_uploading(&mut self, edit_id: SftpEditId) {
+        if let Some(sess) = self.active_edits.iter_mut().find(|s| s.edit_id == edit_id) {
+            sess.status = SftpEditStatus::Uploading;
+            sess.last_error = None;
+        }
+    }
+
+    /// Inserts or replaces an edit session and opens its `DiffView` modal directly (for
+    /// deterministic Rune headless UI tests).
+    pub fn open_diff_session_for_test(&mut self, session: SftpEditSessionUi) {
+        let edit_id = session.edit_id;
+        if let Some(existing) = self.active_edits.iter_mut().find(|s| s.edit_id == edit_id) {
+            *existing = session;
+        } else {
+            self.active_edits.push(session);
+        }
+        self.active_diff_edit_id = Some(edit_id);
+        self.rebuild_diff_state();
     }
 
     pub fn default_download_dir(&self) -> &Path {
@@ -249,6 +336,198 @@ impl SftpBrowserState {
                         status: item.status.clone(),
                     });
                     self.upsert_transfer(item);
+                    changed = true;
+                }
+                SftpEvent::EditSessionOpened {
+                    edit_id,
+                    host_id,
+                    tab_id,
+                    pane_id,
+                    remote_path,
+                    local_path,
+                    baseline_content,
+                    baseline_hash,
+                    baseline_mtime,
+                    baseline_size,
+                } => {
+                    let normalized = normalize_remote_path(&remote_path);
+                    let session = SftpEditSessionUi {
+                        edit_id,
+                        host_id,
+                        tab_id,
+                        pane_id,
+                        remote_path: normalized.clone(),
+                        local_path: local_path.clone(),
+                        baseline_content: baseline_content.clone(),
+                        baseline_hash: baseline_hash.clone(),
+                        baseline_mtime,
+                        baseline_size,
+                        local_content: baseline_content,
+                        local_hash: baseline_hash,
+                        status: SftpEditStatus::Editing,
+                        conflict: None,
+                        last_error: None,
+                    };
+                    if let Some(existing) =
+                        self.active_edits.iter_mut().find(|s| s.edit_id == edit_id)
+                    {
+                        *existing = session;
+                    } else {
+                        self.active_edits.push(session);
+                    }
+                    host.emit_sftp_event(AppEvent::SftpEditOpened {
+                        edit_id,
+                        host_id,
+                        remote_path: normalized,
+                        local_path,
+                    });
+                    changed = true;
+                }
+                SftpEvent::EditLocalChanged {
+                    edit_id,
+                    host_id,
+                    remote_path,
+                    local_content,
+                    local_hash,
+                } => {
+                    let normalized = normalize_remote_path(&remote_path);
+                    if let Some(sess) = self.active_edits.iter_mut().find(|s| s.edit_id == edit_id)
+                    {
+                        sess.local_content = local_content;
+                        sess.local_hash = local_hash;
+                        sess.status = SftpEditStatus::Modified;
+                        sess.conflict = None;
+                        sess.last_error = None;
+                        self.active_diff_edit_id = Some(edit_id);
+                        self.rebuild_diff_state();
+                        host.emit_sftp_event(AppEvent::SftpEditDiffReady {
+                            edit_id,
+                            host_id,
+                            remote_path: normalized,
+                        });
+                        changed = true;
+                    }
+                }
+                SftpEvent::EditUploadCompleted {
+                    edit_id,
+                    host_id,
+                    remote_path,
+                    new_baseline_content,
+                    new_baseline_hash,
+                    new_mtime,
+                    new_size,
+                } => {
+                    let normalized = normalize_remote_path(&remote_path);
+                    if let Some(sess) = self.active_edits.iter_mut().find(|s| s.edit_id == edit_id)
+                    {
+                        sess.baseline_content = new_baseline_content.clone();
+                        sess.baseline_hash = new_baseline_hash.clone();
+                        sess.baseline_mtime = new_mtime;
+                        sess.baseline_size = new_size;
+                        sess.local_content = new_baseline_content;
+                        sess.local_hash = new_baseline_hash;
+                        sess.status = SftpEditStatus::Editing;
+                        sess.conflict = None;
+                        sess.last_error = None;
+                    }
+                    if self.active_diff_edit_id == Some(edit_id) {
+                        self.active_diff_edit_id = None;
+                        self.diff_state = DiffState::default();
+                    }
+                    host.emit_sftp_event(AppEvent::SftpEditUploaded {
+                        edit_id,
+                        host_id,
+                        remote_path: normalized,
+                    });
+                    changed = true;
+                }
+                SftpEvent::EditConflictDetected {
+                    edit_id,
+                    host_id,
+                    remote_path,
+                    conflict,
+                } => {
+                    let normalized = normalize_remote_path(&remote_path);
+                    if let Some(sess) = self.active_edits.iter_mut().find(|s| s.edit_id == edit_id)
+                    {
+                        sess.local_content = conflict.local_content.clone();
+                        sess.status = SftpEditStatus::Conflict;
+                        sess.conflict = Some(conflict);
+                        sess.last_error = None;
+                        self.active_diff_edit_id = Some(edit_id);
+                        self.rebuild_diff_state();
+                        host.emit_sftp_event(AppEvent::SftpEditConflict {
+                            edit_id,
+                            host_id,
+                            remote_path: normalized,
+                        });
+                        changed = true;
+                    }
+                }
+                SftpEvent::EditReloadedFromRemote {
+                    edit_id,
+                    baseline_content,
+                    baseline_hash,
+                    baseline_mtime,
+                    baseline_size,
+                    ..
+                } => {
+                    if let Some(sess) = self.active_edits.iter_mut().find(|s| s.edit_id == edit_id)
+                    {
+                        sess.baseline_content = baseline_content.clone();
+                        sess.baseline_hash = baseline_hash.clone();
+                        sess.baseline_mtime = baseline_mtime;
+                        sess.baseline_size = baseline_size;
+                        sess.local_content = baseline_content;
+                        sess.local_hash = baseline_hash;
+                        sess.status = SftpEditStatus::Editing;
+                        sess.conflict = None;
+                        sess.last_error = None;
+                        if self.active_diff_edit_id == Some(edit_id) {
+                            self.active_diff_edit_id = None;
+                            self.diff_state = DiffState::default();
+                        }
+                        changed = true;
+                    }
+                }
+                SftpEvent::EditSessionClosed {
+                    edit_id,
+                    host_id,
+                    remote_path,
+                } => {
+                    let normalized = normalize_remote_path(&remote_path);
+                    self.active_edits.retain(|s| s.edit_id != edit_id);
+                    if self.active_diff_edit_id == Some(edit_id) {
+                        self.active_diff_edit_id = None;
+                        self.diff_state = DiffState::default();
+                    }
+                    host.emit_sftp_event(AppEvent::SftpEditClosed {
+                        edit_id,
+                        host_id,
+                        remote_path: normalized,
+                    });
+                    changed = true;
+                }
+                SftpEvent::EditError {
+                    edit_id,
+                    host_id,
+                    message,
+                    ..
+                } => {
+                    if let Some(id) = edit_id
+                        && let Some(sess) = self.active_edits.iter_mut().find(|s| s.edit_id == id)
+                    {
+                        sess.last_error = Some(message.clone());
+                        if sess.status == SftpEditStatus::Uploading {
+                            sess.status = if sess.conflict.is_some() {
+                                SftpEditStatus::Conflict
+                            } else {
+                                SftpEditStatus::Modified
+                            };
+                        }
+                    }
+                    self.last_error = Some(message.clone());
+                    host.emit_sftp_event(AppEvent::SftpError { host_id, message });
                     changed = true;
                 }
                 SftpEvent::Error { host_id, message } => {
@@ -586,6 +865,144 @@ impl SftpBrowserState {
     ) -> bool {
         host.push_sftp_command(AppCommand::SftpCancelTransfer { transfer_id });
         true
+    }
+
+    /// Requests opening `remote_path` in an isolated local safe-edit session.
+    pub fn react_open_remote_edit(&mut self, remote_path: &str, host: &mut dyn SftpHost) -> bool {
+        let Some(host_id) = self.active_host_id else {
+            return false;
+        };
+        let normalized = normalize_remote_path(remote_path);
+        host.push_sftp_command(AppCommand::SftpOpenRemoteEdit {
+            host_id,
+            remote_path: normalized,
+            tab_id: None,
+            pane_id: self.active_pane_id,
+        });
+        true
+    }
+
+    /// Opens the currently selected non-directory file in an isolated local safe-edit session.
+    pub fn react_edit_selected(&mut self, host: &mut dyn SftpHost) -> bool {
+        let Some(entry) = self.selected_entry().cloned() else {
+            return false;
+        };
+        if entry.is_dir() {
+            return false;
+        }
+        self.react_open_remote_edit(&entry.path, host)
+    }
+
+    /// Confirms upload after reviewing local changes in `DiffView`. Refuses to send a normal
+    /// upload while the session is in `Conflict` state so remote concurrent edits are never
+    /// silently overwritten.
+    pub fn react_confirm_edit_upload(
+        &mut self,
+        edit_id: SftpEditId,
+        host: &mut dyn SftpHost,
+    ) -> bool {
+        let Some(sess) = self.active_edits.iter_mut().find(|s| s.edit_id == edit_id) else {
+            return false;
+        };
+        if sess.status != SftpEditStatus::Modified || sess.conflict.is_some() {
+            return false;
+        }
+        sess.status = SftpEditStatus::Uploading;
+        sess.last_error = None;
+        host.push_sftp_command(AppCommand::SftpConfirmEditUpload { edit_id });
+        true
+    }
+
+    /// Explicitly confirms force-overwriting a conflicting remote file after inspecting the
+    /// conflict diff.
+    pub fn react_force_edit_upload(
+        &mut self,
+        edit_id: SftpEditId,
+        host: &mut dyn SftpHost,
+    ) -> bool {
+        let Some(sess) = self.active_edits.iter_mut().find(|s| s.edit_id == edit_id) else {
+            return false;
+        };
+        if sess.status != SftpEditStatus::Conflict {
+            return false;
+        }
+        sess.status = SftpEditStatus::Uploading;
+        sess.last_error = None;
+        host.push_sftp_command(AppCommand::SftpForceEditUpload { edit_id });
+        true
+    }
+
+    /// Discards local conflicting edits and reloads the latest remote content into the session.
+    pub fn react_reload_edit_from_remote(
+        &mut self,
+        edit_id: SftpEditId,
+        host: &mut dyn SftpHost,
+    ) -> bool {
+        if !self.active_edits.iter().any(|s| s.edit_id == edit_id) {
+            return false;
+        }
+        host.push_sftp_command(AppCommand::SftpReloadEditFromRemote { edit_id });
+        true
+    }
+
+    /// Dismisses the `DiffView` preview modal without uploading or deleting the active session.
+    pub fn react_cancel_diff_preview(&mut self) -> bool {
+        if self.active_diff_edit_id.is_none() {
+            return false;
+        }
+        self.active_diff_edit_id = None;
+        true
+    }
+
+    /// Re-opens the `DiffView` preview modal for an active edit session.
+    pub fn react_reopen_diff_preview(&mut self, edit_id: SftpEditId) -> bool {
+        if !self.active_edits.iter().any(|s| s.edit_id == edit_id) {
+            return false;
+        }
+        self.active_diff_edit_id = Some(edit_id);
+        self.rebuild_diff_state();
+        true
+    }
+
+    /// Requests closing `edit_id` and deleting its private local temp directory.
+    pub fn react_close_edit_session(
+        &mut self,
+        edit_id: SftpEditId,
+        host: &mut dyn SftpHost,
+    ) -> bool {
+        if !self.active_edits.iter().any(|s| s.edit_id == edit_id) {
+            return false;
+        }
+        if self.active_diff_edit_id == Some(edit_id) {
+            self.active_diff_edit_id = None;
+        }
+        host.push_sftp_command(AppCommand::SftpCloseEditSession { edit_id });
+        true
+    }
+
+    fn rebuild_diff_state(&mut self) {
+        let Some(sess) = self.active_diff_session() else {
+            self.diff_state = DiffState::default();
+            return;
+        };
+        let file_diff = if sess.status == SftpEditStatus::Conflict
+            && let Some(conflict) = &sess.conflict
+        {
+            FileDiff::from_texts(
+                &sess.remote_path,
+                &conflict.remote_content,
+                &conflict.local_content,
+            )
+        } else {
+            FileDiff::from_texts(
+                &sess.remote_path,
+                &sess.baseline_content,
+                &sess.local_content,
+            )
+        };
+        let mut diff_state = DiffState::new(vec![file_diff]);
+        diff_state.set_mode(self.diff_mode);
+        self.diff_state = diff_state;
     }
 
     pub fn react_sort(&mut self, col: &str, dir: SortDir) {

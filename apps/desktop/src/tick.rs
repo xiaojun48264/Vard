@@ -599,6 +599,13 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.auth_dialog.is_open() {
                     host.record_vault_activity(frame.now_secs);
                     state.auth_dialog.handle_key(&key, mods)
+                } else if state.sftp.is_diff_modal_open() {
+                    host.record_vault_activity(frame.now_secs);
+                    if key == TerminalKey::Escape {
+                        state.sftp.react_cancel_diff_preview()
+                    } else {
+                        true
+                    }
                 } else if state.host_explorer.is_modal_open() {
                     host.record_vault_activity(frame.now_secs);
                     state.host_explorer.react_key(&key, mods, host)
@@ -622,6 +629,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             TickInput::ScrollLines(delta) => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.sftp.is_diff_modal_open()
                     && !state.host_explorer.is_modal_open()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
@@ -1662,10 +1670,46 @@ fn route_command(
         | AppCommand::SftpUploadFiles { .. }
         | AppCommand::SftpDownloadFile { .. }
         | AppCommand::SftpResumeTransfer { .. }
-        | AppCommand::SftpCancelTransfer { .. }) => {
-            if let AppCommand::SftpNavigate { host_id, ref path } = cmd {
-                state.sftp.note_navigated_path(host_id, path);
-            }
+        | AppCommand::SftpCancelTransfer { .. }
+        | AppCommand::SftpOpenRemoteEdit { .. }
+        | AppCommand::SftpConfirmEditUpload { .. }
+        | AppCommand::SftpForceEditUpload { .. }
+        | AppCommand::SftpReloadEditFromRemote { .. }
+        | AppCommand::SftpCloseEditSession { .. }) => {
+            let cmd = match cmd {
+                AppCommand::SftpNavigate { host_id, path } => {
+                    state.sftp.note_navigated_path(host_id, &path);
+                    AppCommand::SftpNavigate { host_id, path }
+                }
+                AppCommand::SftpOpenRemoteEdit {
+                    host_id,
+                    remote_path,
+                    tab_id,
+                    pane_id,
+                } => {
+                    let resolved_pane = pane_id.or(state.focused_pane_id);
+                    let resolved_tab = tab_id
+                        .or_else(|| {
+                            resolved_pane.and_then(|pid| state.workspace_layout.tab_for_pane(pid))
+                        })
+                        .or(Some(state.active_tab_id));
+                    AppCommand::SftpOpenRemoteEdit {
+                        host_id,
+                        remote_path,
+                        tab_id: resolved_tab,
+                        pane_id: resolved_pane,
+                    }
+                }
+                AppCommand::SftpConfirmEditUpload { edit_id } => {
+                    state.sftp.note_edit_uploading(edit_id);
+                    AppCommand::SftpConfirmEditUpload { edit_id }
+                }
+                AppCommand::SftpForceEditUpload { edit_id } => {
+                    state.sftp.note_edit_uploading(edit_id);
+                    AppCommand::SftpForceEditUpload { edit_id }
+                }
+                other => other,
+            };
             host.handle_sftp_command(cmd)
         }
         AppCommand::SetMetricsEnabled(enabled) => {

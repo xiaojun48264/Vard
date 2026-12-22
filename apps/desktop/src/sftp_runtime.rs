@@ -13,12 +13,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use app_kernel::{
-    AppCommand, HostId, SftpEvent, join_remote_path, normalize_remote_path, parent_remote_path,
+    AppCommand, HostId, PaneId, SftpEditId, SftpEvent, TabId, join_remote_path,
+    normalize_remote_path, parent_remote_path,
 };
 use parking_lot::Mutex;
 use rune::Waker;
 use sftp_core::{
-    DEFAULT_MAX_CONCURRENT_TRANSFERS, SftpClient, SftpError, SftpTransferManager, TransferOptions,
+    DEFAULT_MAX_CONCURRENT_TRANSFERS, SafeEditConfig, SafeEditManager, SftpClient, SftpError,
+    SftpTransferManager, TransferOptions, spawn_startup_stale_edit_sweep, system_editor_launcher,
 };
 use ssh_core::{SessionPool, SshConnectConfig};
 use tokio::sync::mpsc;
@@ -32,6 +34,7 @@ pub struct DesktopSftpRuntime {
     tx_events: mpsc::Sender<SftpEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
     transfer_manager: SftpTransferManager,
+    safe_edit: SafeEditManager,
     tokio_handle: Option<tokio::runtime::Handle>,
     pool: Option<SessionPool>,
     host_configs: Arc<Mutex<HashMap<HostId, SshConnectConfig>>>,
@@ -48,11 +51,17 @@ impl DesktopSftpRuntime {
             tx_events.clone(),
             Arc::clone(&wake),
         );
+        let safe_edit = SafeEditManager::with_event_sender(
+            SafeEditConfig::default(),
+            tx_events.clone(),
+            Arc::clone(&wake),
+        );
         Self {
             rx_events,
             tx_events,
             wake,
             transfer_manager,
+            safe_edit,
             tokio_handle: None,
             pool: None,
             host_configs: Arc::new(Mutex::new(HashMap::new())),
@@ -74,11 +83,17 @@ impl DesktopSftpRuntime {
             tx_events.clone(),
             Arc::clone(&wake),
         );
+        let safe_edit = SafeEditManager::with_event_sender(
+            SafeEditConfig::default(),
+            tx_events.clone(),
+            Arc::clone(&wake),
+        );
         Self {
             rx_events,
             tx_events,
             wake,
             transfer_manager,
+            safe_edit,
             tokio_handle: Some(rt),
             pool: Some(pool),
             host_configs: Arc::new(Mutex::new(HashMap::new())),
@@ -99,6 +114,45 @@ impl DesktopSftpRuntime {
     /// the pooled **Transport Session** on demand.
     pub fn register_host_config(&self, config: SshConnectConfig) {
         self.host_configs.lock().insert(config.host_id, config);
+    }
+
+    /// Configures the isolated safe-edit manager (e.g. custom temp root & fast watch interval in
+    /// tests).
+    pub fn set_safe_edit_config(&self, config: SafeEditConfig) {
+        self.safe_edit.set_config(config);
+    }
+
+    /// Enables launching the OS/user local editor when remote files are opened for safe editing.
+    pub fn enable_system_editor_launcher(&self) {
+        let mut cfg = SafeEditConfig {
+            temp_root: self.safe_edit.temp_root(),
+            ..SafeEditConfig::default()
+        };
+        cfg.editor_launcher = Some(system_editor_launcher());
+        self.safe_edit.set_config(cfg);
+    }
+
+    /// Spawns a non-blocking background sweep to remove stale edit temp directories left behind by
+    /// a prior crash (Red Line #4: zero sync I/O on the Rune UI thread).
+    pub fn trigger_stale_sweep(&self) {
+        spawn_startup_stale_edit_sweep(self.safe_edit.temp_root());
+    }
+
+    /// Non-blockingly closes and cleans up all safe-edit sessions owned by `tab_id`.
+    pub fn close_edit_sessions_for_tab(&self, tab_id: TabId) {
+        self.safe_edit
+            .close_sessions_for_tab_nonblocking(self.tokio_handle.as_ref(), tab_id);
+    }
+
+    /// Non-blockingly closes and cleans up all safe-edit sessions owned by `pane_id`.
+    pub fn close_edit_sessions_for_pane(&self, pane_id: PaneId) {
+        self.safe_edit
+            .close_sessions_for_pane_nonblocking(self.tokio_handle.as_ref(), pane_id);
+    }
+
+    /// Synchronously closes and cleans up all active safe-edit sessions during app shutdown.
+    pub fn close_all_edit_sessions_blocking(&self) {
+        self.safe_edit.close_all_blocking();
     }
 
     /// Non-blocking drain of all queued `SftpEvent`s for Phase 1 (`Ingest`).
@@ -154,6 +208,18 @@ impl DesktopSftpRuntime {
             AppCommand::SftpCancelTransfer { transfer_id } => {
                 self.transfer_manager.cancel_transfer(transfer_id)
             }
+            AppCommand::SftpOpenRemoteEdit {
+                host_id,
+                remote_path,
+                tab_id,
+                pane_id,
+            } => self.spawn_open_remote_edit(host_id, remote_path, tab_id, pane_id),
+            AppCommand::SftpConfirmEditUpload { edit_id } => self.spawn_edit_upload(edit_id, false),
+            AppCommand::SftpForceEditUpload { edit_id } => self.spawn_edit_upload(edit_id, true),
+            AppCommand::SftpReloadEditFromRemote { edit_id } => self.spawn_edit_reload(edit_id),
+            AppCommand::SftpCloseEditSession { edit_id } => self
+                .safe_edit
+                .close_edit_session_nonblocking(self.tokio_handle.as_ref(), edit_id),
             _ => false,
         }
     }
@@ -391,6 +457,120 @@ impl DesktopSftpRuntime {
                         &wake,
                         SftpEvent::Error {
                             host_id,
+                            message: err.to_string(),
+                        },
+                    )
+                    .await;
+                }
+            }
+        });
+        true
+    }
+
+    fn spawn_open_remote_edit(
+        &self,
+        host_id: HostId,
+        remote_path: String,
+        tab_id: Option<TabId>,
+        pane_id: Option<PaneId>,
+    ) -> bool {
+        let Some((rt, pool, cfg)) = self.host_dispatch_context(host_id) else {
+            return false;
+        };
+        let clients = Arc::clone(&self.clients);
+        let tx = self.tx_events.clone();
+        let wake = Arc::clone(&self.wake);
+        let safe_edit = self.safe_edit.clone();
+        let rt_inner = rt.clone();
+        rt.spawn(async move {
+            let res = async {
+                let client = get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await?;
+                safe_edit
+                    .open_edit_session(&rt_inner, client, remote_path.clone(), tab_id, pane_id)
+                    .await
+            }
+            .await;
+            if let Err(err) = res {
+                emit_async(
+                    &tx,
+                    &wake,
+                    SftpEvent::EditError {
+                        edit_id: None,
+                        host_id,
+                        remote_path,
+                        message: err.to_string(),
+                    },
+                )
+                .await;
+            }
+        });
+        true
+    }
+
+    fn spawn_edit_upload(&self, edit_id: SftpEditId, force: bool) -> bool {
+        let Some(host_id) = self.safe_edit.session_host_id(edit_id) else {
+            return false;
+        };
+        let Some((rt, pool, cfg)) = self.host_dispatch_context(host_id) else {
+            return false;
+        };
+        let clients = Arc::clone(&self.clients);
+        let tx = self.tx_events.clone();
+        let wake = Arc::clone(&self.wake);
+        let safe_edit = self.safe_edit.clone();
+        let rt_inner = rt.clone();
+        rt.spawn(async move {
+            match get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await {
+                Ok(client) => {
+                    if force {
+                        safe_edit.force_upload(&rt_inner, edit_id, client);
+                    } else {
+                        safe_edit.confirm_upload(&rt_inner, edit_id, client);
+                    }
+                }
+                Err(err) => {
+                    emit_async(
+                        &tx,
+                        &wake,
+                        SftpEvent::EditError {
+                            edit_id: Some(edit_id),
+                            host_id,
+                            remote_path: String::new(),
+                            message: err.to_string(),
+                        },
+                    )
+                    .await;
+                }
+            }
+        });
+        true
+    }
+
+    fn spawn_edit_reload(&self, edit_id: SftpEditId) -> bool {
+        let Some(host_id) = self.safe_edit.session_host_id(edit_id) else {
+            return false;
+        };
+        let Some((rt, pool, cfg)) = self.host_dispatch_context(host_id) else {
+            return false;
+        };
+        let clients = Arc::clone(&self.clients);
+        let tx = self.tx_events.clone();
+        let wake = Arc::clone(&self.wake);
+        let safe_edit = self.safe_edit.clone();
+        let rt_inner = rt.clone();
+        rt.spawn(async move {
+            match get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await {
+                Ok(client) => {
+                    safe_edit.reload_from_remote(&rt_inner, edit_id, client);
+                }
+                Err(err) => {
+                    emit_async(
+                        &tx,
+                        &wake,
+                        SftpEvent::EditError {
+                            edit_id: Some(edit_id),
+                            host_id,
+                            remote_path: String::new(),
                             message: err.to_string(),
                         },
                     )

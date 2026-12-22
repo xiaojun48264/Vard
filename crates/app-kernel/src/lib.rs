@@ -23,9 +23,10 @@ use vt_core::{GridPos, PtySignal, RenderSnapshot, VtEffectEvent};
 
 pub mod sftp;
 pub use sftp::{
-    SftpConnectionStatus, SftpEntry, SftpEntryKind, SftpEvent, SftpHost, SftpTargetContext,
-    SftpTransferDirection, SftpTransferId, SftpTransferItem, SftpTransferStatus, join_remote_path,
-    normalize_remote_path, parent_remote_path,
+    SftpConnectionStatus, SftpEditConflict, SftpEditId, SftpEditStatus, SftpEntry, SftpEntryKind,
+    SftpEvent, SftpHost, SftpTargetContext, SftpTransferDirection, SftpTransferId,
+    SftpTransferItem, SftpTransferStatus, join_remote_path, normalize_remote_path,
+    parent_remote_path,
 };
 
 pub mod vault;
@@ -273,6 +274,24 @@ pub enum AppCommand {
     SftpCancelTransfer {
         transfer_id: SftpTransferId,
     },
+    SftpOpenRemoteEdit {
+        host_id: HostId,
+        remote_path: String,
+        tab_id: Option<TabId>,
+        pane_id: Option<PaneId>,
+    },
+    SftpConfirmEditUpload {
+        edit_id: SftpEditId,
+    },
+    SftpForceEditUpload {
+        edit_id: SftpEditId,
+    },
+    SftpReloadEditFromRemote {
+        edit_id: SftpEditId,
+    },
+    SftpCloseEditSession {
+        edit_id: SftpEditId,
+    },
     SetMetricsEnabled(bool),
     TunnelTogglePanel,
     TunnelStart {
@@ -433,6 +452,32 @@ pub enum AppEvent {
     SftpError {
         host_id: HostId,
         message: String,
+    },
+    SftpEditOpened {
+        edit_id: SftpEditId,
+        host_id: HostId,
+        remote_path: String,
+        local_path: PathBuf,
+    },
+    SftpEditDiffReady {
+        edit_id: SftpEditId,
+        host_id: HostId,
+        remote_path: String,
+    },
+    SftpEditUploaded {
+        edit_id: SftpEditId,
+        host_id: HostId,
+        remote_path: String,
+    },
+    SftpEditConflict {
+        edit_id: SftpEditId,
+        host_id: HostId,
+        remote_path: String,
+    },
+    SftpEditClosed {
+        edit_id: SftpEditId,
+        host_id: HostId,
+        remote_path: String,
     },
     MetricsEnabledChanged {
         enabled: bool,
