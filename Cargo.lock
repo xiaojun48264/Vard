@@ -1012,6 +1012,7 @@ dependencies = [
  "app-kit",
  "rune",
  "rune-kit",
+ "vt-core",
 ]
 
 [[package]]

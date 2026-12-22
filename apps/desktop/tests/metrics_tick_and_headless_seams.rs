@@ -23,7 +23,9 @@ use russh::{Channel, ChannelId, Pty};
 use ssh_core::{MetricsPollerConfig, SessionPool, SshAuthMethod, SshConnectConfig};
 use tokio::net::TcpListener;
 use vard_desktop::metrics_runtime::DesktopMetricsRuntime;
-use vard_desktop::tick::{AppState, FrameCtx, TickHost, TickInput, run_tick};
+use vard_desktop::tick::{
+    AppState, FrameCtx, TickHost, TickInput, phase_derive, phase_react, run_tick,
+};
 use vard_desktop::{DesktopApp, DesktopHost, SshLaunchConfig, on_key, view};
 use vt_core::{GridPos, PtyOutbound, RenderSnapshot, VtControl, VtEffectEvent};
 
@@ -350,6 +352,33 @@ fn tick_ingests_metrics_switches_target_on_focus_change_and_hard_disables_via_co
     assert!(!state.metrics_bar.is_enabled());
     assert_eq!(state.metrics_bar.status(), &MetricsStatus::Disabled);
     assert_eq!(host.sync_calls, vec![(false, None)]);
+}
+
+#[test]
+fn phase_derive_is_pure_and_defers_metrics_poller_sync_to_phase_react() {
+    let mut host = FakeMetricsTickHost::two_panes();
+    let mut state = AppState::new(PaneId(1));
+    let frame = FrameCtx {
+        now_secs: 0.0,
+        dark: true,
+    };
+
+    // Calling phase_derive directly must compute the desired MetricsTarget purely with ZERO
+    // side-effecting sync_metrics_collection calls!
+    assert!(phase_derive(&mut state, &mut host, &frame));
+    assert_eq!(
+        state.metrics_bar.target().map(|t| t.pane_id),
+        Some(PaneId(1))
+    );
+    assert!(
+        host.sync_calls.is_empty(),
+        "phase_derive must be pure and never spawn/abort metrics pollers, got {:?}",
+        host.sync_calls
+    );
+
+    // Phase 3 (`React`) executes the side-effecting metrics poller synchronization.
+    assert!(phase_react(&mut state, &mut host, &frame));
+    assert_eq!(host.sync_calls, vec![(true, Some(PaneId(1)))]);
 }
 
 static COUNTER: AtomicU64 = AtomicU64::new(1);

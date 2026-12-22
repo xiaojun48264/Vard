@@ -13,10 +13,11 @@ use app_kernel::{
     AppCommand, AppEvent, HostId, PaneId, SftpConnectionStatus, SftpEditConflict, SftpEditId,
     SftpEditStatus, SftpEntry, SftpEntryKind, SftpEvent, SftpHost, SftpTargetContext,
     SftpTransferId, SftpTransferItem, TabId, join_remote_path, normalize_remote_path,
-    parent_remote_path,
+    parent_remote_path, sanitize_local_filename,
 };
 use rune_kit::diff::{DiffMode, DiffState, FileDiff};
 use rune_kit::{SortDir, TableState};
+use vt_core::{TerminalKey, TerminalModifiers};
 
 pub use view::{
     SFTP_DELETE_BTN_KEY, SFTP_DIFF_CANCEL_BTN_KEY, SFTP_DIFF_CLOSE_SESSION_BTN_KEY,
@@ -24,9 +25,24 @@ pub use view::{
     SFTP_DIFF_DIALOG_PANEL_KEY, SFTP_DIFF_FORCE_BTN_KEY, SFTP_DIFF_MODE_BTN_KEY,
     SFTP_DIFF_RELOAD_BTN_KEY, SFTP_DIFF_VIEW_KEY, SFTP_DOWNLOAD_BTN_KEY, SFTP_EDIT_BANNER_KEY,
     SFTP_EDIT_BTN_KEY, SFTP_FILE_TABLE_KEY, SFTP_FOLLOW_CWD_BTN_KEY, SFTP_MKDIR_BTN_KEY,
-    SFTP_PANEL_KEY, SFTP_REFRESH_BTN_KEY, SFTP_TRANSFER_QUEUE_KEY, SFTP_UP_BTN_KEY,
-    build_sftp_diff_overlay, build_sftp_panel,
+    SFTP_NAME_PROMPT_CANCEL_BTN_KEY, SFTP_NAME_PROMPT_CONFIRM_BTN_KEY, SFTP_NAME_PROMPT_INPUT_KEY,
+    SFTP_NAME_PROMPT_KEY, SFTP_PANEL_KEY, SFTP_REFRESH_BTN_KEY, SFTP_RENAME_BTN_KEY,
+    SFTP_TRANSFER_QUEUE_KEY, SFTP_UP_BTN_KEY, build_sftp_diff_overlay, build_sftp_panel,
 };
+
+/// Active inline name prompt kind in the SFTP browser panel (`+Dir` or `Rename`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SftpNamePromptKind {
+    CreateDir { parent_path: String },
+    Rename { old_path: String },
+}
+
+/// Inline keyboard-captured name prompt state for creating folders or renaming remote entries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SftpNamePrompt {
+    pub kind: SftpNamePromptKind,
+    pub input: String,
+}
 
 /// UI projection of a single active isolated remote-file safe-edit session.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -73,6 +89,7 @@ pub struct SftpBrowserState {
     pub drop_hovered: bool,
     default_download_dir: PathBuf,
     mkdir_counter: u64,
+    name_prompt: Option<SftpNamePrompt>,
 }
 
 impl fmt::Debug for SftpBrowserState {
@@ -136,6 +153,7 @@ impl SftpBrowserState {
             drop_hovered: false,
             default_download_dir,
             mkdir_counter: 0,
+            name_prompt: None,
         }
     }
 
@@ -195,6 +213,155 @@ impl SftpBrowserState {
         self.active_diff_session().is_some()
     }
 
+    pub fn is_name_prompt_open(&self) -> bool {
+        self.name_prompt.is_some()
+    }
+
+    /// Returns `true` when the SFTP browser is actively capturing keyboard/paste/IME input
+    /// (either via the pre-upload `DiffView` modal or the inline Rename / `+Dir` prompt).
+    pub fn captures_input(&self) -> bool {
+        self.is_diff_modal_open() || self.is_name_prompt_open()
+    }
+
+    pub fn name_prompt(&self) -> Option<&SftpNamePrompt> {
+        self.name_prompt.as_ref()
+    }
+
+    /// Opens the inline folder-creation name prompt in the current directory.
+    pub fn open_create_dir_prompt(&mut self) -> bool {
+        if self.active_host_id.is_none() {
+            return false;
+        }
+        self.name_prompt = Some(SftpNamePrompt {
+            kind: SftpNamePromptKind::CreateDir {
+                parent_path: self.current_path.clone(),
+            },
+            input: String::new(),
+        });
+        true
+    }
+
+    /// Opens the inline rename prompt prefilled with the currently selected entry's name.
+    pub fn open_rename_selected_prompt(&mut self) -> bool {
+        if self.active_host_id.is_none() {
+            return false;
+        }
+        let Some(entry) = self.selected_entry().cloned() else {
+            return false;
+        };
+        self.name_prompt = Some(SftpNamePrompt {
+            kind: SftpNamePromptKind::Rename {
+                old_path: entry.path,
+            },
+            input: entry.name,
+        });
+        true
+    }
+
+    /// Dismisses the active inline Rename / `+Dir` prompt without mutating remote files.
+    pub fn cancel_name_prompt(&mut self) -> bool {
+        self.name_prompt.take().is_some()
+    }
+
+    /// Validates and consumes the active inline name prompt, returning the resulting `AppCommand`
+    /// if the entered name is valid and non-empty.
+    pub fn take_name_prompt_command(&mut self) -> Option<AppCommand> {
+        let host_id = self.active_host_id?;
+        let prompt = self.name_prompt.as_ref()?;
+        let trimmed = prompt.input.trim();
+        if trimmed.is_empty() || trimmed.contains('/') || trimmed == "." || trimmed == ".." {
+            return None;
+        }
+        let cmd = match &prompt.kind {
+            SftpNamePromptKind::CreateDir { parent_path } => AppCommand::SftpCreateDir {
+                host_id,
+                parent_path: parent_path.clone(),
+                name: trimmed.to_owned(),
+            },
+            SftpNamePromptKind::Rename { old_path } => {
+                let old_norm = normalize_remote_path(old_path);
+                let new_norm = join_remote_path(&parent_remote_path(&old_norm), trimmed);
+                if old_norm == new_norm {
+                    self.name_prompt = None;
+                    return None;
+                }
+                AppCommand::SftpRename {
+                    host_id,
+                    old_path: old_norm,
+                    new_path: new_norm,
+                }
+            }
+        };
+        self.name_prompt = None;
+        Some(cmd)
+    }
+
+    /// Handles a key event while the inline Rename / `+Dir` prompt is active.
+    pub fn react_key(
+        &mut self,
+        key: &TerminalKey,
+        mods: TerminalModifiers,
+        host: &mut dyn SftpHost,
+    ) -> bool {
+        if !self.is_name_prompt_open() {
+            return false;
+        }
+        if mods.ctrl || mods.alt || mods.super_key {
+            return true;
+        }
+        match key {
+            TerminalKey::Escape => {
+                self.cancel_name_prompt();
+                true
+            }
+            TerminalKey::Enter => {
+                if let Some(cmd) = self.take_name_prompt_command() {
+                    host.push_sftp_command(cmd);
+                }
+                true
+            }
+            TerminalKey::Backspace => {
+                if let Some(prompt) = self.name_prompt.as_mut() {
+                    prompt.input.pop();
+                }
+                true
+            }
+            TerminalKey::Text(s) => {
+                self.append_prompt_text(s);
+                true
+            }
+            _ => true,
+        }
+    }
+
+    /// Handles pasted text while the inline Rename / `+Dir` prompt is active.
+    pub fn react_paste(&mut self, text: &str) -> bool {
+        if !self.is_name_prompt_open() {
+            return false;
+        }
+        self.append_prompt_text(text);
+        true
+    }
+
+    /// Handles IME commit text while the inline Rename / `+Dir` prompt is active.
+    pub fn react_ime_commit(&mut self, text: &str) -> bool {
+        if !self.is_name_prompt_open() {
+            return false;
+        }
+        self.append_prompt_text(text);
+        true
+    }
+
+    fn append_prompt_text(&mut self, text: &str) {
+        if let Some(prompt) = self.name_prompt.as_mut() {
+            for ch in text.chars() {
+                if !ch.is_control() && ch != '/' && ch != '\\' {
+                    prompt.input.push(ch);
+                }
+            }
+        }
+    }
+
     pub fn active_diff_session(&self) -> Option<&SftpEditSessionUi> {
         let id = self.active_diff_edit_id?;
         self.active_edits.iter().find(|s| s.edit_id == id)
@@ -244,6 +411,12 @@ impl SftpBrowserState {
 
     pub fn set_default_download_dir(&mut self, dir: PathBuf) {
         self.default_download_dir = dir;
+    }
+
+    /// Computes a traversal-safe local download destination directly inside `default_download_dir`.
+    pub fn download_path_for_entry(&self, entry: &SftpEntry) -> PathBuf {
+        self.default_download_dir
+            .join(sanitize_local_filename(&entry.name))
     }
 
     /// Returns the first currently selected entry in the virtualized `TableState`, if any.
@@ -835,10 +1008,11 @@ impl SftpBrowserState {
             return false;
         };
         let normalized = normalize_remote_path(remote_path);
-        let file_name = normalized
+        let raw_name = normalized
             .rsplit('/')
             .find(|seg| !seg.is_empty())
-            .unwrap_or("download.bin");
+            .unwrap_or("download");
+        let file_name = sanitize_local_filename(raw_name);
         let base_dir = local_dir.unwrap_or(&self.default_download_dir);
         let local_path = base_dir.join(file_name);
         host.push_sftp_command(AppCommand::SftpDownloadFile {

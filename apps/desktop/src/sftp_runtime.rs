@@ -27,6 +27,10 @@ use tokio::sync::mpsc;
 
 const SFTP_EVENT_QUEUE_CAPACITY: usize = 256;
 
+/// Per-**Host** async client slot so a slow handshake/subsystem open on Host A never blocks SFTP
+/// operations on Host B.
+type HostClientSlot = Arc<tokio::sync::Mutex<Option<SftpClient>>>;
+
 /// Manages per-**Host** multiplexed `SftpClient`s and a bounded-concurrency `SftpTransferManager`
 /// off the Rune UI thread.
 pub struct DesktopSftpRuntime {
@@ -38,7 +42,7 @@ pub struct DesktopSftpRuntime {
     tokio_handle: Option<tokio::runtime::Handle>,
     pool: Option<SessionPool>,
     host_configs: Arc<Mutex<HashMap<HostId, SshConnectConfig>>>,
-    clients: Arc<tokio::sync::Mutex<HashMap<HostId, SftpClient>>>,
+    clients: Arc<Mutex<HashMap<HostId, HostClientSlot>>>,
 }
 
 impl DesktopSftpRuntime {
@@ -65,7 +69,7 @@ impl DesktopSftpRuntime {
             tokio_handle: None,
             pool: None,
             host_configs: Arc::new(Mutex::new(HashMap::new())),
-            clients: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            clients: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -97,7 +101,7 @@ impl DesktopSftpRuntime {
             tokio_handle: Some(rt),
             pool: Some(pool),
             host_configs: Arc::new(Mutex::new(HashMap::new())),
-            clients: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            clients: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -371,7 +375,7 @@ impl DesktopSftpRuntime {
                             client.clone(),
                             local_path,
                             remote_path,
-                            TransferOptions::default(),
+                            TransferOptions::fresh(),
                         );
                     }
                 }
@@ -408,7 +412,7 @@ impl DesktopSftpRuntime {
                         client,
                         remote_path,
                         local_path,
-                        TransferOptions::default(),
+                        TransferOptions::fresh(),
                     );
                 }
                 Err(err) => {
@@ -583,14 +587,22 @@ impl DesktopSftpRuntime {
 }
 
 async fn get_or_open_client(
-    clients: &Arc<tokio::sync::Mutex<HashMap<HostId, SftpClient>>>,
+    clients: &Arc<Mutex<HashMap<HostId, HostClientSlot>>>,
     pool: &SessionPool,
     cfg: &SshConnectConfig,
     tx: &mpsc::Sender<SftpEvent>,
     wake: &Arc<dyn Fn() + Send + Sync>,
 ) -> Result<SftpClient, SftpError> {
-    let mut guard = clients.lock().await;
-    if let Some(existing) = guard.get(&cfg.host_id)
+    let slot = {
+        let mut map = clients.lock();
+        Arc::clone(
+            map.entry(cfg.host_id)
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(None))),
+        )
+    };
+
+    let mut guard = slot.lock().await;
+    if let Some(existing) = guard.as_ref()
         && !existing.is_transport_closed()
     {
         return Ok(existing.clone());
@@ -602,7 +614,7 @@ async fn get_or_open_client(
         .canonicalize(".")
         .await
         .unwrap_or_else(|_| "/".to_owned());
-    guard.insert(cfg.host_id, client.clone());
+    *guard = Some(client.clone());
     drop(guard);
 
     emit_async(

@@ -3,14 +3,18 @@ use std::path::PathBuf;
 
 use app_kernel::{
     AppCommand, AppEvent, Environment, HostId, HostSummary, PaneId, PaneSummary, PtySendResult,
-    SftpEntry, SftpEntryKind, SftpEvent, SftpHost, SftpTransferDirection, SftpTransferId,
-    SftpTransferItem, SftpTransferStatus, SplitAxis, TabId, TerminalHost, VaultHost,
-    VaultLockState, VaultStatusProjection, VaultUnlockMode, WorkspaceHost, WorkspaceLayout,
-    WorkspaceSummary,
+    SftpEditId, SftpEditStatus, SftpEntry, SftpEntryKind, SftpEvent, SftpHost,
+    SftpTransferDirection, SftpTransferId, SftpTransferItem, SftpTransferStatus, SplitAxis, TabId,
+    TerminalHost, VaultHost, VaultLockState, VaultStatusProjection, VaultUnlockMode, WorkspaceHost,
+    WorkspaceLayout, WorkspaceSummary,
 };
+use feature_sftp_browser::SftpEditSessionUi;
 use vard_desktop::AppState;
 use vard_desktop::tick::{FrameCtx, TickHost, TickInput, run_tick};
-use vt_core::{GridPos, PtyOutbound, RenderSnapshot, VtControl, VtEffectEvent};
+use vt_core::{
+    GridPos, MouseButton, PtyOutbound, RenderSnapshot, TerminalKey, TerminalModifiers, VtControl,
+    VtEffectEvent,
+};
 
 struct MultiPaneSftpFakeHost {
     layout: WorkspaceLayout,
@@ -19,6 +23,8 @@ struct MultiPaneSftpFakeHost {
     sftp_events: Vec<SftpEvent>,
     commands: VecDeque<AppCommand>,
     handled_sftp_commands: Vec<AppCommand>,
+    pty_outbound: Vec<(PaneId, PtyOutbound)>,
+    vt_controls: Vec<(PaneId, VtControl)>,
     events: Vec<AppEvent>,
 }
 
@@ -65,6 +71,8 @@ impl MultiPaneSftpFakeHost {
             sftp_events: Vec::new(),
             commands: VecDeque::new(),
             handled_sftp_commands: Vec::new(),
+            pty_outbound: Vec::new(),
+            vt_controls: Vec::new(),
             events: Vec::new(),
         }
     }
@@ -231,11 +239,13 @@ impl app_kernel::SnippetsHost for MultiPaneSftpFakeHost {
 }
 
 impl TickHost for MultiPaneSftpFakeHost {
-    fn send_vt_control(&mut self, _pane_id: PaneId, _ctrl: VtControl) -> bool {
+    fn send_vt_control(&mut self, pane_id: PaneId, ctrl: VtControl) -> bool {
+        self.vt_controls.push((pane_id, ctrl));
         true
     }
 
-    fn try_send_pty(&mut self, _pane_id: PaneId, _outbound: PtyOutbound) -> PtySendResult {
+    fn try_send_pty(&mut self, pane_id: PaneId, outbound: PtyOutbound) -> PtySendResult {
+        self.pty_outbound.push((pane_id, outbound));
         PtySendResult::Sent
     }
 
@@ -430,4 +440,167 @@ fn switching_focused_pane_updates_sftp_host_and_cwd_and_ingest_streams_transfer_
         total_bytes: Some(2048),
         status: SftpTransferStatus::Running,
     }));
+}
+
+#[test]
+fn sftp_diff_modal_traps_paste_ime_and_pointer_events_without_leaking_to_terminal() {
+    let mut host = MultiPaneSftpFakeHost::two_pane_split();
+    let mut state = AppState::from_layout(&host.layout);
+    let frame = FrameCtx {
+        now_secs: 0.0,
+        dark: true,
+    };
+
+    run_tick(&mut state, &mut host, &frame);
+    host.pty_outbound.clear();
+    host.vt_controls.clear();
+
+    // Open an SFTP DiffView modal.
+    state.sftp.open_diff_session_for_test(SftpEditSessionUi {
+        edit_id: SftpEditId(7),
+        host_id: HostId(101),
+        tab_id: Some(TabId(1)),
+        pane_id: Some(PaneId(1)),
+        remote_path: "/etc/nginx/nginx.conf".to_owned(),
+        local_path: PathBuf::from("/tmp/session/nginx.conf"),
+        baseline_content: "worker_processes 1;\n".to_owned(),
+        baseline_hash: "aaaa".to_owned(),
+        baseline_mtime: Some(1_700_000_000),
+        baseline_size: 20,
+        local_content: "worker_processes 4;\n".to_owned(),
+        local_hash: "bbbb".to_owned(),
+        status: SftpEditStatus::Modified,
+        conflict: None,
+        last_error: None,
+    });
+    assert!(state.sftp.is_diff_modal_open());
+
+    let no_mods = TerminalModifiers::default();
+    state.push_input(TickInput::Paste("rm -rf /\n".to_owned()));
+    state.push_input(TickInput::ImePreedit {
+        text: "nihao".to_owned(),
+        cursor_range: Some((0, 5)),
+    });
+    state.push_input(TickInput::ImeCommit("reboot\n".to_owned()));
+    state.push_input(TickInput::PointerDown {
+        x_pt: 20.0,
+        y_pt: 20.0,
+        button: MouseButton::Left,
+        mods: no_mods,
+    });
+    state.push_input(TickInput::PointerDrag {
+        x_pt: 40.0,
+        y_pt: 20.0,
+        button: MouseButton::Left,
+        mods: no_mods,
+    });
+    state.push_input(TickInput::PointerUp {
+        x_pt: 40.0,
+        y_pt: 20.0,
+        button: MouseButton::Left,
+        mods: no_mods,
+        cancelled: false,
+    });
+    state.push_input(TickInput::Wheel {
+        x_pt: 20.0,
+        y_pt: 20.0,
+        delta_lines: 3,
+        mods: no_mods,
+    });
+    state.push_input(TickInput::PanePointerDown {
+        pane_id: PaneId(2),
+        x_pt: 10.0,
+        y_pt: 10.0,
+        button: MouseButton::Left,
+        mods: no_mods,
+    });
+    state.push_input(TickInput::PaneWheel {
+        pane_id: PaneId(2),
+        x_pt: 10.0,
+        y_pt: 10.0,
+        delta_lines: -3,
+        mods: no_mods,
+    });
+
+    run_tick(&mut state, &mut host, &frame);
+
+    assert!(
+        host.pty_outbound.is_empty(),
+        "ZERO Paste/IME/pointer bytes may leak to PTY while SFTP DiffView modal is open: {:?}",
+        host.pty_outbound
+    );
+    assert!(
+        host.vt_controls.is_empty(),
+        "ZERO VT scroll/pointer controls may leak while SFTP DiffView modal is open: {:?}",
+        host.vt_controls
+    );
+    assert!(
+        state
+            .focused_terminal()
+            .expect("focused terminal")
+            .ime_preedit()
+            .is_none(),
+        "IME preedit must not attach to background terminal while SFTP DiffView modal is open"
+    );
+    assert_eq!(
+        state.focused_pane_id(),
+        Some(PaneId(1)),
+        "clicking background Pane 2 while SFTP DiffView modal is open must not steal focus"
+    );
+}
+
+#[test]
+fn sftp_inline_name_prompt_traps_keys_paste_and_ime_without_leaking_to_terminal() {
+    let mut host = MultiPaneSftpFakeHost::two_pane_split();
+    let mut state = AppState::from_layout(&host.layout);
+    let frame = FrameCtx {
+        now_secs: 0.0,
+        dark: true,
+    };
+
+    run_tick(&mut state, &mut host, &frame);
+    host.pty_outbound.clear();
+    host.handled_sftp_commands.clear();
+
+    assert!(state.sftp.open_create_dir_prompt());
+    assert!(state.sftp.is_name_prompt_open());
+
+    let no_mods = TerminalModifiers::default();
+    state.push_input(TickInput::Key {
+        key: TerminalKey::Text("logs".to_owned()),
+        mods: no_mods,
+    });
+    state.push_input(TickInput::Paste("-2026".to_owned()));
+    state.push_input(TickInput::ImePreedit {
+        text: "tmp".to_owned(),
+        cursor_range: None,
+    });
+    state.push_input(TickInput::ImeCommit("-prod".to_owned()));
+    state.push_input(TickInput::Key {
+        key: TerminalKey::Enter,
+        mods: no_mods,
+    });
+
+    run_tick(&mut state, &mut host, &frame);
+
+    assert!(
+        host.pty_outbound.is_empty(),
+        "ZERO keys/paste/IME may leak to PTY while SFTP inline name prompt is open: {:?}",
+        host.pty_outbound
+    );
+    assert!(
+        state
+            .focused_terminal()
+            .expect("focused terminal")
+            .ime_preedit()
+            .is_none()
+    );
+    assert_eq!(
+        host.handled_sftp_commands,
+        vec![AppCommand::SftpCreateDir {
+            host_id: HostId(101),
+            parent_path: "/home/dev".to_owned(),
+            name: "logs-2026-prod".to_owned(),
+        }]
+    );
 }

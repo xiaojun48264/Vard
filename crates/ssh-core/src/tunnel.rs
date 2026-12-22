@@ -88,6 +88,52 @@ impl Drop for ActiveTunnelRuntime {
             remote
                 .transport
                 .unregister_tcpip_forward(&remote.bind_addr, remote.bind_port);
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    let _ = remote
+                        .transport
+                        .cancel_tcpip_forward(&remote.bind_addr, remote.bind_port)
+                        .await;
+                });
+            }
+        }
+    }
+}
+
+/// Abort-on-drop guard protecting `-R` startup while awaiting `request_tcpip_forward` and before
+/// `ActiveTunnelRuntime` takes ownership of the registered remote route.
+struct RemoteStartGuard {
+    remote: Option<RemoteCancelInfo>,
+}
+
+impl RemoteStartGuard {
+    fn new(remote: Option<RemoteCancelInfo>) -> Self {
+        Self { remote }
+    }
+
+    fn arm(&mut self, remote: RemoteCancelInfo) {
+        self.remote = Some(remote);
+    }
+
+    fn disarm(&mut self) -> Option<RemoteCancelInfo> {
+        self.remote.take()
+    }
+}
+
+impl Drop for RemoteStartGuard {
+    fn drop(&mut self) {
+        if let Some(remote) = self.remote.take() {
+            remote
+                .transport
+                .unregister_tcpip_forward(&remote.bind_addr, remote.bind_port);
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                rt.spawn(async move {
+                    let _ = remote
+                        .transport
+                        .cancel_tcpip_forward(&remote.bind_addr, remote.bind_port)
+                        .await;
+                });
+            }
         }
     }
 }
@@ -348,15 +394,33 @@ impl TunnelManager {
             .target_port
             .ok_or_else(|| SshError::Tunnel("missing target_port for -R tunnel".to_owned()))?;
 
-        let (effective_port, mut rx_forwarded) = transport
+        let mut start_guard =
+            RemoteStartGuard::new((spec.bind_port != 0).then(|| RemoteCancelInfo {
+                transport: transport.clone(),
+                bind_addr: spec.bind_addr.clone(),
+                bind_port: spec.bind_port,
+            }));
+
+        let (effective_port, mut rx_forwarded) = match transport
             .request_tcpip_forward(&spec.bind_addr, spec.bind_port)
             .await
-            .map_err(|err| {
-                SshError::Tunnel(format!(
+        {
+            Ok(pair) => {
+                start_guard.arm(RemoteCancelInfo {
+                    transport: transport.clone(),
+                    bind_addr: spec.bind_addr.clone(),
+                    bind_port: pair.0,
+                });
+                pair
+            }
+            Err(err) => {
+                let _ = start_guard.disarm();
+                return Err(SshError::Tunnel(format!(
                     "remote tcpip-forward {}:{} failed: {err}",
                     spec.bind_addr, spec.bind_port
-                ))
-            })?;
+                )));
+            }
+        };
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let tunnel_id = spec.id;
@@ -410,11 +474,7 @@ impl TunnelManager {
             effective_bind_port: effective_port,
             shutdown_tx,
             accept_task: Some(accept_task),
-            remote_cancel: Some(RemoteCancelInfo {
-                transport,
-                bind_addr: spec.bind_addr.clone(),
-                bind_port: effective_port,
-            }),
+            remote_cancel: start_guard.disarm(),
         })
     }
 
@@ -639,7 +699,13 @@ impl TunnelManager {
         if let Some(mut rt) = runtime {
             let _ = rt.shutdown_tx.send(true);
             if let Some(task) = rt.accept_task.take() {
-                let _ = tokio::time::timeout(Duration::from_secs(2), task).await;
+                let abort_handle = task.abort_handle();
+                if tokio::time::timeout(Duration::from_secs(2), task)
+                    .await
+                    .is_err()
+                {
+                    abort_handle.abort();
+                }
             }
             if let Some(remote) = rt.remote_cancel.take() {
                 let _ = remote
@@ -832,7 +898,7 @@ where
     W: AsyncWrite + Unpin,
 {
     let mut buf = vec![0u8; STREAM_COPY_BUF_BYTES];
-    let mut last_emit = Instant::now() - TRAFFIC_EMIT_INTERVAL;
+    let mut last_emit = Instant::now().checked_sub(TRAFFIC_EMIT_INTERVAL);
 
     loop {
         let n = reader.read(&mut buf).await?;
@@ -846,14 +912,14 @@ where
             traffic.bytes_rx.fetch_add(n as u64, Ordering::Relaxed);
         }
 
-        if last_emit.elapsed() >= TRAFFIC_EMIT_INTERVAL {
+        if last_emit.is_none_or(|prev| prev.elapsed() >= TRAFFIC_EMIT_INTERVAL) {
             let _ = tx_events.try_send(TunnelEvent::TrafficUpdated {
                 tunnel_id,
                 host_id,
                 traffic: traffic.snapshot(),
             });
             wake();
-            last_emit = Instant::now();
+            last_emit = Some(Instant::now());
         }
     }
     Ok(())

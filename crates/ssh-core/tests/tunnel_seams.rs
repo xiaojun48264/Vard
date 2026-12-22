@@ -44,6 +44,7 @@ struct TunnelTestServer {
     metrics: Arc<TunnelServerMetrics>,
     session_channels: Arc<Mutex<HashSet<ChannelId>>>,
     remote_listeners: Arc<Mutex<RemoteListenerMap>>,
+    tcpip_forward_delay: Duration,
 }
 
 impl russh::server::Server for TunnelTestServer {
@@ -159,6 +160,9 @@ impl russh::server::Handler for TunnelTestServer {
         let Ok(listener) = TcpListener::bind((bind_addr, bind_port)).await else {
             return Ok(false);
         };
+        if !self.tcpip_forward_delay.is_zero() {
+            tokio::time::sleep(self.tcpip_forward_delay).await;
+        }
         let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(bind_port);
         if *port == 0 {
             *port = u32::from(actual_port);
@@ -232,12 +236,23 @@ async fn start_tunnel_ssh_server() -> (
     Arc<TunnelServerMetrics>,
     tokio::task::JoinHandle<()>,
 ) {
+    start_tunnel_ssh_server_with_delay(Duration::ZERO).await
+}
+
+async fn start_tunnel_ssh_server_with_delay(
+    tcpip_forward_delay: Duration,
+) -> (
+    SocketAddr,
+    Arc<TunnelServerMetrics>,
+    tokio::task::JoinHandle<()>,
+) {
     let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("host key");
     let metrics = Arc::new(TunnelServerMetrics::default());
     let mut server = TunnelTestServer {
         metrics: Arc::clone(&metrics),
         session_channels: Arc::new(Mutex::new(HashSet::new())),
         remote_listeners: Arc::new(Mutex::new(HashMap::new())),
+        tcpip_forward_delay,
     };
     let config = Arc::new(russh::server::Config {
         keys: vec![host_key],
@@ -730,4 +745,75 @@ async fn rebind_transport_rebuilds_enabled_tunnels_for_host() {
     echo_task.abort();
     server_task1.abort();
     server_task2.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn aborting_remote_tunnel_during_start_cancels_remote_forward_and_releases_port() {
+    let (ssh_addr, metrics, server_task) =
+        start_tunnel_ssh_server_with_delay(Duration::from_millis(250)).await;
+    let (local_echo_addr, echo_task) = start_tcp_echo_server(b"ABORT:").await;
+    let (_pool, _cfg, transport, tofu_task) =
+        connect_pooled_session(ssh_addr, HostId(6), "remote-abort").await;
+
+    // Pick a free ephemeral port on loopback to use as an explicit `-R` bind port.
+    let probe = TcpListener::bind(("127.0.0.1", 0)).await.expect("probe");
+    let explicit_port = probe.local_addr().expect("probe addr").port();
+    drop(probe);
+
+    let (mgr, _rx) = TunnelManager::new(|| {});
+    let spec = TunnelSpec::remote(
+        TunnelId(606),
+        HostId(6),
+        "Abortable Remote",
+        "127.0.0.1",
+        explicit_port,
+        local_echo_addr.ip().to_string(),
+        local_echo_addr.port(),
+        false,
+    );
+
+    let mgr_bg = mgr.clone();
+    let transport_bg = transport.clone();
+    let start_task = tokio::spawn(async move { mgr_bg.start_tunnel(spec, transport_bg).await });
+
+    // Give the client time to register the route and transmit `tcpip-forward` while the server
+    // is still inside its 250ms delay, then abort `start_tunnel` mid-flight.
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    start_task.abort();
+    let _ = start_task.await;
+
+    // Wait for server's tcpip_forward delay + detached cancel_tcpip_forward cleanup to settle.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if metrics.cancel_tcpip_forward_count.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        metrics.cancel_tcpip_forward_count.load(Ordering::SeqCst) >= 1,
+        "aborting -R start_tunnel mid-flight must cancel remote tcpip-forward"
+    );
+
+    // The server port must be released and re-bindable!
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut rebound = false;
+    while tokio::time::Instant::now() < deadline {
+        if TcpListener::bind(("127.0.0.1", explicit_port))
+            .await
+            .is_ok()
+        {
+            rebound = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        rebound,
+        "remote port {explicit_port} must be released after mid-start -R abort"
+    );
+
+    tofu_task.abort();
+    echo_task.abort();
+    server_task.abort();
 }

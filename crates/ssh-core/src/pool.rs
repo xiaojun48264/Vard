@@ -251,8 +251,39 @@ impl PooledTransportHandle {
         bind_addr: &str,
         bind_port: u16,
     ) -> Result<(u16, mpsc::Receiver<ForwardedTcpipChannel>), SshError> {
+        struct PendingForwardGuard {
+            transport: PooledTransportHandle,
+            bind_addr: String,
+            bind_port: u16,
+            armed: bool,
+        }
+
+        impl Drop for PendingForwardGuard {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                self.transport
+                    .unregister_tcpip_forward(&self.bind_addr, self.bind_port);
+                let transport = self.transport.clone();
+                let bind_addr = std::mem::take(&mut self.bind_addr);
+                let bind_port = self.bind_port;
+                if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                    rt.spawn(async move {
+                        let _ = transport.cancel_tcpip_forward(&bind_addr, bind_port).await;
+                    });
+                }
+            }
+        }
+
         if bind_port != 0 {
             let rx = self.inner.forwarded_tcpip.register(bind_addr, bind_port);
+            let mut guard = PendingForwardGuard {
+                transport: self.clone(),
+                bind_addr: bind_addr.to_owned(),
+                bind_port,
+                armed: true,
+            };
             match self
                 .inner
                 .handle
@@ -260,6 +291,7 @@ impl PooledTransportHandle {
                 .await
             {
                 Ok(returned) => {
+                    guard.armed = false;
                     let effective = if returned != 0 {
                         u16::try_from(returned).unwrap_or(bind_port)
                     } else {
@@ -273,6 +305,7 @@ impl PooledTransportHandle {
                     Ok((effective, rx))
                 }
                 Err(err) => {
+                    guard.armed = false;
                     self.inner.forwarded_tcpip.unregister(bind_addr, bind_port);
                     Err(SshError::Protocol(err))
                 }

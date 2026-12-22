@@ -496,3 +496,12 @@ fn switch_envelope_flushes_unsaved_in_memory_edits_so_disk_never_has_stale_ciphe
             .any(|h| h.alias == "prod-db-02")
     );
 }
+
+#[test]
+fn vault_tunnel_id_is_unified_with_app_kernel_tunnel_id() {
+    assert_eq!(
+        std::any::TypeId::of::<vault_core::TunnelId>(),
+        std::any::TypeId::of::<app_kernel::TunnelId>(),
+        "vault_core::TunnelId must be a re-export of app_kernel::TunnelId"
+    );
+}
