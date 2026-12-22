@@ -6,6 +6,7 @@ pub mod fido2;
 pub mod known_hosts;
 pub mod metrics;
 pub mod pool;
+pub mod reconnect;
 pub mod session;
 pub mod totp;
 pub mod tunnel;
@@ -24,6 +25,10 @@ pub use metrics::{
 pub use pool::{
     MultiplexedPtyChannel, MultiplexedPtyHandle, PendingPooledPty, PooledTransportHandle,
     PtyChannelConfig, SessionPool, SessionPoolFeed, transport_key_for,
+};
+pub use reconnect::{
+    DEFAULT_INITIAL_BACKOFF, DEFAULT_KEEPALIVE_INTERVAL, DEFAULT_KEEPALIVE_MAX,
+    DEFAULT_MAX_BACKOFF, ReconnectPolicy, build_tmux_attach_command,
 };
 pub use session::{
     AgentConnector, DEFAULT_SSH_CHANNEL_BUFFER_SIZE, DEFAULT_SSH_WINDOW_SIZE,

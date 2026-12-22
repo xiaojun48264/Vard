@@ -9,10 +9,10 @@
 //! - Reconnect readiness (#16): exposes explicit `pause()` / `resume_with_transport()` hooks so
 //!   reconnect recovery can suspend and cleanly resume polling on the rebuilt **Transport Session**.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 
-use app_kernel::{MetricsSample, MetricsTarget};
+use app_kernel::{HostId, MetricsSample, MetricsTarget};
 use parking_lot::Mutex;
 use rune::Waker;
 use ssh_core::{
@@ -24,6 +24,7 @@ use tokio::sync::mpsc;
 pub struct DesktopMetricsRuntime {
     enabled: bool,
     paused: bool,
+    paused_hosts: HashSet<HostId>,
     active_target: Option<MetricsTarget>,
     poller: Option<MetricsPollerHandle>,
     rx_samples: Option<mpsc::Receiver<MetricsSample>>,
@@ -41,6 +42,7 @@ impl DesktopMetricsRuntime {
         Self {
             enabled: true,
             paused: false,
+            paused_hosts: HashSet::new(),
             active_target: None,
             poller: None,
             rx_samples: None,
@@ -92,7 +94,25 @@ impl DesktopMetricsRuntime {
         self.stop_poller();
     }
 
-    /// Resumes polling over a freshly authenticated **Transport Session** after reconnect (#16).
+    /// Pauses polling for a single reconnecting **Host** without blocking healthy sibling **Hosts**.
+    pub fn pause_host(&mut self, host_id: HostId) {
+        self.paused_hosts.insert(host_id);
+        if self
+            .active_target
+            .as_ref()
+            .is_some_and(|target| target.host_id == host_id)
+        {
+            self.stop_poller();
+        }
+    }
+
+    /// Clears a per-**Host** reconnect pause once its **Transport Session** has reconnected.
+    pub fn resume_host(&mut self, host_id: HostId) {
+        self.paused_hosts.remove(&host_id);
+    }
+
+    /// Resumes polling over a freshly authenticated **Transport Session** after reconnect (#16),
+    /// always rebinding the poller onto `transport`.
     pub fn resume_with_transport(
         &mut self,
         rt: &tokio::runtime::Handle,
@@ -100,6 +120,8 @@ impl DesktopMetricsRuntime {
         target: MetricsTarget,
     ) {
         self.paused = false;
+        self.paused_hosts.remove(&target.host_id);
+        self.stop_poller();
         self.start_for_transport(rt, transport, target);
     }
 
@@ -113,7 +135,7 @@ impl DesktopMetricsRuntime {
         transport: PooledTransportHandle,
         target: MetricsTarget,
     ) {
-        if !self.enabled || self.paused {
+        if !self.enabled || self.paused || self.paused_hosts.contains(&target.host_id) {
             self.stop_poller();
             return;
         }

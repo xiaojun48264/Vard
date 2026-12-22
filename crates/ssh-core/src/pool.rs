@@ -15,19 +15,20 @@ use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 use app_kernel::{HostId, PaneId, SessionId};
 use bytes::Bytes;
 use parking_lot::Mutex;
 use russh::client;
 use russh::{Channel, Disconnect};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use vt_core::{PTY_OUTPUT_CHANNEL_CAPACITY, PtyOutbound};
 
 use crate::error::SshError;
+use crate::reconnect::DisconnectNotice;
 use crate::session::{
     ChannelOpenedNotifier, ForwardedTcpipChannel, ForwardedTcpipRegistry, JumpHopConfig,
     SshConnectConfig, SshEvent, VardClientHandler, authenticate_credentials,
@@ -158,7 +159,17 @@ enum PoolEntry {
         rx: watch::Receiver<ConnectSlotState>,
         cancel: watch::Sender<bool>,
     },
-    Connected(Arc<PooledTransport>),
+    Connected {
+        transport: Arc<PooledTransport>,
+        monitor_cancel: watch::Sender<bool>,
+    },
+    Reconnecting {
+        slot_id: u64,
+        attempt: u32,
+        rx: watch::Receiver<ConnectSlotState>,
+        cancel: watch::Sender<bool>,
+        manual_retry: Arc<Notify>,
+    },
 }
 
 struct PooledTransport {
@@ -179,6 +190,8 @@ impl PooledTransport {
 
 struct SessionPoolInner {
     sessions: Mutex<HashMap<PoolSlotKey, PoolEntry>>,
+    last_configs: Mutex<HashMap<PoolSlotKey, SshConnectConfig>>,
+    runtime: Mutex<Option<tokio::runtime::Handle>>,
     tx_challenges: mpsc::Sender<AuthChallenge>,
     tx_events: mpsc::Sender<SshEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -371,6 +384,8 @@ impl PooledTransportHandle {
                     host_id,
                     pane_id: None,
                 }),
+                None,
+                None,
             )
             .await
             {
@@ -407,6 +422,90 @@ impl PooledTransportHandle {
             tx_pty_input,
         })
     }
+
+    /// Spawns a new PTY shell **Channel** on this already-authenticated **Transport Session**,
+    /// streaming remote output into an existing bounded `tx_pty_output` (so an existing Pane's
+    /// `VtWorkerHandle` preserves its entire `libghostty-vt` scrollback across reconnects).
+    ///
+    /// - `pre_banner`: optional visual divider bytes sent into `tx_pty_output` right before shell
+    ///   output begins (honest default reconnect mode).
+    /// - `initial_command`: optional shell command written immediately after `request_shell`
+    ///   succeeds (e.g. `auto_tmux_session` attach command).
+    pub fn spawn_attach_pty_channel(
+        &self,
+        rt: &tokio::runtime::Handle,
+        pty: PtyChannelConfig,
+        pane_id: Option<PaneId>,
+        tx_pty_output: mpsc::Sender<Bytes>,
+        pre_banner: Option<Bytes>,
+        initial_command: Option<String>,
+    ) -> (MultiplexedPtyHandle, mpsc::Sender<PtyOutbound>) {
+        let (tx_pty_input, rx_pty_input) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+        let transport = self.clone();
+        let host_id = self.inner.key.host_id;
+
+        let task = rt.spawn(async move {
+            let channel = match transport.open_session_channel().await {
+                Ok(ch) => ch,
+                Err(err) => {
+                    emit_event(
+                        &transport.pool.tx_events,
+                        &transport.pool.wake,
+                        SshEvent::Error {
+                            host_id,
+                            message: err.to_string(),
+                        },
+                    )
+                    .await;
+                    return;
+                }
+            };
+
+            let _keepalive = Arc::clone(&transport.inner);
+            match run_pty_channel_io(
+                channel,
+                &pty,
+                tx_pty_output,
+                rx_pty_input,
+                Some(ChannelOpenedNotifier {
+                    tx_events: &transport.pool.tx_events,
+                    wake: &transport.pool.wake,
+                    host_id,
+                    pane_id,
+                }),
+                pre_banner,
+                initial_command,
+            )
+            .await
+            {
+                Ok(exit_status) => {
+                    emit_event(
+                        &transport.pool.tx_events,
+                        &transport.pool.wake,
+                        SshEvent::ChannelClosed {
+                            host_id,
+                            pane_id,
+                            exit_status,
+                        },
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    emit_event(
+                        &transport.pool.tx_events,
+                        &transport.pool.wake,
+                        SshEvent::Error {
+                            host_id,
+                            message: err.to_string(),
+                        },
+                    )
+                    .await;
+                }
+            }
+        });
+
+        (MultiplexedPtyHandle { task: Some(task) }, tx_pty_input)
+    }
 }
 
 /// RAII cancellation guard ensuring that if a singleflight handshake leader future is dropped
@@ -420,8 +519,14 @@ struct LeaderGuard {
 }
 
 impl LeaderGuard {
-    fn complete_ready(mut self, transport: Arc<PooledTransport>) {
-        {
+    fn complete_ready(
+        mut self,
+        transport: Arc<PooledTransport>,
+        config: SshConnectConfig,
+        rx_disconnect: oneshot::Receiver<DisconnectNotice>,
+    ) {
+        let (monitor_cancel_tx, monitor_cancel_rx) = watch::channel(false);
+        let installed = {
             let mut sessions = self.inner.sessions.lock();
             if matches!(
                 sessions.get(&self.slot_key),
@@ -429,9 +534,29 @@ impl LeaderGuard {
             ) {
                 sessions.insert(
                     self.slot_key.clone(),
-                    PoolEntry::Connected(Arc::clone(&transport)),
+                    PoolEntry::Connected {
+                        transport: Arc::clone(&transport),
+                        monitor_cancel: monitor_cancel_tx,
+                    },
                 );
+                true
+            } else {
+                false
             }
+        };
+        if installed {
+            self.inner
+                .last_configs
+                .lock()
+                .insert(self.slot_key.clone(), config.clone());
+            spawn_disconnect_monitor(
+                Arc::downgrade(&self.inner),
+                self.slot_key.clone(),
+                transport.session_id,
+                config,
+                rx_disconnect,
+                monitor_cancel_rx,
+            );
         }
         self.completed = true;
         if let Some(tx) = self.tx.take() {
@@ -501,6 +626,8 @@ impl SessionPool {
         let pool = Self {
             inner: Arc::new(SessionPoolInner {
                 sessions: Mutex::new(HashMap::new()),
+                last_configs: Mutex::new(HashMap::new()),
+                runtime: Mutex::new(None),
                 tx_challenges,
                 tx_events,
                 wake: Arc::new(wake),
@@ -562,6 +689,26 @@ impl SessionPool {
         pane_id: Option<PaneId>,
     ) -> PendingPooledPty {
         let (tx_pty_output, rx_pty_output) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+        let (handle, tx_pty_input) =
+            self.spawn_open_pty_into_output(rt, config, pane_id, tx_pty_output);
+        PendingPooledPty {
+            handle,
+            rx_pty_output,
+            tx_pty_input,
+        }
+    }
+
+    /// Non-blocking UI-thread entrypoint that streams PTY output into a caller-owned bounded
+    /// `tx_pty_output` (enabling rebindable Pane bridges that preserve VT scrollback across
+    /// reconnects without closing the VT Worker's receiver).
+    pub fn spawn_open_pty_into_output(
+        &self,
+        rt: &tokio::runtime::Handle,
+        config: SshConnectConfig,
+        pane_id: Option<PaneId>,
+        tx_pty_output: mpsc::Sender<Bytes>,
+    ) -> (MultiplexedPtyHandle, mpsc::Sender<PtyOutbound>) {
+        self.record_runtime(rt);
         let (tx_pty_input, rx_pty_input) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
         let pool = self.clone();
 
@@ -612,6 +759,8 @@ impl SessionPool {
                     host_id,
                     pane_id,
                 }),
+                None,
+                None,
             )
             .await
             {
@@ -641,11 +790,159 @@ impl SessionPool {
             }
         });
 
-        PendingPooledPty {
-            handle: MultiplexedPtyHandle { task: Some(task) },
-            rx_pty_output,
-            tx_pty_input,
+        (MultiplexedPtyHandle { task: Some(task) }, tx_pty_input)
+    }
+
+    fn record_runtime(&self, rt: &tokio::runtime::Handle) {
+        let mut slot = self.inner.runtime.lock();
+        if slot.is_none() {
+            *slot = Some(rt.clone());
         }
+    }
+
+    /// Synchronously wakes any active reconnect backoff sleep for `key` (or initiates an immediate
+    /// reconnect if `key` previously exhausted `max_attempts` and still has a remembered config).
+    ///
+    /// Strictly non-blocking — safe to invoke directly from the Rune GPU UI thread (Red Line #4).
+    pub fn trigger_manual_reconnect(&self, key: &TransportKey) -> bool {
+        let mut woke_any = false;
+        let mut already_connected = false;
+        {
+            let sessions = self.inner.sessions.lock();
+            for (slot_key, entry) in sessions.iter() {
+                if slot_key.transport_key != *key {
+                    continue;
+                }
+                match entry {
+                    PoolEntry::Reconnecting { manual_retry, .. } => {
+                        manual_retry.notify_one();
+                        woke_any = true;
+                    }
+                    PoolEntry::Connected { transport, .. } if !transport.is_closed() => {
+                        already_connected = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if woke_any {
+            return true;
+        }
+        if already_connected {
+            return false;
+        }
+        self.spawn_manual_reconnect_from_last_config(|slot_key| slot_key.transport_key == *key)
+    }
+
+    /// Synchronously wakes any active reconnect backoff sleep (or restarts a disconnected
+    /// reconnect slot) for all pooled **Transport Sessions** belonging to `host_id`.
+    ///
+    /// Strictly non-blocking — safe to invoke directly from the Rune GPU UI thread (Red Line #4).
+    pub fn trigger_manual_reconnect_host(&self, host_id: HostId) -> bool {
+        let mut woke_any = false;
+        let mut already_connected = false;
+        {
+            let sessions = self.inner.sessions.lock();
+            for (slot_key, entry) in sessions.iter() {
+                if slot_key.transport_key.host_id != host_id {
+                    continue;
+                }
+                match entry {
+                    PoolEntry::Reconnecting { manual_retry, .. } => {
+                        manual_retry.notify_one();
+                        woke_any = true;
+                    }
+                    PoolEntry::Connected { transport, .. } if !transport.is_closed() => {
+                        already_connected = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if woke_any {
+            return true;
+        }
+        if already_connected {
+            return false;
+        }
+        self.spawn_manual_reconnect_from_last_config(|slot_key| {
+            slot_key.transport_key.host_id == host_id
+        })
+    }
+
+    fn spawn_manual_reconnect_from_last_config(
+        &self,
+        predicate: impl Fn(&PoolSlotKey) -> bool,
+    ) -> bool {
+        let rt = self
+            .inner
+            .runtime
+            .lock()
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok());
+        let Some(rt) = rt else {
+            return false;
+        };
+
+        let matching: Vec<(PoolSlotKey, SshConnectConfig)> = {
+            let configs = self.inner.last_configs.lock();
+            configs
+                .iter()
+                .filter(|(slot_key, _)| predicate(slot_key))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect()
+        };
+        if matching.is_empty() {
+            return false;
+        }
+
+        let mut started = false;
+        for (slot_key, config) in matching {
+            let (tx_slot, rx_slot) = watch::channel(ConnectSlotState::InProgress);
+            let (cancel_tx, cancel_rx) = watch::channel(false);
+            let manual_retry = Arc::new(Notify::new());
+            // Wake attempt 1 immediately without waiting for `initial_backoff`.
+            manual_retry.notify_one();
+            let slot_id = NEXT_SLOT_ID.fetch_add(1, Ordering::Relaxed);
+            {
+                let mut sessions = self.inner.sessions.lock();
+                if matches!(
+                    sessions.get(&slot_key),
+                    Some(PoolEntry::Connected { transport, .. }) if !transport.is_closed()
+                ) || matches!(
+                    sessions.get(&slot_key),
+                    Some(PoolEntry::Connecting { .. } | PoolEntry::Reconnecting { .. })
+                ) {
+                    continue;
+                }
+                sessions.insert(
+                    slot_key.clone(),
+                    PoolEntry::Reconnecting {
+                        slot_id,
+                        attempt: 1,
+                        rx: rx_slot,
+                        cancel: cancel_tx,
+                        manual_retry: Arc::clone(&manual_retry),
+                    },
+                );
+            }
+            let weak_inner = Arc::downgrade(&self.inner);
+            rt.spawn(async move {
+                run_reconnect_loop(
+                    weak_inner,
+                    slot_key,
+                    slot_id,
+                    config,
+                    tx_slot,
+                    cancel_rx,
+                    manual_retry,
+                    None,
+                )
+                .await;
+            });
+            started = true;
+        }
+        started
     }
 
     /// Returns the number of currently active (connected, non-closed) pooled **Transport Sessions**.
@@ -653,7 +950,7 @@ impl SessionPool {
         let sessions = self.inner.sessions.lock();
         sessions
             .values()
-            .filter(|entry| matches!(entry, PoolEntry::Connected(t) if !t.is_closed()))
+            .filter(|entry| matches!(entry, PoolEntry::Connected { transport, .. } if !transport.is_closed()))
             .count()
     }
 
@@ -662,7 +959,7 @@ impl SessionPool {
         let sessions = self.inner.sessions.lock();
         sessions.iter().any(|(slot_key, entry)| {
             slot_key.transport_key == *key
-                && matches!(entry, PoolEntry::Connected(t) if !t.is_closed())
+                && matches!(entry, PoolEntry::Connected { transport, .. } if !transport.is_closed())
         })
     }
 
@@ -674,7 +971,9 @@ impl SessionPool {
                 return None;
             }
             match entry {
-                PoolEntry::Connected(t) if !t.is_closed() => Some(t.session_id),
+                PoolEntry::Connected { transport, .. } if !transport.is_closed() => {
+                    Some(transport.session_id)
+                }
                 _ => None,
             }
         })
@@ -689,21 +988,28 @@ impl SessionPool {
                 return None;
             }
             match entry {
-                PoolEntry::Connected(t) if !t.is_closed() => Some(PooledTransportHandle {
-                    inner: Arc::clone(t),
-                    pool: Arc::clone(&self.inner),
-                }),
+                PoolEntry::Connected { transport, .. } if !transport.is_closed() => {
+                    Some(PooledTransportHandle {
+                        inner: Arc::clone(transport),
+                        pool: Arc::clone(&self.inner),
+                    })
+                }
                 _ => None,
             }
         })
     }
 
     /// Removes and cleanly disconnects a single pooled **Transport Session** (cancelling any
-    /// in-flight `Connecting` leader handshake for `key`).
+    /// in-flight `Connecting` leader handshake or active `Reconnecting` backoff loop for `key`).
     pub async fn disconnect_session(&self, key: &TransportKey) {
         let mut connected_to_close = Vec::new();
         let mut cancels = Vec::new();
+        let mut cancelled_reconnecting_hosts = Vec::new();
         {
+            self.inner
+                .last_configs
+                .lock()
+                .retain(|slot_key, _| slot_key.transport_key != *key);
             let mut sessions = self.inner.sessions.lock();
             let matching_keys: Vec<PoolSlotKey> = sessions
                 .keys()
@@ -713,14 +1019,35 @@ impl SessionPool {
             for slot_key in matching_keys {
                 if let Some(entry) = sessions.remove(&slot_key) {
                     match entry {
-                        PoolEntry::Connected(t) => connected_to_close.push(t),
+                        PoolEntry::Connected {
+                            transport,
+                            monitor_cancel,
+                        } => {
+                            cancels.push(monitor_cancel);
+                            connected_to_close.push(transport);
+                        }
                         PoolEntry::Connecting { cancel, .. } => cancels.push(cancel),
+                        PoolEntry::Reconnecting { cancel, .. } => {
+                            cancels.push(cancel);
+                            cancelled_reconnecting_hosts.push(slot_key.transport_key.host_id);
+                        }
                     }
                 }
             }
         }
         for cancel in cancels {
             let _ = cancel.send(true);
+        }
+        for host_id in cancelled_reconnecting_hosts {
+            emit_event(
+                &self.inner.tx_events,
+                &self.inner.wake,
+                SshEvent::StateChanged {
+                    host_id,
+                    state: TransportSessionState::Disconnected,
+                },
+            )
+            .await;
         }
         for transport in connected_to_close {
             let _ = transport
@@ -740,16 +1067,24 @@ impl SessionPool {
     }
 
     /// Removes and cleanly disconnects all pooled **Transport Sessions** (and cancels any
-    /// in-flight `Connecting` leader handshakes).
+    /// in-flight `Connecting` leader handshakes or `Reconnecting` backoff loops).
     pub async fn disconnect_all(&self) {
         let mut drained = Vec::new();
         let mut cancels = Vec::new();
         {
+            self.inner.last_configs.lock().clear();
             let mut sessions = self.inner.sessions.lock();
             for (_, entry) in sessions.drain() {
                 match entry {
-                    PoolEntry::Connected(t) => drained.push(t),
-                    PoolEntry::Connecting { cancel, .. } => cancels.push(cancel),
+                    PoolEntry::Connected {
+                        transport,
+                        monitor_cancel,
+                    } => {
+                        cancels.push(monitor_cancel);
+                        drained.push(transport);
+                    }
+                    PoolEntry::Connecting { cancel, .. }
+                    | PoolEntry::Reconnecting { cancel, .. } => cancels.push(cancel),
                 }
             }
         }
@@ -769,6 +1104,9 @@ impl SessionPool {
         config: SshConnectConfig,
     ) -> Pin<Box<dyn Future<Output = Result<Arc<PooledTransport>, SshError>> + Send + '_>> {
         Box::pin(async move {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                self.record_runtime(&rt);
+            }
             let slot_key = PoolSlotKey::from_config(&config);
             let key = slot_key.transport_key.clone();
 
@@ -782,10 +1120,16 @@ impl SessionPool {
                 let action = {
                     let mut sessions = self.inner.sessions.lock();
                     match sessions.get(&slot_key) {
-                        Some(PoolEntry::Connected(existing)) if !existing.is_closed() => {
-                            SlotAction::Reuse(Arc::clone(existing))
+                        Some(PoolEntry::Connected { transport, .. }) if !transport.is_closed() => {
+                            SlotAction::Reuse(Arc::clone(transport))
                         }
                         Some(PoolEntry::Connecting { rx, .. }) => SlotAction::Follow(rx.clone()),
+                        Some(PoolEntry::Reconnecting {
+                            rx, manual_retry, ..
+                        }) => {
+                            manual_retry.notify_one();
+                            SlotAction::Follow(rx.clone())
+                        }
                         _ => {
                             // Absent or closed: claim singleflight leader slot.
                             let slot_id = NEXT_SLOT_ID.fetch_add(1, Ordering::Relaxed);
@@ -839,11 +1183,15 @@ impl SessionPool {
                         let connect_outcome = tokio::select! {
                             biased;
                             _ = wait_for_cancel(&mut cancel_rx) => Err(SshError::HandshakeCancelled),
-                            res = self.connect_leader(&config, key.clone()) => res,
+                            res = self.connect_leader(&config, key.clone(), true) => res,
                         };
                         match connect_outcome {
-                            Ok(transport) => {
-                                guard.complete_ready(Arc::clone(&transport));
+                            Ok((transport, rx_disconnect)) => {
+                                guard.complete_ready(
+                                    Arc::clone(&transport),
+                                    config.clone(),
+                                    rx_disconnect,
+                                );
                                 return Ok(transport);
                             }
                             Err(err) => {
@@ -880,16 +1228,19 @@ impl SessionPool {
         &self,
         config: &SshConnectConfig,
         key: TransportKey,
-    ) -> Result<Arc<PooledTransport>, SshError> {
-        emit_event(
-            &self.inner.tx_events,
-            &self.inner.wake,
-            SshEvent::StateChanged {
-                host_id: config.host_id,
-                state: TransportSessionState::Connecting,
-            },
-        )
-        .await;
+        emit_state_transitions: bool,
+    ) -> Result<(Arc<PooledTransport>, oneshot::Receiver<DisconnectNotice>), SshError> {
+        if emit_state_transitions {
+            emit_event(
+                &self.inner.tx_events,
+                &self.inner.wake,
+                SshEvent::StateChanged {
+                    host_id: config.host_id,
+                    state: TransportSessionState::Connecting,
+                },
+            )
+            .await;
+        }
 
         let parent = if let Some((last_hop, prefix_hops)) = config.jump_chain.split_last() {
             let parent_cfg =
@@ -904,8 +1255,10 @@ impl SessionPool {
             config.window_size,
             config.channel_buffer_size,
             config.keepalive_interval,
+            config.keepalive_max,
         );
         let forwarded_tcpip = Arc::new(ForwardedTcpipRegistry::new());
+        let (tx_disconnect, rx_disconnect) = oneshot::channel();
         let handler = VardClientHandler {
             host_id: config.host_id,
             host: config.host.clone(),
@@ -914,6 +1267,7 @@ impl SessionPool {
             tx_challenges: self.inner.tx_challenges.clone(),
             wake: Arc::clone(&self.inner.wake),
             forwarded_tcpip: Arc::clone(&forwarded_tcpip),
+            tx_disconnect: Some(tx_disconnect),
         };
 
         let mut handle = if let Some(ref bastion) = parent {
@@ -951,17 +1305,337 @@ impl SessionPool {
             _parent: parent,
         });
 
+        if emit_state_transitions {
+            emit_event(
+                &self.inner.tx_events,
+                &self.inner.wake,
+                SshEvent::StateChanged {
+                    host_id: config.host_id,
+                    state: TransportSessionState::Connected,
+                },
+            )
+            .await;
+        }
+
+        Ok((transport, rx_disconnect))
+    }
+}
+
+fn spawn_disconnect_monitor(
+    weak_inner: Weak<SessionPoolInner>,
+    slot_key: PoolSlotKey,
+    expected_session_id: SessionId,
+    config: SshConnectConfig,
+    rx_disconnect: oneshot::Receiver<DisconnectNotice>,
+    mut monitor_cancel_rx: watch::Receiver<bool>,
+) {
+    tokio::spawn(async move {
+        let notice = tokio::select! {
+            biased;
+            _ = wait_for_cancel(&mut monitor_cancel_rx) => return,
+            res = rx_disconnect => res.unwrap_or_else(|_| DisconnectNotice::transport_closed()),
+        };
+
+        if *monitor_cancel_rx.borrow() {
+            return;
+        }
+
+        let Some(inner) = weak_inner.upgrade() else {
+            return;
+        };
+
+        if !config.reconnect_policy.allows_attempt(1) {
+            let removed = {
+                let mut sessions = inner.sessions.lock();
+                if matches!(
+                    sessions.get(&slot_key),
+                    Some(PoolEntry::Connected { transport, .. })
+                        if transport.session_id == expected_session_id
+                ) {
+                    sessions.remove(&slot_key);
+                    true
+                } else {
+                    false
+                }
+            };
+            if removed {
+                emit_event(
+                    &inner.tx_events,
+                    &inner.wake,
+                    SshEvent::Error {
+                        host_id: config.host_id,
+                        message: notice.reason,
+                    },
+                )
+                .await;
+                emit_event(
+                    &inner.tx_events,
+                    &inner.wake,
+                    SshEvent::StateChanged {
+                        host_id: config.host_id,
+                        state: TransportSessionState::Disconnected,
+                    },
+                )
+                .await;
+            }
+            return;
+        }
+
+        let (tx_slot, rx_slot) = watch::channel(ConnectSlotState::InProgress);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let manual_retry = Arc::new(Notify::new());
+        let slot_id = NEXT_SLOT_ID.fetch_add(1, Ordering::Relaxed);
+
+        let transitioned = {
+            let mut sessions = inner.sessions.lock();
+            if matches!(
+                sessions.get(&slot_key),
+                Some(PoolEntry::Connected { transport, .. })
+                    if transport.session_id == expected_session_id
+            ) {
+                sessions.insert(
+                    slot_key.clone(),
+                    PoolEntry::Reconnecting {
+                        slot_id,
+                        attempt: 1,
+                        rx: rx_slot,
+                        cancel: cancel_tx,
+                        manual_retry: Arc::clone(&manual_retry),
+                    },
+                );
+                true
+            } else {
+                false
+            }
+        };
+
+        if !transitioned {
+            return;
+        }
+
+        // Drop strong `Arc` before entering the long-lived reconnect loop so dropping `SessionPool`
+        // cleans up cleanly without reference cycles.
+        drop(inner);
+
+        run_reconnect_loop(
+            weak_inner,
+            slot_key,
+            slot_id,
+            config,
+            tx_slot,
+            cancel_rx,
+            manual_retry,
+            Some(notice),
+        )
+        .await;
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_reconnect_loop(
+    weak_inner: Weak<SessionPoolInner>,
+    slot_key: PoolSlotKey,
+    slot_id: u64,
+    config: SshConnectConfig,
+    tx_slot: watch::Sender<ConnectSlotState>,
+    mut cancel_rx: watch::Receiver<bool>,
+    manual_retry: Arc<Notify>,
+    initial_notice: Option<DisconnectNotice>,
+) {
+    let key = slot_key.transport_key.clone();
+    let host_id = config.host_id;
+
+    if let Some(inner) = weak_inner.upgrade() {
+        if let Some(notice) = initial_notice {
+            let _ = notice.is_keepalive_timeout;
+            emit_event(
+                &inner.tx_events,
+                &inner.wake,
+                SshEvent::Error {
+                    host_id,
+                    message: notice.reason,
+                },
+            )
+            .await;
+        }
         emit_event(
-            &self.inner.tx_events,
-            &self.inner.wake,
+            &inner.tx_events,
+            &inner.wake,
             SshEvent::StateChanged {
-                host_id: config.host_id,
-                state: TransportSessionState::Connected,
+                host_id,
+                state: TransportSessionState::Reconnecting { attempt: 1 },
             },
         )
         .await;
+    } else {
+        return;
+    }
 
-        Ok(transport)
+    let mut attempt = 1u32;
+    loop {
+        let delay = config.reconnect_policy.backoff_for_attempt(attempt);
+        tokio::select! {
+            biased;
+            _ = wait_for_cancel(&mut cancel_rx) => {
+                if let Some(inner) = weak_inner.upgrade() {
+                    remove_reconnecting_slot(&inner, &slot_key, slot_id);
+                }
+                let _ = tx_slot.send(ConnectSlotState::Failed("reconnect cancelled".to_owned()));
+                return;
+            }
+            _ = manual_retry.notified() => {}
+            _ = tokio::time::sleep(delay) => {}
+        }
+
+        if *cancel_rx.borrow() {
+            if let Some(inner) = weak_inner.upgrade() {
+                remove_reconnecting_slot(&inner, &slot_key, slot_id);
+            }
+            let _ = tx_slot.send(ConnectSlotState::Failed("reconnect cancelled".to_owned()));
+            return;
+        }
+
+        let Some(pool_arc) = weak_inner.upgrade() else {
+            return;
+        };
+        let pool = SessionPool { inner: pool_arc };
+        let connect_outcome = tokio::select! {
+            biased;
+            _ = wait_for_cancel(&mut cancel_rx) => {
+                remove_reconnecting_slot(&pool.inner, &slot_key, slot_id);
+                let _ = tx_slot.send(ConnectSlotState::Failed("reconnect cancelled".to_owned()));
+                return;
+            }
+            res = pool.connect_leader(&config, key.clone(), false) => res,
+        };
+
+        match connect_outcome {
+            Ok((new_transport, new_rx_disconnect)) => {
+                let (monitor_cancel_tx, monitor_cancel_rx) = watch::channel(false);
+                let installed = {
+                    let mut sessions = pool.inner.sessions.lock();
+                    if matches!(
+                        sessions.get(&slot_key),
+                        Some(PoolEntry::Reconnecting { slot_id: id, .. }) if *id == slot_id
+                    ) {
+                        sessions.insert(
+                            slot_key.clone(),
+                            PoolEntry::Connected {
+                                transport: Arc::clone(&new_transport),
+                                monitor_cancel: monitor_cancel_tx,
+                            },
+                        );
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !installed {
+                    let _ = new_transport
+                        .handle
+                        .disconnect(Disconnect::ByApplication, "reconnect superseded", "en")
+                        .await;
+                    return;
+                }
+                let _ = tx_slot.send(ConnectSlotState::Ready(Arc::clone(&new_transport)));
+                emit_event(
+                    &pool.inner.tx_events,
+                    &pool.inner.wake,
+                    SshEvent::StateChanged {
+                        host_id,
+                        state: TransportSessionState::Connected,
+                    },
+                )
+                .await;
+                emit_event(
+                    &pool.inner.tx_events,
+                    &pool.inner.wake,
+                    SshEvent::TransportReconnected {
+                        host_id,
+                        transport_key: key,
+                        session_id: new_transport.session_id,
+                        attempts: attempt,
+                    },
+                )
+                .await;
+                spawn_disconnect_monitor(
+                    Arc::downgrade(&pool.inner),
+                    slot_key,
+                    new_transport.session_id,
+                    config,
+                    new_rx_disconnect,
+                    monitor_cancel_rx,
+                );
+                return;
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                emit_event(
+                    &pool.inner.tx_events,
+                    &pool.inner.wake,
+                    SshEvent::Error {
+                        host_id,
+                        message: msg.clone(),
+                    },
+                )
+                .await;
+
+                let next_attempt = attempt.saturating_add(1);
+                if !config.reconnect_policy.allows_attempt(next_attempt) {
+                    remove_reconnecting_slot(&pool.inner, &slot_key, slot_id);
+                    let _ = tx_slot.send(ConnectSlotState::Failed(msg));
+                    emit_event(
+                        &pool.inner.tx_events,
+                        &pool.inner.wake,
+                        SshEvent::StateChanged {
+                            host_id,
+                            state: TransportSessionState::Disconnected,
+                        },
+                    )
+                    .await;
+                    return;
+                }
+
+                attempt = next_attempt;
+                let still_active = {
+                    let mut sessions = pool.inner.sessions.lock();
+                    if let Some(PoolEntry::Reconnecting {
+                        slot_id: id,
+                        attempt: cur_attempt,
+                        ..
+                    }) = sessions.get_mut(&slot_key)
+                        && *id == slot_id
+                    {
+                        *cur_attempt = attempt;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !still_active {
+                    return;
+                }
+                emit_event(
+                    &pool.inner.tx_events,
+                    &pool.inner.wake,
+                    SshEvent::StateChanged {
+                        host_id,
+                        state: TransportSessionState::Reconnecting { attempt },
+                    },
+                )
+                .await;
+            }
+        }
+    }
+}
+
+fn remove_reconnecting_slot(inner: &SessionPoolInner, slot_key: &PoolSlotKey, slot_id: u64) {
+    let mut sessions = inner.sessions.lock();
+    if matches!(
+        sessions.get(slot_key),
+        Some(PoolEntry::Reconnecting { slot_id: id, .. }) if *id == slot_id
+    ) {
+        sessions.remove(slot_key);
     }
 }
 
@@ -998,6 +1672,7 @@ fn build_parent_hop_config(
     cfg.window_size = hop.window_size;
     cfg.channel_buffer_size = hop.channel_buffer_size;
     cfg.keepalive_interval = hop.keepalive_interval;
+    cfg.keepalive_max = hop.keepalive_max;
     cfg
 }
 

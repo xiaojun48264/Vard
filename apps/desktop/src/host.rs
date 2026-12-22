@@ -20,7 +20,7 @@ use app_kernel::{
 use crossbeam_channel::{Receiver, TryRecvError};
 use parking_lot::Mutex;
 use rune::Waker;
-use ssh_core::{AuthChallenge, LocalLoopbackPty, PooledTransportHandle, SshEvent};
+use ssh_core::{AuthChallenge, LocalLoopbackPty, PooledTransportHandle, SshEvent, TransportKey};
 use tokio::sync::mpsc::error::TrySendError;
 use vt_core::{
     GridPos, PtyOutbound, RenderSnapshot, VtControl, VtEffectEvent, VtWorkerConfig, VtWorkerHandle,
@@ -28,6 +28,7 @@ use vt_core::{
 };
 
 use crate::metrics_runtime::DesktopMetricsRuntime;
+use crate::reconnect_runtime::{handle_host_reconnecting, handle_transport_reconnected};
 use crate::session_bridge::DesktopSessionBridge;
 use crate::sftp_runtime::DesktopSftpRuntime;
 use crate::ssh_launch::SshLaunchConfig;
@@ -552,6 +553,94 @@ impl DesktopHost {
         self.sftp.trigger_stale_sweep();
     }
 
+    /// Opens a new pooled SSH2 **Pane** (split or new **Tab**) using an explicit [`SshLaunchConfig`],
+    /// multiplexing onto any existing `SessionPool` **Transport Session** with the same endpoint and
+    /// **Jump Chain**.
+    pub fn open_pooled_pane_with_launch(
+        &mut self,
+        launch: SshLaunchConfig,
+        target: OpenHostTarget,
+    ) -> Result<OpenHostPaneOutcome, String> {
+        let host_id = launch.connect.host_id;
+        let label = launch.host_label.clone();
+
+        let (tab_id, pane_id, split_id, parent_pane_id, split_axis, created_tab, visibility) =
+            match target {
+                OpenHostTarget::NewTab => {
+                    let out = self.layout.create_tab(Some(label));
+                    (
+                        out.tab_id,
+                        out.pane_id,
+                        None,
+                        None,
+                        None,
+                        true,
+                        out.visibility,
+                    )
+                }
+                OpenHostTarget::CurrentTabSplit => {
+                    if let Some(parent) = self.layout.focused_pane_id
+                        && let Some(out) = self.layout.split_pane(parent, SplitAxis::Horizontal)
+                    {
+                        (
+                            out.tab_id,
+                            out.new_pane_id,
+                            Some(out.split_id),
+                            Some(parent),
+                            Some(SplitAxis::Horizontal),
+                            false,
+                            WorkspaceVisibilityDiff::default(),
+                        )
+                    } else {
+                        let out = self.layout.create_tab(Some(label));
+                        (
+                            out.tab_id,
+                            out.pane_id,
+                            None,
+                            None,
+                            None,
+                            true,
+                            out.visibility,
+                        )
+                    }
+                }
+            };
+
+        Self::record_jump_hop_labels(&mut self.extra_host_labels, &launch);
+
+        let bridge = self
+            .session_bridge
+            .get_or_insert_with(|| DesktopSessionBridge::new(Arc::clone(&self.waker_slot)));
+        self.sftp
+            .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
+        self.sftp.register_host_config(launch.connect.clone());
+        self.tunnel
+            .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
+        self.tunnel.register_host_config(launch.connect.clone());
+        let summary = bridge.open_pooled_pane(pane_id, tab_id, launch);
+
+        self.panes.insert(
+            pane_id,
+            PaneRuntime {
+                summary,
+                worker: None,
+                backend: Some(TransportBackend::Pooled),
+                metrics_transport: None,
+            },
+        );
+
+        Ok(OpenHostPaneOutcome {
+            host_id,
+            tab_id,
+            pane_id,
+            split_id,
+            parent_pane_id,
+            split_axis,
+            created_tab,
+            visibility,
+        })
+    }
+
     fn sync_metrics_for_pane(&mut self, pane_id: PaneId) {
         if !self.metrics.is_enabled() {
             self.metrics.stop_poller();
@@ -968,7 +1057,7 @@ impl TickHost for DesktopHost {
         if matches!(pane.backend, Some(TransportBackend::Pooled)) {
             return self
                 .session_bridge
-                .as_ref()
+                .as_mut()
                 .is_some_and(|bridge| bridge.send_vt_control(pane_id, ctrl));
         }
         false
@@ -1097,83 +1186,7 @@ impl TickHost for DesktopHost {
         target: OpenHostTarget,
     ) -> Result<OpenHostPaneOutcome, String> {
         let launch = self.vault.resolve_host_launch(host_id)?;
-        let label = launch.host_label.clone();
-
-        let (tab_id, pane_id, split_id, parent_pane_id, split_axis, created_tab, visibility) =
-            match target {
-                OpenHostTarget::NewTab => {
-                    let out = self.layout.create_tab(Some(label));
-                    (
-                        out.tab_id,
-                        out.pane_id,
-                        None,
-                        None,
-                        None,
-                        true,
-                        out.visibility,
-                    )
-                }
-                OpenHostTarget::CurrentTabSplit => {
-                    if let Some(parent) = self.layout.focused_pane_id
-                        && let Some(out) = self.layout.split_pane(parent, SplitAxis::Horizontal)
-                    {
-                        (
-                            out.tab_id,
-                            out.new_pane_id,
-                            Some(out.split_id),
-                            Some(parent),
-                            Some(SplitAxis::Horizontal),
-                            false,
-                            WorkspaceVisibilityDiff::default(),
-                        )
-                    } else {
-                        let out = self.layout.create_tab(Some(label));
-                        (
-                            out.tab_id,
-                            out.pane_id,
-                            None,
-                            None,
-                            None,
-                            true,
-                            out.visibility,
-                        )
-                    }
-                }
-            };
-
-        Self::record_jump_hop_labels(&mut self.extra_host_labels, &launch);
-
-        let bridge = self
-            .session_bridge
-            .get_or_insert_with(|| DesktopSessionBridge::new(Arc::clone(&self.waker_slot)));
-        self.sftp
-            .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
-        self.sftp.register_host_config(launch.connect.clone());
-        self.tunnel
-            .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
-        self.tunnel.register_host_config(launch.connect.clone());
-        let summary = bridge.open_pooled_pane(pane_id, tab_id, launch);
-
-        self.panes.insert(
-            pane_id,
-            PaneRuntime {
-                summary,
-                worker: None,
-                backend: Some(TransportBackend::Pooled),
-                metrics_transport: None,
-            },
-        );
-
-        Ok(OpenHostPaneOutcome {
-            host_id,
-            tab_id,
-            pane_id,
-            split_id,
-            parent_pane_id,
-            split_axis,
-            created_tab,
-            visibility,
-        })
+        self.open_pooled_pane_with_launch(launch, target)
     }
 
     fn schedule_async_persist_target(&mut self, target: PersistTarget) {
@@ -1263,5 +1276,32 @@ impl TickHost for DesktopHost {
         self.panes
             .get(&pane_id)
             .is_some_and(|p| self.strict_danger_guard_hosts.contains(&p.summary.host_id))
+    }
+
+    fn on_host_reconnecting(&mut self, host_id: HostId) {
+        handle_host_reconnecting(host_id, self.session_bridge.as_mut(), &mut self.metrics);
+    }
+
+    fn on_transport_reconnected(&mut self, host_id: HostId, transport_key: &TransportKey) {
+        let focused_pane = self.layout.focused_pane_id.and_then(|pid| {
+            self.panes
+                .get(&pid)
+                .map(|p| (pid, p.summary.host_id, p.summary.host_label.clone()))
+        });
+        let _report = handle_transport_reconnected(
+            host_id,
+            transport_key,
+            focused_pane,
+            self.session_bridge.as_mut(),
+            &mut self.tunnel,
+            &self.sftp,
+            &mut self.metrics,
+        );
+    }
+
+    fn trigger_manual_reconnect(&mut self, host_id: HostId) -> bool {
+        self.session_bridge
+            .as_ref()
+            .is_some_and(|bridge| bridge.trigger_manual_reconnect_host(host_id))
     }
 }

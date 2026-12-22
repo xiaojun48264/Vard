@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use app_kernel::{ChallengeId, HostId, PaneId};
+use app_kernel::{ChallengeId, HostId, PaneId, SessionId};
 use bytes::Bytes;
 use parking_lot::Mutex as SyncMutex;
 use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
@@ -33,6 +33,9 @@ use crate::known_hosts::{
     replace_known_host,
 };
 use crate::pool::PtyChannelConfig;
+use crate::reconnect::{
+    DEFAULT_KEEPALIVE_INTERVAL, DEFAULT_KEEPALIVE_MAX, DisconnectNotice, ReconnectPolicy,
+};
 use crate::totp::TotpAuthMode;
 use crate::{AuthChallenge, AuthChallengeKind, AuthResponse, TransportKey, TransportSessionState};
 
@@ -132,6 +135,7 @@ pub struct JumpHopConfig {
     pub window_size: u32,
     pub channel_buffer_size: usize,
     pub keepalive_interval: Option<Duration>,
+    pub keepalive_max: usize,
 }
 
 impl JumpHopConfig {
@@ -152,7 +156,8 @@ impl JumpHopConfig {
             known_hosts_path: None,
             window_size: DEFAULT_SSH_WINDOW_SIZE,
             channel_buffer_size: DEFAULT_SSH_CHANNEL_BUFFER_SIZE,
-            keepalive_interval: Some(Duration::from_secs(30)),
+            keepalive_interval: Some(DEFAULT_KEEPALIVE_INTERVAL),
+            keepalive_max: DEFAULT_KEEPALIVE_MAX,
         }
     }
 }
@@ -170,6 +175,7 @@ impl fmt::Debug for JumpHopConfig {
             .field("window_size", &self.window_size)
             .field("channel_buffer_size", &self.channel_buffer_size)
             .field("keepalive_interval", &self.keepalive_interval)
+            .field("keepalive_max", &self.keepalive_max)
             .finish()
     }
 }
@@ -196,6 +202,12 @@ pub struct SshConnectConfig {
     pub window_size: u32,
     pub channel_buffer_size: usize,
     pub keepalive_interval: Option<Duration>,
+    /// Maximum unanswered KeepAlive probes before `russh` closes the **Transport Session**.
+    pub keepalive_max: usize,
+    /// Automatic exponential-backoff reconnect policy for established **Transport Sessions**.
+    pub reconnect_policy: ReconnectPolicy,
+    /// Optional `tmux` session name to automatically attach on fresh PTY channels after reconnect.
+    pub auto_tmux_session: Option<String>,
 }
 
 impl fmt::Debug for SshConnectConfig {
@@ -217,6 +229,9 @@ impl fmt::Debug for SshConnectConfig {
             .field("window_size", &self.window_size)
             .field("channel_buffer_size", &self.channel_buffer_size)
             .field("keepalive_interval", &self.keepalive_interval)
+            .field("keepalive_max", &self.keepalive_max)
+            .field("reconnect_policy", &self.reconnect_policy)
+            .field("auto_tmux_session", &self.auto_tmux_session)
             .finish()
     }
 }
@@ -245,7 +260,10 @@ impl SshConnectConfig {
             initial_pixel_h: 0,
             window_size: DEFAULT_SSH_WINDOW_SIZE,
             channel_buffer_size: DEFAULT_SSH_CHANNEL_BUFFER_SIZE,
-            keepalive_interval: Some(Duration::from_secs(30)),
+            keepalive_interval: Some(DEFAULT_KEEPALIVE_INTERVAL),
+            keepalive_max: DEFAULT_KEEPALIVE_MAX,
+            reconnect_policy: ReconnectPolicy::default(),
+            auto_tmux_session: None,
         }
     }
 
@@ -290,6 +308,15 @@ pub enum SshEvent {
         host_id: HostId,
         pane_id: Option<PaneId>,
         exit_status: Option<u32>,
+    },
+    /// Emitted once a previously dropped pooled **Transport Session** has been re-authenticated
+    /// and installed back into [`SessionPool`](crate::SessionPool), signalling Tier-4 recovery
+    /// orchestration to rebuild PTY **Channels**, **Tunnels**, SFTP, and lightweight Metrics.
+    TransportReconnected {
+        host_id: HostId,
+        transport_key: TransportKey,
+        session_id: SessionId,
+        attempts: u32,
     },
 }
 
@@ -390,12 +417,14 @@ pub(crate) fn build_russh_client_config(
     window_size: u32,
     channel_buffer_size: usize,
     keepalive_interval: Option<Duration>,
+    keepalive_max: usize,
 ) -> Arc<client::Config> {
     Arc::new(client::Config {
         window_size,
         maximum_packet_size: PTY_OUTPUT_CHUNK_MAX_BYTES as u32,
         channel_buffer_size: channel_buffer_size.max(1),
         keepalive_interval,
+        keepalive_max,
         nodelay: true,
         ..Default::default()
     })
@@ -451,8 +480,17 @@ pub(crate) async fn run_pty_channel_io(
     tx_pty_output: mpsc::Sender<Bytes>,
     mut rx_pty_input: mpsc::Receiver<PtyOutbound>,
     on_opened: Option<ChannelOpenedNotifier<'_>>,
+    pre_banner: Option<Bytes>,
+    initial_command: Option<String>,
 ) -> Result<Option<u32>, SshError> {
     let (mut read_half, write_half) = channel.split();
+
+    if let Some(banner) = pre_banner
+        && !banner.is_empty()
+        && tx_pty_output.send(banner).await.is_err()
+    {
+        return Ok(None);
+    }
 
     write_half
         .request_pty(
@@ -466,6 +504,12 @@ pub(crate) async fn run_pty_channel_io(
         )
         .await?;
     write_half.request_shell(true).await?;
+
+    if let Some(cmd) = initial_command
+        && !cmd.is_empty()
+    {
+        write_half.data_bytes(Bytes::from(cmd)).await?;
+    }
 
     if let Some(notifier) = on_opened {
         emit_event(
@@ -649,6 +693,15 @@ pub(crate) struct VardClientHandler {
     pub(crate) tx_challenges: mpsc::Sender<AuthChallenge>,
     pub(crate) wake: Arc<dyn Fn() + Send + Sync>,
     pub(crate) forwarded_tcpip: Arc<ForwardedTcpipRegistry>,
+    pub(crate) tx_disconnect: Option<oneshot::Sender<DisconnectNotice>>,
+}
+
+impl Drop for VardClientHandler {
+    fn drop(&mut self) {
+        if let Some(tx) = self.tx_disconnect.take() {
+            let _ = tx.send(DisconnectNotice::transport_closed());
+        }
+    }
 }
 
 impl client::Handler for VardClientHandler {
@@ -785,6 +838,42 @@ impl client::Handler for VardClientHandler {
         }
         Ok(())
     }
+
+    async fn disconnected(
+        &mut self,
+        reason: client::DisconnectReason<Self::Error>,
+    ) -> Result<(), Self::Error> {
+        let notice = match &reason {
+            client::DisconnectReason::ReceivedDisconnect(info) => DisconnectNotice {
+                reason: if info.message.is_empty() {
+                    format!("remote host disconnected ({:?})", info.reason_code)
+                } else {
+                    format!("remote host disconnected: {}", info.message)
+                },
+                is_keepalive_timeout: false,
+            },
+            client::DisconnectReason::Error(err) => {
+                let is_keepalive_timeout =
+                    matches!(err, SshError::Protocol(russh::Error::KeepaliveTimeout));
+                let msg = if is_keepalive_timeout {
+                    "SSH keepalive timeout".to_owned()
+                } else {
+                    format!("SSH transport disconnected: {err}")
+                };
+                DisconnectNotice {
+                    reason: msg,
+                    is_keepalive_timeout,
+                }
+            }
+        };
+        if let Some(tx) = self.tx_disconnect.take() {
+            let _ = tx.send(notice);
+        }
+        match reason {
+            client::DisconnectReason::ReceivedDisconnect(_) => Ok(()),
+            client::DisconnectReason::Error(e) => Err(e),
+        }
+    }
 }
 
 async fn run_ssh_session(
@@ -864,6 +953,7 @@ async fn run_ssh_session_inner(
             hop.window_size,
             hop.channel_buffer_size,
             hop.keepalive_interval,
+            hop.keepalive_max,
         );
         let hop_handler = VardClientHandler {
             host_id: hop.host_id,
@@ -873,6 +963,7 @@ async fn run_ssh_session_inner(
             tx_challenges: tx_challenges.clone(),
             wake: Arc::clone(wake),
             forwarded_tcpip: Arc::new(ForwardedTcpipRegistry::new()),
+            tx_disconnect: None,
         };
 
         let mut hop_handle = if let Some(prev) = hop_handles.last() {
@@ -909,6 +1000,7 @@ async fn run_ssh_session_inner(
         config.window_size,
         config.channel_buffer_size,
         config.keepalive_interval,
+        config.keepalive_max,
     );
     let handler = VardClientHandler {
         host_id: config.host_id,
@@ -918,6 +1010,7 @@ async fn run_ssh_session_inner(
         tx_challenges: tx_challenges.clone(),
         wake: Arc::clone(wake),
         forwarded_tcpip: Arc::new(ForwardedTcpipRegistry::new()),
+        tx_disconnect: None,
     };
 
     let mut handle = match if let Some(last_hop) = hop_handles.last() {
@@ -960,7 +1053,8 @@ async fn run_ssh_session_inner(
     .await;
 
     let pty = PtyChannelConfig::from_connect_config(config);
-    let exit_status = run_pty_channel_io(channel, &pty, tx_pty_output, rx_pty_input, None).await?;
+    let exit_status =
+        run_pty_channel_io(channel, &pty, tx_pty_output, rx_pty_input, None, None, None).await?;
 
     let _ = handle
         .disconnect(Disconnect::ByApplication, "session ended", "en")
