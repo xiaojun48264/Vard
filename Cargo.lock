@@ -994,6 +994,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "feature-port-forward"
+version = "0.1.0"
+dependencies = [
+ "app-kernel",
+ "app-kit",
+ "rune",
+ "rune-kit",
+ "vt-core",
+]
+
+[[package]]
 name = "feature-sftp-browser"
 version = "0.1.0"
 dependencies = [
@@ -3709,6 +3720,7 @@ dependencies = [
  "crossbeam-channel",
  "feature-host-explorer",
  "feature-metrics-bar",
+ "feature-port-forward",
  "feature-sftp-browser",
  "feature-terminal-surface",
  "parking_lot",

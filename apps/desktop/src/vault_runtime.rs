@@ -15,7 +15,8 @@ use std::thread::{self, JoinHandle};
 
 use app_kernel::{
     AppCommand, AppEvent, GroupId, HostDraft, HostGroupSummary, HostId, HostSummary, PersistTarget,
-    RedactedString, VaultLockState, VaultStatusProjection, VaultUnlockMode,
+    RedactedString, TunnelDraft, TunnelId, TunnelKind, TunnelSpec, VaultLockState,
+    VaultStatusProjection, VaultUnlockMode,
 };
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use parking_lot::Mutex;
@@ -697,6 +698,55 @@ impl VaultRuntime {
         Ok(true)
     }
 
+    pub fn tunnel_specs(&self) -> Vec<TunnelSpec> {
+        self.current_data()
+            .map(|d| d.tunnels.iter().map(vault_record_to_spec).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn tunnel_spec(&self, tunnel_id: TunnelId) -> Option<TunnelSpec> {
+        self.current_data().and_then(|d| {
+            d.tunnels
+                .iter()
+                .find(|t| t.id.0 == tunnel_id.0)
+                .map(vault_record_to_spec)
+        })
+    }
+
+    /// Creates or updates a **Tunnel** rule strictly inside the encrypted **Vault** (ADR-0002).
+    pub fn upsert_tunnel(&mut self, draft: TunnelDraft) -> Result<TunnelId, String> {
+        draft.validate()?;
+        let data = self.current_data_mut()?;
+        let id = if let Some(existing_id) = draft.id {
+            existing_id
+        } else {
+            let next_id = data
+                .tunnels
+                .iter()
+                .map(|t| t.id.0)
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1);
+            TunnelId(next_id)
+        };
+        let spec = draft.into_spec(id);
+        let record = spec_to_vault_record(&spec);
+        if let Some(slot) = data.tunnels.iter_mut().find(|t| t.id.0 == id.0) {
+            *slot = record;
+        } else {
+            data.tunnels.push(record);
+        }
+        Ok(id)
+    }
+
+    /// Deletes a **Tunnel** rule from the encrypted **Vault**.
+    pub fn delete_tunnel(&mut self, tunnel_id: TunnelId) -> Result<bool, String> {
+        let data = self.current_data_mut()?;
+        let before = data.tunnels.len();
+        data.tunnels.retain(|t| t.id.0 != tunnel_id.0);
+        Ok(data.tunnels.len() != before)
+    }
+
     /// Resolves a merged **Host** (Vault + read-only `~/.ssh/config`) plus its Vault credentials
     /// and `Jump Chain` hops into a ready-to-dial [`SshLaunchConfig`] for `SessionPool`.
     pub fn resolve_host_launch(&self, host_id: HostId) -> Result<SshLaunchConfig, String> {
@@ -1327,6 +1377,84 @@ fn map_unlock_mode(mode: UnlockMode) -> VaultUnlockMode {
     match mode {
         UnlockMode::Keyring => VaultUnlockMode::Keyring,
         UnlockMode::Argon2id => VaultUnlockMode::Argon2id,
+    }
+}
+
+fn vault_record_to_spec(rec: &vault_core::TunnelRecord) -> TunnelSpec {
+    let (kind, bind_addr, bind_port, target_host, target_port) = match &rec.kind {
+        vault_core::TunnelKind::Local {
+            bind_addr,
+            bind_port,
+            target_host,
+            target_port,
+        } => (
+            TunnelKind::Local,
+            bind_addr.clone(),
+            *bind_port,
+            Some(target_host.clone()),
+            Some(*target_port),
+        ),
+        vault_core::TunnelKind::Remote {
+            bind_addr,
+            bind_port,
+            target_host,
+            target_port,
+        } => (
+            TunnelKind::Remote,
+            bind_addr.clone(),
+            *bind_port,
+            Some(target_host.clone()),
+            Some(*target_port),
+        ),
+        vault_core::TunnelKind::Dynamic {
+            bind_addr,
+            bind_port,
+        } => (
+            TunnelKind::Dynamic,
+            bind_addr.clone(),
+            *bind_port,
+            None,
+            None,
+        ),
+    };
+    TunnelSpec {
+        id: TunnelId(rec.id.0),
+        host_id: rec.host_id,
+        name: rec.name.clone(),
+        kind,
+        bind_addr,
+        bind_port,
+        target_host,
+        target_port,
+        auto_start: rec.auto_start,
+    }
+}
+
+fn spec_to_vault_record(spec: &TunnelSpec) -> vault_core::TunnelRecord {
+    let kind = match spec.kind {
+        TunnelKind::Local => vault_core::TunnelKind::Local {
+            bind_addr: spec.bind_addr.clone(),
+            bind_port: spec.bind_port,
+            target_host: spec.target_host.clone().unwrap_or_default(),
+            target_port: spec.target_port.unwrap_or(0),
+        },
+        TunnelKind::Remote => vault_core::TunnelKind::Remote {
+            bind_addr: spec.bind_addr.clone(),
+            bind_port: spec.bind_port,
+            target_host: spec.target_host.clone().unwrap_or_default(),
+            target_port: spec.target_port.unwrap_or(0),
+        },
+        TunnelKind::Dynamic => vault_core::TunnelKind::Dynamic {
+            bind_addr: spec.bind_addr.clone(),
+            bind_port: spec.bind_port,
+        },
+    };
+    vault_core::TunnelRecord {
+        id: vault_core::TunnelId(spec.id.0),
+        host_id: spec.host_id,
+        name: spec.name.clone(),
+        kind,
+        auto_start: spec.auto_start,
     }
 }
 

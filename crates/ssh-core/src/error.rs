@@ -47,4 +47,7 @@ pub enum SshError {
 
     #[error("pooled transport handshake failed: {0}")]
     PoolHandshakeFailed(String),
+
+    #[error("tunnel error: {0}")]
+    Tunnel(String),
 }

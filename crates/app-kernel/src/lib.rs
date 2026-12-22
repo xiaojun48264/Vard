@@ -39,6 +39,12 @@ pub use metrics::{
     DiskUsageSample, MetricsHost, MetricsSample, MetricsStatus, MetricsTarget, ProcessSample,
 };
 
+pub mod tunnel;
+pub use tunnel::{
+    TunnelCardProjection, TunnelDraft, TunnelEvent, TunnelHost, TunnelId, TunnelKind, TunnelSpec,
+    TunnelStatus, TunnelTrafficSnapshot,
+};
+
 // ---- Canonical Domain IDs (GLOSSARY.md) ----
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -265,6 +271,19 @@ pub enum AppCommand {
         transfer_id: SftpTransferId,
     },
     SetMetricsEnabled(bool),
+    TunnelTogglePanel,
+    TunnelStart {
+        tunnel_id: TunnelId,
+    },
+    TunnelStop {
+        tunnel_id: TunnelId,
+    },
+    TunnelSave {
+        draft: TunnelDraft,
+    },
+    TunnelDelete {
+        tunnel_id: TunnelId,
+    },
 }
 
 /// Observable events produced during a tick cycle for telemetry, UI feedback, and deterministic tests.
@@ -413,6 +432,25 @@ pub enum AppEvent {
     MetricsTargetChanged {
         pane_id: Option<PaneId>,
         host_id: Option<HostId>,
+    },
+    TunnelSaved {
+        tunnel_id: TunnelId,
+        host_id: HostId,
+    },
+    TunnelDeleted {
+        tunnel_id: TunnelId,
+    },
+    TunnelStatusChanged {
+        tunnel_id: TunnelId,
+        host_id: HostId,
+        status: TunnelStatus,
+    },
+    TunnelTrafficUpdated {
+        tunnel_id: TunnelId,
+        traffic: TunnelTrafficSnapshot,
+    },
+    TunnelValidationFailed {
+        reason: String,
     },
 }
 

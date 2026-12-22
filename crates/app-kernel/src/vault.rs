@@ -5,7 +5,9 @@ use std::fmt;
 
 use zeroize::Zeroize;
 
-use crate::{AppCommand, AppEvent, Environment, GroupId, HostId};
+use crate::{
+    AppCommand, AppEvent, Environment, GroupId, HostId, TunnelDraft, TunnelId, TunnelSpec,
+};
 
 /// Unlock mode governing how the **Vault** DEK is wrapped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -177,6 +179,15 @@ pub trait VaultHost {
     }
     fn delete_group(&mut self, _group_id: GroupId) -> Result<bool, String> {
         Err("vault group deletion is not supported by this host".to_owned())
+    }
+    fn tunnel_specs(&self) -> Vec<TunnelSpec> {
+        Vec::new()
+    }
+    fn upsert_tunnel(&mut self, _draft: TunnelDraft) -> Result<TunnelId, String> {
+        Err("vault tunnel editing is not supported by this host".to_owned())
+    }
+    fn delete_tunnel(&mut self, _tunnel_id: TunnelId) -> Result<bool, String> {
+        Err("vault tunnel deletion is not supported by this host".to_owned())
     }
     fn mark_vault_dirty(&mut self);
     fn mark_vard_ssh_config_dirty(&mut self);

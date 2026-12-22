@@ -6,6 +6,7 @@
 //! - Bounded `64 x 16 KiB` PTY output channel with end-to-end SSH2 `WINDOW_ADJUST` backpressure
 //! - `PtySignal` -> `russh::Sig` mapping at the `ssh-core` boundary
 
+use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -15,6 +16,7 @@ use std::time::Duration;
 
 use app_kernel::{ChallengeId, HostId, PaneId};
 use bytes::Bytes;
+use parking_lot::Mutex as SyncMutex;
 use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
 use russh::keys::agent::client::AgentClient;
 use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key};
@@ -556,6 +558,89 @@ pub(crate) async fn request_challenge(
     reply_rx.await.map_err(|_| SshError::HandshakeCancelled)
 }
 
+const FORWARDED_TCPIP_QUEUE_CAPACITY: usize = 64;
+
+/// An incoming SSH2 `"forwarded-tcpip"` **Channel** opened by the server for an active `-R`
+/// remote **Tunnel**.
+pub struct ForwardedTcpipChannel {
+    pub channel: russh::Channel<client::Msg>,
+    pub connected_address: String,
+    pub connected_port: u16,
+    pub originator_address: String,
+    pub originator_port: u16,
+}
+
+/// Per-**Transport Session** bounded routing table dispatching server-initiated
+/// `"forwarded-tcpip"` channels to their registered `-R` **Tunnel** acceptor loops.
+#[derive(Default)]
+pub(crate) struct ForwardedTcpipRegistry {
+    routes: SyncMutex<HashMap<(String, u16), mpsc::Sender<ForwardedTcpipChannel>>>,
+}
+
+impl ForwardedTcpipRegistry {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn register(
+        &self,
+        bind_addr: &str,
+        bind_port: u16,
+    ) -> mpsc::Receiver<ForwardedTcpipChannel> {
+        let (tx, rx) = mpsc::channel(FORWARDED_TCPIP_QUEUE_CAPACITY);
+        self.routes
+            .lock()
+            .insert((bind_addr.to_owned(), bind_port), tx);
+        rx
+    }
+
+    pub(crate) fn unregister(&self, bind_addr: &str, bind_port: u16) {
+        self.routes
+            .lock()
+            .remove(&(bind_addr.to_owned(), bind_port));
+    }
+
+    pub(crate) fn lookup(
+        &self,
+        connected_address: &str,
+        connected_port: u16,
+    ) -> Option<mpsc::Sender<ForwardedTcpipChannel>> {
+        let routes = self.routes.lock();
+        if let Some(tx) = routes.get(&(connected_address.to_owned(), connected_port)) {
+            return Some(tx.clone());
+        }
+        // Fallback for servers that report normalized wildcard/loopback bind addresses
+        // (e.g. client requested "" / "0.0.0.0" / "localhost", server reports "127.0.0.1").
+        let mut port_matches = routes.iter().filter(|((addr, port), _)| {
+            *port == connected_port
+                && (addr.is_empty()
+                    || addr == "0.0.0.0"
+                    || addr == "::"
+                    || addr.eq_ignore_ascii_case("localhost")
+                    || connected_address.is_empty()
+                    || connected_address == "0.0.0.0"
+                    || connected_address == "::"
+                    || connected_address == "127.0.0.1"
+                    || connected_address == "::1"
+                    || connected_address.eq_ignore_ascii_case("localhost"))
+        });
+        let first = port_matches.next().map(|(_, tx)| tx.clone());
+        if first.is_some() {
+            return first;
+        }
+        // Last resort: unique listener registered on `connected_port`.
+        let mut by_port = routes
+            .iter()
+            .filter(|((_, port), _)| *port == connected_port);
+        let candidate = by_port.next().map(|(_, tx)| tx.clone())?;
+        if by_port.next().is_none() {
+            Some(candidate)
+        } else {
+            None
+        }
+    }
+}
+
 pub(crate) struct VardClientHandler {
     pub(crate) host_id: HostId,
     pub(crate) host: String,
@@ -563,6 +648,7 @@ pub(crate) struct VardClientHandler {
     pub(crate) known_hosts_path: PathBuf,
     pub(crate) tx_challenges: mpsc::Sender<AuthChallenge>,
     pub(crate) wake: Arc<dyn Fn() + Send + Sync>,
+    pub(crate) forwarded_tcpip: Arc<ForwardedTcpipRegistry>,
 }
 
 impl client::Handler for VardClientHandler {
@@ -648,6 +734,56 @@ impl client::Handler for VardClientHandler {
                 }
             }
         }
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        originator_address: &str,
+        originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let Ok(connected_port_u16) = u16::try_from(connected_port) else {
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+        let Some(tx) = self
+            .forwarded_tcpip
+            .lookup(connected_address, connected_port_u16)
+        else {
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        };
+        match tx.try_reserve() {
+            Ok(permit) => {
+                reply.accept().await;
+                permit.send(ForwardedTcpipChannel {
+                    channel,
+                    connected_address: connected_address.to_owned(),
+                    connected_port: connected_port_u16,
+                    originator_address: originator_address.to_owned(),
+                    originator_port: u16::try_from(originator_port).unwrap_or(0),
+                });
+            }
+            Err(mpsc::error::TrySendError::Full(())) => {
+                reply
+                    .reject(russh::ChannelOpenFailure::ResourceShortage)
+                    .await;
+            }
+            Err(mpsc::error::TrySendError::Closed(())) => {
+                reply
+                    .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                    .await;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -736,6 +872,7 @@ async fn run_ssh_session_inner(
             known_hosts_path: hop_kh,
             tx_challenges: tx_challenges.clone(),
             wake: Arc::clone(wake),
+            forwarded_tcpip: Arc::new(ForwardedTcpipRegistry::new()),
         };
 
         let mut hop_handle = if let Some(prev) = hop_handles.last() {
@@ -780,6 +917,7 @@ async fn run_ssh_session_inner(
         known_hosts_path,
         tx_challenges: tx_challenges.clone(),
         wake: Arc::clone(wake),
+        forwarded_tcpip: Arc::new(ForwardedTcpipRegistry::new()),
     };
 
     let mut handle = match if let Some(last_hop) = hop_handles.last() {

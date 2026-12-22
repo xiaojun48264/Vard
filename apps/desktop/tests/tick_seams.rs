@@ -194,6 +194,24 @@ impl app_kernel::MetricsHost for FakeHost {
     }
 }
 
+impl app_kernel::TunnelHost for FakeHost {
+    fn drain_tunnel_events(&mut self) -> Vec<app_kernel::TunnelEvent> {
+        Vec::new()
+    }
+
+    fn focused_tunnel_host(&self) -> Option<(app_kernel::HostId, String)> {
+        None
+    }
+
+    fn push_tunnel_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+
+    fn emit_tunnel_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
+}
+
 impl TickHost for FakeHost {
     fn send_vt_control(&mut self, pane_id: PaneId, ctrl: VtControl) -> bool {
         if pane_id != self.owned_pane_id {
