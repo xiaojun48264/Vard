@@ -14,8 +14,8 @@ pub use links::{DetectedLink, HoverLinkAction, LinkKind, detect_links_in_row, li
 pub use render::{HOVER_CARD_KEY, HoverCardHandlers, IME_PREEDIT_KEY};
 
 use app_kernel::{
-    AppCommand, AppEvent, BindAction, DEFAULT_BINDS, KeyRouteOutcome, PaneId, PaneSummary,
-    SplitAxis, TerminalHost, route_key_layered,
+    AppCommand, AppEvent, BindAction, DEFAULT_BINDS, Environment, KeyRouteOutcome, PaneId,
+    PaneSummary, SplitAxis, TerminalHost, route_key_layered,
 };
 use app_kit::EnvironmentTokens;
 use bytes::Bytes;
@@ -914,27 +914,46 @@ impl TerminalSurfaceState {
     }
 
     /// Builds the Rune GPU header bar for this Pane.
+    ///
+    /// Always renders the **Pane**'s own **Host** `Environment` badge independently of whichever
+    /// sibling **Pane** is currently focused, so mixed `dev` + `prod` splits remain unambiguous.
     pub fn build_header(&self, summary: &PaneSummary, tokens: &EnvironmentTokens) -> El {
         let header_style = TextStyle::new(12.0, 500.0);
         let badge_style = TextStyle::new(10.5, 700.0).mono();
         let meta_style = TextStyle::new(11.5, 400.0).mono();
+
+        let pane_badge = EnvironmentTokens::badge_for(summary.environment, tokens.dark);
+        let focused_warning_pane = self.focused && summary.environment != Environment::Dev;
+        let header_bg = if focused_warning_pane {
+            tokens.warning_banner_bg
+        } else {
+            tokens.header_bg
+        };
+        let meta_color = if focused_warning_pane {
+            tokens.warning_banner_fg
+        } else {
+            tokens.status_fg
+        };
 
         let environment_badge = el()
             .key(pane_env_badge_key(self.pane_id))
             .px(6.0)
             .py(2.0)
             .radius(4.0)
-            .fill(tokens.badge_bg)
+            .fill(pane_badge.bg)
+            .border(1.0, pane_badge.border)
             .child(
-                text(tokens.badge_label)
+                text(pane_badge.label)
                     .font(badge_style)
-                    .color(tokens.badge_fg),
+                    .color(pane_badge.fg),
             );
 
         let title_label = text(format!("{} — {}", summary.host_label, summary.title))
             .key(pane_title_key(self.pane_id))
             .font(header_style)
-            .color(tokens.terminal_fg);
+            .color(tokens.terminal_fg)
+            .truncate()
+            .shrink();
 
         let cwd_text = summary.cwd.as_deref().unwrap_or("~");
         let scroll_text = if self.scroll_offset > 0 {
@@ -957,7 +976,9 @@ impl TerminalSurfaceState {
         let meta_label = text(dims_text)
             .key(pane_meta_key(self.pane_id))
             .font(meta_style)
-            .color(tokens.status_fg);
+            .color(meta_color)
+            .truncate()
+            .shrink();
 
         row()
             .key(pane_header_key(self.pane_id))
@@ -966,7 +987,8 @@ impl TerminalSurfaceState {
             .px(12.0)
             .gap(8.0)
             .items_center()
-            .fill(tokens.header_bg)
+            .fill(header_bg)
+            .clip_soft(0.0)
             .child(environment_badge)
             .child(title_label)
             .child(spacer())
@@ -1131,10 +1153,13 @@ impl TerminalSurfaceState {
         tokens: &EnvironmentTokens,
         viewport: El,
     ) -> El {
+        let pane_badge = EnvironmentTokens::badge_for(summary.environment, tokens.dark);
         let (border_w, border_color) = if self.focused {
-            (1.5, tokens.accent_border)
+            (tokens.focused_pane_border_width, tokens.focused_pane_border)
+        } else if summary.environment != Environment::Dev {
+            (1.0, pane_badge.border.alpha(0.55))
         } else {
-            (1.0, tokens.accent_border.alpha(0.35))
+            (1.0, tokens.unfocused_pane_border)
         };
         col()
             .key(pane_frame_key(self.pane_id))

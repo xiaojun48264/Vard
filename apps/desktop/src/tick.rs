@@ -534,17 +534,7 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
     }
 
     let focused_summary = host_focused.and_then(|id| host.pane_summary(id));
-    let focused_environment = focused_summary
-        .as_ref()
-        .map(|s| s.environment)
-        .unwrap_or(Environment::Dev);
-
-    if state.active_tokens.environment != focused_environment
-        || state.active_tokens.dark != frame.dark
-    {
-        state.active_tokens = EnvironmentTokens::for_environment(focused_environment, frame.dark);
-        changed = true;
-    }
+    changed |= derive_active_environment_tokens(state, host, frame.dark);
 
     changed |= sync_focused_transport_status(state, host);
     changed |= state.host_explorer.derive(host);
@@ -573,7 +563,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
     let mut changed = flush_pending_pty_outbound(state, host);
 
     // First drain any commands produced during Phase 1 (`Ingest`), e.g. title/CWD/bell updates.
-    changed |= drain_commands(state, host, frame.now_secs);
+    changed |= drain_commands(state, host, frame);
 
     while let Some(input) = state.pending_inputs.pop_front() {
         let vault_unlocked = state.vault_status.lock_state.is_unlocked();
@@ -768,7 +758,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     host.record_vault_activity(frame.now_secs);
                     if state.focused_pane_id != Some(pane_id) {
                         TerminalHost::push_command(host, AppCommand::FocusPane(pane_id));
-                        changed |= drain_commands(state, host, frame.now_secs);
+                        changed |= drain_commands(state, host, frame);
                     }
                     if let Some(surface) = state.terminal_mut(pane_id) {
                         changed |= surface.react_pointer_down(x_pt, y_pt, button, mods, host);
@@ -942,16 +932,34 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
 
         // Drain commands causally after each input so focus/tab/split transitions apply before
         // subsequent inputs queued in the same frame.
-        changed |= drain_commands(state, host, frame.now_secs);
+        changed |= drain_commands(state, host, frame);
     }
 
     changed
 }
 
-fn drain_commands(state: &mut AppState, host: &mut dyn TickHost, now_secs: f64) -> bool {
+fn derive_active_environment_tokens(state: &mut AppState, host: &dyn TickHost, dark: bool) -> bool {
+    let focused_environment = host
+        .focused_pane()
+        .and_then(|id| host.pane_summary(id))
+        .map(|s| s.environment)
+        .unwrap_or(Environment::Dev);
+
+    if state.active_tokens.environment != focused_environment || state.active_tokens.dark != dark {
+        state.active_tokens = EnvironmentTokens::for_environment(focused_environment, dark);
+        true
+    } else {
+        false
+    }
+}
+
+fn drain_commands(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameCtx) -> bool {
     let mut changed = false;
     while let Some(cmd) = host.pop_command() {
-        changed |= route_command(state, host, cmd, now_secs);
+        changed |= route_command(state, host, cmd, frame.now_secs);
+    }
+    if changed {
+        changed |= derive_active_environment_tokens(state, host, frame.dark);
     }
     changed
 }
