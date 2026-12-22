@@ -72,6 +72,7 @@ pub struct MergedHost {
     pub jump_chain: Vec<String>,
     pub identity_file: Option<String>,
     pub forward_agent: Option<bool>,
+    pub export_to_ssh_config: bool,
     pub tags: Vec<String>,
     pub source: HostSource,
 }
@@ -88,6 +89,8 @@ impl MergedHost {
             environment: self.environment,
             group_id: self.group_id,
             jump_chain: self.jump_chain.clone(),
+            identity_file: self.identity_file.clone(),
+            export_to_ssh_config: self.export_to_ssh_config,
             tags: self.tags.clone(),
             source: self.source,
         }
@@ -258,6 +261,7 @@ pub fn merge_vault_and_ssh_hosts(
                     .clone()
                     .or_else(|| imported.identity_file.clone()),
                 forward_agent: vh.forward_agent.or(imported.forward_agent),
+                export_to_ssh_config: vh.export_to_ssh_config,
                 tags: vh.tags.clone(),
                 source: HostSource::VaultOverridingSshConfig,
             });
@@ -278,6 +282,7 @@ pub fn merge_vault_and_ssh_hosts(
                 jump_chain: vh.jump_chain.clone().unwrap_or_default(),
                 identity_file: vh.identity_file.clone(),
                 forward_agent: vh.forward_agent,
+                export_to_ssh_config: vh.export_to_ssh_config,
                 tags: vh.tags.clone(),
                 source: HostSource::Vault,
             });
@@ -300,6 +305,7 @@ pub fn merge_vault_and_ssh_hosts(
             jump_chain: imp.jump_chain.clone(),
             identity_file: imp.identity_file.clone(),
             forward_agent: imp.forward_agent,
+            export_to_ssh_config: true,
             tags: Vec::new(),
             source: HostSource::SshConfigReadOnly,
         });

@@ -10,7 +10,7 @@ use data_encoding::BASE32_NOPAD;
 use hmac::{Hmac, KeyInit, Mac};
 use sha1::Sha1;
 use sha2::{Sha256, Sha512};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::SshError;
 
@@ -37,11 +37,13 @@ impl TotpSecret {
 
     /// Parses a Base32-encoded TOTP secret (case-insensitive; ignores spaces, hyphens, and `=` padding).
     pub fn from_base32(encoded: &str) -> Result<Self, SshError> {
-        let normalized: String = encoded
-            .chars()
-            .filter(|ch| !ch.is_whitespace() && *ch != '-' && *ch != '=')
-            .map(|ch| ch.to_ascii_uppercase())
-            .collect();
+        let normalized = Zeroizing::new(
+            encoded
+                .chars()
+                .filter(|ch| !ch.is_whitespace() && *ch != '-' && *ch != '=')
+                .map(|ch| ch.to_ascii_uppercase())
+                .collect::<String>(),
+        );
 
         if normalized.is_empty() {
             return Err(SshError::InvalidTotpConfig(

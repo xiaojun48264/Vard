@@ -18,7 +18,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use app_kernel::{HostId, SessionId};
+use app_kernel::{HostId, PaneId, SessionId};
 use bytes::Bytes;
 use parking_lot::Mutex;
 use russh::client;
@@ -29,9 +29,9 @@ use vt_core::{PTY_OUTPUT_CHANNEL_CAPACITY, PtyOutbound};
 
 use crate::error::SshError;
 use crate::session::{
-    JumpHopConfig, SshConnectConfig, SshEvent, VardClientHandler, authenticate_credentials,
-    build_russh_client_config, emit_event, resolve_known_hosts_path, run_pty_channel_io,
-    validate_jump_chain,
+    ChannelOpenedNotifier, JumpHopConfig, SshConnectConfig, SshEvent, VardClientHandler,
+    authenticate_credentials, build_russh_client_config, emit_event, resolve_known_hosts_path,
+    run_pty_channel_io, validate_jump_chain,
 };
 use crate::{AuthChallenge, TransportKey, TransportSessionState};
 
@@ -129,6 +129,21 @@ pub struct PendingPooledPty {
     pub tx_pty_input: mpsc::Sender<PtyOutbound>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PoolSlotKey {
+    transport_key: TransportKey,
+    jump_endpoints: Vec<(HostId, String, String, u16)>,
+}
+
+impl PoolSlotKey {
+    fn from_config(config: &SshConnectConfig) -> Self {
+        Self {
+            transport_key: config.transport_key(),
+            jump_endpoints: config.jump_endpoints(),
+        }
+    }
+}
+
 #[derive(Clone)]
 enum ConnectSlotState {
     InProgress,
@@ -140,6 +155,7 @@ enum PoolEntry {
     Connecting {
         slot_id: u64,
         rx: watch::Receiver<ConnectSlotState>,
+        cancel: watch::Sender<bool>,
     },
     Connected(Arc<PooledTransport>),
 }
@@ -160,7 +176,7 @@ impl PooledTransport {
 }
 
 struct SessionPoolInner {
-    sessions: Mutex<HashMap<TransportKey, PoolEntry>>,
+    sessions: Mutex<HashMap<PoolSlotKey, PoolEntry>>,
     tx_challenges: mpsc::Sender<AuthChallenge>,
     tx_events: mpsc::Sender<SshEvent>,
     wake: Arc<dyn Fn() + Send + Sync>,
@@ -241,13 +257,27 @@ impl PooledTransportHandle {
 
         let task = tokio::spawn(async move {
             let _keepalive = transport_keepalive;
-            match run_pty_channel_io(channel, &pty, tx_pty_output, rx_pty_input).await {
+            match run_pty_channel_io(
+                channel,
+                &pty,
+                tx_pty_output,
+                rx_pty_input,
+                Some(ChannelOpenedNotifier {
+                    tx_events: &tx_events,
+                    wake: &wake,
+                    host_id,
+                    pane_id: None,
+                }),
+            )
+            .await
+            {
                 Ok(exit_status) => {
                     emit_event(
                         &tx_events,
                         &wake,
                         SshEvent::ChannelClosed {
                             host_id,
+                            pane_id: None,
                             exit_status,
                         },
                     )
@@ -280,7 +310,7 @@ impl PooledTransportHandle {
 /// mid-flight, its `Connecting` slot is evicted and all coalesced followers wake immediately.
 struct LeaderGuard {
     inner: Arc<SessionPoolInner>,
-    key: TransportKey,
+    slot_key: PoolSlotKey,
     slot_id: u64,
     tx: Option<watch::Sender<ConnectSlotState>>,
     completed: bool,
@@ -291,11 +321,11 @@ impl LeaderGuard {
         {
             let mut sessions = self.inner.sessions.lock();
             if matches!(
-                sessions.get(&self.key),
+                sessions.get(&self.slot_key),
                 Some(PoolEntry::Connecting { slot_id, .. }) if *slot_id == self.slot_id
             ) {
                 sessions.insert(
-                    self.key.clone(),
+                    self.slot_key.clone(),
                     PoolEntry::Connected(Arc::clone(&transport)),
                 );
             }
@@ -310,10 +340,10 @@ impl LeaderGuard {
         {
             let mut sessions = self.inner.sessions.lock();
             if matches!(
-                sessions.get(&self.key),
+                sessions.get(&self.slot_key),
                 Some(PoolEntry::Connecting { slot_id, .. }) if *slot_id == self.slot_id
             ) {
-                sessions.remove(&self.key);
+                sessions.remove(&self.slot_key);
             }
         }
         self.completed = true;
@@ -329,10 +359,10 @@ impl Drop for LeaderGuard {
             {
                 let mut sessions = self.inner.sessions.lock();
                 if matches!(
-                    sessions.get(&self.key),
+                    sessions.get(&self.slot_key),
                     Some(PoolEntry::Connecting { slot_id, .. }) if *slot_id == self.slot_id
                 ) {
-                    sessions.remove(&self.key);
+                    sessions.remove(&self.slot_key);
                 }
             }
             if let Some(tx) = self.tx.take() {
@@ -417,6 +447,17 @@ impl SessionPool {
         rt: &tokio::runtime::Handle,
         config: SshConnectConfig,
     ) -> PendingPooledPty {
+        self.spawn_open_pty_for_pane(rt, config, None)
+    }
+
+    /// Non-blocking UI-thread entrypoint tagging lifecycle events (`ChannelOpened`, `ChannelClosed`)
+    /// with the owning [`PaneId`] so multi-Pane pooled sessions update only the affected Pane.
+    pub fn spawn_open_pty_for_pane(
+        &self,
+        rt: &tokio::runtime::Handle,
+        config: SshConnectConfig,
+        pane_id: Option<PaneId>,
+    ) -> PendingPooledPty {
         let (tx_pty_output, rx_pty_output) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
         let (tx_pty_input, rx_pty_input) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
         let pool = self.clone();
@@ -457,13 +498,27 @@ impl SessionPool {
             };
 
             let _keepalive = transport.inner;
-            match run_pty_channel_io(channel, &pty, tx_pty_output, rx_pty_input).await {
+            match run_pty_channel_io(
+                channel,
+                &pty,
+                tx_pty_output,
+                rx_pty_input,
+                Some(ChannelOpenedNotifier {
+                    tx_events: &pool.inner.tx_events,
+                    wake: &pool.inner.wake,
+                    host_id,
+                    pane_id,
+                }),
+            )
+            .await
+            {
                 Ok(exit_status) => {
                     emit_event(
                         &pool.inner.tx_events,
                         &pool.inner.wake,
                         SshEvent::ChannelClosed {
                             host_id,
+                            pane_id,
                             exit_status,
                         },
                     )
@@ -502,28 +557,51 @@ impl SessionPool {
     /// Returns `true` if the pool currently holds an active **Transport Session** for `key`.
     pub fn contains_active(&self, key: &TransportKey) -> bool {
         let sessions = self.inner.sessions.lock();
-        matches!(sessions.get(key), Some(PoolEntry::Connected(t)) if !t.is_closed())
+        sessions.iter().any(|(slot_key, entry)| {
+            slot_key.transport_key == *key
+                && matches!(entry, PoolEntry::Connected(t) if !t.is_closed())
+        })
     }
 
     /// Returns the active [`SessionId`] for `key`, if connected.
     pub fn session_id_for(&self, key: &TransportKey) -> Option<SessionId> {
         let sessions = self.inner.sessions.lock();
-        match sessions.get(key) {
-            Some(PoolEntry::Connected(t)) if !t.is_closed() => Some(t.session_id),
-            _ => None,
-        }
-    }
-
-    /// Removes and cleanly disconnects a single pooled **Transport Session**.
-    pub async fn disconnect_session(&self, key: &TransportKey) {
-        let removed = {
-            let mut sessions = self.inner.sessions.lock();
-            match sessions.remove(key) {
-                Some(PoolEntry::Connected(t)) => Some(t),
+        sessions.iter().find_map(|(slot_key, entry)| {
+            if slot_key.transport_key != *key {
+                return None;
+            }
+            match entry {
+                PoolEntry::Connected(t) if !t.is_closed() => Some(t.session_id),
                 _ => None,
             }
-        };
-        if let Some(transport) = removed {
+        })
+    }
+
+    /// Removes and cleanly disconnects a single pooled **Transport Session** (cancelling any
+    /// in-flight `Connecting` leader handshake for `key`).
+    pub async fn disconnect_session(&self, key: &TransportKey) {
+        let mut connected_to_close = Vec::new();
+        let mut cancels = Vec::new();
+        {
+            let mut sessions = self.inner.sessions.lock();
+            let matching_keys: Vec<PoolSlotKey> = sessions
+                .keys()
+                .filter(|slot_key| slot_key.transport_key == *key)
+                .cloned()
+                .collect();
+            for slot_key in matching_keys {
+                if let Some(entry) = sessions.remove(&slot_key) {
+                    match entry {
+                        PoolEntry::Connected(t) => connected_to_close.push(t),
+                        PoolEntry::Connecting { cancel, .. } => cancels.push(cancel),
+                    }
+                }
+            }
+        }
+        for cancel in cancels {
+            let _ = cancel.send(true);
+        }
+        for transport in connected_to_close {
             let _ = transport
                 .handle
                 .disconnect(Disconnect::ByApplication, "session closed", "en")
@@ -540,18 +618,23 @@ impl SessionPool {
         }
     }
 
-    /// Removes and cleanly disconnects all pooled **Transport Sessions**.
+    /// Removes and cleanly disconnects all pooled **Transport Sessions** (and cancels any
+    /// in-flight `Connecting` leader handshakes).
     pub async fn disconnect_all(&self) {
-        let drained: Vec<Arc<PooledTransport>> = {
+        let mut drained = Vec::new();
+        let mut cancels = Vec::new();
+        {
             let mut sessions = self.inner.sessions.lock();
-            sessions
-                .drain()
-                .filter_map(|(_, entry)| match entry {
-                    PoolEntry::Connected(t) => Some(t),
-                    PoolEntry::Connecting { .. } => None,
-                })
-                .collect()
-        };
+            for (_, entry) in sessions.drain() {
+                match entry {
+                    PoolEntry::Connected(t) => drained.push(t),
+                    PoolEntry::Connecting { cancel, .. } => cancels.push(cancel),
+                }
+            }
+        }
+        for cancel in cancels {
+            let _ = cancel.send(true);
+        }
         for transport in drained {
             let _ = transport
                 .handle
@@ -565,18 +648,19 @@ impl SessionPool {
         config: SshConnectConfig,
     ) -> Pin<Box<dyn Future<Output = Result<Arc<PooledTransport>, SshError>> + Send + '_>> {
         Box::pin(async move {
-            let key = config.transport_key();
+            let slot_key = PoolSlotKey::from_config(&config);
+            let key = slot_key.transport_key.clone();
 
             loop {
                 enum SlotAction {
                     Reuse(Arc<PooledTransport>),
                     Follow(watch::Receiver<ConnectSlotState>),
-                    Lead(LeaderGuard),
+                    Lead(LeaderGuard, watch::Receiver<bool>),
                 }
 
                 let action = {
                     let mut sessions = self.inner.sessions.lock();
-                    match sessions.get(&key) {
+                    match sessions.get(&slot_key) {
                         Some(PoolEntry::Connected(existing)) if !existing.is_closed() => {
                             SlotAction::Reuse(Arc::clone(existing))
                         }
@@ -585,14 +669,25 @@ impl SessionPool {
                             // Absent or closed: claim singleflight leader slot.
                             let slot_id = NEXT_SLOT_ID.fetch_add(1, Ordering::Relaxed);
                             let (tx, rx) = watch::channel(ConnectSlotState::InProgress);
-                            sessions.insert(key.clone(), PoolEntry::Connecting { slot_id, rx });
-                            SlotAction::Lead(LeaderGuard {
-                                inner: Arc::clone(&self.inner),
-                                key: key.clone(),
-                                slot_id,
-                                tx: Some(tx),
-                                completed: false,
-                            })
+                            let (cancel_tx, cancel_rx) = watch::channel(false);
+                            sessions.insert(
+                                slot_key.clone(),
+                                PoolEntry::Connecting {
+                                    slot_id,
+                                    rx,
+                                    cancel: cancel_tx,
+                                },
+                            );
+                            SlotAction::Lead(
+                                LeaderGuard {
+                                    inner: Arc::clone(&self.inner),
+                                    slot_key: slot_key.clone(),
+                                    slot_id,
+                                    tx: Some(tx),
+                                    completed: false,
+                                },
+                                cancel_rx,
+                            )
                         }
                     }
                 };
@@ -619,8 +714,13 @@ impl SessionPool {
                             }
                         }
                     },
-                    SlotAction::Lead(guard) => {
-                        match self.connect_leader(&config, key.clone()).await {
+                    SlotAction::Lead(guard, mut cancel_rx) => {
+                        let connect_outcome = tokio::select! {
+                            biased;
+                            _ = wait_for_cancel(&mut cancel_rx) => Err(SshError::HandshakeCancelled),
+                            res = self.connect_leader(&config, key.clone()) => res,
+                        };
+                        match connect_outcome {
                             Ok(transport) => {
                                 guard.complete_ready(Arc::clone(&transport));
                                 return Ok(transport);
@@ -738,6 +838,18 @@ impl SessionPool {
         .await;
 
         Ok(transport)
+    }
+}
+
+async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *cancel_rx.borrow() {
+            return;
+        }
+        if cancel_rx.changed().await.is_err() {
+            // Sender dropped only when slot was removed/disconnected.
+            return;
+        }
     }
 }
 

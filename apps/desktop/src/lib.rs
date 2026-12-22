@@ -49,6 +49,9 @@ pub const WORKSPACE_BAR_KEY: &str = "vard-workspace-bar";
 pub const NEW_TAB_BUTTON_KEY: &str = "vard-new-tab-btn";
 pub const SPLIT_H_BUTTON_KEY: &str = "vard-split-h-btn";
 pub const SPLIT_V_BUTTON_KEY: &str = "vard-split-v-btn";
+pub const VAULT_LOCK_BUTTON_KEY: &str = "vard-vault-lock-btn";
+pub const VARD_CONF_EXPORT_TOGGLE_KEY: &str = "vard-ssh-export-toggle-btn";
+pub const VARD_CONF_INCLUDE_BANNER_KEY: &str = "vard-ssh-include-guidance";
 
 static TAB_CLOSE_ICON: Icon = Icon {
     name: "vard-tab-close",
@@ -182,6 +185,9 @@ impl DesktopApp {
     fn dispatch_input(&mut self, input: TickInput, tx: &mut Tx) -> bool {
         self.app_state.push_input(input);
         let changed = self.step_tick(self.last_now, self.last_dark);
+        if self.app_state.needs_derive() {
+            tx.instant();
+        }
         self.flush_platform_effects(tx);
         changed
     }
@@ -229,6 +235,10 @@ impl DesktopApp {
                 | AppEvent::VaultKeyringUnavailable { .. }
                 | AppEvent::VaultPersisted
                 | AppEvent::VardSshConfigPersisted { .. }
+                | AppEvent::VaultBackupExported { .. }
+                | AppEvent::VaultBackupImported { .. }
+                | AppEvent::VaultBackupFailed { .. }
+                | AppEvent::SshConfigReloaded { .. }
                 | AppEvent::PersistFailed { .. } => {}
             }
         }
@@ -422,11 +432,73 @@ fn build_workspace_tab_bar(
                 .color(tokens.terminal_fg),
         );
 
+    let export_enabled = app.app_state.vault_status.managed_export_enabled;
+    let export_toggle_btn = el()
+        .key(VARD_CONF_EXPORT_TOGGLE_KEY)
+        .role("button")
+        .label("Toggle Managed vard.conf Export")
+        .px(7.0)
+        .py(4.0)
+        .radius(5.0)
+        .fill(if export_enabled {
+            tokens.accent_border.alpha(0.24)
+        } else {
+            tokens.header_bg
+        })
+        .border(
+            1.0,
+            if export_enabled {
+                tokens.accent_border
+            } else {
+                tokens.accent_border.alpha(0.35)
+            },
+        )
+        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+            let next = !app.app_state.vault_status.managed_export_enabled;
+            app.dispatch_input(
+                TickInput::Command(AppCommand::SetManagedSshConfigExport { enabled: next }),
+                tx,
+            );
+        })
+        .child(
+            text(if export_enabled {
+                "vard.conf: ON"
+            } else {
+                "vard.conf: OFF"
+            })
+            .font(TextStyle::new(10.5, 600.0).mono())
+            .color(if export_enabled {
+                tokens.terminal_fg
+            } else {
+                tokens.status_fg
+            }),
+        );
+
+    let vault_lock_btn = el()
+        .key(VAULT_LOCK_BUTTON_KEY)
+        .role("button")
+        .label("Lock Vault")
+        .px(7.0)
+        .py(4.0)
+        .radius(5.0)
+        .fill(tokens.header_bg)
+        .border(1.0, tokens.accent_border.alpha(0.35))
+        .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+            app.dispatch_input(TickInput::Command(AppCommand::LockVault), tx);
+        })
+        .child(
+            text("Lock")
+                .font(TextStyle::new(10.5, 600.0).mono())
+                .color(tokens.terminal_fg),
+        );
+
     let mut actions = row()
         .gap(6.0)
         .items_center()
         .child(split_h_btn)
-        .child(split_v_btn);
+        .child(split_v_btn)
+        .child(export_toggle_btn)
+        .child(vault_lock_btn);
 
     for detached in &layout.detached_windows {
         for tab in &detached.tabs {
@@ -678,6 +750,9 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     if let Some(banner) = build_status_banner(&app.app_state, tokens) {
         base = base.child(banner);
     }
+    if let Some(include_banner) = build_managed_include_guidance_banner(&app.app_state, tokens) {
+        base = base.child(include_banner);
+    }
 
     let base = base.child(
         el().key("vard-workspace-body")
@@ -757,11 +832,16 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         );
     }
 
-    let summary = app.host.summary();
+    let auth_host_label = app
+        .app_state
+        .auth_dialog
+        .active_host_id()
+        .map(|hid| app.host.resolve_host_label(hid))
+        .unwrap_or_else(|| app.host.summary().host_label.clone());
     let overlays_before_dialog = overlays.len();
     auth_dialog::build_auth_dialog(
         &app.app_state.auth_dialog,
-        &summary.host_label,
+        &auth_host_label,
         tokens,
         |app: &mut DesktopApp, action| {
             app.dispatch_input_no_tx(TickInput::AuthDialog(action));
@@ -843,6 +923,34 @@ fn build_status_banner(state: &AppState, tokens: &app_kit::EnvironmentTokens) ->
                 text(parts.join(" · "))
                     .font(TextStyle::new(11.5, 600.0).mono().lh(16.0))
                     .color(fg),
+            ),
+    )
+}
+
+fn build_managed_include_guidance_banner(
+    state: &AppState,
+    tokens: &app_kit::EnvironmentTokens,
+) -> Option<El> {
+    if !state.vault_status.managed_export_enabled || state.vault_status.managed_include_configured {
+        return None;
+    }
+    Some(
+        row()
+            .key(VARD_CONF_INCLUDE_BANNER_KEY)
+            .w_full()
+            .px(10.0)
+            .py(5.0)
+            .radius(6.0)
+            .fill(tokens.header_bg)
+            .border(1.0, tokens.accent_border.alpha(0.55))
+            .items_center()
+            .child(
+                text(
+                    "Managed export writes ~/.ssh/config.d/vard.conf. Add `Include config.d/vard.conf` to ~/.ssh/config manually (Vard never edits ~/.ssh/config).",
+                )
+                .font(TextStyle::new(11.0, 500.0).mono().lh(16.0))
+                .color(tokens.terminal_fg)
+                .truncate(),
             ),
     )
 }

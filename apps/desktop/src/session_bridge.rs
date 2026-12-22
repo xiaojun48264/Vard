@@ -102,7 +102,9 @@ impl DesktopSessionBridge {
             ..VtWorkerConfig::default()
         };
 
-        let pending = self.pool.spawn_open_pty(rt_handle, launch.connect);
+        let pending = self
+            .pool
+            .spawn_open_pty_for_pane(rt_handle, launch.connect, Some(pane_id));
         let waker_for_worker = Arc::clone(&self.waker_slot);
         let worker = spawn_vt_worker(
             vt_cfg,

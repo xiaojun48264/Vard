@@ -470,3 +470,267 @@ fn auth_dialog_accepts_paste_and_ime_commit_for_secrets_without_leaking_or_debug
     assert_eq!(state.auth_dialog.secret_len(), 0);
     assert!(host.sent_pty_outbounds.is_empty());
 }
+
+struct MultiPaneFakeSshHost {
+    layout: app_kernel::WorkspaceLayout,
+    panes: std::collections::BTreeMap<PaneId, PaneSummary>,
+    pending_ssh_events: Vec<SshEvent>,
+    commands: VecDeque<AppCommand>,
+    events: Vec<AppEvent>,
+}
+
+impl MultiPaneFakeSshHost {
+    fn new() -> Self {
+        let mut layout = app_kernel::WorkspaceLayout::single_pane(TabId(1), PaneId(1), "Tab 1");
+        let split1 = layout
+            .split_pane(PaneId(1), app_kernel::SplitAxis::Horizontal)
+            .expect("split 1");
+        let split2 = layout
+            .split_pane(split1.new_pane_id, app_kernel::SplitAxis::Vertical)
+            .expect("split 2");
+        let p2 = split1.new_pane_id;
+        let p3 = split2.new_pane_id;
+        let _ = layout.focus_pane(PaneId(1));
+
+        let mut panes = std::collections::BTreeMap::new();
+        panes.insert(
+            PaneId(1),
+            PaneSummary {
+                pane_id: PaneId(1),
+                tab_id: TabId(1),
+                host_id: HostId(10),
+                host_label: "prod-a".to_owned(),
+                environment: Environment::Prod,
+                title: "connecting...".to_owned(),
+                cwd: None,
+                connected: false,
+            },
+        );
+        panes.insert(
+            p2,
+            PaneSummary {
+                pane_id: p2,
+                tab_id: TabId(1),
+                host_id: HostId(10),
+                host_label: "prod-a".to_owned(),
+                environment: Environment::Prod,
+                title: "connecting...".to_owned(),
+                cwd: None,
+                connected: false,
+            },
+        );
+        panes.insert(
+            p3,
+            PaneSummary {
+                pane_id: p3,
+                tab_id: TabId(1),
+                host_id: HostId(20),
+                host_label: "bg-host".to_owned(),
+                environment: Environment::Dev,
+                title: "connecting...".to_owned(),
+                cwd: None,
+                connected: false,
+            },
+        );
+        Self {
+            layout,
+            panes,
+            pending_ssh_events: Vec::new(),
+            commands: VecDeque::new(),
+            events: Vec::new(),
+        }
+    }
+}
+
+impl TerminalHost for MultiPaneFakeSshHost {
+    fn take_dirty_snapshot(&mut self, _pane_id: PaneId) -> Option<RenderSnapshot> {
+        None
+    }
+    fn drain_vt_events(&mut self, _pane_id: PaneId) -> Vec<VtEffectEvent> {
+        Vec::new()
+    }
+    fn push_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+    fn emit_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
+}
+
+impl WorkspaceHost for MultiPaneFakeSshHost {
+    fn workspace_summary(&self) -> WorkspaceSummary {
+        WorkspaceSummary {
+            active_tab_id: self.layout.active_tab_id,
+            focused_pane_id: self.layout.focused_pane_id,
+        }
+    }
+    fn focused_pane(&self) -> Option<PaneId> {
+        self.layout.focused_pane_id
+    }
+    fn pane_summary(&self, pane_id: PaneId) -> Option<PaneSummary> {
+        self.panes.get(&pane_id).cloned()
+    }
+    fn set_focused_pane(&mut self, pane_id: PaneId) {
+        let _ = self.layout.focus_pane(pane_id);
+    }
+    fn update_pane_title(&mut self, pane_id: PaneId, title: String) {
+        if let Some(p) = self.panes.get_mut(&pane_id) {
+            p.title = title;
+        }
+    }
+    fn update_pane_cwd(&mut self, pane_id: PaneId, cwd: String) {
+        if let Some(p) = self.panes.get_mut(&pane_id) {
+            p.cwd = Some(cwd);
+        }
+    }
+    fn mark_layout_dirty(&mut self) {}
+    fn workspace_layout(&self) -> app_kernel::WorkspaceLayout {
+        self.layout.clone()
+    }
+}
+
+impl VaultHost for MultiPaneFakeSshHost {
+    fn vault_status(&self) -> VaultStatusProjection {
+        VaultStatusProjection {
+            lock_state: VaultLockState::Unlocked {
+                mode: VaultUnlockMode::Keyring,
+            },
+            host_count: 0,
+            snippet_count: 0,
+            tunnel_count: 0,
+            ssh_config_diagnostics: Vec::new(),
+            managed_export_enabled: false,
+            managed_include_configured: false,
+            last_error: None,
+        }
+    }
+    fn host_summaries(&self) -> Vec<HostSummary> {
+        Vec::new()
+    }
+    fn mark_vault_dirty(&mut self) {}
+    fn mark_vard_ssh_config_dirty(&mut self) {}
+}
+
+impl HostExplorerHost for MultiPaneFakeSshHost {
+    fn push_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+    fn emit_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
+}
+
+impl TickHost for MultiPaneFakeSshHost {
+    fn send_vt_control(&mut self, _pane_id: PaneId, _ctrl: VtControl) -> bool {
+        true
+    }
+    fn try_send_pty(&mut self, _pane_id: PaneId, _outbound: PtyOutbound) -> PtySendResult {
+        PtySendResult::Sent
+    }
+    fn request_copy_selection(&mut self, _pane_id: PaneId, _start: GridPos, _end: GridPos) -> bool {
+        false
+    }
+    fn drain_completed_copies(&mut self) -> Vec<(PaneId, String)> {
+        Vec::new()
+    }
+    fn pop_command(&mut self) -> Option<AppCommand> {
+        self.commands.pop_front()
+    }
+    fn take_layout_dirty(&mut self) -> bool {
+        false
+    }
+    fn schedule_async_persist(&mut self) {}
+    fn drain_ssh_events(&mut self) -> Vec<SshEvent> {
+        std::mem::take(&mut self.pending_ssh_events)
+    }
+    fn set_pane_connected(&mut self, pane_id: PaneId, connected: bool) {
+        if let Some(p) = self.panes.get_mut(&pane_id) {
+            p.connected = connected;
+            if connected && p.title == "connecting..." {
+                p.title = "ssh".to_owned();
+            }
+        }
+    }
+    fn set_host_connected(&mut self, host_id: HostId, fallback_pane: PaneId, connected: bool) {
+        let mut any = false;
+        for p in self.panes.values_mut() {
+            if p.host_id == host_id {
+                p.connected = connected;
+                if connected && p.title == "connecting..." {
+                    p.title = "ssh".to_owned();
+                }
+                any = true;
+            }
+        }
+        if !any {
+            self.set_pane_connected(fallback_pane, connected);
+        }
+    }
+}
+
+#[test]
+fn multi_pane_channel_events_and_per_host_status_banner_stay_isolated() {
+    let mut host = MultiPaneFakeSshHost::new();
+    let pane_ids: Vec<PaneId> = host.panes.keys().copied().collect();
+    let (p1, p2, p3) = (pane_ids[0], pane_ids[1], pane_ids[2]);
+    let mut state = AppState::from_layout(&host.workspace_layout());
+
+    // Open both pooled Panes on HostId(10).
+    host.pending_ssh_events.push(SshEvent::ChannelOpened {
+        host_id: HostId(10),
+        pane_id: Some(p1),
+    });
+    host.pending_ssh_events.push(SshEvent::ChannelOpened {
+        host_id: HostId(10),
+        pane_id: Some(p2),
+    });
+    run_tick(&mut state, &mut host, &frame(0.1));
+    assert!(host.panes[&p1].connected);
+    assert!(host.panes[&p2].connected);
+    assert_eq!(host.panes[&p2].title, "ssh");
+    assert_eq!(state.transport_state, TransportSessionState::Connected);
+
+    // Close ONLY p1's channel -> p1 disconnects while sibling p2 on same HostId(10) stays connected!
+    host.pending_ssh_events.push(SshEvent::ChannelClosed {
+        host_id: HostId(10),
+        pane_id: Some(p1),
+        exit_status: Some(0),
+    });
+    run_tick(&mut state, &mut host, &frame(0.2));
+    assert!(!host.panes[&p1].connected);
+    assert!(
+        host.panes[&p2].connected,
+        "closing sibling channel must NOT mark other Panes on same HostId disconnected"
+    );
+
+    // Focus p2 (HostId(10)) and emit a background error/disconnect on HostId(20) -> MUST NOT clobber banner!
+    state.push_input(TickInput::Command(AppCommand::FocusPane(p2)));
+    run_tick(&mut state, &mut host, &frame(0.3));
+    host.pending_ssh_events.push(SshEvent::Error {
+        host_id: HostId(20),
+        message: "background host refused".to_owned(),
+    });
+    host.pending_ssh_events.push(SshEvent::StateChanged {
+        host_id: HostId(20),
+        state: TransportSessionState::Disconnected,
+    });
+    run_tick(&mut state, &mut host, &frame(0.4));
+    assert_eq!(
+        state.transport_state,
+        TransportSessionState::Connected,
+        "background host disconnect must not clobber focused Pane's transport_state"
+    );
+    assert_eq!(
+        state.last_transport_error, None,
+        "background host error must not clobber focused Pane's error banner"
+    );
+
+    // Switching focus to p3 (HostId(20)) immediately surfaces HostId(20)'s status & error!
+    state.push_input(TickInput::Command(AppCommand::FocusPane(p3)));
+    run_tick(&mut state, &mut host, &frame(0.5));
+    assert_eq!(state.transport_state, TransportSessionState::Disconnected);
+    assert_eq!(
+        state.last_transport_error.as_deref(),
+        Some("background host refused")
+    );
+}

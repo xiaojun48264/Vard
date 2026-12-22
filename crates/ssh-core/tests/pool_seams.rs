@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use app_kernel::HostId;
+use app_kernel::{HostId, PaneId};
 use bytes::Bytes;
 use russh::keys::{Algorithm, PrivateKey};
 use russh::server::{Auth, ChannelOpenHandle, Msg, Server as _, Session};
@@ -615,6 +615,177 @@ async fn dropping_leader_challenge_aborts_coalesced_callers_cleanly_and_allows_r
 
     pool.disconnect_all().await;
     cancel_task.await.expect("cancel task");
+    server_task.abort();
+    let _ = fs::remove_dir_all(kh_path.parent().unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disconnect_session_and_disconnect_all_cancel_in_flight_connecting_leader() {
+    let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("host key");
+    let (addr, _metrics, server_task) =
+        start_pool_server(host_key.clone(), vec!["ops".to_owned()], "pw", 0).await;
+
+    let kh_path = temp_known_hosts_path("pool-disconnect-inflight");
+    let mut cfg = SshConnectConfig::new(
+        HostId(41),
+        addr.ip().to_string(),
+        addr.port(),
+        "ops",
+        SshAuthMethod::Password("pw".to_owned()),
+    );
+    cfg.known_hosts_path = Some(kh_path.clone());
+    let key = cfg.transport_key();
+
+    let (pool, mut feed) = SessionPool::new(|| {});
+
+    // 1. Hold TOFU challenge open so handshake stays in `Connecting` state, then call disconnect_session.
+    let pool_for_leader = pool.clone();
+    let cfg_for_leader = cfg.clone();
+    let leader_task =
+        tokio::spawn(async move { pool_for_leader.acquire_session(&cfg_for_leader).await });
+
+    let _held_challenge =
+        tokio::time::timeout(Duration::from_secs(5), feed.rx_auth_challenges.recv())
+            .await
+            .expect("TOFU challenge timeout")
+            .expect("TOFU challenge missing");
+
+    pool.disconnect_session(&key).await;
+
+    let leader_res = tokio::time::timeout(Duration::from_secs(2), leader_task)
+        .await
+        .expect("disconnect_session must cancel in-flight Connecting leader promptly")
+        .expect("leader join");
+    assert!(
+        leader_res.is_err(),
+        "cancelled in-flight leader must return error"
+    );
+
+    // 2. Same check for disconnect_all cancelling an in-flight Connecting leader.
+    let pool_for_leader2 = pool.clone();
+    let cfg_for_leader2 = cfg.clone();
+    let leader_task2 =
+        tokio::spawn(async move { pool_for_leader2.acquire_session(&cfg_for_leader2).await });
+
+    let _held_challenge2 =
+        tokio::time::timeout(Duration::from_secs(5), feed.rx_auth_challenges.recv())
+            .await
+            .expect("second TOFU challenge timeout")
+            .expect("second TOFU challenge missing");
+
+    pool.disconnect_all().await;
+
+    let leader_res2 = tokio::time::timeout(Duration::from_secs(2), leader_task2)
+        .await
+        .expect("disconnect_all must cancel in-flight Connecting leader promptly")
+        .expect("leader2 join");
+    assert!(
+        leader_res2.is_err(),
+        "disconnect_all cancelled leader must return error"
+    );
+
+    server_task.abort();
+    let _ = fs::remove_dir_all(kh_path.parent().unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawn_open_pty_for_pane_emits_channel_opened_on_reused_transport_and_scopes_channel_closed()
+ {
+    let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("host key");
+    let (addr, _metrics, server_task) =
+        start_pool_server(host_key.clone(), vec!["ops".to_owned()], "pw", 0).await;
+
+    let kh_path = temp_known_hosts_path("pool-pane-events");
+    ssh_core::known_hosts::append_known_host(
+        &addr.ip().to_string(),
+        addr.port(),
+        host_key.public_key(),
+        &kh_path,
+    )
+    .expect("seed known_hosts");
+
+    let mut cfg = SshConnectConfig::new(
+        HostId(42),
+        addr.ip().to_string(),
+        addr.port(),
+        "ops",
+        SshAuthMethod::Password("pw".to_owned()),
+    );
+    cfg.known_hosts_path = Some(kh_path.clone());
+
+    let (pool, mut feed) = SessionPool::new(|| {});
+    let rt = tokio::runtime::Handle::current();
+
+    // Open Pane 1 first and wait for its ChannelOpened event.
+    let p1 = pool.spawn_open_pty_for_pane(&rt, cfg.clone(), Some(PaneId(1)));
+    let mut saw_p1_opened = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !saw_p1_opened && tokio::time::Instant::now() < deadline {
+        if let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(200), feed.rx_events.recv()).await
+            && ev
+                == (ssh_core::SshEvent::ChannelOpened {
+                    host_id: HostId(42),
+                    pane_id: Some(PaneId(1)),
+                })
+        {
+            saw_p1_opened = true;
+        }
+    }
+    assert!(saw_p1_opened, "expected ChannelOpened for Pane 1");
+
+    // Now open Pane 2 on the ALREADY-CONNECTED pooled Transport Session -> MUST emit ChannelOpened for Pane 2!
+    let mut p2 = pool.spawn_open_pty_for_pane(&rt, cfg.clone(), Some(PaneId(2)));
+    let mut saw_p2_opened = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !saw_p2_opened && tokio::time::Instant::now() < deadline {
+        if let Ok(Some(ev)) =
+            tokio::time::timeout(Duration::from_millis(200), feed.rx_events.recv()).await
+            && ev
+                == (ssh_core::SshEvent::ChannelOpened {
+                    host_id: HostId(42),
+                    pane_id: Some(PaneId(2)),
+                })
+        {
+            saw_p2_opened = true;
+        }
+    }
+    assert!(
+        saw_p2_opened,
+        "reused Transport Session must emit ChannelOpened for Pane 2"
+    );
+
+    // Drop Pane 1's output receiver so Pane 1's channel closes -> ChannelClosed must carry pane_id: Some(PaneId(1)).
+    drop(p1.rx_pty_output);
+    let _ = p1
+        .tx_pty_input
+        .send(PtyOutbound::Bytes(Bytes::from_static(b"trigger-close\r\n")))
+        .await;
+    let mut saw_p1_closed = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !saw_p1_closed && tokio::time::Instant::now() < deadline {
+        if let Ok(Some(ssh_core::SshEvent::ChannelClosed {
+            host_id, pane_id, ..
+        })) = tokio::time::timeout(Duration::from_millis(200), feed.rx_events.recv()).await
+        {
+            assert_eq!(host_id, HostId(42));
+            assert_eq!(pane_id, Some(PaneId(1)));
+            saw_p1_closed = true;
+        }
+    }
+    assert!(saw_p1_closed, "expected ChannelClosed scoped to PaneId(1)");
+
+    // Pane 2 remains live on the shared Transport Session.
+    p2.tx_pty_input
+        .send(PtyOutbound::Bytes(Bytes::from_static(b"still-live\r\n")))
+        .await
+        .expect("send pane 2");
+    let echo = recv_until(&mut p2.rx_pty_output, "still-live", Duration::from_secs(3)).await;
+    assert!(echo.contains("still-live"));
+
+    drop(p1.handle);
+    drop(p2);
+    pool.disconnect_all().await;
     server_task.abort();
     let _ = fs::remove_dir_all(kh_path.parent().unwrap());
 }

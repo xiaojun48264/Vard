@@ -654,3 +654,75 @@ async fn proxyjump_bastion_host_key_mismatch_hard_blocks_and_cycle_is_rejected()
     dest_task.abort();
     let _ = fs::remove_dir_all(kh_path.parent().unwrap());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn editing_bastion_endpoint_does_not_reuse_stale_tunneled_session() {
+    let b1_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("b1 key");
+    let b2_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("b2 key");
+    let dest_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("dest key");
+
+    let (b1_addr, b1_metrics, b1_task) =
+        start_hop_server(b1_key.clone(), "B1", "jump", Some("pw"), None, true).await;
+    let (b2_addr, b2_metrics, b2_task) =
+        start_hop_server(b2_key.clone(), "B2", "jump", Some("pw"), None, true).await;
+    let (dest_addr, _dest_metrics, dest_task) =
+        start_hop_server(dest_key.clone(), "DEST", "ops", Some("pw"), None, false).await;
+
+    let kh_path = temp_known_hosts_path("bastion-endpoint-change");
+    for (addr, key) in [
+        (b1_addr, &b1_key),
+        (b2_addr, &b2_key),
+        (dest_addr, &dest_key),
+    ] {
+        ssh_core::known_hosts::append_known_host(
+            &addr.ip().to_string(),
+            addr.port(),
+            key.public_key(),
+            &kh_path,
+        )
+        .expect("seed known_hosts");
+    }
+
+    let (pool, _feed) = SessionPool::new(|| {});
+
+    let mut cfg_v1 = SshConnectConfig::new(
+        HostId(500),
+        dest_addr.ip().to_string(),
+        dest_addr.port(),
+        "ops",
+        SshAuthMethod::Password("pw".to_owned()),
+    );
+    cfg_v1.known_hosts_path = Some(kh_path.clone());
+    cfg_v1.jump_chain = vec![JumpHopConfig::new(
+        HostId(501),
+        b1_addr.ip().to_string(),
+        b1_addr.port(),
+        "jump",
+        SshAuthMethod::Password("pw".to_owned()),
+    )];
+
+    let s1 = pool.acquire_session(&cfg_v1).await.expect("connect via B1");
+    assert_eq!(b1_metrics.direct_tcpip_count.load(Ordering::SeqCst), 1);
+
+    // Same destination HostId(500) and same bastion HostId(501), but bastion's port changed to B2!
+    let mut cfg_v2 = cfg_v1.clone();
+    cfg_v2.jump_chain[0].port = b2_addr.port();
+
+    let s2 = pool.acquire_session(&cfg_v2).await.expect("connect via B2");
+    assert_ne!(
+        s1.session_id(),
+        s2.session_id(),
+        "editing a Vault bastion's effective endpoint must NOT reuse the stale tunneled session"
+    );
+    assert_eq!(
+        b2_metrics.direct_tcpip_count.load(Ordering::SeqCst),
+        1,
+        "new session must tunnel through updated bastion B2"
+    );
+
+    pool.disconnect_all().await;
+    b1_task.abort();
+    b2_task.abort();
+    dest_task.abort();
+    let _ = fs::remove_dir_all(kh_path.parent().unwrap());
+}

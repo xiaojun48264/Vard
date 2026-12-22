@@ -198,6 +198,17 @@ pub enum AppCommand {
     SwitchVaultToKeyring,
     ReloadSshConfig,
     ExportManagedSshConfig,
+    SetManagedSshConfigExport {
+        enabled: bool,
+    },
+    ExportEncryptedBackup {
+        path: String,
+        password: RedactedString,
+    },
+    ImportEncryptedBackup {
+        path: String,
+        password: RedactedString,
+    },
 }
 
 /// Observable events produced during a tick cycle for telemetry, UI feedback, and deterministic tests.
@@ -299,6 +310,18 @@ pub enum AppEvent {
     VaultPersisted,
     VardSshConfigPersisted {
         include_configured: bool,
+    },
+    VaultBackupExported {
+        path: String,
+    },
+    VaultBackupImported {
+        host_count: usize,
+    },
+    VaultBackupFailed {
+        reason: String,
+    },
+    SshConfigReloaded {
+        host_count: usize,
     },
     PersistFailed {
         target: PersistTarget,

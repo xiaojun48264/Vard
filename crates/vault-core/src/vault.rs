@@ -56,6 +56,7 @@ pub struct VaultSession {
     keyring_account: String,
     file: VaultFile,
     unlocked: Option<UnlockedMaterial>,
+    payload_dirty: bool,
     last_activity_secs: f64,
 }
 
@@ -102,6 +103,7 @@ impl VaultSession {
             keyring_account: account,
             file,
             unlocked: Some(UnlockedMaterial { dek, data }),
+            payload_dirty: false,
             last_activity_secs: now_secs,
         };
         session.write_file_atomic()?;
@@ -141,6 +143,7 @@ impl VaultSession {
             keyring_account: DEFAULT_KEYRING_ACCOUNT.to_owned(),
             file,
             unlocked: Some(UnlockedMaterial { dek, data }),
+            payload_dirty: false,
             last_activity_secs: now_secs,
         };
         session.write_file_atomic()?;
@@ -181,6 +184,7 @@ impl VaultSession {
             keyring_account: account,
             file,
             unlocked: None,
+            payload_dirty: false,
             last_activity_secs: now_secs,
         };
 
@@ -208,6 +212,11 @@ impl VaultSession {
         self.unlocked.is_some()
     }
 
+    /// Returns whether in-memory `VaultData` has been mutated since the last encrypted snapshot.
+    pub fn is_payload_dirty(&self) -> bool {
+        self.payload_dirty && self.unlocked.is_some()
+    }
+
     pub fn data(&self) -> Result<&VaultData, VaultError> {
         self.unlocked
             .as_ref()
@@ -216,6 +225,9 @@ impl VaultSession {
     }
 
     pub fn data_mut(&mut self) -> Result<&mut VaultData, VaultError> {
+        if self.unlocked.is_some() {
+            self.payload_dirty = true;
+        }
         self.unlocked
             .as_mut()
             .map(|u| &mut u.data)
@@ -229,6 +241,7 @@ impl VaultSession {
         let (nonce_b64, ciphertext_b64) = encrypt_vault_data(&unlocked.dek, &unlocked.data)?;
         self.file.payload_nonce_b64 = nonce_b64;
         self.file.payload_ciphertext_b64 = ciphertext_b64;
+        self.payload_dirty = false;
         serialize_vault_file(&self.file)
     }
 
@@ -265,12 +278,13 @@ impl VaultSession {
             }
         };
 
-        let keyring_kek = Zeroizing::new(self.secret_store.get_secret(service, account).map_err(
-            |e| match e {
+        let keyring_kek = self
+            .secret_store
+            .get_secret(service, account)
+            .map_err(|e| match e {
                 SecretStoreError::Unavailable(reason) => VaultError::KeyringUnavailable(reason),
                 other => VaultError::SecretStore(other),
-            },
-        )?);
+            })?;
         let dek =
             unwrap_dek_keyring(&keyring_kek, nonce_b64, ct_b64).map_err(VaultError::Crypto)?;
         let data = decrypt_vault_data(
@@ -279,6 +293,7 @@ impl VaultSession {
             &self.file.payload_ciphertext_b64,
         )?;
         self.unlocked = Some(UnlockedMaterial { dek, data });
+        self.payload_dirty = false;
         self.last_activity_secs = now_secs;
         Ok(())
     }
@@ -301,10 +316,12 @@ impl VaultSession {
     pub fn lock(&mut self) {
         // Dropping `UnlockedMaterial` zeroizes `Zeroizing<[u8; DEK_LEN]>` and `VaultData`.
         self.unlocked = None;
+        self.payload_dirty = false;
     }
 
-    /// Evaluates idle timeout against `now_secs`; returns `true` if the Vault was auto-locked.
-    pub fn check_auto_lock(&mut self, now_secs: f64) -> bool {
+    /// Returns `true` if the Vault has exceeded its configured idle auto-lock timeout at `now_secs`
+    /// without mutating or dropping the DEK (allowing callers to flush dirty encrypted bytes first).
+    pub fn should_auto_lock(&self, now_secs: f64) -> bool {
         if self.mode() != UnlockMode::Argon2id {
             return false;
         }
@@ -318,7 +335,12 @@ impl VaultSession {
         if timeout_secs == 0 {
             return false;
         }
-        if (now_secs - self.last_activity_secs) >= timeout_secs as f64 {
+        (now_secs - self.last_activity_secs) >= timeout_secs as f64
+    }
+
+    /// Evaluates idle timeout against `now_secs`; returns `true` if the Vault was auto-locked.
+    pub fn check_auto_lock(&mut self, now_secs: f64) -> bool {
+        if self.should_auto_lock(now_secs) {
             self.lock();
             true
         } else {
@@ -332,15 +354,24 @@ impl VaultSession {
         backup_password: &str,
         params: Argon2Params,
     ) -> Result<Vec<u8>, VaultError> {
+        let unlocked = self.unlocked.as_ref().ok_or(VaultError::Locked)?;
+        Self::export_encrypted_backup_from_data(&unlocked.data, backup_password, params)
+    }
+
+    /// Exports a portable, self-contained Argon2id + AES-256-GCM encrypted backup blob from a
+    /// cloned `VaultData` snapshot (safe to execute off the UI thread).
+    pub fn export_encrypted_backup_from_data(
+        data: &VaultData,
+        backup_password: &str,
+        params: Argon2Params,
+    ) -> Result<Vec<u8>, VaultError> {
         if backup_password.is_empty() {
             return Err(VaultError::EmptyPassword);
         }
-        let unlocked = self.unlocked.as_ref().ok_or(VaultError::Locked)?;
         let backup_dek = random_key_256();
         let envelope =
             wrap_dek_argon2id(backup_password, params, &backup_dek).map_err(VaultError::Crypto)?;
-        let (payload_nonce_b64, payload_ciphertext_b64) =
-            encrypt_vault_data(&backup_dek, &unlocked.data)?;
+        let (payload_nonce_b64, payload_ciphertext_b64) = encrypt_vault_data(&backup_dek, data)?;
         let backup_file = VaultFile {
             version: VAULT_FILE_VERSION,
             envelope,
@@ -415,12 +446,14 @@ impl VaultSession {
         )
         .map_err(|_| VaultError::InvalidPassword)?;
         self.unlocked = Some(UnlockedMaterial { dek, data });
+        self.payload_dirty = false;
         self.last_activity_secs = now_secs;
         Ok(())
     }
 
-    /// Switches envelope mode to `Argon2id` master password by rewriting ONLY the envelope header
-    /// without re-encrypting Vault records (`ADR-0005`).
+    /// Switches envelope mode to `Argon2id` master password, rewriting ONLY the envelope header
+    /// when `VaultData` is already persisted (`ADR-0005`), or re-encrypting dirty in-memory edits
+    /// first so disk never receives stale payload ciphertext.
     pub fn switch_to_argon2id(
         &mut self,
         password: &str,
@@ -441,11 +474,26 @@ impl VaultSession {
             VaultEnvelope::Argon2id { .. } => None,
         };
 
+        let old_payload = if self.payload_dirty {
+            let unlocked = self.unlocked.as_ref().ok_or(VaultError::Locked)?;
+            let (nonce_b64, ciphertext_b64) = encrypt_vault_data(&unlocked.dek, &unlocked.data)?;
+            let old_nonce = std::mem::replace(&mut self.file.payload_nonce_b64, nonce_b64);
+            let old_ct = std::mem::replace(&mut self.file.payload_ciphertext_b64, ciphertext_b64);
+            Some((old_nonce, old_ct))
+        } else {
+            None
+        };
+
         let old_envelope = std::mem::replace(&mut self.file.envelope, new_envelope);
         if let Err(err) = self.write_file_atomic() {
             self.file.envelope = old_envelope;
+            if let Some((old_nonce, old_ct)) = old_payload {
+                self.file.payload_nonce_b64 = old_nonce;
+                self.file.payload_ciphertext_b64 = old_ct;
+            }
             return Err(err);
         }
+        self.payload_dirty = false;
 
         if let Some((service, account)) = prev_keyring {
             let _ = self.secret_store.delete_secret(&service, &account);
@@ -453,13 +501,30 @@ impl VaultSession {
         Ok(())
     }
 
-    /// Switches envelope mode back to OS `Keyring` by rewriting ONLY the envelope header
-    /// without re-encrypting Vault records (`ADR-0005`).
+    /// Switches envelope mode back to OS `Keyring`, rewriting ONLY the envelope header when
+    /// `VaultData` is already persisted (`ADR-0005`), or re-encrypting dirty in-memory edits
+    /// first so disk never receives stale payload ciphertext.
+    ///
+    /// On disk write failure, rolls back both the in-memory envelope and the OS keyring entry
+    /// (restoring any previous keyring secret or deleting the newly inserted one).
     pub fn switch_to_keyring(&mut self) -> Result<(), VaultError> {
         let dek = {
             let unlocked = self.unlocked.as_ref().ok_or(VaultError::Locked)?;
             Zeroizing::new(*unlocked.dek)
         };
+
+        let prev_secret = match self
+            .secret_store
+            .get_secret(&self.keyring_service, &self.keyring_account)
+        {
+            Ok(secret) => Some(secret),
+            Err(SecretStoreError::NotFound { .. }) => None,
+            Err(SecretStoreError::Unavailable(reason)) => {
+                return Err(VaultError::KeyringUnavailable(reason));
+            }
+            Err(other) => return Err(VaultError::SecretStore(other)),
+        };
+
         let keyring_kek = random_key_256();
         self.secret_store
             .set_secret(&self.keyring_service, &self.keyring_account, &*keyring_kek)
@@ -468,20 +533,219 @@ impl VaultSession {
                 other => VaultError::SecretStore(other),
             })?;
 
-        let new_envelope = wrap_dek_keyring(
+        let rollback_keyring = |store: &Arc<dyn SecretStore>,
+                                service: &str,
+                                account: &str,
+                                prev: Option<&Zeroizing<Vec<u8>>>| {
+            if let Some(previous) = prev {
+                let _ = store.set_secret(service, account, previous);
+            } else {
+                let _ = store.delete_secret(service, account);
+            }
+        };
+
+        let new_envelope = match wrap_dek_keyring(
             self.keyring_service.clone(),
             self.keyring_account.clone(),
             &keyring_kek,
             &dek,
-        )
-        .map_err(VaultError::Crypto)?;
+        ) {
+            Ok(env) => env,
+            Err(err) => {
+                rollback_keyring(
+                    &self.secret_store,
+                    &self.keyring_service,
+                    &self.keyring_account,
+                    prev_secret.as_ref(),
+                );
+                return Err(VaultError::Crypto(err));
+            }
+        };
+
+        let old_payload = if self.payload_dirty {
+            let unlocked = self.unlocked.as_ref().ok_or(VaultError::Locked)?;
+            match encrypt_vault_data(&unlocked.dek, &unlocked.data) {
+                Ok((nonce_b64, ciphertext_b64)) => {
+                    let old_nonce = std::mem::replace(&mut self.file.payload_nonce_b64, nonce_b64);
+                    let old_ct =
+                        std::mem::replace(&mut self.file.payload_ciphertext_b64, ciphertext_b64);
+                    Some((old_nonce, old_ct))
+                }
+                Err(err) => {
+                    rollback_keyring(
+                        &self.secret_store,
+                        &self.keyring_service,
+                        &self.keyring_account,
+                        prev_secret.as_ref(),
+                    );
+                    return Err(err);
+                }
+            }
+        } else {
+            None
+        };
 
         let old_envelope = std::mem::replace(&mut self.file.envelope, new_envelope);
         if let Err(err) = self.write_file_atomic() {
             self.file.envelope = old_envelope;
+            if let Some((old_nonce, old_ct)) = old_payload {
+                self.file.payload_nonce_b64 = old_nonce;
+                self.file.payload_ciphertext_b64 = old_ct;
+            }
+            rollback_keyring(
+                &self.secret_store,
+                &self.keyring_service,
+                &self.keyring_account,
+                prev_secret.as_ref(),
+            );
             return Err(err);
         }
+        self.payload_dirty = false;
         Ok(())
+    }
+
+    /// Snapshots the latest encrypted payload (re-encrypting in memory if `payload_dirty` is set)
+    /// and produces a `Send`-able [`EnvelopeSwitchContext`] so heavy `Argon2id` KDF, OS keyring
+    /// IPC, and atomic disk persistence can run completely off the Rune UI thread (Red Line #4).
+    pub fn prepare_envelope_switch(&mut self) -> Result<EnvelopeSwitchContext, VaultError> {
+        if self.payload_dirty {
+            let unlocked = self.unlocked.as_ref().ok_or(VaultError::Locked)?;
+            let (nonce_b64, ciphertext_b64) = encrypt_vault_data(&unlocked.dek, &unlocked.data)?;
+            self.file.payload_nonce_b64 = nonce_b64;
+            self.file.payload_ciphertext_b64 = ciphertext_b64;
+            self.payload_dirty = false;
+        }
+        let dek = {
+            let unlocked = self.unlocked.as_ref().ok_or(VaultError::Locked)?;
+            Zeroizing::new(*unlocked.dek)
+        };
+        Ok(EnvelopeSwitchContext {
+            path: self.path.clone(),
+            secret_store: Arc::clone(&self.secret_store),
+            keyring_service: self.keyring_service.clone(),
+            keyring_account: self.keyring_account.clone(),
+            file: self.file.clone(),
+            dek,
+        })
+    }
+
+    /// Commits a new [`VaultEnvelope`] returned by a completed off-thread [`EnvelopeSwitchContext`]
+    /// operation back onto this `VaultSession`.
+    pub fn commit_envelope_switch(&mut self, new_envelope: VaultEnvelope) {
+        self.file.envelope = new_envelope;
+    }
+}
+
+/// Self-contained off-thread context for executing `switch_to_argon2id` / `switch_to_keyring`
+/// without blocking the Rune GPU UI thread (`Red Line #4`, `ADR-0005`).
+pub struct EnvelopeSwitchContext {
+    path: PathBuf,
+    secret_store: Arc<dyn SecretStore>,
+    keyring_service: String,
+    keyring_account: String,
+    file: VaultFile,
+    dek: Zeroizing<[u8; DEK_LEN]>,
+}
+
+impl EnvelopeSwitchContext {
+    pub fn execute_switch_to_argon2id(
+        mut self,
+        password: &str,
+        params: Argon2Params,
+    ) -> Result<VaultEnvelope, VaultError> {
+        if password.is_empty() {
+            return Err(VaultError::EmptyPassword);
+        }
+        let new_envelope =
+            wrap_dek_argon2id(password, params, &self.dek).map_err(VaultError::Crypto)?;
+        let prev_keyring = match &self.file.envelope {
+            VaultEnvelope::Keyring {
+                service, account, ..
+            } => Some((service.clone(), account.clone())),
+            VaultEnvelope::Argon2id { .. } => None,
+        };
+        self.file.envelope = new_envelope.clone();
+        let bytes = serialize_vault_file(&self.file)?;
+        atomic_write_private(&self.path, &bytes)?;
+        if let Some((service, account)) = prev_keyring {
+            let _ = self.secret_store.delete_secret(&service, &account);
+        }
+        Ok(new_envelope)
+    }
+
+    pub fn execute_switch_to_keyring(mut self) -> Result<VaultEnvelope, VaultError> {
+        let prev_secret = match self
+            .secret_store
+            .get_secret(&self.keyring_service, &self.keyring_account)
+        {
+            Ok(secret) => Some(secret),
+            Err(SecretStoreError::NotFound { .. }) => None,
+            Err(SecretStoreError::Unavailable(reason)) => {
+                return Err(VaultError::KeyringUnavailable(reason));
+            }
+            Err(other) => return Err(VaultError::SecretStore(other)),
+        };
+
+        let keyring_kek = random_key_256();
+        self.secret_store
+            .set_secret(&self.keyring_service, &self.keyring_account, &*keyring_kek)
+            .map_err(|e| match e {
+                SecretStoreError::Unavailable(reason) => VaultError::KeyringUnavailable(reason),
+                other => VaultError::SecretStore(other),
+            })?;
+
+        let rollback_keyring = |store: &Arc<dyn SecretStore>,
+                                service: &str,
+                                account: &str,
+                                prev: Option<&Zeroizing<Vec<u8>>>| {
+            if let Some(previous) = prev {
+                let _ = store.set_secret(service, account, previous);
+            } else {
+                let _ = store.delete_secret(service, account);
+            }
+        };
+
+        let new_envelope = match wrap_dek_keyring(
+            self.keyring_service.clone(),
+            self.keyring_account.clone(),
+            &keyring_kek,
+            &self.dek,
+        ) {
+            Ok(env) => env,
+            Err(err) => {
+                rollback_keyring(
+                    &self.secret_store,
+                    &self.keyring_service,
+                    &self.keyring_account,
+                    prev_secret.as_ref(),
+                );
+                return Err(VaultError::Crypto(err));
+            }
+        };
+
+        self.file.envelope = new_envelope.clone();
+        let bytes = match serialize_vault_file(&self.file) {
+            Ok(b) => b,
+            Err(err) => {
+                rollback_keyring(
+                    &self.secret_store,
+                    &self.keyring_service,
+                    &self.keyring_account,
+                    prev_secret.as_ref(),
+                );
+                return Err(err);
+            }
+        };
+        if let Err(err) = atomic_write_private(&self.path, &bytes) {
+            rollback_keyring(
+                &self.secret_store,
+                &self.keyring_service,
+                &self.keyring_account,
+                prev_secret.as_ref(),
+            );
+            return Err(err.into());
+        }
+        Ok(new_envelope)
     }
 }
 
