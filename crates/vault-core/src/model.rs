@@ -3,7 +3,7 @@
 use std::fmt;
 
 use app_kernel::{Environment, HostId};
-pub use app_kernel::{GroupId, SnippetId};
+pub use app_kernel::{GroupId, SnippetId, TunnelId};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -31,9 +31,6 @@ impl fmt::Debug for SecretString {
         f.write_str("SecretString([REDACTED])")
     }
 }
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct TunnelId(pub u64);
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostGroup {

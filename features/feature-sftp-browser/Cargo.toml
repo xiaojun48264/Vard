@@ -9,6 +9,7 @@ app-kernel.workspace = true
 app-kit.workspace = true
 rune.workspace = true
 rune-kit = { workspace = true, features = ["table"] }
+vt-core.workspace = true
 
 [lints]
 workspace = true

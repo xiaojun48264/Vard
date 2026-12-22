@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use app_kernel::{
     SftpEvent, SftpTransferDirection, SftpTransferId, SftpTransferItem, SftpTransferStatus,
-    normalize_remote_path,
+    normalize_remote_path, parent_remote_path,
 };
 use parking_lot::Mutex;
 use tokio::sync::{Semaphore, mpsc};
@@ -355,9 +355,20 @@ impl SftpTransferManager {
             };
 
             if let Some(item) = final_item {
+                let completed_upload_refresh = (item.direction == SftpTransferDirection::Upload
+                    && item.status == SftpTransferStatus::Completed)
+                    .then(|| (item.host_id, parent_remote_path(&item.remote_path)));
                 inner
                     .emit_event_async(SftpEvent::TransferUpdated(item))
                     .await;
+                if let Some((host_id, refresh_path)) = completed_upload_refresh {
+                    inner
+                        .emit_event_async(SftpEvent::MutationCompleted {
+                            host_id,
+                            refresh_path,
+                        })
+                        .await;
+                }
             }
         });
     }

@@ -875,3 +875,117 @@ async fn startup_stale_sweep_removes_dead_and_orphaned_dirs_while_preserving_liv
     pool.disconnect_all().await;
     server_task.abort();
 }
+
+#[test]
+fn sanitize_remote_filename_neutralizes_shell_metacharacters_traversal_and_reserved_names() {
+    let dangerous = [
+        "/etc/nginx/nginx&calc.exe.conf",
+        "../../etc/passwd",
+        "/tmp/a%PATH%b^c!d",
+        "/tmp/foo;rm -rf /",
+        "/tmp/$(whoami)`id`.conf",
+        "/tmp/CON",
+        "/tmp/NUL.conf",
+        "/tmp/com1.txt",
+        "/tmp/LPT9",
+        "/tmp/  ..hidden..  ",
+        "/tmp/.vard-edit-session.meta",
+    ];
+    for raw in dangerous {
+        let safe = sftp_core::safe_edit::sanitize_remote_filename(raw);
+        assert!(!safe.is_empty(), "empty result for {raw}");
+        for forbidden in [
+            '&', '^', '%', '!', ';', '`', '$', '|', '<', '>', '"', '\'', '\\', '/', ':', '*', '?',
+            '\0',
+        ] {
+            assert!(
+                !safe.contains(forbidden),
+                "sanitized `{safe}` from `{raw}` still contains `{forbidden}`"
+            );
+        }
+        assert!(
+            !safe.starts_with('.') && !safe.ends_with('.'),
+            "sanitized `{safe}` from `{raw}` must not start/end with `.`"
+        );
+        assert!(
+            !safe.starts_with(' ') && !safe.ends_with(' '),
+            "sanitized `{safe}` from `{raw}` must not start/end with whitespace"
+        );
+        assert_ne!(safe, ".vard-edit-session.meta");
+    }
+
+    assert_eq!(
+        sftp_core::safe_edit::sanitize_remote_filename("/etc/nginx/nginx&calc.exe.conf"),
+        "nginx_calc.exe.conf"
+    );
+    assert_eq!(
+        sftp_core::safe_edit::sanitize_remote_filename("../../etc/passwd"),
+        "passwd"
+    );
+    assert_eq!(
+        sftp_core::safe_edit::sanitize_remote_filename("/tmp/a%PATH%b^c!d"),
+        "a_PATH_b_c_d"
+    );
+    assert_eq!(
+        sftp_core::safe_edit::sanitize_remote_filename("/tmp/CON.conf"),
+        "_CON.conf"
+    );
+    assert_eq!(
+        sftp_core::safe_edit::sanitize_remote_filename("/tmp/.vard-edit-session.meta"),
+        "remote-file.txt"
+    );
+}
+
+#[test]
+fn default_safe_edit_root_is_stable_across_pids_and_sweeps_prior_pid_sessions() {
+    let root = sftp_core::default_safe_edit_root();
+    let pid_str = std::process::id().to_string();
+    let root_str = root.to_string_lossy();
+    assert!(
+        !root_str.contains(&pid_str),
+        "default_safe_edit_root `{root_str}` must NOT embed current PID `{pid_str}`"
+    );
+
+    // Simulate a crash-recovery sweep under a stable root (like default_safe_edit_root) containing
+    // a stale session left behind by a prior dead PID.
+    let simulated_default_root = TempDir::new().expect("tempdir");
+    let prior_pid_dir = simulated_default_root
+        .path()
+        .join("session-99999991-1-abcdef01");
+    fs::create_dir(&prior_pid_dir).expect("mkdir prior pid session");
+    fs::write(
+        prior_pid_dir.join(".vard-edit-session.meta"),
+        "pid=99999991\nedit_id=1\n",
+    )
+    .expect("write meta");
+    fs::write(prior_pid_dir.join("app.conf"), b"stale").expect("write stale file");
+
+    let report = sweep_stale_edit_sessions(simulated_default_root.path()).expect("sweep");
+    assert_eq!(
+        report,
+        SweepReport {
+            removed_dirs: 1,
+            skipped_live_dirs: 0,
+        }
+    );
+    assert!(!prior_pid_dir.exists());
+}
+
+#[test]
+fn platform_editor_command_never_invokes_cmd_shell() {
+    let sample = Path::new("C:\\Users\\ops\\AppData\\Local\\Vard\\sftp-edits\\nginx_calc.conf");
+    let cmd = sftp_core::safe_edit::build_platform_editor_command(sample);
+    let program = cmd.get_program().to_string_lossy().to_ascii_lowercase();
+    assert!(
+        program != "cmd" && program != "cmd.exe" && !program.ends_with("\\cmd.exe"),
+        "platform editor launcher must NEVER invoke cmd.exe, got `{program}`"
+    );
+    let args: Vec<String> = cmd
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert!(
+        args.iter().any(|a| a == &sample.to_string_lossy()),
+        "platform editor command must pass target path directly as an argument, got {args:?}"
+    );
+}

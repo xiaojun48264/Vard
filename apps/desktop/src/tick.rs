@@ -303,6 +303,7 @@ pub struct AppState {
     pending_inputs: VecDeque<TickInput>,
     pending_pty_outbound: VecDeque<(PaneId, PtyOutbound)>,
     last_key_handled: bool,
+    last_synced_metrics_collection: Option<(bool, Option<PaneId>)>,
     layout_dirty_since: Option<f64>,
     vault_dirty_since: Option<f64>,
     vard_ssh_config_dirty_since: Option<f64>,
@@ -362,6 +363,7 @@ impl AppState {
             pending_inputs: VecDeque::new(),
             pending_pty_outbound: VecDeque::new(),
             last_key_handled: false,
+            last_synced_metrics_collection: None,
             layout_dirty_since: None,
             vault_dirty_since: None,
             vard_ssh_config_dirty_since: None,
@@ -575,7 +577,7 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         changed = true;
     }
 
-    changed |= sync_metrics_target_from_focused_pane(state, host);
+    changed |= state.metrics_bar.sync_target(host);
     changed |= state.port_forward.derive(host);
     changed |= state.snippets.derive(host);
 
@@ -586,6 +588,9 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
 /// and route queued `AppCommand`s deterministically.
 pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameCtx) -> bool {
     let mut changed = flush_pending_pty_outbound(state, host);
+
+    // Apply any metrics target derived purely in Phase 2 (`Derive`) via side-effecting React sync.
+    changed |= reconcile_metrics_collection(state, host);
 
     // First drain any commands produced during Phase 1 (`Ingest`), e.g. title/CWD/bell updates.
     changed |= drain_commands(state, host, frame);
@@ -609,6 +614,9 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.host_explorer.is_modal_open() {
                     host.record_vault_activity(frame.now_secs);
                     state.host_explorer.react_key(&key, mods, host)
+                } else if state.sftp.is_name_prompt_open() {
+                    host.record_vault_activity(frame.now_secs);
+                    state.sftp.react_key(&key, mods, host)
                 } else if state.port_forward.is_form_open() {
                     host.record_vault_activity(frame.now_secs);
                     state.port_forward.react_key(&key, mods, host)
@@ -679,9 +687,14 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.auth_dialog.is_open() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.auth_dialog.handle_paste(&text);
+                } else if state.sftp.is_diff_modal_open() {
+                    host.record_vault_activity(frame.now_secs);
                 } else if state.host_explorer.is_modal_open() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.host_explorer.react_paste(&text, host);
+                } else if state.sftp.is_name_prompt_open() {
+                    host.record_vault_activity(frame.now_secs);
+                    changed |= state.sftp.react_paste(&text);
                 } else if state.port_forward.is_form_open() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.port_forward.react_paste(&text);
@@ -696,6 +709,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             TickInput::ImePreedit { text, cursor_range } => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.sftp.captures_input()
                     && !state.host_explorer.is_modal_open()
                     && !state.port_forward.is_form_open()
                     && !state.snippets.captures_input()
@@ -710,9 +724,14 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.auth_dialog.is_open() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.auth_dialog.handle_ime_commit(&text);
+                } else if state.sftp.is_diff_modal_open() {
+                    host.record_vault_activity(frame.now_secs);
                 } else if state.host_explorer.is_modal_open() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.host_explorer.react_ime_commit(&text, host);
+                } else if state.sftp.is_name_prompt_open() {
+                    host.record_vault_activity(frame.now_secs);
+                    changed |= state.sftp.react_ime_commit(&text);
                 } else if state.port_forward.is_form_open() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.port_forward.react_ime_commit(&text);
@@ -737,6 +756,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             } => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.sftp.is_diff_modal_open()
                     && !state.host_explorer.is_modal_open()
                 {
                     if !state.snippets.is_editor_open() && state.snippets.captures_input() {
@@ -756,6 +776,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             } => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.sftp.is_diff_modal_open()
                     && !state.host_explorer.is_modal_open()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
@@ -771,6 +792,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             } => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.sftp.is_diff_modal_open()
                     && !state.host_explorer.is_modal_open()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
@@ -780,6 +802,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             TickInput::PointerMove { x_pt, y_pt, mods } => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.sftp.is_diff_modal_open()
                     && !state.host_explorer.is_modal_open()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
@@ -794,6 +817,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             } => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.sftp.is_diff_modal_open()
                     && !state.host_explorer.is_modal_open()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
@@ -810,6 +834,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             } => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.sftp.is_diff_modal_open()
                     && !state.host_explorer.is_modal_open()
                 {
                     if !state.snippets.is_editor_open() && state.snippets.captures_input() {
@@ -834,6 +859,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             } => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.sftp.is_diff_modal_open()
                     && !state.host_explorer.is_modal_open()
                     && let Some(surface) = state.terminal_mut(pane_id)
                 {
@@ -850,6 +876,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             } => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.sftp.is_diff_modal_open()
                     && !state.host_explorer.is_modal_open()
                     && let Some(surface) = state.terminal_mut(pane_id)
                 {
@@ -864,6 +891,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             } => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.sftp.is_diff_modal_open()
                     && !state.host_explorer.is_modal_open()
                     && let Some(surface) = state.terminal_mut(pane_id)
                 {
@@ -884,6 +912,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             } => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.sftp.is_diff_modal_open()
                     && !state.host_explorer.is_modal_open()
                     && let Some(surface) = state.terminal_mut(pane_id)
                 {
@@ -902,6 +931,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             TickInput::PaneHoverLinkAction { pane_id, action } => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.sftp.is_diff_modal_open()
                     && !state.host_explorer.is_modal_open()
                     && let Some(surface) = state.terminal_mut(pane_id)
                 {
@@ -912,6 +942,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             TickInput::PointerSelectStart { x_pt, y_pt } => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.sftp.is_diff_modal_open()
                     && !state.host_explorer.is_modal_open()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
@@ -921,6 +952,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             TickInput::PointerSelectMove { x_pt, y_pt } => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.sftp.is_diff_modal_open()
                     && !state.host_explorer.is_modal_open()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
@@ -934,6 +966,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             } => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.sftp.is_diff_modal_open()
                     && !state.host_explorer.is_modal_open()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
@@ -943,6 +976,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             TickInput::PointerHover { x_pt, y_pt } => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.sftp.is_diff_modal_open()
                     && !state.host_explorer.is_modal_open()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
@@ -965,6 +999,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             TickInput::HoverLinkAction(action) => {
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
+                    && !state.sftp.is_diff_modal_open()
                     && !state.host_explorer.is_modal_open()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
@@ -1027,12 +1062,27 @@ fn derive_active_environment_tokens(state: &mut AppState, host: &dyn TickHost, d
 
 fn drain_commands(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameCtx) -> bool {
     let mut changed = false;
-    while let Some(cmd) = host.pop_command() {
-        changed |= route_command(state, host, cmd, frame.now_secs);
+    loop {
+        let mut batch_changed = false;
+        while let Some(cmd) = host.pop_command() {
+            batch_changed |= route_command(state, host, cmd, frame.now_secs);
+        }
+        if !batch_changed {
+            break;
+        }
+        changed = true;
+        changed |= sync_post_command_dependents(state, host, frame.dark);
     }
-    if changed {
-        changed |= derive_active_environment_tokens(state, host, frame.dark);
-    }
+    changed
+}
+
+fn sync_post_command_dependents(state: &mut AppState, host: &mut dyn TickHost, dark: bool) -> bool {
+    let mut changed = false;
+    changed |= derive_active_environment_tokens(state, host, dark);
+    changed |= sync_focused_transport_status(state, host);
+    changed |= sync_sftp_target_from_focused_pane(state, host);
+    changed |= state.metrics_bar.sync_target(host);
+    changed |= reconcile_metrics_collection(state, host);
     changed
 }
 
@@ -1075,18 +1125,20 @@ fn sync_sftp_target_from_focused_pane(state: &mut AppState, host: &mut dyn TickH
     state.sftp.derive_focused_pane(sftp_ctx.as_ref(), host)
 }
 
-fn sync_metrics_target_from_focused_pane(state: &mut AppState, host: &mut dyn TickHost) -> bool {
-    if state.metrics_bar.sync_target(host) {
-        let target_pane = if state.metrics_bar.is_enabled() {
-            state.metrics_bar.target().map(|t| t.pane_id)
-        } else {
-            None
-        };
-        host.sync_metrics_collection(state.metrics_bar.is_enabled(), target_pane);
-        true
+fn reconcile_metrics_collection(state: &mut AppState, host: &mut dyn TickHost) -> bool {
+    let enabled = state.metrics_bar.is_enabled();
+    let target_pane = if enabled {
+        state.metrics_bar.target().map(|t| t.pane_id)
     } else {
-        false
+        None
+    };
+    let desired = (enabled, target_pane);
+    if state.last_synced_metrics_collection == Some(desired) {
+        return false;
     }
+    state.last_synced_metrics_collection = Some(desired);
+    host.sync_metrics_collection(enabled, target_pane);
+    true
 }
 
 fn sync_layout_projection(state: &mut AppState, host: &dyn TickHost) {
@@ -1288,9 +1340,6 @@ fn route_command(
                 host.mark_layout_dirty();
             }
             sync_focus_flags(state, Some(pane_id));
-            sync_focused_transport_status(state, host);
-            sync_sftp_target_from_focused_pane(state, host);
-            sync_metrics_target_from_focused_pane(state, host);
             true
         }
         AppCommand::CreateTab { title } => {
@@ -1304,8 +1353,6 @@ fn route_command(
             apply_visibility_diff(state, host, &out.visibility);
             sync_layout_projection(state, host);
             sync_focus_flags(state, Some(out.pane_id));
-            sync_sftp_target_from_focused_pane(state, host);
-            sync_metrics_target_from_focused_pane(state, host);
             host.mark_layout_dirty();
             TerminalHost::emit_event(
                 host,
@@ -1324,8 +1371,6 @@ fn route_command(
             sync_layout_projection(state, host);
             let focused = host.focused_pane();
             sync_focus_flags(state, focused);
-            sync_sftp_target_from_focused_pane(state, host);
-            sync_metrics_target_from_focused_pane(state, host);
             host.mark_layout_dirty();
             if let Some(focused_pane_id) = focused {
                 TerminalHost::emit_event(
@@ -1351,8 +1396,6 @@ fn route_command(
             apply_visibility_diff(state, host, &out.visibility);
             sync_layout_projection(state, host);
             sync_focus_flags(state, Some(out.new_focused_pane_id));
-            sync_sftp_target_from_focused_pane(state, host);
-            sync_metrics_target_from_focused_pane(state, host);
             host.mark_layout_dirty();
             TerminalHost::emit_event(host, AppEvent::TabClosed { tab_id });
             true
@@ -1386,8 +1429,6 @@ fn route_command(
             apply_visibility_diff(state, host, &out.visibility);
             sync_layout_projection(state, host);
             sync_focus_flags(state, Some(out.new_focused_pane_id));
-            sync_sftp_target_from_focused_pane(state, host);
-            sync_metrics_target_from_focused_pane(state, host);
             host.mark_layout_dirty();
             TerminalHost::emit_event(
                 host,
@@ -1405,8 +1446,6 @@ fn route_command(
             apply_visibility_diff(state, host, &out.visibility);
             sync_layout_projection(state, host);
             sync_focus_flags(state, Some(out.focused_pane_id));
-            sync_sftp_target_from_focused_pane(state, host);
-            sync_metrics_target_from_focused_pane(state, host);
             host.mark_layout_dirty();
             TerminalHost::emit_event(host, AppEvent::TabReattached { window_id, tab_id });
             true
@@ -1422,8 +1461,6 @@ fn route_command(
             );
             sync_layout_projection(state, host);
             sync_focus_flags(state, host.focused_pane());
-            sync_sftp_target_from_focused_pane(state, host);
-            sync_metrics_target_from_focused_pane(state, host);
             host.mark_layout_dirty();
             TerminalHost::emit_event(
                 host,
@@ -1452,8 +1489,6 @@ fn route_command(
             apply_visibility_diff(state, host, &out.visibility);
             sync_layout_projection(state, host);
             sync_focus_flags(state, out.new_focused_pane_id);
-            sync_sftp_target_from_focused_pane(state, host);
-            sync_metrics_target_from_focused_pane(state, host);
             host.mark_layout_dirty();
             TerminalHost::emit_event(
                 host,
@@ -1485,8 +1520,6 @@ fn route_command(
             };
             sync_layout_projection(state, host);
             sync_focus_flags(state, Some(next_pane));
-            sync_sftp_target_from_focused_pane(state, host);
-            sync_metrics_target_from_focused_pane(state, host);
             host.mark_layout_dirty();
             true
         }
@@ -1594,9 +1627,6 @@ fn route_command(
                         .host_transport_states
                         .entry(out.host_id)
                         .or_insert(TransportSessionState::Connecting);
-                    sync_focused_transport_status(state, host);
-                    sync_sftp_target_from_focused_pane(state, host);
-                    sync_metrics_target_from_focused_pane(state, host);
                     if out.created_tab {
                         TerminalHost::emit_event(
                             host,
@@ -1719,6 +1749,7 @@ fn route_command(
             } else {
                 None
             };
+            state.last_synced_metrics_collection = Some((enabled, target_pane));
             host.sync_metrics_collection(enabled, target_pane);
             host.emit_metrics_event(AppEvent::MetricsEnabledChanged { enabled });
             true

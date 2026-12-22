@@ -12,7 +12,9 @@ use app_kernel::{
     SftpTransferId, SftpTransferItem, SftpTransferStatus,
 };
 use feature_sftp_browser::{
-    SFTP_FILE_TABLE_KEY, SFTP_FOLLOW_CWD_BTN_KEY, SFTP_PANEL_KEY, SFTP_TRANSFER_QUEUE_KEY,
+    SFTP_FILE_TABLE_KEY, SFTP_FOLLOW_CWD_BTN_KEY, SFTP_MKDIR_BTN_KEY,
+    SFTP_NAME_PROMPT_CANCEL_BTN_KEY, SFTP_NAME_PROMPT_KEY, SFTP_PANEL_KEY, SFTP_RENAME_BTN_KEY,
+    SFTP_TRANSFER_QUEUE_KEY,
 };
 use rune::{Env, Runtime};
 use russh::keys::{Algorithm, PrivateKey};
@@ -123,7 +125,15 @@ fn headless_virtualized_sftp_browser_renders_large_directory_and_transfers_withi
     assert_within_window(&rt, SFTP_PANEL_KEY, win_w, win_h);
     assert_within_window(&rt, SFTP_FILE_TABLE_KEY, win_w, win_h);
     assert_within_window(&rt, SFTP_FOLLOW_CWD_BTN_KEY, win_w, win_h);
+    assert_within_window(&rt, SFTP_RENAME_BTN_KEY, win_w, win_h);
     assert_within_window(&rt, SFTP_TRANSFER_QUEUE_KEY, win_w, win_h);
+
+    // Clicking +Dir opens the inline name prompt cleanly within bounds, and cancel closes it.
+    click_key(&mut rt, SFTP_MKDIR_BTN_KEY, &mut t);
+    assert!(rt.state.app_state.sftp.is_name_prompt_open());
+    assert_within_window(&rt, SFTP_NAME_PROMPT_KEY, win_w, win_h);
+    click_key(&mut rt, SFTP_NAME_PROMPT_CANCEL_BTN_KEY, &mut t);
+    assert!(!rt.state.app_state.sftp.is_name_prompt_open());
 
     // Click Follow-CWD toggle button -> flips follow_cwd from true -> false.
     assert!(rt.state.app_state.sftp.follow_cwd());
@@ -534,4 +544,111 @@ fn desktop_ssh_pane_osc7_auto_follows_and_opens_multiplexed_sftp_with_single_aut
     assert_eq!(sftp_count.load(Ordering::SeqCst), 1);
 
     server_task.abort();
+}
+
+#[test]
+fn slow_sftp_handshake_on_host_a_does_not_block_sftp_on_host_b() {
+    use app_kernel::SftpEvent;
+    use ssh_core::{AuthChallengeKind, AuthResponse, SessionPool};
+    use vard_desktop::sftp_runtime::DesktopSftpRuntime;
+
+    let remote_b = TempDir::new().expect("remote B tempdir");
+    fs::write(remote_b.path().join("hello-b.txt"), b"from host B\n").expect("seed host B");
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+
+    // Host A: TCP listener that accepts the connection and stalls forever without SSH banner.
+    let (stall_addr, stall_task) = rt.block_on(async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind stall");
+        let addr = listener.local_addr().expect("stall addr");
+        let task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                held.push(stream);
+            }
+        });
+        (addr, task)
+    });
+
+    // Host B: live responsive SFTP server.
+    let (b_addr, _auth_count, _sftp_count, b_server_task) =
+        start_desktop_sftp_server(&rt, remote_b.path());
+
+    let kh_dir = TempDir::new().expect("kh tempdir");
+    let mut cfg_a = SshConnectConfig::new(
+        HostId(601),
+        stall_addr.ip().to_string(),
+        stall_addr.port(),
+        "ops",
+        SshAuthMethod::Password("secret".to_owned()),
+    );
+    cfg_a.known_hosts_path = Some(kh_dir.path().join("kh_a"));
+
+    let mut cfg_b = SshConnectConfig::new(
+        HostId(602),
+        b_addr.ip().to_string(),
+        b_addr.port(),
+        "ops",
+        SshAuthMethod::Password("secret".to_owned()),
+    );
+    cfg_b.known_hosts_path = Some(kh_dir.path().join("kh_b"));
+
+    let (pool, mut feed) = SessionPool::new(|| {});
+    let tofu_task = rt.spawn(async move {
+        while let Some(ch) = feed.rx_auth_challenges.recv().await {
+            if matches!(ch.kind, AuthChallengeKind::HostKeyTofu { .. }) {
+                let _ = ch.reply.send(AuthResponse::Accept);
+            }
+        }
+    });
+
+    let waker_slot = Arc::new(parking_lot::Mutex::new(None));
+    let mut sftp_rt = DesktopSftpRuntime::new_with_pool(rt.handle().clone(), pool, waker_slot);
+    sftp_rt.register_host_config(cfg_a);
+    sftp_rt.register_host_config(cfg_b);
+
+    // Kick off Host A (which stalls mid-handshake), then immediately navigate Host B.
+    assert!(sftp_rt.handle_command(AppCommand::SftpNavigate {
+        host_id: HostId(601),
+        path: "/".to_owned(),
+    }));
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(sftp_rt.handle_command(AppCommand::SftpNavigate {
+        host_id: HostId(602),
+        path: "/".to_owned(),
+    }));
+
+    // Host B MUST complete quickly even while Host A is stuck in handshake!
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut host_b_listed = false;
+    while Instant::now() < deadline {
+        for ev in sftp_rt.drain_events() {
+            if let SftpEvent::DirectoryListed {
+                host_id, entries, ..
+            } = ev
+                && host_id == HostId(602)
+                && entries.iter().any(|e| e.name == "hello-b.txt")
+            {
+                host_b_listed = true;
+                break;
+            }
+        }
+        if host_b_listed {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    assert!(
+        host_b_listed,
+        "a stalled SFTP handshake on Host A must NEVER block SFTP directory listing on Host B"
+    );
+
+    tofu_task.abort();
+    stall_task.abort();
+    b_server_task.abort();
 }

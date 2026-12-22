@@ -543,3 +543,13 @@ async fn non_linux_malformed_partial_and_rejected_exec_degrade_gracefully_withou
     srv_task.abort();
     let _ = fs::remove_dir_all(kh_path.parent().unwrap());
 }
+
+#[test]
+fn metrics_exec_command_groups_posix_ps_fallback_before_head_pipe() {
+    assert!(
+        METRICS_EXEC_COMMAND.contains(
+            "(ps -eo pid=,user=,pcpu=,pmem=,rss=,comm= --sort=-pcpu 2>/dev/null || ps -eo pid=,user=,pcpu=,pmem=,rss=,comm= 2>/dev/null || true) | head -n 15"
+        ),
+        "POSIX ps fallback must be grouped in a subshell before `| head -n 15` so non-GNU `ps --sort` failure is not masked by head exit 0: {METRICS_EXEC_COMMAND}"
+    );
+}

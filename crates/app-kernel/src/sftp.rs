@@ -312,6 +312,104 @@ pub fn parent_remote_path(path: &str) -> String {
     }
 }
 
+/// Sanitizes an untrusted remote filename or path into a single safe local filename component.
+///
+/// Strips path separators (`/`, `\`), traversal components (`..`), Windows drive prefixes
+/// (`C:`), control characters, shell metacharacters, leading/trailing dots and whitespace, and
+/// neutralizes Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`9`,
+/// `LPT1`..`9`). Falls back to `"download"` if nothing usable remains.
+pub fn sanitize_local_filename(name: &str) -> String {
+    sanitize_filename_with_fallback(name, "download")
+}
+
+/// Variant of [`sanitize_local_filename`] allowing a caller-specific fallback filename.
+pub fn sanitize_filename_with_fallback(name: &str, fallback: &str) -> String {
+    use std::path::{Component, Path};
+
+    let mut stripped = name.trim();
+    // Strip Windows drive prefix (e.g. `C:foo` or `C:\foo`).
+    let bytes = stripped.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        stripped = &stripped[2..];
+    }
+
+    // Extract the final non-empty segment that isn't `.` or `..` across both POSIX & Windows separators.
+    let candidate = stripped
+        .split(['/', '\\'])
+        .rev()
+        .find(|seg| {
+            let t = seg.trim();
+            !t.is_empty() && t != "." && t != ".."
+        })
+        .unwrap_or("");
+
+    let mut cleaned: String = candidate
+        .chars()
+        .map(|ch| match ch {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '\'' | '<' | '>' | '|' | '&' | '^' | '%' | '!'
+            | ';' | '`' | '$' | '\0' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect();
+
+    cleaned = cleaned
+        .trim_matches(|ch: char| ch == '.' || ch.is_whitespace())
+        .to_owned();
+
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", "_");
+    }
+
+    cleaned = cleaned
+        .trim_matches(|ch: char| ch == '.' || ch.is_whitespace())
+        .to_owned();
+
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return fallback.to_owned();
+    }
+
+    let stem = cleaned.split('.').next().unwrap_or(&cleaned);
+    if is_windows_reserved_device_name(stem) {
+        cleaned.insert(0, '_');
+    }
+
+    let mut comps = Path::new(&cleaned).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => cleaned,
+        _ => fallback.to_owned(),
+    }
+}
+
+fn is_windows_reserved_device_name(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn decode_percent(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());

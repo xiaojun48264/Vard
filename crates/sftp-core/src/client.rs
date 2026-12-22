@@ -30,6 +30,21 @@ pub struct TransferOptions {
 
 impl Default for TransferOptions {
     fn default() -> Self {
+        Self::fresh()
+    }
+}
+
+impl TransferOptions {
+    /// Options for a fresh upload or download that truncates/overwrites any existing destination.
+    pub fn fresh() -> Self {
+        Self {
+            chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE,
+            resume: false,
+        }
+    }
+
+    /// Options for an explicit resume of a previously interrupted partial transfer.
+    pub fn resumable() -> Self {
         Self {
             chunk_size: DEFAULT_TRANSFER_CHUNK_SIZE,
             resume: true,
@@ -96,7 +111,7 @@ impl SftpClient {
         let mut entries = Vec::new();
         for dir_entry in read_dir {
             let name = dir_entry.file_name();
-            if name == "." || name == ".." {
+            if is_unsafe_remote_entry_name(&name) {
                 continue;
             }
             let meta = dir_entry.metadata();
@@ -413,6 +428,15 @@ impl SftpClient {
         self.session.close().await?;
         Ok(())
     }
+}
+
+fn is_unsafe_remote_entry_name(name: &str) -> bool {
+    name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
 }
 
 fn entry_from_metadata(name: String, path: String, meta: &Metadata) -> SftpEntry {

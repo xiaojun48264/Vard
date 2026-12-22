@@ -45,7 +45,7 @@ pub const METRICS_EXEC_COMMAND: &str = concat!(
     "printf \"===VARD_STAT===\\n\"; head -n 1 /proc/stat 2>/dev/null || true; ",
     "printf \"===VARD_MEM===\\n\"; grep -E \"^(MemTotal|MemFree|MemAvailable|Buffers|Cached|SReclaimable):\" /proc/meminfo 2>/dev/null || true; ",
     "printf \"===VARD_DF===\\n\"; df -Pk 2>/dev/null || true; ",
-    "printf \"===VARD_PS===\\n\"; ps -eo pid=,user=,pcpu=,pmem=,rss=,comm= --sort=-pcpu 2>/dev/null | head -n 15 || ps -eo pid=,user=,pcpu=,pmem=,rss=,comm= 2>/dev/null | head -n 15 || true",
+    "printf \"===VARD_PS===\\n\"; (ps -eo pid=,user=,pcpu=,pmem=,rss=,comm= --sort=-pcpu 2>/dev/null || ps -eo pid=,user=,pcpu=,pmem=,rss=,comm= 2>/dev/null || true) | head -n 15",
     "'"
 );
 

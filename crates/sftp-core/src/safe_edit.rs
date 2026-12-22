@@ -21,7 +21,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use app_kernel::{
     HostId, PaneId, SftpEditConflict, SftpEditId, SftpEvent, TabId, normalize_remote_path,
-    parent_remote_path,
+    parent_remote_path, sanitize_filename_with_fallback,
 };
 use parking_lot::Mutex;
 use russh_sftp::client::error::Error as RawSftpError;
@@ -72,6 +72,10 @@ pub struct SweepReport {
 }
 
 /// Returns the default Vard-owned private root directory for remote file safe-edit sessions.
+///
+/// The root path is stable across process restarts (never embeds `std::process::id()`) so
+/// [`sweep_stale_edit_sessions`] can locate and delete orphaned `session-{pid}-*` directories left
+/// behind by a prior crashed process.
 pub fn default_safe_edit_root() -> PathBuf {
     #[cfg(windows)]
     {
@@ -91,12 +95,49 @@ pub fn default_safe_edit_root() -> PathBuf {
         {
             return PathBuf::from(runtime_dir).join("vard-sftp-edits");
         }
-        std::env::temp_dir().join(format!("vard-sftp-edits-{}", std::process::id()))
+        let user_suffix = std::env::var("USER")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var("LOGNAME").ok().filter(|v| !v.is_empty()))
+            .map(|raw| {
+                raw.chars()
+                    .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+                    .collect::<String>()
+            })
+            .filter(|s| !s.is_empty());
+        match user_suffix {
+            Some(user) => std::env::temp_dir().join(format!("vard-sftp-edits-{user}")),
+            None => std::env::temp_dir().join("vard-sftp-edits"),
+        }
+    }
+}
+
+/// Builds the platform default editor command for `target` without invoking a command shell
+/// (`cmd.exe` / `sh`) so untrusted filename characters can never trigger OS command injection.
+pub fn build_platform_editor_command(target: &Path) -> std::process::Command {
+    #[cfg(windows)]
+    {
+        let mut cmd = std::process::Command::new("explorer.exe");
+        cmd.arg(target);
+        cmd
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut cmd = std::process::Command::new("open");
+        cmd.arg(target);
+        cmd
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut cmd = std::process::Command::new("xdg-open");
+        cmd.arg(target);
+        cmd
     }
 }
 
 /// Returns an [`EditorLauncher`] that opens the local temp file in `$VISUAL`, `$EDITOR`, or the
-/// platform default editor on a detached background thread (zero UI blocking).
+/// platform default editor on a detached background thread (zero UI blocking, zero shell
+/// interpolation).
 pub fn system_editor_launcher() -> EditorLauncher {
     Arc::new(|path: &Path| {
         let target = path.to_path_buf();
@@ -110,21 +151,7 @@ pub fn system_editor_launcher() -> EditorLauncher {
                     let _ = std::process::Command::new(editor).arg(&target).spawn();
                     return;
                 }
-                #[cfg(windows)]
-                {
-                    let _ = std::process::Command::new("cmd")
-                        .args(["/C", "start", ""])
-                        .arg(&target)
-                        .spawn();
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    let _ = std::process::Command::new("open").arg(&target).spawn();
-                }
-                #[cfg(all(unix, not(target_os = "macos")))]
-                {
-                    let _ = std::process::Command::new("xdg-open").arg(&target).spawn();
-                }
+                let _ = build_platform_editor_command(&target).spawn();
             });
     })
 }
@@ -197,6 +224,7 @@ struct ActiveEditSession {
     pane_id: Option<PaneId>,
     remote_path: String,
     session_dir: PathBuf,
+    canonical_session_dir: PathBuf,
     local_path: PathBuf,
     baseline_hash: String,
     baseline_mtime: Option<u64>,
@@ -236,7 +264,7 @@ impl SafeEditManagerInner {
             if let Some(handle) = session.watcher_handle.take() {
                 handle.abort();
             }
-            unregister_live_dir(&session.session_dir);
+            unregister_live_dir(&session.session_dir, &session.canonical_session_dir);
             let _ = fs::remove_dir_all(&session.session_dir);
         }
     }
@@ -336,13 +364,16 @@ impl SafeEditManager {
 
         let remote_for_fs = normalized_remote.clone();
         let bytes_for_fs = baseline_bytes;
-        let (session_dir, local_path) = tokio::task::spawn_blocking(move || {
-            create_private_session_file(&temp_root, edit_id, &remote_for_fs, &bytes_for_fs)
-        })
-        .await
-        .map_err(|err| SftpError::ChannelClosed(format!("safe edit setup task failed: {err}")))??;
+        let (session_dir, canonical_session_dir, local_path) =
+            tokio::task::spawn_blocking(move || {
+                create_private_session_file(&temp_root, edit_id, &remote_for_fs, &bytes_for_fs)
+            })
+            .await
+            .map_err(|err| {
+                SftpError::ChannelClosed(format!("safe edit setup task failed: {err}"))
+            })??;
 
-        register_live_dir(&session_dir);
+        register_live_dir(&session_dir, &canonical_session_dir);
 
         let stop_watch = Arc::new(AtomicBool::new(false));
         let watcher_handle = spawn_local_watcher(
@@ -367,6 +398,7 @@ impl SafeEditManager {
                     pane_id,
                     remote_path: normalized_remote.clone(),
                     session_dir,
+                    canonical_session_dir,
                     local_path: local_path.clone(),
                     baseline_hash: baseline_hash.clone(),
                     baseline_mtime,
@@ -528,12 +560,13 @@ impl SafeEditManager {
         let host_id = session.host_id;
         let remote_path = session.remote_path.clone();
         let session_dir = session.session_dir.clone();
+        let canonical_session_dir = session.canonical_session_dir.clone();
 
         session.stop_watch.store(true, Ordering::Release);
         if let Some(handle) = session.watcher_handle {
             handle.abort();
         }
-        unregister_live_dir(&session_dir);
+        unregister_live_dir(&session_dir, &canonical_session_dir);
 
         let dir_for_rm = session_dir.clone();
         let _ = tokio::task::spawn_blocking(move || fs::remove_dir_all(&dir_for_rm)).await;
@@ -620,7 +653,9 @@ impl SafeEditManager {
             handle.abort();
         }
         let session_dir = session.session_dir;
-        unregister_live_dir(&session_dir);
+        let canonical_session_dir = session.canonical_session_dir;
+        // Pure in-memory mutex removal: zero sync filesystem syscalls on the Rune UI thread.
+        unregister_live_dir(&session_dir, &canonical_session_dir);
 
         let closed_ev = SftpEvent::EditSessionClosed {
             edit_id: session.edit_id,
@@ -900,7 +935,7 @@ fn create_private_session_file(
     edit_id: SftpEditId,
     remote_path: &str,
     contents: &[u8],
-) -> Result<(PathBuf, PathBuf), SftpError> {
+) -> Result<(PathBuf, PathBuf, PathBuf), SftpError> {
     ensure_private_dir(temp_root)?;
 
     let pid = std::process::id();
@@ -916,7 +951,9 @@ fn create_private_session_file(
     let local_path = session_dir.join(safe_name);
     write_new_private_file(&local_path, contents)?;
 
-    Ok((session_dir, local_path))
+    let canonical_session_dir =
+        fs::canonicalize(&session_dir).unwrap_or_else(|_| session_dir.clone());
+    Ok((session_dir, canonical_session_dir, local_path))
 }
 
 fn ensure_private_dir(dir: &Path) -> Result<(), SftpError> {
@@ -983,20 +1020,17 @@ fn write_private_file_contents(path: &Path, contents: &[u8]) -> Result<(), SftpE
     Ok(())
 }
 
-fn sanitize_remote_filename(remote_path: &str) -> String {
-    let raw = remote_path
-        .rsplit('/')
+/// Sanitizes a remote path into a safe single local filename component for temporary editing.
+pub fn sanitize_remote_filename(remote_path: &str) -> String {
+    let raw_leaf = remote_path
+        .rsplit(['/', '\\'])
         .find(|seg| !seg.is_empty())
-        .unwrap_or("remote-file.txt");
-    let cleaned: String = raw
-        .chars()
-        .map(|ch| match ch {
-            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' => '_',
-            c if c.is_control() => '_',
-            c => c,
-        })
-        .collect();
-    if cleaned.is_empty() || cleaned == "." || cleaned == ".." || cleaned == SESSION_META_FILE {
+        .unwrap_or("");
+    if raw_leaf == SESSION_META_FILE {
+        return "remote-file.txt".to_owned();
+    }
+    let cleaned = sanitize_filename_with_fallback(remote_path, "remote-file.txt");
+    if cleaned == SESSION_META_FILE {
         "remote-file.txt".to_owned()
     } else {
         cleaned
@@ -1028,16 +1062,16 @@ fn normalize_registry_path(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn register_live_dir(path: &Path) {
-    LIVE_SESSION_DIRS
-        .lock()
-        .insert(normalize_registry_path(path));
+fn register_live_dir(session_dir: &Path, canonical_session_dir: &Path) {
+    let mut set = LIVE_SESSION_DIRS.lock();
+    set.insert(session_dir.to_path_buf());
+    set.insert(canonical_session_dir.to_path_buf());
 }
 
-fn unregister_live_dir(path: &Path) {
+fn unregister_live_dir(session_dir: &Path, canonical_session_dir: &Path) {
     let mut set = LIVE_SESSION_DIRS.lock();
-    set.remove(&normalize_registry_path(path));
-    set.remove(path);
+    set.remove(session_dir);
+    set.remove(canonical_session_dir);
 }
 
 fn is_live_in_current_process(path: &Path) -> bool {

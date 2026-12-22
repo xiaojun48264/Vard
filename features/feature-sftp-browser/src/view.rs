@@ -14,7 +14,7 @@ use rune::{Align, Color, DragItem, El, TextStyle, Tx, col, el, row, spacer, text
 use rune_kit::diff::{DiffMode, DiffView};
 use rune_kit::{Button, ButtonVariant, Cell, Dialog, Table, TableColumn};
 
-use crate::{SftpBrowserState, SftpEditSessionUi};
+use crate::{SftpBrowserState, SftpEditSessionUi, SftpNamePromptKind};
 
 type CommandCallback<S> = Rc<dyn Fn(&mut S, AppCommand, &mut Tx)>;
 
@@ -23,6 +23,11 @@ pub const SFTP_UP_BTN_KEY: &str = "vard-sftp-up-btn";
 pub const SFTP_REFRESH_BTN_KEY: &str = "vard-sftp-refresh-btn";
 pub const SFTP_FOLLOW_CWD_BTN_KEY: &str = "vard-sftp-follow-cwd-btn";
 pub const SFTP_MKDIR_BTN_KEY: &str = "vard-sftp-mkdir-btn";
+pub const SFTP_RENAME_BTN_KEY: &str = "vard-sftp-rename-btn";
+pub const SFTP_NAME_PROMPT_KEY: &str = "vard-sftp-name-prompt";
+pub const SFTP_NAME_PROMPT_INPUT_KEY: &str = "vard-sftp-name-prompt-input";
+pub const SFTP_NAME_PROMPT_CONFIRM_BTN_KEY: &str = "vard-sftp-name-prompt-confirm-btn";
+pub const SFTP_NAME_PROMPT_CANCEL_BTN_KEY: &str = "vard-sftp-name-prompt-cancel-btn";
 pub const SFTP_EDIT_BTN_KEY: &str = "vard-sftp-edit-btn";
 pub const SFTP_EDIT_BANNER_KEY: &str = "vard-sftp-edit-banner";
 pub const SFTP_DOWNLOAD_BTN_KEY: &str = "vard-sftp-download-btn";
@@ -159,25 +164,20 @@ pub fn build_sftp_panel<S: 'static>(
         },
     );
 
-    let path_for_mkdir = current_path.clone();
     let get_mut_mkdir = Rc::clone(&get_mut);
-    let on_cmd_mkdir = Rc::clone(&on_command);
     let mkdir_btn = toolbar_button(SFTP_MKDIR_BTN_KEY, "New Folder", "+Dir", tokens).on_press(
         move |s: &mut S, tx: &mut Tx| {
-            if let Some(hid) = host_id {
-                let name = get_mut_mkdir(s).next_default_folder_name();
-                on_cmd_mkdir(
-                    s,
-                    AppCommand::SftpCreateDir {
-                        host_id: hid,
-                        parent_path: path_for_mkdir.clone(),
-                        name,
-                    },
-                    tx,
-                );
-            }
+            tx.instant();
+            let _ = get_mut_mkdir(s).open_create_dir_prompt();
         },
     );
+
+    let get_mut_rename = Rc::clone(&get_mut);
+    let rename_btn = toolbar_button(SFTP_RENAME_BTN_KEY, "Rename Selected", "Ren", tokens)
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            tx.instant();
+            let _ = get_mut_rename(s).open_rename_selected_prompt();
+        });
 
     let selected_for_edit = selected.clone();
     let active_pane_id = sftp.active_pane_id();
@@ -206,11 +206,14 @@ pub fn build_sftp_panel<S: 'static>(
     });
 
     let selected_for_dl = selected.clone();
-    let download_dir = sftp.default_download_dir().to_path_buf();
+    let dl_local_path = selected_for_dl
+        .as_ref()
+        .map(|entry| sftp.download_path_for_entry(entry));
     let on_cmd_dl = Rc::clone(&on_command);
     let download_btn = toolbar_button(SFTP_DOWNLOAD_BTN_KEY, "Download Selected", "↓", tokens)
         .on_press(move |s: &mut S, tx: &mut Tx| {
-            if let (Some(hid), Some(entry)) = (host_id, selected_for_dl.as_ref())
+            if let (Some(hid), Some(entry), Some(local_path)) =
+                (host_id, selected_for_dl.as_ref(), dl_local_path.as_ref())
                 && !entry.is_dir()
             {
                 on_cmd_dl(
@@ -218,7 +221,7 @@ pub fn build_sftp_panel<S: 'static>(
                     AppCommand::SftpDownloadFile {
                         host_id: hid,
                         remote_path: entry.path.clone(),
-                        local_path: download_dir.join(&entry.name),
+                        local_path: local_path.clone(),
                     },
                     tx,
                 );
@@ -249,6 +252,7 @@ pub fn build_sftp_panel<S: 'static>(
         .child(up_btn)
         .child(refresh_btn)
         .child(mkdir_btn)
+        .child(rename_btn)
         .child(edit_btn)
         .child(download_btn)
         .child(delete_btn)
@@ -278,7 +282,6 @@ pub fn build_sftp_panel<S: 'static>(
     let get_open = Rc::clone(&get);
     let on_cmd_open = Rc::clone(&on_command);
     let get_row = Rc::clone(&get);
-    let on_cmd_drag = Rc::clone(&on_command);
 
     let file_table = Table::new(
         move |s: &S| &get_table(s).file_table,
@@ -357,7 +360,7 @@ pub fn build_sftp_panel<S: 'static>(
                 on_cmd_open(s, AppCommand::SftpNavigate { host_id: hid, path }, tx);
             } else {
                 let remote_path = entry.path.clone();
-                let local_path = sftp_ref.default_download_dir().join(&entry.name);
+                let local_path = sftp_ref.download_path_for_entry(entry);
                 on_cmd_open(
                     s,
                     AppCommand::SftpDownloadFile {
@@ -377,26 +380,7 @@ pub fn build_sftp_panel<S: 'static>(
             return row_el;
         }
         let drag_path = entry.path.clone();
-        let drag_remote_path = entry.path.clone();
-        let drag_name = entry.name.clone();
-        let drag_hid = sftp_ref.active_host_id();
-        let dl_dir = sftp_ref.default_download_dir().to_path_buf();
-        let on_cmd = Rc::clone(&on_cmd_drag);
-        row_el
-            .drag_out(move |_: &S| Some(DragItem::new().text(drag_path.clone())))
-            .on_drag_start(move |s: &mut S, tx: &mut Tx| {
-                if let Some(hid) = drag_hid {
-                    on_cmd(
-                        s,
-                        AppCommand::SftpDownloadFile {
-                            host_id: hid,
-                            remote_path: drag_remote_path.clone(),
-                            local_path: dl_dir.join(&drag_name),
-                        },
-                        tx,
-                    );
-                }
-            })
+        row_el.drag_out(move |_: &S| Some(DragItem::new().text(drag_path.clone())))
     })
     .build(state, &tokens.kit)
     .grow(1.0)
@@ -444,6 +428,79 @@ pub fn build_sftp_panel<S: 'static>(
         })
         .child(file_table);
 
+    // ---- Inline Name Prompt Bar (+Dir / Rename) ----
+    let name_prompt_bar = sftp.name_prompt().map(|prompt| {
+        let prompt_label = match &prompt.kind {
+            SftpNamePromptKind::CreateDir { .. } => "New Dir:",
+            SftpNamePromptKind::Rename { .. } => "Rename:",
+        };
+        let display_value = if prompt.input.is_empty() {
+            "Type name, Enter to confirm…".to_owned()
+        } else {
+            format!("{}▏", prompt.input)
+        };
+        let value_color = if prompt.input.is_empty() {
+            tokens.kit.c.text_muted
+        } else {
+            tokens.terminal_fg
+        };
+        let get_mut_confirm = Rc::clone(&get_mut);
+        let on_cmd_confirm = Rc::clone(&on_command);
+        let ok_btn = toolbar_button(
+            SFTP_NAME_PROMPT_CONFIRM_BTN_KEY,
+            "Confirm Name",
+            "OK",
+            tokens,
+        )
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            tx.instant();
+            if let Some(cmd) = get_mut_confirm(s).take_name_prompt_command() {
+                on_cmd_confirm(s, cmd, tx);
+            }
+        });
+        let get_mut_cancel = Rc::clone(&get_mut);
+        let cancel_btn =
+            toolbar_button(SFTP_NAME_PROMPT_CANCEL_BTN_KEY, "Cancel Name", "×", tokens).on_press(
+                move |s: &mut S, tx: &mut Tx| {
+                    tx.instant();
+                    get_mut_cancel(s).cancel_name_prompt();
+                },
+            );
+        row()
+            .key(SFTP_NAME_PROMPT_KEY)
+            .w_full()
+            .items_center()
+            .gap(4.0)
+            .px(6.0)
+            .py(4.0)
+            .radius(5.0)
+            .fill(tokens.surface_bg)
+            .border(1.0, tokens.accent_border.alpha(0.6))
+            .child(
+                text(prompt_label)
+                    .font(TextStyle::new(10.0, 700.0).mono())
+                    .color(tokens.badge_fg),
+            )
+            .child(
+                el().key(SFTP_NAME_PROMPT_INPUT_KEY)
+                    .w(0.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .px(5.0)
+                    .py(2.0)
+                    .radius(3.0)
+                    .fill(tokens.header_bg)
+                    .clip_soft(3.0)
+                    .child(
+                        text(display_value)
+                            .font(TextStyle::new(10.5, 500.0).mono())
+                            .color(value_color),
+                    ),
+            )
+            .child(ok_btn)
+            .child(cancel_btn)
+    });
+
     // ---- Active Safe-Edit Sessions Banner ----
     let get_mut_banner = Rc::clone(&get_mut) as Rc<dyn Fn(&mut S) -> &mut SftpBrowserState>;
     let on_cmd_banner = Rc::clone(&on_command) as CommandCallback<S>;
@@ -468,6 +525,10 @@ pub fn build_sftp_panel<S: 'static>(
         .clip_soft(0.0)
         .child(header)
         .child(toolbar);
+
+    if let Some(prompt_bar) = name_prompt_bar {
+        panel = panel.child(prompt_bar);
+    }
 
     if let Some(banner) = edit_banner {
         panel = panel.child(banner);

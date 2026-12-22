@@ -1482,7 +1482,7 @@ fn vault_record_to_spec(rec: &vault_core::TunnelRecord) -> TunnelSpec {
         ),
     };
     TunnelSpec {
-        id: TunnelId(rec.id.0),
+        id: rec.id,
         host_id: rec.host_id,
         name: rec.name.clone(),
         kind,
@@ -1514,7 +1514,7 @@ fn spec_to_vault_record(spec: &TunnelSpec) -> vault_core::TunnelRecord {
         },
     };
     vault_core::TunnelRecord {
-        id: vault_core::TunnelId(spec.id.0),
+        id: spec.id,
         host_id: spec.host_id,
         name: spec.name.clone(),
         kind,

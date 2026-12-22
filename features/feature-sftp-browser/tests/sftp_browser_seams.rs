@@ -371,3 +371,126 @@ fn disconnected_pane_does_not_open_sftp_until_connected_and_panel_open() {
         }]
     );
 }
+
+#[test]
+fn download_destination_sanitizes_malicious_traversal_names_within_download_dir() {
+    let mut state = SftpBrowserState::new();
+    let dl_dir = PathBuf::from("/local/downloads");
+    state.set_default_download_dir(dl_dir.clone());
+    let mut host = FakeSftpHost::default();
+    let ctx = target_ctx(1, 90, "prod", Some("/srv/app"));
+    state.derive_focused_pane(Some(&ctx), &mut host);
+    host.commands.clear();
+
+    let malicious_remote_paths = [
+        "/srv/app/..\\..\\evil.cmd",
+        "/etc/cron.d/pwn",
+        "/srv/app/C:\\Windows\\System32\\evil.dll",
+        "/srv/app/nginx&calc.exe.conf",
+        "/srv/app/..",
+    ];
+
+    for remote_path in malicious_remote_paths {
+        assert!(state.react_download_entry(remote_path, None, &mut host));
+        let Some(AppCommand::SftpDownloadFile { local_path, .. }) = host.commands.pop() else {
+            panic!("expected SftpDownloadFile for {remote_path}");
+        };
+        assert_eq!(
+            local_path.parent(),
+            Some(dl_dir.as_path()),
+            "download path `{local_path:?}` for `{remote_path}` must never escape `{dl_dir:?}`"
+        );
+        let file_name = local_path
+            .file_name()
+            .expect("must have file_name")
+            .to_string_lossy();
+        assert!(!file_name.contains(".."));
+        assert!(!file_name.contains('/'));
+        assert!(!file_name.contains('\\'));
+        assert!(!file_name.contains('&'));
+    }
+
+    // Even if a malicious SftpEntry somehow reached the UI table, `download_path_for_entry`
+    // stays strictly inside `default_download_dir`.
+    let evil_entry = SftpEntry {
+        name: "..\\..\\evil.cmd".to_owned(),
+        path: "/srv/app/..\\..\\evil.cmd".to_owned(),
+        kind: SftpEntryKind::File,
+        size: 16,
+        modified_epoch_secs: None,
+        permissions: Some(0o644),
+    };
+    let dest = state.download_path_for_entry(&evil_entry);
+    assert_eq!(dest.parent(), Some(dl_dir.as_path()));
+    assert_eq!(dest.file_name().unwrap(), "evil.cmd");
+}
+
+#[test]
+fn inline_name_prompt_supports_create_dir_and_rename_with_keyboard_and_paste_capture() {
+    use vt_core::{TerminalKey, TerminalModifiers};
+
+    let mut state = SftpBrowserState::new();
+    let mut host = FakeSftpHost::default();
+    let ctx = target_ctx(1, 91, "staging", Some("/srv/app"));
+    state.derive_focused_pane(Some(&ctx), &mut host);
+    host.commands.clear();
+
+    state.set_entries_for_test(vec![SftpEntry {
+        name: "old.conf".to_owned(),
+        path: "/srv/app/old.conf".to_owned(),
+        kind: SftpEntryKind::File,
+        size: 100,
+        modified_epoch_secs: None,
+        permissions: Some(0o644),
+    }]);
+
+    // 1. +Dir inline prompt -> type + paste -> Enter emits SftpCreateDir.
+    assert!(!state.is_name_prompt_open());
+    assert!(state.open_create_dir_prompt());
+    assert!(state.is_name_prompt_open());
+    assert!(state.captures_input());
+
+    let no_mods = TerminalModifiers::default();
+    assert!(state.react_key(&TerminalKey::Text("rel".to_owned()), no_mods, &mut host));
+    assert!(state.react_paste("ease-v2\n"));
+    assert!(state.react_key(&TerminalKey::Enter, no_mods, &mut host));
+    assert!(!state.is_name_prompt_open());
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SftpCreateDir {
+            host_id: HostId(91),
+            parent_path: "/srv/app".to_owned(),
+            name: "release-v2".to_owned(),
+        })
+    );
+
+    // 2. Rename selected entry inline prompt -> prefilled with old.conf -> edit -> Enter emits SftpRename.
+    state.file_table.select("/srv/app/old.conf");
+    assert!(state.open_rename_selected_prompt());
+    assert!(state.is_name_prompt_open());
+    assert_eq!(
+        state.name_prompt().map(|p| p.input.as_str()),
+        Some("old.conf")
+    );
+    // Clear via Backspace x 8 and type new name via IME commit.
+    for _ in 0..8 {
+        assert!(state.react_key(&TerminalKey::Backspace, no_mods, &mut host));
+    }
+    assert!(state.react_ime_commit("nginx.conf"));
+    assert!(state.react_key(&TerminalKey::Enter, no_mods, &mut host));
+    assert!(!state.is_name_prompt_open());
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SftpRename {
+            host_id: HostId(91),
+            old_path: "/srv/app/old.conf".to_owned(),
+            new_path: "/srv/app/nginx.conf".to_owned(),
+        })
+    );
+
+    // 3. Escape cancels without emitting any command.
+    assert!(state.open_create_dir_prompt());
+    assert!(state.react_key(&TerminalKey::Escape, no_mods, &mut host));
+    assert!(!state.is_name_prompt_open());
+    assert!(host.commands.is_empty());
+}
