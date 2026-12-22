@@ -1,0 +1,8 @@
+{
+  "id": "danger-guard",
+  "name": "Danger Guard",
+  "version": "1.0.0",
+  "entry": "index.js",
+  "capabilities": ["danger-guard"],
+  "description": "Layered hybrid pre-send safety gate blocking high-risk commands behind explicit confirmation (ADR-0004)."
+}

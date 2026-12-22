@@ -314,6 +314,12 @@ pub enum AppCommand {
         payload: Bytes,
         source: CommandBatchSource,
     },
+    /// Enables or disables per-**Host** strict screen-scraping mode for **Danger Guard** on
+    /// Alternate Screen (`ADR-0004`).
+    SetHostStrictDangerGuard {
+        host_id: HostId,
+        enabled: bool,
+    },
     ToggleSnippetsPanel,
 }
 
@@ -513,6 +519,22 @@ pub enum AppEvent {
         targets: Vec<PaneId>,
         skipped_targets: Vec<PaneId>,
         payload_len: usize,
+        source: CommandBatchSource,
+    },
+    DangerGuardBlocked {
+        targets: Vec<PaneId>,
+        rule_id: String,
+        reason: String,
+        source: CommandBatchSource,
+    },
+    DangerGuardConfirmed {
+        targets: Vec<PaneId>,
+        rule_id: String,
+        source: CommandBatchSource,
+    },
+    DangerGuardCancelled {
+        targets: Vec<PaneId>,
+        rule_id: String,
         source: CommandBatchSource,
     },
     SnippetSaved {

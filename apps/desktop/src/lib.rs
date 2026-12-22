@@ -7,8 +7,10 @@
 #![forbid(unsafe_code)]
 
 pub mod auth_dialog;
+pub mod danger_dialog;
 pub mod host;
 pub mod metrics_runtime;
+pub mod plugin_launch;
 pub mod session_bridge;
 pub mod sftp_runtime;
 pub mod ssh_launch;
@@ -17,6 +19,7 @@ pub mod tunnel_runtime;
 pub mod vault_runtime;
 
 pub use host::DesktopHost;
+pub use plugin_launch::PluginLaunchConfig;
 pub use ssh_launch::SshLaunchConfig;
 pub use tick::AppState;
 
@@ -94,10 +97,22 @@ pub struct DesktopApp {
 
 impl DesktopApp {
     pub fn new() -> Self {
-        if let Some(launch) = SshLaunchConfig::from_env_and_args() {
-            return Self::new_ssh(launch);
+        let plugin_launch = PluginLaunchConfig::from_env_and_args();
+        let app = if let Some(launch) = SshLaunchConfig::from_env_and_args() {
+            Self::new_ssh(launch)
+        } else {
+            Self::new_loopback()
+        };
+        app.with_plugin_launch(&plugin_launch)
+    }
+
+    /// Reconfigures this desktop app's Psychoscript `PluginRuntime` from CLI/env launch options
+    /// (`--plugin-hot`, `--plugins-dir`).
+    pub fn with_plugin_launch(mut self, launch: &PluginLaunchConfig) -> Self {
+        if let Ok(rt) = plugin_runtime::PluginRuntime::new(launch.to_runtime_config()) {
+            self.app_state = self.app_state.with_plugin_runtime(rt);
         }
-        Self::new_loopback()
+        self
     }
 
     /// Creates the local loopback demo Pane (default when no `--ssh` host is provided).
@@ -274,6 +289,9 @@ impl DesktopApp {
                 | AppEvent::TunnelTrafficUpdated { .. }
                 | AppEvent::TunnelValidationFailed { .. }
                 | AppEvent::CommandBatchDispatched { .. }
+                | AppEvent::DangerGuardBlocked { .. }
+                | AppEvent::DangerGuardConfirmed { .. }
+                | AppEvent::DangerGuardCancelled { .. }
                 | AppEvent::SnippetSaved { .. }
                 | AppEvent::SnippetDeleted { .. } => {}
             }
@@ -299,6 +317,10 @@ impl Default for DesktopApp {
 }
 
 fn setup(app: &mut DesktopApp, waker: Waker) {
+    let waker_for_plugins = std::sync::Arc::clone(&waker);
+    app.app_state
+        .plugin_runtime
+        .set_waker(move || waker_for_plugins());
     app.host.set_waker(waker);
 }
 
@@ -992,7 +1014,8 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     }
     let base = base.child(metrics_panel);
 
-    if !app.app_state.auth_dialog.is_open()
+    if !app.app_state.danger_dialog.is_open()
+        && !app.app_state.auth_dialog.is_open()
         && !app.app_state.sftp.is_diff_modal_open()
         && !app.app_state.host_explorer.is_modal_open()
         && let Some(focused_pane_id) = app.app_state.focused_pane_id()
@@ -1044,7 +1067,7 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         }
     }
 
-    if !app.app_state.auth_dialog.is_open() {
+    if !app.app_state.danger_dialog.is_open() && !app.app_state.auth_dialog.is_open() {
         build_quick_connect_overlay(
             &app.app_state.host_explorer,
             tokens,
@@ -1073,31 +1096,42 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         );
     }
 
-    let auth_host_label = app
-        .app_state
-        .auth_dialog
-        .active_host_id()
-        .map(|hid| app.host.resolve_host_label(hid))
-        .unwrap_or_else(|| app.host.summary().host_label.clone());
-    let overlays_before_dialog = overlays.len();
-    auth_dialog::build_auth_dialog(
-        &app.app_state.auth_dialog,
-        &auth_host_label,
+    if !app.app_state.danger_dialog.is_open() {
+        let auth_host_label = app
+            .app_state
+            .auth_dialog
+            .active_host_id()
+            .map(|hid| app.host.resolve_host_label(hid))
+            .unwrap_or_else(|| app.host.summary().host_label.clone());
+        let overlays_before_dialog = overlays.len();
+        auth_dialog::build_auth_dialog(
+            &app.app_state.auth_dialog,
+            &auth_host_label,
+            tokens,
+            |app: &mut DesktopApp, action| {
+                app.dispatch_input_no_tx(TickInput::AuthDialog(action));
+            },
+            &mut overlays,
+        );
+        // Rune scopes root paste dispatch to the active modal panel while a modal Dialog is open;
+        // install the same paste handler on the dialog's modal panel so secret prompts accept paste.
+        if overlays.len() > overlays_before_dialog
+            && let Some(container) = overlays.last_mut()
+            && let Some(panel) = container.children.first_mut()
+        {
+            let owned = std::mem::replace(panel, el());
+            *panel = owned.on_paste_handler(paste_handler.clone());
+        }
+    }
+
+    danger_dialog::build_danger_dialog(
+        &app.app_state.danger_dialog,
         tokens,
         |app: &mut DesktopApp, action| {
-            app.dispatch_input_no_tx(TickInput::AuthDialog(action));
+            app.dispatch_input_no_tx(TickInput::DangerDialog(action));
         },
         &mut overlays,
     );
-    // Rune scopes root paste dispatch to the active modal panel while a modal Dialog is open;
-    // install the same paste handler on the dialog's modal panel so secret prompts accept paste.
-    if overlays.len() > overlays_before_dialog
-        && let Some(container) = overlays.last_mut()
-        && let Some(panel) = container.children.first_mut()
-    {
-        let owned = std::mem::replace(panel, el());
-        *panel = owned.on_paste_handler(paste_handler.clone());
-    }
 
     // Always wrap in `rune_kit::root` so mounting overlays (such as `TabStrip` tear-out ghosts,
     // `HoverCard`, or `AuthDialog`) never alters root tree topology or cancels active pointer drags.
@@ -1405,12 +1439,14 @@ pub fn run_native() {
             WINDOW_SIZE,
             || {
                 let vault = VaultBootstrapConfig::os_default();
+                let plugin_launch = PluginLaunchConfig::from_env_and_args();
                 let app = if let Some(launch) = SshLaunchConfig::from_env_and_args() {
                     DesktopApp::new_ssh_with_vault(launch, vault)
                 } else {
                     let layout_path = vault.default_layout_path();
                     DesktopApp::new_restoring_layout(layout_path, Some(vault))
-                };
+                }
+                .with_plugin_launch(&plugin_launch);
                 app.host.enable_sftp_system_editor_launcher();
                 app.host.trigger_sftp_stale_sweep();
                 app

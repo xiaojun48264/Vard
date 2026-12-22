@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/app-kernel",
     "crates/app-kit",
+    "crates/plugin-runtime",
     "crates/sftp-core",
     "crates/ssh-core",
     "crates/vault-core",
@@ -24,6 +25,7 @@ license = "MIT"
 [workspace.dependencies]
 app-kernel = { path = "crates/app-kernel" }
 app-kit = { path = "crates/app-kit" }
+plugin-runtime = { path = "crates/plugin-runtime" }
 sftp-core = { path = "crates/sftp-core" }
 ssh-core = { path = "crates/ssh-core" }
 vault-core = { path = "crates/vault-core" }
@@ -37,6 +39,7 @@ feature-metrics-bar = { path = "features/feature-metrics-bar" }
 
 rune = { git = "https://github.com/anomalyco/rune", rev = "3ed4d2b45efce6b40c8e495059f2f972b6cf31e1" }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "3ed4d2b45efce6b40c8e495059f2f972b6cf31e1", default-features = false, features = ["shell-layout", "chart", "table"] }
+rune-psychoscript = { git = "https://github.com/anomalyco/rune", rev = "3ed4d2b45efce6b40c8e495059f2f972b6cf31e1", default-features = false, features = ["runtime", "compiler"] }
 
 bytes = "1"
 crossbeam-channel = "0.5"

@@ -801,3 +801,82 @@ fn vt_worker_tracks_mouse_tracking_sgr_format_and_alternate_scroll_modes() {
     drop(tx_pty_out);
     worker.join();
 }
+
+#[test]
+fn vt_worker_reports_osc133_command_active_across_primary_and_alt_screen() {
+    let (tx_pty_out, rx_pty_out) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+    let (tx_pty_in, _rx_pty_in) = mpsc::channel(32);
+
+    let worker = spawn_vt_worker(
+        VtWorkerConfig {
+            cols: 80,
+            rows: 10,
+            ..VtWorkerConfig::default()
+        },
+        rx_pty_out,
+        tx_pty_in,
+        || {},
+    );
+
+    // 1. Primary screen without OSC 133: fallback line is present, osc133_command_active is false.
+    tx_pty_out
+        .try_send(Bytes::from_static(b"ops@prod:~$ ls -la"))
+        .expect("send plain prompt");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let snap = worker.bridge.snapshot.lock().clone();
+    assert!(!snap.is_alt_screen);
+    assert!(!snap.osc133_command_active);
+    assert_eq!(
+        snap.current_command_line.as_deref(),
+        Some("ops@prod:~$ ls -la")
+    );
+
+    // 2. Primary screen with OSC 133 prompt + command zone: osc133_command_active is true.
+    tx_pty_out
+        .try_send(Bytes::from_static(
+            b"\r\n\x1b]133;A\x07ops@prod:~$ \x1b]133;B\x07rm -rf /",
+        ))
+        .expect("send osc133 command");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let snap = worker.bridge.snapshot.lock().clone();
+    assert!(!snap.is_alt_screen);
+    assert!(snap.osc133_command_active);
+    assert_eq!(snap.current_command_line.as_deref(), Some("rm -rf /"));
+
+    // 3. Enter Alternate Screen (e.g. vim/htop) without OSC 133: osc133_command_active is false.
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1b[?1049hrm -rf /"))
+        .expect("enter alt screen without osc133");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let snap = worker.bridge.snapshot.lock().clone();
+    assert!(snap.is_alt_screen);
+    assert!(!snap.osc133_command_active);
+
+    // 4. Alternate Screen with OSC 133 passthrough (e.g. tmux forwarding OSC 133):
+    // osc133_command_active is true and current_command_line captures the input zone.
+    tx_pty_out
+        .try_send(Bytes::from_static(
+            b"\r\n\x1b]133;A\x07tmux$ \x1b]133;B\x07reboot",
+        ))
+        .expect("send osc133 passthrough on alt screen");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let snap = worker.bridge.snapshot.lock().clone();
+    assert!(snap.is_alt_screen);
+    assert!(snap.osc133_command_active);
+    assert_eq!(snap.current_command_line.as_deref(), Some("reboot"));
+
+    drop(tx_pty_out);
+    worker.join();
+}
