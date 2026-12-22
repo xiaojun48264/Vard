@@ -152,6 +152,40 @@ impl SftpClient {
         }
     }
 
+    /// Reads the entire contents of `remote_path` into memory over the multiplexed SFTP channel.
+    pub async fn read_file_bytes(&self, remote_path: &str) -> Result<Vec<u8>, SftpError> {
+        let normalized = normalize_remote_path(remote_path);
+        let mut remote_file = self.session.open(normalized.as_str()).await?;
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; DEFAULT_TRANSFER_CHUNK_SIZE];
+        loop {
+            let n = remote_file.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        remote_file.close().await?;
+        Ok(out)
+    }
+
+    /// Overwrites `remote_path` with `data` atomically (truncate + streamed write + flush + close).
+    pub async fn write_file_bytes(&self, remote_path: &str, data: &[u8]) -> Result<(), SftpError> {
+        let normalized = normalize_remote_path(remote_path);
+        let flags = OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE;
+        let mut remote_file = self
+            .session
+            .open_with_flags(normalized.as_str(), flags)
+            .await?;
+        for chunk in data.chunks(DEFAULT_TRANSFER_CHUNK_SIZE) {
+            remote_file.write_all(chunk).await?;
+            remote_file.flush().await?;
+        }
+        remote_file.flush().await?;
+        remote_file.close().await?;
+        Ok(())
+    }
+
     /// Streams a local file to `remote_path`, resuming cleanly from any existing remote partial
     /// offset (`0 < remote_size < local_size`) when `options.resume` is enabled.
     ///

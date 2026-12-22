@@ -3248,10 +3248,12 @@ version = "0.1.0"
 dependencies = [
  "app-kernel",
  "bytes",
+ "hex",
  "parking_lot",
  "rand 0.10.5",
  "russh",
  "russh-sftp",
+ "sha2 0.10.9",
  "ssh-core",
  "tempfile",
  "thiserror",

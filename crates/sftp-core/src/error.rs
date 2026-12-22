@@ -19,6 +19,8 @@ pub enum SftpError {
     TransferNotFound(app_kernel::SftpTransferId),
     #[error("transfer is not resumable in its current state")]
     TransferNotResumable,
+    #[error("edit session not found: {0:?}")]
+    EditSessionNotFound(app_kernel::SftpEditId),
     #[error("sftp channel closed: {0}")]
     ChannelClosed(String),
 }

@@ -508,6 +508,22 @@ impl DesktopHost {
         self.metrics.set_config(config);
     }
 
+    /// Configures the isolated SFTP safe-edit temp root & watch cadence (used by integration tests).
+    pub fn set_sftp_safe_edit_config_for_test(&self, config: sftp_core::SafeEditConfig) {
+        self.sftp.set_safe_edit_config(config);
+    }
+
+    /// Enables launching the local system editor when remote files are opened for safe editing.
+    pub fn enable_sftp_system_editor_launcher(&self) {
+        self.sftp.enable_system_editor_launcher();
+    }
+
+    /// Triggers a non-blocking background sweep of stale SFTP edit directories left by prior
+    /// crashes (zero UI thread I/O).
+    pub fn trigger_sftp_stale_sweep(&self) {
+        self.sftp.trigger_stale_sweep();
+    }
+
     fn sync_metrics_for_pane(&mut self, pane_id: PaneId) {
         if !self.metrics.is_enabled() {
             self.metrics.stop_poller();
@@ -553,6 +569,7 @@ impl DesktopHost {
 
 impl Drop for DesktopHost {
     fn drop(&mut self) {
+        self.sftp.close_all_edit_sessions_blocking();
         self.tunnel.stop_all_nonblocking();
         self.metrics.stop_poller();
         let panes = std::mem::take(&mut self.panes);
@@ -680,7 +697,9 @@ impl WorkspaceHost for DesktopHost {
 
     fn close_tab(&mut self, tab_id: TabId) -> Option<CloseTabOutcome> {
         let out = self.layout.close_tab(tab_id)?;
+        self.sftp.close_edit_sessions_for_tab(tab_id);
         for closed_pid in &out.closed_pane_ids {
+            self.sftp.close_edit_sessions_for_pane(*closed_pid);
             if let Some(pane) = self.panes.remove(closed_pid) {
                 if matches!(pane.backend, Some(TransportBackend::Pooled)) {
                     if let Some(bridge) = self.session_bridge.as_mut() {
@@ -732,6 +751,10 @@ impl WorkspaceHost for DesktopHost {
 
     fn close_pane(&mut self, pane_id: PaneId) -> Option<ClosePaneOutcome> {
         let out = self.layout.close_pane(pane_id)?;
+        self.sftp.close_edit_sessions_for_pane(pane_id);
+        if let Some(closed_tab_id) = out.closed_tab_id {
+            self.sftp.close_edit_sessions_for_tab(closed_tab_id);
+        }
         if let Some(pane) = self.panes.remove(&pane_id) {
             if matches!(pane.backend, Some(TransportBackend::Pooled)) {
                 if let Some(bridge) = self.session_bridge.as_mut() {

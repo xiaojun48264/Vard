@@ -250,6 +250,11 @@ impl DesktopApp {
                 | AppEvent::SftpDirectoryLoaded { .. }
                 | AppEvent::SftpTransferProgressed { .. }
                 | AppEvent::SftpError { .. }
+                | AppEvent::SftpEditOpened { .. }
+                | AppEvent::SftpEditDiffReady { .. }
+                | AppEvent::SftpEditUploaded { .. }
+                | AppEvent::SftpEditConflict { .. }
+                | AppEvent::SftpEditClosed { .. }
                 | AppEvent::MetricsEnabledChanged { .. }
                 | AppEvent::MetricsSampleIngested { .. }
                 | AppEvent::MetricsTargetChanged { .. }
@@ -884,6 +889,7 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     let base = base.child(metrics_panel);
 
     if !app.app_state.auth_dialog.is_open()
+        && !app.app_state.sftp.is_diff_modal_open()
         && !app.app_state.host_explorer.is_modal_open()
         && let Some(focused_pane_id) = app.app_state.focused_pane_id()
         && let Some(surface) = app.app_state.terminal(focused_pane_id)
@@ -948,6 +954,16 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             tokens,
             |app: &mut DesktopApp, action: HostExplorerAction, tx: &mut Tx| {
                 app.dispatch_input(TickInput::HostExplorer(action), tx);
+            },
+            &mut overlays,
+        );
+        feature_sftp_browser::build_sftp_diff_overlay(
+            app,
+            tokens,
+            |app: &DesktopApp| &app.app_state.sftp,
+            |app: &mut DesktopApp| &mut app.app_state.sftp,
+            |app: &mut DesktopApp, cmd: AppCommand, tx: &mut Tx| {
+                app.dispatch_input(TickInput::Command(cmd), tx);
             },
             &mut overlays,
         );
@@ -1222,12 +1238,15 @@ pub fn run_native() {
             WINDOW_SIZE,
             || {
                 let vault = VaultBootstrapConfig::os_default();
-                if let Some(launch) = SshLaunchConfig::from_env_and_args() {
+                let app = if let Some(launch) = SshLaunchConfig::from_env_and_args() {
                     DesktopApp::new_ssh_with_vault(launch, vault)
                 } else {
                     let layout_path = vault.default_layout_path();
                     DesktopApp::new_restoring_layout(layout_path, Some(vault))
-                }
+                };
+                app.host.enable_sftp_system_editor_launcher();
+                app.host.trigger_sftp_stale_sweep();
+                app
             },
             view,
         )
