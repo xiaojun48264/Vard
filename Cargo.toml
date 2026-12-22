@@ -3,10 +3,12 @@ resolver = "3"
 members = [
     "crates/app-kernel",
     "crates/app-kit",
+    "crates/sftp-core",
     "crates/ssh-core",
     "crates/vault-core",
     "crates/vt-core",
     "features/feature-host-explorer",
+    "features/feature-sftp-browser",
     "features/feature-terminal-surface",
     "apps/desktop",
 ]
@@ -19,10 +21,12 @@ license = "MIT"
 [workspace.dependencies]
 app-kernel = { path = "crates/app-kernel" }
 app-kit = { path = "crates/app-kit" }
+sftp-core = { path = "crates/sftp-core" }
 ssh-core = { path = "crates/ssh-core" }
 vault-core = { path = "crates/vault-core" }
 vt-core = { path = "crates/vt-core" }
 feature-host-explorer = { path = "features/feature-host-explorer" }
+feature-sftp-browser = { path = "features/feature-sftp-browser" }
 feature-terminal-surface = { path = "features/feature-terminal-surface" }
 
 rune = { git = "https://github.com/anomalyco/rune", rev = "3ed4d2b45efce6b40c8e495059f2f972b6cf31e1" }
@@ -32,6 +36,7 @@ bytes = "1"
 crossbeam-channel = "0.5"
 parking_lot = "0.12"
 russh = { version = "0.66.2", default-features = false, features = ["ring", "flate2", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
+russh-sftp = "4.0.0"
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["sync"] }
 

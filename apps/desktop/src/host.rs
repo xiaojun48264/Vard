@@ -11,15 +11,14 @@ use app_kernel::{
     AppCommand, AppEvent, ClosePaneOutcome, CloseTabOutcome, CreateTabOutcome, DetachedWindowId,
     Environment, GroupId, HostDraft, HostExplorerHost, HostGroupSummary, HostId, HostSummary,
     OpenHostTarget, PaneId, PaneSummary, PersistTarget, PtySendResult, ReattachTabOutcome,
-    SplitAxis, SplitId, SplitPaneOutcome, TabId, TabSummary, TearOffTabOutcome, TerminalHost,
-    VaultHost, VaultStatusProjection, WorkspaceHost, WorkspaceLayout, WorkspaceSummary,
-    WorkspaceVisibilityDiff,
+    SftpEvent, SftpHost, SplitAxis, SplitId, SplitPaneOutcome, TabId, TabSummary,
+    TearOffTabOutcome, TerminalHost, VaultHost, VaultStatusProjection, WorkspaceHost,
+    WorkspaceLayout, WorkspaceSummary, WorkspaceVisibilityDiff,
 };
 use crossbeam_channel::{Receiver, TryRecvError};
 use parking_lot::Mutex;
 use rune::Waker;
-use ssh_core::{AuthChallenge, LocalLoopbackPty, SshEvent, SshSessionHandle, spawn_ssh_session};
-use tokio::sync::mpsc;
+use ssh_core::{AuthChallenge, LocalLoopbackPty, SshEvent};
 use tokio::sync::mpsc::error::TrySendError;
 use vt_core::{
     GridPos, PtyOutbound, RenderSnapshot, VtControl, VtEffectEvent, VtWorkerConfig, VtWorkerHandle,
@@ -27,19 +26,13 @@ use vt_core::{
 };
 
 use crate::session_bridge::DesktopSessionBridge;
+use crate::sftp_runtime::DesktopSftpRuntime;
 use crate::ssh_launch::SshLaunchConfig;
 use crate::tick::{OpenHostPaneOutcome, TickHost};
 use crate::vault_runtime::{VaultBootstrapConfig, VaultRuntime};
 
 enum TransportBackend {
     Loopback(LocalLoopbackPty),
-    Ssh {
-        session: SshSessionHandle,
-        rx_auth_challenges: mpsc::Receiver<AuthChallenge>,
-        rx_ssh_events: mpsc::Receiver<SshEvent>,
-        // Dropped last so background SSH tasks are aborted before the Tokio runtime shuts down.
-        _runtime: tokio::runtime::Runtime,
-    },
     /// Backed by `DesktopHost::session_bridge` (`ssh_core::SessionPool` single-transport mux).
     Pooled,
 }
@@ -58,17 +51,6 @@ impl PaneRuntime {
         if let Some(backend) = self.backend.take() {
             match backend {
                 TransportBackend::Loopback(loopback) => loopback.join(),
-                TransportBackend::Ssh {
-                    mut session,
-                    rx_auth_challenges,
-                    rx_ssh_events,
-                    _runtime,
-                } => {
-                    session.abort();
-                    drop(rx_auth_challenges);
-                    drop(rx_ssh_events);
-                    _runtime.shutdown_background();
-                }
                 TransportBackend::Pooled => {}
             }
         }
@@ -98,6 +80,7 @@ pub struct DesktopHost {
     vault: VaultRuntime,
     extra_host_labels: HashMap<HostId, String>,
     session_bridge: Option<DesktopSessionBridge>,
+    sftp: DesktopSftpRuntime,
 }
 
 impl DesktopHost {
@@ -190,6 +173,7 @@ impl DesktopHost {
             }
         }
 
+        let waker_for_sftp = Arc::clone(&waker_slot);
         Self {
             layout,
             panes,
@@ -205,6 +189,7 @@ impl DesktopHost {
             vault,
             extra_host_labels: HashMap::new(),
             session_bridge: None,
+            sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
         }
     }
 
@@ -278,6 +263,7 @@ impl DesktopHost {
         };
 
         let layout = WorkspaceLayout::single_pane(TabId(1), pane_id, host_label.clone());
+        let waker_for_sftp = Arc::clone(&waker_slot);
 
         Self {
             layout,
@@ -294,6 +280,7 @@ impl DesktopHost {
             vault,
             extra_host_labels: HashMap::new(),
             session_bridge: None,
+            sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
         }
     }
 
@@ -319,50 +306,23 @@ impl DesktopHost {
         vault_config: Option<VaultBootstrapConfig>,
     ) -> Self {
         let waker_slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
-        let waker_for_ssh = Arc::clone(&waker_slot);
-        let waker_for_worker = Arc::clone(&waker_slot);
         let waker_for_vault = Arc::clone(&waker_slot);
-
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .thread_name("vard-ssh-tokio")
-            .enable_all()
-            .build()
-            .expect("failed to build background Tokio runtime for ssh-core");
-
-        let host_id = launch.connect.host_id;
-        let vt_cfg = VtWorkerConfig {
-            cols: launch.connect.initial_cols.max(1),
-            rows: launch.connect.initial_rows.max(1),
-            ..VtWorkerConfig::default()
-        };
+        let waker_for_sftp = Arc::clone(&waker_slot);
 
         let mut extra_host_labels = HashMap::new();
-        for hop in &launch.connect.jump_chain {
-            let label = if hop.port == 22 {
-                format!("{}@{}", hop.user, hop.host)
-            } else {
-                format!("{}@{}:{}", hop.user, hop.host, hop.port)
-            };
-            extra_host_labels.insert(hop.host_id, label);
-        }
+        Self::record_jump_hop_labels(&mut extra_host_labels, &launch);
 
-        let channels = spawn_ssh_session(runtime.handle(), launch.connect, move || {
-            if let Some(waker) = waker_for_ssh.lock().as_ref() {
-                waker();
-            }
-        });
-
-        let worker = spawn_vt_worker(
-            vt_cfg,
-            channels.rx_pty_output,
-            channels.tx_pty_input,
-            move || {
-                if let Some(waker) = waker_for_worker.lock().as_ref() {
-                    waker();
-                }
-            },
+        let mut bridge = DesktopSessionBridge::new(Arc::clone(&waker_slot));
+        let sftp = DesktopSftpRuntime::new_with_pool(
+            bridge.runtime_handle(),
+            bridge.pool().clone(),
+            waker_for_sftp,
         );
+        sftp.register_host_config(launch.connect.clone());
+
+        let host_label = launch.host_label.clone();
+        let environment = launch.environment;
+        let summary = bridge.open_pooled_pane(pane_id, TabId(1), launch);
 
         let layout_path = vault_config
             .as_ref()
@@ -372,31 +332,15 @@ impl DesktopHost {
             None => VaultRuntime::new_ephemeral(waker_for_vault),
         };
 
-        let host_label = launch.host_label;
-        let environment = launch.environment;
         let layout = WorkspaceLayout::single_pane(TabId(1), pane_id, host_label.clone());
 
         let mut panes = BTreeMap::new();
         panes.insert(
             pane_id,
             PaneRuntime {
-                summary: PaneSummary {
-                    pane_id,
-                    tab_id: TabId(1),
-                    host_id,
-                    host_label: host_label.clone(),
-                    environment,
-                    title: "connecting...".to_owned(),
-                    cwd: None,
-                    connected: false,
-                },
-                worker: Some(worker),
-                backend: Some(TransportBackend::Ssh {
-                    session: channels.handle,
-                    rx_auth_challenges: channels.rx_auth_challenges,
-                    rx_ssh_events: channels.rx_events,
-                    _runtime: runtime,
-                }),
+                summary,
+                worker: None,
+                backend: Some(TransportBackend::Pooled),
             },
         );
 
@@ -414,7 +358,22 @@ impl DesktopHost {
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
             vault,
             extra_host_labels,
-            session_bridge: None,
+            session_bridge: Some(bridge),
+            sftp,
+        }
+    }
+
+    fn record_jump_hop_labels(
+        extra_host_labels: &mut HashMap<HostId, String>,
+        launch: &SshLaunchConfig,
+    ) {
+        for hop in &launch.connect.jump_chain {
+            let label = if hop.port == 22 {
+                format!("{}@{}", hop.user, hop.host)
+            } else {
+                format!("{}@{}:{}", hop.user, hop.host, hop.port)
+            };
+            extra_host_labels.insert(hop.host_id, label);
         }
     }
 
@@ -737,6 +696,20 @@ impl HostExplorerHost for DesktopHost {
     }
 }
 
+impl SftpHost for DesktopHost {
+    fn drain_sftp_events(&mut self) -> Vec<SftpEvent> {
+        self.sftp.drain_events()
+    }
+
+    fn push_sftp_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+
+    fn emit_sftp_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
+}
+
 impl TickHost for DesktopHost {
     fn send_vt_control(&mut self, pane_id: PaneId, ctrl: VtControl) -> bool {
         let Some(pane) = self.panes.get(&pane_id) else {
@@ -832,36 +805,15 @@ impl TickHost for DesktopHost {
     }
 
     fn drain_auth_challenges(&mut self) -> Vec<AuthChallenge> {
-        let mut out = Vec::new();
-        for pane in self.panes.values_mut() {
-            if let Some(TransportBackend::Ssh {
-                rx_auth_challenges, ..
-            }) = pane.backend.as_mut()
-            {
-                while let Ok(challenge) = rx_auth_challenges.try_recv() {
-                    out.push(challenge);
-                }
-            }
-        }
-        if let Some(bridge) = self.session_bridge.as_mut() {
-            out.extend(bridge.drain_auth_challenges());
-        }
-        out
+        self.session_bridge
+            .as_mut()
+            .map_or_else(Vec::new, DesktopSessionBridge::drain_auth_challenges)
     }
 
     fn drain_ssh_events(&mut self) -> Vec<SshEvent> {
-        let mut out = Vec::new();
-        for pane in self.panes.values_mut() {
-            if let Some(TransportBackend::Ssh { rx_ssh_events, .. }) = pane.backend.as_mut() {
-                while let Ok(event) = rx_ssh_events.try_recv() {
-                    out.push(event);
-                }
-            }
-        }
-        if let Some(bridge) = self.session_bridge.as_mut() {
-            out.extend(bridge.drain_ssh_events());
-        }
-        out
+        self.session_bridge
+            .as_mut()
+            .map_or_else(Vec::new, DesktopSessionBridge::drain_ssh_events)
     }
 
     fn set_pane_connected(&mut self, pane_id: PaneId, connected: bool) {
@@ -939,9 +891,14 @@ impl TickHost for DesktopHost {
                 }
             };
 
+        Self::record_jump_hop_labels(&mut self.extra_host_labels, &launch);
+
         let bridge = self
             .session_bridge
             .get_or_insert_with(|| DesktopSessionBridge::new(Arc::clone(&self.waker_slot)));
+        self.sftp
+            .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
+        self.sftp.register_host_config(launch.connect.clone());
         let summary = bridge.open_pooled_pane(pane_id, tab_id, launch);
 
         self.panes.insert(
@@ -1001,5 +958,9 @@ impl TickHost for DesktopHost {
 
     fn handle_vault_command(&mut self, cmd: AppCommand, now_secs: f64) -> bool {
         self.vault.handle_command(cmd, now_secs, &mut self.events)
+    }
+
+    fn handle_sftp_command(&mut self, cmd: AppCommand) -> bool {
+        self.sftp.handle_command(cmd)
     }
 }

@@ -9,6 +9,7 @@
 pub mod auth_dialog;
 pub mod host;
 pub mod session_bridge;
+pub mod sftp_runtime;
 pub mod ssh_launch;
 pub mod tick;
 pub mod vault_runtime;
@@ -52,6 +53,7 @@ pub const SPLIT_V_BUTTON_KEY: &str = "vard-split-v-btn";
 pub const VAULT_LOCK_BUTTON_KEY: &str = "vard-vault-lock-btn";
 pub const VARD_CONF_EXPORT_TOGGLE_KEY: &str = "vard-ssh-export-toggle-btn";
 pub const VARD_CONF_INCLUDE_BANNER_KEY: &str = "vard-ssh-include-guidance";
+pub const SFTP_TOGGLE_BUTTON_KEY: &str = "vard-sftp-toggle-btn";
 
 static TAB_CLOSE_ICON: Icon = Icon {
     name: "vard-tab-close",
@@ -239,7 +241,11 @@ impl DesktopApp {
                 | AppEvent::VaultBackupImported { .. }
                 | AppEvent::VaultBackupFailed { .. }
                 | AppEvent::SshConfigReloaded { .. }
-                | AppEvent::PersistFailed { .. } => {}
+                | AppEvent::PersistFailed { .. }
+                | AppEvent::SftpTargetChanged { .. }
+                | AppEvent::SftpDirectoryLoaded { .. }
+                | AppEvent::SftpTransferProgressed { .. }
+                | AppEvent::SftpError { .. } => {}
             }
         }
     }
@@ -432,6 +438,34 @@ fn build_workspace_tab_bar(
                 .color(tokens.terminal_fg),
         );
 
+    let sftp_open = app.app_state.sftp.panel_open();
+    let sftp_toggle_btn = el()
+        .key(SFTP_TOGGLE_BUTTON_KEY)
+        .role("button")
+        .label("Toggle SFTP Browser")
+        .px(7.0)
+        .py(4.0)
+        .radius(5.0)
+        .fill(if sftp_open {
+            tokens.badge_bg
+        } else {
+            tokens.header_bg
+        })
+        .border(1.0, tokens.accent_border.alpha(0.45))
+        .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+            tx.instant();
+            app.dispatch_input(TickInput::Command(AppCommand::SftpTogglePanel), tx);
+        })
+        .child(
+            text("SFTP")
+                .font(TextStyle::new(11.0, 600.0).mono())
+                .color(if sftp_open {
+                    tokens.badge_fg
+                } else {
+                    tokens.terminal_fg
+                }),
+        );
+
     let export_enabled = app.app_state.vault_status.managed_export_enabled;
     let export_toggle_btn = el()
         .key(VARD_CONF_EXPORT_TOGGLE_KEY)
@@ -497,6 +531,7 @@ fn build_workspace_tab_bar(
         .items_center()
         .child(split_h_btn)
         .child(split_v_btn)
+        .child(sftp_toggle_btn)
         .child(export_toggle_btn)
         .child(vault_lock_btn);
 
@@ -724,11 +759,26 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         },
     );
 
+    let sftp_panel = feature_sftp_browser::build_sftp_panel(
+        app,
+        tokens,
+        |app: &DesktopApp| &app.app_state.sftp,
+        |app: &mut DesktopApp| &mut app.app_state.sftp,
+        |app: &mut DesktopApp, cmd: AppCommand, tx: &mut Tx| {
+            app.dispatch_input(TickInput::Command(cmd), tx);
+        },
+    );
+
     let shell_main = SplitView::new(active_content)
         .sidebar(
             &app.app_state.host_explorer.sidebar_pane,
             |app: &mut DesktopApp| &mut app.app_state.host_explorer.sidebar_pane,
             sidebar_el,
+        )
+        .inspector(
+            &app.app_state.sftp_inspector,
+            |app: &mut DesktopApp| &mut app.app_state.sftp_inspector,
+            sftp_panel,
         )
         .hide_sidebar_toggle()
         .titlebar(false)

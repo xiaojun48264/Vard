@@ -135,6 +135,20 @@ impl HostExplorerHost for FakeSshHost {
     }
 }
 
+impl app_kernel::SftpHost for FakeSshHost {
+    fn drain_sftp_events(&mut self) -> Vec<app_kernel::SftpEvent> {
+        Vec::new()
+    }
+
+    fn push_sftp_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+
+    fn emit_sftp_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
+}
+
 impl TickHost for FakeSshHost {
     fn send_vt_control(&mut self, _pane_id: PaneId, _ctrl: VtControl) -> bool {
         true
@@ -616,6 +630,18 @@ impl HostExplorerHost for MultiPaneFakeSshHost {
         self.commands.push_back(cmd);
     }
     fn emit_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
+}
+
+impl app_kernel::SftpHost for MultiPaneFakeSshHost {
+    fn drain_sftp_events(&mut self) -> Vec<app_kernel::SftpEvent> {
+        Vec::new()
+    }
+    fn push_sftp_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+    fn emit_sftp_event(&mut self, event: AppEvent) {
         self.events.push(event);
     }
 }

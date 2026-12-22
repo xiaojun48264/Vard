@@ -15,9 +15,18 @@ pub use layout::{
     WORKSPACE_LAYOUT_VERSION, WorkspaceLayout, WorkspaceVisibilityDiff, clamp_split_ratio,
 };
 
+use std::path::PathBuf;
+
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use vt_core::{GridPos, PtySignal, RenderSnapshot, VtEffectEvent};
+
+pub mod sftp;
+pub use sftp::{
+    SftpConnectionStatus, SftpEntry, SftpEntryKind, SftpEvent, SftpHost, SftpTargetContext,
+    SftpTransferDirection, SftpTransferId, SftpTransferItem, SftpTransferStatus, join_remote_path,
+    normalize_remote_path, parent_remote_path,
+};
 
 pub mod vault;
 pub use vault::{
@@ -209,6 +218,47 @@ pub enum AppCommand {
         path: String,
         password: RedactedString,
     },
+    SftpTogglePanel,
+    SftpSetFollowCwd(bool),
+    SftpNavigate {
+        host_id: HostId,
+        path: String,
+    },
+    SftpRefresh {
+        host_id: HostId,
+        path: String,
+    },
+    SftpCreateDir {
+        host_id: HostId,
+        parent_path: String,
+        name: String,
+    },
+    SftpRename {
+        host_id: HostId,
+        old_path: String,
+        new_path: String,
+    },
+    SftpDelete {
+        host_id: HostId,
+        path: String,
+        is_dir: bool,
+    },
+    SftpUploadFiles {
+        host_id: HostId,
+        local_paths: Vec<PathBuf>,
+        remote_dir: String,
+    },
+    SftpDownloadFile {
+        host_id: HostId,
+        remote_path: String,
+        local_path: PathBuf,
+    },
+    SftpResumeTransfer {
+        transfer_id: SftpTransferId,
+    },
+    SftpCancelTransfer {
+        transfer_id: SftpTransferId,
+    },
 }
 
 /// Observable events produced during a tick cycle for telemetry, UI feedback, and deterministic tests.
@@ -326,6 +376,26 @@ pub enum AppEvent {
     PersistFailed {
         target: PersistTarget,
         reason: String,
+    },
+    SftpTargetChanged {
+        host_id: HostId,
+        path: String,
+        followed_cwd: bool,
+    },
+    SftpDirectoryLoaded {
+        host_id: HostId,
+        path: String,
+        entry_count: usize,
+    },
+    SftpTransferProgressed {
+        transfer_id: SftpTransferId,
+        bytes_transferred: u64,
+        total_bytes: Option<u64>,
+        status: SftpTransferStatus,
+    },
+    SftpError {
+        host_id: HostId,
+        message: String,
     },
 }
 

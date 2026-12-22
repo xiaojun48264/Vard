@@ -241,6 +241,14 @@ impl DesktopSessionBridge {
     pub fn pool(&self) -> &SessionPool {
         &self.pool
     }
+
+    pub fn runtime_handle(&self) -> tokio::runtime::Handle {
+        self.runtime
+            .as_ref()
+            .expect("DesktopSessionBridge runtime active")
+            .handle()
+            .clone()
+    }
 }
 
 impl Drop for DesktopSessionBridge {
