@@ -21,7 +21,8 @@ use feature_sftp_browser::SftpBrowserState;
 use feature_snippets::{SnippetsAction, SnippetsState};
 use feature_terminal_surface::{HoverLinkAction, TerminalSurfaceState};
 use plugin_runtime::{
-    DangerCheckContext, DangerGuardVerdict, DangerSeverity, PluginRuntime, PluginRuntimeConfig,
+    AutoExpectContext, AutoExpectDecision, AutoExpectStage, DangerCheckContext, DangerGuardVerdict,
+    DangerSeverity, HighlightCacheStats, PaneHighlightCache, PluginRuntime, PluginRuntimeConfig,
 };
 use rune_kit::shell::{PaneState, TabDragState};
 use ssh_core::{AuthChallenge, SshEvent, TransportSessionState};
@@ -291,6 +292,26 @@ pub trait TickHost:
     fn is_pane_strict_danger_guard(&self, _pane_id: PaneId) -> bool {
         false
     }
+
+    /// Whether `auto-expect` rules are explicitly enabled for `host_id`.
+    fn is_host_auto_expect(&self, _host_id: HostId) -> bool {
+        false
+    }
+
+    /// Whether `pane_id` is currently in an interactive bastion/authentication stage.
+    fn is_pane_bastion_interaction(&self, _pane_id: PaneId) -> bool {
+        false
+    }
+}
+
+/// Visible UI trigger notice emitted when `auto-expect` fires or rate-limits on a **Pane**.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AutoExpectNotice {
+    pub pane_id: PaneId,
+    pub rule_id: String,
+    pub summary: String,
+    pub rate_limited: bool,
+    pub triggered_at_secs: f64,
 }
 
 /// Root desktop state aggregating `app-kernel` derived state and Tier-2 feature slices across
@@ -307,6 +328,7 @@ pub struct AppState {
     pub auth_dialog: AuthDialogState,
     pub danger_dialog: DangerGuardDialogState,
     pub plugin_runtime: PluginRuntime,
+    pub auto_expect_notice: Option<AutoExpectNotice>,
     pub transport_state: TransportSessionState,
     pub last_transport_error: Option<String>,
     pub host_transport_states: BTreeMap<HostId, TransportSessionState>,
@@ -326,6 +348,10 @@ pub struct AppState {
     vault_dirty_since: Option<f64>,
     vard_ssh_config_dirty_since: Option<f64>,
     strict_danger_guard_hosts: HashSet<HostId>,
+    highlight_caches: BTreeMap<PaneId, PaneHighlightCache>,
+    auto_expect_hosts: HashSet<HostId>,
+    bastion_interaction_panes: HashSet<PaneId>,
+    synced_output_line_enabled: BTreeMap<PaneId, bool>,
 }
 
 impl AppState {
@@ -359,7 +385,8 @@ impl AppState {
             auth_dialog: AuthDialogState::default(),
             danger_dialog: DangerGuardDialogState::default(),
             plugin_runtime: PluginRuntime::new(PluginRuntimeConfig::default())
-                .expect("bundled default Danger Guard plugin must always load"),
+                .expect("bundled default Psychoscript plugins must always load"),
+            auto_expect_notice: None,
             transport_state: TransportSessionState::Disconnected,
             last_transport_error: None,
             host_transport_states: BTreeMap::new(),
@@ -390,6 +417,10 @@ impl AppState {
             vault_dirty_since: None,
             vard_ssh_config_dirty_since: None,
             strict_danger_guard_hosts: HashSet::new(),
+            highlight_caches: BTreeMap::new(),
+            auto_expect_hosts: HashSet::new(),
+            bastion_interaction_panes: HashSet::new(),
+            synced_output_line_enabled: BTreeMap::new(),
         }
     }
 
@@ -410,6 +441,39 @@ impl AppState {
 
     pub fn is_host_strict_danger_guard(&self, host_id: HostId) -> bool {
         self.strict_danger_guard_hosts.contains(&host_id)
+    }
+
+    /// Explicitly binds or unbinds `auto-expect` rules on a **Host**.
+    pub fn set_host_auto_expect(&mut self, host_id: HostId, enabled: bool) {
+        if enabled {
+            self.auto_expect_hosts.insert(host_id);
+        } else {
+            self.auto_expect_hosts.remove(&host_id);
+        }
+    }
+
+    pub fn is_host_auto_expect(&self, host_id: HostId) -> bool {
+        self.auto_expect_hosts.contains(&host_id)
+    }
+
+    /// Marks or clears a **Pane**'s interactive bastion/authentication stage for `auto-expect`.
+    pub fn set_pane_bastion_interaction(&mut self, pane_id: PaneId, active: bool) {
+        if active {
+            self.bastion_interaction_panes.insert(pane_id);
+        } else {
+            self.bastion_interaction_panes.remove(&pane_id);
+        }
+    }
+
+    pub fn is_pane_bastion_interaction(&self, pane_id: PaneId) -> bool {
+        self.bastion_interaction_panes.contains(&pane_id)
+    }
+
+    /// Observable dirty-row `log-highlighter` cache statistics for one **Pane**.
+    pub fn highlight_cache_stats(&self, pane_id: PaneId) -> Option<HighlightCacheStats> {
+        self.highlight_caches
+            .get(&pane_id)
+            .map(PaneHighlightCache::stats)
     }
 
     pub fn active_tab_id(&self) -> TabId {
@@ -624,6 +688,7 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
     changed |= state.metrics_bar.sync_target(host);
     changed |= state.port_forward.derive(host);
     changed |= state.snippets.derive(host);
+    changed |= derive_pane_log_highlights(state);
 
     changed
 }
@@ -635,6 +700,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
 
     // Apply any metrics target derived purely in Phase 2 (`Derive`) via side-effecting React sync.
     changed |= reconcile_metrics_collection(state, host);
+    changed |= reconcile_auto_expect_output_streaming(state, host);
 
     // First drain any commands produced during Phase 1 (`Ingest`), e.g. title/CWD/bell updates.
     changed |= drain_commands(state, host, frame);
@@ -1163,7 +1229,76 @@ fn sync_post_command_dependents(state: &mut AppState, host: &mut dyn TickHost, d
     changed |= sync_sftp_target_from_focused_pane(state, host);
     changed |= state.metrics_bar.sync_target(host);
     changed |= reconcile_metrics_collection(state, host);
+    changed |= reconcile_auto_expect_output_streaming(state, host);
     changed
+}
+
+fn derive_pane_log_highlights(state: &mut AppState) -> bool {
+    let mut changed = false;
+    for (&pane_id, surface) in &mut state.terminals {
+        if !surface.visible() || surface.snapshot().grid.rows.is_empty() {
+            continue;
+        }
+        let cache = state.highlight_caches.entry(pane_id).or_default();
+        if cache.update_for_surface(
+            &mut state.plugin_runtime,
+            surface.snapshot(),
+            surface.snapshot_revision(),
+        ) {
+            surface.set_row_highlights(cache.rows_cloned());
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn resolve_auto_expect_stage(
+    state: &AppState,
+    host: &dyn TickHost,
+    pane_id: PaneId,
+) -> AutoExpectStage {
+    let Some(summary) = host.pane_summary(pane_id) else {
+        return AutoExpectStage::Inactive;
+    };
+    if state.is_pane_bastion_interaction(pane_id)
+        || host.is_pane_bastion_interaction(pane_id)
+        || matches!(
+            state.host_transport_states.get(&summary.host_id).copied(),
+            Some(TransportSessionState::Connecting | TransportSessionState::Reconnecting { .. })
+        )
+    {
+        return AutoExpectStage::BastionInteraction;
+    }
+    if state.is_host_auto_expect(summary.host_id) || host.is_host_auto_expect(summary.host_id) {
+        return AutoExpectStage::BoundHost;
+    }
+    AutoExpectStage::Inactive
+}
+
+fn reconcile_auto_expect_output_streaming(state: &mut AppState, host: &mut dyn TickHost) -> bool {
+    let pane_ids: Vec<PaneId> = state.terminals.keys().copied().collect();
+    let mut changed = false;
+    for pane_id in pane_ids {
+        let desired = resolve_auto_expect_stage(state, host, pane_id) != AutoExpectStage::Inactive;
+        let current = state
+            .synced_output_line_enabled
+            .get(&pane_id)
+            .copied()
+            .unwrap_or(false);
+        if current != desired {
+            state.synced_output_line_enabled.insert(pane_id, desired);
+            let _ = host.send_vt_control(pane_id, VtControl::SetOutputLineEnabled(desired));
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn cleanup_closed_pane_plugin_state(state: &mut AppState, pane_id: PaneId) {
+    state.highlight_caches.remove(&pane_id);
+    state.bastion_interaction_panes.remove(&pane_id);
+    state.synced_output_line_enabled.remove(&pane_id);
+    state.plugin_runtime.clear_auto_expect_pane(pane_id);
 }
 
 fn sync_focus_flags(state: &mut AppState, focused: Option<PaneId>) {
@@ -1469,6 +1604,7 @@ fn route_command(
             };
             for closed_pid in &out.closed_pane_ids {
                 state.terminals.remove(closed_pid);
+                cleanup_closed_pane_plugin_state(state, *closed_pid);
                 state
                     .pending_pty_outbound
                     .retain(|(queued_pane, _)| queued_pane != closed_pid);
@@ -1563,6 +1699,7 @@ fn route_command(
                 return false;
             };
             state.terminals.remove(&pane_id);
+            cleanup_closed_pane_plugin_state(state, pane_id);
             state
                 .pending_pty_outbound
                 .retain(|(queued_pane, _)| *queued_pane != pane_id);
@@ -1853,7 +1990,103 @@ fn route_command(
             state.set_host_strict_danger_guard(host_id, enabled);
             true
         }
+        AppCommand::SetHostAutoExpect { host_id, enabled } => {
+            state.set_host_auto_expect(host_id, enabled);
+            let _ = reconcile_auto_expect_output_streaming(state, host);
+            true
+        }
+        AppCommand::SetPaneBastionInteraction { pane_id, active } => {
+            state.set_pane_bastion_interaction(pane_id, active);
+            let _ = reconcile_auto_expect_output_streaming(state, host);
+            true
+        }
+        AppCommand::ProcessPaneOutputLine { pane_id, line } => {
+            process_pane_output_line_auto_expect(state, host, pane_id, line, now_secs)
+        }
+        AppCommand::DismissAutoExpectNotice => state.auto_expect_notice.take().is_some(),
         AppCommand::ToggleSnippetsPanel => state.snippets.toggle_panel(),
+    }
+}
+
+fn process_pane_output_line_auto_expect(
+    state: &mut AppState,
+    host: &mut dyn TickHost,
+    pane_id: PaneId,
+    line: String,
+    now_secs: f64,
+) -> bool {
+    let stage = resolve_auto_expect_stage(state, host, pane_id);
+    if stage == AutoExpectStage::Inactive {
+        return false;
+    }
+    let Some(summary) = host.pane_summary(pane_id) else {
+        return false;
+    };
+    let ctx = AutoExpectContext {
+        pane_id,
+        host_id: summary.host_id,
+        host_label: summary.host_label,
+        environment: summary.environment,
+        stage,
+        line,
+        totp_code: None,
+    };
+    let Ok(decision) = state.plugin_runtime.evaluate_auto_expect(&ctx, now_secs) else {
+        return false;
+    };
+    match decision {
+        AutoExpectDecision::NoMatch => false,
+        AutoExpectDecision::Send {
+            rule_id,
+            response,
+            summary: trigger_summary,
+        } => {
+            state.auto_expect_notice = Some(AutoExpectNotice {
+                pane_id,
+                rule_id: rule_id.clone(),
+                summary: trigger_summary.clone(),
+                rate_limited: false,
+                triggered_at_secs: now_secs,
+            });
+            TerminalHost::emit_event(
+                host,
+                AppEvent::AutoExpectTriggered {
+                    pane_id,
+                    rule_id,
+                    summary: trigger_summary,
+                },
+            );
+            // Red Line #6 / ADR-0004: EVERY auto-expect reply MUST flow through Danger Guard!
+            dispatch_command_batch(
+                state,
+                host,
+                vec![pane_id],
+                Bytes::from(response),
+                CommandBatchSource::AutoExpect,
+            )
+        }
+        AutoExpectDecision::RateLimited {
+            rule_id,
+            summary: trigger_summary,
+            reason,
+        } => {
+            state.auto_expect_notice = Some(AutoExpectNotice {
+                pane_id,
+                rule_id: rule_id.clone(),
+                summary: format!("{trigger_summary} — {reason}"),
+                rate_limited: true,
+                triggered_at_secs: now_secs,
+            });
+            TerminalHost::emit_event(
+                host,
+                AppEvent::AutoExpectRateLimited {
+                    pane_id,
+                    rule_id,
+                    reason,
+                },
+            );
+            true
+        }
     }
 }
 
@@ -2050,7 +2283,8 @@ fn dispatch_command_batch(
                 .unwrap_or_default(),
             CommandBatchSource::TerminalPaste
             | CommandBatchSource::SnippetSingle
-            | CommandBatchSource::SnippetBroadcast => payload_text.clone().unwrap_or_default(),
+            | CommandBatchSource::SnippetBroadcast
+            | CommandBatchSource::AutoExpect => payload_text.clone().unwrap_or_default(),
         };
         let strict_prod_mode = state.is_host_strict_danger_guard(summary.host_id)
             || host.is_pane_strict_danger_guard(pane_id);

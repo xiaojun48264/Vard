@@ -41,6 +41,8 @@ pub enum CommandBatchSource {
     TerminalPaste,
     /// Enter submission from a terminal **Pane**.
     TerminalEnter,
+    /// Controlled `auto-expect` automated response (always inspected by **Danger Guard**).
+    AutoExpect,
 }
 
 /// Narrow non-generic host interface for `feature-snippets` (`ADR-0003`, Red Line #2).

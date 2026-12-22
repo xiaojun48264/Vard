@@ -1,7 +1,7 @@
 //! GPU rendering helpers for `feature-terminal-surface` (TrueColor, grid-aligned CJK wide chars,
 //! selection highlight, inline IME composition preedit, and `rune_kit::HoverCard` link overlays).
 
-use app_kernel::PaneId;
+use app_kernel::{PaneId, RowHighlightSpan};
 use app_kit::EnvironmentTokens;
 use rune::{
     Color, El, ImePurpose, LineCap, Shape, Span, TextStyle, TxHandler, canvas, col, el, rich, row,
@@ -40,11 +40,13 @@ pub struct RowRenderStyle {
     pub accent_color: Color,
 }
 
-/// Optional row-level overlay metadata (selection column range & hovered link column range).
+/// Optional row-level overlay metadata (selection column range, hovered link column range,
+/// and cached `log-highlighter` column spans).
 #[derive(Clone, Copy, Debug, Default)]
-pub struct RowOverlays {
+pub struct RowOverlays<'a> {
     pub selection_cols: Option<(usize, usize)>,
     pub hovered_link_cols: Option<(usize, usize)>,
+    pub highlight_spans: &'a [RowHighlightSpan],
 }
 
 /// Pre-erased `TxHandler` callbacks wired by Tier 4 for `HoverCard` quick actions (ADR-0003).
@@ -62,7 +64,7 @@ pub fn render_terminal_row(
     row_idx: usize,
     vrow: &ViewportRow,
     style: &RowRenderStyle,
-    overlays: RowOverlays,
+    overlays: RowOverlays<'_>,
 ) -> El {
     let pid = pane_id.0;
     let cell_w = style.cell_w;
@@ -135,6 +137,31 @@ pub fn render_terminal_row(
         );
     }
 
+    // 1b. Cached `log-highlighter` column-bounded highlight overlays (clamped to row width).
+    let row_cols = vrow.cells.len();
+    for (idx, hl) in overlays.highlight_spans.iter().enumerate() {
+        let start_col = usize::from(hl.start_col).min(row_cols);
+        let end_col = usize::from(hl.end_col).min(row_cols);
+        if end_col <= start_col {
+            continue;
+        }
+        let fill_color = if let Some(bg_rgb) = hl.bg {
+            rgb_to_color(bg_rgb).alpha(0.36)
+        } else if let Some(fg_rgb) = hl.fg {
+            rgb_to_color(fg_rgb).alpha(0.14)
+        } else {
+            accent_color.alpha(0.14)
+        };
+        row_el = row_el.child(
+            el().key(format!("p{pid}-vt-hl-{row_idx}-{idx}"))
+                .absolute(start_col as f32 * cell_w, 0.0)
+                .size((end_col - start_col) as f32 * cell_w, cell_h)
+                .radius(2.0)
+                .fill(fill_color)
+                .inert(),
+        );
+    }
+
     // 2. Selection highlight bar.
     if let Some((sel_start, sel_end)) = overlays.selection_cols
         && sel_end >= sel_start
@@ -201,12 +228,20 @@ pub fn render_terminal_row(
             continue;
         }
 
-        let fg = resolve_cell_fg(
+        let hl_override = overlays
+            .highlight_spans
+            .iter()
+            .find(|hl| col_idx >= usize::from(hl.start_col) && col_idx < usize::from(hl.end_col));
+        let base_fg = resolve_cell_fg(
             cell.style.fg,
             cell.style.faint,
             has_grid_palette,
             fallback_fg,
         );
+        let fg = hl_override
+            .and_then(|hl| hl.fg.map(rgb_to_color))
+            .unwrap_or(base_fg);
+        let is_bold = cell.style.bold || hl_override.is_some_and(|hl| hl.bold);
 
         if cell.width == CellWidth::Wide {
             flush_narrow_segment(
@@ -218,7 +253,7 @@ pub fn render_terminal_row(
             );
             if !cell.text.is_empty() && !cell.style.invisible {
                 let mut span = Span::new(0, cell.text.len()).color(fg);
-                if cell.style.bold {
+                if is_bold {
                     span = span.bold();
                 }
                 if cell.style.italic {
@@ -251,7 +286,7 @@ pub fn render_terminal_row(
         let end = seg_text.len();
 
         let mut span = Span::new(start, end).color(fg);
-        if cell.style.bold {
+        if is_bold {
             span = span.bold();
         }
         if cell.style.italic {

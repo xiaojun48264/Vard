@@ -23,6 +23,138 @@ const IDLE_POLL_INTERVAL: Duration = Duration::from_millis(4);
 const VT_CTRL_CHANNEL_CAPACITY: usize = 256;
 /// Bounded capacity for VT Worker -> UI semantic events to prevent OOM under remote BEL/OSC floods.
 const VT_EVENTS_CHANNEL_CAPACITY: usize = 256;
+/// Maximum byte length buffered for a single `VtEffectEvent::OutputLine` emission.
+const MAX_OUTPUT_LINE_BYTES: usize = 2048;
+/// Maximum `VtEffectEvent::OutputLine` messages emitted per worker drain iteration.
+const MAX_OUTPUT_LINES_PER_BATCH: usize = 64;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum AnsiStripState {
+    #[default]
+    Ground,
+    Esc,
+    Csi,
+    Osc,
+    OscEsc,
+    StringTerm,
+    StringTermEsc,
+}
+
+/// Lightweight, bounded ANSI-stripping line extractor active ONLY when `SetOutputLineEnabled(true)`.
+#[derive(Debug, Default)]
+struct OutputLineExtractor {
+    enabled: bool,
+    ansi: AnsiStripState,
+    buf: Vec<u8>,
+    cr_pending: bool,
+}
+
+impl OutputLineExtractor {
+    fn set_enabled(&mut self, enabled: bool) {
+        if self.enabled != enabled {
+            self.enabled = enabled;
+            self.ansi = AnsiStripState::Ground;
+            self.buf.clear();
+            self.cr_pending = false;
+        }
+    }
+
+    fn feed(&mut self, chunk: &[u8], out: &mut Vec<String>) {
+        if !self.enabled {
+            return;
+        }
+        for &b in chunk {
+            match self.ansi {
+                AnsiStripState::Ground => match b {
+                    0x1b => self.ansi = AnsiStripState::Esc,
+                    b'\r' => {
+                        self.cr_pending = true;
+                    }
+                    b'\n' => {
+                        self.cr_pending = false;
+                        self.flush_line(out);
+                    }
+                    0x08 => {
+                        self.cr_pending = false;
+                        self.buf.pop();
+                    }
+                    b'\t' => {
+                        if self.cr_pending {
+                            self.buf.clear();
+                            self.cr_pending = false;
+                        }
+                        if self.buf.len() < MAX_OUTPUT_LINE_BYTES {
+                            self.buf.push(b' ');
+                        }
+                    }
+                    0x00..=0x1f | 0x7f => {}
+                    byte => {
+                        if self.cr_pending {
+                            self.buf.clear();
+                            self.cr_pending = false;
+                        }
+                        if self.buf.len() < MAX_OUTPUT_LINE_BYTES {
+                            self.buf.push(byte);
+                        }
+                    }
+                },
+                AnsiStripState::Esc => match b {
+                    b'[' => self.ansi = AnsiStripState::Csi,
+                    b']' => self.ansi = AnsiStripState::Osc,
+                    b'P' | b'X' | b'^' | b'_' => self.ansi = AnsiStripState::StringTerm,
+                    // Charset designation / two-byte intermediate sequences: keep simple and return.
+                    b'(' | b')' | b'*' | b'+' | b'#' => self.ansi = AnsiStripState::Csi,
+                    _ => self.ansi = AnsiStripState::Ground,
+                },
+                AnsiStripState::Csi => {
+                    if (0x40..=0x7e).contains(&b) {
+                        self.ansi = AnsiStripState::Ground;
+                    }
+                }
+                AnsiStripState::Osc => match b {
+                    0x07 => self.ansi = AnsiStripState::Ground,
+                    0x1b => self.ansi = AnsiStripState::OscEsc,
+                    _ => {}
+                },
+                AnsiStripState::OscEsc => {
+                    self.ansi = AnsiStripState::Ground;
+                }
+                AnsiStripState::StringTerm => {
+                    if b == 0x1b {
+                        self.ansi = AnsiStripState::StringTermEsc;
+                    }
+                }
+                AnsiStripState::StringTermEsc => {
+                    self.ansi = if b == b'\\' {
+                        AnsiStripState::Ground
+                    } else {
+                        AnsiStripState::StringTerm
+                    };
+                }
+            }
+        }
+    }
+
+    fn flush_line(&mut self, out: &mut Vec<String>) {
+        if !self.enabled || self.buf.is_empty() {
+            self.buf.clear();
+            return;
+        }
+        let raw = String::from_utf8_lossy(&self.buf);
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() && out.len() < MAX_OUTPUT_LINES_PER_BATCH {
+            out.push(trimmed.to_owned());
+        }
+        self.buf.clear();
+    }
+
+    fn flush_trailing_prompt(&mut self, out: &mut Vec<String>) {
+        if self.enabled && self.ansi == AnsiStripState::Ground && !self.buf.is_empty() {
+            self.cr_pending = false;
+            self.flush_line(out);
+        }
+    }
+}
 
 struct ThreadUnparker(Thread);
 
@@ -195,6 +327,7 @@ where
     let mut terminal =
         GhosttyTerminal::new(&config).expect("libghostty-vt failed to initialize GhosttyTerminal");
 
+    let tx_vt_events_loop = endpoints.tx_vt_events.clone();
     let mut cb_state = Box::new(CallbackState {
         tx_pty_input: endpoints.tx_pty_input,
         tx_vt_events: endpoints.tx_vt_events,
@@ -216,6 +349,8 @@ where
     let mut force_full_snapshot = false;
     let mut pty_closed = false;
     let mut ctrl_closed = false;
+    let mut output_extractor = OutputLineExtractor::default();
+    let mut extracted_lines = Vec::new();
 
     loop {
         let mut did_work = false;
@@ -267,6 +402,9 @@ where
                                 visual_change = true;
                             }
                         }
+                        VtControl::SetOutputLineEnabled(enabled) => {
+                            output_extractor.set_enabled(enabled);
+                        }
                     }
                 }
                 Err(TryRecvError::Empty) => break,
@@ -278,6 +416,7 @@ where
         }
 
         // 2. Drain bounded PTY output chunks (backpressure applies naturally when we're busy).
+        extracted_lines.clear();
         if !pty_closed {
             let mut cx = Context::from_waker(&waker);
             let mut drained_chunks = 0usize;
@@ -287,6 +426,7 @@ where
                         did_work = true;
                         visual_change = true;
                         drained_chunks += 1;
+                        output_extractor.feed(&chunk, &mut extracted_lines);
                         terminal.vt_write(&chunk);
                     }
                     Poll::Ready(None) => {
@@ -296,6 +436,22 @@ where
                     Poll::Pending => break,
                 }
             }
+            if drained_chunks > 0 {
+                output_extractor.flush_trailing_prompt(&mut extracted_lines);
+            }
+        }
+
+        let mut emitted_output_line = false;
+        for line in extracted_lines.drain(..) {
+            if tx_vt_events_loop
+                .try_send(VtEffectEvent::OutputLine(line))
+                .is_ok()
+            {
+                emitted_output_line = true;
+            }
+        }
+        if emitted_output_line && !visible {
+            wake();
         }
 
         // 3. Publish `RenderSnapshot` only when visible (ADR-0001 / zero hidden-tab overhead).

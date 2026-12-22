@@ -19,7 +19,7 @@ use std::path::PathBuf;
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
-use vt_core::{GridPos, PtySignal, RenderSnapshot, VtEffectEvent};
+use vt_core::{GridPos, PtySignal, RenderSnapshot, Rgb, VtEffectEvent};
 
 pub mod sftp;
 pub use sftp::{
@@ -98,6 +98,24 @@ pub struct PaneSummary {
 pub struct WorkspaceSummary {
     pub active_tab_id: TabId,
     pub focused_pane_id: Option<PaneId>,
+}
+
+/// Column-bounded log highlight overlay span delivered from `log-highlighter` (`Derive`) to
+/// `feature-terminal-surface` for GPU overlay rendering (`ADR-0003` zero horizontal deps).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowHighlightSpan {
+    /// Inclusive 0-indexed viewport column start.
+    pub start_col: u16,
+    /// Exclusive 0-indexed viewport column end (`end_col > start_col`).
+    pub end_col: u16,
+    /// Optional foreground RGB highlight color.
+    pub fg: Option<Rgb>,
+    /// Optional background RGB highlight tint.
+    pub bg: Option<Rgb>,
+    /// Whether to apply bold emphasis to the highlighted span.
+    pub bold: bool,
+    /// Semantic rule category (e.g. `"error"`, `"warn"`, `"info"`, `"ipv4"`, `"http_status"`, `"exception"`).
+    pub kind: String,
 }
 
 /// Outcome of a non-blocking `try_send` toward a Pane's PTY outbound channel.
@@ -320,6 +338,26 @@ pub enum AppCommand {
         host_id: HostId,
         enabled: bool,
     },
+    /// Explicitly enables or disables `auto-expect` prompt automation for a **Host**
+    /// (defaults to `false`; normal logged-in shells stay inactive unless bound).
+    SetHostAutoExpect {
+        host_id: HostId,
+        enabled: bool,
+    },
+    /// Marks or clears a **Pane**'s interactive bastion/authentication stage for controlled
+    /// `auto-expect` activation.
+    SetPaneBastionInteraction {
+        pane_id: PaneId,
+        active: bool,
+    },
+    /// Delivers a gated `VtEffectEvent::OutputLine` from Phase 1 (`Ingest`) into Phase 3 (`React`)
+    /// for controlled `auto-expect` evaluation.
+    ProcessPaneOutputLine {
+        pane_id: PaneId,
+        line: String,
+    },
+    /// Dismisses the active `auto-expect` visual trigger banner/toast in the UI.
+    DismissAutoExpectNotice,
     ToggleSnippetsPanel,
 }
 
@@ -536,6 +574,16 @@ pub enum AppEvent {
         targets: Vec<PaneId>,
         rule_id: String,
         source: CommandBatchSource,
+    },
+    AutoExpectTriggered {
+        pane_id: PaneId,
+        rule_id: String,
+        summary: String,
+    },
+    AutoExpectRateLimited {
+        pane_id: PaneId,
+        rule_id: String,
+        reason: String,
     },
     SnippetSaved {
         snippet_id: SnippetId,
