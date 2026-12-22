@@ -60,12 +60,9 @@ fn parse_quick_connect_item_id(id: &str) -> Option<HostId> {
     id.strip_prefix("qc-host-")?.parse::<u64>().ok().map(HostId)
 }
 
-fn env_badge_style(env: Environment) -> (&'static str, Color, Color) {
-    match env {
-        Environment::Prod => ("PROD", Color::srgb(0x7F1D1D), Color::srgb(0xFECACA)),
-        Environment::Staging => ("STG", Color::srgb(0x5C3D0A), Color::srgb(0xFDE68A)),
-        Environment::Dev => ("DEV", Color::srgb(0x1E3A5F), Color::srgb(0x93C5FD)),
-    }
+fn env_badge_style(env: Environment, dark: bool) -> (&'static str, Color, Color) {
+    let badge = EnvironmentTokens::badge_for(env, dark);
+    (badge.label, badge.bg, badge.fg)
 }
 
 fn source_badge_style(source: HostSource) -> (&'static str, Color, Color) {
@@ -226,6 +223,7 @@ pub fn build_host_sidebar<S: 'static>(
     let read_for_build = Rc::clone(&read_state);
     let dispatch_for_row = Rc::clone(&dispatch);
     let kit_for_row = kit.clone();
+    let dark_mode = tokens.dark;
 
     let mut sidebar = Sidebar::new()
         .label("Host Explorer")
@@ -248,7 +246,7 @@ pub fn build_host_sidebar<S: 'static>(
                 let Some(item) = read_for_build(s).tree_rows().get(idx) else {
                     return el().h(SIDEBAR_ROW_HEIGHT);
                 };
-                build_tree_row_el(item, &kit_for_row, &dispatch_for_row)
+                build_tree_row_el(item, &kit_for_row, dark_mode, &dispatch_for_row)
             },
         );
 
@@ -284,6 +282,7 @@ pub fn build_host_sidebar<S: 'static>(
 fn build_tree_row_el<S: 'static>(
     item: &ExplorerTreeRow,
     kit: &rune_kit::Kit,
+    dark: bool,
     dispatch: &Rc<impl Fn(&mut S, HostExplorerAction, &mut Tx) + 'static>,
 ) -> El {
     let key = host_tree_row_key(item);
@@ -353,7 +352,7 @@ fn build_tree_row_el<S: 'static>(
             let host_id = host.host_id;
             let dispatch_open = Rc::clone(dispatch);
             let dispatch_edit = Rc::clone(dispatch);
-            let (env_label, env_bg, env_fg) = env_badge_style(host.environment);
+            let (env_label, env_bg, env_fg) = env_badge_style(host.environment, dark);
             let (src_label, src_bg, src_fg) = source_badge_style(host.source);
 
             let edit_btn = el()
@@ -536,7 +535,7 @@ pub fn build_quick_connect_overlay<S: 'static>(
         .quick_connect_matches()
         .iter()
         .map(|m| {
-            let (env_label, env_bg, env_fg) = env_badge_style(m.host.environment);
+            let (env_label, env_bg, env_fg) = env_badge_style(m.host.environment, tokens.dark);
             let (src_label, src_bg, src_fg) = source_badge_style(m.host.source);
             let mut trailing = row()
                 .gap(4.0)
@@ -726,7 +725,7 @@ pub fn build_host_editor_overlay<S: 'static>(
     let env_btn = |env: Environment, label: &'static str| {
         let active = editor.environment == env;
         let d = Rc::clone(&dispatch);
-        let (_, bg, fg) = env_badge_style(env);
+        let (_, bg, fg) = env_badge_style(env, tokens.dark);
         el().key(format!("host-editor-env-{label}"))
             .role("button")
             .label(label)

@@ -429,6 +429,20 @@ impl DesktopHost {
         self.panes.get(&pane_id).map(|p| &p.summary)
     }
 
+    /// Overrides a **Pane**'s displayed **Host** label and **Environment** (used by headless UI
+    /// regression tests verifying mixed-environment split layouts deterministically).
+    pub fn set_pane_host_profile_for_test(
+        &mut self,
+        pane_id: PaneId,
+        host_label: impl Into<String>,
+        environment: Environment,
+    ) {
+        if let Some(pane) = self.panes.get_mut(&pane_id) {
+            pane.summary.host_label = host_label.into();
+            pane.summary.environment = environment;
+        }
+    }
+
     /// Resolves a human-readable host label for `host_id` (used by `AuthDialog` so challenges from
     /// background Panes or intermediate `ProxyJump` bastion hops display the true target host).
     pub fn resolve_host_label(&self, host_id: HostId) -> String {

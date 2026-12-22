@@ -48,6 +48,9 @@ use crate::vault_runtime::VaultBootstrapConfig;
 const INITIAL_PANE_ID: PaneId = PaneId(1);
 const WINDOW_SIZE: (f32, f32) = (960.0, 620.0);
 pub const STATUS_BANNER_KEY: &str = "pane-status-banner";
+pub const ENV_WARNING_BAR_KEY: &str = "vard-env-warning-bar";
+pub const ENV_WARNING_STRIPE_KEY: &str = "vard-env-warning-stripe";
+pub const ENV_STATUS_CUE_KEY: &str = "vard-env-status-cue";
 pub const TAB_STRIP_KEY: &str = "vard-tab-strip";
 pub const WORKSPACE_BAR_KEY: &str = "vard-workspace-bar";
 pub const NEW_TAB_BUTTON_KEY: &str = "vard-new-tab-btn";
@@ -189,9 +192,14 @@ impl DesktopApp {
     }
 
     fn dispatch_input(&mut self, input: TickInput, tx: &mut Tx) -> bool {
+        let prev_env = self.app_state.active_tokens.environment;
+        let prev_dark = self.app_state.active_tokens.dark;
         self.app_state.push_input(input);
         let changed = self.step_tick(self.last_now, self.last_dark);
-        if self.app_state.needs_derive() {
+        if self.app_state.needs_derive()
+            || self.app_state.active_tokens.environment != prev_env
+            || self.app_state.active_tokens.dark != prev_dark
+        {
             tx.instant();
         }
         self.flush_platform_effects(tx);
@@ -266,6 +274,12 @@ impl DesktopApp {
     pub fn step_tick_for_test(&mut self, now_secs: f64) -> bool {
         self.step_tick(now_secs, self.last_dark)
     }
+
+    /// Drives one 4-phase tick with an explicit dark/light appearance mode (used by headless UI
+    /// theme regression tests).
+    pub fn step_tick_with_dark_for_test(&mut self, now_secs: f64, dark: bool) -> bool {
+        self.step_tick(now_secs, dark)
+    }
 }
 
 impl Default for DesktopApp {
@@ -279,7 +293,14 @@ fn setup(app: &mut DesktopApp, waker: Waker) {
 }
 
 fn poll(app: &mut DesktopApp, now: f64, tx: &mut Tx) -> bool {
+    let prev_env = app.app_state.active_tokens.environment;
+    let prev_dark = app.app_state.active_tokens.dark;
     let changed = app.step_tick(now, app.last_dark);
+    if app.app_state.active_tokens.environment != prev_env
+        || app.app_state.active_tokens.dark != prev_dark
+    {
+        tx.instant();
+    }
     app.flush_platform_effects(tx);
     changed
 }
@@ -572,9 +593,25 @@ fn build_workspace_tab_bar(
                 .color(tokens.terminal_fg),
         );
 
+    let env_status_cue = el()
+        .key(ENV_STATUS_CUE_KEY)
+        .role("status")
+        .label(format!("Focused environment: {}", tokens.status_prompt))
+        .px(7.0)
+        .py(3.5)
+        .radius(5.0)
+        .fill(tokens.badge_bg)
+        .border(1.0, tokens.focused_pane_border)
+        .child(
+            text(tokens.status_prompt)
+                .font(TextStyle::new(10.0, 700.0).mono())
+                .color(tokens.badge_fg),
+        );
+
     let mut actions = row()
         .gap(6.0)
         .items_center()
+        .child(env_status_cue)
         .child(split_h_btn)
         .child(split_v_btn)
         .child(sftp_toggle_btn)
@@ -841,8 +878,13 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         .px(8.0)
         .py(8.0)
         .gap(6.0)
-        .fill(tokens.surface_bg)
-        .child(tab_bar);
+        .fill(tokens.surface_bg);
+
+    if let Some(env_warning_bar) = build_environment_warning_bar(app, tokens) {
+        base = base.child(env_warning_bar);
+    }
+
+    base = base.child(tab_bar);
 
     if let Some(banner) = build_status_banner(&app.app_state, tokens) {
         base = base.child(banner);
@@ -986,6 +1028,69 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     // Attach paste handler to the outermost root so clipboard paste works even while non-modal
     // overlays (such as `HoverCard` or `TabStrip` drag ghosts) are open.
     root.on_paste_handler(paste_handler)
+}
+
+fn build_environment_warning_bar(
+    app: &DesktopApp,
+    tokens: &app_kit::EnvironmentTokens,
+) -> Option<El> {
+    let theme_override = tokens.theme_override();
+    let stripe_color = theme_override.warning_stripe_color?;
+    let focused_host = app.host.summary().host_label.as_str();
+
+    let mut bar = col()
+        .key(ENV_WARNING_BAR_KEY)
+        .role("status")
+        .label(format!(
+            "{} environment warning for {focused_host}",
+            tokens.badge_label
+        ))
+        .w_full()
+        .radius(6.0)
+        .fill(theme_override.status_banner_bg)
+        .border(1.0, theme_override.status_banner_border)
+        .clip_soft(6.0)
+        .child(
+            el().key(ENV_WARNING_STRIPE_KEY)
+                .w_full()
+                .h(theme_override.warning_stripe_height)
+                .fill(stripe_color),
+        );
+
+    if let Some(banner_text) = theme_override.status_banner_text {
+        let badge = el()
+            .key("vard-env-warning-badge")
+            .px(6.0)
+            .py(1.5)
+            .radius(4.0)
+            .fill(tokens.badge_bg)
+            .border(1.0, tokens.focused_pane_border)
+            .child(
+                text(tokens.badge_label)
+                    .font(TextStyle::new(10.0, 700.0).mono())
+                    .color(tokens.badge_fg),
+            );
+
+        let message = text(format!("{banner_text} · Host: {focused_host}"))
+            .key("vard-env-warning-text")
+            .font(TextStyle::new(11.0, 700.0).mono().lh(15.0))
+            .color(theme_override.status_banner_fg)
+            .truncate()
+            .shrink();
+
+        bar = bar.child(
+            row()
+                .w_full()
+                .px(10.0)
+                .py(4.0)
+                .gap(8.0)
+                .items_center()
+                .child(badge)
+                .child(message),
+        );
+    }
+
+    Some(bar)
 }
 
 fn build_status_banner(state: &AppState, tokens: &app_kit::EnvironmentTokens) -> Option<El> {

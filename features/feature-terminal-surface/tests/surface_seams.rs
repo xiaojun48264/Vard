@@ -566,3 +566,130 @@ fn resize_emits_only_when_cols_or_rows_change_and_workspace_shortcuts_emit_comma
     assert_ne!(pane_viewport_key(PaneId(1)), pane_viewport_key(PaneId(2)));
     assert_ne!(pane_grid_key(PaneId(1)), pane_grid_key(PaneId(2)));
 }
+
+#[test]
+fn pane_header_always_renders_own_environment_badge_and_distinct_focused_border() {
+    use app_kernel::{Environment, HostId, PaneSummary, TabId};
+    use app_kit::EnvironmentTokens;
+    use feature_terminal_surface::pane_env_badge_key;
+
+    fn find_by_key<'a>(el: &'a rune::El, target: &str) -> Option<&'a rune::El> {
+        if el.key.as_deref() == Some(target) {
+            return Some(el);
+        }
+        for child in &el.children {
+            if let Some(found) = find_by_key(child, target) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn collect_text(el: &rune::El, out: &mut String) {
+        if let Some(spec) = &el.text {
+            out.push_str(&spec.content);
+        }
+        for child in &el.children {
+            collect_text(child, out);
+        }
+    }
+
+    let dev_pane = PaneId(1);
+    let prod_pane = PaneId(2);
+    let mut dev_surface = TerminalSurfaceState::with_initial_state(dev_pane, true, true);
+    let mut prod_surface = TerminalSurfaceState::with_initial_state(prod_pane, true, false);
+
+    let dev_summary = PaneSummary {
+        pane_id: dev_pane,
+        tab_id: TabId(1),
+        host_id: HostId(1),
+        host_label: "dev-app".to_owned(),
+        environment: Environment::Dev,
+        title: "bash".to_owned(),
+        cwd: Some("/srv/dev".to_owned()),
+        connected: true,
+    };
+    let prod_summary = PaneSummary {
+        pane_id: prod_pane,
+        tab_id: TabId(1),
+        host_id: HostId(2),
+        host_label: "prod-db".to_owned(),
+        environment: Environment::Prod,
+        title: "psql".to_owned(),
+        cwd: Some("/var/lib/postgresql".to_owned()),
+        connected: true,
+    };
+
+    // 1. Focus on `dev` Pane: `active_tokens` is Dev, yet `prod` Pane header MUST still show `PROD`!
+    let dev_tokens = EnvironmentTokens::for_environment(Environment::Dev, true);
+    let dev_frame = dev_surface.build_pane_frame(
+        &dev_summary,
+        &dev_tokens,
+        dev_surface.build_viewport(&dev_tokens),
+    );
+    let prod_frame = prod_surface.build_pane_frame(
+        &prod_summary,
+        &dev_tokens,
+        prod_surface.build_viewport(&dev_tokens),
+    );
+
+    let mut dev_badge_text = String::new();
+    collect_text(
+        find_by_key(&dev_frame, &pane_env_badge_key(dev_pane)).expect("dev badge"),
+        &mut dev_badge_text,
+    );
+    let mut prod_badge_text = String::new();
+    collect_text(
+        find_by_key(&prod_frame, &pane_env_badge_key(prod_pane)).expect("prod badge"),
+        &mut prod_badge_text,
+    );
+    assert_eq!(dev_badge_text, "DEV");
+    assert_eq!(
+        prod_badge_text, "PROD",
+        "unfocused prod Pane header must render its own PROD badge even when Dev is focused"
+    );
+
+    // 2. Focus switches to `prod` Pane: `active_tokens` is Prod, yet `dev` Pane header MUST still show `DEV`!
+    dev_surface.set_focused(false);
+    prod_surface.set_focused(true);
+    let prod_tokens = EnvironmentTokens::for_environment(Environment::Prod, true);
+    let dev_frame_2 = dev_surface.build_pane_frame(
+        &dev_summary,
+        &prod_tokens,
+        dev_surface.build_viewport(&prod_tokens),
+    );
+    let prod_frame_2 = prod_surface.build_pane_frame(
+        &prod_summary,
+        &prod_tokens,
+        prod_surface.build_viewport(&prod_tokens),
+    );
+
+    let mut dev_badge_text_2 = String::new();
+    collect_text(
+        find_by_key(&dev_frame_2, &pane_env_badge_key(dev_pane)).expect("dev badge"),
+        &mut dev_badge_text_2,
+    );
+    let mut prod_badge_text_2 = String::new();
+    collect_text(
+        find_by_key(&prod_frame_2, &pane_env_badge_key(prod_pane)).expect("prod badge"),
+        &mut prod_badge_text_2,
+    );
+    assert_eq!(
+        dev_badge_text_2, "DEV",
+        "unfocused dev Pane header must keep its own DEV badge when Prod is focused"
+    );
+    assert_eq!(prod_badge_text_2, "PROD");
+
+    // 3. Focused Prod pane frame must carry the thicker prod warning border while unfocused Dev pane stays subdued.
+    assert_eq!(
+        prod_frame_2.vis.border_width(),
+        prod_tokens.focused_pane_border_width
+    );
+    assert_eq!(prod_frame_2.vis.border(), prod_tokens.focused_pane_border);
+    assert_eq!(dev_frame_2.vis.border_width(), 1.0);
+    assert_ne!(
+        dev_frame_2.vis.border(),
+        prod_tokens.focused_pane_border,
+        "unfocused dev Pane must not inherit focused prod warning border"
+    );
+}
