@@ -71,6 +71,15 @@ pub struct VaultHostEntry {
     /// Whether OpenSSH-compatible non-sensitive fields are exported to `config.d/vard.conf`.
     #[serde(default = "default_true")]
     pub export_to_ssh_config: bool,
+    /// Per-**Host** strict screen-scraping mode on Alternate Screen (`ADR-0004`).
+    #[serde(default)]
+    pub strict_danger_guard: bool,
+    /// Whether controlled `auto-expect` rules are explicitly bound to this **Host**.
+    #[serde(default)]
+    pub auto_expect: bool,
+    /// Optional remote `tmux` session name to attach/reattach automatically after reconnect.
+    #[serde(default)]
+    pub auto_tmux_session: Option<String>,
 }
 
 impl Zeroize for VaultHostEntry {

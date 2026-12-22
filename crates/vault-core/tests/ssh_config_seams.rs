@@ -167,6 +167,9 @@ Host readonly-box
             totp_secret: Some(SecretString::new("TOTP1234")),
             forward_agent: None,
             export_to_ssh_config: true,
+            strict_danger_guard: false,
+            auto_expect: false,
+            auto_tmux_session: None,
         },
         // Pure Vault host.
         VaultHostEntry {
@@ -186,6 +189,9 @@ Host readonly-box
             totp_secret: None,
             forward_agent: Some(false),
             export_to_ssh_config: true,
+            strict_danger_guard: false,
+            auto_expect: false,
+            auto_tmux_session: None,
         },
     ];
 
@@ -252,6 +258,9 @@ fn managed_export_writes_only_config_d_vard_conf_without_secrets_and_never_touch
             totp_secret: Some(SecretString::new("DO_NOT_EXPORT_TOTP")),
             forward_agent: Some(false),
             export_to_ssh_config: true,
+            strict_danger_guard: false,
+            auto_expect: false,
+            auto_tmux_session: None,
         },
         VaultHostEntry {
             id: HostId(2),
@@ -270,6 +279,9 @@ fn managed_export_writes_only_config_d_vard_conf_without_secrets_and_never_touch
             totp_secret: None,
             forward_agent: None,
             export_to_ssh_config: false,
+            strict_danger_guard: false,
+            auto_expect: false,
+            auto_tmux_session: None,
         },
     ];
 
@@ -394,6 +406,9 @@ fn ssh_config_import_guards_include_cycles_and_export_blocks_directive_injection
         totp_secret: None,
         forward_agent: None,
         export_to_ssh_config: true,
+        strict_danger_guard: false,
+        auto_expect: false,
+        auto_tmux_session: None,
     }];
     let report = export_managed_ssh_config_atomic(&ssh_dir, &malicious).expect("export");
     assert_eq!(report.exported_count, 0);

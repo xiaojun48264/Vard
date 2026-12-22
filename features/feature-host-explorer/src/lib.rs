@@ -115,7 +115,7 @@ pub enum HostExplorerAction {
     SetEditorGroup(Option<GroupId>),
     ToggleEditorExportToSshConfig,
     SaveHostEditor,
-    SaveHostDraft(HostDraft),
+    SaveHostDraft(Box<HostDraft>),
     DeleteHost(HostId),
     CreateGroup {
         name: String,
@@ -453,7 +453,7 @@ impl HostExplorerState {
                     true
                 }
             },
-            HostExplorerAction::SaveHostDraft(draft) => self.save_host_draft(draft, host),
+            HostExplorerAction::SaveHostDraft(draft) => self.save_host_draft(*draft, host),
             HostExplorerAction::DeleteHost(host_id) => match host.delete_host(host_id) {
                 Ok(true) => {
                     host.mark_vault_dirty();

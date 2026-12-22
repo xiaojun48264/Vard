@@ -200,6 +200,9 @@ fn cmdk_connecting_same_host_twice_opens_two_workspace_panes_with_single_ssh_aut
             totp_secret: None,
             forward_agent: None,
             export_to_ssh_config: true,
+            strict_danger_guard: false,
+            auto_expect: false,
+            auto_tmux_session: None,
         });
         session.save().expect("save vault");
     }
@@ -389,7 +392,7 @@ fn cmdk_connecting_same_host_twice_opens_two_workspace_panes_with_single_ssh_aut
     // 3. Create a brand-new Host via HostExplorerAction -> debounced async persist saves encrypted
     //    Vault & `~/.ssh/config.d/vard.conf`, while NEVER touching original `~/.ssh/config`!
     state.push_input(TickInput::HostExplorer(HostExplorerAction::SaveHostDraft(
-        HostDraft {
+        Box::new(HostDraft {
             host_id: None,
             alias: "staging-web".to_owned(),
             label: Some("Staging Web".to_owned()),
@@ -403,7 +406,10 @@ fn cmdk_connecting_same_host_twice_opens_two_workspace_panes_with_single_ssh_aut
             identity_file: None,
             password: Some(RedactedString::new("top-secret-password")),
             export_to_ssh_config: true,
-        },
+            strict_danger_guard: false,
+            auto_expect: false,
+            auto_tmux_session: None,
+        }),
     )));
     now += 0.1;
     run_tick(&mut state, &mut host, &frame(now));
@@ -491,6 +497,9 @@ fn inline_proxyjump_hops_use_deterministic_endpoint_host_ids_and_upsert_rejects_
             identity_file: None,
             password: None,
             export_to_ssh_config: true,
+            strict_danger_guard: false,
+            auto_expect: false,
+            auto_tmux_session: None,
         })
         .expect("create app-via-a");
 
@@ -512,6 +521,9 @@ fn inline_proxyjump_hops_use_deterministic_endpoint_host_ids_and_upsert_rejects_
         identity_file: None,
         password: None,
         export_to_ssh_config: true,
+        strict_danger_guard: false,
+        auto_expect: false,
+        auto_tmux_session: None,
     })
     .expect("update jump hop");
 
@@ -546,6 +558,9 @@ fn inline_proxyjump_hops_use_deterministic_endpoint_host_ids_and_upsert_rejects_
             identity_file: None,
             password: None,
             export_to_ssh_config: true,
+            strict_danger_guard: false,
+            auto_expect: false,
+            auto_tmux_session: None,
         })
         .expect("create dup hop host");
     let launch_dup = host
@@ -572,6 +587,9 @@ fn inline_proxyjump_hops_use_deterministic_endpoint_host_ids_and_upsert_rejects_
             identity_file: None,
             password: None,
             export_to_ssh_config: true,
+            strict_danger_guard: false,
+            auto_expect: false,
+            auto_tmux_session: None,
         })
         .expect_err("renaming to an existing Vault alias must be rejected");
     assert!(dup_err.contains("already exists"));

@@ -749,3 +749,102 @@ fn headless_danger_guard_dialog_renders_within_bounds_highlights_prod_panes_and_
         "clicking Confirm & Execute must close the Danger Guard dialog"
     );
 }
+
+#[test]
+fn multiline_ime_commit_passes_through_danger_guard_and_blocks_high_risk_payload() {
+    let mut host = FakeDangerHost::single_pane(Environment::Prod);
+    let mut state = AppState::new(PaneId(1));
+
+    // Start an IME preedit and commit a multi-line dangerous command containing `\n`.
+    state.push_input(TickInput::ImePreedit {
+        text: "rm -rf".to_owned(),
+        cursor_range: Some((0, 6)),
+    });
+    state.push_input(TickInput::ImeCommit("rm -rf /\n".to_owned()));
+    run_tick(&mut state, &mut host, &frame(1.0));
+
+    assert!(
+        state.danger_dialog.is_open(),
+        "multi-line IME commit containing newline MUST pass through Danger Guard"
+    );
+    assert!(
+        host.sent_pty.is_empty(),
+        "blocked multi-line IME commit must transmit ZERO bytes before explicit confirmation"
+    );
+    assert!(
+        state
+            .terminal(PaneId(1))
+            .expect("surface")
+            .ime_preedit()
+            .is_none(),
+        "IME preedit must be cleared on commit even when Danger Guard blocks execution"
+    );
+    assert!(host.events.iter().any(|e| matches!(
+        e,
+        AppEvent::DangerGuardBlocked {
+            source: CommandBatchSource::TerminalPaste,
+            ..
+        }
+    )));
+}
+
+#[test]
+fn background_auto_expect_output_line_is_suppressed_while_danger_dialog_is_open() {
+    let mut host = FakeDangerHost::single_pane(Environment::Prod);
+    let mut state = AppState::new(PaneId(1));
+
+    // Enable auto-expect on the host and trigger a Danger Guard modal on primary screen.
+    state.push_input(TickInput::Command(AppCommand::SetHostAutoExpect {
+        host_id: HostId(100),
+        enabled: true,
+    }));
+    host.set_snapshot(
+        PaneId(1),
+        RenderSnapshot {
+            cols: 80,
+            rows: 24,
+            is_alt_screen: false,
+            osc133_command_active: true,
+            current_command_line: Some("rm -rf /".to_owned()),
+            ..RenderSnapshot::default()
+        },
+    );
+    state.push_input(TickInput::Key {
+        key: TerminalKey::Enter,
+        mods: TerminalModifiers::NONE,
+    });
+    run_tick(&mut state, &mut host, &frame(1.0));
+    assert!(state.danger_dialog.is_open());
+    let original_preview = state
+        .danger_dialog
+        .active()
+        .expect("active danger batch")
+        .command_preview
+        .clone();
+    assert_eq!(original_preview, "rm -rf /");
+
+    // While Danger Guard modal is open, background auto-expect output lines MUST NOT send bytes
+    // or overwrite the active Danger Guard dialog.
+    state.push_input(TickInput::Command(AppCommand::ProcessPaneOutputLine {
+        pane_id: PaneId(1),
+        line: "Select bastion host [1-3]:".to_owned(),
+    }));
+    run_tick(&mut state, &mut host, &frame(1.1));
+
+    assert!(
+        host.sent_pty.is_empty(),
+        "background auto-expect MUST NOT transmit bytes while Danger Guard modal is open"
+    );
+    assert!(
+        state.auto_expect_notice.is_none(),
+        "background auto-expect must stay suppressed while Danger Guard modal is open"
+    );
+    assert_eq!(
+        state
+            .danger_dialog
+            .active()
+            .expect("original danger dialog must remain intact")
+            .command_preview,
+        original_preview
+    );
+}

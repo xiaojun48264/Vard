@@ -33,6 +33,7 @@ enum AnsiStripState {
     #[default]
     Ground,
     Esc,
+    Charset,
     Csi,
     Osc,
     OscEsc,
@@ -102,10 +103,13 @@ impl OutputLineExtractor {
                     b'[' => self.ansi = AnsiStripState::Csi,
                     b']' => self.ansi = AnsiStripState::Osc,
                     b'P' | b'X' | b'^' | b'_' => self.ansi = AnsiStripState::StringTerm,
-                    // Charset designation / two-byte intermediate sequences: keep simple and return.
-                    b'(' | b')' | b'*' | b'+' | b'#' => self.ansi = AnsiStripState::Csi,
+                    // Charset designation / two-byte intermediate sequences consume exactly 1 byte.
+                    b'(' | b')' | b'*' | b'+' | b'#' => self.ansi = AnsiStripState::Charset,
                     _ => self.ansi = AnsiStripState::Ground,
                 },
+                AnsiStripState::Charset => {
+                    self.ansi = AnsiStripState::Ground;
+                }
                 AnsiStripState::Csi => {
                     if (0x40..=0x7e).contains(&b) {
                         self.ansi = AnsiStripState::Ground;

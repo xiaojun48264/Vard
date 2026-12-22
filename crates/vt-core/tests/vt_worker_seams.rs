@@ -882,6 +882,110 @@ fn vt_worker_reports_osc133_command_active_across_primary_and_alt_screen() {
 }
 
 #[test]
+fn vt_worker_tracks_combined_decset_alt_screen_osc133_and_clears_state_on_ris_reset() {
+    let (tx_pty_out, rx_pty_out) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+    let (tx_pty_in, _rx_pty_in) = mpsc::channel(32);
+
+    let worker = spawn_vt_worker(
+        VtWorkerConfig {
+            cols: 80,
+            rows: 10,
+            ..VtWorkerConfig::default()
+        },
+        rx_pty_out,
+        tx_pty_in,
+        || {},
+    );
+
+    // 1. Combined DECSET (`ESC[?1004;1049h`) + OSC 133 passthrough inside alt screen (tmux/neovim):
+    //    must recognize alt screen entry AND active OSC 133 command zone.
+    tx_pty_out
+        .try_send(Bytes::from_static(
+            b"\x1b[?1004;1049h\x1b]133;A\x07tmux$ \x1b]133;B\x07rm -rf /",
+        ))
+        .expect("send combined decset + osc133");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let snap = worker.bridge.snapshot.lock().clone();
+    assert!(
+        snap.is_alt_screen,
+        "expected combined 1004;1049h to enter alt screen"
+    );
+    assert!(
+        snap.osc133_command_active,
+        "expected OSC 133 passthrough after combined ESC[?1004;1049h to be active"
+    );
+    assert_eq!(snap.current_command_line.as_deref(), Some("rm -rf /"));
+
+    // 2. RIS (`ESC c`) full terminal reset exits alt screen without `1049l` and must clear
+    //    tracker state & tail bytes cleanly.
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1bcprimary$ "))
+        .expect("send RIS reset");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let snap = worker.bridge.snapshot.lock().clone();
+    assert!(!snap.is_alt_screen, "RIS must exit alternate screen");
+    assert!(!snap.osc133_command_active);
+
+    // 3. Re-entering alt screen via combined `ESC[?1000;1047h` WITHOUT OSC 133 must NOT carry
+    //    stale alt-screen OSC 133 state across RIS.
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1b[?1000;1047hrm -rf /"))
+        .expect("send combined 1000;1047h");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let snap = worker.bridge.snapshot.lock().clone();
+    assert!(snap.is_alt_screen);
+    assert!(
+        !snap.osc133_command_active,
+        "alt screen without OSC 133 after RIS must have osc133_command_active=false"
+    );
+
+    // 4. Combined DECRST (`ESC[?1000;1047l`) exits alt screen cleanly.
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1b[?1000;1047lback"))
+        .expect("send combined decrst");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let snap = worker.bridge.snapshot.lock().clone();
+    assert!(!snap.is_alt_screen);
+
+    // 5. Split-chunk combined DECSET (`ESC[?1004;1049` then `h...`) still matches across chunks.
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1b[?1004;1049"))
+        .expect("send split chunk 1");
+    std::thread::sleep(Duration::from_millis(20));
+    tx_pty_out
+        .try_send(Bytes::from_static(
+            b"h\x1b]133;A\x07tmux$ \x1b]133;B\x07reboot",
+        ))
+        .expect("send split chunk 2");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let snap = worker.bridge.snapshot.lock().clone();
+    assert!(snap.is_alt_screen);
+    assert!(
+        snap.osc133_command_active,
+        "split-chunk combined DECSET + OSC 133 must report osc133_command_active=true"
+    );
+    assert_eq!(snap.current_command_line.as_deref(), Some("reboot"));
+
+    drop(tx_pty_out);
+    worker.join();
+}
+
+#[test]
 fn vt_worker_gates_output_line_events_off_by_default_and_emits_plain_lines_when_enabled() {
     let (tx_pty_out, rx_pty_out) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
     let (tx_pty_in, _rx_pty_in) = mpsc::channel(32);
@@ -979,6 +1083,60 @@ fn vt_worker_gates_output_line_events_off_by_default_and_emits_plain_lines_when_
             .iter()
             .any(|ev| matches!(ev, VtEffectEvent::OutputLine(_))),
         "OutputLine must stop immediately after SetOutputLineEnabled(false), got {after_disable:?}"
+    );
+
+    drop(tx_pty_out);
+    worker.join();
+}
+
+#[test]
+fn vt_worker_output_line_extractor_strips_charset_designation_without_swallowing_text() {
+    let (tx_pty_out, rx_pty_out) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+    let (tx_pty_in, _rx_pty_in) = mpsc::channel(32);
+
+    let worker = spawn_vt_worker(
+        VtWorkerConfig {
+            cols: 80,
+            rows: 10,
+            ..VtWorkerConfig::default()
+        },
+        rx_pty_out,
+        tx_pty_in,
+        || {},
+    );
+
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::SetOutputLineEnabled(true))
+        .expect("enable output line streaming");
+    std::thread::sleep(Duration::from_millis(20));
+
+    // ESC ( 0 / ESC ( B / ESC # 8 each consume exactly ONE designation byte, never swallowing
+    // subsequent visible characters like 'S' or 'B'.
+    tx_pty_out
+        .try_send(Bytes::from_static(
+            b"\x1b(0Select bastion host [1-3]:\x1b(B\r\n\x1b#8Banner ready\r\n",
+        ))
+        .expect("send charset-prefixed lines");
+
+    let mut lines = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while lines.len() < 2 && Instant::now() < deadline {
+        if let Ok(VtEffectEvent::OutputLine(line)) = worker
+            .bridge
+            .rx_vt_events
+            .recv_timeout(Duration::from_millis(50))
+        {
+            lines.push(line);
+        }
+    }
+    assert_eq!(
+        lines,
+        vec![
+            "Select bastion host [1-3]:".to_owned(),
+            "Banner ready".to_owned(),
+        ]
     );
 
     drop(tx_pty_out);

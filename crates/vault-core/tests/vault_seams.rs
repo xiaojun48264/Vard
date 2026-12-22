@@ -26,6 +26,9 @@ fn sample_host() -> VaultHostEntry {
         totp_secret: Some(SecretString::new("JBSWY3DPEHPK3PXP")),
         forward_agent: Some(false),
         export_to_ssh_config: true,
+        strict_danger_guard: false,
+        auto_expect: false,
+        auto_tmux_session: None,
     }
 }
 
@@ -504,4 +507,58 @@ fn vault_tunnel_id_is_unified_with_app_kernel_tunnel_id() {
         std::any::TypeId::of::<app_kernel::TunnelId>(),
         "vault_core::TunnelId must be a re-export of app_kernel::TunnelId"
     );
+}
+
+#[test]
+fn vault_host_m4_policy_fields_deserialize_backwards_compatibly_and_round_trip_encrypted() {
+    // 1. Legacy VaultHostEntry JSON without M4 policy fields must deserialize cleanly with defaults.
+    let legacy_json = r#"{
+        "id": 7,
+        "alias": "legacy-prod",
+        "label": "Legacy Prod",
+        "hostname": "10.0.0.7",
+        "port": 22,
+        "user": "ops",
+        "environment": "prod",
+        "group_id": null,
+        "tags": [],
+        "jump_chain": null,
+        "identity_file": null,
+        "password": null,
+        "passphrase": null,
+        "totp_secret": null,
+        "forward_agent": null,
+        "export_to_ssh_config": true
+    }"#;
+    let legacy: VaultHostEntry =
+        serde_json::from_str(legacy_json).expect("legacy VaultHostEntry JSON must deserialize");
+    assert!(!legacy.strict_danger_guard);
+    assert!(!legacy.auto_expect);
+    assert_eq!(legacy.auto_tmux_session, None);
+
+    // 2. New M4 policy fields must round-trip across encrypted save + reopen and MergedHost -> HostSummary.
+    let dir = TempDir::new().expect("tempdir");
+    let vault_path = dir.path().join("vault-m4.vard");
+    let store = Arc::new(InMemorySecretStore::new());
+
+    let mut session = VaultSession::init_default(&vault_path, store.clone(), 0.0).expect("init");
+    let mut entry = sample_host();
+    entry.strict_danger_guard = true;
+    entry.auto_expect = true;
+    entry.auto_tmux_session = Some("prod-ops".to_owned());
+    session.data_mut().unwrap().hosts.push(entry);
+    session.save().expect("save");
+    drop(session);
+
+    let reopened = VaultSession::open(&vault_path, store, 1.0).expect("reopen");
+    let reloaded = &reopened.data().unwrap().hosts[0];
+    assert!(reloaded.strict_danger_guard);
+    assert!(reloaded.auto_expect);
+    assert_eq!(reloaded.auto_tmux_session.as_deref(), Some("prod-ops"));
+
+    let merged = vault_core::merge_vault_and_ssh_hosts(&reopened.data().unwrap().hosts, &[]);
+    let summary = merged[0].to_summary();
+    assert!(summary.strict_danger_guard);
+    assert!(summary.auto_expect);
+    assert_eq!(summary.auto_tmux_session.as_deref(), Some("prod-ops"));
 }

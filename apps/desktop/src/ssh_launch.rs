@@ -36,6 +36,7 @@ impl SshLaunchConfig {
         let mut use_ki = false;
         let mut known_hosts: Option<PathBuf> = None;
         let mut environment = Environment::Dev;
+        let mut auto_tmux_session: Option<String> = None;
 
         let mut i = 0;
         while i < args.len() {
@@ -66,6 +67,13 @@ impl SshLaunchConfig {
                 }
                 "--env" if i + 1 < args.len() => {
                     environment = parse_environment(&args[i + 1]);
+                    i += 2;
+                }
+                "--tmux-session" if i + 1 < args.len() => {
+                    let name = args[i + 1].trim();
+                    if !name.is_empty() {
+                        auto_tmux_session = Some(name.to_owned());
+                    }
                     i += 2;
                 }
                 _ => {
@@ -102,6 +110,7 @@ impl SshLaunchConfig {
 
         let mut connect = SshConnectConfig::new(HostId(1), host, port, user, auth);
         connect.known_hosts_path = known_hosts;
+        connect.auto_tmux_session = auto_tmux_session;
 
         Some(Self {
             host_label,
@@ -162,6 +171,8 @@ mod tests {
             "/tmp/id_ed25519",
             "--env",
             "prod",
+            "--tmux-session",
+            "ops-main",
         ]
         .into_iter()
         .map(str::to_owned)
@@ -173,6 +184,7 @@ mod tests {
         assert_eq!(cfg.connect.user, "ops");
         assert_eq!(cfg.connect.host, "10.0.0.5");
         assert_eq!(cfg.connect.port, 2222);
+        assert_eq!(cfg.connect.auto_tmux_session.as_deref(), Some("ops-main"));
         assert!(matches!(
             cfg.connect.auth,
             SshAuthMethod::PrivateKeyFile { .. }

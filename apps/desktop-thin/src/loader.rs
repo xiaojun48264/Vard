@@ -266,13 +266,16 @@ mod platform {
         }
 
         // SAFETY: `vard_desktop_run_native` is exported by `apps/desktop/src/ffi.rs` with the exact
-        // `extern "C" fn() -> i32` ABI and catches all Rust panics internally. `handle` stays alive
-        // across the entire call and is freed only after `entry()` returns.
-        let exit_code = unsafe {
-            let entry: RunNativeFn = std::mem::transmute::<*const c_void, RunNativeFn>(sym);
-            entry()
-        };
-        drop(handle);
+        // `extern "C" fn() -> i32` ABI and catches all Rust panics internally. Once invoked,
+        // `handle` is intentionally leaked (`std::mem::forget`) rather than unloaded via
+        // `FreeLibrary` because `vard_desktop` may leave detached background OS threads (such as
+        // `rt.shutdown_background()` or `vard-pane-reaper`) executing past return; unmapping the
+        // DLL while those threads run its code pages would be FFI UB, whereas the OS reclaims the
+        // mapping cleanly on process exit. Early errors before invocation (e.g. missing symbol)
+        // still drop `handle` and call `FreeLibrary`.
+        let entry: RunNativeFn = unsafe { std::mem::transmute::<*const c_void, RunNativeFn>(sym) };
+        std::mem::forget(handle);
+        let exit_code = unsafe { entry() };
         Ok(exit_code)
     }
 }
@@ -356,12 +359,16 @@ mod platform {
             });
         }
 
-        // SAFETY: `vard_desktop_run_native` matches `extern "C" fn() -> i32` and catches panics.
-        let exit_code = unsafe {
-            let entry: RunNativeFn = std::mem::transmute::<*mut c_void, RunNativeFn>(sym);
-            entry()
-        };
-        drop(handle);
+        // SAFETY: `vard_desktop_run_native` matches `extern "C" fn() -> i32` and catches all Rust
+        // panics internally. Once invoked, `handle` is intentionally leaked (`std::mem::forget`)
+        // rather than closed via `dlclose` because `vard_desktop` may leave detached background OS
+        // threads (such as `rt.shutdown_background()` or `vard-pane-reaper`) executing past return;
+        // unmapping the shared library while those threads run its code pages would be FFI UB,
+        // whereas the OS reclaims the mapping cleanly on process exit. Early errors before
+        // invocation (e.g. missing symbol) still drop `handle` and call `dlclose`.
+        let entry: RunNativeFn = unsafe { std::mem::transmute::<*mut c_void, RunNativeFn>(sym) };
+        std::mem::forget(handle);
+        let exit_code = unsafe { entry() };
         Ok(exit_code)
     }
 }

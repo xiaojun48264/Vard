@@ -89,8 +89,8 @@ pub struct DesktopHost {
     sftp: DesktopSftpRuntime,
     metrics: DesktopMetricsRuntime,
     tunnel: DesktopTunnelRuntime,
-    strict_danger_guard_hosts: HashSet<HostId>,
-    auto_expect_hosts: HashSet<HostId>,
+    strict_danger_guard_overrides: HashMap<HostId, bool>,
+    auto_expect_overrides: HashMap<HostId, bool>,
     scene_snapshots: BTreeMap<PaneId, RenderSnapshot>,
 }
 
@@ -206,8 +206,8 @@ impl DesktopHost {
             sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
             metrics,
             tunnel: DesktopTunnelRuntime::new_disconnected(waker_for_tunnel),
-            strict_danger_guard_hosts: HashSet::new(),
-            auto_expect_hosts: HashSet::new(),
+            strict_danger_guard_overrides: HashMap::new(),
+            auto_expect_overrides: HashMap::new(),
             scene_snapshots: BTreeMap::new(),
         }
     }
@@ -306,8 +306,8 @@ impl DesktopHost {
             sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
             metrics,
             tunnel: DesktopTunnelRuntime::new_disconnected(waker_for_tunnel),
-            strict_danger_guard_hosts: HashSet::new(),
-            auto_expect_hosts: HashSet::new(),
+            strict_danger_guard_overrides: HashMap::new(),
+            auto_expect_overrides: HashMap::new(),
             scene_snapshots: BTreeMap::new(),
         }
     }
@@ -400,8 +400,8 @@ impl DesktopHost {
             sftp,
             metrics,
             tunnel,
-            strict_danger_guard_hosts: HashSet::new(),
-            auto_expect_hosts: HashSet::new(),
+            strict_danger_guard_overrides: HashMap::new(),
+            auto_expect_overrides: HashMap::new(),
             scene_snapshots: BTreeMap::new(),
         }
     }
@@ -476,22 +476,18 @@ impl DesktopHost {
         self.scene_snapshots.insert(pane_id, snapshot);
     }
 
-    /// Enables or disables per-**Host** strict screen-scraping mode on Alternate Screen (`ADR-0004`).
+    /// Enables or disables per-**Host** strict screen-scraping mode on Alternate Screen (`ADR-0004`),
+    /// persisting the update to the encrypted **Vault** when `host_id` is stored there.
     pub fn set_host_strict_danger_guard(&mut self, host_id: HostId, enabled: bool) {
-        if enabled {
-            self.strict_danger_guard_hosts.insert(host_id);
-        } else {
-            self.strict_danger_guard_hosts.remove(&host_id);
-        }
+        self.strict_danger_guard_overrides.insert(host_id, enabled);
+        let _ = self.vault.set_host_strict_danger_guard(host_id, enabled);
     }
 
-    /// Explicitly binds or unbinds controlled `auto-expect` rules on a **Host**.
+    /// Explicitly binds or unbinds controlled `auto-expect` rules on a **Host**, persisting the
+    /// update to the encrypted **Vault** when `host_id` is stored there.
     pub fn set_host_auto_expect(&mut self, host_id: HostId, enabled: bool) {
-        if enabled {
-            self.auto_expect_hosts.insert(host_id);
-        } else {
-            self.auto_expect_hosts.remove(&host_id);
-        }
+        self.auto_expect_overrides.insert(host_id, enabled);
+        let _ = self.vault.set_host_auto_expect(host_id, enabled);
     }
 
     /// Resolves a human-readable host label for `host_id` (used by `AuthDialog` so challenges from
@@ -947,7 +943,10 @@ impl VaultHost for DesktopHost {
     }
 
     fn upsert_host(&mut self, draft: HostDraft) -> Result<HostId, String> {
-        self.vault.upsert_host(draft)
+        let host_id = self.vault.upsert_host(draft)?;
+        self.strict_danger_guard_overrides.remove(&host_id);
+        self.auto_expect_overrides.remove(&host_id);
+        Ok(host_id)
     }
 
     fn delete_host(&mut self, host_id: HostId) -> Result<bool, String> {
@@ -1312,9 +1311,21 @@ impl TickHost for DesktopHost {
     }
 
     fn is_pane_strict_danger_guard(&self, pane_id: PaneId) -> bool {
-        self.panes
-            .get(&pane_id)
-            .is_some_and(|p| self.strict_danger_guard_hosts.contains(&p.summary.host_id))
+        let Some(pane) = self.panes.get(&pane_id) else {
+            return false;
+        };
+        let host_id = pane.summary.host_id;
+        if let Some(&override_val) = self.strict_danger_guard_overrides.get(&host_id) {
+            return override_val;
+        }
+        self.vault
+            .host_strict_danger_guard(host_id)
+            .unwrap_or(false)
+    }
+
+    fn set_host_strict_danger_guard(&mut self, host_id: HostId, enabled: bool) -> bool {
+        DesktopHost::set_host_strict_danger_guard(self, host_id, enabled);
+        true
     }
 
     fn on_host_reconnecting(&mut self, host_id: HostId) {
@@ -1345,6 +1356,18 @@ impl TickHost for DesktopHost {
     }
 
     fn is_host_auto_expect(&self, host_id: HostId) -> bool {
-        self.auto_expect_hosts.contains(&host_id)
+        if let Some(&override_val) = self.auto_expect_overrides.get(&host_id) {
+            return override_val;
+        }
+        self.vault.host_auto_expect(host_id).unwrap_or(false)
+    }
+
+    fn set_host_auto_expect(&mut self, host_id: HostId, enabled: bool) -> bool {
+        DesktopHost::set_host_auto_expect(self, host_id, enabled);
+        true
+    }
+
+    fn current_totp_for_host(&self, host_id: HostId) -> Option<String> {
+        self.vault.current_totp_for_host(host_id)
     }
 }

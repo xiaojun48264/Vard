@@ -73,6 +73,9 @@ pub struct MergedHost {
     pub identity_file: Option<String>,
     pub forward_agent: Option<bool>,
     pub export_to_ssh_config: bool,
+    pub strict_danger_guard: bool,
+    pub auto_expect: bool,
+    pub auto_tmux_session: Option<String>,
     pub tags: Vec<String>,
     pub source: HostSource,
 }
@@ -91,6 +94,9 @@ impl MergedHost {
             jump_chain: self.jump_chain.clone(),
             identity_file: self.identity_file.clone(),
             export_to_ssh_config: self.export_to_ssh_config,
+            strict_danger_guard: self.strict_danger_guard,
+            auto_expect: self.auto_expect,
+            auto_tmux_session: self.auto_tmux_session.clone(),
             tags: self.tags.clone(),
             source: self.source,
         }
@@ -262,6 +268,9 @@ pub fn merge_vault_and_ssh_hosts(
                     .or_else(|| imported.identity_file.clone()),
                 forward_agent: vh.forward_agent.or(imported.forward_agent),
                 export_to_ssh_config: vh.export_to_ssh_config,
+                strict_danger_guard: vh.strict_danger_guard,
+                auto_expect: vh.auto_expect,
+                auto_tmux_session: vh.auto_tmux_session.clone(),
                 tags: vh.tags.clone(),
                 source: HostSource::VaultOverridingSshConfig,
             });
@@ -283,6 +292,9 @@ pub fn merge_vault_and_ssh_hosts(
                 identity_file: vh.identity_file.clone(),
                 forward_agent: vh.forward_agent,
                 export_to_ssh_config: vh.export_to_ssh_config,
+                strict_danger_guard: vh.strict_danger_guard,
+                auto_expect: vh.auto_expect,
+                auto_tmux_session: vh.auto_tmux_session.clone(),
                 tags: vh.tags.clone(),
                 source: HostSource::Vault,
             });
@@ -306,6 +318,9 @@ pub fn merge_vault_and_ssh_hosts(
             identity_file: imp.identity_file.clone(),
             forward_agent: imp.forward_agent,
             export_to_ssh_config: true,
+            strict_danger_guard: false,
+            auto_expect: false,
+            auto_tmux_session: None,
             tags: Vec::new(),
             source: HostSource::SshConfigReadOnly,
         });

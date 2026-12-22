@@ -195,6 +195,9 @@ pub fn scene_cmdk_quick_connect(app: &mut DesktopApp) {
             identity_file: None,
             password: None,
             export_to_ssh_config: true,
+            strict_danger_guard: false,
+            auto_expect: false,
+            auto_tmux_session: None,
         });
     }
 

@@ -598,58 +598,109 @@ struct AltScreenOsc133Tracker {
 
 impl AltScreenOsc133Tracker {
     fn feed(&mut self, bytes: &[u8]) {
-        // Combine up to 16 trailing bytes from the previous chunk so split escape sequences match.
+        const MAX_INCOMPLETE_TAIL: usize = 64;
+
         let mut combined = Vec::with_capacity(self.tail.len() + bytes.len());
         combined.extend_from_slice(&self.tail);
         combined.extend_from_slice(bytes);
+        self.tail.clear();
 
-        let start_scan = 0usize;
         let len = combined.len();
-        let mut i = start_scan;
+        let mut i = 0usize;
         while i < len {
-            if combined[i] == 0x1b && i + 1 < len {
-                let rest = &combined[i..];
-                if rest.starts_with(b"\x1b[?1049h")
-                    || rest.starts_with(b"\x1b[?1047h")
-                    || rest.starts_with(b"\x1b[?47h")
-                {
-                    self.in_alt_screen = true;
-                    self.osc133_seen_on_alt = false;
-                    i += 2;
-                    continue;
-                }
-                if rest.starts_with(b"\x1b[?1049l")
-                    || rest.starts_with(b"\x1b[?1047l")
-                    || rest.starts_with(b"\x1b[?47l")
-                {
+            if combined[i] != 0x1b {
+                i += 1;
+                continue;
+            }
+            if i + 1 >= len {
+                self.tail.extend_from_slice(&combined[i..]);
+                break;
+            }
+            match combined[i + 1] {
+                // RIS (Reset to Initial State) exits alternate screen without `1049l`.
+                b'c' => {
                     self.in_alt_screen = false;
                     self.osc133_seen_on_alt = false;
                     i += 2;
-                    continue;
                 }
-                if rest.starts_with(b"\x1b]133;") && rest.len() >= 7 {
-                    match rest[6] {
-                        b'A' | b'B' => {
-                            if self.in_alt_screen {
-                                self.osc133_seen_on_alt = true;
-                            }
+                // DECSET/DECRST private mode parameter lists: `ESC [ ? <p1>;<p2>;... (h|l)`.
+                b'[' => {
+                    if i + 2 >= len {
+                        self.tail.extend_from_slice(&combined[i..]);
+                        break;
+                    }
+                    if combined[i + 2] != b'?' {
+                        i += 2;
+                        continue;
+                    }
+                    let mut j = i + 3;
+                    while j < len && (combined[j].is_ascii_digit() || combined[j] == b';') {
+                        j += 1;
+                    }
+                    if j >= len {
+                        if len - i <= MAX_INCOMPLETE_TAIL {
+                            self.tail.extend_from_slice(&combined[i..]);
                         }
-                        b'C' | b'D' => {
+                        break;
+                    }
+                    let final_byte = combined[j];
+                    if final_byte == b'h' || final_byte == b'l' {
+                        let params = &combined[i + 3..j];
+                        let toggles_alt_screen = params
+                            .split(|&b| b == b';')
+                            .any(|p| p == b"1049" || p == b"1047" || p == b"47");
+                        if toggles_alt_screen {
+                            self.in_alt_screen = final_byte == b'h';
                             self.osc133_seen_on_alt = false;
                         }
-                        _ => {}
                     }
-                    i += 7;
-                    continue;
+                    i = j + 1;
+                }
+                // OSC 133 semantic prompt/input/command/end markers: `ESC ] 133 ; (A|B|C|D)`.
+                b']' => {
+                    let rest = &combined[i..];
+                    if rest.len() < 7 {
+                        if b"\x1b]133;".starts_with(rest) || rest.starts_with(b"\x1b]133;") {
+                            self.tail.extend_from_slice(rest);
+                            break;
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if rest.starts_with(b"\x1b]133;") {
+                        match rest[6] {
+                            b'A' | b'B' => {
+                                if self.in_alt_screen {
+                                    self.osc133_seen_on_alt = true;
+                                }
+                            }
+                            b'C' | b'D' => {
+                                self.osc133_seen_on_alt = false;
+                            }
+                            _ => {}
+                        }
+                        i += 7;
+                    } else {
+                        i += 2;
+                    }
+                }
+                _ => {
+                    i += 2;
                 }
             }
-            i += 1;
         }
+    }
 
-        const KEEP_TAIL: usize = 16;
-        let keep_from = len.saturating_sub(KEEP_TAIL);
-        self.tail.clear();
-        self.tail.extend_from_slice(&combined[keep_from..]);
+    fn sync_alt_screen(&mut self, is_alt_screen: bool) {
+        if !is_alt_screen {
+            if self.in_alt_screen {
+                self.tail.clear();
+            }
+            self.in_alt_screen = false;
+            self.osc133_seen_on_alt = false;
+        } else {
+            self.in_alt_screen = true;
+        }
     }
 }
 
@@ -1306,10 +1357,7 @@ impl GhosttyTerminal {
         };
 
         let is_alt_screen = self.is_alt_screen();
-        if !is_alt_screen {
-            self.alt_osc133_tracker.in_alt_screen = false;
-            self.alt_osc133_tracker.osc133_seen_on_alt = false;
-        }
+        self.alt_osc133_tracker.sync_alt_screen(is_alt_screen);
         let sb = self.scrollbar();
         let scrollback_len = self.scrollback_rows();
         let max_top = sb.total.saturating_sub(sb.len);

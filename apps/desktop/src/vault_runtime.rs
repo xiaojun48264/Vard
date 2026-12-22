@@ -595,6 +595,12 @@ impl VaultRuntime {
             {
                 return Err(format!("Host alias `{alias}` already exists in Vault"));
             }
+            let auto_tmux_session = draft
+                .auto_tmux_session
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
             let entry = &mut data.hosts[idx];
             entry.alias = alias;
             entry.label = draft.label;
@@ -610,9 +616,18 @@ impl VaultRuntime {
                 entry.password = (!pw.is_empty()).then(|| SecretString::new(pw.expose()));
             }
             entry.export_to_ssh_config = draft.export_to_ssh_config;
+            entry.strict_danger_guard = draft.strict_danger_guard;
+            entry.auto_expect = draft.auto_expect;
+            entry.auto_tmux_session = auto_tmux_session;
             return Ok(entry.id);
         }
 
+        let auto_tmux_session = draft
+            .auto_tmux_session
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let next_id = data
             .hosts
             .iter()
@@ -642,6 +657,9 @@ impl VaultRuntime {
             totp_secret: None,
             forward_agent: None,
             export_to_ssh_config: draft.export_to_ssh_config,
+            strict_danger_guard: draft.strict_danger_guard,
+            auto_expect: draft.auto_expect,
+            auto_tmux_session,
         });
         Ok(id)
     }
@@ -848,6 +866,12 @@ impl VaultRuntime {
         );
         connect.second_factor = second_factor;
         connect.known_hosts_path = known_hosts_path.clone();
+        connect.auto_tmux_session = target
+            .auto_tmux_session
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
 
         for hop_spec in &target.jump_chain {
             let hop = if let Some(hop_merged) = merged_by_alias.get(hop_spec.as_str()) {
@@ -929,6 +953,72 @@ impl VaultRuntime {
             return Some(summary.alias);
         }
         self.jump_hop_labels.lock().get(&host_id).cloned()
+    }
+
+    /// Returns the persisted per-**Host** strict Danger Guard flag when `host_id` exists in Vault.
+    pub fn host_strict_danger_guard(&self, host_id: HostId) -> Option<bool> {
+        self.current_data()?
+            .hosts
+            .iter()
+            .find(|h| h.id == host_id)
+            .map(|h| h.strict_danger_guard)
+    }
+
+    /// Returns the persisted per-**Host** `auto-expect` flag when `host_id` exists in Vault.
+    pub fn host_auto_expect(&self, host_id: HostId) -> Option<bool> {
+        self.current_data()?
+            .hosts
+            .iter()
+            .find(|h| h.id == host_id)
+            .map(|h| h.auto_expect)
+    }
+
+    /// Updates `strict_danger_guard` for a Vault **Host** and marks the Vault dirty for async
+    /// persistence. Returns `true` if the host existed in the unlocked Vault.
+    pub fn set_host_strict_danger_guard(&mut self, host_id: HostId, enabled: bool) -> bool {
+        let Ok(data) = self.current_data_mut() else {
+            return false;
+        };
+        let Some(entry) = data.hosts.iter_mut().find(|h| h.id == host_id) else {
+            return false;
+        };
+        if entry.strict_danger_guard != enabled {
+            entry.strict_danger_guard = enabled;
+            self.mark_vault_dirty();
+        }
+        true
+    }
+
+    /// Updates `auto_expect` for a Vault **Host** and marks the Vault dirty for async persistence.
+    /// Returns `true` if the host existed in the unlocked Vault.
+    pub fn set_host_auto_expect(&mut self, host_id: HostId, enabled: bool) -> bool {
+        let Ok(data) = self.current_data_mut() else {
+            return false;
+        };
+        let Some(entry) = data.hosts.iter_mut().find(|h| h.id == host_id) else {
+            return false;
+        };
+        if entry.auto_expect != enabled {
+            entry.auto_expect = enabled;
+            self.mark_vault_dirty();
+        }
+        true
+    }
+
+    /// Generates the live RFC 6238 TOTP code for `host_id` when a valid Base32 `totp_secret` is
+    /// configured on that **Host** in the unlocked **Vault**.
+    pub fn current_totp_for_host(&self, host_id: HostId) -> Option<String> {
+        let entry = self
+            .current_data()?
+            .hosts
+            .iter()
+            .find(|h| h.id == host_id)?;
+        let secret_str = entry.totp_secret.as_ref()?.expose();
+        if secret_str.is_empty() {
+            return None;
+        }
+        let secret = TotpSecret::from_base32(secret_str).ok()?;
+        TotpConfig::new_sha1_6digit(secret).generate_now().ok()
     }
 
     pub fn has_active_dek(&self) -> bool {

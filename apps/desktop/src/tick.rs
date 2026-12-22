@@ -3,7 +3,7 @@
 //! Designed for deterministic unit testing via Fake `*Host` adapters without booting GPU or Tokio
 //! (`docs/architecture.md` §5, §8).
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use app_kernel::{
     AppCommand, AppEvent, CommandBatchSource, DEFAULT_BINDS, Environment, HostExplorerHost, HostId,
@@ -293,6 +293,14 @@ pub trait TickHost:
         false
     }
 
+    /// Persists/records a per-**Host** strict Danger Guard override on the host.
+    ///
+    /// Returns `true` when the host owns the policy state (e.g. `DesktopHost` + Vault); returns
+    /// `false` for lightweight fake hosts so `AppState` keeps the local override.
+    fn set_host_strict_danger_guard(&mut self, _host_id: HostId, _enabled: bool) -> bool {
+        false
+    }
+
     /// Notifies the host that `host_id`'s **Transport Session** entered `Reconnecting` so it can
     /// suspend active channels cleanly while preserving every Pane's VT Worker & scrollback.
     fn on_host_reconnecting(&mut self, _host_id: HostId) {}
@@ -310,6 +318,19 @@ pub trait TickHost:
     /// Whether `auto-expect` rules are explicitly enabled for `host_id`.
     fn is_host_auto_expect(&self, _host_id: HostId) -> bool {
         false
+    }
+
+    /// Persists/records a per-**Host** `auto-expect` override on the host.
+    ///
+    /// Returns `true` when the host owns the policy state (e.g. `DesktopHost` + Vault); returns
+    /// `false` for lightweight fake hosts so `AppState` keeps the local override.
+    fn set_host_auto_expect(&mut self, _host_id: HostId, _enabled: bool) -> bool {
+        false
+    }
+
+    /// Generates the live RFC 6238 TOTP code for `host_id` when configured in the **Vault**.
+    fn current_totp_for_host(&self, _host_id: HostId) -> Option<String> {
+        None
     }
 
     /// Whether `pane_id` is currently in an interactive bastion/authentication stage.
@@ -362,10 +383,11 @@ pub struct AppState {
     layout_dirty_since: Option<f64>,
     vault_dirty_since: Option<f64>,
     vard_ssh_config_dirty_since: Option<f64>,
-    strict_danger_guard_hosts: HashSet<HostId>,
+    strict_danger_guard_hosts: HashMap<HostId, bool>,
     highlight_caches: BTreeMap<PaneId, PaneHighlightCache>,
-    auto_expect_hosts: HashSet<HostId>,
+    auto_expect_hosts: HashMap<HostId, bool>,
     bastion_interaction_panes: HashSet<PaneId>,
+    post_connect_bastion_panes: HashSet<PaneId>,
     synced_output_line_enabled: BTreeMap<PaneId, bool>,
 }
 
@@ -432,10 +454,11 @@ impl AppState {
             layout_dirty_since: None,
             vault_dirty_since: None,
             vard_ssh_config_dirty_since: None,
-            strict_danger_guard_hosts: HashSet::new(),
+            strict_danger_guard_hosts: HashMap::new(),
             highlight_caches: BTreeMap::new(),
-            auto_expect_hosts: HashSet::new(),
+            auto_expect_hosts: HashMap::new(),
             bastion_interaction_panes: HashSet::new(),
+            post_connect_bastion_panes: HashSet::new(),
             synced_output_line_enabled: BTreeMap::new(),
         }
     }
@@ -448,28 +471,34 @@ impl AppState {
 
     /// Enables or disables per-**Host** strict screen-scraping mode on Alternate Screen (`ADR-0004`).
     pub fn set_host_strict_danger_guard(&mut self, host_id: HostId, enabled: bool) {
-        if enabled {
-            self.strict_danger_guard_hosts.insert(host_id);
-        } else {
-            self.strict_danger_guard_hosts.remove(&host_id);
-        }
+        self.strict_danger_guard_hosts.insert(host_id, enabled);
     }
 
     pub fn is_host_strict_danger_guard(&self, host_id: HostId) -> bool {
-        self.strict_danger_guard_hosts.contains(&host_id)
+        self.strict_danger_guard_hosts
+            .get(&host_id)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    pub fn strict_danger_guard_override(&self, host_id: HostId) -> Option<bool> {
+        self.strict_danger_guard_hosts.get(&host_id).copied()
     }
 
     /// Explicitly binds or unbinds `auto-expect` rules on a **Host**.
     pub fn set_host_auto_expect(&mut self, host_id: HostId, enabled: bool) {
-        if enabled {
-            self.auto_expect_hosts.insert(host_id);
-        } else {
-            self.auto_expect_hosts.remove(&host_id);
-        }
+        self.auto_expect_hosts.insert(host_id, enabled);
     }
 
     pub fn is_host_auto_expect(&self, host_id: HostId) -> bool {
-        self.auto_expect_hosts.contains(&host_id)
+        self.auto_expect_hosts
+            .get(&host_id)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    pub fn auto_expect_override(&self, host_id: HostId) -> Option<bool> {
+        self.auto_expect_hosts.get(&host_id).copied()
     }
 
     /// Marks or clears a **Pane**'s interactive bastion/authentication stage for `auto-expect`.
@@ -478,11 +507,13 @@ impl AppState {
             self.bastion_interaction_panes.insert(pane_id);
         } else {
             self.bastion_interaction_panes.remove(&pane_id);
+            self.post_connect_bastion_panes.remove(&pane_id);
         }
     }
 
     pub fn is_pane_bastion_interaction(&self, pane_id: PaneId) -> bool {
         self.bastion_interaction_panes.contains(&pane_id)
+            || self.post_connect_bastion_panes.contains(&pane_id)
     }
 
     /// Observable dirty-row `log-highlighter` cache statistics for one **Pane**.
@@ -530,6 +561,14 @@ impl AppState {
     /// `AuthDialog` or the focused terminal Pane.
     pub fn last_key_handled(&self) -> bool {
         self.last_key_handled
+    }
+
+    /// Whether any full-screen/top-level modal currently blocks terminal viewport interactions.
+    pub fn has_blocking_modal(&self) -> bool {
+        self.danger_dialog.is_open()
+            || self.auth_dialog.is_open()
+            || self.sftp.is_diff_modal_open()
+            || self.host_explorer.is_modal_open()
     }
 
     /// Whether Phase 2 (`Derive`) has pending UI projection updates invalidated by Phase 3 (`React`).
@@ -593,7 +632,7 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
                 host_id,
                 state: next_state,
             } => {
-                state.host_transport_states.insert(host_id, next_state);
+                let prev_state = state.host_transport_states.insert(host_id, next_state);
                 if matches!(next_state, TransportSessionState::Reconnecting { .. }) {
                     host.on_host_reconnecting(host_id);
                 }
@@ -604,6 +643,9 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
                 );
                 if next_state == TransportSessionState::Connected {
                     state.host_transport_errors.remove(&host_id);
+                    if prev_state != Some(TransportSessionState::Connected) {
+                        arm_post_connect_bastion_for_host(state, host, host_id, ssh_target_pane);
+                    }
                 }
             }
             SshEvent::Error { host_id, message } => {
@@ -616,8 +658,10 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
                 state.host_transport_errors.remove(&host_id);
                 if let Some(pid) = pane_id {
                     host.set_pane_connected(pid, true);
+                    state.post_connect_bastion_panes.insert(pid);
                 } else {
                     host.set_host_connected(host_id, ssh_target_pane, true);
+                    arm_post_connect_bastion_for_host(state, host, host_id, ssh_target_pane);
                 }
             }
             SshEvent::ChannelClosed {
@@ -625,8 +669,10 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
             } => {
                 if let Some(pid) = pane_id {
                     host.set_pane_connected(pid, false);
+                    state.post_connect_bastion_panes.remove(&pid);
                 } else {
                     host.set_host_connected(host_id, ssh_target_pane, false);
+                    disarm_post_connect_bastion_for_host(state, host, host_id, ssh_target_pane);
                 }
             }
             SshEvent::TransportReconnected {
@@ -640,6 +686,7 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
                     .insert(host_id, TransportSessionState::Connected);
                 state.host_transport_errors.remove(&host_id);
                 host.set_host_connected(host_id, ssh_target_pane, true);
+                arm_post_connect_bastion_for_host(state, host, host_id, ssh_target_pane);
                 host.on_transport_reconnected(host_id, &transport_key);
                 TerminalHost::emit_event(host, AppEvent::HostReconnected { host_id, attempts });
             }
@@ -782,10 +829,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             }
             TickInput::ScrollLines(delta) => {
                 if vault_unlocked
-                    && !state.danger_dialog.is_open()
-                    && !state.auth_dialog.is_open()
-                    && !state.sftp.is_diff_modal_open()
-                    && !state.host_explorer.is_modal_open()
+                    && !state.has_blocking_modal()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
                     host.record_vault_activity(frame.now_secs);
@@ -858,10 +902,8 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             }
             TickInput::ImePreedit { text, cursor_range } => {
                 if vault_unlocked
-                    && !state.danger_dialog.is_open()
-                    && !state.auth_dialog.is_open()
+                    && !state.has_blocking_modal()
                     && !state.sftp.captures_input()
-                    && !state.host_explorer.is_modal_open()
                     && !state.port_forward.is_form_open()
                     && !state.snippets.captures_input()
                     && let Some(surface) = state.focused_terminal_mut()
@@ -892,9 +934,9 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.snippets.captures_input() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.snippets.react_ime_commit(&text, host);
-                } else if let Some(surface) = state.focused_terminal_mut() {
+                } else {
                     host.record_vault_activity(frame.now_secs);
-                    changed |= surface.react_ime_commit(&text, host);
+                    changed |= react_focused_terminal_ime_commit(state, host, &text);
                 }
             }
             TickInput::ImeCancel => {
@@ -908,12 +950,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 button,
                 mods,
             } => {
-                if vault_unlocked
-                    && !state.danger_dialog.is_open()
-                    && !state.auth_dialog.is_open()
-                    && !state.sftp.is_diff_modal_open()
-                    && !state.host_explorer.is_modal_open()
-                {
+                if vault_unlocked && !state.has_blocking_modal() {
                     if !state.snippets.is_editor_open() && state.snippets.captures_input() {
                         state.snippets.set_input_focused(false);
                     }
@@ -930,10 +967,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 mods,
             } => {
                 if vault_unlocked
-                    && !state.danger_dialog.is_open()
-                    && !state.auth_dialog.is_open()
-                    && !state.sftp.is_diff_modal_open()
-                    && !state.host_explorer.is_modal_open()
+                    && !state.has_blocking_modal()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
                     changed |= surface.react_pointer_drag(x_pt, y_pt, button, mods, host);
@@ -947,10 +981,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 cancelled,
             } => {
                 if vault_unlocked
-                    && !state.danger_dialog.is_open()
-                    && !state.auth_dialog.is_open()
-                    && !state.sftp.is_diff_modal_open()
-                    && !state.host_explorer.is_modal_open()
+                    && !state.has_blocking_modal()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
                     changed |= surface.react_pointer_up(x_pt, y_pt, button, mods, cancelled, host);
@@ -958,10 +989,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             }
             TickInput::PointerMove { x_pt, y_pt, mods } => {
                 if vault_unlocked
-                    && !state.danger_dialog.is_open()
-                    && !state.auth_dialog.is_open()
-                    && !state.sftp.is_diff_modal_open()
-                    && !state.host_explorer.is_modal_open()
+                    && !state.has_blocking_modal()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
                     changed |= surface.react_pointer_move(x_pt, y_pt, mods, host);
@@ -974,10 +1002,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 mods,
             } => {
                 if vault_unlocked
-                    && !state.danger_dialog.is_open()
-                    && !state.auth_dialog.is_open()
-                    && !state.sftp.is_diff_modal_open()
-                    && !state.host_explorer.is_modal_open()
+                    && !state.has_blocking_modal()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
                     host.record_vault_activity(frame.now_secs);
@@ -991,12 +1016,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 button,
                 mods,
             } => {
-                if vault_unlocked
-                    && !state.danger_dialog.is_open()
-                    && !state.auth_dialog.is_open()
-                    && !state.sftp.is_diff_modal_open()
-                    && !state.host_explorer.is_modal_open()
-                {
+                if vault_unlocked && !state.has_blocking_modal() {
                     if !state.snippets.is_editor_open() && state.snippets.captures_input() {
                         state.snippets.set_input_focused(false);
                     }
@@ -1018,10 +1038,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 mods,
             } => {
                 if vault_unlocked
-                    && !state.danger_dialog.is_open()
-                    && !state.auth_dialog.is_open()
-                    && !state.sftp.is_diff_modal_open()
-                    && !state.host_explorer.is_modal_open()
+                    && !state.has_blocking_modal()
                     && let Some(surface) = state.terminal_mut(pane_id)
                 {
                     changed |= surface.react_pointer_drag(x_pt, y_pt, button, mods, host);
@@ -1036,10 +1053,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 cancelled,
             } => {
                 if vault_unlocked
-                    && !state.danger_dialog.is_open()
-                    && !state.auth_dialog.is_open()
-                    && !state.sftp.is_diff_modal_open()
-                    && !state.host_explorer.is_modal_open()
+                    && !state.has_blocking_modal()
                     && let Some(surface) = state.terminal_mut(pane_id)
                 {
                     changed |= surface.react_pointer_up(x_pt, y_pt, button, mods, cancelled, host);
@@ -1052,10 +1066,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 mods,
             } => {
                 if vault_unlocked
-                    && !state.danger_dialog.is_open()
-                    && !state.auth_dialog.is_open()
-                    && !state.sftp.is_diff_modal_open()
-                    && !state.host_explorer.is_modal_open()
+                    && !state.has_blocking_modal()
                     && let Some(surface) = state.terminal_mut(pane_id)
                 {
                     changed |= surface.react_pointer_move(x_pt, y_pt, mods, host);
@@ -1074,10 +1085,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 mods,
             } => {
                 if vault_unlocked
-                    && !state.danger_dialog.is_open()
-                    && !state.auth_dialog.is_open()
-                    && !state.sftp.is_diff_modal_open()
-                    && !state.host_explorer.is_modal_open()
+                    && !state.has_blocking_modal()
                     && let Some(surface) = state.terminal_mut(pane_id)
                 {
                     host.record_vault_activity(frame.now_secs);
@@ -1094,10 +1102,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             }
             TickInput::PaneHoverLinkAction { pane_id, action } => {
                 if vault_unlocked
-                    && !state.danger_dialog.is_open()
-                    && !state.auth_dialog.is_open()
-                    && !state.sftp.is_diff_modal_open()
-                    && !state.host_explorer.is_modal_open()
+                    && !state.has_blocking_modal()
                     && let Some(surface) = state.terminal_mut(pane_id)
                 {
                     host.record_vault_activity(frame.now_secs);
@@ -1106,10 +1111,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             }
             TickInput::PointerSelectStart { x_pt, y_pt } => {
                 if vault_unlocked
-                    && !state.danger_dialog.is_open()
-                    && !state.auth_dialog.is_open()
-                    && !state.sftp.is_diff_modal_open()
-                    && !state.host_explorer.is_modal_open()
+                    && !state.has_blocking_modal()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
                     changed |= surface.react_pointer_select_start(x_pt, y_pt);
@@ -1117,10 +1119,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             }
             TickInput::PointerSelectMove { x_pt, y_pt } => {
                 if vault_unlocked
-                    && !state.danger_dialog.is_open()
-                    && !state.auth_dialog.is_open()
-                    && !state.sftp.is_diff_modal_open()
-                    && !state.host_explorer.is_modal_open()
+                    && !state.has_blocking_modal()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
                     changed |= surface.react_pointer_select_move(x_pt, y_pt);
@@ -1132,10 +1131,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 cancelled,
             } => {
                 if vault_unlocked
-                    && !state.danger_dialog.is_open()
-                    && !state.auth_dialog.is_open()
-                    && !state.sftp.is_diff_modal_open()
-                    && !state.host_explorer.is_modal_open()
+                    && !state.has_blocking_modal()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
                     changed |= surface.react_pointer_select_end(x_pt, y_pt, cancelled);
@@ -1143,10 +1139,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             }
             TickInput::PointerHover { x_pt, y_pt } => {
                 if vault_unlocked
-                    && !state.danger_dialog.is_open()
-                    && !state.auth_dialog.is_open()
-                    && !state.sftp.is_diff_modal_open()
-                    && !state.host_explorer.is_modal_open()
+                    && !state.has_blocking_modal()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
                     changed |= surface.react_pointer_hover(x_pt, y_pt);
@@ -1167,10 +1160,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             }
             TickInput::HoverLinkAction(action) => {
                 if vault_unlocked
-                    && !state.danger_dialog.is_open()
-                    && !state.auth_dialog.is_open()
-                    && !state.sftp.is_diff_modal_open()
-                    && !state.host_explorer.is_modal_open()
+                    && !state.has_blocking_modal()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
                     host.record_vault_activity(frame.now_secs);
@@ -1302,10 +1292,57 @@ fn resolve_auto_expect_stage(
     {
         return AutoExpectStage::BastionInteraction;
     }
-    if state.is_host_auto_expect(summary.host_id) || host.is_host_auto_expect(summary.host_id) {
+    let bound_auto_expect = state
+        .auto_expect_override(summary.host_id)
+        .unwrap_or_else(|| host.is_host_auto_expect(summary.host_id));
+    if bound_auto_expect {
         return AutoExpectStage::BoundHost;
     }
     AutoExpectStage::Inactive
+}
+
+fn arm_post_connect_bastion_for_host(
+    state: &mut AppState,
+    host: &dyn TickHost,
+    host_id: HostId,
+    fallback_pane: PaneId,
+) {
+    let mut matched = false;
+    let pane_ids: Vec<PaneId> = state.terminals.keys().copied().collect();
+    for pid in pane_ids {
+        if host.pane_summary(pid).is_some_and(|s| s.host_id == host_id) {
+            state.post_connect_bastion_panes.insert(pid);
+            matched = true;
+        }
+    }
+    if !matched {
+        state.post_connect_bastion_panes.insert(fallback_pane);
+    }
+}
+
+fn disarm_post_connect_bastion_for_host(
+    state: &mut AppState,
+    host: &dyn TickHost,
+    host_id: HostId,
+    fallback_pane: PaneId,
+) {
+    let mut matched = false;
+    let pane_ids: Vec<PaneId> = state.terminals.keys().copied().collect();
+    for pid in pane_ids {
+        if host.pane_summary(pid).is_some_and(|s| s.host_id == host_id) {
+            state.post_connect_bastion_panes.remove(&pid);
+            matched = true;
+        }
+    }
+    if !matched {
+        state.post_connect_bastion_panes.remove(&fallback_pane);
+    }
+}
+
+fn disarm_post_connect_bastion(state: &mut AppState, host: &mut dyn TickHost, pane_id: PaneId) {
+    if state.post_connect_bastion_panes.remove(&pane_id) {
+        let _ = reconcile_auto_expect_output_streaming(state, host);
+    }
 }
 
 fn reconcile_auto_expect_output_streaming(state: &mut AppState, host: &mut dyn TickHost) -> bool {
@@ -1330,6 +1367,7 @@ fn reconcile_auto_expect_output_streaming(state: &mut AppState, host: &mut dyn T
 fn cleanup_closed_pane_plugin_state(state: &mut AppState, pane_id: PaneId) {
     state.highlight_caches.remove(&pane_id);
     state.bastion_interaction_panes.remove(&pane_id);
+    state.post_connect_bastion_panes.remove(&pane_id);
     state.synced_output_line_enabled.remove(&pane_id);
     state.plugin_runtime.clear_auto_expect_pane(pane_id);
 }
@@ -2020,11 +2058,19 @@ fn route_command(
             source,
         } => dispatch_command_batch(state, host, targets, payload, source),
         AppCommand::SetHostStrictDangerGuard { host_id, enabled } => {
-            state.set_host_strict_danger_guard(host_id, enabled);
+            if host.set_host_strict_danger_guard(host_id, enabled) {
+                state.strict_danger_guard_hosts.remove(&host_id);
+            } else {
+                state.set_host_strict_danger_guard(host_id, enabled);
+            }
             true
         }
         AppCommand::SetHostAutoExpect { host_id, enabled } => {
-            state.set_host_auto_expect(host_id, enabled);
+            if host.set_host_auto_expect(host_id, enabled) {
+                state.auto_expect_hosts.remove(&host_id);
+            } else {
+                state.set_host_auto_expect(host_id, enabled);
+            }
             let _ = reconcile_auto_expect_output_streaming(state, host);
             true
         }
@@ -2054,6 +2100,10 @@ fn process_pane_output_line_auto_expect(
     line: String,
     now_secs: f64,
 ) -> bool {
+    // Never transmit background auto-expect replies or overwrite an active Danger Guard dialog.
+    if state.danger_dialog.is_open() {
+        return false;
+    }
     let stage = resolve_auto_expect_stage(state, host, pane_id);
     if stage == AutoExpectStage::Inactive {
         return false;
@@ -2068,7 +2118,7 @@ fn process_pane_output_line_auto_expect(
         environment: summary.environment,
         stage,
         line,
-        totp_code: None,
+        totp_code: host.current_totp_for_host(summary.host_id),
     };
     let Ok(decision) = state.plugin_runtime.evaluate_auto_expect(&ctx, now_secs) else {
         return false;
@@ -2148,17 +2198,22 @@ fn react_focused_terminal_key(
     key: &TerminalKey,
     mods: TerminalModifiers,
 ) -> bool {
-    let Some(surface) = state.focused_terminal_mut() else {
-        return false;
+    let (pane_id, is_focused) = match state.focused_terminal() {
+        Some(surface) => (surface.pane_id(), surface.focused()),
+        None => return false,
     };
-    if is_terminal_enter_key(key, mods)
-        && surface.focused()
+    let passes_to_terminal = is_focused
         && route_key_layered(DEFAULT_BINDS, key, mods, true, |_, _| false)
-            == KeyRouteOutcome::PassToTerminal
+            == KeyRouteOutcome::PassToTerminal;
+    if is_terminal_enter_key(key, mods)
+        && passes_to_terminal
         && let Some(bytes) = KeyEncoder::encode(key, mods)
     {
-        let pane_id = surface.pane_id();
-        if surface.scroll_offset() > 0 {
+        disarm_post_connect_bastion(state, host, pane_id);
+        if state
+            .terminal(pane_id)
+            .is_some_and(|surface| surface.scroll_offset() > 0)
+        {
             TerminalHost::push_command(
                 host,
                 AppCommand::ScrollPane {
@@ -2177,23 +2232,30 @@ fn react_focused_terminal_key(
         );
         return true;
     }
-    surface.react_key(key, mods, host)
+    let handled = state
+        .terminal_mut(pane_id)
+        .is_some_and(|surface| surface.react_key(key, mods, host));
+    if handled && passes_to_terminal && KeyEncoder::encode(key, mods).is_some() {
+        disarm_post_connect_bastion(state, host, pane_id);
+    }
+    handled
 }
 
 fn react_focused_terminal_paste(state: &mut AppState, host: &mut dyn TickHost, text: &str) -> bool {
-    let Some(surface) = state.focused_terminal_mut() else {
-        return false;
+    let (pane_id, bracketed, scroll_offset) = match state.focused_terminal() {
+        Some(surface) if surface.focused() && !text.is_empty() => (
+            surface.pane_id(),
+            surface.snapshot().bracketed_paste_mode,
+            surface.scroll_offset(),
+        ),
+        _ => return false,
     };
-    if !surface.focused() || text.is_empty() {
-        return false;
-    }
-    let pane_id = surface.pane_id();
-    let bracketed = surface.snapshot().bracketed_paste_mode;
     let encoded = encode_paste(text, bracketed);
     if encoded.is_empty() {
         return false;
     }
-    if surface.scroll_offset() > 0 {
+    disarm_post_connect_bastion(state, host, pane_id);
+    if scroll_offset > 0 {
         TerminalHost::push_command(
             host,
             AppCommand::ScrollPane {
@@ -2211,6 +2273,31 @@ fn react_focused_terminal_paste(state: &mut AppState, host: &mut dyn TickHost, t
         },
     );
     true
+}
+
+fn react_focused_terminal_ime_commit(
+    state: &mut AppState,
+    host: &mut dyn TickHost,
+    text: &str,
+) -> bool {
+    if text.contains(['\r', '\n']) {
+        let cleared = state
+            .focused_terminal_mut()
+            .is_some_and(TerminalSurfaceState::react_ime_cancel);
+        let sent = react_focused_terminal_paste(state, host, text);
+        return cleared || sent;
+    }
+    let focused_pane = state
+        .focused_terminal()
+        .filter(|surface| surface.focused() && !text.is_empty())
+        .map(TerminalSurfaceState::pane_id);
+    let handled = state
+        .focused_terminal_mut()
+        .is_some_and(|surface| surface.react_ime_commit(text, host));
+    if let Some(pane_id) = focused_pane {
+        disarm_post_connect_bastion(state, host, pane_id);
+    }
+    handled
 }
 
 fn decode_payload_for_danger_scan(payload: &[u8]) -> String {
@@ -2257,6 +2344,15 @@ fn apply_danger_dialog_action(
             )
         }
     }
+}
+
+struct BlockingMatch {
+    is_prod: bool,
+    severity: DangerSeverity,
+    rule_id: String,
+    reason: String,
+    matched_text: String,
+    command_preview: String,
 }
 
 /// Single unified outgoing command batch exit in Phase 3 (`React`).
@@ -2309,7 +2405,7 @@ fn dispatch_command_batch(
     };
 
     let mut affected_panes = Vec::with_capacity(live_targets.len());
-    let mut blocking_match: Option<(bool, DangerSeverity, String, String, String, String)> = None;
+    let mut blocking_match: Option<BlockingMatch> = None;
 
     for summary in &live_targets {
         let pane_id = summary.pane_id;
@@ -2325,8 +2421,9 @@ fn dispatch_command_batch(
             | CommandBatchSource::SnippetBroadcast
             | CommandBatchSource::AutoExpect => payload_text.clone().unwrap_or_default(),
         };
-        let strict_prod_mode = state.is_host_strict_danger_guard(summary.host_id)
-            || host.is_pane_strict_danger_guard(pane_id);
+        let strict_prod_mode = state
+            .strict_danger_guard_override(summary.host_id)
+            .unwrap_or_else(|| host.is_pane_strict_danger_guard(pane_id));
 
         let check_ctx = DangerCheckContext {
             command_line: command_line.clone(),
@@ -2362,19 +2459,20 @@ fn dispatch_command_batch(
                 let is_prod = summary.environment == Environment::Prod;
                 let replace = match &blocking_match {
                     None => true,
-                    Some((prev_prod, prev_sev, _, _, _, _)) => {
-                        (is_prod && !*prev_prod) || (is_prod == *prev_prod && severity > *prev_sev)
+                    Some(prev) => {
+                        (is_prod && !prev.is_prod)
+                            || (is_prod == prev.is_prod && severity > prev.severity)
                     }
                 };
                 if replace {
-                    blocking_match = Some((
+                    blocking_match = Some(BlockingMatch {
                         is_prod,
                         severity,
                         rule_id,
                         reason,
                         matched_text,
-                        command_line,
-                    ));
+                        command_preview: command_line,
+                    });
                 }
                 true
             }
@@ -2389,26 +2487,26 @@ fn dispatch_command_batch(
         });
     }
 
-    if let Some((_, severity, rule_id, reason, matched_text, command_preview)) = blocking_match {
+    if let Some(m) = blocking_match {
         let live_pane_ids: Vec<PaneId> = live_targets.iter().map(|s| s.pane_id).collect();
         state.danger_dialog.open(BlockedCommandBatch {
             targets: live_pane_ids.clone(),
             skipped_targets,
             payload,
             source,
-            command_preview,
-            rule_id: rule_id.clone(),
-            severity,
-            reason: reason.clone(),
-            matched_text,
+            command_preview: m.command_preview,
+            rule_id: m.rule_id.clone(),
+            severity: m.severity,
+            reason: m.reason.clone(),
+            matched_text: m.matched_text,
             affected_panes,
         });
         TerminalHost::emit_event(
             host,
             AppEvent::DangerGuardBlocked {
                 targets: live_pane_ids,
-                rule_id,
-                reason,
+                rule_id: m.rule_id,
+                reason: m.reason,
                 source,
             },
         );
