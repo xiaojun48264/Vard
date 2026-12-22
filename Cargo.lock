@@ -4473,6 +4473,7 @@ dependencies = [
  "rune-kit",
  "russh",
  "russh-sftp",
+ "serde_json",
  "sftp-core",
  "sha2 0.11.3",
  "ssh-core",
@@ -4481,6 +4482,10 @@ dependencies = [
  "vault-core",
  "vt-core",
 ]
+
+[[package]]
+name = "vard-desktop-thin"
+version = "0.1.0"
 
 [[package]]
 name = "vault-core"

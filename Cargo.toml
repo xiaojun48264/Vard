@@ -15,6 +15,7 @@ members = [
     "features/feature-terminal-surface",
     "features/feature-metrics-bar",
     "apps/desktop",
+    "apps/desktop-thin",
 ]
 
 [workspace.package]

@@ -1,0 +1,5 @@
+[
+  {"t": 0.02, "type": "mark", "name": "reconnecting_banner"},
+  {"t": 0.12, "type": "click", "key": "vard-reconnect-now-btn"},
+  {"t": 0.28, "type": "mark", "name": "after_manual_retry"}
+]

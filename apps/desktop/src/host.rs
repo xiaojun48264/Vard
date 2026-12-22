@@ -91,6 +91,7 @@ pub struct DesktopHost {
     tunnel: DesktopTunnelRuntime,
     strict_danger_guard_hosts: HashSet<HostId>,
     auto_expect_hosts: HashSet<HostId>,
+    scene_snapshots: BTreeMap<PaneId, RenderSnapshot>,
 }
 
 impl DesktopHost {
@@ -207,6 +208,7 @@ impl DesktopHost {
             tunnel: DesktopTunnelRuntime::new_disconnected(waker_for_tunnel),
             strict_danger_guard_hosts: HashSet::new(),
             auto_expect_hosts: HashSet::new(),
+            scene_snapshots: BTreeMap::new(),
         }
     }
 
@@ -306,6 +308,7 @@ impl DesktopHost {
             tunnel: DesktopTunnelRuntime::new_disconnected(waker_for_tunnel),
             strict_danger_guard_hosts: HashSet::new(),
             auto_expect_hosts: HashSet::new(),
+            scene_snapshots: BTreeMap::new(),
         }
     }
 
@@ -399,6 +402,7 @@ impl DesktopHost {
             tunnel,
             strict_danger_guard_hosts: HashSet::new(),
             auto_expect_hosts: HashSet::new(),
+            scene_snapshots: BTreeMap::new(),
         }
     }
 
@@ -451,6 +455,25 @@ impl DesktopHost {
             pane.summary.host_label = host_label.into();
             pane.summary.environment = environment;
         }
+    }
+
+    /// Injects a deterministic [`RenderSnapshot`] into `pane_id` for hermetic headless UI scenes,
+    /// detaching any local loopback worker off-thread so async loopback banners cannot overwrite it.
+    pub fn inject_pane_snapshot_for_scene(&mut self, pane_id: PaneId, snapshot: RenderSnapshot) {
+        if let Some(pane) = self.panes.get_mut(&pane_id) {
+            let worker = pane.worker.take();
+            let backend = pane.backend.take();
+            if worker.is_some() || backend.is_some() {
+                let reaper = PaneRuntime {
+                    summary: pane.summary.clone(),
+                    worker,
+                    backend,
+                    metrics_transport: None,
+                };
+                reaper.shutdown_nonblocking();
+            }
+        }
+        self.scene_snapshots.insert(pane_id, snapshot);
     }
 
     /// Enables or disables per-**Host** strict screen-scraping mode on Alternate Screen (`ADR-0004`).
@@ -712,6 +735,9 @@ impl Drop for DesktopHost {
 
 impl TerminalHost for DesktopHost {
     fn take_dirty_snapshot(&mut self, pane_id: PaneId) -> Option<RenderSnapshot> {
+        if let Some(snapshot) = self.scene_snapshots.remove(&pane_id) {
+            return Some(snapshot);
+        }
         let pane = self.panes.get(&pane_id)?;
         if let Some(worker) = pane.worker.as_ref() {
             // Microsecond O(1) swap: only lock `FairMutex` when dirty, moving the snapshot out
