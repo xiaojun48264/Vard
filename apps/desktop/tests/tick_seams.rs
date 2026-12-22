@@ -194,6 +194,24 @@ impl app_kernel::MetricsHost for FakeHost {
     }
 }
 
+impl app_kernel::SnippetsHost for FakeHost {
+    fn snippet_pane_summaries(&self) -> Vec<PaneSummary> {
+        vec![self.summary.clone()]
+    }
+
+    fn snippet_focused_pane(&self) -> Option<PaneId> {
+        Some(self.owned_pane_id)
+    }
+
+    fn queue_snippet_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+
+    fn emit_snippet_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
+}
+
 impl TickHost for FakeHost {
     fn send_vt_control(&mut self, pane_id: PaneId, ctrl: VtControl) -> bool {
         if pane_id != self.owned_pane_id {

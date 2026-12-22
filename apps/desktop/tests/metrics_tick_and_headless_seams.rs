@@ -191,6 +191,24 @@ impl MetricsHost for FakeMetricsTickHost {
     }
 }
 
+impl app_kernel::SnippetsHost for FakeMetricsTickHost {
+    fn snippet_pane_summaries(&self) -> Vec<PaneSummary> {
+        self.panes.values().cloned().collect()
+    }
+
+    fn snippet_focused_pane(&self) -> Option<PaneId> {
+        self.focused
+    }
+
+    fn queue_snippet_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+
+    fn emit_snippet_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
+}
+
 impl TickHost for FakeMetricsTickHost {
     fn send_vt_control(&mut self, _pane_id: PaneId, _ctrl: VtControl) -> bool {
         true

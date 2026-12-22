@@ -162,6 +162,24 @@ impl app_kernel::MetricsHost for FakeVaultTickHost {
     }
 }
 
+impl app_kernel::SnippetsHost for FakeVaultTickHost {
+    fn snippet_pane_summaries(&self) -> Vec<PaneSummary> {
+        Vec::new()
+    }
+
+    fn snippet_focused_pane(&self) -> Option<PaneId> {
+        Some(PaneId(1))
+    }
+
+    fn queue_snippet_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+
+    fn emit_snippet_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
+}
+
 impl TickHost for FakeVaultTickHost {
     fn send_vt_control(&mut self, _pane_id: PaneId, _ctrl: VtControl) -> bool {
         true

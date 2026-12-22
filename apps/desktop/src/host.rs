@@ -11,9 +11,10 @@ use app_kernel::{
     AppCommand, AppEvent, ClosePaneOutcome, CloseTabOutcome, CreateTabOutcome, DetachedWindowId,
     Environment, GroupId, HostDraft, HostExplorerHost, HostGroupSummary, HostId, HostSummary,
     MetricsHost, MetricsSample, MetricsTarget, OpenHostTarget, PaneId, PaneSummary, PersistTarget,
-    PtySendResult, ReattachTabOutcome, SftpEvent, SftpHost, SplitAxis, SplitId, SplitPaneOutcome,
-    TabId, TabSummary, TearOffTabOutcome, TerminalHost, VaultHost, VaultStatusProjection,
-    WorkspaceHost, WorkspaceLayout, WorkspaceSummary, WorkspaceVisibilityDiff,
+    PtySendResult, ReattachTabOutcome, SftpEvent, SftpHost, SnippetDraft, SnippetId,
+    SnippetSummary, SnippetsHost, SplitAxis, SplitId, SplitPaneOutcome, TabId, TabSummary,
+    TearOffTabOutcome, TerminalHost, VaultHost, VaultStatusProjection, WorkspaceHost,
+    WorkspaceLayout, WorkspaceSummary, WorkspaceVisibilityDiff,
 };
 use crossbeam_channel::{Receiver, TryRecvError};
 use parking_lot::Mutex;
@@ -765,6 +766,18 @@ impl VaultHost for DesktopHost {
         self.vault.delete_group(group_id)
     }
 
+    fn snippet_summaries(&self) -> Vec<SnippetSummary> {
+        self.vault.snippet_summaries()
+    }
+
+    fn upsert_snippet(&mut self, draft: SnippetDraft) -> Result<SnippetId, String> {
+        self.vault.upsert_snippet(draft)
+    }
+
+    fn delete_snippet(&mut self, snippet_id: SnippetId) -> Result<bool, String> {
+        self.vault.delete_snippet(snippet_id)
+    }
+
     fn mark_vault_dirty(&mut self) {
         self.vault.mark_vault_dirty();
     }
@@ -818,6 +831,24 @@ impl MetricsHost for DesktopHost {
     }
 
     fn emit_metrics_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
+}
+
+impl SnippetsHost for DesktopHost {
+    fn snippet_pane_summaries(&self) -> Vec<PaneSummary> {
+        self.panes.values().map(|p| p.summary.clone()).collect()
+    }
+
+    fn snippet_focused_pane(&self) -> Option<PaneId> {
+        self.layout.focused_pane_id
+    }
+
+    fn queue_snippet_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+
+    fn emit_snippet_event(&mut self, event: AppEvent) {
         self.events.push(event);
     }
 }

@@ -15,7 +15,8 @@ use std::thread::{self, JoinHandle};
 
 use app_kernel::{
     AppCommand, AppEvent, GroupId, HostDraft, HostGroupSummary, HostId, HostSummary, PersistTarget,
-    RedactedString, VaultLockState, VaultStatusProjection, VaultUnlockMode,
+    RedactedString, SnippetDraft, SnippetId, SnippetSummary, VaultLockState, VaultStatusProjection,
+    VaultUnlockMode,
 };
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use parking_lot::Mutex;
@@ -26,9 +27,10 @@ use ssh_core::{
 };
 use vault_core::{
     Argon2Params, EnvelopeSwitchContext, HostGroup, InMemorySecretStore, MergedHost,
-    OsKeyringSecretStore, SecretStore, SecretString, SshConfigImportResult, UnlockMode, VaultData,
-    VaultEnvelope, VaultError, VaultHostEntry, VaultSession, atomic_write_private,
-    export_managed_ssh_config_atomic, import_ssh_config_readonly, merge_vault_and_ssh_hosts,
+    OsKeyringSecretStore, SecretStore, SecretString, SnippetRecord, SshConfigImportResult,
+    UnlockMode, VaultData, VaultEnvelope, VaultError, VaultHostEntry, VaultSession,
+    atomic_write_private, export_managed_ssh_config_atomic, import_ssh_config_readonly,
+    merge_vault_and_ssh_hosts,
 };
 
 use crate::ssh_launch::SshLaunchConfig;
@@ -695,6 +697,69 @@ impl VaultRuntime {
             }
         }
         Ok(true)
+    }
+
+    pub fn snippet_summaries(&self) -> Vec<SnippetSummary> {
+        self.current_data()
+            .map(|d| {
+                d.snippets
+                    .iter()
+                    .map(|s| SnippetSummary {
+                        id: s.id,
+                        name: s.name.clone(),
+                        body: s.body.clone(),
+                        tags: s.tags.clone(),
+                        group_id: s.group_id,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Creates or updates a parameterized **Snippet** inside the encrypted **Vault** (`ADR-0002`).
+    pub fn upsert_snippet(&mut self, draft: SnippetDraft) -> Result<SnippetId, String> {
+        let name = draft.name.trim().to_owned();
+        if name.is_empty() {
+            return Err("Snippet name cannot be empty".to_owned());
+        }
+        if draft.body.trim().is_empty() {
+            return Err("Snippet command body cannot be empty".to_owned());
+        }
+        let data = self.current_data_mut()?;
+
+        if let Some(id) = draft.id
+            && let Some(existing) = data.snippets.iter_mut().find(|s| s.id == id)
+        {
+            existing.name = name;
+            existing.body = draft.body;
+            existing.tags = draft.tags;
+            existing.group_id = draft.group_id;
+            return Ok(id);
+        }
+
+        let next_id = data
+            .snippets
+            .iter()
+            .map(|s| s.id.0)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let id = SnippetId(next_id);
+        data.snippets.push(SnippetRecord {
+            id,
+            name,
+            body: draft.body,
+            tags: draft.tags,
+            group_id: draft.group_id,
+        });
+        Ok(id)
+    }
+
+    pub fn delete_snippet(&mut self, snippet_id: SnippetId) -> Result<bool, String> {
+        let data = self.current_data_mut()?;
+        let before = data.snippets.len();
+        data.snippets.retain(|s| s.id != snippet_id);
+        Ok(data.snippets.len() != before)
     }
 
     /// Resolves a merged **Host** (Vault + read-only `~/.ssh/config`) plus its Vault credentials

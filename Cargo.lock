@@ -1004,6 +1004,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "feature-snippets"
+version = "0.1.0"
+dependencies = [
+ "app-kernel",
+ "app-kit",
+ "bytes",
+ "rune",
+ "rune-kit",
+ "vt-core",
+]
+
+[[package]]
 name = "feature-terminal-surface"
 version = "0.1.0"
 dependencies = [
@@ -3710,6 +3722,7 @@ dependencies = [
  "feature-host-explorer",
  "feature-metrics-bar",
  "feature-sftp-browser",
+ "feature-snippets",
  "feature-terminal-surface",
  "parking_lot",
  "rand 0.10.5",

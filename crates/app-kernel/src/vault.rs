@@ -5,7 +5,9 @@ use std::fmt;
 
 use zeroize::Zeroize;
 
-use crate::{AppCommand, AppEvent, Environment, GroupId, HostId};
+use crate::{
+    AppCommand, AppEvent, Environment, GroupId, HostId, SnippetDraft, SnippetId, SnippetSummary,
+};
 
 /// Unlock mode governing how the **Vault** DEK is wrapped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -177,6 +179,15 @@ pub trait VaultHost {
     }
     fn delete_group(&mut self, _group_id: GroupId) -> Result<bool, String> {
         Err("vault group deletion is not supported by this host".to_owned())
+    }
+    fn snippet_summaries(&self) -> Vec<SnippetSummary> {
+        Vec::new()
+    }
+    fn upsert_snippet(&mut self, _draft: SnippetDraft) -> Result<SnippetId, String> {
+        Err("vault snippet editing is not supported by this host".to_owned())
+    }
+    fn delete_snippet(&mut self, _snippet_id: SnippetId) -> Result<bool, String> {
+        Err("vault snippet deletion is not supported by this host".to_owned())
     }
     fn mark_vault_dirty(&mut self);
     fn mark_vard_ssh_config_dirty(&mut self);

@@ -9,6 +9,7 @@ members = [
     "crates/vt-core",
     "features/feature-host-explorer",
     "features/feature-sftp-browser",
+    "features/feature-snippets",
     "features/feature-terminal-surface",
     "features/feature-metrics-bar",
     "apps/desktop",
@@ -28,6 +29,7 @@ vault-core = { path = "crates/vault-core" }
 vt-core = { path = "crates/vt-core" }
 feature-host-explorer = { path = "features/feature-host-explorer" }
 feature-sftp-browser = { path = "features/feature-sftp-browser" }
+feature-snippets = { path = "features/feature-snippets" }
 feature-terminal-surface = { path = "features/feature-terminal-surface" }
 feature-metrics-bar = { path = "features/feature-metrics-bar" }
 
