@@ -341,6 +341,24 @@ impl TunnelHost for FakeMixedEnvHost {
     }
 }
 
+impl app_kernel::SnippetsHost for FakeMixedEnvHost {
+    fn snippet_pane_summaries(&self) -> Vec<PaneSummary> {
+        self.summaries.values().cloned().collect()
+    }
+
+    fn snippet_focused_pane(&self) -> Option<PaneId> {
+        self.layout.focused_pane_id
+    }
+
+    fn queue_snippet_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+
+    fn emit_snippet_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
+}
+
 impl TickHost for FakeMixedEnvHost {
     fn send_vt_control(&mut self, _pane_id: PaneId, _ctrl: VtControl) -> bool {
         true

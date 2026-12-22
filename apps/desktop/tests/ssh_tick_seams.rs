@@ -185,6 +185,24 @@ impl app_kernel::TunnelHost for FakeSshHost {
     }
 }
 
+impl app_kernel::SnippetsHost for FakeSshHost {
+    fn snippet_pane_summaries(&self) -> Vec<PaneSummary> {
+        vec![self.summary.clone()]
+    }
+
+    fn snippet_focused_pane(&self) -> Option<PaneId> {
+        Some(self.pane_id)
+    }
+
+    fn queue_snippet_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+
+    fn emit_snippet_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
+}
+
 impl TickHost for FakeSshHost {
     fn send_vt_control(&mut self, _pane_id: PaneId, _ctrl: VtControl) -> bool {
         true
@@ -708,6 +726,21 @@ impl app_kernel::TunnelHost for MultiPaneFakeSshHost {
         self.commands.push_back(cmd);
     }
     fn emit_tunnel_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
+}
+
+impl app_kernel::SnippetsHost for MultiPaneFakeSshHost {
+    fn snippet_pane_summaries(&self) -> Vec<PaneSummary> {
+        self.panes.values().cloned().collect()
+    }
+    fn snippet_focused_pane(&self) -> Option<PaneId> {
+        self.layout.focused_pane_id
+    }
+    fn queue_snippet_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+    fn emit_snippet_event(&mut self, event: AppEvent) {
         self.events.push(event);
     }
 }

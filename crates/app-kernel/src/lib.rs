@@ -45,6 +45,9 @@ pub use tunnel::{
     TunnelStatus, TunnelTrafficSnapshot,
 };
 
+pub mod snippets;
+pub use snippets::{CommandBatchSource, SnippetDraft, SnippetId, SnippetSummary, SnippetsHost};
+
 // ---- Canonical Domain IDs (GLOSSARY.md) ----
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -284,6 +287,15 @@ pub enum AppCommand {
     TunnelDelete {
         tunnel_id: TunnelId,
     },
+    /// Unified outgoing command batch routed centrally through Phase 3 (`React`) so downstream
+    /// **Danger Guard** (`ADR-0004`) gates single-Pane commands, pastes, and multi-Pane broadcasts
+    /// through one non-bypassable contract.
+    SendCommandBatch {
+        targets: Vec<PaneId>,
+        payload: Bytes,
+        source: CommandBatchSource,
+    },
+    ToggleSnippetsPanel,
 }
 
 /// Observable events produced during a tick cycle for telemetry, UI feedback, and deterministic tests.
@@ -451,6 +463,18 @@ pub enum AppEvent {
     },
     TunnelValidationFailed {
         reason: String,
+    },
+    CommandBatchDispatched {
+        targets: Vec<PaneId>,
+        skipped_targets: Vec<PaneId>,
+        payload_len: usize,
+        source: CommandBatchSource,
+    },
+    SnippetSaved {
+        snippet_id: SnippetId,
+    },
+    SnippetDeleted {
+        snippet_id: SnippetId,
     },
 }
 

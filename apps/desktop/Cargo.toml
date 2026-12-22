@@ -13,6 +13,7 @@ feature-host-explorer.workspace = true
 feature-metrics-bar.workspace = true
 feature-port-forward.workspace = true
 feature-sftp-browser.workspace = true
+feature-snippets.workspace = true
 feature-terminal-surface.workspace = true
 parking_lot.workspace = true
 rune.workspace = true

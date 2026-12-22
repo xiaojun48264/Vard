@@ -6,16 +6,19 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use app_kernel::{
-    AppCommand, AppEvent, Environment, HostExplorerHost, HostId, MetricsHost, OpenHostTarget,
-    PaneId, PersistTarget, PtySendResult, RedactedString, SftpHost, SftpTargetContext, SplitAxis,
-    SplitId, TabId, TerminalHost, TunnelHost, VaultHost, VaultLockState, VaultStatusProjection,
-    VaultUnlockMode, WorkspaceHost, WorkspaceLayout, WorkspaceVisibilityDiff,
+    AppCommand, AppEvent, CommandBatchSource, Environment, HostExplorerHost, HostId, MetricsHost,
+    OpenHostTarget, PaneId, PersistTarget, PtySendResult, RedactedString, SftpHost,
+    SftpTargetContext, SnippetsHost, SplitAxis, SplitId, TabId, TerminalHost, TunnelHost,
+    VaultHost, VaultLockState, VaultStatusProjection, VaultUnlockMode, WorkspaceHost,
+    WorkspaceLayout, WorkspaceVisibilityDiff,
 };
 use app_kit::EnvironmentTokens;
+use bytes::Bytes;
 use feature_host_explorer::{HostExplorerAction, HostExplorerState};
 use feature_metrics_bar::MetricsBarState;
 use feature_port_forward::{PortForwardAction, PortForwardState};
 use feature_sftp_browser::SftpBrowserState;
+use feature_snippets::{SnippetsAction, SnippetsState};
 use feature_terminal_surface::{HoverLinkAction, TerminalSurfaceState};
 use rune_kit::shell::{PaneState, TabDragState};
 use ssh_core::{AuthChallenge, SshEvent, TransportSessionState};
@@ -168,6 +171,7 @@ pub enum TickInput {
     AuthDialog(AuthDialogAction),
     HostExplorer(HostExplorerAction),
     PortForward(PortForwardAction),
+    Snippets(SnippetsAction),
     Command(AppCommand),
 }
 
@@ -189,7 +193,14 @@ pub struct OpenHostPaneOutcome {
 /// Keeping `send_vt_control` and `try_send_pty` here (rather than on Tier-2 `TerminalHost`)
 /// guarantees features route all side-effecting PTY/VT traffic through `AppCommand`.
 pub trait TickHost:
-    TerminalHost + WorkspaceHost + VaultHost + HostExplorerHost + SftpHost + MetricsHost + TunnelHost
+    TerminalHost
+    + WorkspaceHost
+    + VaultHost
+    + HostExplorerHost
+    + SftpHost
+    + MetricsHost
+    + TunnelHost
+    + SnippetsHost
 {
     fn send_vt_control(&mut self, pane_id: PaneId, ctrl: VtControl) -> bool;
     fn try_send_pty(&mut self, pane_id: PaneId, outbound: PtyOutbound) -> PtySendResult;
@@ -286,6 +297,7 @@ pub struct AppState {
     pub vault_password_input: RedactedString,
     pub metrics_bar: MetricsBarState,
     pub port_forward: PortForwardState,
+    pub snippets: SnippetsState,
     active_tab_id: TabId,
     focused_pane_id: Option<PaneId>,
     pending_inputs: VecDeque<TickInput>,
@@ -344,6 +356,7 @@ impl AppState {
             vault_password_input: RedactedString::default(),
             metrics_bar: MetricsBarState::new(),
             port_forward: PortForwardState::new(),
+            snippets: SnippetsState::new(),
             active_tab_id: layout.active_tab_id,
             focused_pane_id: layout.focused_pane_id,
             pending_inputs: VecDeque::new(),
@@ -397,7 +410,7 @@ impl AppState {
 
     /// Whether Phase 2 (`Derive`) has pending UI projection updates invalidated by Phase 3 (`React`).
     pub fn needs_derive(&self) -> bool {
-        self.host_explorer.needs_derive()
+        self.host_explorer.needs_derive() || self.snippets.needs_derive()
     }
 
     /// Total backpressure drop counter aggregated across all live **Pane**s.
@@ -564,6 +577,7 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
 
     changed |= sync_metrics_target_from_focused_pane(state, host);
     changed |= state.port_forward.derive(host);
+    changed |= state.snippets.derive(host);
 
     changed
 }
@@ -591,6 +605,9 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.port_forward.is_form_open() {
                     host.record_vault_activity(frame.now_secs);
                     state.port_forward.react_key(&key, mods, host)
+                } else if state.snippets.captures_input() {
+                    host.record_vault_activity(frame.now_secs);
+                    state.snippets.react_key(&key, mods, host)
                 } else {
                     host.record_vault_activity(frame.now_secs);
                     if let Some(surface) = state.focused_terminal_mut() {
@@ -660,6 +677,9 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.port_forward.is_form_open() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.port_forward.react_paste(&text);
+                } else if state.snippets.captures_input() {
+                    host.record_vault_activity(frame.now_secs);
+                    changed |= state.snippets.react_paste(&text, host);
                 } else if let Some(surface) = state.focused_terminal_mut() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= surface.react_paste(&text, host);
@@ -669,6 +689,8 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
                     && !state.host_explorer.is_modal_open()
+                    && !state.port_forward.is_form_open()
+                    && !state.snippets.captures_input()
                     && let Some(surface) = state.focused_terminal_mut()
                 {
                     changed |= surface.react_ime_preedit(text, cursor_range);
@@ -686,6 +708,9 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.port_forward.is_form_open() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.port_forward.react_ime_commit(&text);
+                } else if state.snippets.captures_input() {
+                    host.record_vault_activity(frame.now_secs);
+                    changed |= state.snippets.react_ime_commit(&text, host);
                 } else if let Some(surface) = state.focused_terminal_mut() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= surface.react_ime_commit(&text, host);
@@ -705,10 +730,14 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 if vault_unlocked
                     && !state.auth_dialog.is_open()
                     && !state.host_explorer.is_modal_open()
-                    && let Some(surface) = state.focused_terminal_mut()
                 {
-                    host.record_vault_activity(frame.now_secs);
-                    changed |= surface.react_pointer_down(x_pt, y_pt, button, mods, host);
+                    if !state.snippets.is_editor_open() && state.snippets.captures_input() {
+                        state.snippets.set_input_focused(false);
+                    }
+                    if let Some(surface) = state.focused_terminal_mut() {
+                        host.record_vault_activity(frame.now_secs);
+                        changed |= surface.react_pointer_down(x_pt, y_pt, button, mods, host);
+                    }
                 }
             }
             TickInput::PointerDrag {
@@ -775,6 +804,9 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     && !state.auth_dialog.is_open()
                     && !state.host_explorer.is_modal_open()
                 {
+                    if !state.snippets.is_editor_open() && state.snippets.captures_input() {
+                        state.snippets.set_input_focused(false);
+                    }
                     host.record_vault_activity(frame.now_secs);
                     if state.focused_pane_id != Some(pane_id) {
                         TerminalHost::push_command(host, AppCommand::FocusPane(pane_id));
@@ -950,6 +982,12 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     changed |= state.port_forward.react_action(action, host);
                 }
             }
+            TickInput::Snippets(action) => {
+                if vault_unlocked && !state.auth_dialog.is_open() {
+                    host.record_vault_activity(frame.now_secs);
+                    changed |= state.snippets.react_action(action, host);
+                }
+            }
             TickInput::Command(cmd) => {
                 TerminalHost::push_command(host, cmd);
                 changed = true;
@@ -1084,24 +1122,35 @@ fn apply_visibility_diff(
 
 fn flush_pending_pty_outbound(state: &mut AppState, host: &mut dyn TickHost) -> bool {
     let mut changed = false;
+    let mut remaining = VecDeque::with_capacity(state.pending_pty_outbound.len());
+    let mut full_panes: HashSet<PaneId> = HashSet::new();
+    let mut disconnected_panes: HashSet<PaneId> = HashSet::new();
+
     while let Some((pane_id, outbound)) = state.pending_pty_outbound.pop_front() {
+        if disconnected_panes.contains(&pane_id) {
+            continue;
+        }
+        if full_panes.contains(&pane_id) {
+            remaining.push_back((pane_id, outbound));
+            continue;
+        }
         match host.try_send_pty(pane_id, outbound.clone()) {
             PtySendResult::Sent => {
                 changed = true;
             }
             PtySendResult::Full => {
-                state.pending_pty_outbound.push_front((pane_id, outbound));
-                break;
+                full_panes.insert(pane_id);
+                remaining.push_back((pane_id, outbound));
             }
             PtySendResult::Disconnected => {
-                state
-                    .pending_pty_outbound
-                    .retain(|(queued_pane, _)| *queued_pane != pane_id);
+                disconnected_panes.insert(pane_id);
+                remaining.retain(|(queued_pane, _)| *queued_pane != pane_id);
                 TerminalHost::emit_event(host, AppEvent::PtyDisconnected { pane_id });
                 changed = true;
             }
         }
     }
+    state.pending_pty_outbound = remaining;
     changed
 }
 
@@ -1640,7 +1689,56 @@ fn route_command(
         cmd @ (AppCommand::TunnelStart { .. } | AppCommand::TunnelStop { .. }) => {
             host.handle_tunnel_command(cmd)
         }
+        AppCommand::SendCommandBatch {
+            targets,
+            payload,
+            source,
+        } => dispatch_command_batch(state, host, targets, payload, source),
+        AppCommand::ToggleSnippetsPanel => state.snippets.toggle_panel(),
     }
+}
+
+/// Single unified outgoing command batch exit in Phase 3 (`React`).
+///
+/// Downstream **Danger Guard** (`ADR-0004`, #15) plugs directly into this pre-send gate before
+/// fanout so single-**Pane** commands, pastes, and multi-**Pane** broadcasts cannot bypass
+/// inspection and are blocked atomically if any target **Pane** matches.
+fn dispatch_command_batch(
+    state: &mut AppState,
+    host: &mut dyn TickHost,
+    targets: Vec<PaneId>,
+    payload: Bytes,
+    source: CommandBatchSource,
+) -> bool {
+    if payload.is_empty() {
+        return false;
+    }
+
+    let mut seen = HashSet::with_capacity(targets.len());
+    let mut dispatched_targets = Vec::with_capacity(targets.len());
+    let mut skipped_targets = Vec::new();
+    let payload_len = payload.len();
+
+    for pane_id in targets {
+        if !seen.insert(pane_id) {
+            continue;
+        }
+        // Safely filter out closed Panes without emitting spurious PtyDisconnected errors.
+        if host.pane_summary(pane_id).is_none() {
+            skipped_targets.push(pane_id);
+            continue;
+        }
+        send_pty_nonblocking(state, host, pane_id, PtyOutbound::Bytes(payload.clone()));
+        dispatched_targets.push(pane_id);
+    }
+
+    host.emit_snippet_event(AppEvent::CommandBatchDispatched {
+        targets: dispatched_targets,
+        skipped_targets,
+        payload_len,
+        source,
+    });
+    true
 }
 
 /// Phase 4 (`Persist`): debounces dirty layout/Vault/managed SSH config flags by 500ms after
