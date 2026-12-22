@@ -29,9 +29,10 @@ use vt_core::{PTY_OUTPUT_CHANNEL_CAPACITY, PtyOutbound};
 
 use crate::error::SshError;
 use crate::session::{
-    ChannelOpenedNotifier, JumpHopConfig, SshConnectConfig, SshEvent, VardClientHandler,
-    authenticate_credentials, build_russh_client_config, emit_event, resolve_known_hosts_path,
-    run_pty_channel_io, validate_jump_chain,
+    ChannelOpenedNotifier, ForwardedTcpipChannel, ForwardedTcpipRegistry, JumpHopConfig,
+    SshConnectConfig, SshEvent, VardClientHandler, authenticate_credentials,
+    build_russh_client_config, emit_event, resolve_known_hosts_path, run_pty_channel_io,
+    validate_jump_chain,
 };
 use crate::{AuthChallenge, TransportKey, TransportSessionState};
 
@@ -164,6 +165,7 @@ struct PooledTransport {
     session_id: SessionId,
     key: TransportKey,
     handle: Arc<client::Handle<VardClientHandler>>,
+    forwarded_tcpip: Arc<ForwardedTcpipRegistry>,
     /// Keeps intermediate bastion **Transport Sessions** alive for the lifetime of this nested
     /// **Jump Chain** session.
     _parent: Option<Arc<PooledTransport>>,
@@ -219,7 +221,7 @@ impl PooledTransportHandle {
     }
 
     /// Opens an independent SSH2 `"direct-tcpip"` **Channel** on this **Transport Session** (used
-    /// by `ProxyJump` **Jump Chains** and `-L` **Tunnels**).
+    /// by `ProxyJump` **Jump Chains**, `-L` **Tunnels**, and `-D` SOCKS5 **Tunnels**).
     pub async fn open_direct_tcpip(
         &self,
         host_to_connect: &str,
@@ -237,6 +239,74 @@ impl PooledTransportHandle {
                 u32::from(originator_port),
             )
             .await?)
+    }
+
+    /// Requests the remote SSH server to bind `(bind_addr, bind_port)` (`tcpip-forward`, `-R`
+    /// **Tunnel**) and registers a bounded incoming `"forwarded-tcpip"` receiver on this
+    /// **Transport Session**.
+    ///
+    /// Returns `(effective_remote_port, rx_incoming_channels)`.
+    pub async fn request_tcpip_forward(
+        &self,
+        bind_addr: &str,
+        bind_port: u16,
+    ) -> Result<(u16, mpsc::Receiver<ForwardedTcpipChannel>), SshError> {
+        if bind_port != 0 {
+            let rx = self.inner.forwarded_tcpip.register(bind_addr, bind_port);
+            match self
+                .inner
+                .handle
+                .tcpip_forward(bind_addr, u32::from(bind_port))
+                .await
+            {
+                Ok(returned) => {
+                    let effective = if returned != 0 {
+                        u16::try_from(returned).unwrap_or(bind_port)
+                    } else {
+                        bind_port
+                    };
+                    if effective != bind_port {
+                        self.inner.forwarded_tcpip.unregister(bind_addr, bind_port);
+                        let rx = self.inner.forwarded_tcpip.register(bind_addr, effective);
+                        return Ok((effective, rx));
+                    }
+                    Ok((effective, rx))
+                }
+                Err(err) => {
+                    self.inner.forwarded_tcpip.unregister(bind_addr, bind_port);
+                    Err(SshError::Protocol(err))
+                }
+            }
+        } else {
+            let allocated = self.inner.handle.tcpip_forward(bind_addr, 0).await?;
+            let effective = u16::try_from(allocated).ok().filter(|p| *p != 0).ok_or_else(|| {
+                SshError::Tunnel(format!(
+                    "remote server returned invalid allocated port {allocated} for tcpip-forward"
+                ))
+            })?;
+            let rx = self.inner.forwarded_tcpip.register(bind_addr, effective);
+            Ok((effective, rx))
+        }
+    }
+
+    /// Cancels a previously established remote `"tcpip-forward"` listener (`-R` **Tunnel**) and
+    /// unregisters its incoming `"forwarded-tcpip"` route.
+    pub async fn cancel_tcpip_forward(
+        &self,
+        bind_addr: &str,
+        bind_port: u16,
+    ) -> Result<(), SshError> {
+        self.inner.forwarded_tcpip.unregister(bind_addr, bind_port);
+        self.inner
+            .handle
+            .cancel_tcpip_forward(bind_addr, u32::from(bind_port))
+            .await?;
+        Ok(())
+    }
+
+    /// Synchronously unregisters a `"forwarded-tcpip"` route (used during abort-on-drop cleanup).
+    pub fn unregister_tcpip_forward(&self, bind_addr: &str, bind_port: u16) {
+        self.inner.forwarded_tcpip.unregister(bind_addr, bind_port);
     }
 
     /// Opens a new PTY shell **Channel** wired to bounded `64 x 16 KiB` queues on this pooled
@@ -802,6 +872,7 @@ impl SessionPool {
             config.channel_buffer_size,
             config.keepalive_interval,
         );
+        let forwarded_tcpip = Arc::new(ForwardedTcpipRegistry::new());
         let handler = VardClientHandler {
             host_id: config.host_id,
             host: config.host.clone(),
@@ -809,6 +880,7 @@ impl SessionPool {
             known_hosts_path,
             tx_challenges: self.inner.tx_challenges.clone(),
             wake: Arc::clone(&self.inner.wake),
+            forwarded_tcpip: Arc::clone(&forwarded_tcpip),
         };
 
         let mut handle = if let Some(ref bastion) = parent {
@@ -842,6 +914,7 @@ impl SessionPool {
             session_id: SessionId(NEXT_SESSION_ID.fetch_add(1, Ordering::Relaxed)),
             key,
             handle: Arc::new(handle),
+            forwarded_tcpip,
             _parent: parent,
         });
 

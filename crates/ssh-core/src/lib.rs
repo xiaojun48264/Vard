@@ -8,6 +8,7 @@ pub mod metrics;
 pub mod pool;
 pub mod session;
 pub mod totp;
+pub mod tunnel;
 
 pub use error::SshError;
 pub use fido2::{
@@ -25,11 +26,12 @@ pub use pool::{
     PtyChannelConfig, SessionPool, SessionPoolFeed, transport_key_for,
 };
 pub use session::{
-    AgentConnector, DEFAULT_SSH_CHANNEL_BUFFER_SIZE, DEFAULT_SSH_WINDOW_SIZE, JumpHopConfig,
-    SshAuthMethod, SshConnectConfig, SshEvent, SshSessionChannels, SshSessionHandle,
-    map_pty_signal, spawn_ssh_session,
+    AgentConnector, DEFAULT_SSH_CHANNEL_BUFFER_SIZE, DEFAULT_SSH_WINDOW_SIZE,
+    ForwardedTcpipChannel, JumpHopConfig, SshAuthMethod, SshConnectConfig, SshEvent,
+    SshSessionChannels, SshSessionHandle, map_pty_signal, spawn_ssh_session,
 };
 pub use totp::{TotpAlgorithm, TotpAuthMode, TotpConfig, TotpSecret};
+pub use tunnel::{TUNNEL_EVENT_CHANNEL_CAPACITY, TunnelManager};
 
 use std::fmt;
 use std::thread::{self, JoinHandle};

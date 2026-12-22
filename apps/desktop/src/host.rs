@@ -12,8 +12,9 @@ use app_kernel::{
     Environment, GroupId, HostDraft, HostExplorerHost, HostGroupSummary, HostId, HostSummary,
     MetricsHost, MetricsSample, MetricsTarget, OpenHostTarget, PaneId, PaneSummary, PersistTarget,
     PtySendResult, ReattachTabOutcome, SftpEvent, SftpHost, SplitAxis, SplitId, SplitPaneOutcome,
-    TabId, TabSummary, TearOffTabOutcome, TerminalHost, VaultHost, VaultStatusProjection,
-    WorkspaceHost, WorkspaceLayout, WorkspaceSummary, WorkspaceVisibilityDiff,
+    TabId, TabSummary, TearOffTabOutcome, TerminalHost, TunnelDraft, TunnelEvent, TunnelHost,
+    TunnelId, TunnelSpec, VaultHost, VaultStatusProjection, WorkspaceHost, WorkspaceLayout,
+    WorkspaceSummary, WorkspaceVisibilityDiff,
 };
 use crossbeam_channel::{Receiver, TryRecvError};
 use parking_lot::Mutex;
@@ -30,6 +31,7 @@ use crate::session_bridge::DesktopSessionBridge;
 use crate::sftp_runtime::DesktopSftpRuntime;
 use crate::ssh_launch::SshLaunchConfig;
 use crate::tick::{OpenHostPaneOutcome, TickHost};
+use crate::tunnel_runtime::DesktopTunnelRuntime;
 use crate::vault_runtime::{VaultBootstrapConfig, VaultRuntime};
 
 enum TransportBackend {
@@ -84,6 +86,7 @@ pub struct DesktopHost {
     session_bridge: Option<DesktopSessionBridge>,
     sftp: DesktopSftpRuntime,
     metrics: DesktopMetricsRuntime,
+    tunnel: DesktopTunnelRuntime,
 }
 
 impl DesktopHost {
@@ -179,6 +182,7 @@ impl DesktopHost {
         }
 
         let waker_for_sftp = Arc::clone(&waker_slot);
+        let waker_for_tunnel = Arc::clone(&waker_slot);
         Self {
             layout,
             panes,
@@ -196,6 +200,7 @@ impl DesktopHost {
             session_bridge: None,
             sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
             metrics,
+            tunnel: DesktopTunnelRuntime::new_disconnected(waker_for_tunnel),
         }
     }
 
@@ -273,6 +278,7 @@ impl DesktopHost {
 
         let layout = WorkspaceLayout::single_pane(TabId(1), pane_id, host_label.clone());
         let waker_for_sftp = Arc::clone(&waker_slot);
+        let waker_for_tunnel = Arc::clone(&waker_slot);
 
         Self {
             layout,
@@ -291,6 +297,7 @@ impl DesktopHost {
             session_bridge: None,
             sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
             metrics,
+            tunnel: DesktopTunnelRuntime::new_disconnected(waker_for_tunnel),
         }
     }
 
@@ -319,6 +326,7 @@ impl DesktopHost {
         let waker_for_vault = Arc::clone(&waker_slot);
         let waker_for_sftp = Arc::clone(&waker_slot);
         let waker_for_metrics = Arc::clone(&waker_slot);
+        let waker_for_tunnel = Arc::clone(&waker_slot);
 
         let mut extra_host_labels = HashMap::new();
         Self::record_jump_hop_labels(&mut extra_host_labels, &launch);
@@ -330,6 +338,12 @@ impl DesktopHost {
             waker_for_sftp,
         );
         sftp.register_host_config(launch.connect.clone());
+        let tunnel = DesktopTunnelRuntime::new_with_pool(
+            bridge.runtime_handle(),
+            bridge.pool().clone(),
+            waker_for_tunnel,
+        );
+        tunnel.register_host_config(launch.connect.clone());
 
         let host_label = launch.host_label.clone();
         let environment = launch.environment;
@@ -374,6 +388,7 @@ impl DesktopHost {
             session_bridge: Some(bridge),
             sftp,
             metrics,
+            tunnel,
         }
     }
 
@@ -477,6 +492,12 @@ impl DesktopHost {
         self.metrics.inject_sample_for_test(sample);
     }
 
+    /// Injects a deterministic [`TunnelEvent`] into the desktop tunnel runtime for headless UI
+    /// tests.
+    pub fn inject_tunnel_event_for_test(&mut self, event: TunnelEvent) {
+        self.tunnel.inject_event_for_test(event);
+    }
+
     /// Reports whether a background metrics Exec poller is currently running.
     pub fn is_metrics_polling(&self) -> bool {
         self.metrics.is_polling()
@@ -532,6 +553,7 @@ impl DesktopHost {
 
 impl Drop for DesktopHost {
     fn drop(&mut self) {
+        self.tunnel.stop_all_nonblocking();
         self.metrics.stop_poller();
         let panes = std::mem::take(&mut self.panes);
         for (_, pane) in panes {
@@ -765,6 +787,18 @@ impl VaultHost for DesktopHost {
         self.vault.delete_group(group_id)
     }
 
+    fn tunnel_specs(&self) -> Vec<TunnelSpec> {
+        self.vault.tunnel_specs()
+    }
+
+    fn upsert_tunnel(&mut self, draft: TunnelDraft) -> Result<TunnelId, String> {
+        self.vault.upsert_tunnel(draft)
+    }
+
+    fn delete_tunnel(&mut self, tunnel_id: TunnelId) -> Result<bool, String> {
+        self.vault.delete_tunnel(tunnel_id)
+    }
+
     fn mark_vault_dirty(&mut self) {
         self.vault.mark_vault_dirty();
     }
@@ -818,6 +852,26 @@ impl MetricsHost for DesktopHost {
     }
 
     fn emit_metrics_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
+}
+
+impl TunnelHost for DesktopHost {
+    fn drain_tunnel_events(&mut self) -> Vec<TunnelEvent> {
+        self.tunnel.drain_events()
+    }
+
+    fn focused_tunnel_host(&self) -> Option<(HostId, String)> {
+        let pane_id = self.layout.focused_pane_id?;
+        let summary = &self.panes.get(&pane_id)?.summary;
+        Some((summary.host_id, summary.host_label.clone()))
+    }
+
+    fn push_tunnel_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+
+    fn emit_tunnel_event(&mut self, event: AppEvent) {
         self.events.push(event);
     }
 }
@@ -1014,6 +1068,9 @@ impl TickHost for DesktopHost {
         self.sftp
             .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
         self.sftp.register_host_config(launch.connect.clone());
+        self.tunnel
+            .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
+        self.tunnel.register_host_config(launch.connect.clone());
         let summary = bridge.open_pooled_pane(pane_id, tab_id, launch);
 
         self.panes.insert(
@@ -1078,6 +1135,35 @@ impl TickHost for DesktopHost {
 
     fn handle_sftp_command(&mut self, cmd: AppCommand) -> bool {
         self.sftp.handle_command(cmd)
+    }
+
+    fn handle_tunnel_command(&mut self, cmd: AppCommand) -> bool {
+        match cmd {
+            AppCommand::TunnelStart { tunnel_id } => {
+                let Some(spec) = self.vault.tunnel_spec(tunnel_id) else {
+                    return false;
+                };
+                let fallback_cfg = match self.vault.resolve_host_launch(spec.host_id) {
+                    Ok(launch) => {
+                        Self::record_jump_hop_labels(&mut self.extra_host_labels, &launch);
+                        let bridge = self.session_bridge.get_or_insert_with(|| {
+                            DesktopSessionBridge::new(Arc::clone(&self.waker_slot))
+                        });
+                        self.sftp
+                            .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
+                        self.sftp.register_host_config(launch.connect.clone());
+                        self.tunnel
+                            .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
+                        self.tunnel.register_host_config(launch.connect.clone());
+                        Some(launch.connect)
+                    }
+                    Err(_) => None,
+                };
+                self.tunnel.start_tunnel(spec, fallback_cfg)
+            }
+            AppCommand::TunnelStop { tunnel_id } => self.tunnel.stop_tunnel(tunnel_id),
+            _ => false,
+        }
     }
 
     fn sync_metrics_collection(&mut self, enabled: bool, target_pane: Option<PaneId>) {

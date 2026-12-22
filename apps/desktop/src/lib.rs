@@ -13,6 +13,7 @@ pub mod session_bridge;
 pub mod sftp_runtime;
 pub mod ssh_launch;
 pub mod tick;
+pub mod tunnel_runtime;
 pub mod vault_runtime;
 
 pub use host::DesktopHost;
@@ -28,6 +29,7 @@ use app_kernel::{
 use feature_host_explorer::{
     HostExplorerAction, build_host_editor_overlay, build_host_sidebar, build_quick_connect_overlay,
 };
+use feature_port_forward::{PortForwardAction, build_port_forward_panel};
 use feature_terminal_surface::{HoverCardHandlers, HoverLinkAction};
 use rune::{
     App, AppSpec, Color, Cx, El, Icon, Ime, Key, KeyEvent, Mods, PasteHandler, Phase,
@@ -55,6 +57,7 @@ pub const VAULT_LOCK_BUTTON_KEY: &str = "vard-vault-lock-btn";
 pub const VARD_CONF_EXPORT_TOGGLE_KEY: &str = "vard-ssh-export-toggle-btn";
 pub const VARD_CONF_INCLUDE_BANNER_KEY: &str = "vard-ssh-include-guidance";
 pub const SFTP_TOGGLE_BUTTON_KEY: &str = "vard-sftp-toggle-btn";
+pub const TUNNELS_TOGGLE_BUTTON_KEY: &str = "vard-tunnels-toggle-btn";
 
 static TAB_CLOSE_ICON: Icon = Icon {
     name: "vard-tab-close",
@@ -249,7 +252,12 @@ impl DesktopApp {
                 | AppEvent::SftpError { .. }
                 | AppEvent::MetricsEnabledChanged { .. }
                 | AppEvent::MetricsSampleIngested { .. }
-                | AppEvent::MetricsTargetChanged { .. } => {}
+                | AppEvent::MetricsTargetChanged { .. }
+                | AppEvent::TunnelSaved { .. }
+                | AppEvent::TunnelDeleted { .. }
+                | AppEvent::TunnelStatusChanged { .. }
+                | AppEvent::TunnelTrafficUpdated { .. }
+                | AppEvent::TunnelValidationFailed { .. } => {}
             }
         }
     }
@@ -470,6 +478,40 @@ fn build_workspace_tab_bar(
                 }),
         );
 
+    let tunnels_open = app.app_state.port_forward.is_panel_open();
+    let active_tunnels = app.app_state.port_forward.active_tunnel_count();
+    let tunnels_label = if active_tunnels > 0 {
+        format!("Tunnels ({active_tunnels})")
+    } else {
+        "Tunnels".to_owned()
+    };
+    let tunnels_toggle_btn = el()
+        .key(TUNNELS_TOGGLE_BUTTON_KEY)
+        .role("button")
+        .label("Toggle Port Forwarding Panel")
+        .px(7.0)
+        .py(4.0)
+        .radius(5.0)
+        .fill(if tunnels_open {
+            tokens.badge_bg
+        } else {
+            tokens.header_bg
+        })
+        .border(1.0, tokens.accent_border.alpha(0.45))
+        .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+            tx.instant();
+            app.dispatch_input(TickInput::Command(AppCommand::TunnelTogglePanel), tx);
+        })
+        .child(
+            text(tunnels_label)
+                .font(TextStyle::new(11.0, 600.0).mono())
+                .color(if tunnels_open {
+                    tokens.badge_fg
+                } else {
+                    tokens.terminal_fg
+                }),
+        );
+
     let export_enabled = app.app_state.vault_status.managed_export_enabled;
     let export_toggle_btn = el()
         .key(VARD_CONF_EXPORT_TOGGLE_KEY)
@@ -536,6 +578,7 @@ fn build_workspace_tab_bar(
         .child(split_h_btn)
         .child(split_v_btn)
         .child(sftp_toggle_btn)
+        .child(tunnels_toggle_btn)
         .child(export_toggle_btn)
         .child(vault_lock_btn);
 
@@ -820,15 +863,25 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         }),
     );
 
-    let base = base
-        .child(
-            el().key("vard-workspace-body")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .child(shell_main),
-        )
-        .child(metrics_panel);
+    let mut base = base.child(
+        el().key("vard-workspace-body")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(shell_main),
+    );
+    if app.app_state.port_forward.is_panel_open() {
+        let port_forward_panel = build_port_forward_panel(
+            &app.app_state.port_forward,
+            tokens,
+            |app: &mut DesktopApp, action: PortForwardAction, tx: &mut Tx| {
+                tx.instant();
+                app.dispatch_input(TickInput::PortForward(action), tx);
+            },
+        );
+        base = base.child(port_forward_panel);
+    }
+    let base = base.child(metrics_panel);
 
     if !app.app_state.auth_dialog.is_open()
         && !app.app_state.host_explorer.is_modal_open()

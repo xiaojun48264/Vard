@@ -167,6 +167,24 @@ impl app_kernel::MetricsHost for FakeSshHost {
     }
 }
 
+impl app_kernel::TunnelHost for FakeSshHost {
+    fn drain_tunnel_events(&mut self) -> Vec<app_kernel::TunnelEvent> {
+        Vec::new()
+    }
+
+    fn focused_tunnel_host(&self) -> Option<(HostId, String)> {
+        None
+    }
+
+    fn push_tunnel_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+
+    fn emit_tunnel_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
+}
+
 impl TickHost for FakeSshHost {
     fn send_vt_control(&mut self, _pane_id: PaneId, _ctrl: VtControl) -> bool {
         true
@@ -675,6 +693,21 @@ impl app_kernel::MetricsHost for MultiPaneFakeSshHost {
         self.commands.push_back(cmd);
     }
     fn emit_metrics_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
+}
+
+impl app_kernel::TunnelHost for MultiPaneFakeSshHost {
+    fn drain_tunnel_events(&mut self) -> Vec<app_kernel::TunnelEvent> {
+        Vec::new()
+    }
+    fn focused_tunnel_host(&self) -> Option<(HostId, String)> {
+        None
+    }
+    fn push_tunnel_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+    fn emit_tunnel_event(&mut self, event: AppEvent) {
         self.events.push(event);
     }
 }
