@@ -284,6 +284,11 @@ pub enum AppCommand {
     TunnelDelete {
         tunnel_id: TunnelId,
     },
+    /// Manually wakes any active reconnect backoff sleep (or initiates immediate reconnect) for
+    /// `host_id` without blocking the Rune GPU UI thread.
+    ReconnectHost {
+        host_id: HostId,
+    },
 }
 
 /// Observable events produced during a tick cycle for telemetry, UI feedback, and deterministic tests.
@@ -451,6 +456,13 @@ pub enum AppEvent {
     },
     TunnelValidationFailed {
         reason: String,
+    },
+    HostReconnectRequested {
+        host_id: HostId,
+    },
+    HostReconnected {
+        host_id: HostId,
+        attempts: u32,
     },
 }
 

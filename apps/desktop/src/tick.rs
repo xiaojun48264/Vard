@@ -18,7 +18,7 @@ use feature_port_forward::{PortForwardAction, PortForwardState};
 use feature_sftp_browser::SftpBrowserState;
 use feature_terminal_surface::{HoverLinkAction, TerminalSurfaceState};
 use rune_kit::shell::{PaneState, TabDragState};
-use ssh_core::{AuthChallenge, SshEvent, TransportSessionState};
+use ssh_core::{AuthChallenge, SshEvent, TransportKey, TransportSessionState};
 use vt_core::{GridPos, MouseButton, PtyOutbound, TerminalKey, TerminalModifiers, VtControl};
 
 use crate::auth_dialog::{AuthDialogAction, AuthDialogState};
@@ -264,6 +264,20 @@ pub trait TickHost:
     fn handle_tunnel_command(&mut self, _cmd: AppCommand) -> bool {
         false
     }
+
+    /// Notifies the host that `host_id`'s **Transport Session** entered `Reconnecting` so it can
+    /// suspend active channels cleanly while preserving every Pane's VT Worker & scrollback.
+    fn on_host_reconnecting(&mut self, _host_id: HostId) {}
+
+    /// Notifies the host that `host_id`'s **Transport Session** has re-authenticated so it can
+    /// rebuild PTY **Channels**, **Tunnels**, SFTP transfers, and lightweight Metrics.
+    fn on_transport_reconnected(&mut self, _host_id: HostId, _transport_key: &TransportKey) {}
+
+    /// Synchronously wakes any active reconnect backoff sleep for `host_id` (non-blocking, Red
+    /// Line #4).
+    fn trigger_manual_reconnect(&mut self, _host_id: HostId) -> bool {
+        false
+    }
 }
 
 /// Root desktop state aggregating `app-kernel` derived state and Tier-2 feature slices across
@@ -286,6 +300,7 @@ pub struct AppState {
     pub vault_password_input: RedactedString,
     pub metrics_bar: MetricsBarState,
     pub port_forward: PortForwardState,
+    pub manual_reconnect_count: u64,
     active_tab_id: TabId,
     focused_pane_id: Option<PaneId>,
     pending_inputs: VecDeque<TickInput>,
@@ -344,6 +359,7 @@ impl AppState {
             vault_password_input: RedactedString::default(),
             metrics_bar: MetricsBarState::new(),
             port_forward: PortForwardState::new(),
+            manual_reconnect_count: 0,
             active_tab_id: layout.active_tab_id,
             focused_pane_id: layout.focused_pane_id,
             pending_inputs: VecDeque::new(),
@@ -457,6 +473,9 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
                 state: next_state,
             } => {
                 state.host_transport_states.insert(host_id, next_state);
+                if matches!(next_state, TransportSessionState::Reconnecting { .. }) {
+                    host.on_host_reconnecting(host_id);
+                }
                 host.set_host_connected(
                     host_id,
                     ssh_target_pane,
@@ -488,6 +507,20 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
                 } else {
                     host.set_host_connected(host_id, ssh_target_pane, false);
                 }
+            }
+            SshEvent::TransportReconnected {
+                host_id,
+                transport_key,
+                session_id: _,
+                attempts,
+            } => {
+                state
+                    .host_transport_states
+                    .insert(host_id, TransportSessionState::Connected);
+                state.host_transport_errors.remove(&host_id);
+                host.set_host_connected(host_id, ssh_target_pane, true);
+                host.on_transport_reconnected(host_id, &transport_key);
+                TerminalHost::emit_event(host, AppEvent::HostReconnected { host_id, attempts });
             }
         }
     }
@@ -1631,6 +1664,12 @@ fn route_command(
         }
         cmd @ (AppCommand::TunnelStart { .. } | AppCommand::TunnelStop { .. }) => {
             host.handle_tunnel_command(cmd)
+        }
+        AppCommand::ReconnectHost { host_id } => {
+            state.manual_reconnect_count = state.manual_reconnect_count.saturating_add(1);
+            let _ = host.trigger_manual_reconnect(host_id);
+            TerminalHost::emit_event(host, AppEvent::HostReconnectRequested { host_id });
+            true
         }
     }
 }

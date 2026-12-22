@@ -1149,3 +1149,131 @@ async fn cancelling_and_immediately_resuming_queued_transfer_is_not_clobbered_by
     pool.disconnect_all().await;
     server_task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resume_interrupted_for_host_resumes_failed_transfers_and_skips_user_cancelled() {
+    let remote_root = TempDir::new().expect("remote root");
+    let local_root = TempDir::new().expect("local root");
+    let fail_after = Arc::new(AtomicUsize::new(40 * 1024));
+    let (addr, _metrics, server_task) =
+        start_sftp_server_with_faults(remote_root.path(), Some(Arc::clone(&fail_after)), None)
+            .await;
+
+    let (pool, mut feed) = SessionPool::new(|| {});
+    let mut cfg = SshConnectConfig::new(
+        HostId(99),
+        addr.ip().to_string(),
+        addr.port(),
+        "ops",
+        SshAuthMethod::Password("secret".to_owned()),
+    );
+    cfg.known_hosts_path = Some(local_root.path().join("known_hosts"));
+
+    let tofu_task = tokio::spawn(async move {
+        while let Some(ch) = feed.rx_auth_challenges.recv().await {
+            if matches!(ch.kind, AuthChallengeKind::HostKeyTofu { .. }) {
+                let _ = ch.reply.send(AuthResponse::Accept);
+            }
+        }
+    });
+
+    let transport = pool.acquire_session(&cfg).await.expect("acquire transport");
+    let sftp1 = SftpClient::open_from_transport(&transport)
+        .await
+        .expect("open sftp 1");
+
+    let payload: Vec<u8> = (0..(128 * 1024))
+        .map(|i| ((i * 37 + 11) % 251) as u8)
+        .collect();
+    let local_interrupted = local_root.path().join("interrupted.bin");
+    let local_cancelled = local_root.path().join("cancelled.bin");
+    fs::write(&local_interrupted, &payload).expect("write interrupted");
+    fs::write(&local_cancelled, &payload).expect("write cancelled");
+
+    let (manager, mut rx_events) = SftpTransferManager::new(2, || {});
+    let rt = tokio::runtime::Handle::current();
+    let opts = TransferOptions {
+        chunk_size: 16 * 1024,
+        resume: true,
+    };
+
+    let interrupted_id = manager.enqueue_upload(
+        &rt,
+        sftp1.clone(),
+        local_interrupted,
+        "/interrupted.bin".to_owned(),
+        opts.clone(),
+    );
+
+    // Wait for the upload to fail partway due to injected fault.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let ev = tokio::time::timeout(rem, rx_events.recv())
+            .await
+            .expect("wait failed")
+            .expect("channel open");
+        if let SftpEvent::TransferUpdated(item) = ev
+            && item.id == interrupted_id
+            && matches!(item.status, SftpTransferStatus::Failed(_))
+        {
+            break;
+        }
+    }
+
+    // Also enqueue and explicitly cancel a second transfer -> must NOT be auto-resumed on reconnect.
+    let cancelled_id = manager.enqueue_upload(
+        &rt,
+        sftp1.clone(),
+        local_cancelled,
+        "/cancelled.bin".to_owned(),
+        opts,
+    );
+    assert!(manager.cancel_transfer(cancelled_id));
+
+    // Remove the server fault and open a fresh SftpClient simulating post-reconnect recovery.
+    fail_after.store(usize::MAX, Ordering::SeqCst);
+    let sftp2 = SftpClient::open_from_transport(&transport)
+        .await
+        .expect("open sftp 2");
+
+    assert!(manager.has_resumable_or_active_for_host(HostId(99)));
+    let resumed_ids = manager.resume_interrupted_for_host(&rt, HostId(99), sftp2.clone());
+    assert_eq!(
+        resumed_ids,
+        vec![interrupted_id],
+        "must resume only non-user-cancelled interrupted transfers for host"
+    );
+
+    let resumed_offset;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let ev = tokio::time::timeout(rem, rx_events.recv())
+            .await
+            .expect("wait completed")
+            .expect("channel open");
+        if let SftpEvent::TransferUpdated(item) = ev
+            && item.id == interrupted_id
+            && item.status == SftpTransferStatus::Completed
+        {
+            resumed_offset = item.resumed_from_offset;
+            break;
+        }
+    }
+
+    assert!(
+        resumed_offset > 0 && resumed_offset < payload.len() as u64,
+        "expected partial resume offset, got {resumed_offset}"
+    );
+    assert_eq!(
+        fs::read(remote_root.path().join("interrupted.bin")).expect("read remote"),
+        payload
+    );
+
+    sftp2.close().await.expect("close sftp2");
+    sftp1.close().await.expect("close sftp1");
+    pool.disconnect_all().await;
+    tofu_task.abort();
+    server_task.abort();
+}

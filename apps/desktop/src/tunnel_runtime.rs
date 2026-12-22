@@ -105,6 +105,38 @@ impl DesktopTunnelRuntime {
         &self.manager
     }
 
+    /// Rebuilds all previously enabled `-L` / `-R` / `-D` **Tunnels** for `host_id` onto a freshly
+    /// re-authenticated **Transport Session** without blocking the Rune UI thread (Red Line #4).
+    pub fn rebind_host_transport(
+        &mut self,
+        host_id: HostId,
+        rt: tokio::runtime::Handle,
+        transport: PooledTransportHandle,
+    ) -> usize {
+        {
+            let mut direct = self.direct_transports.lock();
+            if direct.contains_key(&host_id) {
+                direct.insert(host_id, (rt.clone(), transport.clone()));
+            }
+        }
+        let specs = self.manager.enabled_tunnels_for_host(host_id);
+        let count = specs.len();
+        if count == 0 {
+            return 0;
+        }
+        // Cancel stale start tasks for tunnels belonging to this host before rebinding cleanly.
+        for spec in &specs {
+            if let Some(prev) = self.in_flight.remove(&spec.id) {
+                prev.abort();
+            }
+        }
+        let manager = self.manager.clone();
+        rt.spawn(async move {
+            let _ = manager.rebind_transport(host_id, transport).await;
+        });
+        count
+    }
+
     /// Non-blocking drain of newly produced `TunnelEvent`s for Phase 1 (`Ingest`).
     pub fn drain_events(&mut self) -> Vec<TunnelEvent> {
         let mut out = Vec::new();

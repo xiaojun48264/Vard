@@ -8,7 +8,7 @@
 //! - Multiplexing: reuses `ssh_core::SessionPool` to open SFTP **Channels** over the already
 //!   authenticated **Transport Session** (zero repeat authentication).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -20,7 +20,7 @@ use rune::Waker;
 use sftp_core::{
     DEFAULT_MAX_CONCURRENT_TRANSFERS, SftpClient, SftpError, SftpTransferManager, TransferOptions,
 };
-use ssh_core::{SessionPool, SshConnectConfig};
+use ssh_core::{PooledTransportHandle, SessionPool, SshConnectConfig};
 use tokio::sync::mpsc;
 
 const SFTP_EVENT_QUEUE_CAPACITY: usize = 256;
@@ -35,6 +35,7 @@ pub struct DesktopSftpRuntime {
     tokio_handle: Option<tokio::runtime::Handle>,
     pool: Option<SessionPool>,
     host_configs: Arc<Mutex<HashMap<HostId, SshConnectConfig>>>,
+    active_hosts: Arc<Mutex<HashSet<HostId>>>,
     clients: Arc<tokio::sync::Mutex<HashMap<HostId, SftpClient>>>,
 }
 
@@ -56,6 +57,7 @@ impl DesktopSftpRuntime {
             tokio_handle: None,
             pool: None,
             host_configs: Arc::new(Mutex::new(HashMap::new())),
+            active_hosts: Arc::new(Mutex::new(HashSet::new())),
             clients: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
@@ -82,6 +84,7 @@ impl DesktopSftpRuntime {
             tokio_handle: Some(rt),
             pool: Some(pool),
             host_configs: Arc::new(Mutex::new(HashMap::new())),
+            active_hosts: Arc::new(Mutex::new(HashSet::new())),
             clients: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         }
     }
@@ -99,6 +102,65 @@ impl DesktopSftpRuntime {
     /// the pooled **Transport Session** on demand.
     pub fn register_host_config(&self, config: SshConnectConfig) {
         self.host_configs.lock().insert(config.host_id, config);
+    }
+
+    /// Reopens the multiplexed SFTP subsystem **Channel** over a freshly reconnected `transport`
+    /// and automatically resumes all interrupted (in-flight or failed-due-to-disconnect) transfers
+    /// for `host_id` without blocking the Rune UI thread (Red Line #4).
+    ///
+    /// No-ops if `host_id` has neither an active SFTP session nor any resumable transfers.
+    pub fn recover_host_transport(
+        &self,
+        host_id: HostId,
+        rt: tokio::runtime::Handle,
+        transport: PooledTransportHandle,
+    ) -> bool {
+        let was_active = self.active_hosts.lock().contains(&host_id);
+        let has_pending = self
+            .transfer_manager
+            .has_resumable_or_active_for_host(host_id);
+        if !was_active && !has_pending {
+            return false;
+        }
+
+        let clients = Arc::clone(&self.clients);
+        let tx = self.tx_events.clone();
+        let wake = Arc::clone(&self.wake);
+        let manager = self.transfer_manager.clone();
+        let rt_inner = rt.clone();
+        rt.spawn(async move {
+            match SftpClient::open_from_transport(&transport).await {
+                Ok(client) => {
+                    let initial_path = client
+                        .canonicalize(".")
+                        .await
+                        .unwrap_or_else(|_| "/".to_owned());
+                    clients.lock().await.insert(host_id, client.clone());
+                    emit_async(
+                        &tx,
+                        &wake,
+                        SftpEvent::Connected {
+                            host_id,
+                            initial_path,
+                        },
+                    )
+                    .await;
+                    let _ = manager.resume_interrupted_for_host(&rt_inner, host_id, client);
+                }
+                Err(err) => {
+                    emit_async(
+                        &tx,
+                        &wake,
+                        SftpEvent::Error {
+                            host_id,
+                            message: err.to_string(),
+                        },
+                    )
+                    .await;
+                }
+            }
+        });
+        true
     }
 
     /// Non-blocking drain of all queued `SftpEvent`s for Phase 1 (`Ingest`).
@@ -165,6 +227,7 @@ impl DesktopSftpRuntime {
         let rt = self.tokio_handle.clone()?;
         let pool = self.pool.clone()?;
         let cfg = self.host_configs.lock().get(&host_id)?.clone();
+        self.active_hosts.lock().insert(host_id);
         Some((rt, pool, cfg))
     }
 

@@ -9,6 +9,7 @@
 pub mod auth_dialog;
 pub mod host;
 pub mod metrics_runtime;
+pub mod reconnect_runtime;
 pub mod session_bridge;
 pub mod sftp_runtime;
 pub mod ssh_launch;
@@ -48,6 +49,7 @@ use crate::vault_runtime::VaultBootstrapConfig;
 const INITIAL_PANE_ID: PaneId = PaneId(1);
 const WINDOW_SIZE: (f32, f32) = (960.0, 620.0);
 pub const STATUS_BANNER_KEY: &str = "pane-status-banner";
+pub const RECONNECT_NOW_BUTTON_KEY: &str = "vard-reconnect-now-btn";
 pub const TAB_STRIP_KEY: &str = "vard-tab-strip";
 pub const WORKSPACE_BAR_KEY: &str = "vard-workspace-bar";
 pub const NEW_TAB_BUTTON_KEY: &str = "vard-new-tab-btn";
@@ -257,7 +259,9 @@ impl DesktopApp {
                 | AppEvent::TunnelDeleted { .. }
                 | AppEvent::TunnelStatusChanged { .. }
                 | AppEvent::TunnelTrafficUpdated { .. }
-                | AppEvent::TunnelValidationFailed { .. } => {}
+                | AppEvent::TunnelValidationFailed { .. }
+                | AppEvent::HostReconnectRequested { .. }
+                | AppEvent::HostReconnected { .. } => {}
             }
         }
     }
@@ -844,7 +848,13 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         .fill(tokens.surface_bg)
         .child(tab_bar);
 
-    if let Some(banner) = build_status_banner(&app.app_state, tokens) {
+    let focused_host_id = app
+        .app_state
+        .focused_pane_id()
+        .and_then(|pid| app.host.summary_for_pane(pid))
+        .map(|s| s.host_id)
+        .or_else(|| Some(app.host.summary().host_id));
+    if let Some(banner) = build_status_banner(&app.app_state, focused_host_id, tokens) {
         base = base.child(banner);
     }
     if let Some(include_banner) = build_managed_include_guidance_banner(&app.app_state, tokens) {
@@ -988,9 +998,15 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     root.on_paste_handler(paste_handler)
 }
 
-fn build_status_banner(state: &AppState, tokens: &app_kit::EnvironmentTokens) -> Option<El> {
+fn build_status_banner(
+    state: &AppState,
+    focused_host_id: Option<app_kernel::HostId>,
+    tokens: &app_kit::EnvironmentTokens,
+) -> Option<El> {
     let mut parts: Vec<String> = Vec::new();
     let mut is_error = false;
+    let mut is_reconnecting = false;
+    let mut show_manual_retry = false;
 
     match state.transport_state {
         TransportSessionState::Connected => {}
@@ -1000,15 +1016,20 @@ fn build_status_banner(state: &AppState, tokens: &app_kit::EnvironmentTokens) ->
         TransportSessionState::Disconnected => {
             parts.push("Disconnected".to_owned());
             is_error = true;
+            show_manual_retry = true;
         }
         TransportSessionState::Reconnecting { attempt } => {
             parts.push(format!("Reconnecting (attempt {attempt})..."));
+            is_reconnecting = true;
+            show_manual_retry = true;
         }
     }
 
     if let Some(err) = state.last_transport_error.as_deref() {
         parts.push(err.to_owned());
-        is_error = true;
+        if !is_reconnecting {
+            is_error = true;
+        }
     }
 
     let drops = state.total_backpressure_drops();
@@ -1020,7 +1041,13 @@ fn build_status_banner(state: &AppState, tokens: &app_kit::EnvironmentTokens) ->
         return None;
     }
 
-    let (bg, border, fg) = if is_error {
+    let (bg, border, fg) = if is_reconnecting {
+        (
+            Color::srgb(0x451A03),
+            Color::srgb(0xF59E0B),
+            Color::srgb(0xFEF3C7),
+        )
+    } else if is_error {
         (
             Color::srgb(0x450A0A),
             Color::srgb(0xEF4444),
@@ -1030,22 +1057,51 @@ fn build_status_banner(state: &AppState, tokens: &app_kit::EnvironmentTokens) ->
         (tokens.header_bg, tokens.accent_border, tokens.terminal_fg)
     };
 
-    Some(
-        row()
-            .key(STATUS_BANNER_KEY)
-            .w_full()
-            .px(10.0)
-            .py(5.0)
-            .radius(6.0)
-            .fill(bg)
-            .border(1.0, border)
-            .items_center()
-            .child(
+    let mut banner = row()
+        .key(STATUS_BANNER_KEY)
+        .w_full()
+        .px(10.0)
+        .py(5.0)
+        .gap(10.0)
+        .radius(6.0)
+        .fill(bg)
+        .border(1.0, border)
+        .items_center()
+        .child(
+            el().grow(1.0).min_w(0.0).child(
                 text(parts.join(" · "))
                     .font(TextStyle::new(11.5, 600.0).mono().lh(16.0))
-                    .color(fg),
+                    .color(fg)
+                    .truncate(),
             ),
-    )
+        );
+
+    if show_manual_retry && let Some(host_id) = focused_host_id {
+        let retry_btn = el()
+            .key(RECONNECT_NOW_BUTTON_KEY)
+            .role("button")
+            .label("Reconnect Now")
+            .px(8.0)
+            .py(3.0)
+            .radius(5.0)
+            .fill(border.alpha(0.22))
+            .border(1.0, border)
+            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                tx.instant();
+                app.dispatch_input(
+                    TickInput::Command(AppCommand::ReconnectHost { host_id }),
+                    tx,
+                );
+            })
+            .child(
+                text("Reconnect Now")
+                    .font(TextStyle::new(11.0, 700.0).mono())
+                    .color(fg),
+            );
+        banner = banner.child(retry_btn);
+    }
+
+    Some(banner)
 }
 
 fn build_managed_include_guidance_banner(

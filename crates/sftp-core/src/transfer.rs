@@ -7,11 +7,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use app_kernel::{
-    SftpEvent, SftpTransferDirection, SftpTransferId, SftpTransferItem, SftpTransferStatus,
+    HostId, SftpEvent, SftpTransferDirection, SftpTransferId, SftpTransferItem, SftpTransferStatus,
     normalize_remote_path,
 };
 use parking_lot::Mutex;
 use tokio::sync::{Semaphore, mpsc};
+use tokio::task::JoinHandle;
 
 use crate::client::{SftpClient, TransferOptions};
 use crate::error::SftpError;
@@ -24,6 +25,8 @@ struct TrackedTransfer {
     item: SftpTransferItem,
     options: TransferOptions,
     cancel: Arc<AtomicBool>,
+    user_cancelled: bool,
+    task: Option<JoinHandle<()>>,
 }
 
 struct TransferManagerInner {
@@ -149,6 +152,7 @@ impl SftpTransferManager {
             let mut map = self.inner.transfers.lock();
             if let Some(entry) = map.get_mut(&id) {
                 entry.cancel.store(true, Ordering::Release);
+                entry.user_cancelled = true;
                 if entry.item.status == SftpTransferStatus::Queued {
                     entry.item.status = SftpTransferStatus::Cancelled;
                     Some(entry.item.clone())
@@ -174,23 +178,103 @@ impl SftpTransferManager {
         id: SftpTransferId,
         client: SftpClient,
     ) -> Result<(), SftpError> {
-        let (item, options, cancel) = {
+        let (item, options, cancel, prev_task) = {
             let mut map = self.inner.transfers.lock();
             let entry = map.get_mut(&id).ok_or(SftpError::TransferNotFound(id))?;
             if !entry.item.status.is_resumable() {
                 return Err(SftpError::TransferNotResumable);
             }
             let new_cancel = Arc::new(AtomicBool::new(false));
+            entry.cancel.store(true, Ordering::Release);
             entry.cancel = Arc::clone(&new_cancel);
+            entry.user_cancelled = false;
             entry.options.resume = true;
             entry.item.status = SftpTransferStatus::Queued;
-            (entry.item.clone(), entry.options.clone(), new_cancel)
+            let prev_task = entry.task.take();
+            (
+                entry.item.clone(),
+                entry.options.clone(),
+                new_cancel,
+                prev_task,
+            )
         };
+        if let Some(prev) = prev_task {
+            prev.abort();
+        }
 
         self.inner
             .emit_event_nonblocking(SftpEvent::TransferUpdated(item.clone()));
-        self.spawn_transfer_task(rt, client, item, options, cancel);
+        let handle = self.spawn_transfer_task(rt, client, item, options, Arc::clone(&cancel));
+        self.store_task_if_current(id, &cancel, handle);
         Ok(())
+    }
+
+    /// Returns `true` if `host_id` has any non-completed transfer that was not explicitly cancelled
+    /// by the user (and should therefore be resumed once the **Transport Session** reconnects).
+    pub fn has_resumable_or_active_for_host(&self, host_id: HostId) -> bool {
+        let map = self.inner.transfers.lock();
+        map.values().any(|entry| {
+            entry.item.host_id == host_id
+                && !entry.user_cancelled
+                && entry.item.status != SftpTransferStatus::Completed
+        })
+    }
+
+    /// Automatically resumes all interrupted (in-flight or failed-due-to-disconnect) transfers for
+    /// `host_id` onto a freshly opened post-reconnect [`SftpClient`], skipping any transfer that
+    /// was explicitly cancelled by the user.
+    pub fn resume_interrupted_for_host(
+        &self,
+        rt: &tokio::runtime::Handle,
+        host_id: HostId,
+        client: SftpClient,
+    ) -> Vec<SftpTransferId> {
+        let mut to_resume = Vec::new();
+        {
+            let mut map = self.inner.transfers.lock();
+            let mut matching_ids: Vec<SftpTransferId> = map
+                .values()
+                .filter(|entry| {
+                    entry.item.host_id == host_id
+                        && !entry.user_cancelled
+                        && entry.item.status != SftpTransferStatus::Completed
+                })
+                .map(|entry| entry.item.id)
+                .collect();
+            matching_ids.sort_by_key(|id| id.0);
+
+            for id in matching_ids {
+                if let Some(entry) = map.get_mut(&id) {
+                    entry.cancel.store(true, Ordering::Release);
+                    let prev_task = entry.task.take();
+                    let new_cancel = Arc::new(AtomicBool::new(false));
+                    entry.cancel = Arc::clone(&new_cancel);
+                    entry.options.resume = true;
+                    entry.item.status = SftpTransferStatus::Queued;
+                    to_resume.push((
+                        id,
+                        entry.item.clone(),
+                        entry.options.clone(),
+                        new_cancel,
+                        prev_task,
+                    ));
+                }
+            }
+        }
+
+        let mut resumed_ids = Vec::with_capacity(to_resume.len());
+        for (id, item, options, cancel, prev_task) in to_resume {
+            if let Some(prev) = prev_task {
+                prev.abort();
+            }
+            self.inner
+                .emit_event_nonblocking(SftpEvent::TransferUpdated(item.clone()));
+            let handle =
+                self.spawn_transfer_task(rt, client.clone(), item, options, Arc::clone(&cancel));
+            self.store_task_if_current(id, &cancel, handle);
+            resumed_ids.push(id);
+        }
+        resumed_ids
     }
 
     /// Returns all currently incomplete (queued, running, paused, failed, or cancelled) transfers.
@@ -241,14 +325,33 @@ impl SftpTransferManager {
                     item: item.clone(),
                     options: options.clone(),
                     cancel: Arc::clone(&cancel),
+                    user_cancelled: false,
+                    task: None,
                 },
             );
         }
 
         self.inner
             .emit_event_nonblocking(SftpEvent::TransferUpdated(item.clone()));
-        self.spawn_transfer_task(rt, client, item, options, cancel);
+        let handle = self.spawn_transfer_task(rt, client, item, options, Arc::clone(&cancel));
+        self.store_task_if_current(id, &cancel, handle);
         id
+    }
+
+    fn store_task_if_current(
+        &self,
+        id: SftpTransferId,
+        cancel: &Arc<AtomicBool>,
+        handle: JoinHandle<()>,
+    ) {
+        let mut map = self.inner.transfers.lock();
+        if let Some(entry) = map.get_mut(&id)
+            && Arc::ptr_eq(&entry.cancel, cancel)
+        {
+            entry.task = Some(handle);
+        } else {
+            handle.abort();
+        }
     }
 
     fn spawn_transfer_task(
@@ -258,7 +361,7 @@ impl SftpTransferManager {
         initial_item: SftpTransferItem,
         options: TransferOptions,
         cancel: Arc<AtomicBool>,
-    ) {
+    ) -> JoinHandle<()> {
         let inner = Arc::clone(&self.inner);
         rt.spawn(async move {
             let Ok(_permit) = inner.semaphore.acquire().await else {
@@ -279,7 +382,7 @@ impl SftpTransferManager {
                 return;
             }
 
-            inner.record_active_start();
+            let _active_guard = ActiveTransferGuard::enter(&inner);
 
             if let Some(running) =
                 update_status_if_current(&inner, initial_item.id, &cancel, |it| {
@@ -334,7 +437,7 @@ impl SftpTransferManager {
                 }
             };
 
-            inner.record_active_end();
+            drop(_active_guard);
 
             let final_item = match result {
                 Ok(progress) => update_status_if_current(&inner, id, &cancel, |it| {
@@ -359,7 +462,26 @@ impl SftpTransferManager {
                     .emit_event_async(SftpEvent::TransferUpdated(item))
                     .await;
             }
-        });
+        })
+    }
+}
+
+struct ActiveTransferGuard {
+    inner: Arc<TransferManagerInner>,
+}
+
+impl ActiveTransferGuard {
+    fn enter(inner: &Arc<TransferManagerInner>) -> Self {
+        inner.record_active_start();
+        Self {
+            inner: Arc::clone(inner),
+        }
+    }
+}
+
+impl Drop for ActiveTransferGuard {
+    fn drop(&mut self) {
+        self.inner.record_active_end();
     }
 }
 

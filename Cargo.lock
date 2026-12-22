@@ -3730,6 +3730,7 @@ dependencies = [
  "russh",
  "russh-sftp",
  "sftp-core",
+ "sha2 0.11.3",
  "ssh-core",
  "tempfile",
  "tokio",
