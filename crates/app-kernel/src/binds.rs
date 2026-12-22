@@ -143,6 +143,15 @@ pub const DEFAULT_BINDS: &[Bind] = &[
         layer: BindLayer::WindowAccelerator,
         takes_from_pane: true,
     },
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Char('k'),
+            mods: TerminalModifiers::CTRL,
+        },
+        action: BindAction::QuickConnect,
+        layer: BindLayer::WindowAccelerator,
+        takes_from_pane: true,
+    },
     // Workspace Tab & Split accelerators (never bind bare Ctrl+<letter> so terminal PTY stays lossless)
     Bind {
         chord: KeyChord {
@@ -288,16 +297,6 @@ pub const DEFAULT_BINDS: &[Bind] = &[
         action: BindAction::ScrollToBottom,
         layer: BindLayer::BeforePlugins,
         takes_from_pane: true,
-    },
-    // ---- Global (never steals from a focused terminal Pane: takes_from_pane = false) ----
-    Bind {
-        chord: KeyChord {
-            key: KeySpec::Char('k'),
-            mods: TerminalModifiers::CTRL,
-        },
-        action: BindAction::QuickConnect,
-        layer: BindLayer::Global,
-        takes_from_pane: false,
     },
 ];
 

@@ -3,10 +3,10 @@ use std::time::{Duration, Instant};
 
 use app_kernel::{
     AppCommand, AppEvent, ClosePaneOutcome, CloseTabOutcome, CreateTabOutcome, DetachedWindowId,
-    Environment, HostId, HostSummary, PaneId, PaneSummary, PersistTarget, PtySendResult,
-    ReattachTabOutcome, SplitAxis, SplitId, SplitPaneOutcome, TabId, TearOffTabOutcome,
-    TerminalHost, VaultHost, VaultLockState, VaultStatusProjection, VaultUnlockMode, WorkspaceHost,
-    WorkspaceLayout, WorkspaceSummary, WorkspaceVisibilityDiff,
+    Environment, HostExplorerHost, HostId, HostSummary, PaneId, PaneSummary, PersistTarget,
+    PtySendResult, ReattachTabOutcome, SplitAxis, SplitId, SplitPaneOutcome, TabId,
+    TearOffTabOutcome, TerminalHost, VaultHost, VaultLockState, VaultStatusProjection,
+    VaultUnlockMode, WorkspaceHost, WorkspaceLayout, WorkspaceSummary, WorkspaceVisibilityDiff,
 };
 use bytes::Bytes;
 use tempfile::TempDir;
@@ -219,6 +219,16 @@ impl VaultHost for FakeWorkspaceHost {
     fn mark_vault_dirty(&mut self) {}
 
     fn mark_vard_ssh_config_dirty(&mut self) {}
+}
+
+impl HostExplorerHost for FakeWorkspaceHost {
+    fn push_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+
+    fn emit_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
 }
 
 impl TickHost for FakeWorkspaceHost {

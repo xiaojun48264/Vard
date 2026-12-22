@@ -6,9 +6,9 @@ use vt_core::{TerminalKey, TerminalModifiers};
 
 #[test]
 fn terminal_focus_passes_ctrl_c_and_ctrl_r_losslessly_unless_takes_from_pane() {
-    // Ctrl+C, Ctrl+R, Ctrl+D, Ctrl+A, Ctrl+L, Ctrl+W, Ctrl+K must NEVER be swallowed while a
-    // terminal Pane has focus.
-    for ch in ["c", "r", "d", "a", "e", "l", "w", "u", "k"] {
+    // Ctrl+C, Ctrl+R, Ctrl+D, Ctrl+A, Ctrl+E, Ctrl+L, Ctrl+W, Ctrl+U must NEVER be swallowed
+    // while a terminal Pane has focus.
+    for ch in ["c", "r", "d", "a", "e", "l", "w", "u"] {
         assert_eq!(
             route_key_layered(
                 DEFAULT_BINDS,
@@ -25,6 +25,41 @@ fn terminal_focus_passes_ctrl_c_and_ctrl_r_losslessly_unless_takes_from_pane() {
             None
         );
     }
+
+    // Issue #8: Both Cmd+K (`Super+K`) and `Ctrl+K` are explicitly whitelisted in `DEFAULT_BINDS`
+    // with `takes_from_pane = true` so Quick Connect opens even while a terminal Pane has focus.
+    assert_eq!(
+        route_key_layered(
+            DEFAULT_BINDS,
+            &TerminalKey::Text("k".into()),
+            TerminalModifiers::CTRL,
+            true,
+            |_, _| false,
+        ),
+        KeyRouteOutcome::Bound {
+            layer: BindLayer::WindowAccelerator,
+            action: BindAction::QuickConnect,
+        }
+    );
+    assert_eq!(
+        resolve_bind(
+            &TerminalKey::Text("k".into()),
+            TerminalModifiers::CTRL,
+            true
+        ),
+        Some(BindAction::QuickConnect)
+    );
+    assert_eq!(
+        resolve_bind(
+            &TerminalKey::Text("k".into()),
+            TerminalModifiers {
+                super_key: true,
+                ..TerminalModifiers::NONE
+            },
+            true
+        ),
+        Some(BindAction::QuickConnect)
+    );
 
     // Explicitly whitelisted `takes_from_pane = true` bindings intercept even while focused.
     let ctrl_shift = TerminalModifiers {
@@ -75,12 +110,31 @@ fn terminal_focus_passes_ctrl_c_and_ctrl_r_losslessly_unless_takes_from_pane() {
         Some(BindAction::ScrollToBottom)
     );
 
-    // Bindings with `takes_from_pane = false` (e.g. Global Ctrl+K) are suppressed while a terminal
-    // Pane is focused, and active only when terminal focus is elsewhere.
+    // Bindings with `takes_from_pane = false` are suppressed while a terminal Pane is focused,
+    // and active only when terminal focus is elsewhere.
+    let non_stealing = [Bind {
+        chord: KeyChord {
+            key: KeySpec::Char('g'),
+            mods: TerminalModifiers::CTRL,
+        },
+        action: BindAction::QuickConnect,
+        layer: BindLayer::Global,
+        takes_from_pane: false,
+    }];
     assert_eq!(
         route_key_layered(
-            DEFAULT_BINDS,
-            &TerminalKey::Text("k".into()),
+            &non_stealing,
+            &TerminalKey::Text("g".into()),
+            TerminalModifiers::CTRL,
+            true,
+            |_, _| false,
+        ),
+        KeyRouteOutcome::PassToTerminal
+    );
+    assert_eq!(
+        route_key_layered(
+            &non_stealing,
+            &TerminalKey::Text("g".into()),
             TerminalModifiers::CTRL,
             false,
             |_, _| false,
@@ -89,14 +143,6 @@ fn terminal_focus_passes_ctrl_c_and_ctrl_r_losslessly_unless_takes_from_pane() {
             layer: BindLayer::Global,
             action: BindAction::QuickConnect,
         }
-    );
-    assert_eq!(
-        resolve_bind(
-            &TerminalKey::Text("k".into()),
-            TerminalModifiers::CTRL,
-            false
-        ),
-        Some(BindAction::QuickConnect)
     );
 }
 

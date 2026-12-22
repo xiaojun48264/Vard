@@ -9,7 +9,7 @@ use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-use app_kernel::{Environment, HostId, HostSource, HostSummary};
+use app_kernel::{Environment, GroupId, HostId, HostSource, HostSummary};
 use ssh2_config::{ForwardAgent, ParseRule, SshConfig};
 
 use crate::atomic_io::atomic_write_private;
@@ -68,6 +68,7 @@ pub struct MergedHost {
     pub port: u16,
     pub user: Option<String>,
     pub environment: Environment,
+    pub group_id: Option<GroupId>,
     pub jump_chain: Vec<String>,
     pub identity_file: Option<String>,
     pub forward_agent: Option<bool>,
@@ -85,6 +86,7 @@ impl MergedHost {
             port: self.port,
             user: self.user.clone(),
             environment: self.environment,
+            group_id: self.group_id,
             jump_chain: self.jump_chain.clone(),
             tags: self.tags.clone(),
             source: self.source,
@@ -246,6 +248,7 @@ pub fn merge_vault_and_ssh_hosts(
                 port: vh.port.unwrap_or(imported.port),
                 user: vh.user.clone().or_else(|| imported.user.clone()),
                 environment: vh.environment,
+                group_id: vh.group_id,
                 jump_chain: vh
                     .jump_chain
                     .clone()
@@ -271,6 +274,7 @@ pub fn merge_vault_and_ssh_hosts(
                 port: vh.port.unwrap_or(22),
                 user: vh.user.clone(),
                 environment: vh.environment,
+                group_id: vh.group_id,
                 jump_chain: vh.jump_chain.clone().unwrap_or_default(),
                 identity_file: vh.identity_file.clone(),
                 forward_agent: vh.forward_agent,
@@ -292,6 +296,7 @@ pub fn merge_vault_and_ssh_hosts(
             port: imp.port,
             user: imp.user.clone(),
             environment: Environment::Dev,
+            group_id: None,
             jump_chain: imp.jump_chain.clone(),
             identity_file: imp.identity_file.clone(),
             forward_agent: imp.forward_agent,

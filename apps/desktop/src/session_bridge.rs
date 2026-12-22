@@ -144,6 +144,18 @@ impl DesktopSessionBridge {
         self.panes.remove(&pane_id).is_some()
     }
 
+    /// Closes a single **Pane** off the Rune GPU UI thread (Red Line #4: never blocks UI on
+    /// `worker.join()`) without disconnecting the shared **Transport Session**.
+    pub fn close_pane_nonblocking(&mut self, pane_id: PaneId) -> bool {
+        let Some(entry) = self.panes.remove(&pane_id) else {
+            return false;
+        };
+        let _ = std::thread::Builder::new()
+            .name("vard-pooled-pane-reaper".to_owned())
+            .spawn(move || drop(entry));
+        true
+    }
+
     /// Non-blocking PTY send (`try_send` only, Red Line #4).
     pub fn try_send_pty(&self, pane_id: PaneId, outbound: PtyOutbound) -> PtySendResult {
         let Some(entry) = self.panes.get(&pane_id) else {

@@ -9,10 +9,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use app_kernel::{
     AppCommand, AppEvent, ClosePaneOutcome, CloseTabOutcome, CreateTabOutcome, DetachedWindowId,
-    Environment, HostId, HostSummary, PaneId, PaneSummary, PersistTarget, PtySendResult,
-    ReattachTabOutcome, SplitAxis, SplitId, SplitPaneOutcome, TabId, TabSummary, TearOffTabOutcome,
-    TerminalHost, VaultHost, VaultStatusProjection, WorkspaceHost, WorkspaceLayout,
-    WorkspaceSummary, WorkspaceVisibilityDiff,
+    Environment, GroupId, HostDraft, HostExplorerHost, HostGroupSummary, HostId, HostSummary,
+    OpenHostTarget, PaneId, PaneSummary, PersistTarget, PtySendResult, ReattachTabOutcome,
+    SplitAxis, SplitId, SplitPaneOutcome, TabId, TabSummary, TearOffTabOutcome, TerminalHost,
+    VaultHost, VaultStatusProjection, WorkspaceHost, WorkspaceLayout, WorkspaceSummary,
+    WorkspaceVisibilityDiff,
 };
 use crossbeam_channel::{Receiver, TryRecvError};
 use parking_lot::Mutex;
@@ -25,8 +26,9 @@ use vt_core::{
     spawn_vt_worker,
 };
 
+use crate::session_bridge::DesktopSessionBridge;
 use crate::ssh_launch::SshLaunchConfig;
-use crate::tick::TickHost;
+use crate::tick::{OpenHostPaneOutcome, TickHost};
 use crate::vault_runtime::{VaultBootstrapConfig, VaultRuntime};
 
 enum TransportBackend {
@@ -38,6 +40,8 @@ enum TransportBackend {
         // Dropped last so background SSH tasks are aborted before the Tokio runtime shuts down.
         _runtime: tokio::runtime::Runtime,
     },
+    /// Backed by `DesktopHost::session_bridge` (`ssh_core::SessionPool` single-transport mux).
+    Pooled,
 }
 
 struct PaneRuntime {
@@ -65,6 +69,7 @@ impl PaneRuntime {
                     drop(rx_ssh_events);
                     _runtime.shutdown_background();
                 }
+                TransportBackend::Pooled => {}
             }
         }
     }
@@ -91,6 +96,7 @@ pub struct DesktopHost {
     layout_dirty: bool,
     persist_scheduled_count: Arc<AtomicU64>,
     vault: VaultRuntime,
+    session_bridge: Option<DesktopSessionBridge>,
 }
 
 impl DesktopHost {
@@ -196,6 +202,7 @@ impl DesktopHost {
             layout_dirty: false,
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
             vault,
+            session_bridge: None,
         }
     }
 
@@ -283,6 +290,7 @@ impl DesktopHost {
             layout_dirty: false,
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
             vault,
+            session_bridge: None,
         }
     }
 
@@ -392,6 +400,7 @@ impl DesktopHost {
             layout_dirty: false,
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
             vault,
+            session_bridge: None,
         }
     }
 
@@ -433,6 +442,13 @@ impl DesktopHost {
     pub fn vault_has_active_dek(&self) -> bool {
         self.vault.has_active_dek()
     }
+
+    /// Number of active multiplexed SSH **Transport Sessions** held by the shared `SessionPool`.
+    pub fn active_pooled_transport_count(&self) -> usize {
+        self.session_bridge
+            .as_ref()
+            .map_or(0, DesktopSessionBridge::active_transport_count)
+    }
 }
 
 impl Drop for DesktopHost {
@@ -441,31 +457,50 @@ impl Drop for DesktopHost {
         for (_, pane) in panes {
             pane.shutdown_blocking();
         }
+        drop(self.session_bridge.take());
     }
 }
 
 impl TerminalHost for DesktopHost {
     fn take_dirty_snapshot(&mut self, pane_id: PaneId) -> Option<RenderSnapshot> {
         let pane = self.panes.get(&pane_id)?;
-        let worker = pane.worker.as_ref()?;
-        // Microsecond O(1) swap: only lock `FairMutex` when dirty, moving the snapshot out
-        // without deep-cloning cells under the lock (ADR-0001).
-        if !worker.bridge.dirty.swap(false, Ordering::Acquire) {
-            return None;
+        if let Some(worker) = pane.worker.as_ref() {
+            // Microsecond O(1) swap: only lock `FairMutex` when dirty, moving the snapshot out
+            // without deep-cloning cells under the lock (ADR-0001).
+            if !worker.bridge.dirty.swap(false, Ordering::Acquire) {
+                return None;
+            }
+            let mut guard = worker.bridge.snapshot.lock();
+            return Some(std::mem::take(&mut *guard));
         }
-        let mut guard = worker.bridge.snapshot.lock();
-        Some(std::mem::take(&mut *guard))
+        if matches!(pane.backend, Some(TransportBackend::Pooled)) {
+            return self
+                .session_bridge
+                .as_ref()
+                .and_then(|bridge| bridge.take_dirty_snapshot(pane_id));
+        }
+        None
     }
 
     fn drain_vt_events(&mut self, pane_id: PaneId) -> Vec<VtEffectEvent> {
-        let Some(worker) = self.panes.get(&pane_id).and_then(|p| p.worker.as_ref()) else {
+        let Some(pane) = self.panes.get(&pane_id) else {
             return Vec::new();
         };
-        let mut out = Vec::new();
-        while let Ok(ev) = worker.bridge.rx_vt_events.try_recv() {
-            out.push(ev);
+        if let Some(worker) = pane.worker.as_ref() {
+            let mut out = Vec::new();
+            while let Ok(ev) = worker.bridge.rx_vt_events.try_recv() {
+                out.push(ev);
+            }
+            return out;
         }
-        out
+        if matches!(pane.backend, Some(TransportBackend::Pooled)) {
+            return self
+                .session_bridge
+                .as_ref()
+                .map(|bridge| bridge.drain_vt_events(pane_id))
+                .unwrap_or_default();
+        }
+        Vec::new()
     }
 
     fn push_command(&mut self, cmd: AppCommand) {
@@ -545,7 +580,13 @@ impl WorkspaceHost for DesktopHost {
         let out = self.layout.close_tab(tab_id)?;
         for closed_pid in &out.closed_pane_ids {
             if let Some(pane) = self.panes.remove(closed_pid) {
-                pane.shutdown_nonblocking();
+                if matches!(pane.backend, Some(TransportBackend::Pooled)) {
+                    if let Some(bridge) = self.session_bridge.as_mut() {
+                        bridge.close_pane_nonblocking(*closed_pid);
+                    }
+                } else {
+                    pane.shutdown_nonblocking();
+                }
             }
         }
         Some(out)
@@ -589,7 +630,13 @@ impl WorkspaceHost for DesktopHost {
     fn close_pane(&mut self, pane_id: PaneId) -> Option<ClosePaneOutcome> {
         let out = self.layout.close_pane(pane_id)?;
         if let Some(pane) = self.panes.remove(&pane_id) {
-            pane.shutdown_nonblocking();
+            if matches!(pane.backend, Some(TransportBackend::Pooled)) {
+                if let Some(bridge) = self.session_bridge.as_mut() {
+                    bridge.close_pane_nonblocking(pane_id);
+                }
+            } else {
+                pane.shutdown_nonblocking();
+            }
         }
         Some(out)
     }
@@ -612,6 +659,30 @@ impl VaultHost for DesktopHost {
         self.vault.host_summaries()
     }
 
+    fn group_summaries(&self) -> Vec<HostGroupSummary> {
+        self.vault.group_summaries()
+    }
+
+    fn upsert_host(&mut self, draft: HostDraft) -> Result<HostId, String> {
+        self.vault.upsert_host(draft)
+    }
+
+    fn delete_host(&mut self, host_id: HostId) -> Result<bool, String> {
+        self.vault.delete_host(host_id)
+    }
+
+    fn create_group(
+        &mut self,
+        name: String,
+        parent_id: Option<GroupId>,
+    ) -> Result<GroupId, String> {
+        self.vault.create_group(name, parent_id)
+    }
+
+    fn delete_group(&mut self, group_id: GroupId) -> Result<bool, String> {
+        self.vault.delete_group(group_id)
+    }
+
     fn mark_vault_dirty(&mut self) {
         self.vault.mark_vault_dirty();
     }
@@ -621,24 +692,54 @@ impl VaultHost for DesktopHost {
     }
 }
 
+impl HostExplorerHost for DesktopHost {
+    fn push_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+
+    fn emit_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
+}
+
 impl TickHost for DesktopHost {
     fn send_vt_control(&mut self, pane_id: PaneId, ctrl: VtControl) -> bool {
-        self.panes
-            .get(&pane_id)
-            .and_then(|p| p.worker.as_ref())
-            .is_some_and(|w| w.bridge.tx_vt_ctrl.try_send(ctrl).is_ok())
+        let Some(pane) = self.panes.get(&pane_id) else {
+            return false;
+        };
+        if let Some(worker) = pane.worker.as_ref() {
+            return worker.bridge.tx_vt_ctrl.try_send(ctrl).is_ok();
+        }
+        if matches!(pane.backend, Some(TransportBackend::Pooled)) {
+            return self
+                .session_bridge
+                .as_ref()
+                .is_some_and(|bridge| bridge.send_vt_control(pane_id, ctrl));
+        }
+        false
     }
 
     fn try_send_pty(&mut self, pane_id: PaneId, outbound: PtyOutbound) -> PtySendResult {
-        let Some(worker) = self.panes.get(&pane_id).and_then(|p| p.worker.as_ref()) else {
+        let Some(pane) = self.panes.get(&pane_id) else {
             return PtySendResult::Disconnected;
         };
-        // Red Line #4: UI thread MUST use non-blocking `try_send`, never `blocking_send`.
-        match worker.bridge.tx_pty_input.try_send(outbound) {
-            Ok(()) => PtySendResult::Sent,
-            Err(TrySendError::Full(_)) => PtySendResult::Full,
-            Err(TrySendError::Closed(_)) => PtySendResult::Disconnected,
+        if let Some(worker) = pane.worker.as_ref() {
+            // Red Line #4: UI thread MUST use non-blocking `try_send`, never `blocking_send`.
+            return match worker.bridge.tx_pty_input.try_send(outbound) {
+                Ok(()) => PtySendResult::Sent,
+                Err(TrySendError::Full(_)) => PtySendResult::Full,
+                Err(TrySendError::Closed(_)) => PtySendResult::Disconnected,
+            };
         }
+        if matches!(pane.backend, Some(TransportBackend::Pooled)) {
+            return self
+                .session_bridge
+                .as_ref()
+                .map_or(PtySendResult::Disconnected, |bridge| {
+                    bridge.try_send_pty(pane_id, outbound)
+                });
+        }
+        PtySendResult::Disconnected
     }
 
     fn request_copy_selection(&mut self, pane_id: PaneId, start: GridPos, end: GridPos) -> bool {
@@ -707,6 +808,9 @@ impl TickHost for DesktopHost {
                 }
             }
         }
+        if let Some(bridge) = self.session_bridge.as_mut() {
+            out.extend(bridge.drain_auth_challenges());
+        }
         out
     }
 
@@ -719,6 +823,9 @@ impl TickHost for DesktopHost {
                 }
             }
         }
+        if let Some(bridge) = self.session_bridge.as_mut() {
+            out.extend(bridge.drain_ssh_events());
+        }
         out
     }
 
@@ -729,6 +836,98 @@ impl TickHost for DesktopHost {
                 pane.summary.title = "ssh".to_owned();
             }
         }
+    }
+
+    fn set_host_connected(&mut self, host_id: HostId, fallback_pane: PaneId, connected: bool) {
+        let mut matched_any = false;
+        for pane in self.panes.values_mut() {
+            if pane.summary.host_id == host_id {
+                pane.summary.connected = connected;
+                if connected && pane.summary.title == "connecting..." {
+                    pane.summary.title = "ssh".to_owned();
+                }
+                matched_any = true;
+            }
+        }
+        if !matched_any {
+            self.set_pane_connected(fallback_pane, connected);
+        }
+    }
+
+    fn open_host_pane(
+        &mut self,
+        host_id: HostId,
+        target: OpenHostTarget,
+    ) -> Result<OpenHostPaneOutcome, String> {
+        let launch = self.vault.resolve_host_launch(host_id)?;
+        let label = launch.host_label.clone();
+
+        let (tab_id, pane_id, split_id, parent_pane_id, split_axis, created_tab, visibility) =
+            match target {
+                OpenHostTarget::NewTab => {
+                    let out = self.layout.create_tab(Some(label));
+                    (
+                        out.tab_id,
+                        out.pane_id,
+                        None,
+                        None,
+                        None,
+                        true,
+                        out.visibility,
+                    )
+                }
+                OpenHostTarget::CurrentTabSplit => {
+                    if let Some(parent) = self.layout.focused_pane_id
+                        && let Some(out) = self.layout.split_pane(parent, SplitAxis::Horizontal)
+                    {
+                        (
+                            out.tab_id,
+                            out.new_pane_id,
+                            Some(out.split_id),
+                            Some(parent),
+                            Some(SplitAxis::Horizontal),
+                            false,
+                            WorkspaceVisibilityDiff::default(),
+                        )
+                    } else {
+                        let out = self.layout.create_tab(Some(label));
+                        (
+                            out.tab_id,
+                            out.pane_id,
+                            None,
+                            None,
+                            None,
+                            true,
+                            out.visibility,
+                        )
+                    }
+                }
+            };
+
+        let bridge = self
+            .session_bridge
+            .get_or_insert_with(|| DesktopSessionBridge::new(Arc::clone(&self.waker_slot)));
+        let summary = bridge.open_pooled_pane(pane_id, tab_id, launch);
+
+        self.panes.insert(
+            pane_id,
+            PaneRuntime {
+                summary,
+                worker: None,
+                backend: Some(TransportBackend::Pooled),
+            },
+        );
+
+        Ok(OpenHostPaneOutcome {
+            host_id,
+            tab_id,
+            pane_id,
+            split_id,
+            parent_pane_id,
+            split_axis,
+            created_tab,
+            visibility,
+        })
     }
 
     fn schedule_async_persist_target(&mut self, target: PersistTarget) {

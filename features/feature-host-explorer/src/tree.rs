@@ -1,0 +1,229 @@
+//! Pure `Derive`-phase hierarchical **Host** tree builder for `Sidebar::virtual_rows`.
+
+use std::collections::{HashMap, HashSet};
+
+use app_kernel::{GroupId, HostGroupSummary, HostId, HostSource, HostSummary};
+
+use crate::{ExplorerTreeRow, TreeSectionKind};
+
+/// Computes `"Root / Child"` display paths for every group with cycle protection.
+pub fn build_group_paths(groups: &[HostGroupSummary]) -> HashMap<GroupId, String> {
+    let by_id: HashMap<GroupId, &HostGroupSummary> = groups.iter().map(|g| (g.id, g)).collect();
+    let mut paths = HashMap::with_capacity(groups.len());
+
+    for group in groups {
+        let mut chain = Vec::new();
+        let mut cursor = Some(group.id);
+        let mut visited = HashSet::new();
+        while let Some(id) = cursor {
+            if !visited.insert(id) {
+                break;
+            }
+            let Some(g) = by_id.get(&id) else {
+                break;
+            };
+            chain.push(g.name.as_str());
+            cursor = g.parent_id;
+        }
+        chain.reverse();
+        paths.insert(group.id, chain.join(" / "));
+    }
+
+    paths
+}
+
+/// Flattens multi-level **Host** groups, ungrouped **Vault** hosts, and read-only `~/.ssh/config`
+/// hosts into a deterministic virtual-row vector.
+pub fn build_tree_rows(
+    groups: &[HostGroupSummary],
+    hosts: &[HostSummary],
+    collapsed_groups: &HashSet<GroupId>,
+    collapsed_sections: &HashSet<TreeSectionKind>,
+    selected_host_id: Option<HostId>,
+) -> Vec<ExplorerTreeRow> {
+    let group_ids: HashSet<GroupId> = groups.iter().map(|g| g.id).collect();
+    let mut child_groups: HashMap<Option<GroupId>, Vec<&HostGroupSummary>> = HashMap::new();
+    for g in groups {
+        let parent = g
+            .parent_id
+            .filter(|pid| group_ids.contains(pid) && *pid != g.id);
+        child_groups.entry(parent).or_default().push(g);
+    }
+    for list in child_groups.values_mut() {
+        list.sort_by(|a, b| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
+
+    let mut hosts_by_group: HashMap<GroupId, Vec<&HostSummary>> = HashMap::new();
+    let mut ungrouped_vault: Vec<&HostSummary> = Vec::new();
+    let mut ungrouped_ssh_ro: Vec<&HostSummary> = Vec::new();
+
+    for h in hosts {
+        if let Some(gid) = h.group_id
+            && group_ids.contains(&gid)
+        {
+            hosts_by_group.entry(gid).or_default().push(h);
+        } else {
+            match h.source {
+                HostSource::SshConfigReadOnly => ungrouped_ssh_ro.push(h),
+                HostSource::Vault | HostSource::VaultOverridingSshConfig => {
+                    ungrouped_vault.push(h);
+                }
+            }
+        }
+    }
+
+    for list in hosts_by_group.values_mut() {
+        sort_hosts(list);
+    }
+    sort_hosts(&mut ungrouped_vault);
+    sort_hosts(&mut ungrouped_ssh_ro);
+
+    let mut rows = Vec::new();
+    let mut visited_groups = HashSet::new();
+
+    if let Some(roots) = child_groups.get(&None) {
+        for root in roots {
+            append_group_subtree(
+                root,
+                0,
+                &child_groups,
+                &hosts_by_group,
+                collapsed_groups,
+                selected_host_id,
+                &mut visited_groups,
+                &mut rows,
+            );
+        }
+    }
+
+    if !ungrouped_vault.is_empty() {
+        let collapsed = collapsed_sections.contains(&TreeSectionKind::VaultUngrouped);
+        rows.push(ExplorerTreeRow::Section {
+            kind: TreeSectionKind::VaultUngrouped,
+            title: "Vault Hosts".to_owned(),
+            collapsed,
+            host_count: ungrouped_vault.len(),
+        });
+        if !collapsed {
+            for h in ungrouped_vault {
+                rows.push(ExplorerTreeRow::Host {
+                    selected: selected_host_id == Some(h.host_id),
+                    host: h.clone(),
+                    depth: 0,
+                });
+            }
+        }
+    }
+
+    if !ungrouped_ssh_ro.is_empty() {
+        let collapsed = collapsed_sections.contains(&TreeSectionKind::SshConfigReadOnly);
+        rows.push(ExplorerTreeRow::Section {
+            kind: TreeSectionKind::SshConfigReadOnly,
+            title: "~/.ssh/config (Read-Only)".to_owned(),
+            collapsed,
+            host_count: ungrouped_ssh_ro.len(),
+        });
+        if !collapsed {
+            for h in ungrouped_ssh_ro {
+                rows.push(ExplorerTreeRow::Host {
+                    selected: selected_host_id == Some(h.host_id),
+                    host: h.clone(),
+                    depth: 0,
+                });
+            }
+        }
+    }
+
+    rows
+}
+
+fn sort_hosts(list: &mut [&HostSummary]) {
+    list.sort_by(|a, b| {
+        a.label
+            .to_ascii_lowercase()
+            .cmp(&b.label.to_ascii_lowercase())
+            .then_with(|| a.alias.cmp(&b.alias))
+            .then_with(|| a.host_id.cmp(&b.host_id))
+    });
+}
+
+fn count_subtree_hosts(
+    group_id: GroupId,
+    child_groups: &HashMap<Option<GroupId>, Vec<&HostGroupSummary>>,
+    hosts_by_group: &HashMap<GroupId, Vec<&HostSummary>>,
+    visited: &mut HashSet<GroupId>,
+) -> usize {
+    if !visited.insert(group_id) {
+        return 0;
+    }
+    let mut count = hosts_by_group.get(&group_id).map_or(0, Vec::len);
+    if let Some(children) = child_groups.get(&Some(group_id)) {
+        for child in children {
+            count += count_subtree_hosts(child.id, child_groups, hosts_by_group, visited);
+        }
+    }
+    count
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_group_subtree(
+    group: &HostGroupSummary,
+    depth: u8,
+    child_groups: &HashMap<Option<GroupId>, Vec<&HostGroupSummary>>,
+    hosts_by_group: &HashMap<GroupId, Vec<&HostSummary>>,
+    collapsed_groups: &HashSet<GroupId>,
+    selected_host_id: Option<HostId>,
+    visited_groups: &mut HashSet<GroupId>,
+    out: &mut Vec<ExplorerTreeRow>,
+) {
+    if !visited_groups.insert(group.id) {
+        return;
+    }
+
+    let collapsed = collapsed_groups.contains(&group.id);
+    let host_count =
+        count_subtree_hosts(group.id, child_groups, hosts_by_group, &mut HashSet::new());
+
+    out.push(ExplorerTreeRow::Group {
+        group_id: group.id,
+        name: group.name.clone(),
+        depth,
+        collapsed,
+        host_count,
+    });
+
+    if collapsed {
+        return;
+    }
+
+    let next_depth = depth.saturating_add(1);
+    if let Some(children) = child_groups.get(&Some(group.id)) {
+        for child in children {
+            append_group_subtree(
+                child,
+                next_depth,
+                child_groups,
+                hosts_by_group,
+                collapsed_groups,
+                selected_host_id,
+                visited_groups,
+                out,
+            );
+        }
+    }
+
+    if let Some(hosts) = hosts_by_group.get(&group.id) {
+        for h in hosts {
+            out.push(ExplorerTreeRow::Host {
+                selected: selected_host_id == Some(h.host_id),
+                host: (*h).clone(),
+                depth: next_depth,
+            });
+        }
+    }
+}

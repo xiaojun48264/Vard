@@ -1,0 +1,707 @@
+//! Tier-2 Host Explorer feature crate: virtualized multi-level **Host** tree (`Sidebar`),
+//! encrypted **Vault** CRUD via `&mut dyn VaultHost`, and `Cmd/Ctrl+K` Quick Connect fuzzy
+//! search with `#prod` / `@jump` pill filtering (`ADR-0002`, `ADR-0003`).
+
+#![forbid(unsafe_code)]
+
+mod editor;
+mod search;
+mod tree;
+mod view;
+
+use std::collections::HashSet;
+
+use app_kernel::{
+    AppCommand, AppEvent, Environment, GroupId, HostDraft, HostExplorerHost, HostGroupSummary,
+    HostId, HostSummary, OpenHostTarget, VaultHost,
+};
+use rune_kit::shell::PaneState;
+use vt_core::{TerminalKey, TerminalModifiers};
+
+pub use editor::HostEditorState;
+pub use search::{compute_quick_connect_matches, fuzzy_score};
+pub use view::{
+    HOST_EDITOR_PANEL_KEY, HOST_SIDEBAR_NEW_HOST_BTN_KEY, HOST_SIDEBAR_QUICK_CONNECT_BTN_KEY,
+    HOST_SIDEBAR_ROOT_KEY, QUICK_CONNECT_LIST_KEY, QUICK_CONNECT_OVERLAY_KEY,
+    QUICK_CONNECT_PANEL_KEY, QUICK_CONNECT_PILL_DEV_KEY, QUICK_CONNECT_PILL_JUMP_KEY,
+    QUICK_CONNECT_PILL_PROD_KEY, QUICK_CONNECT_PILL_STAGING_KEY, QUICK_CONNECT_QUERY_KEY,
+    SIDEBAR_ROW_HEIGHT, build_host_editor_overlay, build_host_sidebar, build_quick_connect_overlay,
+    host_tree_row_key, quick_connect_item_id,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum TreeSectionKind {
+    VaultUngrouped,
+    SshConfigReadOnly,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExplorerTreeRow {
+    Group {
+        group_id: GroupId,
+        name: String,
+        depth: u8,
+        collapsed: bool,
+        host_count: usize,
+    },
+    Section {
+        kind: TreeSectionKind,
+        title: String,
+        collapsed: bool,
+        host_count: usize,
+    },
+    Host {
+        host: HostSummary,
+        depth: u8,
+        selected: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FilterPill {
+    Prod,
+    Staging,
+    Dev,
+    JumpChain,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuickConnectMatch {
+    pub host: HostSummary,
+    pub group_path: Option<String>,
+    pub score: i32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum HostEditorField {
+    #[default]
+    Alias,
+    Label,
+    Hostname,
+    Port,
+    User,
+    JumpChain,
+    Tags,
+    IdentityFile,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostExplorerAction {
+    ToggleGroup(GroupId),
+    ToggleSection(TreeSectionKind),
+    SelectHost(HostId),
+    ActivateHost {
+        host_id: HostId,
+        target: OpenHostTarget,
+    },
+    OpenQuickConnect,
+    CloseQuickConnect,
+    SetQuickConnectQuery(String),
+    ToggleFilterPill(FilterPill),
+    SetQuickConnectActive(usize),
+    ChooseQuickConnectHost {
+        host_id: HostId,
+        target: OpenHostTarget,
+    },
+    OpenNewHostEditor {
+        group_id: Option<GroupId>,
+    },
+    OpenEditHostEditor(HostId),
+    CloseHostEditor,
+    FocusEditorField(HostEditorField),
+    SetEditorEnvironment(Environment),
+    SetEditorGroup(Option<GroupId>),
+    ToggleEditorExportToSshConfig,
+    SaveHostEditor,
+    SaveHostDraft(HostDraft),
+    DeleteHost(HostId),
+    CreateGroup {
+        name: String,
+        parent_id: Option<GroupId>,
+    },
+    DeleteGroup(GroupId),
+}
+
+/// Private UI state slice owned exclusively by `feature-host-explorer` (`ADR-0003`).
+#[derive(Debug)]
+pub struct HostExplorerState {
+    pub sidebar_pane: PaneState,
+    hosts: Vec<HostSummary>,
+    groups: Vec<HostGroupSummary>,
+    managed_export_enabled: bool,
+    collapsed_groups: HashSet<GroupId>,
+    collapsed_sections: HashSet<TreeSectionKind>,
+    selected_host_id: Option<HostId>,
+    tree_rows: Vec<ExplorerTreeRow>,
+    quick_connect_open: bool,
+    quick_connect_query: String,
+    active_pills: Vec<FilterPill>,
+    quick_connect_active: usize,
+    quick_connect_matches: Vec<QuickConnectMatch>,
+    editor: HostEditorState,
+    last_feedback: Option<String>,
+    derive_dirty: bool,
+}
+
+impl Default for HostExplorerState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HostExplorerState {
+    pub fn new() -> Self {
+        Self {
+            sidebar_pane: PaneState::new(236.0).range(180.0, 360.0),
+            hosts: Vec::new(),
+            groups: Vec::new(),
+            managed_export_enabled: false,
+            collapsed_groups: HashSet::new(),
+            collapsed_sections: HashSet::new(),
+            selected_host_id: None,
+            tree_rows: Vec::new(),
+            quick_connect_open: false,
+            quick_connect_query: String::new(),
+            active_pills: Vec::new(),
+            quick_connect_active: 0,
+            quick_connect_matches: Vec::new(),
+            editor: HostEditorState::default(),
+            last_feedback: None,
+            derive_dirty: true,
+        }
+    }
+
+    /// Phase 2 (`Derive`): refreshes merged **Host** / group projections from `VaultHost`,
+    /// flattens the virtualized multi-level tree, and computes `Cmd/Ctrl+K` fuzzy matches.
+    pub fn derive(&mut self, host: &dyn VaultHost) -> bool {
+        let latest_hosts = host.host_summaries();
+        let latest_groups = host.group_summaries();
+        let latest_export = host.vault_status().managed_export_enabled;
+
+        let source_changed = latest_hosts != self.hosts
+            || latest_groups != self.groups
+            || latest_export != self.managed_export_enabled;
+
+        if !source_changed && !self.derive_dirty {
+            return false;
+        }
+
+        self.hosts = latest_hosts;
+        self.groups = latest_groups;
+        self.managed_export_enabled = latest_export;
+        self.derive_dirty = false;
+
+        let next_tree = tree::build_tree_rows(
+            &self.groups,
+            &self.hosts,
+            &self.collapsed_groups,
+            &self.collapsed_sections,
+            self.selected_host_id,
+        );
+        let group_paths = tree::build_group_paths(&self.groups);
+        let next_matches = search::compute_quick_connect_matches(
+            &self.hosts,
+            &group_paths,
+            &self.quick_connect_query,
+            &self.active_pills,
+        );
+
+        let clamped_active = if next_matches.is_empty() {
+            0
+        } else {
+            self.quick_connect_active.min(next_matches.len() - 1)
+        };
+
+        let changed = source_changed
+            || next_tree != self.tree_rows
+            || next_matches != self.quick_connect_matches
+            || clamped_active != self.quick_connect_active;
+
+        self.tree_rows = next_tree;
+        self.quick_connect_matches = next_matches;
+        self.quick_connect_active = clamped_active;
+
+        changed
+    }
+
+    /// Opens the `Cmd/Ctrl+K` Quick Connect modal (resets query and active selection).
+    pub fn open_quick_connect(&mut self) -> bool {
+        self.editor.close();
+        self.quick_connect_open = true;
+        self.quick_connect_query.clear();
+        self.active_pills.clear();
+        self.quick_connect_active = 0;
+        self.derive_dirty = true;
+        true
+    }
+
+    pub fn close_quick_connect(&mut self) -> bool {
+        if !self.quick_connect_open {
+            return false;
+        }
+        self.quick_connect_open = false;
+        true
+    }
+
+    pub fn is_quick_connect_open(&self) -> bool {
+        self.quick_connect_open
+    }
+
+    pub fn is_editor_open(&self) -> bool {
+        self.editor.open
+    }
+
+    /// Returns `true` whenever a Host Explorer modal (`Cmd/Ctrl+K` or Host Editor) is open and
+    /// must trap keyboard/paste/IME input away from the focused terminal PTY.
+    pub fn is_modal_open(&self) -> bool {
+        self.quick_connect_open || self.editor.open
+    }
+
+    pub fn tree_rows(&self) -> &[ExplorerTreeRow] {
+        &self.tree_rows
+    }
+
+    pub fn host_count(&self) -> usize {
+        self.hosts.len()
+    }
+
+    pub fn quick_connect_matches(&self) -> &[QuickConnectMatch] {
+        &self.quick_connect_matches
+    }
+
+    pub fn quick_connect_query(&self) -> &str {
+        &self.quick_connect_query
+    }
+
+    pub fn quick_connect_active_index(&self) -> usize {
+        self.quick_connect_active
+    }
+
+    pub fn active_pills(&self) -> &[FilterPill] {
+        &self.active_pills
+    }
+
+    pub fn selected_host_id(&self) -> Option<HostId> {
+        self.selected_host_id
+    }
+
+    pub fn editor(&self) -> &HostEditorState {
+        &self.editor
+    }
+
+    pub fn last_feedback(&self) -> Option<&str> {
+        self.last_feedback.as_deref()
+    }
+
+    /// Phase 3 (`React`): handles all sidebar, Quick Connect, and Host Editor UI actions via
+    /// `&mut dyn HostExplorerHost`.
+    pub fn react_action(
+        &mut self,
+        action: HostExplorerAction,
+        host: &mut dyn HostExplorerHost,
+    ) -> bool {
+        match action {
+            HostExplorerAction::ToggleGroup(group_id) => {
+                if !self.collapsed_groups.remove(&group_id) {
+                    self.collapsed_groups.insert(group_id);
+                }
+                self.derive_dirty = true;
+                true
+            }
+            HostExplorerAction::ToggleSection(kind) => {
+                if !self.collapsed_sections.remove(&kind) {
+                    self.collapsed_sections.insert(kind);
+                }
+                self.derive_dirty = true;
+                true
+            }
+            HostExplorerAction::SelectHost(host_id) => {
+                if self.selected_host_id == Some(host_id) {
+                    return false;
+                }
+                self.selected_host_id = Some(host_id);
+                self.derive_dirty = true;
+                true
+            }
+            HostExplorerAction::ActivateHost { host_id, target } => {
+                self.selected_host_id = Some(host_id);
+                self.derive_dirty = true;
+                host.push_command(AppCommand::OpenHostPane { host_id, target });
+                true
+            }
+            HostExplorerAction::OpenQuickConnect => self.open_quick_connect(),
+            HostExplorerAction::CloseQuickConnect => self.close_quick_connect(),
+            HostExplorerAction::SetQuickConnectQuery(query) => {
+                if self.quick_connect_query == query {
+                    return false;
+                }
+                self.quick_connect_query = query;
+                self.quick_connect_active = 0;
+                self.derive_dirty = true;
+                true
+            }
+            HostExplorerAction::ToggleFilterPill(pill) => {
+                if let Some(pos) = self.active_pills.iter().position(|p| *p == pill) {
+                    self.active_pills.remove(pos);
+                } else {
+                    self.active_pills.push(pill);
+                }
+                self.quick_connect_active = 0;
+                self.derive_dirty = true;
+                true
+            }
+            HostExplorerAction::SetQuickConnectActive(index) => {
+                if self.quick_connect_matches.is_empty() {
+                    return false;
+                }
+                let next = index.min(self.quick_connect_matches.len() - 1);
+                if self.quick_connect_active == next {
+                    return false;
+                }
+                self.quick_connect_active = next;
+                true
+            }
+            HostExplorerAction::ChooseQuickConnectHost { host_id, target } => {
+                self.selected_host_id = Some(host_id);
+                self.quick_connect_open = false;
+                self.derive_dirty = true;
+                host.push_command(AppCommand::OpenHostPane { host_id, target });
+                true
+            }
+            HostExplorerAction::OpenNewHostEditor { group_id } => {
+                self.quick_connect_open = false;
+                self.editor.open_new(group_id);
+                true
+            }
+            HostExplorerAction::OpenEditHostEditor(host_id) => {
+                self.quick_connect_open = false;
+                let summary = self
+                    .hosts
+                    .iter()
+                    .find(|h| h.host_id == host_id)
+                    .cloned()
+                    .or_else(|| {
+                        host.host_summaries()
+                            .into_iter()
+                            .find(|h| h.host_id == host_id)
+                    });
+                if let Some(summary) = summary {
+                    self.editor.open_existing(&summary);
+                    true
+                } else {
+                    false
+                }
+            }
+            HostExplorerAction::CloseHostEditor => {
+                if !self.editor.open {
+                    return false;
+                }
+                self.editor.close();
+                true
+            }
+            HostExplorerAction::FocusEditorField(field) => {
+                if !self.editor.open || self.editor.active_field == field {
+                    return false;
+                }
+                self.editor.active_field = field;
+                true
+            }
+            HostExplorerAction::SetEditorEnvironment(env) => {
+                if !self.editor.open || self.editor.environment == env {
+                    return false;
+                }
+                self.editor.environment = env;
+                true
+            }
+            HostExplorerAction::SetEditorGroup(group_id) => {
+                if !self.editor.open || self.editor.group_id == group_id {
+                    return false;
+                }
+                self.editor.group_id = group_id;
+                true
+            }
+            HostExplorerAction::ToggleEditorExportToSshConfig => {
+                if !self.editor.open {
+                    return false;
+                }
+                self.editor.export_to_ssh_config = !self.editor.export_to_ssh_config;
+                true
+            }
+            HostExplorerAction::SaveHostEditor => match self.editor.to_draft() {
+                Ok(draft) => self.save_host_draft(draft, host),
+                Err(err) => {
+                    self.editor.validation_error = Some(err);
+                    true
+                }
+            },
+            HostExplorerAction::SaveHostDraft(draft) => self.save_host_draft(draft, host),
+            HostExplorerAction::DeleteHost(host_id) => match host.delete_host(host_id) {
+                Ok(true) => {
+                    host.mark_vault_dirty();
+                    if host.vault_status().managed_export_enabled {
+                        host.mark_vard_ssh_config_dirty();
+                    }
+                    if self.selected_host_id == Some(host_id) {
+                        self.selected_host_id = None;
+                    }
+                    if self.editor.editing_host_id == Some(host_id) {
+                        self.editor.close();
+                    }
+                    self.last_feedback = Some("Host removed from Vault".to_owned());
+                    self.derive_dirty = true;
+                    host.emit_event(AppEvent::HostDeleted { host_id });
+                    true
+                }
+                Ok(false) => {
+                    self.last_feedback =
+                        Some("Read-only ~/.ssh/config entry cannot be deleted".to_owned());
+                    true
+                }
+                Err(err) => {
+                    self.last_feedback = Some(err.clone());
+                    if self.editor.open {
+                        self.editor.validation_error = Some(err);
+                    }
+                    true
+                }
+            },
+            HostExplorerAction::CreateGroup { name, parent_id } => {
+                match host.create_group(name, parent_id) {
+                    Ok(_) => {
+                        host.mark_vault_dirty();
+                        self.last_feedback = Some("Group created in Vault".to_owned());
+                        self.derive_dirty = true;
+                        true
+                    }
+                    Err(err) => {
+                        self.last_feedback = Some(err);
+                        true
+                    }
+                }
+            }
+            HostExplorerAction::DeleteGroup(group_id) => match host.delete_group(group_id) {
+                Ok(true) => {
+                    host.mark_vault_dirty();
+                    self.collapsed_groups.remove(&group_id);
+                    self.last_feedback = Some("Group removed from Vault".to_owned());
+                    self.derive_dirty = true;
+                    true
+                }
+                Ok(false) => false,
+                Err(err) => {
+                    self.last_feedback = Some(err);
+                    true
+                }
+            },
+        }
+    }
+
+    fn save_host_draft(&mut self, draft: HostDraft, host: &mut dyn HostExplorerHost) -> bool {
+        let should_export =
+            draft.export_to_ssh_config && host.vault_status().managed_export_enabled;
+        match host.upsert_host(draft) {
+            Ok(host_id) => {
+                host.mark_vault_dirty();
+                if should_export {
+                    host.mark_vard_ssh_config_dirty();
+                }
+                self.selected_host_id = Some(host_id);
+                self.editor.close();
+                self.last_feedback = Some("Host saved to encrypted Vault".to_owned());
+                self.derive_dirty = true;
+                host.emit_event(AppEvent::HostSaved { host_id });
+                true
+            }
+            Err(err) => {
+                self.last_feedback = Some(err.clone());
+                if self.editor.open {
+                    self.editor.validation_error = Some(err);
+                }
+                true
+            }
+        }
+    }
+
+    /// Phase 3 (`React`): traps keyboard input when Quick Connect (`Cmd/Ctrl+K`) or the Host
+    /// Editor modal is open so zero keystrokes leak to the terminal PTY.
+    pub fn react_key(
+        &mut self,
+        key: &TerminalKey,
+        mods: TerminalModifiers,
+        host: &mut dyn HostExplorerHost,
+    ) -> bool {
+        if self.quick_connect_open {
+            return self.react_quick_connect_key(key, mods, host);
+        }
+        if self.editor.open {
+            return self.react_editor_key(key, mods, host);
+        }
+        false
+    }
+
+    pub fn react_paste(&mut self, text: &str, _host: &mut dyn HostExplorerHost) -> bool {
+        if self.quick_connect_open {
+            let mut pushed = false;
+            for ch in text.chars() {
+                if !ch.is_control() {
+                    self.quick_connect_query.push(ch);
+                    pushed = true;
+                }
+            }
+            if pushed {
+                self.quick_connect_active = 0;
+                self.derive_dirty = true;
+            }
+            return true;
+        }
+        if self.editor.open {
+            self.editor.push_text(text);
+            return true;
+        }
+        false
+    }
+
+    pub fn react_ime_commit(&mut self, text: &str, host: &mut dyn HostExplorerHost) -> bool {
+        self.react_paste(text, host)
+    }
+
+    fn react_quick_connect_key(
+        &mut self,
+        key: &TerminalKey,
+        mods: TerminalModifiers,
+        host: &mut dyn HostExplorerHost,
+    ) -> bool {
+        // Cmd/Ctrl+K while open toggles the Quick Connect modal closed.
+        if (mods.ctrl || mods.super_key)
+            && !mods.alt
+            && matches!(key, TerminalKey::Text(s) if s.eq_ignore_ascii_case("k"))
+        {
+            self.quick_connect_open = false;
+            return true;
+        }
+
+        // Ctrl+N / Ctrl+P navigation in addition to Up / Down.
+        if mods.ctrl && !mods.alt && !mods.super_key {
+            if matches!(key, TerminalKey::Text(s) if s.eq_ignore_ascii_case("n")) {
+                self.move_quick_connect_selection(1);
+                return true;
+            }
+            if matches!(key, TerminalKey::Text(s) if s.eq_ignore_ascii_case("p")) {
+                self.move_quick_connect_selection(-1);
+                return true;
+            }
+            // Trap all other Ctrl chords while modal is open so nothing leaks to PTY.
+            return true;
+        }
+
+        match key {
+            TerminalKey::Escape => {
+                self.quick_connect_open = false;
+                true
+            }
+            TerminalKey::Down => {
+                self.move_quick_connect_selection(1);
+                true
+            }
+            TerminalKey::Up => {
+                self.move_quick_connect_selection(-1);
+                true
+            }
+            TerminalKey::Home => {
+                self.quick_connect_active = 0;
+                true
+            }
+            TerminalKey::End => {
+                if !self.quick_connect_matches.is_empty() {
+                    self.quick_connect_active = self.quick_connect_matches.len() - 1;
+                }
+                true
+            }
+            TerminalKey::Backspace => {
+                if self.quick_connect_query.pop().is_some() || self.active_pills.pop().is_some() {
+                    self.quick_connect_active = 0;
+                    self.derive_dirty = true;
+                }
+                true
+            }
+            TerminalKey::Enter => {
+                // Ensure matches reflect the latest query even if typing + Enter happen in the same frame.
+                if self.derive_dirty {
+                    self.derive(host);
+                }
+                if let Some(selected) = self.quick_connect_matches.get(self.quick_connect_active) {
+                    let host_id = selected.host.host_id;
+                    let target = if mods.shift || mods.super_key {
+                        OpenHostTarget::NewTab
+                    } else {
+                        OpenHostTarget::CurrentTabSplit
+                    };
+                    self.selected_host_id = Some(host_id);
+                    self.quick_connect_open = false;
+                    self.derive_dirty = true;
+                    host.push_command(AppCommand::OpenHostPane { host_id, target });
+                }
+                true
+            }
+            TerminalKey::Text(s) if !mods.alt && !mods.super_key => {
+                let mut pushed = false;
+                for ch in s.chars() {
+                    if !ch.is_control() {
+                        self.quick_connect_query.push(ch);
+                        pushed = true;
+                    }
+                }
+                if pushed {
+                    self.quick_connect_active = 0;
+                    self.derive_dirty = true;
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+
+    fn move_quick_connect_selection(&mut self, delta: isize) {
+        let len = self.quick_connect_matches.len();
+        if len == 0 {
+            self.quick_connect_active = 0;
+            return;
+        }
+        let next = (self.quick_connect_active as isize + delta).rem_euclid(len as isize) as usize;
+        self.quick_connect_active = next;
+    }
+
+    fn react_editor_key(
+        &mut self,
+        key: &TerminalKey,
+        mods: TerminalModifiers,
+        host: &mut dyn HostExplorerHost,
+    ) -> bool {
+        match key {
+            TerminalKey::Escape => {
+                self.editor.close();
+                true
+            }
+            TerminalKey::Tab => {
+                self.editor.step_field(mods.shift);
+                true
+            }
+            TerminalKey::Backspace => {
+                self.editor.backspace();
+                true
+            }
+            TerminalKey::Enter => match self.editor.to_draft() {
+                Ok(draft) => self.save_host_draft(draft, host),
+                Err(err) => {
+                    self.editor.validation_error = Some(err);
+                    true
+                }
+            },
+            TerminalKey::Text(s) if !mods.ctrl && !mods.alt && !mods.super_key => {
+                self.editor.push_text(s);
+                true
+            }
+            _ => true,
+        }
+    }
+}

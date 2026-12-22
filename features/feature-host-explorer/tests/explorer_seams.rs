@@ -1,0 +1,664 @@
+use std::collections::HashMap;
+
+use app_kernel::{
+    AppCommand, AppEvent, Environment, GroupId, HostDraft, HostExplorerHost, HostGroupSummary,
+    HostId, HostSource, HostSummary, OpenHostTarget, VaultHost, VaultLockState,
+    VaultStatusProjection, VaultUnlockMode,
+};
+use feature_host_explorer::{
+    ExplorerTreeRow, FilterPill, HostExplorerAction, HostExplorerState, TreeSectionKind,
+};
+use vt_core::{TerminalKey, TerminalModifiers};
+
+struct FakeHostExplorerHost {
+    vault_hosts: Vec<HostSummary>,
+    ssh_readonly_hosts: Vec<HostSummary>,
+    groups: Vec<HostGroupSummary>,
+    next_host_id: u64,
+    next_group_id: u64,
+    managed_export_enabled: bool,
+    vault_dirty_calls: usize,
+    vard_ssh_config_dirty_calls: usize,
+    commands: Vec<AppCommand>,
+    events: Vec<AppEvent>,
+}
+
+impl FakeHostExplorerHost {
+    fn new() -> Self {
+        Self {
+            vault_hosts: Vec::new(),
+            ssh_readonly_hosts: Vec::new(),
+            groups: Vec::new(),
+            next_host_id: 100,
+            next_group_id: 10,
+            managed_export_enabled: true,
+            vault_dirty_calls: 0,
+            vard_ssh_config_dirty_calls: 0,
+            commands: Vec::new(),
+            events: Vec::new(),
+        }
+    }
+
+    fn merged_hosts(&self) -> Vec<HostSummary> {
+        let ssh_by_alias: HashMap<&str, &HostSummary> = self
+            .ssh_readonly_hosts
+            .iter()
+            .map(|h| (h.alias.as_str(), h))
+            .collect();
+
+        let mut out = Vec::new();
+        let mut overridden = std::collections::HashSet::new();
+        for vh in &self.vault_hosts {
+            overridden.insert(vh.alias.as_str());
+            let mut h = vh.clone();
+            if let Some(imp) = ssh_by_alias.get(vh.alias.as_str()) {
+                h.source = HostSource::VaultOverridingSshConfig;
+                if h.hostname.is_empty() {
+                    h.hostname = imp.hostname.clone();
+                }
+                if h.user.is_none() {
+                    h.user = imp.user.clone();
+                }
+                if h.jump_chain.is_empty() {
+                    h.jump_chain = imp.jump_chain.clone();
+                }
+            } else {
+                h.source = HostSource::Vault;
+            }
+            out.push(h);
+        }
+        for imp in &self.ssh_readonly_hosts {
+            if !overridden.contains(imp.alias.as_str()) {
+                out.push(imp.clone());
+            }
+        }
+        out
+    }
+}
+
+impl VaultHost for FakeHostExplorerHost {
+    fn vault_status(&self) -> VaultStatusProjection {
+        VaultStatusProjection {
+            lock_state: VaultLockState::Unlocked {
+                mode: VaultUnlockMode::Keyring,
+            },
+            host_count: self.merged_hosts().len(),
+            snippet_count: 0,
+            tunnel_count: 0,
+            ssh_config_diagnostics: Vec::new(),
+            managed_export_enabled: self.managed_export_enabled,
+            managed_include_configured: true,
+            last_error: None,
+        }
+    }
+
+    fn host_summaries(&self) -> Vec<HostSummary> {
+        self.merged_hosts()
+    }
+
+    fn group_summaries(&self) -> Vec<HostGroupSummary> {
+        self.groups.clone()
+    }
+
+    fn upsert_host(&mut self, draft: HostDraft) -> Result<HostId, String> {
+        if draft.alias.trim().is_empty() {
+            return Err("alias cannot be empty".to_owned());
+        }
+        if let Some(existing_id) = draft.host_id
+            && let Some(existing) = self
+                .vault_hosts
+                .iter_mut()
+                .find(|h| h.host_id == existing_id)
+        {
+            existing.alias = draft.alias.clone();
+            existing.label = draft.label.unwrap_or_else(|| draft.alias.clone());
+            existing.hostname = draft.hostname;
+            existing.port = draft.port.unwrap_or(22);
+            existing.user = draft.user;
+            existing.environment = draft.environment;
+            existing.group_id = draft.group_id;
+            existing.jump_chain = draft.jump_chain.unwrap_or_default();
+            existing.tags = draft.tags;
+            return Ok(existing_id);
+        }
+
+        let id = HostId(self.next_host_id);
+        self.next_host_id += 1;
+        let alias = draft.alias;
+        let label = draft.label.unwrap_or_else(|| alias.clone());
+        self.vault_hosts.push(HostSummary {
+            host_id: id,
+            alias,
+            label,
+            hostname: draft.hostname,
+            port: draft.port.unwrap_or(22),
+            user: draft.user,
+            environment: draft.environment,
+            group_id: draft.group_id,
+            jump_chain: draft.jump_chain.unwrap_or_default(),
+            tags: draft.tags,
+            source: HostSource::Vault,
+        });
+        Ok(id)
+    }
+
+    fn delete_host(&mut self, host_id: HostId) -> Result<bool, String> {
+        let before = self.vault_hosts.len();
+        self.vault_hosts.retain(|h| h.host_id != host_id);
+        Ok(self.vault_hosts.len() != before)
+    }
+
+    fn create_group(
+        &mut self,
+        name: String,
+        parent_id: Option<GroupId>,
+    ) -> Result<GroupId, String> {
+        if name.trim().is_empty() {
+            return Err("group name cannot be empty".to_owned());
+        }
+        let id = GroupId(self.next_group_id);
+        self.next_group_id += 1;
+        self.groups.push(HostGroupSummary {
+            id,
+            name,
+            parent_id,
+        });
+        Ok(id)
+    }
+
+    fn delete_group(&mut self, group_id: GroupId) -> Result<bool, String> {
+        let before = self.groups.len();
+        self.groups.retain(|g| g.id != group_id);
+        for host in &mut self.vault_hosts {
+            if host.group_id == Some(group_id) {
+                host.group_id = None;
+            }
+        }
+        Ok(self.groups.len() != before)
+    }
+
+    fn mark_vault_dirty(&mut self) {
+        self.vault_dirty_calls += 1;
+    }
+
+    fn mark_vard_ssh_config_dirty(&mut self) {
+        self.vard_ssh_config_dirty_calls += 1;
+    }
+}
+
+impl HostExplorerHost for FakeHostExplorerHost {
+    fn push_command(&mut self, cmd: AppCommand) {
+        self.commands.push(cmd);
+    }
+
+    fn emit_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
+}
+
+#[test]
+fn merged_tree_displays_nested_groups_vault_precedence_and_routes_crud_strictly_through_vault_host()
+{
+    let mut host = FakeHostExplorerHost::new();
+    let g_prod = GroupId(1);
+    let g_eu = GroupId(2);
+    host.groups.push(HostGroupSummary {
+        id: g_prod,
+        name: "Production".to_owned(),
+        parent_id: None,
+    });
+    host.groups.push(HostGroupSummary {
+        id: g_eu,
+        name: "EU-West".to_owned(),
+        parent_id: Some(g_prod),
+    });
+
+    // Vault host inside nested group EU-West overriding an ~/.ssh/config entry of the same alias.
+    host.vault_hosts.push(HostSummary {
+        host_id: HostId(1),
+        alias: "api-eu".to_owned(),
+        label: "API EU Primary".to_owned(),
+        hostname: "10.20.0.10".to_owned(),
+        port: 2222,
+        user: Some("deploy".to_owned()),
+        environment: Environment::Prod,
+        group_id: Some(g_eu),
+        jump_chain: vec!["bastion-eu".to_owned()],
+        tags: vec!["api".to_owned()],
+        source: HostSource::Vault,
+    });
+
+    // Read-only ~/.ssh/config entries: one conflicting alias (`api-eu`) and one unique (`legacy-box`).
+    host.ssh_readonly_hosts.push(HostSummary {
+        host_id: HostId(1u64 << 63 | 1),
+        alias: "api-eu".to_owned(),
+        label: "api-eu".to_owned(),
+        hostname: "192.168.1.99".to_owned(),
+        port: 22,
+        user: Some("ubuntu".to_owned()),
+        environment: Environment::Dev,
+        group_id: None,
+        jump_chain: Vec::new(),
+        tags: Vec::new(),
+        source: HostSource::SshConfigReadOnly,
+    });
+    host.ssh_readonly_hosts.push(HostSummary {
+        host_id: HostId(1u64 << 63 | 2),
+        alias: "legacy-box".to_owned(),
+        label: "legacy-box".to_owned(),
+        hostname: "10.0.0.42".to_owned(),
+        port: 22,
+        user: Some("ops".to_owned()),
+        environment: Environment::Dev,
+        group_id: None,
+        jump_chain: Vec::new(),
+        tags: Vec::new(),
+        source: HostSource::SshConfigReadOnly,
+    });
+
+    let mut explorer = HostExplorerState::new();
+    assert!(explorer.derive(&host));
+
+    // Verify nested hierarchy and Vault override precedence (`api-eu` appears once with Vault values).
+    let rows = explorer.tree_rows();
+    assert!(matches!(
+        &rows[0],
+        ExplorerTreeRow::Group {
+            group_id,
+            depth: 0,
+            collapsed: false,
+            host_count: 1,
+            ..
+        } if *group_id == g_prod
+    ));
+    assert!(matches!(
+        &rows[1],
+        ExplorerTreeRow::Group {
+            group_id,
+            depth: 1,
+            collapsed: false,
+            host_count: 1,
+            ..
+        } if *group_id == g_eu
+    ));
+    match &rows[2] {
+        ExplorerTreeRow::Host { host: h, depth, .. } => {
+            assert_eq!(*depth, 2);
+            assert_eq!(h.alias, "api-eu");
+            assert_eq!(h.hostname, "10.20.0.10");
+            assert_eq!(h.port, 2222);
+            assert_eq!(h.environment, Environment::Prod);
+            assert_eq!(h.source, HostSource::VaultOverridingSshConfig);
+        }
+        other => panic!("expected nested overridden Host row, got {other:?}"),
+    }
+    assert!(matches!(
+        &rows[3],
+        ExplorerTreeRow::Section {
+            kind: TreeSectionKind::SshConfigReadOnly,
+            host_count: 1,
+            ..
+        }
+    ));
+    match &rows[4] {
+        ExplorerTreeRow::Host { host: h, .. } => {
+            assert_eq!(h.alias, "legacy-box");
+            assert_eq!(h.source, HostSource::SshConfigReadOnly);
+        }
+        other => panic!("expected read-only ssh config Host row, got {other:?}"),
+    }
+
+    // Collapsing root group hides child group and descendant Host rows.
+    assert!(explorer.react_action(HostExplorerAction::ToggleGroup(g_prod), &mut host));
+    explorer.derive(&host);
+    assert!(
+        !explorer
+            .tree_rows()
+            .iter()
+            .any(|r| matches!(r, ExplorerTreeRow::Host { host: h, .. } if h.alias == "api-eu"))
+    );
+
+    // Creating a new Host routes through VaultHost and triggers vault_dirty + vard_ssh_config_dirty.
+    let readonly_snapshot = host.ssh_readonly_hosts.clone();
+    assert!(explorer.react_action(
+        HostExplorerAction::SaveHostDraft(HostDraft {
+            host_id: None,
+            alias: "staging-db".to_owned(),
+            label: Some("Staging Postgres".to_owned()),
+            hostname: "10.30.0.5".to_owned(),
+            port: Some(5432),
+            user: Some("postgres".to_owned()),
+            environment: Environment::Staging,
+            group_id: None,
+            tags: vec!["db".to_owned()],
+            jump_chain: None,
+            identity_file: None,
+            password: None,
+            export_to_ssh_config: true,
+        }),
+        &mut host,
+    ));
+    assert_eq!(host.vault_dirty_calls, 1);
+    assert_eq!(host.vard_ssh_config_dirty_calls, 1);
+    assert_eq!(
+        host.ssh_readonly_hosts, readonly_snapshot,
+        "read-only ~/.ssh/config entries must NEVER be mutated"
+    );
+    let created_id = match host.events.last() {
+        Some(AppEvent::HostSaved { host_id }) => *host_id,
+        other => panic!("expected HostSaved event, got {other:?}"),
+    };
+
+    // Overriding read-only `legacy-box` via VaultHost preserves `~/.ssh/config` and shows VaultOverridingSshConfig.
+    assert!(explorer.react_action(
+        HostExplorerAction::SaveHostDraft(HostDraft {
+            host_id: None,
+            alias: "legacy-box".to_owned(),
+            label: Some("Legacy Box (Prod Override)".to_owned()),
+            hostname: String::new(),
+            port: None,
+            user: None,
+            environment: Environment::Prod,
+            group_id: None,
+            tags: vec!["legacy".to_owned()],
+            jump_chain: Some(vec!["bastion-1".to_owned()]),
+            identity_file: None,
+            password: None,
+            export_to_ssh_config: false,
+        }),
+        &mut host,
+    ));
+    assert_eq!(host.vault_dirty_calls, 2);
+    // export_to_ssh_config = false should NOT trigger vard_ssh_config_dirty again.
+    assert_eq!(host.vard_ssh_config_dirty_calls, 1);
+    assert_eq!(host.ssh_readonly_hosts, readonly_snapshot);
+
+    explorer.derive(&host);
+    let legacy_override = host
+        .host_summaries()
+        .into_iter()
+        .find(|h| h.alias == "legacy-box")
+        .expect("legacy-box present");
+    assert_eq!(legacy_override.source, HostSource::VaultOverridingSshConfig);
+    assert_eq!(legacy_override.hostname, "10.0.0.42");
+    assert_eq!(legacy_override.environment, Environment::Prod);
+
+    // Deleting the newly created Vault host marks vault_dirty and emits HostDeleted.
+    assert!(explorer.react_action(HostExplorerAction::DeleteHost(created_id), &mut host));
+    assert_eq!(host.vault_dirty_calls, 3);
+    assert!(host.events.contains(&AppEvent::HostDeleted {
+        host_id: created_id
+    }));
+    assert!(
+        !host
+            .host_summaries()
+            .iter()
+            .any(|h| h.host_id == created_id)
+    );
+}
+
+#[test]
+fn quick_connect_fuzzy_matches_and_filters_by_prod_and_jump_pills_and_emits_open_host_pane() {
+    let mut host = FakeHostExplorerHost::new();
+    let g_core = GroupId(1);
+    host.groups.push(HostGroupSummary {
+        id: g_core,
+        name: "Core".to_owned(),
+        parent_id: None,
+    });
+    host.vault_hosts.extend([
+        HostSummary {
+            host_id: HostId(10),
+            alias: "prod-api-01".to_owned(),
+            label: "Prod API Gateway".to_owned(),
+            hostname: "10.10.1.10".to_owned(),
+            port: 22,
+            user: Some("ops".to_owned()),
+            environment: Environment::Prod,
+            group_id: Some(g_core),
+            jump_chain: vec!["bastion-us".to_owned()],
+            tags: vec!["edge".to_owned()],
+            source: HostSource::Vault,
+        },
+        HostSummary {
+            host_id: HostId(11),
+            alias: "prod-direct-02".to_owned(),
+            label: "Prod Direct DB".to_owned(),
+            hostname: "10.10.1.20".to_owned(),
+            port: 22,
+            user: Some("dba".to_owned()),
+            environment: Environment::Prod,
+            group_id: Some(g_core),
+            jump_chain: Vec::new(),
+            tags: vec!["db".to_owned()],
+            source: HostSource::Vault,
+        },
+        HostSummary {
+            host_id: HostId(12),
+            alias: "dev-api-01".to_owned(),
+            label: "Dev API Sandbox".to_owned(),
+            hostname: "10.99.0.10".to_owned(),
+            port: 2222,
+            user: Some("dev".to_owned()),
+            environment: Environment::Dev,
+            group_id: None,
+            jump_chain: vec!["bastion-dev".to_owned()],
+            tags: vec!["sandbox".to_owned()],
+            source: HostSource::Vault,
+        },
+    ]);
+
+    let mut explorer = HostExplorerState::new();
+    explorer.open_quick_connect();
+    explorer.derive(&host);
+    assert!(explorer.is_quick_connect_open());
+    assert_eq!(explorer.quick_connect_matches().len(), 3);
+
+    // 1. Typing `#prod` filters strictly to Environment::Prod hosts (2 hosts).
+    assert!(explorer.react_action(
+        HostExplorerAction::SetQuickConnectQuery("#prod".to_owned()),
+        &mut host,
+    ));
+    explorer.derive(&host);
+    let prod_ids: Vec<HostId> = explorer
+        .quick_connect_matches()
+        .iter()
+        .map(|m| m.host.host_id)
+        .collect();
+    assert_eq!(prod_ids.len(), 2);
+    assert!(prod_ids.contains(&HostId(10)));
+    assert!(prod_ids.contains(&HostId(11)));
+
+    // 2. Adding `@jump` narrows to Prod hosts WITH a Jump Chain (`prod-api-01` only).
+    assert!(explorer.react_action(
+        HostExplorerAction::SetQuickConnectQuery("#prod @jump".to_owned()),
+        &mut host,
+    ));
+    explorer.derive(&host);
+    let prod_jump_ids: Vec<HostId> = explorer
+        .quick_connect_matches()
+        .iter()
+        .map(|m| m.host.host_id)
+        .collect();
+    assert_eq!(prod_jump_ids, vec![HostId(10)]);
+
+    // 3. Clearing query and toggling clickable pills `#prod` + `@jump` achieves the same filter,
+    //    and fuzzy query `pag` matches "Prod API Gateway".
+    assert!(explorer.react_action(
+        HostExplorerAction::SetQuickConnectQuery("pag".to_owned()),
+        &mut host,
+    ));
+    assert!(explorer.react_action(
+        HostExplorerAction::ToggleFilterPill(FilterPill::Prod),
+        &mut host,
+    ));
+    assert!(explorer.react_action(
+        HostExplorerAction::ToggleFilterPill(FilterPill::JumpChain),
+        &mut host,
+    ));
+    explorer.derive(&host);
+    assert_eq!(explorer.quick_connect_matches().len(), 1);
+    assert_eq!(explorer.quick_connect_matches()[0].host.host_id, HostId(10));
+
+    // 4. Pressing Enter emits `AppCommand::OpenHostPane` (CurrentTabSplit) and closes Quick Connect.
+    assert!(explorer.react_key(&TerminalKey::Enter, TerminalModifiers::NONE, &mut host));
+    assert!(!explorer.is_quick_connect_open());
+    assert_eq!(
+        host.commands,
+        vec![AppCommand::OpenHostPane {
+            host_id: HostId(10),
+            target: OpenHostTarget::CurrentTabSplit,
+        }]
+    );
+    host.commands.clear();
+
+    // 5. Re-open, navigate down with ArrowDown, press Shift+Enter -> OpenHostTarget::NewTab.
+    explorer.open_quick_connect();
+    explorer.derive(&host);
+    assert!(explorer.react_key(&TerminalKey::Down, TerminalModifiers::NONE, &mut host));
+    assert_eq!(explorer.quick_connect_active_index(), 1);
+    let second_host_id = explorer.quick_connect_matches()[1].host.host_id;
+    assert!(explorer.react_key(&TerminalKey::Enter, TerminalModifiers::SHIFT, &mut host));
+    assert!(!explorer.is_quick_connect_open());
+    assert_eq!(
+        host.commands,
+        vec![AppCommand::OpenHostPane {
+            host_id: second_host_id,
+            target: OpenHostTarget::NewTab,
+        }]
+    );
+}
+
+#[test]
+fn host_editor_keyboard_flow_creates_vault_override_for_readonly_ssh_host_without_mutating_ssh_config()
+ {
+    let mut host = FakeHostExplorerHost::new();
+    let ro_id = HostId(1u64 << 63 | 99);
+    host.ssh_readonly_hosts.push(HostSummary {
+        host_id: ro_id,
+        alias: "jump-app".to_owned(),
+        label: "jump-app".to_owned(),
+        hostname: "10.50.0.8".to_owned(),
+        port: 22,
+        user: Some("ec2-user".to_owned()),
+        environment: Environment::Dev,
+        group_id: None,
+        jump_chain: vec!["bastion-eu".to_owned()],
+        tags: Vec::new(),
+        source: HostSource::SshConfigReadOnly,
+    });
+    let original_ro = host.ssh_readonly_hosts.clone();
+
+    let mut explorer = HostExplorerState::new();
+    explorer.derive(&host);
+
+    // Open editor on the read-only ~/.ssh/config entry -> editing_host_id is None (override mode).
+    assert!(explorer.react_action(HostExplorerAction::OpenEditHostEditor(ro_id), &mut host));
+    assert!(explorer.is_editor_open());
+    assert!(explorer.is_modal_open());
+    assert_eq!(explorer.editor().editing_host_id, None);
+    assert_eq!(
+        explorer.editor().editing_source,
+        Some(HostSource::SshConfigReadOnly)
+    );
+
+    // Change environment to Prod and save via Enter key.
+    assert!(explorer.react_action(
+        HostExplorerAction::SetEditorEnvironment(Environment::Prod),
+        &mut host,
+    ));
+    assert!(explorer.react_key(&TerminalKey::Enter, TerminalModifiers::NONE, &mut host));
+    assert!(!explorer.is_editor_open());
+    assert_eq!(host.vault_dirty_calls, 1);
+    assert_eq!(host.ssh_readonly_hosts, original_ro);
+
+    explorer.derive(&host);
+    // Filter specifically by `@jump:bastion-eu` and `#prod`.
+    explorer.open_quick_connect();
+    explorer.react_action(
+        HostExplorerAction::SetQuickConnectQuery("#prod @jump:bastion-eu".to_owned()),
+        &mut host,
+    );
+    explorer.derive(&host);
+    assert_eq!(explorer.quick_connect_matches().len(), 1);
+    assert_eq!(explorer.quick_connect_matches()[0].host.alias, "jump-app");
+    assert_eq!(
+        explorer.quick_connect_matches()[0].host.source,
+        HostSource::VaultOverridingSshConfig
+    );
+}
+
+#[test]
+fn group_management_creates_nested_groups_updates_quick_connect_paths_and_ungroups_on_delete() {
+    let mut host = FakeHostExplorerHost::new();
+    let mut explorer = HostExplorerState::new();
+
+    // Create root group "Cloud" and nested child group "AP-East" via VaultHost.
+    assert!(explorer.react_action(
+        HostExplorerAction::CreateGroup {
+            name: "Cloud".to_owned(),
+            parent_id: None,
+        },
+        &mut host,
+    ));
+    let root_id = host.groups[0].id;
+    assert!(explorer.react_action(
+        HostExplorerAction::CreateGroup {
+            name: "AP-East".to_owned(),
+            parent_id: Some(root_id),
+        },
+        &mut host,
+    ));
+    let child_id = host.groups[1].id;
+    assert_eq!(host.vault_dirty_calls, 2);
+
+    // Save a Host inside the nested child group.
+    assert!(explorer.react_action(
+        HostExplorerAction::SaveHostDraft(HostDraft {
+            host_id: None,
+            alias: "ap-worker-1".to_owned(),
+            label: Some("AP Worker 1".to_owned()),
+            hostname: "10.80.0.1".to_owned(),
+            port: Some(22),
+            user: Some("ops".to_owned()),
+            environment: Environment::Prod,
+            group_id: Some(child_id),
+            tags: vec!["worker".to_owned()],
+            jump_chain: None,
+            identity_file: None,
+            password: None,
+            export_to_ssh_config: false,
+        }),
+        &mut host,
+    ));
+
+    explorer.derive(&host);
+    // Quick Connect matches include the full `"Cloud / AP-East"` group path and allow fuzzy matching on it.
+    explorer.open_quick_connect();
+    explorer.react_action(
+        HostExplorerAction::SetQuickConnectQuery("ap-east".to_owned()),
+        &mut host,
+    );
+    explorer.derive(&host);
+    assert_eq!(explorer.quick_connect_matches().len(), 1);
+    assert_eq!(
+        explorer.quick_connect_matches()[0].group_path.as_deref(),
+        Some("Cloud / AP-East")
+    );
+
+    // Deleting the child group marks vault_dirty and ungroups the host into "Vault Hosts" without deleting it.
+    assert!(explorer.react_action(HostExplorerAction::DeleteGroup(child_id), &mut host));
+    assert_eq!(host.vault_dirty_calls, 4);
+    explorer.derive(&host);
+    assert!(explorer.tree_rows().iter().any(|row| matches!(
+        row,
+        ExplorerTreeRow::Section {
+            kind: TreeSectionKind::VaultUngrouped,
+            host_count: 1,
+            ..
+        }
+    )));
+    assert!(explorer.tree_rows().iter().any(
+        |row| matches!(row, ExplorerTreeRow::Host { host: h, .. } if h.alias == "ap-worker-1")
+    ));
+}

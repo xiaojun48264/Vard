@@ -21,14 +21,17 @@ use vt_core::{GridPos, PtySignal, RenderSnapshot, VtEffectEvent};
 
 pub mod vault;
 pub use vault::{
-    HostSource, HostSummary, PersistTarget, RedactedString, VaultHost, VaultLockState,
-    VaultStatusProjection, VaultUnlockMode,
+    HostDraft, HostExplorerHost, HostGroupSummary, HostSource, HostSummary, PersistTarget,
+    RedactedString, VaultHost, VaultLockState, VaultStatusProjection, VaultUnlockMode,
 };
 
 // ---- Canonical Domain IDs (GLOSSARY.md) ----
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct HostId(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct GroupId(pub u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct TabId(pub u64);
@@ -82,6 +85,16 @@ pub enum PtySendResult {
 }
 
 // ---- Cross-Feature Commands & Events ----
+
+/// Where a newly opened **Host** terminal **Pane** should be placed in the workspace.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OpenHostTarget {
+    /// Split the currently focused **Pane** in the active **Tab**.
+    #[default]
+    CurrentTabSplit,
+    /// Open in a brand-new **Tab** in the tab strip.
+    NewTab,
+}
 
 /// Commands emitted by Tier-2 features and routed centrally by `apps/desktop` during `React`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -137,6 +150,10 @@ pub enum AppCommand {
         url: String,
     },
     RequestQuickConnect,
+    OpenHostPane {
+        host_id: HostId,
+        target: OpenHostTarget,
+    },
     CreateTab {
         title: Option<String>,
     },
@@ -217,6 +234,21 @@ pub enum AppEvent {
         url: String,
     },
     QuickConnectRequested,
+    HostPaneOpened {
+        host_id: HostId,
+        tab_id: TabId,
+        pane_id: PaneId,
+    },
+    HostPaneOpenFailed {
+        host_id: HostId,
+        reason: String,
+    },
+    HostSaved {
+        host_id: HostId,
+    },
+    HostDeleted {
+        host_id: HostId,
+    },
     TabCreated {
         tab_id: TabId,
         pane_id: PaneId,

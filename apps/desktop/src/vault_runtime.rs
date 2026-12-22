@@ -8,22 +8,30 @@
 //!   `~/.ssh/config.d/vard.conf`.
 //! - ADR-0005: Default OS Keyring unlock with `Argon2id` master-password & headless fallback.
 
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use app_kernel::{
-    AppCommand, AppEvent, HostSummary, PersistTarget, VaultLockState, VaultStatusProjection,
-    VaultUnlockMode,
+    AppCommand, AppEvent, GroupId, HostDraft, HostGroupSummary, HostId, HostSummary, PersistTarget,
+    VaultLockState, VaultStatusProjection, VaultUnlockMode,
 };
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use parking_lot::Mutex;
 use rune::Waker;
-use vault_core::{
-    Argon2Params, InMemorySecretStore, OsKeyringSecretStore, SecretStore, SshConfigImportResult,
-    UnlockMode, VaultError, VaultHostEntry, VaultSession, atomic_write_private,
-    export_managed_ssh_config_atomic, import_ssh_config_readonly, merge_vault_and_ssh_hosts,
+use ssh_core::{
+    AgentConnector, JumpHopConfig, SshAuthMethod, SshConnectConfig, TotpAuthMode, TotpConfig,
+    TotpSecret,
 };
+use vault_core::{
+    Argon2Params, HostGroup, InMemorySecretStore, MergedHost, OsKeyringSecretStore, SecretStore,
+    SecretString, SshConfigImportResult, UnlockMode, VaultData, VaultError, VaultHostEntry,
+    VaultSession, atomic_write_private, export_managed_ssh_config_atomic,
+    import_ssh_config_readonly, merge_vault_and_ssh_hosts,
+};
+
+use crate::ssh_launch::SshLaunchConfig;
 
 const PERSIST_QUEUE_CAPACITY: usize = 16;
 
@@ -184,6 +192,7 @@ impl Drop for PersistWorker {
 pub struct VaultRuntime {
     config: VaultBootstrapConfig,
     ephemeral: bool,
+    ephemeral_data: VaultData,
     session: Option<VaultSession>,
     lock_state: VaultLockState,
     ssh_import: SshConfigImportResult,
@@ -202,6 +211,7 @@ impl VaultRuntime {
         Self {
             config,
             ephemeral: true,
+            ephemeral_data: VaultData::default(),
             session: None,
             lock_state: VaultLockState::Unlocked {
                 mode: VaultUnlockMode::Keyring,
@@ -298,6 +308,7 @@ impl VaultRuntime {
         Self {
             config,
             ephemeral: false,
+            ephemeral_data: VaultData::default(),
             session,
             lock_state,
             ssh_import,
@@ -309,24 +320,46 @@ impl VaultRuntime {
         }
     }
 
+    pub fn home_dir(&self) -> &Path {
+        &self.config.home_dir
+    }
+
+    fn current_data(&self) -> Option<&VaultData> {
+        if self.ephemeral {
+            Some(&self.ephemeral_data)
+        } else {
+            self.session.as_ref().and_then(|s| s.data().ok())
+        }
+    }
+
+    fn current_data_mut(&mut self) -> Result<&mut VaultData, String> {
+        if self.ephemeral {
+            Ok(&mut self.ephemeral_data)
+        } else {
+            self.session
+                .as_mut()
+                .ok_or_else(|| "vault is not initialized".to_owned())?
+                .data_mut()
+                .map_err(|err| err.to_string())
+        }
+    }
+
     pub fn status(&self) -> VaultStatusProjection {
-        let (host_count, snippet_count, tunnel_count, managed_export_enabled) = self
-            .session
-            .as_ref()
-            .and_then(|s| s.data().ok())
+        let (snippet_count, tunnel_count, managed_export_enabled) = self
+            .current_data()
             .map(|d| {
                 (
-                    d.hosts.len(),
                     d.snippets.len(),
                     d.tunnels.len(),
                     d.settings.managed_ssh_config_export_enabled,
                 )
             })
-            .unwrap_or((0, 0, 0, false));
+            .unwrap_or((0, 0, false));
+        let merged_count = self.merged_hosts().len();
 
         VaultStatusProjection {
             lock_state: self.lock_state.clone(),
-            host_count: host_count + self.ssh_import.hosts.len(),
+            host_count: merged_count,
             snippet_count,
             tunnel_count,
             ssh_config_diagnostics: self
@@ -341,17 +374,244 @@ impl VaultRuntime {
         }
     }
 
-    pub fn host_summaries(&self) -> Vec<HostSummary> {
+    fn merged_hosts(&self) -> Vec<MergedHost> {
         let vault_hosts: &[VaultHostEntry] = self
-            .session
-            .as_ref()
-            .and_then(|s| s.data().ok())
+            .current_data()
             .map(|d| d.hosts.as_slice())
             .unwrap_or(&[]);
         merge_vault_and_ssh_hosts(vault_hosts, &self.ssh_import.hosts)
+    }
+
+    pub fn host_summaries(&self) -> Vec<HostSummary> {
+        self.merged_hosts()
             .into_iter()
             .map(|m| m.to_summary())
             .collect()
+    }
+
+    pub fn group_summaries(&self) -> Vec<HostGroupSummary> {
+        self.current_data()
+            .map(|d| {
+                d.groups
+                    .iter()
+                    .map(|g| HostGroupSummary {
+                        id: g.id,
+                        name: g.name.clone(),
+                        parent_id: g.parent_id,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// Creates or updates a **Host** strictly inside the encrypted **Vault** (never touches
+    /// `~/.ssh/config`, per ADR-0002 & Red Line #7).
+    pub fn upsert_host(&mut self, draft: HostDraft) -> Result<HostId, String> {
+        let alias = draft.alias.trim().to_owned();
+        if alias.is_empty() {
+            return Err("Host alias cannot be empty".to_owned());
+        }
+        let data = self.current_data_mut()?;
+
+        // Update by explicit Vault HostId, or by matching existing Vault alias (prevents duplicate overrides).
+        let existing_idx = draft
+            .host_id
+            .and_then(|id| data.hosts.iter().position(|h| h.id == id))
+            .or_else(|| data.hosts.iter().position(|h| h.alias == alias));
+
+        if let Some(idx) = existing_idx {
+            let entry = &mut data.hosts[idx];
+            entry.alias = alias;
+            entry.label = draft.label;
+            entry.hostname = draft.hostname;
+            entry.port = draft.port;
+            entry.user = draft.user;
+            entry.environment = draft.environment;
+            entry.group_id = draft.group_id;
+            entry.tags = draft.tags;
+            entry.jump_chain = draft.jump_chain;
+            if draft.identity_file.is_some() {
+                entry.identity_file = draft.identity_file;
+            }
+            if let Some(pw) = draft.password {
+                entry.password = (!pw.is_empty()).then(|| SecretString::new(pw.expose()));
+            }
+            entry.export_to_ssh_config = draft.export_to_ssh_config;
+            return Ok(entry.id);
+        }
+
+        let next_id = data
+            .hosts
+            .iter()
+            .map(|h| h.id.0)
+            .filter(|id| *id < (1u64 << 63))
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let id = HostId(next_id);
+        data.hosts.push(VaultHostEntry {
+            id,
+            alias,
+            label: draft.label,
+            hostname: draft.hostname,
+            port: draft.port,
+            user: draft.user,
+            environment: draft.environment,
+            group_id: draft.group_id,
+            tags: draft.tags,
+            jump_chain: draft.jump_chain,
+            identity_file: draft.identity_file,
+            password: draft
+                .password
+                .filter(|pw| !pw.is_empty())
+                .map(|pw| SecretString::new(pw.expose())),
+            passphrase: None,
+            totp_secret: None,
+            forward_agent: None,
+            export_to_ssh_config: draft.export_to_ssh_config,
+        });
+        Ok(id)
+    }
+
+    pub fn delete_host(&mut self, host_id: HostId) -> Result<bool, String> {
+        let data = self.current_data_mut()?;
+        let before = data.hosts.len();
+        data.hosts.retain(|h| h.id != host_id);
+        Ok(data.hosts.len() != before)
+    }
+
+    pub fn create_group(
+        &mut self,
+        name: String,
+        parent_id: Option<GroupId>,
+    ) -> Result<GroupId, String> {
+        let trimmed = name.trim().to_owned();
+        if trimmed.is_empty() {
+            return Err("Group name cannot be empty".to_owned());
+        }
+        let data = self.current_data_mut()?;
+        let next_id = data
+            .groups
+            .iter()
+            .map(|g| g.id.0)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let id = GroupId(next_id);
+        data.groups.push(HostGroup {
+            id,
+            name: trimmed,
+            parent_id,
+        });
+        Ok(id)
+    }
+
+    pub fn delete_group(&mut self, group_id: GroupId) -> Result<bool, String> {
+        let data = self.current_data_mut()?;
+        let before = data.groups.len();
+        data.groups.retain(|g| g.id != group_id);
+        if data.groups.len() == before {
+            return Ok(false);
+        }
+        for group in &mut data.groups {
+            if group.parent_id == Some(group_id) {
+                group.parent_id = None;
+            }
+        }
+        for host in &mut data.hosts {
+            if host.group_id == Some(group_id) {
+                host.group_id = None;
+            }
+        }
+        Ok(true)
+    }
+
+    /// Resolves a merged **Host** (Vault + read-only `~/.ssh/config`) plus its Vault credentials
+    /// and `Jump Chain` hops into a ready-to-dial [`SshLaunchConfig`] for `SessionPool`.
+    pub fn resolve_host_launch(&self, host_id: HostId) -> Result<SshLaunchConfig, String> {
+        let merged = self.merged_hosts();
+        let target = merged
+            .iter()
+            .find(|h| h.host_id == host_id)
+            .ok_or_else(|| format!("host {} not found in Vault or ~/.ssh/config", host_id.0))?;
+
+        let vault_hosts: &[VaultHostEntry] = self
+            .current_data()
+            .map(|d| d.hosts.as_slice())
+            .unwrap_or(&[]);
+        let vault_by_alias: HashMap<&str, &VaultHostEntry> =
+            vault_hosts.iter().map(|h| (h.alias.as_str(), h)).collect();
+        let merged_by_alias: HashMap<&str, &MergedHost> =
+            merged.iter().map(|h| (h.alias.as_str(), h)).collect();
+
+        let known_hosts_path = Some(self.config.home_dir.join(".ssh").join("known_hosts"));
+        let default_user = default_os_username();
+
+        let (auth, second_factor) = resolve_auth_for_host(
+            target,
+            vault_by_alias.get(target.alias.as_str()).copied(),
+            &self.config.home_dir,
+        );
+        let user = target.user.clone().unwrap_or_else(|| default_user.clone());
+
+        let mut connect = SshConnectConfig::new(
+            target.host_id,
+            target.hostname.clone(),
+            target.port,
+            user.clone(),
+            auth,
+        );
+        connect.second_factor = second_factor;
+        connect.known_hosts_path = known_hosts_path.clone();
+
+        for (idx, hop_spec) in target.jump_chain.iter().enumerate() {
+            let hop = if let Some(hop_merged) = merged_by_alias.get(hop_spec.as_str()) {
+                let (hop_auth, hop_2fa) = resolve_auth_for_host(
+                    hop_merged,
+                    vault_by_alias.get(hop_merged.alias.as_str()).copied(),
+                    &self.config.home_dir,
+                );
+                let mut h = JumpHopConfig::new(
+                    hop_merged.host_id,
+                    hop_merged.hostname.clone(),
+                    hop_merged.port,
+                    hop_merged
+                        .user
+                        .clone()
+                        .unwrap_or_else(|| default_user.clone()),
+                    hop_auth,
+                );
+                h.second_factor = hop_2fa;
+                h.known_hosts_path = known_hosts_path.clone();
+                h
+            } else {
+                let (hop_user, hop_host, hop_port) = parse_inline_hop(hop_spec, &default_user);
+                let mut h = JumpHopConfig::new(
+                    HostId((1u64 << 62) | (idx as u64 + 1)),
+                    hop_host,
+                    hop_port,
+                    hop_user,
+                    SshAuthMethod::Agent(AgentConnector::System),
+                );
+                h.known_hosts_path = known_hosts_path.clone();
+                h
+            };
+            connect.jump_chain.push(hop);
+        }
+
+        let host_label = if !target.label.is_empty() {
+            target.label.clone()
+        } else if target.port == 22 {
+            format!("{user}@{}", target.hostname)
+        } else {
+            format!("{user}@{}:{}", target.hostname, target.port)
+        };
+
+        Ok(SshLaunchConfig {
+            host_label,
+            environment: target.environment,
+            connect,
+        })
     }
 
     pub fn has_active_dek(&self) -> bool {
@@ -632,4 +892,89 @@ fn map_unlock_mode(mode: UnlockMode) -> VaultUnlockMode {
         UnlockMode::Keyring => VaultUnlockMode::Keyring,
         UnlockMode::Argon2id => VaultUnlockMode::Argon2id,
     }
+}
+
+fn default_os_username() -> String {
+    std::env::var("USER")
+        .or_else(|_| std::env::var("USERNAME"))
+        .unwrap_or_else(|_| "root".to_owned())
+}
+
+fn expand_tilde(path: &str, home_dir: &Path) -> PathBuf {
+    if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
+        home_dir.join(rest)
+    } else {
+        PathBuf::from(path)
+    }
+}
+
+fn resolve_auth_for_host(
+    merged: &MergedHost,
+    vault_entry: Option<&VaultHostEntry>,
+    home_dir: &Path,
+) -> (SshAuthMethod, Option<TotpAuthMode>) {
+    let totp_mode = vault_entry
+        .and_then(|e| e.totp_secret.as_ref())
+        .filter(|s| !s.is_empty())
+        .map(|secret| match TotpSecret::from_base32(secret.expose()) {
+            Ok(parsed) => TotpAuthMode::Auto(TotpConfig::new_sha1_6digit(parsed)),
+            Err(_) => TotpAuthMode::Interactive,
+        });
+
+    if let Some(password) = vault_entry
+        .and_then(|e| e.password.as_ref())
+        .filter(|p| !p.is_empty())
+    {
+        return (
+            SshAuthMethod::Password(password.expose().to_owned()),
+            totp_mode,
+        );
+    }
+
+    if let Some(identity) = merged.identity_file.as_deref().filter(|s| !s.is_empty()) {
+        let passphrase = vault_entry
+            .and_then(|e| e.passphrase.as_ref())
+            .filter(|p| !p.is_empty())
+            .map(|p| p.expose().to_owned());
+        return (
+            SshAuthMethod::PrivateKeyFile {
+                path: expand_tilde(identity, home_dir),
+                passphrase,
+            },
+            totp_mode,
+        );
+    }
+
+    if let Some(totp) = totp_mode {
+        return (SshAuthMethod::Totp(totp), None);
+    }
+
+    (SshAuthMethod::Agent(AgentConnector::System), None)
+}
+
+fn parse_inline_hop(spec: &str, default_user: &str) -> (String, String, u16) {
+    let trimmed = spec.trim();
+    let (user, host_port) = match trimmed.split_once('@') {
+        Some((u, rest)) if !u.is_empty() => (u.to_owned(), rest),
+        _ => (default_user.to_owned(), trimmed),
+    };
+    let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
+        if let Some((h, after)) = rest.split_once(']') {
+            let p = after
+                .strip_prefix(':')
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(22);
+            (h.to_owned(), p)
+        } else {
+            (host_port.to_owned(), 22)
+        }
+    } else if let Some((h, p)) = host_port.rsplit_once(':')
+        && !h.contains(':')
+        && let Ok(parsed) = p.parse::<u16>()
+    {
+        (h.to_owned(), parsed)
+    } else {
+        (host_port.to_owned(), 22)
+    };
+    (user, host, port)
 }

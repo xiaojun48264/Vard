@@ -23,6 +23,9 @@ use app_kernel::{
     AppCommand, AppEvent, Environment, PaneId, SplitAxis, SplitNode, TabId, VaultHost,
     VaultLockState, WorkspaceHost,
 };
+use feature_host_explorer::{
+    HostExplorerAction, build_host_editor_overlay, build_host_sidebar, build_quick_connect_overlay,
+};
 use feature_terminal_surface::{HoverCardHandlers, HoverLinkAction};
 use rune::{
     App, AppSpec, Color, Cx, El, Icon, Ime, Key, KeyEvent, Mods, PasteHandler, Phase,
@@ -207,6 +210,10 @@ impl DesktopApp {
                 | AppEvent::PtyBackpressure { .. }
                 | AppEvent::PtyDisconnected { .. }
                 | AppEvent::QuickConnectRequested
+                | AppEvent::HostPaneOpened { .. }
+                | AppEvent::HostPaneOpenFailed { .. }
+                | AppEvent::HostSaved { .. }
+                | AppEvent::HostDeleted { .. }
                 | AppEvent::TabCreated { .. }
                 | AppEvent::TabSwitched { .. }
                 | AppEvent::TabClosed { .. }
@@ -636,7 +643,22 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         None => el().key("empty-workspace").w_full().h_full(),
     };
 
+    let sidebar_el = build_host_sidebar(
+        &app.app_state.host_explorer,
+        tokens,
+        |app: &DesktopApp| &app.app_state.host_explorer,
+        |app: &mut DesktopApp, action: HostExplorerAction, tx: &mut Tx| {
+            app.dispatch_input(TickInput::HostExplorer(action), tx);
+        },
+    );
+
     let shell_main = SplitView::new(active_content)
+        .sidebar(
+            &app.app_state.host_explorer.sidebar_pane,
+            |app: &mut DesktopApp| &mut app.app_state.host_explorer.sidebar_pane,
+            sidebar_el,
+        )
+        .hide_sidebar_toggle()
         .titlebar(false)
         .flat_main(true)
         .no_background()
@@ -666,6 +688,7 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     );
 
     if !app.app_state.auth_dialog.is_open()
+        && !app.app_state.host_explorer.is_modal_open()
         && let Some(focused_pane_id) = app.app_state.focused_pane_id()
         && let Some(surface) = app.app_state.terminal(focused_pane_id)
     {
@@ -713,6 +736,25 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                 });
             overlays.push(overlay);
         }
+    }
+
+    if !app.app_state.auth_dialog.is_open() {
+        build_quick_connect_overlay(
+            &app.app_state.host_explorer,
+            tokens,
+            |app: &mut DesktopApp, action: HostExplorerAction, tx: &mut Tx| {
+                app.dispatch_input(TickInput::HostExplorer(action), tx);
+            },
+            &mut overlays,
+        );
+        build_host_editor_overlay(
+            &app.app_state.host_explorer,
+            tokens,
+            |app: &mut DesktopApp, action: HostExplorerAction, tx: &mut Tx| {
+                app.dispatch_input(TickInput::HostExplorer(action), tx);
+            },
+            &mut overlays,
+        );
     }
 
     let summary = app.host.summary();
