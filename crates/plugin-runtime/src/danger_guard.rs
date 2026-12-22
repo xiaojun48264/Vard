@@ -82,7 +82,8 @@ impl DangerCheckContext {
         match self.source {
             CommandBatchSource::TerminalPaste
             | CommandBatchSource::SnippetSingle
-            | CommandBatchSource::SnippetBroadcast => true,
+            | CommandBatchSource::SnippetBroadcast
+            | CommandBatchSource::AutoExpect => true,
             CommandBatchSource::TerminalEnter => {
                 !self.is_alt_screen || self.osc133_passthrough || self.strict_prod_mode
             }
@@ -122,6 +123,7 @@ fn source_to_js(source: CommandBatchSource) -> &'static str {
         CommandBatchSource::TerminalPaste => "terminal_paste",
         CommandBatchSource::SnippetSingle => "snippet_single",
         CommandBatchSource::SnippetBroadcast => "snippet_broadcast",
+        CommandBatchSource::AutoExpect => "auto_expect",
     }
 }
 

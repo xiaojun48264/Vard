@@ -220,6 +220,10 @@ pub enum VtControl {
         reply: Sender<String>,
     },
     SetVisible(bool),
+    /// Gates emission of `VtEffectEvent::OutputLine` (defaults to `false` so normal logged-in
+    /// shells incur zero extra parsing or UI wake overhead; enabled only for `auto-expect`
+    /// bastion interaction or explicitly bound **Hosts**).
+    SetOutputLineEnabled(bool),
 }
 
 /// Protocol-agnostic outbound traffic sent from UI or VT Worker toward `ssh-core`.

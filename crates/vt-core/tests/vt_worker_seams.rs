@@ -880,3 +880,107 @@ fn vt_worker_reports_osc133_command_active_across_primary_and_alt_screen() {
     drop(tx_pty_out);
     worker.join();
 }
+
+#[test]
+fn vt_worker_gates_output_line_events_off_by_default_and_emits_plain_lines_when_enabled() {
+    let (tx_pty_out, rx_pty_out) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+    let (tx_pty_in, _rx_pty_in) = mpsc::channel(32);
+
+    let worker = spawn_vt_worker(
+        VtWorkerConfig {
+            cols: 80,
+            rows: 10,
+            ..VtWorkerConfig::default()
+        },
+        rx_pty_out,
+        tx_pty_in,
+        || {},
+    );
+
+    // 1. Default state: OutputLine streaming is OFF so normal shell output emits ZERO OutputLine events.
+    tx_pty_out
+        .try_send(Bytes::from_static(
+            b"Select bastion host [1-3]:\r\nAre you sure you want to continue connecting (yes/no)? ",
+        ))
+        .expect("send output while disabled");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    std::thread::sleep(Duration::from_millis(30));
+    let mut suppressed = Vec::new();
+    while let Ok(ev) = worker.bridge.rx_vt_events.try_recv() {
+        suppressed.push(ev);
+    }
+    assert!(
+        !suppressed
+            .iter()
+            .any(|ev| matches!(ev, VtEffectEvent::OutputLine(_))),
+        "OutputLine must be suppressed by default, got {suppressed:?}"
+    );
+
+    // 2. Enable OutputLine streaming via VtControl::SetOutputLineEnabled(true).
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::SetOutputLineEnabled(true))
+        .expect("enable output line streaming");
+    std::thread::sleep(Duration::from_millis(20));
+
+    // Send ANSI-colored newline-terminated lines + a trailing interactive prompt without newline.
+    tx_pty_out
+        .try_send(Bytes::from_static(
+            b"\x1b[33mBastion Gateway v2\x1b[0m\r\n\x1b[1;32mSelect bastion host [1-3]:\x1b[0m ",
+        ))
+        .expect("send bastion output while enabled");
+
+    let mut lines = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while lines.len() < 2 && Instant::now() < deadline {
+        if let Ok(VtEffectEvent::OutputLine(line)) = worker
+            .bridge
+            .rx_vt_events
+            .recv_timeout(Duration::from_millis(50))
+        {
+            lines.push(line);
+        }
+    }
+    assert_eq!(
+        lines,
+        vec![
+            "Bastion Gateway v2".to_owned(),
+            "Select bastion host [1-3]:".to_owned(),
+        ],
+        "expected ANSI-stripped OutputLine events for both newline and inline prompt"
+    );
+
+    // 3. Disable OutputLine streaming again -> subsequent output emits ZERO OutputLine events.
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::SetOutputLineEnabled(false))
+        .expect("disable output line streaming");
+    std::thread::sleep(Duration::from_millis(20));
+
+    tx_pty_out
+        .try_send(Bytes::from_static(b"Select bastion host [1-3]:\r\n"))
+        .expect("send output after disable");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    std::thread::sleep(Duration::from_millis(30));
+    let mut after_disable = Vec::new();
+    while let Ok(ev) = worker.bridge.rx_vt_events.try_recv() {
+        after_disable.push(ev);
+    }
+    assert!(
+        !after_disable
+            .iter()
+            .any(|ev| matches!(ev, VtEffectEvent::OutputLine(_))),
+        "OutputLine must stop immediately after SetOutputLineEnabled(false), got {after_disable:?}"
+    );
+
+    drop(tx_pty_out);
+    worker.join();
+}

@@ -90,6 +90,7 @@ pub struct DesktopHost {
     metrics: DesktopMetricsRuntime,
     tunnel: DesktopTunnelRuntime,
     strict_danger_guard_hosts: HashSet<HostId>,
+    auto_expect_hosts: HashSet<HostId>,
 }
 
 impl DesktopHost {
@@ -205,6 +206,7 @@ impl DesktopHost {
             metrics,
             tunnel: DesktopTunnelRuntime::new_disconnected(waker_for_tunnel),
             strict_danger_guard_hosts: HashSet::new(),
+            auto_expect_hosts: HashSet::new(),
         }
     }
 
@@ -303,6 +305,7 @@ impl DesktopHost {
             metrics,
             tunnel: DesktopTunnelRuntime::new_disconnected(waker_for_tunnel),
             strict_danger_guard_hosts: HashSet::new(),
+            auto_expect_hosts: HashSet::new(),
         }
     }
 
@@ -395,6 +398,7 @@ impl DesktopHost {
             metrics,
             tunnel,
             strict_danger_guard_hosts: HashSet::new(),
+            auto_expect_hosts: HashSet::new(),
         }
     }
 
@@ -455,6 +459,15 @@ impl DesktopHost {
             self.strict_danger_guard_hosts.insert(host_id);
         } else {
             self.strict_danger_guard_hosts.remove(&host_id);
+        }
+    }
+
+    /// Explicitly binds or unbinds controlled `auto-expect` rules on a **Host**.
+    pub fn set_host_auto_expect(&mut self, host_id: HostId, enabled: bool) {
+        if enabled {
+            self.auto_expect_hosts.insert(host_id);
+        } else {
+            self.auto_expect_hosts.remove(&host_id);
         }
     }
 
@@ -1303,5 +1316,9 @@ impl TickHost for DesktopHost {
         self.session_bridge
             .as_ref()
             .is_some_and(|bridge| bridge.trigger_manual_reconnect_host(host_id))
+    }
+
+    fn is_host_auto_expect(&self, host_id: HostId) -> bool {
+        self.auto_expect_hosts.contains(&host_id)
     }
 }

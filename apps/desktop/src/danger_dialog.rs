@@ -143,6 +143,7 @@ pub fn build_danger_dialog<S: 'static>(
         CommandBatchSource::TerminalPaste => "Terminal Paste",
         CommandBatchSource::SnippetSingle => "Snippet Dispatch",
         CommandBatchSource::SnippetBroadcast => "Multi-Pane Snippet Broadcast",
+        CommandBatchSource::AutoExpect => "Auto-Expect Response",
     };
 
     let prod_count = batch.prod_pane_count();

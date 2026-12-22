@@ -53,6 +53,8 @@ use crate::vault_runtime::VaultBootstrapConfig;
 const INITIAL_PANE_ID: PaneId = PaneId(1);
 const WINDOW_SIZE: (f32, f32) = (960.0, 620.0);
 pub const STATUS_BANNER_KEY: &str = "pane-status-banner";
+pub const AUTO_EXPECT_NOTICE_KEY: &str = "vard-auto-expect-notice";
+pub const AUTO_EXPECT_DISMISS_BTN_KEY: &str = "vard-auto-expect-dismiss-btn";
 pub const ENV_WARNING_BAR_KEY: &str = "vard-env-warning-bar";
 pub const ENV_WARNING_STRIPE_KEY: &str = "vard-env-warning-stripe";
 pub const ENV_STATUS_CUE_KEY: &str = "vard-env-status-cue";
@@ -294,6 +296,8 @@ impl DesktopApp {
                 | AppEvent::DangerGuardBlocked { .. }
                 | AppEvent::DangerGuardConfirmed { .. }
                 | AppEvent::DangerGuardCancelled { .. }
+                | AppEvent::AutoExpectTriggered { .. }
+                | AppEvent::AutoExpectRateLimited { .. }
                 | AppEvent::SnippetSaved { .. }
                 | AppEvent::SnippetDeleted { .. }
                 | AppEvent::HostReconnectRequested { .. }
@@ -960,6 +964,9 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     if let Some(banner) = build_status_banner(&app.app_state, focused_host_id, tokens) {
         base = base.child(banner);
     }
+    if let Some(ae_banner) = build_auto_expect_notice_banner(&app.app_state, tokens) {
+        base = base.child(ae_banner);
+    }
     if let Some(include_banner) = build_managed_include_guidance_banner(&app.app_state, tokens) {
         base = base.child(include_banner);
     }
@@ -1319,6 +1326,88 @@ fn build_status_banner(
     }
 
     Some(banner)
+}
+
+fn build_auto_expect_notice_banner(
+    state: &AppState,
+    tokens: &app_kit::EnvironmentTokens,
+) -> Option<El> {
+    let notice = state.auto_expect_notice.as_ref()?;
+    let (badge_label, bg, border, fg, badge_bg, badge_fg) = if notice.rate_limited {
+        (
+            "AUTO-EXPECT LIMIT",
+            Color::srgb(0x451A03),
+            Color::srgb(0xF59E0B),
+            Color::srgb(0xFEF3C7),
+            Color::srgb(0xD97706),
+            Color::srgb(0xFFFFFF),
+        )
+    } else {
+        (
+            "AUTO-EXPECT",
+            tokens.header_bg,
+            tokens.accent_border,
+            tokens.terminal_fg,
+            tokens.badge_bg,
+            tokens.badge_fg,
+        )
+    };
+
+    let badge = el()
+        .key("vard-auto-expect-badge")
+        .px(6.0)
+        .py(1.5)
+        .radius(4.0)
+        .fill(badge_bg)
+        .child(
+            text(badge_label)
+                .font(TextStyle::new(10.0, 700.0).mono())
+                .color(badge_fg),
+        );
+
+    let msg = text(format!(
+        "Pane #{} [{}]: {}",
+        notice.pane_id.0, notice.rule_id, notice.summary
+    ))
+    .key("vard-auto-expect-text")
+    .font(TextStyle::new(11.5, 500.0).mono().lh(16.0))
+    .color(fg)
+    .truncate()
+    .shrink();
+
+    let dismiss_btn = el()
+        .key(AUTO_EXPECT_DISMISS_BTN_KEY)
+        .role("button")
+        .label("Dismiss Auto-Expect Notice")
+        .px(6.0)
+        .py(2.0)
+        .radius(4.0)
+        .fill(bg)
+        .border(1.0, border.alpha(0.6))
+        .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+            tx.instant();
+            app.dispatch_input(TickInput::Command(AppCommand::DismissAutoExpectNotice), tx);
+        })
+        .child(text("×").font(TextStyle::new(11.5, 700.0).mono()).color(fg));
+
+    Some(
+        row()
+            .key(AUTO_EXPECT_NOTICE_KEY)
+            .role("status")
+            .label(format!("Auto-Expect notice: {}", notice.summary))
+            .w_full()
+            .px(10.0)
+            .py(5.0)
+            .gap(8.0)
+            .radius(6.0)
+            .fill(bg)
+            .border(1.0, border)
+            .items_center()
+            .child(badge)
+            .child(msg)
+            .child(rune::spacer())
+            .child(dismiss_btn),
+    )
 }
 
 fn build_managed_include_guidance_banner(

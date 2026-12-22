@@ -15,7 +15,7 @@ pub use render::{HOVER_CARD_KEY, HoverCardHandlers, IME_PREEDIT_KEY};
 
 use app_kernel::{
     AppCommand, AppEvent, BindAction, DEFAULT_BINDS, Environment, KeyRouteOutcome, PaneId,
-    PaneSummary, SplitAxis, TerminalHost, route_key_layered,
+    PaneSummary, RowHighlightSpan, SplitAxis, TerminalHost, route_key_layered,
 };
 use app_kit::EnvironmentTokens;
 use bytes::Bytes;
@@ -116,6 +116,8 @@ pub struct TerminalSurfaceState {
     focused: bool,
     visible: bool,
     snapshot: RenderSnapshot,
+    snapshot_revision: u64,
+    row_highlights: Vec<Vec<RowHighlightSpan>>,
     cell_w: f32,
     cell_h: f32,
     requested_cols: u16,
@@ -154,6 +156,8 @@ impl TerminalSurfaceState {
                 rows: 24,
                 ..RenderSnapshot::default()
             },
+            snapshot_revision: 0,
+            row_highlights: Vec::new(),
             cell_w,
             cell_h,
             requested_cols: 80,
@@ -195,6 +199,26 @@ impl TerminalSurfaceState {
 
     pub fn snapshot(&self) -> &RenderSnapshot {
         &self.snapshot
+    }
+
+    /// Monotonic counter incremented each time a new dirty `RenderSnapshot` is ingested.
+    pub fn snapshot_revision(&self) -> u64 {
+        self.snapshot_revision
+    }
+
+    /// Cached per-row `log-highlighter` overlay spans aligned with `snapshot.grid.rows`.
+    pub fn row_highlights(&self) -> &[Vec<RowHighlightSpan>] {
+        &self.row_highlights
+    }
+
+    /// Replaces the cached per-row `log-highlighter` overlay spans delivered from Phase 2 (`Derive`).
+    pub fn set_row_highlights(&mut self, highlights: Vec<Vec<RowHighlightSpan>>) {
+        self.row_highlights = highlights;
+    }
+
+    /// Clears cached per-row highlight overlays.
+    pub fn clear_row_highlights(&mut self) {
+        self.row_highlights.clear();
     }
 
     pub fn cell_size(&self) -> (f32, f32) {
@@ -292,6 +316,7 @@ impl TerminalSurfaceState {
         {
             self.scroll_offset = snap.viewport_offset;
             self.snapshot = snap;
+            self.snapshot_revision = self.snapshot_revision.saturating_add(1);
             host.emit_event(AppEvent::PaneSnapshotUpdated {
                 pane_id: self.pane_id,
             });
@@ -318,7 +343,12 @@ impl TerminalSurfaceState {
                         pane_id: self.pane_id,
                     });
                 }
-                VtEffectEvent::OutputLine(_) => {}
+                VtEffectEvent::OutputLine(line) => {
+                    host.push_command(AppCommand::ProcessPaneOutputLine {
+                        pane_id: self.pane_id,
+                        line,
+                    });
+                }
             }
         }
 
@@ -1054,6 +1084,11 @@ impl TerminalSurfaceState {
                 .filter(|link| link.row == row_idx)
                 .map(|link| (usize::from(link.start_col), usize::from(link.end_col)));
 
+            let highlight_spans = self
+                .row_highlights
+                .get(row_idx)
+                .map_or(&[][..], Vec::as_slice);
+
             rows_col = rows_col.child(render_terminal_row(
                 self.pane_id,
                 row_idx,
@@ -1062,6 +1097,7 @@ impl TerminalSurfaceState {
                 RowOverlays {
                     selection_cols,
                     hovered_link_cols,
+                    highlight_spans,
                 },
             ));
         }
