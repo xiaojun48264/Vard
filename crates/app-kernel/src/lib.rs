@@ -34,6 +34,11 @@ pub use vault::{
     RedactedString, VaultHost, VaultLockState, VaultStatusProjection, VaultUnlockMode,
 };
 
+pub mod metrics;
+pub use metrics::{
+    DiskUsageSample, MetricsHost, MetricsSample, MetricsStatus, MetricsTarget, ProcessSample,
+};
+
 // ---- Canonical Domain IDs (GLOSSARY.md) ----
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -259,6 +264,7 @@ pub enum AppCommand {
     SftpCancelTransfer {
         transfer_id: SftpTransferId,
     },
+    SetMetricsEnabled(bool),
 }
 
 /// Observable events produced during a tick cycle for telemetry, UI feedback, and deterministic tests.
@@ -396,6 +402,17 @@ pub enum AppEvent {
     SftpError {
         host_id: HostId,
         message: String,
+    },
+    MetricsEnabledChanged {
+        enabled: bool,
+    },
+    MetricsSampleIngested {
+        host_id: HostId,
+        status: MetricsStatus,
+    },
+    MetricsTargetChanged {
+        pane_id: Option<PaneId>,
+        host_id: Option<HostId>,
     },
 }
 

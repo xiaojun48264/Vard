@@ -10,6 +10,7 @@ app-kit.workspace = true
 bytes.workspace = true
 crossbeam-channel.workspace = true
 feature-host-explorer.workspace = true
+feature-metrics-bar.workspace = true
 feature-sftp-browser.workspace = true
 feature-terminal-surface.workspace = true
 parking_lot.workspace = true

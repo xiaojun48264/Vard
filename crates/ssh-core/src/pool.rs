@@ -577,6 +577,24 @@ impl SessionPool {
         })
     }
 
+    /// Returns a cloneable [`PooledTransportHandle`] if the pool currently holds an active,
+    /// non-closed **Transport Session** for `key` without blocking or initiating a handshake.
+    pub fn get_connected(&self, key: &TransportKey) -> Option<PooledTransportHandle> {
+        let sessions = self.inner.sessions.lock();
+        sessions.iter().find_map(|(slot_key, entry)| {
+            if slot_key.transport_key != *key {
+                return None;
+            }
+            match entry {
+                PoolEntry::Connected(t) if !t.is_closed() => Some(PooledTransportHandle {
+                    inner: Arc::clone(t),
+                    pool: Arc::clone(&self.inner),
+                }),
+                _ => None,
+            }
+        })
+    }
+
     /// Removes and cleanly disconnects a single pooled **Transport Session** (cancelling any
     /// in-flight `Connecting` leader handshake for `key`).
     pub async fn disconnect_session(&self, key: &TransportKey) {

@@ -10,21 +10,22 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use app_kernel::{
     AppCommand, AppEvent, ClosePaneOutcome, CloseTabOutcome, CreateTabOutcome, DetachedWindowId,
     Environment, GroupId, HostDraft, HostExplorerHost, HostGroupSummary, HostId, HostSummary,
-    OpenHostTarget, PaneId, PaneSummary, PersistTarget, PtySendResult, ReattachTabOutcome,
-    SftpEvent, SftpHost, SplitAxis, SplitId, SplitPaneOutcome, TabId, TabSummary,
-    TearOffTabOutcome, TerminalHost, VaultHost, VaultStatusProjection, WorkspaceHost,
-    WorkspaceLayout, WorkspaceSummary, WorkspaceVisibilityDiff,
+    MetricsHost, MetricsSample, MetricsTarget, OpenHostTarget, PaneId, PaneSummary, PersistTarget,
+    PtySendResult, ReattachTabOutcome, SftpEvent, SftpHost, SplitAxis, SplitId, SplitPaneOutcome,
+    TabId, TabSummary, TearOffTabOutcome, TerminalHost, VaultHost, VaultStatusProjection,
+    WorkspaceHost, WorkspaceLayout, WorkspaceSummary, WorkspaceVisibilityDiff,
 };
 use crossbeam_channel::{Receiver, TryRecvError};
 use parking_lot::Mutex;
 use rune::Waker;
-use ssh_core::{AuthChallenge, LocalLoopbackPty, SshEvent};
+use ssh_core::{AuthChallenge, LocalLoopbackPty, PooledTransportHandle, SshEvent};
 use tokio::sync::mpsc::error::TrySendError;
 use vt_core::{
     GridPos, PtyOutbound, RenderSnapshot, VtControl, VtEffectEvent, VtWorkerConfig, VtWorkerHandle,
     spawn_vt_worker,
 };
 
+use crate::metrics_runtime::DesktopMetricsRuntime;
 use crate::session_bridge::DesktopSessionBridge;
 use crate::sftp_runtime::DesktopSftpRuntime;
 use crate::ssh_launch::SshLaunchConfig;
@@ -41,6 +42,7 @@ struct PaneRuntime {
     summary: PaneSummary,
     worker: Option<VtWorkerHandle>,
     backend: Option<TransportBackend>,
+    metrics_transport: Option<(tokio::runtime::Handle, PooledTransportHandle)>,
 }
 
 impl PaneRuntime {
@@ -81,6 +83,7 @@ pub struct DesktopHost {
     extra_host_labels: HashMap<HostId, String>,
     session_bridge: Option<DesktopSessionBridge>,
     sftp: DesktopSftpRuntime,
+    metrics: DesktopMetricsRuntime,
 }
 
 impl DesktopHost {
@@ -135,10 +138,12 @@ impl DesktopHost {
 
         let waker_slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
         let waker_for_vault = Arc::clone(&waker_slot);
+        let waker_for_metrics = Arc::clone(&waker_slot);
         let vault = match vault_config {
             Some(cfg) => VaultRuntime::bootstrap(cfg, waker_for_vault, 0.0),
             None => VaultRuntime::new_ephemeral(waker_for_vault),
         };
+        let metrics = DesktopMetricsRuntime::new(waker_for_metrics);
 
         let visible_panes: HashSet<PaneId> = layout.visible_pane_ids().into_iter().collect();
         let mut panes = BTreeMap::new();
@@ -190,6 +195,7 @@ impl DesktopHost {
             extra_host_labels: HashMap::new(),
             session_bridge: None,
             sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
+            metrics,
         }
     }
 
@@ -232,6 +238,7 @@ impl DesktopHost {
             },
             worker: Some(worker),
             backend: Some(TransportBackend::Loopback(loopback)),
+            metrics_transport: None,
         }
     }
 
@@ -245,6 +252,7 @@ impl DesktopHost {
         let host_label = host_label.into();
         let waker_slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
         let waker_for_vault = Arc::clone(&waker_slot);
+        let waker_for_metrics = Arc::clone(&waker_slot);
 
         let initial_pane = Self::spawn_loopback_pane(
             &waker_slot,
@@ -261,6 +269,7 @@ impl DesktopHost {
             Some(cfg) => VaultRuntime::bootstrap(cfg, waker_for_vault, 0.0),
             None => VaultRuntime::new_ephemeral(waker_for_vault),
         };
+        let metrics = DesktopMetricsRuntime::new(waker_for_metrics);
 
         let layout = WorkspaceLayout::single_pane(TabId(1), pane_id, host_label.clone());
         let waker_for_sftp = Arc::clone(&waker_slot);
@@ -281,6 +290,7 @@ impl DesktopHost {
             extra_host_labels: HashMap::new(),
             session_bridge: None,
             sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
+            metrics,
         }
     }
 
@@ -308,6 +318,7 @@ impl DesktopHost {
         let waker_slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
         let waker_for_vault = Arc::clone(&waker_slot);
         let waker_for_sftp = Arc::clone(&waker_slot);
+        let waker_for_metrics = Arc::clone(&waker_slot);
 
         let mut extra_host_labels = HashMap::new();
         Self::record_jump_hop_labels(&mut extra_host_labels, &launch);
@@ -331,6 +342,7 @@ impl DesktopHost {
             Some(cfg) => VaultRuntime::bootstrap(cfg, waker_for_vault, 0.0),
             None => VaultRuntime::new_ephemeral(waker_for_vault),
         };
+        let metrics = DesktopMetricsRuntime::new(waker_for_metrics);
 
         let layout = WorkspaceLayout::single_pane(TabId(1), pane_id, host_label.clone());
 
@@ -341,6 +353,7 @@ impl DesktopHost {
                 summary,
                 worker: None,
                 backend: Some(TransportBackend::Pooled),
+                metrics_transport: None,
             },
         );
 
@@ -360,6 +373,7 @@ impl DesktopHost {
             extra_host_labels,
             session_bridge: Some(bridge),
             sftp,
+            metrics,
         }
     }
 
@@ -443,10 +457,82 @@ impl DesktopHost {
             .as_ref()
             .map_or(0, DesktopSessionBridge::active_transport_count)
     }
+
+    /// Attaches a pooled **Transport Session** to `pane_id` for agentless lightweight Exec metrics
+    /// collection reusing the existing authenticated connection.
+    pub fn attach_metrics_transport(
+        &mut self,
+        pane_id: PaneId,
+        rt: tokio::runtime::Handle,
+        transport: PooledTransportHandle,
+    ) {
+        if let Some(pane) = self.panes.get_mut(&pane_id) {
+            pane.metrics_transport = Some((rt, transport));
+        }
+    }
+
+    /// Injects a deterministic [`MetricsSample`] into the desktop metrics runtime for headless UI
+    /// tests.
+    pub fn inject_metrics_sample_for_test(&mut self, sample: MetricsSample) {
+        self.metrics.inject_sample_for_test(sample);
+    }
+
+    /// Reports whether a background metrics Exec poller is currently running.
+    pub fn is_metrics_polling(&self) -> bool {
+        self.metrics.is_polling()
+    }
+
+    /// Overrides the background metrics poller cadence (used by fast integration tests).
+    pub fn set_metrics_poller_config_for_test(&mut self, config: ssh_core::MetricsPollerConfig) {
+        self.metrics.set_config(config);
+    }
+
+    fn sync_metrics_for_pane(&mut self, pane_id: PaneId) {
+        if !self.metrics.is_enabled() {
+            self.metrics.stop_poller();
+            return;
+        }
+        let Some(pane) = self.panes.get(&pane_id) else {
+            self.metrics.stop_poller();
+            return;
+        };
+        let target = MetricsTarget {
+            pane_id,
+            host_id: pane.summary.host_id,
+            host_label: pane.summary.host_label.clone(),
+        };
+        let transport = pane.metrics_transport.clone().or_else(|| {
+            if matches!(pane.backend, Some(TransportBackend::Pooled)) && pane.summary.connected {
+                self.session_bridge
+                    .as_ref()
+                    .and_then(|bridge| bridge.connected_transport_for_pane(pane_id))
+            } else {
+                None
+            }
+        });
+        if let Some((rt, transport)) = transport {
+            self.metrics.start_for_transport(&rt, transport, target);
+        } else {
+            self.metrics.stop_poller();
+        }
+    }
+
+    fn refresh_focused_metrics_poller(&mut self) {
+        if !self.metrics.is_enabled() {
+            self.metrics.stop_poller();
+            return;
+        }
+        if let Some(pane_id) = self.layout.focused_pane_id {
+            self.sync_metrics_for_pane(pane_id);
+        } else {
+            self.metrics.stop_poller();
+        }
+    }
 }
 
 impl Drop for DesktopHost {
     fn drop(&mut self) {
+        self.metrics.stop_poller();
         let panes = std::mem::take(&mut self.panes);
         for (_, pane) in panes {
             pane.shutdown_blocking();
@@ -583,6 +669,7 @@ impl WorkspaceHost for DesktopHost {
                 }
             }
         }
+        self.refresh_focused_metrics_poller();
         Some(out)
     }
 
@@ -632,6 +719,7 @@ impl WorkspaceHost for DesktopHost {
                 pane.shutdown_nonblocking();
             }
         }
+        self.refresh_focused_metrics_poller();
         Some(out)
     }
 
@@ -706,6 +794,30 @@ impl SftpHost for DesktopHost {
     }
 
     fn emit_sftp_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
+}
+
+impl MetricsHost for DesktopHost {
+    fn drain_metrics_samples(&mut self) -> Vec<MetricsSample> {
+        self.metrics.drain_samples()
+    }
+
+    fn focused_metrics_target(&self) -> Option<MetricsTarget> {
+        let pane_id = self.layout.focused_pane_id?;
+        let summary = &self.panes.get(&pane_id)?.summary;
+        Some(MetricsTarget {
+            pane_id,
+            host_id: summary.host_id,
+            host_label: summary.host_label.clone(),
+        })
+    }
+
+    fn queue_metrics_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+
+    fn emit_metrics_event(&mut self, event: AppEvent) {
         self.events.push(event);
     }
 }
@@ -823,6 +935,7 @@ impl TickHost for DesktopHost {
                 pane.summary.title = "ssh".to_owned();
             }
         }
+        self.refresh_focused_metrics_poller();
     }
 
     fn set_host_connected(&mut self, host_id: HostId, fallback_pane: PaneId, connected: bool) {
@@ -838,6 +951,8 @@ impl TickHost for DesktopHost {
         }
         if !matched_any {
             self.set_pane_connected(fallback_pane, connected);
+        } else {
+            self.refresh_focused_metrics_poller();
         }
     }
 
@@ -907,6 +1022,7 @@ impl TickHost for DesktopHost {
                 summary,
                 worker: None,
                 backend: Some(TransportBackend::Pooled),
+                metrics_transport: None,
             },
         );
 
@@ -962,5 +1078,17 @@ impl TickHost for DesktopHost {
 
     fn handle_sftp_command(&mut self, cmd: AppCommand) -> bool {
         self.sftp.handle_command(cmd)
+    }
+
+    fn sync_metrics_collection(&mut self, enabled: bool, target_pane: Option<PaneId>) {
+        self.metrics.set_enabled(enabled);
+        if !enabled {
+            return;
+        }
+        let Some(pane_id) = target_pane else {
+            self.metrics.stop_poller();
+            return;
+        };
+        self.sync_metrics_for_pane(pane_id);
     }
 }

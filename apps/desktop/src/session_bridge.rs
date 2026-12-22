@@ -12,7 +12,8 @@ use app_kernel::{PaneId, PaneSummary, PtySendResult, SessionId, TabId};
 use parking_lot::Mutex;
 use rune::Waker;
 use ssh_core::{
-    AuthChallenge, MultiplexedPtyHandle, SessionPool, SessionPoolFeed, SshEvent, TransportKey,
+    AuthChallenge, MultiplexedPtyHandle, PooledTransportHandle, SessionPool, SessionPoolFeed,
+    SshEvent, TransportKey,
 };
 use tokio::sync::mpsc::error::TrySendError;
 use vt_core::{
@@ -24,6 +25,7 @@ use crate::ssh_launch::SshLaunchConfig;
 
 struct PooledPaneEntry {
     summary: PaneSummary,
+    transport_key: TransportKey,
     worker: Option<VtWorkerHandle>,
     channel: MultiplexedPtyHandle,
 }
@@ -96,6 +98,7 @@ impl DesktopSessionBridge {
             .handle();
 
         let host_id = launch.connect.host_id;
+        let transport_key = launch.connect.transport_key();
         let vt_cfg = VtWorkerConfig {
             cols: launch.connect.initial_cols.max(1),
             rows: launch.connect.initial_rows.max(1),
@@ -132,6 +135,7 @@ impl DesktopSessionBridge {
             pane_id,
             PooledPaneEntry {
                 summary: summary.clone(),
+                transport_key,
                 worker: Some(worker),
                 channel: pending.handle,
             },
@@ -248,6 +252,17 @@ impl DesktopSessionBridge {
             .expect("DesktopSessionBridge runtime active")
             .handle()
             .clone()
+    }
+
+    /// Returns the active pooled **Transport Session** and Tokio runtime handle for `pane_id` if
+    /// its multiplexed SSH transport is currently connected (non-blocking, Red Line #4).
+    pub fn connected_transport_for_pane(
+        &self,
+        pane_id: PaneId,
+    ) -> Option<(tokio::runtime::Handle, PooledTransportHandle)> {
+        let entry = self.panes.get(&pane_id)?;
+        let transport = self.pool.get_connected(&entry.transport_key)?;
+        Some((self.runtime_handle(), transport))
     }
 }
 

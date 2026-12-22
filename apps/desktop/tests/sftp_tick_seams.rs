@@ -176,6 +176,24 @@ impl SftpHost for MultiPaneSftpFakeHost {
     }
 }
 
+impl app_kernel::MetricsHost for MultiPaneSftpFakeHost {
+    fn drain_metrics_samples(&mut self) -> Vec<app_kernel::MetricsSample> {
+        Vec::new()
+    }
+
+    fn focused_metrics_target(&self) -> Option<app_kernel::MetricsTarget> {
+        None
+    }
+
+    fn queue_metrics_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+
+    fn emit_metrics_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
+}
+
 impl TickHost for MultiPaneSftpFakeHost {
     fn send_vt_control(&mut self, _pane_id: PaneId, _ctrl: VtControl) -> bool {
         true

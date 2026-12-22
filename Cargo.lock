@@ -984,6 +984,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "feature-metrics-bar"
+version = "0.1.0"
+dependencies = [
+ "app-kernel",
+ "app-kit",
+ "rune",
+ "rune-kit",
+]
+
+[[package]]
 name = "feature-sftp-browser"
 version = "0.1.0"
 dependencies = [
@@ -3698,6 +3708,7 @@ dependencies = [
  "bytes",
  "crossbeam-channel",
  "feature-host-explorer",
+ "feature-metrics-bar",
  "feature-sftp-browser",
  "feature-terminal-surface",
  "parking_lot",

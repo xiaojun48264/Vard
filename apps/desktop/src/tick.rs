@@ -6,13 +6,14 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use app_kernel::{
-    AppCommand, AppEvent, Environment, HostExplorerHost, HostId, OpenHostTarget, PaneId,
-    PersistTarget, PtySendResult, RedactedString, SftpHost, SftpTargetContext, SplitAxis, SplitId,
-    TabId, TerminalHost, VaultHost, VaultLockState, VaultStatusProjection, VaultUnlockMode,
-    WorkspaceHost, WorkspaceLayout, WorkspaceVisibilityDiff,
+    AppCommand, AppEvent, Environment, HostExplorerHost, HostId, MetricsHost, OpenHostTarget,
+    PaneId, PersistTarget, PtySendResult, RedactedString, SftpHost, SftpTargetContext, SplitAxis,
+    SplitId, TabId, TerminalHost, VaultHost, VaultLockState, VaultStatusProjection,
+    VaultUnlockMode, WorkspaceHost, WorkspaceLayout, WorkspaceVisibilityDiff,
 };
 use app_kit::EnvironmentTokens;
 use feature_host_explorer::{HostExplorerAction, HostExplorerState};
+use feature_metrics_bar::MetricsBarState;
 use feature_sftp_browser::SftpBrowserState;
 use feature_terminal_surface::{HoverLinkAction, TerminalSurfaceState};
 use rune_kit::shell::{PaneState, TabDragState};
@@ -185,7 +186,9 @@ pub struct OpenHostPaneOutcome {
 ///
 /// Keeping `send_vt_control` and `try_send_pty` here (rather than on Tier-2 `TerminalHost`)
 /// guarantees features route all side-effecting PTY/VT traffic through `AppCommand`.
-pub trait TickHost: TerminalHost + WorkspaceHost + VaultHost + HostExplorerHost + SftpHost {
+pub trait TickHost:
+    TerminalHost + WorkspaceHost + VaultHost + HostExplorerHost + SftpHost + MetricsHost
+{
     fn send_vt_control(&mut self, pane_id: PaneId, ctrl: VtControl) -> bool;
     fn try_send_pty(&mut self, pane_id: PaneId, outbound: PtyOutbound) -> PtySendResult;
     fn request_copy_selection(&mut self, pane_id: PaneId, start: GridPos, end: GridPos) -> bool;
@@ -251,6 +254,9 @@ pub trait TickHost: TerminalHost + WorkspaceHost + VaultHost + HostExplorerHost 
     fn handle_sftp_command(&mut self, _cmd: AppCommand) -> bool {
         false
     }
+
+    /// Synchronizes background lightweight metrics collection with `(enabled, target_pane)`.
+    fn sync_metrics_collection(&mut self, _enabled: bool, _target_pane: Option<PaneId>) {}
 }
 
 /// Root desktop state aggregating `app-kernel` derived state and Tier-2 feature slices across
@@ -271,6 +277,7 @@ pub struct AppState {
     pub host_transport_errors: BTreeMap<HostId, String>,
     pub vault_status: VaultStatusProjection,
     pub vault_password_input: RedactedString,
+    pub metrics_bar: MetricsBarState,
     active_tab_id: TabId,
     focused_pane_id: Option<PaneId>,
     pending_inputs: VecDeque<TickInput>,
@@ -327,6 +334,7 @@ impl AppState {
                 last_error: None,
             },
             vault_password_input: RedactedString::default(),
+            metrics_bar: MetricsBarState::new(),
             active_tab_id: layout.active_tab_id,
             focused_pane_id: layout.focused_pane_id,
             pending_inputs: VecDeque::new(),
@@ -485,6 +493,8 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         state.vault_status = latest_vault;
         changed = true;
     }
+
+    changed |= state.metrics_bar.ingest(host);
     changed
 }
 
@@ -551,6 +561,8 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         state.sftp_inspector.set_open(state.sftp.panel_open());
         changed = true;
     }
+
+    changed |= sync_metrics_target_from_focused_pane(state, host);
 
     changed
 }
@@ -983,6 +995,20 @@ fn sync_sftp_target_from_focused_pane(state: &mut AppState, host: &mut dyn TickH
     state.sftp.derive_focused_pane(sftp_ctx.as_ref(), host)
 }
 
+fn sync_metrics_target_from_focused_pane(state: &mut AppState, host: &mut dyn TickHost) -> bool {
+    if state.metrics_bar.sync_target(host) {
+        let target_pane = if state.metrics_bar.is_enabled() {
+            state.metrics_bar.target().map(|t| t.pane_id)
+        } else {
+            None
+        };
+        host.sync_metrics_collection(state.metrics_bar.is_enabled(), target_pane);
+        true
+    } else {
+        false
+    }
+}
+
 fn sync_layout_projection(state: &mut AppState, host: &dyn TickHost) {
     state.workspace_layout = host.workspace_layout();
     state.active_tab_id = state.workspace_layout.active_tab_id;
@@ -1173,6 +1199,7 @@ fn route_command(
             sync_focus_flags(state, Some(pane_id));
             sync_focused_transport_status(state, host);
             sync_sftp_target_from_focused_pane(state, host);
+            sync_metrics_target_from_focused_pane(state, host);
             true
         }
         AppCommand::CreateTab { title } => {
@@ -1187,6 +1214,7 @@ fn route_command(
             sync_layout_projection(state, host);
             sync_focus_flags(state, Some(out.pane_id));
             sync_sftp_target_from_focused_pane(state, host);
+            sync_metrics_target_from_focused_pane(state, host);
             host.mark_layout_dirty();
             TerminalHost::emit_event(
                 host,
@@ -1206,6 +1234,7 @@ fn route_command(
             let focused = host.focused_pane();
             sync_focus_flags(state, focused);
             sync_sftp_target_from_focused_pane(state, host);
+            sync_metrics_target_from_focused_pane(state, host);
             host.mark_layout_dirty();
             if let Some(focused_pane_id) = focused {
                 TerminalHost::emit_event(
@@ -1232,6 +1261,7 @@ fn route_command(
             sync_layout_projection(state, host);
             sync_focus_flags(state, Some(out.new_focused_pane_id));
             sync_sftp_target_from_focused_pane(state, host);
+            sync_metrics_target_from_focused_pane(state, host);
             host.mark_layout_dirty();
             TerminalHost::emit_event(host, AppEvent::TabClosed { tab_id });
             true
@@ -1266,6 +1296,7 @@ fn route_command(
             sync_layout_projection(state, host);
             sync_focus_flags(state, Some(out.new_focused_pane_id));
             sync_sftp_target_from_focused_pane(state, host);
+            sync_metrics_target_from_focused_pane(state, host);
             host.mark_layout_dirty();
             TerminalHost::emit_event(
                 host,
@@ -1284,6 +1315,7 @@ fn route_command(
             sync_layout_projection(state, host);
             sync_focus_flags(state, Some(out.focused_pane_id));
             sync_sftp_target_from_focused_pane(state, host);
+            sync_metrics_target_from_focused_pane(state, host);
             host.mark_layout_dirty();
             TerminalHost::emit_event(host, AppEvent::TabReattached { window_id, tab_id });
             true
@@ -1300,6 +1332,7 @@ fn route_command(
             sync_layout_projection(state, host);
             sync_focus_flags(state, host.focused_pane());
             sync_sftp_target_from_focused_pane(state, host);
+            sync_metrics_target_from_focused_pane(state, host);
             host.mark_layout_dirty();
             TerminalHost::emit_event(
                 host,
@@ -1329,6 +1362,7 @@ fn route_command(
             sync_layout_projection(state, host);
             sync_focus_flags(state, out.new_focused_pane_id);
             sync_sftp_target_from_focused_pane(state, host);
+            sync_metrics_target_from_focused_pane(state, host);
             host.mark_layout_dirty();
             TerminalHost::emit_event(
                 host,
@@ -1361,6 +1395,7 @@ fn route_command(
             sync_layout_projection(state, host);
             sync_focus_flags(state, Some(next_pane));
             sync_sftp_target_from_focused_pane(state, host);
+            sync_metrics_target_from_focused_pane(state, host);
             host.mark_layout_dirty();
             true
         }
@@ -1470,6 +1505,7 @@ fn route_command(
                         .or_insert(TransportSessionState::Connecting);
                     sync_focused_transport_status(state, host);
                     sync_sftp_target_from_focused_pane(state, host);
+                    sync_metrics_target_from_focused_pane(state, host);
                     if out.created_tab {
                         TerminalHost::emit_event(
                             host,
@@ -1548,6 +1584,17 @@ fn route_command(
                 state.sftp.note_navigated_path(host_id, path);
             }
             host.handle_sftp_command(cmd)
+        }
+        AppCommand::SetMetricsEnabled(enabled) => {
+            let _ = state.metrics_bar.set_enabled(enabled);
+            let target_pane = if enabled {
+                state.metrics_bar.target().map(|t| t.pane_id)
+            } else {
+                None
+            };
+            host.sync_metrics_collection(enabled, target_pane);
+            host.emit_metrics_event(AppEvent::MetricsEnabledChanged { enabled });
+            true
         }
     }
 }

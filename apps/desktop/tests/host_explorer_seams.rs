@@ -59,16 +59,10 @@ impl russh::server::Handler for E2ePoolServer {
 
     async fn channel_open_session(
         &mut self,
-        channel: Channel<Msg>,
+        _channel: Channel<Msg>,
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
-        let tag = self
-            .metrics
-            .channel_open_count
-            .fetch_add(1, Ordering::SeqCst)
-            + 1;
-        self.tags.lock().await.insert(channel.id(), tag);
         reply.accept().await;
         Ok(())
     }
@@ -93,8 +87,13 @@ impl russh::server::Handler for E2ePoolServer {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        let tag = self
+            .metrics
+            .channel_open_count
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
+        self.tags.lock().await.insert(channel, tag);
         session.channel_success(channel)?;
-        let tag = self.tags.lock().await.get(&channel).copied().unwrap_or(0);
         session.data(channel, format!("CMDK-POOLED-CH{tag}\r\n").into_bytes())?;
         Ok(())
     }
