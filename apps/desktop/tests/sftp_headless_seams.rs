@@ -1,0 +1,537 @@
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant, UNIX_EPOCH};
+
+use app_kernel::{
+    AppCommand, Environment, HostId, SftpEntry, SftpEntryKind, SftpTransferDirection,
+    SftpTransferId, SftpTransferItem, SftpTransferStatus,
+};
+use feature_sftp_browser::{
+    SFTP_FILE_TABLE_KEY, SFTP_FOLLOW_CWD_BTN_KEY, SFTP_PANEL_KEY, SFTP_TRANSFER_QUEUE_KEY,
+};
+use rune::{Env, Runtime};
+use russh::keys::{Algorithm, PrivateKey};
+use russh::server::{Auth, ChannelOpenHandle, Msg, Server as _, Session};
+use russh::{Channel, ChannelId, Pty};
+use russh_sftp::protocol::{
+    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, SftpHandle, Status, StatusCode,
+    Version,
+};
+use ssh_core::{SshAuthMethod, SshConnectConfig};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::sync::Mutex;
+use vard_desktop::tick::TickInput;
+use vard_desktop::{DesktopApp, SFTP_TOGGLE_BUTTON_KEY, SshLaunchConfig, on_key, view};
+
+fn assert_within_window(rt: &Runtime<DesktopApp>, key: &str, win_w: f32, win_h: f32) -> [f32; 4] {
+    let rect = rt
+        .presented(key)
+        .unwrap_or_else(|| panic!("expected element `{key}` in presented tree"))
+        .0;
+    let [x, y, w, h] = rect;
+    assert!(
+        x >= -0.5 && y >= -0.5 && x + w <= win_w + 0.5 && y + h <= win_h + 0.5,
+        "element `{key}` overflowed window bounds: rect={rect:?}, window=({win_w}, {win_h})"
+    );
+    assert!(
+        w > 0.0 && h > 0.0,
+        "element `{key}` had non-positive size: rect={rect:?}"
+    );
+    rect
+}
+
+fn click_key(rt: &mut Runtime<DesktopApp>, key: &str, t: &mut f64) {
+    let (x, y) = rt
+        .find(key)
+        .unwrap_or_else(|| panic!("expected clickable element `{key}`"));
+    rt.pointer_move(x, y);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    *t += 1.0 / 60.0;
+    rt.frame(*t);
+}
+
+#[test]
+fn headless_virtualized_sftp_browser_renders_large_directory_and_transfers_within_bounds() {
+    let win_w = 1120.0;
+    let win_h = 680.0;
+    let mut rt = Runtime::new(
+        DesktopApp::new_loopback(),
+        view,
+        (win_w, win_h),
+        Env::new(true, 1.0),
+    );
+    rt.on_key = Some(on_key);
+    let mut t = 0.0;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+
+    assert_within_window(&rt, SFTP_TOGGLE_BUTTON_KEY, win_w, win_h);
+    assert!(!rt.state.app_state.sftp.panel_open());
+
+    // Populate a large 5,000-entry directory to verify virtualized `TableState` renders cleanly.
+    let mut large_entries = Vec::with_capacity(5_000);
+    for i in 0..5_000usize {
+        let is_dir = i < 20;
+        let name = if is_dir {
+            format!("service-dir-{i:03}")
+        } else {
+            format!("artifact-{i:05}.log")
+        };
+        large_entries.push(SftpEntry {
+            path: format!("/workspace/{name}"),
+            name,
+            kind: if is_dir {
+                SftpEntryKind::Directory
+            } else {
+                SftpEntryKind::File
+            },
+            size: if is_dir { 4096 } else { (i as u64 + 1) * 1024 },
+            modified_epoch_secs: Some(1_700_000_000 + i as u64),
+            permissions: Some(if is_dir { 0o755 } else { 0o644 }),
+        });
+    }
+    rt.state.app_state.sftp.set_entries_for_test(large_entries);
+    rt.state
+        .app_state
+        .sftp
+        .upsert_transfer_for_test(SftpTransferItem {
+            id: SftpTransferId(1),
+            host_id: HostId(1),
+            direction: SftpTransferDirection::Upload,
+            local_path: PathBuf::from("/local/release.bin"),
+            remote_path: "/workspace/release.bin".to_owned(),
+            bytes_transferred: 256 * 1024,
+            total_bytes: Some(512 * 1024),
+            resumed_from_offset: 64 * 1024,
+            status: SftpTransferStatus::Running,
+        });
+
+    // Click SFTP toggle button -> opens inspector containing virtualized table & transfer queue.
+    click_key(&mut rt, SFTP_TOGGLE_BUTTON_KEY, &mut t);
+    rt.settle_all();
+    t += 1.0 / 60.0;
+    rt.frame(t);
+
+    assert!(rt.state.app_state.sftp.panel_open());
+    assert_within_window(&rt, SFTP_PANEL_KEY, win_w, win_h);
+    assert_within_window(&rt, SFTP_FILE_TABLE_KEY, win_w, win_h);
+    assert_within_window(&rt, SFTP_FOLLOW_CWD_BTN_KEY, win_w, win_h);
+    assert_within_window(&rt, SFTP_TRANSFER_QUEUE_KEY, win_w, win_h);
+
+    // Click Follow-CWD toggle button -> flips follow_cwd from true -> false.
+    assert!(rt.state.app_state.sftp.follow_cwd());
+    click_key(&mut rt, SFTP_FOLLOW_CWD_BTN_KEY, &mut t);
+    assert!(!rt.state.app_state.sftp.follow_cwd());
+}
+
+// ---- End-to-end DesktopHost SSH + multiplexed SFTP integration smoke ----
+
+struct MiniFsSftp {
+    root: PathBuf,
+    next_id: AtomicU64,
+    open_dirs: HashMap<SftpHandle, Option<Vec<File>>>,
+    open_files: HashMap<SftpHandle, fs::File>,
+}
+
+impl MiniFsSftp {
+    fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            next_id: AtomicU64::new(1),
+            open_dirs: HashMap::new(),
+            open_files: HashMap::new(),
+        }
+    }
+
+    fn resolve(&self, path: &str) -> (PathBuf, String) {
+        let mut rel = Vec::new();
+        for seg in path.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    rel.pop();
+                }
+                other => rel.push(other),
+            }
+        }
+        let mut p = self.root.clone();
+        for seg in &rel {
+            p.push(seg);
+        }
+        let canon = if rel.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{}", rel.join("/"))
+        };
+        (p, canon)
+    }
+
+    fn attrs(meta: &fs::Metadata) -> FileAttributes {
+        let mut a = FileAttributes::empty();
+        a.size = Some(meta.len());
+        if meta.is_dir() {
+            a.set_dir(true);
+            a.permissions = Some(a.permissions.unwrap_or(0) | 0o755);
+        } else {
+            a.set_regular(true);
+            a.permissions = Some(a.permissions.unwrap_or(0) | 0o644);
+        }
+        if let Ok(m) = meta.modified()
+            && let Ok(d) = m.duration_since(UNIX_EPOCH)
+        {
+            a.mtime = Some(d.as_secs().min(u32::MAX as u64) as u32);
+        }
+        a
+    }
+}
+
+impl russh_sftp::server::Handler for MiniFsSftp {
+    type Error = StatusCode;
+
+    fn unimplemented(&self) -> Self::Error {
+        StatusCode::OpUnsupported
+    }
+
+    async fn init(
+        &mut self,
+        _version: u32,
+        _extensions: HashMap<String, String>,
+    ) -> Result<Version, Self::Error> {
+        Ok(Version::new())
+    }
+
+    async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
+        let (_, canon) = self.resolve(&path);
+        Ok(Name {
+            id,
+            files: vec![File::dummy(canon)],
+        })
+    }
+
+    async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+        let (p, _) = self.resolve(&path);
+        let meta = fs::metadata(&p).map_err(|_| StatusCode::NoSuchFile)?;
+        Ok(Attrs {
+            id,
+            attrs: Self::attrs(&meta),
+        })
+    }
+
+    async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
+        let (p, _) = self.resolve(&path);
+        let mut files = Vec::new();
+        for entry in fs::read_dir(&p).map_err(|_| StatusCode::NoSuchFile)? {
+            let entry = entry.map_err(|_| StatusCode::Failure)?;
+            let meta = entry.metadata().map_err(|_| StatusCode::Failure)?;
+            files.push(File::new(
+                entry.file_name().to_string_lossy().into_owned(),
+                Self::attrs(&meta),
+            ));
+        }
+        let handle = SftpHandle::from(format!(
+            "d-{}",
+            self.next_id.fetch_add(1, Ordering::Relaxed)
+        ));
+        self.open_dirs.insert(handle.clone(), Some(files));
+        Ok(Handle { id, handle })
+    }
+
+    async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
+        let slot = self.open_dirs.get_mut(&handle).ok_or(StatusCode::Failure)?;
+        match slot.take() {
+            Some(files) if !files.is_empty() => Ok(Name { id, files }),
+            _ => Err(StatusCode::Eof),
+        }
+    }
+
+    async fn open(
+        &mut self,
+        id: u32,
+        filename: String,
+        pflags: OpenFlags,
+        _attrs: FileAttributes,
+    ) -> Result<Handle, Self::Error> {
+        let (p, _) = self.resolve(&filename);
+        let opts: fs::OpenOptions = pflags.into();
+        let file = opts.open(&p).map_err(|_| StatusCode::Failure)?;
+        let handle = SftpHandle::from(format!(
+            "f-{}",
+            self.next_id.fetch_add(1, Ordering::Relaxed)
+        ));
+        self.open_files.insert(handle.clone(), file);
+        Ok(Handle { id, handle })
+    }
+
+    async fn read(
+        &mut self,
+        id: u32,
+        handle: SftpHandle,
+        offset: u64,
+        len: u32,
+    ) -> Result<Data, Self::Error> {
+        let f = self
+            .open_files
+            .get_mut(&handle)
+            .ok_or(StatusCode::Failure)?;
+        f.seek(SeekFrom::Start(offset))
+            .map_err(|_| StatusCode::Failure)?;
+        let mut buf = vec![0u8; (len as usize).min(65536)];
+        let n = f.read(&mut buf).map_err(|_| StatusCode::Failure)?;
+        if n == 0 {
+            return Err(StatusCode::Eof);
+        }
+        buf.truncate(n);
+        Ok(Data { id, data: buf })
+    }
+
+    async fn write(
+        &mut self,
+        id: u32,
+        handle: SftpHandle,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Result<Status, Self::Error> {
+        let f = self
+            .open_files
+            .get_mut(&handle)
+            .ok_or(StatusCode::Failure)?;
+        f.seek(SeekFrom::Start(offset))
+            .map_err(|_| StatusCode::Failure)?;
+        f.write_all(&data).map_err(|_| StatusCode::Failure)?;
+        Ok(Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: "Ok".to_owned(),
+            language_tag: "en-US".to_owned(),
+        })
+    }
+
+    async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
+        self.open_dirs.remove(&handle);
+        self.open_files.remove(&handle);
+        Ok(Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: "Ok".to_owned(),
+            language_tag: "en-US".to_owned(),
+        })
+    }
+}
+
+#[derive(Clone)]
+struct DesktopSftpServer {
+    root: PathBuf,
+    auth_count: Arc<AtomicUsize>,
+    sftp_count: Arc<AtomicUsize>,
+    channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
+}
+
+impl russh::server::Server for DesktopSftpServer {
+    type Handler = Self;
+
+    fn new_client(&mut self, _peer: Option<SocketAddr>) -> Self {
+        Self {
+            root: self.root.clone(),
+            auth_count: Arc::clone(&self.auth_count),
+            sftp_count: Arc::clone(&self.sftp_count),
+            channels: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+}
+
+impl russh::server::Handler for DesktopSftpServer {
+    type Error = russh::Error;
+
+    async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        self.auth_count.fetch_add(1, Ordering::SeqCst);
+        if user == "ops" && password == "secret" {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::reject())
+        }
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.channels.lock().await.insert(channel.id(), channel);
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn pty_request(
+        &mut self,
+        channel: ChannelId,
+        _term: &str,
+        _col_width: u32,
+        _row_height: u32,
+        _pix_width: u32,
+        _pix_height: u32,
+        _modes: &[(Pty, u32)],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        Ok(())
+    }
+
+    async fn shell_request(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        // Emit OSC 7 CWD right from the remote shell so SFTP auto-follows to /app!
+        session.data(
+            channel,
+            b"\x1b]7;file://prod/app\x07Welcome to prod\r\n".to_vec(),
+        )?;
+        Ok(())
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        channel_id: ChannelId,
+        name: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if name == "sftp"
+            && let Some(ch) = self.channels.lock().await.remove(&channel_id)
+        {
+            self.sftp_count.fetch_add(1, Ordering::SeqCst);
+            session.channel_success(channel_id)?;
+            russh_sftp::server::run(ch.into_stream(), MiniFsSftp::new(self.root.clone())).await;
+            return Ok(());
+        }
+        session.channel_failure(channel_id)?;
+        Ok(())
+    }
+}
+
+fn start_desktop_sftp_server(
+    rt: &tokio::runtime::Runtime,
+    root: &Path,
+) -> (
+    SocketAddr,
+    Arc<AtomicUsize>,
+    Arc<AtomicUsize>,
+    tokio::task::JoinHandle<()>,
+) {
+    let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("host key");
+    let auth_count = Arc::new(AtomicUsize::new(0));
+    let sftp_count = Arc::new(AtomicUsize::new(0));
+    let (addr, task) = rt.block_on(async {
+        let mut srv = DesktopSftpServer {
+            root: root.to_path_buf(),
+            auth_count: Arc::clone(&auth_count),
+            sftp_count: Arc::clone(&sftp_count),
+            channels: Arc::new(Mutex::new(HashMap::new())),
+        };
+        let config = Arc::new(russh::server::Config {
+            keys: vec![host_key],
+            auth_rejection_time: Duration::from_millis(10),
+            auth_rejection_time_initial: Some(Duration::from_millis(0)),
+            inactivity_timeout: Some(Duration::from_secs(30)),
+            ..Default::default()
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let task = tokio::spawn(async move {
+            let _ = srv.run_on_socket(config, &listener).await;
+        });
+        (addr, task)
+    });
+    (addr, auth_count, sftp_count, task)
+}
+
+#[test]
+fn desktop_ssh_pane_osc7_auto_follows_and_opens_multiplexed_sftp_with_single_auth() {
+    let remote_root = TempDir::new().expect("remote tempdir");
+    fs::create_dir(remote_root.path().join("app")).expect("mkdir app");
+    fs::write(
+        remote_root.path().join("app").join("nginx.conf"),
+        b"worker_processes auto;",
+    )
+    .expect("write nginx.conf");
+
+    let server_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("server rt");
+    let (addr, auth_count, sftp_count, server_task) =
+        start_desktop_sftp_server(&server_rt, remote_root.path());
+
+    let kh_dir = TempDir::new().expect("kh tempdir");
+    let mut connect = SshConnectConfig::new(
+        HostId(505),
+        addr.ip().to_string(),
+        addr.port(),
+        "ops",
+        SshAuthMethod::Password("secret".to_owned()),
+    );
+    connect.known_hosts_path = Some(kh_dir.path().join("known_hosts"));
+
+    let launch = SshLaunchConfig {
+        host_label: "prod-web".to_owned(),
+        environment: Environment::Prod,
+        connect,
+    };
+
+    let mut app = DesktopApp::new_ssh(launch);
+    app.app_state
+        .push_input(TickInput::Command(AppCommand::SftpTogglePanel));
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut t = 0.0;
+    let mut accepted_tofu = false;
+    let mut loaded_nginx = false;
+
+    while Instant::now() < deadline {
+        t += 1.0 / 60.0;
+        app.step_tick_for_test(t);
+        if !accepted_tofu && app.app_state.auth_dialog.is_open() {
+            app.app_state.push_input(TickInput::AuthDialog(
+                vard_desktop::auth_dialog::AuthDialogAction::AcceptTofu,
+            ));
+            accepted_tofu = true;
+        }
+        if app.app_state.sftp.current_path() == "/app"
+            && app
+                .app_state
+                .sftp
+                .entries()
+                .iter()
+                .any(|e| e.name == "nginx.conf")
+        {
+            loaded_nginx = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    assert!(
+        loaded_nginx,
+        "expected OSC 7 auto-follow to /app and multiplexed SFTP to list nginx.conf; path={}, entries={:?}, err={:?}",
+        app.app_state.sftp.current_path(),
+        app.app_state.sftp.entries(),
+        app.app_state.sftp.last_error()
+    );
+    assert_eq!(
+        auth_count.load(Ordering::SeqCst),
+        1,
+        "PTY + SFTP on DesktopHost must share one Transport Session with strictly 1 auth"
+    );
+    assert_eq!(sftp_count.load(Ordering::SeqCst), 1);
+
+    server_task.abort();
+}

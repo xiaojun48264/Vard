@@ -9,6 +9,7 @@
 pub mod auth_dialog;
 pub mod host;
 pub mod session_bridge;
+pub mod sftp_runtime;
 pub mod ssh_launch;
 pub mod tick;
 pub mod vault_runtime;
@@ -46,6 +47,7 @@ pub const WORKSPACE_BAR_KEY: &str = "vard-workspace-bar";
 pub const NEW_TAB_BUTTON_KEY: &str = "vard-new-tab-btn";
 pub const SPLIT_H_BUTTON_KEY: &str = "vard-split-h-btn";
 pub const SPLIT_V_BUTTON_KEY: &str = "vard-split-v-btn";
+pub const SFTP_TOGGLE_BUTTON_KEY: &str = "vard-sftp-toggle-btn";
 
 static TAB_CLOSE_ICON: Icon = Icon {
     name: "vard-tab-close",
@@ -222,7 +224,11 @@ impl DesktopApp {
                 | AppEvent::VaultKeyringUnavailable { .. }
                 | AppEvent::VaultPersisted
                 | AppEvent::VardSshConfigPersisted { .. }
-                | AppEvent::PersistFailed { .. } => {}
+                | AppEvent::PersistFailed { .. }
+                | AppEvent::SftpTargetChanged { .. }
+                | AppEvent::SftpDirectoryLoaded { .. }
+                | AppEvent::SftpTransferProgressed { .. }
+                | AppEvent::SftpError { .. } => {}
             }
         }
     }
@@ -415,11 +421,40 @@ fn build_workspace_tab_bar(
                 .color(tokens.terminal_fg),
         );
 
+    let sftp_open = app.app_state.sftp.panel_open();
+    let sftp_toggle_btn = el()
+        .key(SFTP_TOGGLE_BUTTON_KEY)
+        .role("button")
+        .label("Toggle SFTP Browser")
+        .px(7.0)
+        .py(4.0)
+        .radius(5.0)
+        .fill(if sftp_open {
+            tokens.badge_bg
+        } else {
+            tokens.header_bg
+        })
+        .border(1.0, tokens.accent_border.alpha(0.45))
+        .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+            tx.instant();
+            app.dispatch_input(TickInput::Command(AppCommand::SftpTogglePanel), tx);
+        })
+        .child(
+            text("SFTP")
+                .font(TextStyle::new(11.0, 600.0).mono())
+                .color(if sftp_open {
+                    tokens.badge_fg
+                } else {
+                    tokens.terminal_fg
+                }),
+        );
+
     let mut actions = row()
         .gap(6.0)
         .items_center()
         .child(split_h_btn)
-        .child(split_v_btn);
+        .child(split_v_btn)
+        .child(sftp_toggle_btn);
 
     for detached in &layout.detached_windows {
         for tab in &detached.tabs {
@@ -636,7 +671,22 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         None => el().key("empty-workspace").w_full().h_full(),
     };
 
+    let sftp_panel = feature_sftp_browser::build_sftp_panel(
+        app,
+        tokens,
+        |app: &DesktopApp| &app.app_state.sftp,
+        |app: &mut DesktopApp| &mut app.app_state.sftp,
+        |app: &mut DesktopApp, cmd: AppCommand, tx: &mut Tx| {
+            app.dispatch_input(TickInput::Command(cmd), tx);
+        },
+    );
+
     let shell_main = SplitView::new(active_content)
+        .inspector(
+            &app.app_state.sftp_inspector,
+            |app: &mut DesktopApp| &mut app.app_state.sftp_inspector,
+            sftp_panel,
+        )
         .titlebar(false)
         .flat_main(true)
         .no_background()

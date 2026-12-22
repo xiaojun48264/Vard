@@ -1,0 +1,480 @@
+//! Non-blocking desktop SFTP runtime bridging `sftp-core` on Tokio to the Rune GPU UI thread.
+//!
+//! Architecture invariants:
+//! - Red Line #4: zero sync I/O, zero `block_on`, and zero `blocking_send` on the Rune UI thread;
+//!   all SFTP subsystem opens, directory listings, mutations, and resumable transfers run on the
+//!   background Tokio runtime and publish `SftpEvent`s over a bounded channel drained via
+//!   `try_recv` during Phase 1 (`Ingest`).
+//! - Multiplexing: reuses `ssh_core::SessionPool` to open SFTP **Channels** over the already
+//!   authenticated **Transport Session** (zero repeat authentication).
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use app_kernel::{
+    AppCommand, HostId, SftpEvent, join_remote_path, normalize_remote_path, parent_remote_path,
+};
+use parking_lot::Mutex;
+use rune::Waker;
+use sftp_core::{
+    DEFAULT_MAX_CONCURRENT_TRANSFERS, SftpClient, SftpError, SftpTransferManager, TransferOptions,
+};
+use ssh_core::{SessionPool, SshConnectConfig};
+use tokio::sync::mpsc;
+
+const SFTP_EVENT_QUEUE_CAPACITY: usize = 256;
+
+/// Manages per-**Host** multiplexed `SftpClient`s and a bounded-concurrency `SftpTransferManager`
+/// off the Rune UI thread.
+pub struct DesktopSftpRuntime {
+    rx_events: mpsc::Receiver<SftpEvent>,
+    tx_events: mpsc::Sender<SftpEvent>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+    transfer_manager: SftpTransferManager,
+    tokio_handle: Option<tokio::runtime::Handle>,
+    pool: Option<SessionPool>,
+    host_configs: Arc<Mutex<HashMap<HostId, SshConnectConfig>>>,
+    clients: Arc<tokio::sync::Mutex<HashMap<HostId, SftpClient>>>,
+}
+
+impl DesktopSftpRuntime {
+    /// Creates an inactive SFTP runtime for loopback/offline hosts (no Tokio threads spawned).
+    pub fn new_disconnected(waker_slot: Arc<Mutex<Option<Waker>>>) -> Self {
+        let (tx_events, rx_events) = mpsc::channel(SFTP_EVENT_QUEUE_CAPACITY);
+        let wake = make_wake(waker_slot);
+        let transfer_manager = SftpTransferManager::with_event_sender(
+            DEFAULT_MAX_CONCURRENT_TRANSFERS,
+            tx_events.clone(),
+            Arc::clone(&wake),
+        );
+        Self {
+            rx_events,
+            tx_events,
+            wake,
+            transfer_manager,
+            tokio_handle: None,
+            pool: None,
+            host_configs: Arc::new(Mutex::new(HashMap::new())),
+            clients: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Creates a live SFTP runtime backed by `pool` on `rt` so SFTP **Channels** reuse active
+    /// **Transport Sessions** with zero repeat authentication.
+    pub fn new_with_pool(
+        rt: tokio::runtime::Handle,
+        pool: SessionPool,
+        waker_slot: Arc<Mutex<Option<Waker>>>,
+    ) -> Self {
+        let (tx_events, rx_events) = mpsc::channel(SFTP_EVENT_QUEUE_CAPACITY);
+        let wake = make_wake(waker_slot);
+        let transfer_manager = SftpTransferManager::with_event_sender(
+            DEFAULT_MAX_CONCURRENT_TRANSFERS,
+            tx_events.clone(),
+            Arc::clone(&wake),
+        );
+        Self {
+            rx_events,
+            tx_events,
+            wake,
+            transfer_manager,
+            tokio_handle: Some(rt),
+            pool: Some(pool),
+            host_configs: Arc::new(Mutex::new(HashMap::new())),
+            clients: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Registers an `SshConnectConfig` so SFTP commands for `config.host_id` can acquire or reuse
+    /// the pooled **Transport Session** on demand.
+    pub fn register_host_config(&self, config: SshConnectConfig) {
+        self.host_configs.lock().insert(config.host_id, config);
+    }
+
+    /// Non-blocking drain of all queued `SftpEvent`s for Phase 1 (`Ingest`).
+    pub fn drain_events(&mut self) -> Vec<SftpEvent> {
+        let mut out = Vec::new();
+        while let Ok(ev) = self.rx_events.try_recv() {
+            out.push(ev);
+        }
+        out
+    }
+
+    /// Non-blocking dispatch of SFTP `AppCommand`s onto the Tokio runtime during Phase 3 (`React`).
+    pub fn handle_command(&mut self, cmd: AppCommand) -> bool {
+        match cmd {
+            AppCommand::SftpNavigate { host_id, path }
+            | AppCommand::SftpRefresh { host_id, path } => self.spawn_list_dir(host_id, path),
+            AppCommand::SftpCreateDir {
+                host_id,
+                parent_path,
+                name,
+            } => self.spawn_create_dir(host_id, parent_path, name),
+            AppCommand::SftpRename {
+                host_id,
+                old_path,
+                new_path,
+            } => self.spawn_rename(host_id, old_path, new_path),
+            AppCommand::SftpDelete {
+                host_id,
+                path,
+                is_dir,
+            } => self.spawn_delete(host_id, path, is_dir),
+            AppCommand::SftpUploadFiles {
+                host_id,
+                local_paths,
+                remote_dir,
+            } => self.spawn_uploads(host_id, local_paths, remote_dir),
+            AppCommand::SftpDownloadFile {
+                host_id,
+                remote_path,
+                local_path,
+            } => self.spawn_download(host_id, remote_path, local_path),
+            AppCommand::SftpResumeTransfer { transfer_id } => {
+                let Some(item) = self
+                    .transfer_manager
+                    .incomplete_transfers()
+                    .into_iter()
+                    .find(|t| t.id == transfer_id)
+                else {
+                    return false;
+                };
+                self.spawn_resume(item.host_id, transfer_id)
+            }
+            AppCommand::SftpCancelTransfer { transfer_id } => {
+                self.transfer_manager.cancel_transfer(transfer_id)
+            }
+            _ => false,
+        }
+    }
+
+    fn host_dispatch_context(
+        &self,
+        host_id: HostId,
+    ) -> Option<(tokio::runtime::Handle, SessionPool, SshConnectConfig)> {
+        let rt = self.tokio_handle.clone()?;
+        let pool = self.pool.clone()?;
+        let cfg = self.host_configs.lock().get(&host_id)?.clone();
+        Some((rt, pool, cfg))
+    }
+
+    fn spawn_list_dir(&self, host_id: HostId, path: String) -> bool {
+        let Some((rt, pool, cfg)) = self.host_dispatch_context(host_id) else {
+            return false;
+        };
+        let clients = Arc::clone(&self.clients);
+        let tx = self.tx_events.clone();
+        let wake = Arc::clone(&self.wake);
+        rt.spawn(async move {
+            let normalized = normalize_remote_path(&path);
+            let result = async {
+                let client = get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await?;
+                let entries = client.list_dir(&normalized).await?;
+                Ok::<_, SftpError>(entries)
+            }
+            .await;
+
+            match result {
+                Ok(entries) => {
+                    emit_async(
+                        &tx,
+                        &wake,
+                        SftpEvent::DirectoryListed {
+                            host_id,
+                            path: normalized,
+                            entries,
+                        },
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    emit_async(
+                        &tx,
+                        &wake,
+                        SftpEvent::Error {
+                            host_id,
+                            message: err.to_string(),
+                        },
+                    )
+                    .await;
+                }
+            }
+        });
+        true
+    }
+
+    fn spawn_create_dir(&self, host_id: HostId, parent_path: String, name: String) -> bool {
+        let Some((rt, pool, cfg)) = self.host_dispatch_context(host_id) else {
+            return false;
+        };
+        let clients = Arc::clone(&self.clients);
+        let tx = self.tx_events.clone();
+        let wake = Arc::clone(&self.wake);
+        rt.spawn(async move {
+            let target = join_remote_path(&parent_path, &name);
+            let res = async {
+                let client = get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await?;
+                client.create_dir(&target).await
+            }
+            .await;
+            emit_mutation_result(
+                &tx,
+                &wake,
+                host_id,
+                normalize_remote_path(&parent_path),
+                res,
+            )
+            .await;
+        });
+        true
+    }
+
+    fn spawn_rename(&self, host_id: HostId, old_path: String, new_path: String) -> bool {
+        let Some((rt, pool, cfg)) = self.host_dispatch_context(host_id) else {
+            return false;
+        };
+        let clients = Arc::clone(&self.clients);
+        let tx = self.tx_events.clone();
+        let wake = Arc::clone(&self.wake);
+        rt.spawn(async move {
+            let refresh_path = parent_remote_path(&new_path);
+            let res = async {
+                let client = get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await?;
+                client.rename(&old_path, &new_path).await
+            }
+            .await;
+            emit_mutation_result(&tx, &wake, host_id, refresh_path, res).await;
+        });
+        true
+    }
+
+    fn spawn_delete(&self, host_id: HostId, path: String, is_dir: bool) -> bool {
+        let Some((rt, pool, cfg)) = self.host_dispatch_context(host_id) else {
+            return false;
+        };
+        let clients = Arc::clone(&self.clients);
+        let tx = self.tx_events.clone();
+        let wake = Arc::clone(&self.wake);
+        rt.spawn(async move {
+            let refresh_path = parent_remote_path(&path);
+            let res = async {
+                let client = get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await?;
+                client.remove(&path, is_dir).await
+            }
+            .await;
+            emit_mutation_result(&tx, &wake, host_id, refresh_path, res).await;
+        });
+        true
+    }
+
+    fn spawn_uploads(
+        &self,
+        host_id: HostId,
+        local_paths: Vec<PathBuf>,
+        remote_dir: String,
+    ) -> bool {
+        let Some((rt, pool, cfg)) = self.host_dispatch_context(host_id) else {
+            return false;
+        };
+        let clients = Arc::clone(&self.clients);
+        let tx = self.tx_events.clone();
+        let wake = Arc::clone(&self.wake);
+        let manager = self.transfer_manager.clone();
+        let rt_inner = rt.clone();
+        rt.spawn(async move {
+            match get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await {
+                Ok(client) => {
+                    for local_path in local_paths {
+                        let Some(file_name) = local_path.file_name().map(|n| n.to_string_lossy())
+                        else {
+                            continue;
+                        };
+                        let remote_path = join_remote_path(&remote_dir, &file_name);
+                        manager.enqueue_upload(
+                            &rt_inner,
+                            client.clone(),
+                            local_path,
+                            remote_path,
+                            TransferOptions::default(),
+                        );
+                    }
+                }
+                Err(err) => {
+                    emit_async(
+                        &tx,
+                        &wake,
+                        SftpEvent::Error {
+                            host_id,
+                            message: err.to_string(),
+                        },
+                    )
+                    .await;
+                }
+            }
+        });
+        true
+    }
+
+    fn spawn_download(&self, host_id: HostId, remote_path: String, local_path: PathBuf) -> bool {
+        let Some((rt, pool, cfg)) = self.host_dispatch_context(host_id) else {
+            return false;
+        };
+        let clients = Arc::clone(&self.clients);
+        let tx = self.tx_events.clone();
+        let wake = Arc::clone(&self.wake);
+        let manager = self.transfer_manager.clone();
+        let rt_inner = rt.clone();
+        rt.spawn(async move {
+            match get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await {
+                Ok(client) => {
+                    manager.enqueue_download(
+                        &rt_inner,
+                        client,
+                        remote_path,
+                        local_path,
+                        TransferOptions::default(),
+                    );
+                }
+                Err(err) => {
+                    emit_async(
+                        &tx,
+                        &wake,
+                        SftpEvent::Error {
+                            host_id,
+                            message: err.to_string(),
+                        },
+                    )
+                    .await;
+                }
+            }
+        });
+        true
+    }
+
+    fn spawn_resume(&self, host_id: HostId, transfer_id: app_kernel::SftpTransferId) -> bool {
+        let Some((rt, pool, cfg)) = self.host_dispatch_context(host_id) else {
+            return false;
+        };
+        let clients = Arc::clone(&self.clients);
+        let tx = self.tx_events.clone();
+        let wake = Arc::clone(&self.wake);
+        let manager = self.transfer_manager.clone();
+        let rt_inner = rt.clone();
+        rt.spawn(async move {
+            match get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await {
+                Ok(client) => {
+                    if let Err(err) = manager.resume_transfer(&rt_inner, transfer_id, client) {
+                        emit_async(
+                            &tx,
+                            &wake,
+                            SftpEvent::Error {
+                                host_id,
+                                message: err.to_string(),
+                            },
+                        )
+                        .await;
+                    }
+                }
+                Err(err) => {
+                    emit_async(
+                        &tx,
+                        &wake,
+                        SftpEvent::Error {
+                            host_id,
+                            message: err.to_string(),
+                        },
+                    )
+                    .await;
+                }
+            }
+        });
+        true
+    }
+}
+
+async fn get_or_open_client(
+    clients: &Arc<tokio::sync::Mutex<HashMap<HostId, SftpClient>>>,
+    pool: &SessionPool,
+    cfg: &SshConnectConfig,
+    tx: &mpsc::Sender<SftpEvent>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+) -> Result<SftpClient, SftpError> {
+    let mut guard = clients.lock().await;
+    if let Some(existing) = guard.get(&cfg.host_id)
+        && !existing.is_transport_closed()
+    {
+        return Ok(existing.clone());
+    }
+
+    let transport = pool.acquire_session(cfg).await?;
+    let client = SftpClient::open_from_transport(&transport).await?;
+    let initial_path = client
+        .canonicalize(".")
+        .await
+        .unwrap_or_else(|_| "/".to_owned());
+    guard.insert(cfg.host_id, client.clone());
+    drop(guard);
+
+    emit_async(
+        tx,
+        wake,
+        SftpEvent::Connected {
+            host_id: cfg.host_id,
+            initial_path,
+        },
+    )
+    .await;
+
+    Ok(client)
+}
+
+async fn emit_mutation_result(
+    tx: &mpsc::Sender<SftpEvent>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+    host_id: HostId,
+    refresh_path: String,
+    res: Result<(), SftpError>,
+) {
+    match res {
+        Ok(()) => {
+            emit_async(
+                tx,
+                wake,
+                SftpEvent::MutationCompleted {
+                    host_id,
+                    refresh_path,
+                },
+            )
+            .await;
+        }
+        Err(err) => {
+            emit_async(
+                tx,
+                wake,
+                SftpEvent::Error {
+                    host_id,
+                    message: err.to_string(),
+                },
+            )
+            .await;
+        }
+    }
+}
+
+async fn emit_async(
+    tx: &mpsc::Sender<SftpEvent>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+    event: SftpEvent,
+) {
+    let _ = tx.send(event).await;
+    wake();
+}
+
+fn make_wake(waker_slot: Arc<Mutex<Option<Waker>>>) -> Arc<dyn Fn() + Send + Sync> {
+    Arc::new(move || {
+        if let Some(waker) = waker_slot.lock().as_ref() {
+            waker();
+        }
+    })
+}

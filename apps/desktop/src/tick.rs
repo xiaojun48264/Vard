@@ -6,13 +6,15 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use app_kernel::{
-    AppCommand, AppEvent, Environment, PaneId, PersistTarget, PtySendResult, RedactedString, TabId,
-    TerminalHost, VaultHost, VaultLockState, VaultStatusProjection, VaultUnlockMode, WorkspaceHost,
-    WorkspaceLayout, WorkspaceVisibilityDiff,
+    AppCommand, AppEvent, Environment, PaneId, PersistTarget, PtySendResult, RedactedString,
+    SftpHost, SftpTargetContext, TabId, TerminalHost, VaultHost, VaultLockState,
+    VaultStatusProjection, VaultUnlockMode, WorkspaceHost, WorkspaceLayout,
+    WorkspaceVisibilityDiff,
 };
 use app_kit::EnvironmentTokens;
+use feature_sftp_browser::SftpBrowserState;
 use feature_terminal_surface::{HoverLinkAction, TerminalSurfaceState};
-use rune_kit::shell::TabDragState;
+use rune_kit::shell::{PaneState, TabDragState};
 use ssh_core::{AuthChallenge, SshEvent, TransportSessionState};
 use vt_core::{GridPos, MouseButton, PtyOutbound, TerminalKey, TerminalModifiers, VtControl};
 
@@ -168,7 +170,7 @@ pub enum TickInput {
 ///
 /// Keeping `send_vt_control` and `try_send_pty` here (rather than on Tier-2 `TerminalHost`)
 /// guarantees features route all side-effecting PTY/VT traffic through `AppCommand`.
-pub trait TickHost: TerminalHost + WorkspaceHost + VaultHost {
+pub trait TickHost: TerminalHost + WorkspaceHost + VaultHost + SftpHost {
     fn send_vt_control(&mut self, pane_id: PaneId, ctrl: VtControl) -> bool;
     fn try_send_pty(&mut self, pane_id: PaneId, outbound: PtyOutbound) -> PtySendResult;
     fn request_copy_selection(&mut self, pane_id: PaneId, start: GridPos, end: GridPos) -> bool;
@@ -214,6 +216,11 @@ pub trait TickHost: TerminalHost + WorkspaceHost + VaultHost {
     fn handle_vault_command(&mut self, _cmd: AppCommand, _now_secs: f64) -> bool {
         false
     }
+
+    /// Dispatches an SFTP I/O `AppCommand` non-blockingly off the UI thread during `React`.
+    fn handle_sftp_command(&mut self, _cmd: AppCommand) -> bool {
+        false
+    }
 }
 
 /// Root desktop state aggregating `app-kernel` derived state and Tier-2 feature slices across
@@ -221,6 +228,8 @@ pub trait TickHost: TerminalHost + WorkspaceHost + VaultHost {
 #[derive(Debug)]
 pub struct AppState {
     pub terminals: BTreeMap<PaneId, TerminalSurfaceState>,
+    pub sftp: SftpBrowserState,
+    pub sftp_inspector: PaneState,
     pub workspace_layout: WorkspaceLayout,
     pub tab_drag: TabDragState,
     pub active_tokens: EnvironmentTokens,
@@ -261,6 +270,8 @@ impl AppState {
 
         Self {
             terminals,
+            sftp: SftpBrowserState::new(),
+            sftp_inspector: PaneState::new(340.0).range(240.0, 560.0).collapsed(),
             workspace_layout: layout.clone(),
             tab_drag: TabDragState::default(),
             active_tokens: EnvironmentTokens::for_environment(Environment::Dev, true),
@@ -358,6 +369,13 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         changed |= surface.ingest(host);
     }
 
+    // Apply newly ingested OSC 7 CWD transitions immediately into WorkspaceHost metadata so
+    // Phase 2 (`Derive`) observes same-frame directory changes for SFTP auto-follow.
+    changed |= flush_ingested_cwd_updates(host);
+
+    // Non-blocking drain of SFTP directory listings, transfer progress, and error events.
+    changed |= state.sftp.ingest(host);
+
     for (pane_id, text) in host.drain_completed_copies() {
         if !text.is_empty() {
             host.emit_event(AppEvent::ClipboardCopyReady { pane_id, text });
@@ -422,8 +440,9 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         changed = true;
     }
 
-    let focused_environment = host_focused
-        .and_then(|id| host.pane_summary(id))
+    let focused_summary = host_focused.and_then(|id| host.pane_summary(id));
+    let focused_environment = focused_summary
+        .as_ref()
         .map(|s| s.environment)
         .unwrap_or(Environment::Dev);
 
@@ -431,6 +450,19 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         || state.active_tokens.dark != frame.dark
     {
         state.active_tokens = EnvironmentTokens::for_environment(focused_environment, frame.dark);
+        changed = true;
+    }
+
+    let sftp_ctx = focused_summary.map(|s| SftpTargetContext {
+        pane_id: s.pane_id,
+        host_id: s.host_id,
+        host_label: s.host_label,
+        cwd: s.cwd,
+        connected: s.connected,
+    });
+    changed |= state.sftp.derive_focused_pane(sftp_ctx.as_ref(), host);
+    if state.sftp_inspector.is_open() != state.sftp.panel_open() {
+        state.sftp_inspector.set_open(state.sftp.panel_open());
         changed = true;
     }
 
@@ -798,6 +830,38 @@ fn sync_focus_flags(state: &mut AppState, focused: Option<PaneId>) {
     }
 }
 
+fn flush_ingested_cwd_updates(host: &mut dyn TickHost) -> bool {
+    let mut deferred = Vec::new();
+    let mut updated = false;
+    while let Some(cmd) = host.pop_command() {
+        match cmd {
+            AppCommand::UpdatePaneCwd { pane_id, cwd } => {
+                host.update_pane_cwd(pane_id, cwd.clone());
+                host.emit_event(AppEvent::PaneCwdChanged { pane_id, cwd });
+                updated = true;
+            }
+            other => deferred.push(other),
+        }
+    }
+    for cmd in deferred {
+        host.push_command(cmd);
+    }
+    updated
+}
+
+fn sync_sftp_target_from_focused_pane(state: &mut AppState, host: &mut dyn TickHost) -> bool {
+    let sftp_ctx = host.focused_pane().and_then(|id| {
+        host.pane_summary(id).map(|s| SftpTargetContext {
+            pane_id: s.pane_id,
+            host_id: s.host_id,
+            host_label: s.host_label,
+            cwd: s.cwd,
+            connected: s.connected,
+        })
+    });
+    state.sftp.derive_focused_pane(sftp_ctx.as_ref(), host)
+}
+
 fn sync_layout_projection(state: &mut AppState, host: &dyn TickHost) {
     state.workspace_layout = host.workspace_layout();
     state.active_tab_id = state.workspace_layout.active_tab_id;
@@ -977,6 +1041,7 @@ fn route_command(
                 host.mark_layout_dirty();
             }
             sync_focus_flags(state, Some(pane_id));
+            sync_sftp_target_from_focused_pane(state, host);
             true
         }
         AppCommand::CreateTab { title } => {
@@ -990,6 +1055,7 @@ fn route_command(
             apply_visibility_diff(state, host, &out.visibility);
             sync_layout_projection(state, host);
             sync_focus_flags(state, Some(out.pane_id));
+            sync_sftp_target_from_focused_pane(state, host);
             host.mark_layout_dirty();
             host.emit_event(AppEvent::TabCreated {
                 tab_id: out.tab_id,
@@ -1005,6 +1071,7 @@ fn route_command(
             sync_layout_projection(state, host);
             let focused = host.focused_pane();
             sync_focus_flags(state, focused);
+            sync_sftp_target_from_focused_pane(state, host);
             host.mark_layout_dirty();
             if let Some(focused_pane_id) = focused {
                 host.emit_event(AppEvent::TabSwitched {
@@ -1027,6 +1094,7 @@ fn route_command(
             apply_visibility_diff(state, host, &out.visibility);
             sync_layout_projection(state, host);
             sync_focus_flags(state, Some(out.new_focused_pane_id));
+            sync_sftp_target_from_focused_pane(state, host);
             host.mark_layout_dirty();
             host.emit_event(AppEvent::TabClosed { tab_id });
             true
@@ -1057,6 +1125,7 @@ fn route_command(
             apply_visibility_diff(state, host, &out.visibility);
             sync_layout_projection(state, host);
             sync_focus_flags(state, Some(out.new_focused_pane_id));
+            sync_sftp_target_from_focused_pane(state, host);
             host.mark_layout_dirty();
             host.emit_event(AppEvent::TabTornOff {
                 window_id: out.window_id,
@@ -1071,6 +1140,7 @@ fn route_command(
             apply_visibility_diff(state, host, &out.visibility);
             sync_layout_projection(state, host);
             sync_focus_flags(state, Some(out.focused_pane_id));
+            sync_sftp_target_from_focused_pane(state, host);
             host.mark_layout_dirty();
             host.emit_event(AppEvent::TabReattached { window_id, tab_id });
             true
@@ -1086,6 +1156,7 @@ fn route_command(
             );
             sync_layout_projection(state, host);
             sync_focus_flags(state, host.focused_pane());
+            sync_sftp_target_from_focused_pane(state, host);
             host.mark_layout_dirty();
             host.emit_event(AppEvent::PaneSplit {
                 tab_id: out.tab_id,
@@ -1111,6 +1182,7 @@ fn route_command(
             apply_visibility_diff(state, host, &out.visibility);
             sync_layout_projection(state, host);
             sync_focus_flags(state, out.new_focused_pane_id);
+            sync_sftp_target_from_focused_pane(state, host);
             host.mark_layout_dirty();
             host.emit_event(AppEvent::PaneClosed {
                 pane_id,
@@ -1139,6 +1211,7 @@ fn route_command(
             };
             sync_layout_projection(state, host);
             sync_focus_flags(state, Some(next_pane));
+            sync_sftp_target_from_focused_pane(state, host);
             host.mark_layout_dirty();
             true
         }
@@ -1242,6 +1315,26 @@ fn route_command(
             let handled = host.handle_vault_command(cmd, now_secs);
             state.vault_status = host.vault_status();
             handled
+        }
+        AppCommand::SftpTogglePanel => {
+            let changed = state.sftp.react_toggle_panel(host);
+            state.sftp_inspector.set_open(state.sftp.panel_open());
+            changed
+        }
+        AppCommand::SftpSetFollowCwd(enabled) => state.sftp.react_set_follow_cwd(enabled, host),
+        cmd @ (AppCommand::SftpNavigate { .. }
+        | AppCommand::SftpRefresh { .. }
+        | AppCommand::SftpCreateDir { .. }
+        | AppCommand::SftpRename { .. }
+        | AppCommand::SftpDelete { .. }
+        | AppCommand::SftpUploadFiles { .. }
+        | AppCommand::SftpDownloadFile { .. }
+        | AppCommand::SftpResumeTransfer { .. }
+        | AppCommand::SftpCancelTransfer { .. }) => {
+            if let AppCommand::SftpNavigate { host_id, ref path } = cmd {
+                state.sftp.note_navigated_path(host_id, path);
+            }
+            host.handle_sftp_command(cmd)
         }
     }
 }

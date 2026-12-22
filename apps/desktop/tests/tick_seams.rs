@@ -152,6 +152,20 @@ impl VaultHost for FakeHost {
     fn mark_vard_ssh_config_dirty(&mut self) {}
 }
 
+impl app_kernel::SftpHost for FakeHost {
+    fn drain_sftp_events(&mut self) -> Vec<app_kernel::SftpEvent> {
+        Vec::new()
+    }
+
+    fn push_sftp_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+
+    fn emit_sftp_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
+}
+
 impl TickHost for FakeHost {
     fn send_vt_control(&mut self, pane_id: PaneId, ctrl: VtControl) -> bool {
         if pane_id != self.owned_pane_id {

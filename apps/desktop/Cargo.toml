@@ -9,10 +9,12 @@ app-kernel.workspace = true
 app-kit.workspace = true
 bytes.workspace = true
 crossbeam-channel.workspace = true
+feature-sftp-browser.workspace = true
 feature-terminal-surface.workspace = true
 parking_lot.workspace = true
 rune.workspace = true
 rune-kit.workspace = true
+sftp-core.workspace = true
 ssh-core.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
 vault-core.workspace = true
@@ -21,6 +23,7 @@ vt-core.workspace = true
 [dev-dependencies]
 rand = "0.10"
 russh.workspace = true
+russh-sftp.workspace = true
 tempfile = "3"
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "time"] }
 

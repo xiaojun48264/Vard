@@ -1,0 +1,1151 @@
+use std::collections::HashMap;
+use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::net::SocketAddr;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
+
+use app_kernel::{HostId, SftpEntryKind, SftpEvent, SftpTransferId, SftpTransferStatus};
+use russh::keys::{Algorithm, PrivateKey};
+use russh::server::{Auth, ChannelOpenHandle, Msg, Server as _, Session};
+use russh::{Channel, ChannelId, Pty};
+use russh_sftp::protocol::{
+    Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, SftpHandle, Status, StatusCode,
+    Version,
+};
+use sftp_core::{SftpClient, SftpTransferManager, TransferOptions};
+use ssh_core::{AuthChallengeKind, AuthResponse, SessionPool, SshAuthMethod, SshConnectConfig};
+use tempfile::TempDir;
+use tokio::net::TcpListener;
+use tokio::sync::Mutex;
+
+#[derive(Default)]
+struct SftpServerMetrics {
+    new_client_count: AtomicUsize,
+    auth_count: AtomicUsize,
+    channel_open_count: AtomicUsize,
+    sftp_subsystem_count: AtomicUsize,
+}
+
+/// Real local-filesystem SFTP v3 server handler rooted at a temporary directory.
+struct LocalFsSftpHandler {
+    root: PathBuf,
+    next_handle: AtomicU64,
+    open_files: HashMap<SftpHandle, fs::File>,
+    open_dirs: HashMap<SftpHandle, Option<Vec<File>>>,
+    /// Optional fault injection: fail writes once cumulative written bytes exceed this limit.
+    fail_writes_after: Option<Arc<AtomicUsize>>,
+    written_bytes: usize,
+    /// Optional fault injection: fail reads once cumulative read bytes exceed this limit.
+    fail_reads_after: Option<Arc<AtomicUsize>>,
+    read_bytes: usize,
+}
+
+impl LocalFsSftpHandler {
+    fn new(
+        root: PathBuf,
+        fail_writes_after: Option<Arc<AtomicUsize>>,
+        fail_reads_after: Option<Arc<AtomicUsize>>,
+    ) -> Self {
+        Self {
+            root,
+            next_handle: AtomicU64::new(1),
+            open_files: HashMap::new(),
+            open_dirs: HashMap::new(),
+            fail_writes_after,
+            written_bytes: 0,
+            fail_reads_after,
+            read_bytes: 0,
+        }
+    }
+
+    fn resolve_path(&self, remote_path: &str) -> Result<(PathBuf, String), StatusCode> {
+        let mut rel = Vec::new();
+        for seg in remote_path.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    rel.pop();
+                }
+                part => rel.push(part),
+            }
+        }
+        let mut host_path = self.root.clone();
+        for part in &rel {
+            host_path.push(part);
+        }
+        // Sanity check: never escape root.
+        for comp in host_path
+            .strip_prefix(&self.root)
+            .map_err(|_| StatusCode::PermissionDenied)?
+            .components()
+        {
+            if matches!(comp, Component::ParentDir) {
+                return Err(StatusCode::PermissionDenied);
+            }
+        }
+        let canonical_remote = if rel.is_empty() {
+            "/".to_owned()
+        } else {
+            format!("/{}", rel.join("/"))
+        };
+        Ok((host_path, canonical_remote))
+    }
+
+    fn metadata_to_attrs(meta: &fs::Metadata) -> FileAttributes {
+        let mut attrs = FileAttributes::empty();
+        attrs.size = Some(meta.len());
+        if meta.is_dir() {
+            attrs.set_dir(true);
+            attrs.permissions = Some(attrs.permissions.unwrap_or(0) | 0o755);
+        } else if meta.is_file() {
+            attrs.set_regular(true);
+            attrs.permissions = Some(attrs.permissions.unwrap_or(0) | 0o644);
+        }
+        if let Ok(modified) = meta.modified()
+            && let Ok(dur) = modified.duration_since(UNIX_EPOCH)
+        {
+            attrs.mtime = Some(dur.as_secs().min(u32::MAX as u64) as u32);
+        }
+        attrs
+    }
+
+    fn map_io_err(err: std::io::Error) -> StatusCode {
+        match err.kind() {
+            std::io::ErrorKind::NotFound => StatusCode::NoSuchFile,
+            std::io::ErrorKind::PermissionDenied => StatusCode::PermissionDenied,
+            _ => StatusCode::Failure,
+        }
+    }
+
+    fn alloc_handle(&self) -> SftpHandle {
+        SftpHandle::from(format!(
+            "h-{}",
+            self.next_handle.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+}
+
+impl russh_sftp::server::Handler for LocalFsSftpHandler {
+    type Error = StatusCode;
+
+    fn unimplemented(&self) -> Self::Error {
+        StatusCode::OpUnsupported
+    }
+
+    async fn init(
+        &mut self,
+        _version: u32,
+        _extensions: HashMap<String, String>,
+    ) -> Result<Version, Self::Error> {
+        Ok(Version::new())
+    }
+
+    async fn realpath(&mut self, id: u32, path: String) -> Result<Name, Self::Error> {
+        let (_, canonical) = self.resolve_path(&path)?;
+        Ok(Name {
+            id,
+            files: vec![File::dummy(canonical)],
+        })
+    }
+
+    async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+        let (host_path, _) = self.resolve_path(&path)?;
+        let meta = fs::metadata(&host_path).map_err(Self::map_io_err)?;
+        Ok(Attrs {
+            id,
+            attrs: Self::metadata_to_attrs(&meta),
+        })
+    }
+
+    async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+        let (host_path, _) = self.resolve_path(&path)?;
+        let meta = fs::symlink_metadata(&host_path).map_err(Self::map_io_err)?;
+        Ok(Attrs {
+            id,
+            attrs: Self::metadata_to_attrs(&meta),
+        })
+    }
+
+    async fn fstat(&mut self, id: u32, handle: SftpHandle) -> Result<Attrs, Self::Error> {
+        let file = self.open_files.get(&handle).ok_or(StatusCode::Failure)?;
+        let meta = file.metadata().map_err(Self::map_io_err)?;
+        Ok(Attrs {
+            id,
+            attrs: Self::metadata_to_attrs(&meta),
+        })
+    }
+
+    async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
+        let (host_path, _) = self.resolve_path(&path)?;
+        let mut entries = Vec::new();
+        for entry in fs::read_dir(&host_path).map_err(Self::map_io_err)? {
+            let entry = entry.map_err(Self::map_io_err)?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let meta = entry.metadata().map_err(Self::map_io_err)?;
+            entries.push(File::new(name, Self::metadata_to_attrs(&meta)));
+        }
+        let handle = self.alloc_handle();
+        self.open_dirs.insert(handle.clone(), Some(entries));
+        Ok(Handle { id, handle })
+    }
+
+    async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
+        let slot = self.open_dirs.get_mut(&handle).ok_or(StatusCode::Failure)?;
+        match slot.take() {
+            Some(files) if !files.is_empty() => Ok(Name { id, files }),
+            _ => Err(StatusCode::Eof),
+        }
+    }
+
+    async fn mkdir(
+        &mut self,
+        id: u32,
+        path: String,
+        _attrs: FileAttributes,
+    ) -> Result<Status, Self::Error> {
+        let (host_path, _) = self.resolve_path(&path)?;
+        fs::create_dir(&host_path).map_err(Self::map_io_err)?;
+        Ok(Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: "Ok".to_owned(),
+            language_tag: "en-US".to_owned(),
+        })
+    }
+
+    async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, Self::Error> {
+        let (host_path, _) = self.resolve_path(&path)?;
+        fs::remove_dir(&host_path).map_err(Self::map_io_err)?;
+        Ok(Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: "Ok".to_owned(),
+            language_tag: "en-US".to_owned(),
+        })
+    }
+
+    async fn remove(&mut self, id: u32, filename: String) -> Result<Status, Self::Error> {
+        let (host_path, _) = self.resolve_path(&filename)?;
+        fs::remove_file(&host_path).map_err(Self::map_io_err)?;
+        Ok(Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: "Ok".to_owned(),
+            language_tag: "en-US".to_owned(),
+        })
+    }
+
+    async fn rename(
+        &mut self,
+        id: u32,
+        oldpath: String,
+        newpath: String,
+    ) -> Result<Status, Self::Error> {
+        let (old_host, _) = self.resolve_path(&oldpath)?;
+        let (new_host, _) = self.resolve_path(&newpath)?;
+        fs::rename(&old_host, &new_host).map_err(Self::map_io_err)?;
+        Ok(Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: "Ok".to_owned(),
+            language_tag: "en-US".to_owned(),
+        })
+    }
+
+    async fn open(
+        &mut self,
+        id: u32,
+        filename: String,
+        pflags: OpenFlags,
+        _attrs: FileAttributes,
+    ) -> Result<Handle, Self::Error> {
+        let (host_path, _) = self.resolve_path(&filename)?;
+        let opts: fs::OpenOptions = pflags.into();
+        let file = opts.open(&host_path).map_err(Self::map_io_err)?;
+        let handle = self.alloc_handle();
+        self.open_files.insert(handle.clone(), file);
+        Ok(Handle { id, handle })
+    }
+
+    async fn read(
+        &mut self,
+        id: u32,
+        handle: SftpHandle,
+        offset: u64,
+        len: u32,
+    ) -> Result<Data, Self::Error> {
+        if let Some(limit) = &self.fail_reads_after {
+            let max = limit.load(Ordering::SeqCst);
+            if max > 0 && self.read_bytes >= max {
+                return Err(StatusCode::Failure);
+            }
+        }
+        let file = self
+            .open_files
+            .get_mut(&handle)
+            .ok_or(StatusCode::Failure)?;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(Self::map_io_err)?;
+        let mut buf = vec![0u8; (len as usize).min(256 * 1024)];
+        let n = file.read(&mut buf).map_err(Self::map_io_err)?;
+        if n == 0 {
+            return Err(StatusCode::Eof);
+        }
+        self.read_bytes += n;
+        buf.truncate(n);
+        Ok(Data { id, data: buf })
+    }
+
+    async fn write(
+        &mut self,
+        id: u32,
+        handle: SftpHandle,
+        offset: u64,
+        data: Vec<u8>,
+    ) -> Result<Status, Self::Error> {
+        if let Some(limit) = &self.fail_writes_after {
+            let max = limit.load(Ordering::SeqCst);
+            if max > 0 && self.written_bytes >= max {
+                return Err(StatusCode::Failure);
+            }
+        }
+        let file = self
+            .open_files
+            .get_mut(&handle)
+            .ok_or(StatusCode::Failure)?;
+        file.seek(SeekFrom::Start(offset))
+            .map_err(Self::map_io_err)?;
+        file.write_all(&data).map_err(Self::map_io_err)?;
+        self.written_bytes += data.len();
+        Ok(Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: "Ok".to_owned(),
+            language_tag: "en-US".to_owned(),
+        })
+    }
+
+    async fn close(&mut self, id: u32, handle: SftpHandle) -> Result<Status, Self::Error> {
+        self.open_files.remove(&handle);
+        self.open_dirs.remove(&handle);
+        Ok(Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: "Ok".to_owned(),
+            language_tag: "en-US".to_owned(),
+        })
+    }
+}
+
+#[derive(Clone)]
+struct SftpTestServer {
+    root: PathBuf,
+    allowed_user: String,
+    allowed_password: String,
+    metrics: Arc<SftpServerMetrics>,
+    channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
+    fail_writes_after: Option<Arc<AtomicUsize>>,
+    fail_reads_after: Option<Arc<AtomicUsize>>,
+}
+
+impl russh::server::Server for SftpTestServer {
+    type Handler = Self;
+
+    fn new_client(&mut self, _peer: Option<SocketAddr>) -> Self {
+        self.metrics.new_client_count.fetch_add(1, Ordering::SeqCst);
+        Self {
+            root: self.root.clone(),
+            allowed_user: self.allowed_user.clone(),
+            allowed_password: self.allowed_password.clone(),
+            metrics: Arc::clone(&self.metrics),
+            channels: Arc::new(Mutex::new(HashMap::new())),
+            fail_writes_after: self.fail_writes_after.clone(),
+            fail_reads_after: self.fail_reads_after.clone(),
+        }
+    }
+}
+
+impl russh::server::Handler for SftpTestServer {
+    type Error = russh::Error;
+
+    async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
+        self.metrics.auth_count.fetch_add(1, Ordering::SeqCst);
+        if user == self.allowed_user && password == self.allowed_password {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::reject())
+        }
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.metrics
+            .channel_open_count
+            .fetch_add(1, Ordering::SeqCst);
+        self.channels.lock().await.insert(channel.id(), channel);
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn pty_request(
+        &mut self,
+        channel: ChannelId,
+        _term: &str,
+        _col_width: u32,
+        _row_height: u32,
+        _pix_width: u32,
+        _pix_height: u32,
+        _modes: &[(Pty, u32)],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        Ok(())
+    }
+
+    async fn shell_request(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        session.data(channel, b"PTY-READY\r\n".to_vec())?;
+        Ok(())
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        channel_id: ChannelId,
+        name: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if name == "sftp"
+            && let Some(channel) = self.channels.lock().await.remove(&channel_id)
+        {
+            self.metrics
+                .sftp_subsystem_count
+                .fetch_add(1, Ordering::SeqCst);
+            session.channel_success(channel_id)?;
+            russh_sftp::server::run(
+                channel.into_stream(),
+                LocalFsSftpHandler::new(
+                    self.root.clone(),
+                    self.fail_writes_after.clone(),
+                    self.fail_reads_after.clone(),
+                ),
+            )
+            .await;
+            return Ok(());
+        }
+        session.channel_failure(channel_id)?;
+        Ok(())
+    }
+}
+
+async fn start_sftp_server(
+    root: &Path,
+) -> (
+    SocketAddr,
+    Arc<SftpServerMetrics>,
+    tokio::task::JoinHandle<()>,
+) {
+    start_sftp_server_with_faults(root, None, None).await
+}
+
+async fn start_sftp_server_with_faults(
+    root: &Path,
+    fail_writes_after: Option<Arc<AtomicUsize>>,
+    fail_reads_after: Option<Arc<AtomicUsize>>,
+) -> (
+    SocketAddr,
+    Arc<SftpServerMetrics>,
+    tokio::task::JoinHandle<()>,
+) {
+    let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("host key");
+    let metrics = Arc::new(SftpServerMetrics::default());
+    let mut server = SftpTestServer {
+        root: root.to_path_buf(),
+        allowed_user: "ops".to_owned(),
+        allowed_password: "secret".to_owned(),
+        metrics: Arc::clone(&metrics),
+        channels: Arc::new(Mutex::new(HashMap::new())),
+        fail_writes_after,
+        fail_reads_after,
+    };
+    let config = Arc::new(russh::server::Config {
+        keys: vec![host_key],
+        auth_rejection_time: Duration::from_millis(10),
+        auth_rejection_time_initial: Some(Duration::from_millis(0)),
+        inactivity_timeout: Some(Duration::from_secs(30)),
+        ..Default::default()
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("local_addr");
+    let task = tokio::spawn(async move {
+        let _ = server.run_on_socket(config, &listener).await;
+    });
+    (addr, metrics, task)
+}
+
+fn spawn_auto_tofu(mut rx: tokio::sync::mpsc::Receiver<ssh_core::AuthChallenge>) {
+    tokio::spawn(async move {
+        while let Some(ch) = rx.recv().await {
+            if matches!(ch.kind, AuthChallengeKind::HostKeyTofu { .. }) {
+                let _ = ch.reply.send(AuthResponse::Accept);
+            } else {
+                let _ = ch.reply.send(AuthResponse::Reject);
+            }
+        }
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sftp_reuses_authenticated_transport_session_and_performs_directory_mutations() {
+    let remote_root = TempDir::new().expect("remote tempdir");
+    fs::write(remote_root.path().join("seed.txt"), b"hello sftp").expect("seed file");
+    fs::create_dir(remote_root.path().join("existing")).expect("seed dir");
+
+    let (addr, metrics, server_task) = start_sftp_server(remote_root.path()).await;
+    let kh_dir = TempDir::new().expect("kh tempdir");
+    let mut cfg = SshConnectConfig::new(
+        HostId(901),
+        addr.ip().to_string(),
+        addr.port(),
+        "ops",
+        SshAuthMethod::Password("secret".to_owned()),
+    );
+    cfg.known_hosts_path = Some(kh_dir.path().join("known_hosts"));
+
+    let (pool, feed) = SessionPool::new(|| {});
+    spawn_auto_tofu(feed.rx_auth_challenges);
+
+    // 1. Open PTY first to authenticate the pooled Transport Session.
+    let mut pty = pool.open_pty(&cfg).await.expect("open PTY");
+    let banner = tokio::time::timeout(Duration::from_secs(3), pty.rx_pty_output.recv())
+        .await
+        .expect("PTY banner timeout")
+        .expect("PTY banner");
+    assert!(String::from_utf8_lossy(&banner).contains("PTY-READY"));
+
+    // 2. Reuse the EXACT SAME Transport Session to open an SFTP Channel (zero repeat auth!).
+    let transport = pool
+        .acquire_session(&cfg)
+        .await
+        .expect("acquire pooled transport");
+    let sftp = SftpClient::open_from_transport(&transport)
+        .await
+        .expect("open multiplexed SFTP channel");
+
+    assert_eq!(sftp.transport_session_id(), pty.session_id);
+    assert_eq!(metrics.new_client_count.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        metrics.auth_count.load(Ordering::SeqCst),
+        1,
+        "SFTP must reuse authenticated Transport Session with zero repeat auth"
+    );
+    assert_eq!(metrics.channel_open_count.load(Ordering::SeqCst), 2);
+    assert_eq!(metrics.sftp_subsystem_count.load(Ordering::SeqCst), 1);
+
+    // 3. Canonicalize & list root directory.
+    assert_eq!(sftp.canonicalize("/").await.expect("canonicalize"), "/");
+    let initial = sftp.list_dir("/").await.expect("list root");
+    assert!(
+        initial
+            .iter()
+            .any(|e| e.name == "seed.txt" && e.kind == SftpEntryKind::File && e.size == 10)
+    );
+    assert!(
+        initial
+            .iter()
+            .any(|e| e.name == "existing" && e.kind == SftpEntryKind::Directory)
+    );
+
+    // 4. mkdir -> rename -> stat -> remove_dir & remove_file.
+    sftp.create_dir("/deploy").await.expect("mkdir /deploy");
+    assert!(remote_root.path().join("deploy").is_dir());
+
+    sftp.rename("/deploy", "/releases")
+        .await
+        .expect("rename dir");
+    assert!(!remote_root.path().join("deploy").exists());
+    assert!(remote_root.path().join("releases").is_dir());
+
+    let meta = sftp.stat("/releases").await.expect("stat /releases");
+    assert_eq!(meta.kind, SftpEntryKind::Directory);
+    assert_eq!(meta.path, "/releases");
+
+    sftp.rename("/seed.txt", "/releases/seed-renamed.txt")
+        .await
+        .expect("rename file into subdir");
+    let sub = sftp.list_dir("/releases").await.expect("list /releases");
+    assert_eq!(sub.len(), 1);
+    assert_eq!(sub[0].name, "seed-renamed.txt");
+    assert_eq!(sub[0].path, "/releases/seed-renamed.txt");
+
+    sftp.remove("/releases/seed-renamed.txt", false)
+        .await
+        .expect("remove file");
+    sftp.remove("/releases", true).await.expect("remove dir");
+    assert!(!remote_root.path().join("releases").exists());
+
+    sftp.close().await.expect("close sftp");
+    pool.disconnect_all().await;
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupted_upload_resumes_from_partial_offset_and_verifies_exact_bytes() {
+    let remote_root = TempDir::new().expect("remote tempdir");
+    let local_dir = TempDir::new().expect("local tempdir");
+
+    let payload = deterministic_payload(42, 384 * 1024 + 123);
+    let local_file = local_dir.path().join("release.tar.zst");
+    fs::write(&local_file, &payload).expect("write source file");
+
+    // Inject a deterministic server write failure after 110 KiB on the first upload attempt.
+    let fail_writes = Arc::new(AtomicUsize::new(110 * 1024));
+    let (addr, _metrics, server_task) =
+        start_sftp_server_with_faults(remote_root.path(), Some(Arc::clone(&fail_writes)), None)
+            .await;
+
+    let kh_dir = TempDir::new().expect("kh tempdir");
+    let mut cfg = SshConnectConfig::new(
+        HostId(903),
+        addr.ip().to_string(),
+        addr.port(),
+        "ops",
+        SshAuthMethod::Password("secret".to_owned()),
+    );
+    cfg.known_hosts_path = Some(kh_dir.path().join("known_hosts"));
+
+    let (pool, feed) = SessionPool::new(|| {});
+    spawn_auto_tofu(feed.rx_auth_challenges);
+
+    let transport = pool.acquire_session(&cfg).await.expect("acquire transport");
+    let sftp = SftpClient::open_from_transport(&transport)
+        .await
+        .expect("open sftp");
+
+    let (manager, mut rx_events) = SftpTransferManager::new(2, || {});
+    let rt = tokio::runtime::Handle::current();
+    let opts = TransferOptions {
+        chunk_size: 16 * 1024,
+        resume: true,
+    };
+
+    let transfer_id = manager.enqueue_upload(
+        &rt,
+        sftp.clone(),
+        local_file.clone(),
+        "/release.tar.zst".to_owned(),
+        opts,
+    );
+
+    // Wait for first attempt to fail mid-transfer.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let ev = tokio::time::timeout(rem, rx_events.recv())
+            .await
+            .expect("wait failure timeout")
+            .expect("event channel open");
+        if let SftpEvent::TransferUpdated(item) = ev
+            && item.id == transfer_id
+            && matches!(item.status, SftpTransferStatus::Failed(_))
+        {
+            break;
+        }
+    }
+
+    let partial_len = fs::metadata(remote_root.path().join("release.tar.zst"))
+        .expect("partial remote file must exist")
+        .len();
+    assert!(
+        partial_len > 0 && partial_len < payload.len() as u64,
+        "expected partial remote file, got {partial_len} of {}",
+        payload.len()
+    );
+    assert_eq!(manager.incomplete_transfers().len(), 1);
+
+    // Lift server fault and resume the same transfer_id!
+    fail_writes.store(0, Ordering::SeqCst);
+    manager
+        .resume_transfer(&rt, transfer_id, sftp.clone())
+        .expect("resume failed upload");
+
+    let completed_item = loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let ev = tokio::time::timeout(rem, rx_events.recv())
+            .await
+            .expect("wait resume completion timeout")
+            .expect("event channel open");
+        if let SftpEvent::TransferUpdated(item) = ev
+            && item.id == transfer_id
+        {
+            if item.status == SftpTransferStatus::Completed {
+                break item;
+            } else if let SftpTransferStatus::Failed(reason) = item.status {
+                panic!("resumed upload failed: {reason}");
+            }
+        }
+    };
+
+    assert_eq!(
+        completed_item.resumed_from_offset, partial_len,
+        "resumed upload must continue from existing remote byte offset"
+    );
+    assert_eq!(completed_item.bytes_transferred, payload.len() as u64);
+    assert!(manager.incomplete_transfers().is_empty());
+
+    let final_remote = fs::read(remote_root.path().join("release.tar.zst")).expect("read final");
+    assert_eq!(final_remote.len(), payload.len());
+    assert_eq!(
+        final_remote, payload,
+        "resumed upload bytes must match source exactly"
+    );
+
+    sftp.close().await.expect("close sftp");
+    pool.disconnect_all().await;
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn interrupted_download_resumes_from_partial_offset_and_verifies_exact_bytes() {
+    let remote_root = TempDir::new().expect("remote tempdir");
+    let local_dir = TempDir::new().expect("local tempdir");
+
+    let payload = deterministic_payload(99, 384 * 1024 + 555);
+    fs::write(remote_root.path().join("dump.sql.gz"), &payload).expect("write remote file");
+    let local_target = local_dir.path().join("dump.sql.gz");
+
+    let (addr, _metrics, server_task) = start_sftp_server(remote_root.path()).await;
+    let kh_dir = TempDir::new().expect("kh tempdir");
+    let mut cfg = SshConnectConfig::new(
+        HostId(904),
+        addr.ip().to_string(),
+        addr.port(),
+        "ops",
+        SshAuthMethod::Password("secret".to_owned()),
+    );
+    cfg.known_hosts_path = Some(kh_dir.path().join("known_hosts"));
+
+    let (pool, feed) = SessionPool::new(|| {});
+    spawn_auto_tofu(feed.rx_auth_challenges);
+
+    let transport = pool.acquire_session(&cfg).await.expect("acquire transport");
+    let sftp = SftpClient::open_from_transport(&transport)
+        .await
+        .expect("open sftp");
+
+    // 1. Deterministically cancel download mid-transfer after >= 96 KiB written to disk.
+    let cancel = AtomicBool::new(false);
+    let opts = TransferOptions {
+        chunk_size: 16 * 1024,
+        resume: true,
+    };
+    let first_res = sftp
+        .download_file_resumable("/dump.sql.gz", &local_target, opts.clone(), &cancel, |p| {
+            if p.bytes_transferred >= 96 * 1024 {
+                cancel.store(true, Ordering::Release);
+            }
+        })
+        .await;
+    assert!(
+        matches!(first_res, Err(sftp_core::SftpError::Cancelled)),
+        "expected deterministic mid-download cancellation, got {first_res:?}"
+    );
+
+    let partial_len = fs::metadata(&local_target)
+        .expect("partial local file must exist")
+        .len();
+    assert!(
+        partial_len >= 96 * 1024 && partial_len < payload.len() as u64,
+        "expected partial download size in [96 KiB, {}), got {partial_len}",
+        payload.len()
+    );
+
+    // 2. Resume download and verify exact offset & full byte integrity.
+    let no_cancel = AtomicBool::new(false);
+    let resumed = sftp
+        .download_file_resumable("/dump.sql.gz", &local_target, opts, &no_cancel, |_| {})
+        .await
+        .expect("resumed download must succeed");
+
+    assert_eq!(resumed.resumed_from_offset, partial_len);
+    assert_eq!(resumed.bytes_transferred, payload.len() as u64);
+    assert_eq!(resumed.total_bytes, payload.len() as u64);
+
+    let final_local = fs::read(&local_target).expect("read final local file");
+    assert_eq!(final_local.len(), payload.len());
+    assert_eq!(
+        final_local, payload,
+        "resumed download bytes must match remote exactly"
+    );
+
+    sftp.close().await.expect("close sftp");
+    pool.disconnect_all().await;
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn oversized_stale_partial_files_truncate_and_restart_from_zero() {
+    let remote_root = TempDir::new().expect("remote tempdir");
+    let local_dir = TempDir::new().expect("local tempdir");
+
+    let (addr, _metrics, server_task) = start_sftp_server(remote_root.path()).await;
+    let kh_dir = TempDir::new().expect("kh tempdir");
+    let mut cfg = SshConnectConfig::new(
+        HostId(905),
+        addr.ip().to_string(),
+        addr.port(),
+        "ops",
+        SshAuthMethod::Password("secret".to_owned()),
+    );
+    cfg.known_hosts_path = Some(kh_dir.path().join("known_hosts"));
+
+    let (pool, feed) = SessionPool::new(|| {});
+    spawn_auto_tofu(feed.rx_auth_challenges);
+
+    let transport = pool.acquire_session(&cfg).await.expect("acquire transport");
+    let sftp = SftpClient::open_from_transport(&transport)
+        .await
+        .expect("open sftp");
+
+    // Stale oversized remote target for upload.
+    let small_upload = deterministic_payload(7, 12_345);
+    let local_src = local_dir.path().join("small-up.bin");
+    fs::write(&local_src, &small_upload).expect("write small upload");
+    fs::write(remote_root.path().join("small-up.bin"), vec![0xEE; 50_000])
+        .expect("seed oversized remote");
+
+    let no_cancel = AtomicBool::new(false);
+    let up = sftp
+        .upload_file_resumable(
+            &local_src,
+            "/small-up.bin",
+            TransferOptions::default(),
+            &no_cancel,
+            |_| {},
+        )
+        .await
+        .expect("upload over oversized stale file");
+    assert_eq!(up.resumed_from_offset, 0);
+    assert_eq!(
+        fs::read(remote_root.path().join("small-up.bin")).unwrap(),
+        small_upload
+    );
+
+    // Stale oversized local target for download.
+    let small_download = deterministic_payload(11, 9_876);
+    fs::write(remote_root.path().join("small-dn.bin"), &small_download)
+        .expect("seed remote download");
+    let local_dst = local_dir.path().join("small-dn.bin");
+    fs::write(&local_dst, vec![0xAA; 40_000]).expect("seed oversized local");
+
+    let dn = sftp
+        .download_file_resumable(
+            "/small-dn.bin",
+            &local_dst,
+            TransferOptions::default(),
+            &no_cancel,
+            |_| {},
+        )
+        .await
+        .expect("download over oversized stale file");
+    assert_eq!(dn.resumed_from_offset, 0);
+    assert_eq!(fs::read(&local_dst).unwrap(), small_download);
+
+    sftp.close().await.expect("close sftp");
+    pool.disconnect_all().await;
+    server_task.abort();
+}
+
+fn deterministic_payload(seed: u8, len: usize) -> Vec<u8> {
+    (0..len)
+        .map(|i| (((i.wrapping_mul(31)) ^ (i >> 7)) as u8).wrapping_add(seed.wrapping_mul(17)))
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_uploads_and_downloads_respect_bounded_concurrency_and_stream_progress_events() {
+    let remote_root = TempDir::new().expect("remote tempdir");
+    let local_src = TempDir::new().expect("local src tempdir");
+    let local_dst = TempDir::new().expect("local dst tempdir");
+
+    let (addr, _metrics, server_task) = start_sftp_server(remote_root.path()).await;
+    let kh_dir = TempDir::new().expect("kh tempdir");
+    let mut cfg = SshConnectConfig::new(
+        HostId(902),
+        addr.ip().to_string(),
+        addr.port(),
+        "ops",
+        SshAuthMethod::Password("secret".to_owned()),
+    );
+    cfg.known_hosts_path = Some(kh_dir.path().join("known_hosts"));
+
+    let (pool, feed) = SessionPool::new(|| {});
+    spawn_auto_tofu(feed.rx_auth_challenges);
+
+    let transport = pool.acquire_session(&cfg).await.expect("acquire transport");
+    let sftp = SftpClient::open_from_transport(&transport)
+        .await
+        .expect("open sftp");
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    let (manager, mut rx_events) = SftpTransferManager::new(2, move || {
+        wakes_cb.fetch_add(1, Ordering::SeqCst);
+    });
+
+    let rt = tokio::runtime::Handle::current();
+    let opts = TransferOptions {
+        chunk_size: 32 * 1024,
+        resume: true,
+    };
+
+    let mut expected_payloads = HashMap::new();
+    let mut upload_ids = Vec::new();
+    for idx in 0..4u8 {
+        let name = format!("upload-{idx}.bin");
+        let data = deterministic_payload(idx + 1, 160 * 1024 + (idx as usize) * 777);
+        let local_path = local_src.path().join(&name);
+        fs::write(&local_path, &data).expect("write local upload fixture");
+        expected_payloads.insert(name.clone(), data);
+        let id = manager.enqueue_upload(
+            &rt,
+            sftp.clone(),
+            local_path,
+            format!("/{name}"),
+            opts.clone(),
+        );
+        upload_ids.push(id);
+    }
+
+    // Drain until all 4 uploads finish.
+    let mut completed_uploads: HashMap<SftpTransferId, u64> = HashMap::new();
+    let mut saw_running_progress = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while completed_uploads.len() < upload_ids.len() {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let ev = tokio::time::timeout(rem, rx_events.recv())
+            .await
+            .expect("upload event timeout")
+            .expect("event channel open");
+        if let SftpEvent::TransferUpdated(item) = ev {
+            if item.status == SftpTransferStatus::Running && item.bytes_transferred > 0 {
+                saw_running_progress = true;
+            }
+            if item.status == SftpTransferStatus::Completed {
+                completed_uploads.insert(item.id, item.bytes_transferred);
+            } else if let SftpTransferStatus::Failed(reason) = item.status {
+                panic!("upload {:?} failed unexpectedly: {reason}", item.id);
+            }
+        }
+    }
+
+    assert!(
+        saw_running_progress,
+        "expected incremental Running progress updates"
+    );
+    assert!(
+        wakes.load(Ordering::SeqCst) > 0,
+        "expected UI wake callbacks"
+    );
+    assert_eq!(manager.active_transfer_count(), 0);
+    assert!(
+        manager.peak_concurrent_transfers() <= 2,
+        "bounded concurrency violated: peak={}",
+        manager.peak_concurrent_transfers()
+    );
+
+    // Verify exact remote file bytes.
+    for (name, expected) in &expected_payloads {
+        let actual = fs::read(remote_root.path().join(name)).expect("read uploaded remote file");
+        assert_eq!(actual.len(), expected.len(), "size mismatch for {name}");
+        assert_eq!(&actual, expected, "byte mismatch for {name}");
+    }
+
+    // Now enqueue 4 concurrent downloads back into local_dst.
+    let mut download_ids = Vec::new();
+    for idx in 0..4u8 {
+        let name = format!("upload-{idx}.bin");
+        let id = manager.enqueue_download(
+            &rt,
+            sftp.clone(),
+            format!("/{name}"),
+            local_dst.path().join(&name),
+            opts.clone(),
+        );
+        download_ids.push(id);
+    }
+
+    let mut completed_downloads = HashMap::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while completed_downloads.len() < download_ids.len() {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let ev = tokio::time::timeout(rem, rx_events.recv())
+            .await
+            .expect("download event timeout")
+            .expect("event channel open");
+        if let SftpEvent::TransferUpdated(item) = ev {
+            if item.status == SftpTransferStatus::Completed {
+                completed_downloads.insert(item.id, item.bytes_transferred);
+            } else if let SftpTransferStatus::Failed(reason) = item.status {
+                panic!("download {:?} failed unexpectedly: {reason}", item.id);
+            }
+        }
+    }
+
+    assert!(
+        manager.peak_concurrent_transfers() <= 2,
+        "bounded concurrency violated during downloads: peak={}",
+        manager.peak_concurrent_transfers()
+    );
+
+    for (name, expected) in &expected_payloads {
+        let actual = fs::read(local_dst.path().join(name)).expect("read downloaded local file");
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "download size mismatch for {name}"
+        );
+        assert_eq!(&actual, expected, "download byte mismatch for {name}");
+    }
+
+    sftp.close().await.expect("close sftp");
+    pool.disconnect_all().await;
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelling_and_immediately_resuming_queued_transfer_is_not_clobbered_by_stale_task() {
+    let remote_root = TempDir::new().expect("remote tempdir");
+    let local_dir = TempDir::new().expect("local tempdir");
+
+    let payload_blocker = deterministic_payload(3, 512 * 1024);
+    let payload_target = deterministic_payload(9, 128 * 1024 + 77);
+    let local_blocker = local_dir.path().join("blocker.bin");
+    let local_target = local_dir.path().join("resumed-queued.bin");
+    fs::write(&local_blocker, &payload_blocker).expect("write blocker");
+    fs::write(&local_target, &payload_target).expect("write target");
+
+    let (addr, _metrics, server_task) = start_sftp_server(remote_root.path()).await;
+    let kh_dir = TempDir::new().expect("kh tempdir");
+    let mut cfg = SshConnectConfig::new(
+        HostId(906),
+        addr.ip().to_string(),
+        addr.port(),
+        "ops",
+        SshAuthMethod::Password("secret".to_owned()),
+    );
+    cfg.known_hosts_path = Some(kh_dir.path().join("known_hosts"));
+
+    let (pool, feed) = SessionPool::new(|| {});
+    spawn_auto_tofu(feed.rx_auth_challenges);
+
+    let transport = pool.acquire_session(&cfg).await.expect("acquire transport");
+    let sftp = SftpClient::open_from_transport(&transport)
+        .await
+        .expect("open sftp");
+
+    // max_concurrent = 1 guarantees the second upload is still Queued waiting on the semaphore
+    // when we cancel and immediately resume it.
+    let (manager, mut rx_events) = SftpTransferManager::new(1, || {});
+    let rt = tokio::runtime::Handle::current();
+    let opts = TransferOptions {
+        chunk_size: 16 * 1024,
+        resume: true,
+    };
+
+    let _blocker_id = manager.enqueue_upload(
+        &rt,
+        sftp.clone(),
+        local_blocker,
+        "/blocker.bin".to_owned(),
+        opts.clone(),
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let ev = tokio::time::timeout(rem, rx_events.recv())
+            .await
+            .expect("wait blocker running")
+            .expect("event channel open");
+        if let SftpEvent::TransferUpdated(item) = ev
+            && item.status == SftpTransferStatus::Running
+        {
+            break;
+        }
+    }
+
+    let target_id = manager.enqueue_upload(
+        &rt,
+        sftp.clone(),
+        local_target,
+        "/resumed-queued.bin".to_owned(),
+        opts,
+    );
+    assert!(manager.cancel_transfer(target_id));
+    manager
+        .resume_transfer(&rt, target_id, sftp.clone())
+        .expect("resuming a cancelled queued transfer must succeed");
+
+    // Expected target events: Queued (#1) -> Cancelled (explicit) -> Queued (#2 from resume) -> Running... -> Completed.
+    // Any Cancelled emitted after the 2nd Queued comes from the stale cancelled task clobbering state!
+    let mut queued_count = 0usize;
+    let mut saw_completed = false;
+    let mut saw_stale_cancel_after_resume = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !saw_completed {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let ev = tokio::time::timeout(rem, rx_events.recv())
+            .await
+            .expect("wait resumed queued transfer completion")
+            .expect("event channel open");
+        if let SftpEvent::TransferUpdated(item) = ev
+            && item.id == target_id
+        {
+            match item.status {
+                SftpTransferStatus::Queued => {
+                    queued_count += 1;
+                }
+                SftpTransferStatus::Cancelled if queued_count >= 2 => {
+                    saw_stale_cancel_after_resume = true;
+                }
+                SftpTransferStatus::Completed => {
+                    saw_completed = true;
+                }
+                SftpTransferStatus::Failed(reason) => {
+                    panic!("resumed transfer failed: {reason}");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    assert!(
+        !saw_stale_cancel_after_resume,
+        "stale cancelled task must not emit Cancelled or clobber state after resume_transfer"
+    );
+    assert!(
+        manager
+            .incomplete_transfers()
+            .iter()
+            .all(|t| t.id != target_id),
+        "completed resumed transfer must not remain incomplete"
+    );
+    assert_eq!(
+        fs::read(remote_root.path().join("resumed-queued.bin")).expect("read remote"),
+        payload_target
+    );
+
+    sftp.close().await.expect("close sftp");
+    pool.disconnect_all().await;
+    server_task.abort();
+}

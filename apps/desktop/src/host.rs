@@ -10,14 +10,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use app_kernel::{
     AppCommand, AppEvent, ClosePaneOutcome, CloseTabOutcome, CreateTabOutcome, DetachedWindowId,
     Environment, HostId, HostSummary, PaneId, PaneSummary, PersistTarget, PtySendResult,
-    ReattachTabOutcome, SplitAxis, SplitId, SplitPaneOutcome, TabId, TabSummary, TearOffTabOutcome,
-    TerminalHost, VaultHost, VaultStatusProjection, WorkspaceHost, WorkspaceLayout,
-    WorkspaceSummary, WorkspaceVisibilityDiff,
+    ReattachTabOutcome, SftpEvent, SftpHost, SplitAxis, SplitId, SplitPaneOutcome, TabId,
+    TabSummary, TearOffTabOutcome, TerminalHost, VaultHost, VaultStatusProjection, WorkspaceHost,
+    WorkspaceLayout, WorkspaceSummary, WorkspaceVisibilityDiff,
 };
 use crossbeam_channel::{Receiver, TryRecvError};
 use parking_lot::Mutex;
 use rune::Waker;
-use ssh_core::{AuthChallenge, LocalLoopbackPty, SshEvent, SshSessionHandle, spawn_ssh_session};
+use ssh_core::{AuthChallenge, LocalLoopbackPty, MultiplexedPtyHandle, SessionPool, SshEvent};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use vt_core::{
@@ -25,6 +25,7 @@ use vt_core::{
     spawn_vt_worker,
 };
 
+use crate::sftp_runtime::DesktopSftpRuntime;
 use crate::ssh_launch::SshLaunchConfig;
 use crate::tick::TickHost;
 use crate::vault_runtime::{VaultBootstrapConfig, VaultRuntime};
@@ -32,10 +33,10 @@ use crate::vault_runtime::{VaultBootstrapConfig, VaultRuntime};
 enum TransportBackend {
     Loopback(LocalLoopbackPty),
     Ssh {
-        session: SshSessionHandle,
+        channel: MultiplexedPtyHandle,
         rx_auth_challenges: mpsc::Receiver<AuthChallenge>,
         rx_ssh_events: mpsc::Receiver<SshEvent>,
-        // Dropped last so background SSH tasks are aborted before the Tokio runtime shuts down.
+        // Dropped last so background SSH/SFTP tasks are aborted before the Tokio runtime shuts down.
         _runtime: tokio::runtime::Runtime,
     },
 }
@@ -55,12 +56,12 @@ impl PaneRuntime {
             match backend {
                 TransportBackend::Loopback(loopback) => loopback.join(),
                 TransportBackend::Ssh {
-                    mut session,
+                    mut channel,
                     rx_auth_challenges,
                     rx_ssh_events,
                     _runtime,
                 } => {
-                    session.abort();
+                    channel.abort();
                     drop(rx_auth_challenges);
                     drop(rx_ssh_events);
                     _runtime.shutdown_background();
@@ -91,6 +92,7 @@ pub struct DesktopHost {
     layout_dirty: bool,
     persist_scheduled_count: Arc<AtomicU64>,
     vault: VaultRuntime,
+    sftp: DesktopSftpRuntime,
 }
 
 impl DesktopHost {
@@ -183,6 +185,7 @@ impl DesktopHost {
             }
         }
 
+        let waker_for_sftp = Arc::clone(&waker_slot);
         Self {
             layout,
             panes,
@@ -196,6 +199,7 @@ impl DesktopHost {
             layout_dirty: false,
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
             vault,
+            sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
         }
     }
 
@@ -269,6 +273,7 @@ impl DesktopHost {
         };
 
         let layout = WorkspaceLayout::single_pane(TabId(1), pane_id, host_label.clone());
+        let waker_for_sftp = Arc::clone(&waker_slot);
 
         Self {
             layout,
@@ -283,6 +288,7 @@ impl DesktopHost {
             layout_dirty: false,
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
             vault,
+            sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
         }
     }
 
@@ -311,6 +317,7 @@ impl DesktopHost {
         let waker_for_ssh = Arc::clone(&waker_slot);
         let waker_for_worker = Arc::clone(&waker_slot);
         let waker_for_vault = Arc::clone(&waker_slot);
+        let waker_for_sftp = Arc::clone(&waker_slot);
 
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -326,16 +333,23 @@ impl DesktopHost {
             ..VtWorkerConfig::default()
         };
 
-        let channels = spawn_ssh_session(runtime.handle(), launch.connect, move || {
+        let (pool, pool_feed) = SessionPool::new(move || {
             if let Some(waker) = waker_for_ssh.lock().as_ref() {
                 waker();
             }
         });
+        let sftp = DesktopSftpRuntime::new_with_pool(
+            runtime.handle().clone(),
+            pool.clone(),
+            waker_for_sftp,
+        );
+        sftp.register_host_config(launch.connect.clone());
+        let pending_pty = pool.spawn_open_pty(runtime.handle(), launch.connect);
 
         let worker = spawn_vt_worker(
             vt_cfg,
-            channels.rx_pty_output,
-            channels.tx_pty_input,
+            pending_pty.rx_pty_output,
+            pending_pty.tx_pty_input,
             move || {
                 if let Some(waker) = waker_for_worker.lock().as_ref() {
                     waker();
@@ -371,9 +385,9 @@ impl DesktopHost {
                 },
                 worker: Some(worker),
                 backend: Some(TransportBackend::Ssh {
-                    session: channels.handle,
-                    rx_auth_challenges: channels.rx_auth_challenges,
-                    rx_ssh_events: channels.rx_events,
+                    channel: pending_pty.handle,
+                    rx_auth_challenges: pool_feed.rx_auth_challenges,
+                    rx_ssh_events: pool_feed.rx_events,
                     _runtime: runtime,
                 }),
             },
@@ -392,6 +406,7 @@ impl DesktopHost {
             layout_dirty: false,
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
             vault,
+            sftp,
         }
     }
 
@@ -621,6 +636,20 @@ impl VaultHost for DesktopHost {
     }
 }
 
+impl SftpHost for DesktopHost {
+    fn drain_sftp_events(&mut self) -> Vec<SftpEvent> {
+        self.sftp.drain_events()
+    }
+
+    fn push_sftp_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+
+    fn emit_sftp_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
+}
+
 impl TickHost for DesktopHost {
     fn send_vt_control(&mut self, pane_id: PaneId, ctrl: VtControl) -> bool {
         self.panes
@@ -767,5 +796,9 @@ impl TickHost for DesktopHost {
 
     fn handle_vault_command(&mut self, cmd: AppCommand, now_secs: f64) -> bool {
         self.vault.handle_command(cmd, now_secs, &mut self.events)
+    }
+
+    fn handle_sftp_command(&mut self, cmd: AppCommand) -> bool {
+        self.sftp.handle_command(cmd)
     }
 }
