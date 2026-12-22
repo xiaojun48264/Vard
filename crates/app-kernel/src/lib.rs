@@ -1,18 +1,66 @@
 //! Core domain IDs, read-only summary projections, narrow dynamic `*Host` seams (ADR-0003),
 //! `AppCommand`/`AppEvent` queues, and the compile-time `Bind` shortcut whitelist.
 
+mod binds;
+pub mod layout;
+
+pub use binds::{
+    Bind, BindAction, BindLayer, DEFAULT_BINDS, KeyChord, KeyRouteOutcome, KeySpec, resolve_bind,
+    route_key_layered,
+};
+pub use layout::{
+    ClosePaneOutcome, CloseTabOutcome, CreateTabOutcome, DetachedWindowId, DetachedWindowLayout,
+    LayoutDecodeError, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, ReattachTabOutcome, SplitAxis, SplitId,
+    SplitNode, SplitPaneOutcome, TabLayout, TabSummary, TearOffTabOutcome,
+    WORKSPACE_LAYOUT_VERSION, WorkspaceLayout, WorkspaceVisibilityDiff, clamp_split_ratio,
+};
+
+use std::path::PathBuf;
+
 use bytes::Bytes;
-use vt_core::{PtySignal, RenderSnapshot, TerminalKey, TerminalModifiers, VtEffectEvent};
+use serde::{Deserialize, Serialize};
+use vt_core::{GridPos, PtySignal, RenderSnapshot, Rgb, VtEffectEvent};
+
+pub mod sftp;
+pub use sftp::{
+    SftpConnectionStatus, SftpEditConflict, SftpEditId, SftpEditStatus, SftpEntry, SftpEntryKind,
+    SftpEvent, SftpHost, SftpTargetContext, SftpTransferDirection, SftpTransferId,
+    SftpTransferItem, SftpTransferStatus, join_remote_path, normalize_remote_path,
+    parent_remote_path, sanitize_filename_with_fallback, sanitize_local_filename,
+};
+
+pub mod vault;
+pub use vault::{
+    HostDraft, HostExplorerHost, HostGroupSummary, HostSource, HostSummary, PersistTarget,
+    RedactedString, VaultHost, VaultLockState, VaultStatusProjection, VaultUnlockMode,
+};
+
+pub mod metrics;
+pub use metrics::{
+    DiskUsageSample, MetricsHost, MetricsSample, MetricsStatus, MetricsTarget, ProcessSample,
+};
+
+pub mod tunnel;
+pub use tunnel::{
+    TunnelCardProjection, TunnelDraft, TunnelEvent, TunnelHost, TunnelId, TunnelKind, TunnelSpec,
+    TunnelStatus, TunnelTrafficSnapshot,
+};
+
+pub mod snippets;
+pub use snippets::{CommandBatchSource, SnippetDraft, SnippetId, SnippetSummary, SnippetsHost};
 
 // ---- Canonical Domain IDs (GLOSSARY.md) ----
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct HostId(pub u64);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct GroupId(pub u64);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct TabId(pub u64);
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PaneId(pub u64);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -52,6 +100,24 @@ pub struct WorkspaceSummary {
     pub focused_pane_id: Option<PaneId>,
 }
 
+/// Column-bounded log highlight overlay span delivered from `log-highlighter` (`Derive`) to
+/// `feature-terminal-surface` for GPU overlay rendering (`ADR-0003` zero horizontal deps).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RowHighlightSpan {
+    /// Inclusive 0-indexed viewport column start.
+    pub start_col: u16,
+    /// Exclusive 0-indexed viewport column end (`end_col > start_col`).
+    pub end_col: u16,
+    /// Optional foreground RGB highlight color.
+    pub fg: Option<Rgb>,
+    /// Optional background RGB highlight tint.
+    pub bg: Option<Rgb>,
+    /// Whether to apply bold emphasis to the highlighted span.
+    pub bold: bool,
+    /// Semantic rule category (e.g. `"error"`, `"warn"`, `"info"`, `"ipv4"`, `"http_status"`, `"exception"`).
+    pub kind: String,
+}
+
 /// Outcome of a non-blocking `try_send` toward a Pane's PTY outbound channel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PtySendResult {
@@ -61,6 +127,16 @@ pub enum PtySendResult {
 }
 
 // ---- Cross-Feature Commands & Events ----
+
+/// Where a newly opened **Host** terminal **Pane** should be placed in the workspace.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OpenHostTarget {
+    /// Split the currently focused **Pane** in the active **Tab**.
+    #[default]
+    CurrentTabSplit,
+    /// Open in a brand-new **Tab** in the tab strip.
+    NewTab,
+}
 
 /// Commands emitted by Tier-2 features and routed centrally by `apps/desktop` during `React`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,16 +176,433 @@ pub enum AppCommand {
     RingBell {
         pane_id: PaneId,
     },
+    CopySelection {
+        pane_id: PaneId,
+        start: GridPos,
+        end: GridPos,
+    },
+    CopyText {
+        pane_id: PaneId,
+        text: String,
+    },
+    RequestClipboardPaste {
+        pane_id: PaneId,
+    },
+    OpenExternalUrl {
+        url: String,
+    },
+    RequestQuickConnect,
+    OpenHostPane {
+        host_id: HostId,
+        target: OpenHostTarget,
+    },
+    CreateTab {
+        title: Option<String>,
+    },
+    SwitchTab(TabId),
+    CloseTab(TabId),
+    ReorderTab {
+        from_index: usize,
+        to_index: usize,
+    },
+    TearOffTab {
+        tab_id: TabId,
+        /// Window coordinates in tenths of a point (`(x * 10, y * 10)`) to keep `AppCommand: Eq`.
+        drop_position_tenths: Option<[i32; 2]>,
+    },
+    ReattachTab {
+        window_id: DetachedWindowId,
+        tab_id: TabId,
+    },
+    SplitPane {
+        pane_id: PaneId,
+        axis: SplitAxis,
+    },
+    ClosePane(PaneId),
+    SetSplitRatio {
+        split_id: SplitId,
+        /// Split ratio in basis points (`0..=10000` representing `0.0..=1.0`).
+        ratio_bps: u16,
+    },
+    FocusNextPane {
+        reverse: bool,
+    },
+    UnlockVaultWithPassword {
+        password: RedactedString,
+    },
+    InitializeVaultArgon2 {
+        password: RedactedString,
+    },
+    LockVault,
+    SwitchVaultToArgon2 {
+        password: RedactedString,
+    },
+    SwitchVaultToKeyring,
+    ReloadSshConfig,
+    ExportManagedSshConfig,
+    SetManagedSshConfigExport {
+        enabled: bool,
+    },
+    ExportEncryptedBackup {
+        path: String,
+        password: RedactedString,
+    },
+    ImportEncryptedBackup {
+        path: String,
+        password: RedactedString,
+    },
+    SftpTogglePanel,
+    SftpSetFollowCwd(bool),
+    SftpNavigate {
+        host_id: HostId,
+        path: String,
+    },
+    SftpRefresh {
+        host_id: HostId,
+        path: String,
+    },
+    SftpCreateDir {
+        host_id: HostId,
+        parent_path: String,
+        name: String,
+    },
+    SftpRename {
+        host_id: HostId,
+        old_path: String,
+        new_path: String,
+    },
+    SftpDelete {
+        host_id: HostId,
+        path: String,
+        is_dir: bool,
+    },
+    SftpUploadFiles {
+        host_id: HostId,
+        local_paths: Vec<PathBuf>,
+        remote_dir: String,
+    },
+    SftpDownloadFile {
+        host_id: HostId,
+        remote_path: String,
+        local_path: PathBuf,
+    },
+    SftpResumeTransfer {
+        transfer_id: SftpTransferId,
+    },
+    SftpCancelTransfer {
+        transfer_id: SftpTransferId,
+    },
+    SftpOpenRemoteEdit {
+        host_id: HostId,
+        remote_path: String,
+        tab_id: Option<TabId>,
+        pane_id: Option<PaneId>,
+    },
+    SftpConfirmEditUpload {
+        edit_id: SftpEditId,
+    },
+    SftpForceEditUpload {
+        edit_id: SftpEditId,
+    },
+    SftpReloadEditFromRemote {
+        edit_id: SftpEditId,
+    },
+    SftpCloseEditSession {
+        edit_id: SftpEditId,
+    },
+    SetMetricsEnabled(bool),
+    TunnelTogglePanel,
+    TunnelStart {
+        tunnel_id: TunnelId,
+    },
+    TunnelStop {
+        tunnel_id: TunnelId,
+    },
+    TunnelSave {
+        draft: TunnelDraft,
+    },
+    TunnelDelete {
+        tunnel_id: TunnelId,
+    },
+    /// Unified outgoing command batch routed centrally through Phase 3 (`React`) so downstream
+    /// **Danger Guard** (`ADR-0004`) gates single-Pane commands, pastes, and multi-Pane broadcasts
+    /// through one non-bypassable contract.
+    SendCommandBatch {
+        targets: Vec<PaneId>,
+        payload: Bytes,
+        source: CommandBatchSource,
+    },
+    /// Enables or disables per-**Host** strict screen-scraping mode for **Danger Guard** on
+    /// Alternate Screen (`ADR-0004`).
+    SetHostStrictDangerGuard {
+        host_id: HostId,
+        enabled: bool,
+    },
+    /// Explicitly enables or disables `auto-expect` prompt automation for a **Host**
+    /// (defaults to `false`; normal logged-in shells stay inactive unless bound).
+    SetHostAutoExpect {
+        host_id: HostId,
+        enabled: bool,
+    },
+    /// Marks or clears a **Pane**'s interactive bastion/authentication stage for controlled
+    /// `auto-expect` activation.
+    SetPaneBastionInteraction {
+        pane_id: PaneId,
+        active: bool,
+    },
+    /// Delivers a gated `VtEffectEvent::OutputLine` from Phase 1 (`Ingest`) into Phase 3 (`React`)
+    /// for controlled `auto-expect` evaluation.
+    ProcessPaneOutputLine {
+        pane_id: PaneId,
+        line: String,
+    },
+    /// Dismisses the active `auto-expect` visual trigger banner/toast in the UI.
+    DismissAutoExpectNotice,
+    ToggleSnippetsPanel,
+    /// Manually wakes any active reconnect backoff sleep (or initiates immediate reconnect) for
+    /// `host_id` without blocking the Rune GPU UI thread.
+    ReconnectHost {
+        host_id: HostId,
+    },
 }
 
 /// Observable events produced during a tick cycle for telemetry, UI feedback, and deterministic tests.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AppEvent {
-    PaneSnapshotUpdated { pane_id: PaneId },
-    PaneTitleChanged { pane_id: PaneId, title: String },
-    PaneCwdChanged { pane_id: PaneId, cwd: String },
-    PaneBell { pane_id: PaneId },
-    PtyBackpressure { pane_id: PaneId },
+    PaneSnapshotUpdated {
+        pane_id: PaneId,
+    },
+    PaneTitleChanged {
+        pane_id: PaneId,
+        title: String,
+    },
+    PaneCwdChanged {
+        pane_id: PaneId,
+        cwd: String,
+    },
+    PaneBell {
+        pane_id: PaneId,
+    },
+    PtyBackpressure {
+        pane_id: PaneId,
+    },
+    PtyDisconnected {
+        pane_id: PaneId,
+    },
+    ClipboardCopyReady {
+        pane_id: PaneId,
+        text: String,
+    },
+    ClipboardPasteRequested {
+        pane_id: PaneId,
+    },
+    OpenExternalUrlRequested {
+        url: String,
+    },
+    QuickConnectRequested,
+    HostPaneOpened {
+        host_id: HostId,
+        tab_id: TabId,
+        pane_id: PaneId,
+    },
+    HostPaneOpenFailed {
+        host_id: HostId,
+        reason: String,
+    },
+    HostSaved {
+        host_id: HostId,
+    },
+    HostDeleted {
+        host_id: HostId,
+    },
+    TabCreated {
+        tab_id: TabId,
+        pane_id: PaneId,
+    },
+    TabSwitched {
+        tab_id: TabId,
+        focused_pane_id: PaneId,
+    },
+    TabClosed {
+        tab_id: TabId,
+    },
+    TabReordered {
+        from_index: usize,
+        to_index: usize,
+    },
+    TabTornOff {
+        window_id: DetachedWindowId,
+        tab_id: TabId,
+    },
+    TabReattached {
+        window_id: DetachedWindowId,
+        tab_id: TabId,
+    },
+    PaneSplit {
+        tab_id: TabId,
+        split_id: SplitId,
+        parent_pane_id: PaneId,
+        new_pane_id: PaneId,
+        axis: SplitAxis,
+    },
+    PaneClosed {
+        pane_id: PaneId,
+        tab_id: TabId,
+    },
+    LayoutPersisted,
+    VaultUnlocked {
+        mode: VaultUnlockMode,
+    },
+    VaultLocked {
+        auto_locked: bool,
+    },
+    VaultUnlockFailed {
+        reason: String,
+    },
+    VaultKeyringUnavailable {
+        reason: String,
+    },
+    VaultPersisted,
+    VardSshConfigPersisted {
+        include_configured: bool,
+    },
+    VaultBackupExported {
+        path: String,
+    },
+    VaultBackupImported {
+        host_count: usize,
+    },
+    VaultBackupFailed {
+        reason: String,
+    },
+    SshConfigReloaded {
+        host_count: usize,
+    },
+    PersistFailed {
+        target: PersistTarget,
+        reason: String,
+    },
+    SftpTargetChanged {
+        host_id: HostId,
+        path: String,
+        followed_cwd: bool,
+    },
+    SftpDirectoryLoaded {
+        host_id: HostId,
+        path: String,
+        entry_count: usize,
+    },
+    SftpTransferProgressed {
+        transfer_id: SftpTransferId,
+        bytes_transferred: u64,
+        total_bytes: Option<u64>,
+        status: SftpTransferStatus,
+    },
+    SftpError {
+        host_id: HostId,
+        message: String,
+    },
+    SftpEditOpened {
+        edit_id: SftpEditId,
+        host_id: HostId,
+        remote_path: String,
+        local_path: PathBuf,
+    },
+    SftpEditDiffReady {
+        edit_id: SftpEditId,
+        host_id: HostId,
+        remote_path: String,
+    },
+    SftpEditUploaded {
+        edit_id: SftpEditId,
+        host_id: HostId,
+        remote_path: String,
+    },
+    SftpEditConflict {
+        edit_id: SftpEditId,
+        host_id: HostId,
+        remote_path: String,
+    },
+    SftpEditClosed {
+        edit_id: SftpEditId,
+        host_id: HostId,
+        remote_path: String,
+    },
+    MetricsEnabledChanged {
+        enabled: bool,
+    },
+    MetricsSampleIngested {
+        host_id: HostId,
+        status: MetricsStatus,
+    },
+    MetricsTargetChanged {
+        pane_id: Option<PaneId>,
+        host_id: Option<HostId>,
+    },
+    TunnelSaved {
+        tunnel_id: TunnelId,
+        host_id: HostId,
+    },
+    TunnelDeleted {
+        tunnel_id: TunnelId,
+    },
+    TunnelStatusChanged {
+        tunnel_id: TunnelId,
+        host_id: HostId,
+        status: TunnelStatus,
+    },
+    TunnelTrafficUpdated {
+        tunnel_id: TunnelId,
+        traffic: TunnelTrafficSnapshot,
+    },
+    TunnelValidationFailed {
+        reason: String,
+    },
+    CommandBatchDispatched {
+        targets: Vec<PaneId>,
+        skipped_targets: Vec<PaneId>,
+        payload_len: usize,
+        source: CommandBatchSource,
+    },
+    DangerGuardBlocked {
+        targets: Vec<PaneId>,
+        rule_id: String,
+        reason: String,
+        source: CommandBatchSource,
+    },
+    DangerGuardConfirmed {
+        targets: Vec<PaneId>,
+        rule_id: String,
+        source: CommandBatchSource,
+    },
+    DangerGuardCancelled {
+        targets: Vec<PaneId>,
+        rule_id: String,
+        source: CommandBatchSource,
+    },
+    AutoExpectTriggered {
+        pane_id: PaneId,
+        rule_id: String,
+        summary: String,
+    },
+    AutoExpectRateLimited {
+        pane_id: PaneId,
+        rule_id: String,
+        reason: String,
+    },
+    SnippetSaved {
+        snippet_id: SnippetId,
+    },
+    SnippetDeleted {
+        snippet_id: SnippetId,
+    },
+    HostReconnectRequested {
+        host_id: HostId,
+    },
+    HostReconnected {
+        host_id: HostId,
+        attempts: u32,
+    },
 }
 
 // ---- Narrow Dynamic Host Seams (ADR-0003) ----
@@ -130,7 +623,7 @@ pub trait TerminalHost {
     fn emit_event(&mut self, event: AppEvent);
 }
 
-/// Narrow non-generic host interface for workspace-level focus and metadata updates.
+/// Narrow non-generic host interface for workspace-level focus, Tab/Split layout, and metadata updates.
 pub trait WorkspaceHost {
     fn workspace_summary(&self) -> WorkspaceSummary;
     fn focused_pane(&self) -> Option<PaneId>;
@@ -139,106 +632,82 @@ pub trait WorkspaceHost {
     fn update_pane_title(&mut self, pane_id: PaneId, title: String);
     fn update_pane_cwd(&mut self, pane_id: PaneId, cwd: String);
     fn mark_layout_dirty(&mut self);
-}
 
-// ---- Compile-time Shortcut Whitelist (Red Line #5) ----
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum KeySpec {
-    Char(char),
-    PageUp,
-    PageDown,
-    End,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub struct KeyChord {
-    pub key: KeySpec,
-    pub mods: TerminalModifiers,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum BindAction {
-    ScrollPageUp,
-    ScrollPageDown,
-    ScrollToBottom,
-    QuickConnect,
-}
-
-/// Compile-time shortcut binding entry.
-///
-/// While a terminal Pane has focus, ONLY bindings with `takes_from_pane = true` are intercepted;
-/// every other keystroke (including `Ctrl+C` and `Ctrl+R`) passes losslessly to the remote PTY.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Bind {
-    pub chord: KeyChord,
-    pub action: BindAction,
-    pub takes_from_pane: bool,
-}
-
-pub const DEFAULT_BINDS: &[Bind] = &[
-    Bind {
-        chord: KeyChord {
-            key: KeySpec::PageUp,
-            mods: TerminalModifiers::SHIFT,
-        },
-        action: BindAction::ScrollPageUp,
-        takes_from_pane: true,
-    },
-    Bind {
-        chord: KeyChord {
-            key: KeySpec::PageDown,
-            mods: TerminalModifiers::SHIFT,
-        },
-        action: BindAction::ScrollPageDown,
-        takes_from_pane: true,
-    },
-    Bind {
-        chord: KeyChord {
-            key: KeySpec::End,
-            mods: TerminalModifiers::SHIFT,
-        },
-        action: BindAction::ScrollToBottom,
-        takes_from_pane: true,
-    },
-    Bind {
-        chord: KeyChord {
-            key: KeySpec::Char('k'),
-            mods: TerminalModifiers::CTRL,
-        },
-        action: BindAction::QuickConnect,
-        takes_from_pane: false,
-    },
-];
-
-/// Resolves a key press against `DEFAULT_BINDS`, enforcing Red Line #5 lossless terminal input.
-pub fn resolve_bind(
-    key: &TerminalKey,
-    mods: TerminalModifiers,
-    terminal_focused: bool,
-) -> Option<BindAction> {
-    let spec = match key {
-        TerminalKey::PageUp => KeySpec::PageUp,
-        TerminalKey::PageDown => KeySpec::PageDown,
-        TerminalKey::End => KeySpec::End,
-        TerminalKey::Text(s) => {
-            let mut chars = s.chars();
-            let ch = chars.next()?;
-            if chars.next().is_some() {
-                return None;
-            }
-            KeySpec::Char(ch.to_ascii_lowercase())
-        }
-        _ => return None,
-    };
-
-    for bind in DEFAULT_BINDS {
-        if bind.chord.key == spec && bind.chord.mods == mods {
-            if terminal_focused && !bind.takes_from_pane {
-                return None;
-            }
-            return Some(bind.action);
-        }
+    /// Read-only **Tab** summary projections in tab-strip order.
+    fn tab_summaries(&self) -> Vec<TabSummary> {
+        let ws = self.workspace_summary();
+        let Some(pane_id) = ws.focused_pane_id else {
+            return Vec::new();
+        };
+        let title = self
+            .pane_summary(pane_id)
+            .map(|p| p.title)
+            .unwrap_or_else(|| format!("Tab {}", ws.active_tab_id.0));
+        vec![TabSummary {
+            tab_id: ws.active_tab_id,
+            title,
+            pane_count: 1,
+            focused_pane_id: pane_id,
+            active: true,
+        }]
     }
-    None
+
+    /// Snapshot of the current workspace **Tab** & split-tree layout projection.
+    fn workspace_layout(&self) -> WorkspaceLayout {
+        let ws = self.workspace_summary();
+        let pane_id = ws.focused_pane_id.unwrap_or(PaneId(1));
+        let title = self
+            .pane_summary(pane_id)
+            .map(|p| p.title)
+            .unwrap_or_else(|| format!("Tab {}", ws.active_tab_id.0));
+        WorkspaceLayout::single_pane(ws.active_tab_id, pane_id, title)
+    }
+
+    fn create_tab(&mut self, _title: Option<String>) -> Option<CreateTabOutcome> {
+        None
+    }
+
+    fn switch_tab(&mut self, _tab_id: TabId) -> Option<WorkspaceVisibilityDiff> {
+        None
+    }
+
+    fn close_tab(&mut self, _tab_id: TabId) -> Option<CloseTabOutcome> {
+        None
+    }
+
+    fn reorder_tab(&mut self, _from_index: usize, _to_index: usize) -> bool {
+        false
+    }
+
+    fn tear_off_tab(
+        &mut self,
+        _tab_id: TabId,
+        _drop_position: Option<[f32; 2]>,
+    ) -> Option<TearOffTabOutcome> {
+        None
+    }
+
+    fn reattach_tab(
+        &mut self,
+        _window_id: DetachedWindowId,
+        _tab_id: TabId,
+    ) -> Option<ReattachTabOutcome> {
+        None
+    }
+
+    fn split_pane(&mut self, _pane_id: PaneId, _axis: SplitAxis) -> Option<SplitPaneOutcome> {
+        None
+    }
+
+    fn close_pane(&mut self, _pane_id: PaneId) -> Option<ClosePaneOutcome> {
+        None
+    }
+
+    fn set_split_ratio(&mut self, _split_id: SplitId, _ratio: f32) -> Option<Vec<PaneId>> {
+        None
+    }
+
+    fn focus_next_pane(&mut self, _reverse: bool) -> Option<PaneId> {
+        None
+    }
 }

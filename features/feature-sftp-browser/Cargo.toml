@@ -1,0 +1,15 @@
+[package]
+name = "feature-sftp-browser"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+app-kernel.workspace = true
+app-kit.workspace = true
+rune.workspace = true
+rune-kit = { workspace = true, features = ["table"] }
+vt-core.workspace = true
+
+[lints]
+workspace = true

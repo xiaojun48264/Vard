@@ -1,0 +1,18 @@
+//! Multiplexed SFTP subsystem client, bounded-concurrency transfer queue, and resumable file
+//! transfer engine built on `russh-sftp` reusing `ssh-core` **Transport Sessions**.
+
+#![forbid(unsafe_code)]
+
+pub mod client;
+pub mod error;
+pub mod safe_edit;
+pub mod transfer;
+
+pub use client::{SftpClient, TransferOptions, TransferProgress};
+pub use error::SftpError;
+pub use safe_edit::{
+    DEFAULT_WATCH_INTERVAL, EditorLauncher, SafeEditConfig, SafeEditManager, SweepReport,
+    default_safe_edit_root, spawn_startup_stale_edit_sweep, sweep_stale_edit_sessions,
+    system_editor_launcher,
+};
+pub use transfer::{DEFAULT_MAX_CONCURRENT_TRANSFERS, SftpTransferManager};

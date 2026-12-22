@@ -1,8 +1,44 @@
-//! Minimal M1 SSH transport contracts and local loopback byte source.
-//!
-//! Real `russh` network sessions, `known_hosts` verification, and `SessionPool` multiplexing
-//! are introduced in T2 / M2 per the progressive Milestone 1–4 roadmap.
+//! SSH2 transport core (`russh`), `known_hosts` verification, `AuthChallenge` handshake bridge,
+//! bounded `64 x 16 KiB` backpressure, and M1 local loopback source.
 
+pub mod error;
+pub mod fido2;
+pub mod known_hosts;
+pub mod metrics;
+pub mod pool;
+pub mod reconnect;
+pub mod session;
+pub mod totp;
+pub mod tunnel;
+
+pub use error::SshError;
+pub use fido2::{
+    Fido2Assertion, Fido2AuthConfig, Fido2Authenticator, Fido2Pin, Fido2SignRequest,
+    SSH_SK_USER_PRESENCE_REQD, SSH_SK_USER_VERIFICATION_REQD, SoftwareSkEd25519Authenticator,
+};
+pub use metrics::{
+    CpuTimes, DEFAULT_METRICS_POLL_INTERVAL, DEFAULT_METRICS_SAMPLE_TIMEOUT,
+    MAX_METRICS_EXEC_BYTES, MAX_PROCESS_ROWS, METRICS_EXEC_COMMAND,
+    METRICS_SAMPLE_CHANNEL_CAPACITY, MetricsCollector, MetricsPollerConfig, MetricsPollerHandle,
+    parse_metrics_output, spawn_metrics_poller,
+};
+pub use pool::{
+    MultiplexedPtyChannel, MultiplexedPtyHandle, PendingPooledPty, PooledTransportHandle,
+    PtyChannelConfig, SessionPool, SessionPoolFeed, transport_key_for,
+};
+pub use reconnect::{
+    DEFAULT_INITIAL_BACKOFF, DEFAULT_KEEPALIVE_INTERVAL, DEFAULT_KEEPALIVE_MAX,
+    DEFAULT_MAX_BACKOFF, ReconnectPolicy, build_tmux_attach_command,
+};
+pub use session::{
+    AgentConnector, DEFAULT_SSH_CHANNEL_BUFFER_SIZE, DEFAULT_SSH_WINDOW_SIZE,
+    ForwardedTcpipChannel, JumpHopConfig, SshAuthMethod, SshConnectConfig, SshEvent,
+    SshSessionChannels, SshSessionHandle, map_pty_signal, spawn_ssh_session,
+};
+pub use totp::{TotpAlgorithm, TotpAuthMode, TotpConfig, TotpSecret};
+pub use tunnel::{TUNNEL_EVENT_CHANNEL_CAPACITY, TunnelManager};
+
+use std::fmt;
 use std::thread::{self, JoinHandle};
 
 use app_kernel::{ChallengeId, HostId};
@@ -52,11 +88,28 @@ pub enum AuthChallengeKind {
 }
 
 /// User response to an `AuthChallenge`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum AuthResponse {
+    /// Accepts a `HostKeyTofu` challenge (never accepted for `HostKeyMismatch`).
     Accept,
+    /// Rejects the challenge and aborts the handshake safely.
     Reject,
+    /// Supplies a secret (`Passphrase`, `KeyboardInteractive`, or `Totp`).
     Secret(String),
+    /// Explicit second-step override for `HostKeyMismatch`, replacing the conflicting entry in
+    /// `known_hosts`.
+    ConfirmHostKeyOverride,
+}
+
+impl fmt::Debug for AuthResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Accept => f.write_str("Accept"),
+            Self::Reject => f.write_str("Reject"),
+            Self::Secret(_) => f.debug_tuple("Secret").field(&"<redacted>").finish(),
+            Self::ConfirmHostKeyOverride => f.write_str("ConfirmHostKeyOverride"),
+        }
+    }
 }
 
 /// Local loopback byte producer driving a single Pane's VT Worker over the exact bounded

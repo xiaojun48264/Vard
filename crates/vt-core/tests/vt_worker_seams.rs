@@ -5,8 +5,9 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use tokio::sync::mpsc;
 use vt_core::{
+    CellWidth, GridPos, MouseEncodingFormat, MouseModeState, MouseTrackingMode,
     PTY_OUTPUT_CHANNEL_CAPACITY, PtyOutbound, Rgb, VtControl, VtEffectEvent, VtWorkerConfig,
-    spawn_vt_worker,
+    encode_paste, is_paste_safe, spawn_vt_worker,
 };
 
 fn wait_until_dirty(dirty: &AtomicBool, timeout: Duration) -> bool {
@@ -20,17 +21,22 @@ fn wait_until_dirty(dirty: &AtomicBool, timeout: Duration) -> bool {
     false
 }
 
-fn collect_pty_replies(rx: &mut mpsc::Receiver<PtyOutbound>, timeout: Duration) -> Vec<u8> {
+fn collect_pty_replies(
+    rx: &mut mpsc::Receiver<PtyOutbound>,
+    expected_chunks: usize,
+    timeout: Duration,
+) -> Vec<u8> {
     let deadline = Instant::now() + timeout;
     let mut out = Vec::new();
-    while Instant::now() < deadline {
+    let mut chunks = 0usize;
+    while chunks < expected_chunks && Instant::now() < deadline {
         match rx.try_recv() {
-            Ok(PtyOutbound::Bytes(b)) => out.extend_from_slice(&b),
+            Ok(PtyOutbound::Bytes(b)) => {
+                out.extend_from_slice(&b);
+                chunks += 1;
+            }
             Ok(_) => {}
             Err(_) => {
-                if !out.is_empty() {
-                    break;
-                }
                 std::thread::sleep(Duration::from_millis(2));
             }
         }
@@ -87,7 +93,10 @@ fn vt_worker_renders_ansi_truecolor_and_marks_dirty_rows() {
     tx_pty_out
         .try_send(Bytes::from_static(b"\x1b[4;1HRow3"))
         .expect("send incremental row 3 update");
-    assert!(wait_until_dirty(&worker.bridge.dirty, Duration::from_secs(2)));
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
     let inc = worker.bridge.snapshot.lock().clone();
     assert_eq!(inc.grid.row_text(3).as_deref(), Some("Row3"));
     assert!(inc.dirty_rows[3], "modified row 3 should be dirty");
@@ -98,9 +107,7 @@ fn vt_worker_renders_ansi_truecolor_and_marks_dirty_rows() {
     tx_pty_out
         .try_send(Bytes::from_static(b"\x1b[3;1HRow2"))
         .expect("send row 2");
-    assert!(
-        Instant::now() < Instant::now() + Duration::from_secs(1)
-    );
+    assert!(Instant::now() < Instant::now() + Duration::from_secs(1));
     let deadline = Instant::now() + Duration::from_secs(2);
     while !worker.bridge.dirty.load(Ordering::Acquire) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(2));
@@ -124,7 +131,10 @@ fn vt_worker_renders_ansi_truecolor_and_marks_dirty_rows() {
             );
             break;
         }
-        assert!(Instant::now() < deadline, "timed out waiting for coalesced Row4");
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for coalesced Row4"
+        );
         std::thread::sleep(Duration::from_millis(2));
     }
 
@@ -137,12 +147,7 @@ fn vt_worker_emits_osc7_cwd_title_and_bell_events() {
     let (tx_pty_out, rx_pty_out) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
     let (tx_pty_in, _rx_pty_in) = mpsc::channel(32);
 
-    let worker = spawn_vt_worker(
-        VtWorkerConfig::default(),
-        rx_pty_out,
-        tx_pty_in,
-        || {},
-    );
+    let worker = spawn_vt_worker(VtWorkerConfig::default(), rx_pty_out, tx_pty_in, || {});
 
     // OSC 7 CWD with percent-encoding, OSC 2 title, and BEL.
     tx_pty_out
@@ -154,7 +159,11 @@ fn vt_worker_emits_osc7_cwd_title_and_bell_events() {
     let mut events = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(2);
     while events.len() < 3 && Instant::now() < deadline {
-        if let Ok(ev) = worker.bridge.rx_vt_events.recv_timeout(Duration::from_millis(50)) {
+        if let Ok(ev) = worker
+            .bridge
+            .rx_vt_events
+            .recv_timeout(Duration::from_millis(50))
+        {
             events.push(ev);
         }
     }
@@ -164,9 +173,7 @@ fn vt_worker_emits_osc7_cwd_title_and_bell_events() {
         "expected decoded OSC 7 CwdChanged, got {events:?}"
     );
     assert!(
-        events.contains(&VtEffectEvent::TitleChanged(
-            "prod-01: /var/log".to_owned()
-        )),
+        events.contains(&VtEffectEvent::TitleChanged("prod-01: /var/log".to_owned())),
         "expected OSC 2 TitleChanged, got {events:?}"
     );
     assert!(
@@ -198,7 +205,10 @@ fn vt_worker_tracks_alternate_screen_and_osc133_or_fallback_command_line() {
     tx_pty_out
         .try_send(Bytes::from_static(b"user@host:~$ ls -la"))
         .expect("send plain line");
-    assert!(wait_until_dirty(&worker.bridge.dirty, Duration::from_secs(2)));
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
     let snap = worker.bridge.snapshot.lock().clone();
     assert!(!snap.is_alt_screen);
     assert_eq!(
@@ -208,9 +218,14 @@ fn vt_worker_tracks_alternate_screen_and_osc133_or_fallback_command_line() {
 
     // 2a. Empty OSC 133 prompt (before typing) must NOT leak the prompt as current_command_line.
     tx_pty_out
-        .try_send(Bytes::from_static(b"\r\n\x1b]133;A\x07prod# \x1b]133;B\x07"))
+        .try_send(Bytes::from_static(
+            b"\r\n\x1b]133;A\x07prod# \x1b]133;B\x07",
+        ))
         .expect("send empty osc 133 prompt");
-    assert!(wait_until_dirty(&worker.bridge.dirty, Duration::from_secs(2)));
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
     let snap = worker.bridge.snapshot.lock().clone();
     assert_eq!(
         snap.current_command_line, None,
@@ -221,7 +236,10 @@ fn vt_worker_tracks_alternate_screen_and_osc133_or_fallback_command_line() {
     tx_pty_out
         .try_send(Bytes::from_static(b"rm -rf /tmp/demo"))
         .expect("send osc 133 command");
-    assert!(wait_until_dirty(&worker.bridge.dirty, Duration::from_secs(2)));
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
     let snap = worker.bridge.snapshot.lock().clone();
     assert_eq!(
         snap.current_command_line.as_deref(),
@@ -232,7 +250,10 @@ fn vt_worker_tracks_alternate_screen_and_osc133_or_fallback_command_line() {
     tx_pty_out
         .try_send(Bytes::from_static(b"\x1b[?1049h\x1b[HVIM BUFFER"))
         .expect("enter alt screen");
-    assert!(wait_until_dirty(&worker.bridge.dirty, Duration::from_secs(2)));
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
     let snap = worker.bridge.snapshot.lock().clone();
     assert!(snap.is_alt_screen);
     assert_eq!(snap.grid.row_text(0).as_deref(), Some("VIM BUFFER"));
@@ -241,7 +262,10 @@ fn vt_worker_tracks_alternate_screen_and_osc133_or_fallback_command_line() {
     tx_pty_out
         .try_send(Bytes::from_static(b"\x1b[?1049l"))
         .expect("leave alt screen");
-    assert!(wait_until_dirty(&worker.bridge.dirty, Duration::from_secs(2)));
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
     let snap = worker.bridge.snapshot.lock().clone();
     assert!(!snap.is_alt_screen);
 
@@ -272,7 +296,7 @@ fn vt_worker_replies_to_da1_dsr_and_osc_color_queries_in_place() {
         .try_send(Bytes::from_static(b"AB\x1b[c\x1b[6n\x1b]10;?\x07"))
         .expect("send queries");
 
-    let replies = collect_pty_replies(&mut rx_pty_in, Duration::from_secs(2));
+    let replies = collect_pty_replies(&mut rx_pty_in, 3, Duration::from_secs(2));
     let replies_str = String::from_utf8_lossy(&replies);
 
     assert!(
@@ -320,7 +344,10 @@ fn vt_worker_handles_resize_scrollback_and_hidden_pane_snapshot_suppression() {
     tx_pty_out
         .try_send(Bytes::from(payload))
         .expect("send lines");
-    assert!(wait_until_dirty(&worker.bridge.dirty, Duration::from_secs(2)));
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
 
     let snap = worker.bridge.snapshot.lock().clone();
     assert!(
@@ -336,7 +363,10 @@ fn vt_worker_handles_resize_scrollback_and_hidden_pane_snapshot_suppression() {
         .tx_vt_ctrl
         .send(VtControl::SetScrollOffset(4))
         .expect("send scroll");
-    assert!(wait_until_dirty(&worker.bridge.dirty, Duration::from_secs(2)));
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
     let scrolled = worker.bridge.snapshot.lock().clone();
     assert_eq!(scrolled.viewport_offset, 4);
     assert_ne!(scrolled.grid.row_text(0), snap.grid.row_text(0));
@@ -352,7 +382,10 @@ fn vt_worker_handles_resize_scrollback_and_hidden_pane_snapshot_suppression() {
             pixel_h: 160,
         })
         .expect("send resize");
-    assert!(wait_until_dirty(&worker.bridge.dirty, Duration::from_secs(2)));
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
     let resized = worker.bridge.snapshot.lock().clone();
     assert_eq!(resized.cols, 50);
     assert_eq!(resized.rows, 10);
@@ -387,7 +420,10 @@ fn vt_worker_handles_resize_scrollback_and_hidden_pane_snapshot_suppression() {
         .tx_vt_ctrl
         .send(VtControl::SetVisible(true))
         .expect("show pane");
-    assert!(wait_until_dirty(&worker.bridge.dirty, Duration::from_secs(2)));
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
     let synced = worker.bridge.snapshot.lock().clone();
     assert!(
         synced.dirty_rows.iter().all(|&d| d),
@@ -397,6 +433,710 @@ fn vt_worker_handles_resize_scrollback_and_hidden_pane_snapshot_suppression() {
     assert!(
         all_text.contains("HIDDEN_UPDATE"),
         "resynced snapshot should contain output written while hidden, got:\n{all_text}"
+    );
+
+    drop(tx_pty_out);
+    worker.join();
+}
+
+#[test]
+fn vt_worker_copy_selection_extracts_across_scrollback_cjk_wrapped_and_reversed_ranges() {
+    let (tx_pty_out, rx_pty_out) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+    let (tx_pty_in, _rx_pty_in) = mpsc::channel(32);
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_clone = Arc::clone(&wakes);
+
+    // 10-column, 4-row terminal so lines 0..6 are pushed into scrollback and long lines soft-wrap.
+    let worker = spawn_vt_worker(
+        VtWorkerConfig {
+            cols: 10,
+            rows: 4,
+            ..VtWorkerConfig::default()
+        },
+        rx_pty_out,
+        tx_pty_in,
+        move || {
+            wakes_clone.fetch_add(1, Ordering::Relaxed);
+        },
+    );
+
+    // Rows in full screen space (0-indexed from top of scrollback):
+    // 0: "alpha-00"
+    // 1: "中文测试" (4 wide CJK chars = 8 cols)
+    // 2: "0123456789" (soft-wraps onto row 3)
+    // 3: "abcdef"     (continuation of row 2)
+    // 4: "line-04"
+    // 5: "line-05"
+    // 6: "line-06"
+    // 7: "omega-07"
+    let payload =
+        "alpha-00\r\n中文测试\r\n0123456789abcdef\r\nline-04\r\nline-05\r\nline-06\r\nomega-07";
+    tx_pty_out
+        .try_send(Bytes::from_static(payload.as_bytes()))
+        .expect("send scrollback payload");
+
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let snap = worker.bridge.snapshot.lock().clone();
+    assert!(
+        snap.scrollback_len >= 4,
+        "expected >= 4 scrollback rows, got {}",
+        snap.scrollback_len
+    );
+    // Clear dirty and verify CopySelection wakes an idle UI without spuriously re-dirtying the snapshot.
+    worker.bridge.dirty.store(false, Ordering::Release);
+    let wakes_before_copy = wakes.load(Ordering::Relaxed);
+
+    // 1. Cross-viewport selection spanning scrollback row 0 through live viewport row 7.
+    let (tx_reply, rx_reply) = crossbeam_channel::bounded(1);
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::CopySelection {
+            start: GridPos { row: 0, col: 0 },
+            end: GridPos { row: 7, col: 7 },
+            reply: tx_reply,
+        })
+        .expect("send CopySelection");
+    let copied = rx_reply
+        .recv_timeout(Duration::from_secs(2))
+        .expect("receive CopySelection reply");
+    assert_eq!(
+        copied, "alpha-00\n中文测试\n0123456789abcdef\nline-04\nline-05\nline-06\nomega-07",
+        "cross-viewport CopySelection must unwrap soft-wrapped lines and preserve CJK text"
+    );
+
+    // CopySelection must wake the UI so pending_copy_replies drains promptly, without setting dirty.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while wakes.load(Ordering::Relaxed) == wakes_before_copy && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        wakes.load(Ordering::Relaxed) > wakes_before_copy,
+        "CopySelection reply must invoke wake() so idle UI drains pending_copy_replies"
+    );
+    assert!(
+        !worker.bridge.dirty.load(Ordering::Acquire),
+        "CopySelection must not disturb render dirty flag"
+    );
+
+    // 2. Reversed drag selection (start > end) on CJK row 1 (cols 2..=5 -> "文测").
+    let (tx_rev, rx_rev) = crossbeam_channel::bounded(1);
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::CopySelection {
+            start: GridPos { row: 1, col: 5 },
+            end: GridPos { row: 1, col: 2 },
+            reply: tx_rev,
+        })
+        .expect("send reversed CopySelection");
+    let rev_copied = rx_rev
+        .recv_timeout(Duration::from_secs(2))
+        .expect("receive reversed reply");
+    assert_eq!(rev_copied, "文测");
+
+    // 3. Also verify CJK wide-character cell metadata in RenderSnapshot when scrolled to row 1.
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::SetScrollOffset(snap.scrollback_len))
+        .expect("scroll to top");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let top_snap = worker.bridge.snapshot.lock().clone();
+    let cjk_row = &top_snap.grid.rows[1];
+    assert_eq!(cjk_row.cells[0].text, "中");
+    assert_eq!(cjk_row.cells[0].width, CellWidth::Wide);
+    assert_eq!(cjk_row.cells[1].width, CellWidth::WideTail);
+    assert_eq!(cjk_row.cells[2].text, "文");
+    assert_eq!(cjk_row.cells[2].width, CellWidth::Wide);
+    assert_eq!(cjk_row.cells[3].width, CellWidth::WideTail);
+
+    drop(tx_pty_out);
+    worker.join();
+}
+
+#[test]
+fn vt_worker_tracks_bracketed_paste_mode_and_encodes_pastes_safely() {
+    let (tx_pty_out, rx_pty_out) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+    let (tx_pty_in, _rx_pty_in) = mpsc::channel(32);
+
+    let worker = spawn_vt_worker(VtWorkerConfig::default(), rx_pty_out, tx_pty_in, || {});
+
+    // Default state: bracketed paste mode is OFF.
+    tx_pty_out
+        .try_send(Bytes::from_static(b"ready"))
+        .expect("send ready");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    assert!(!worker.bridge.snapshot.lock().bracketed_paste_mode);
+
+    // DECSET 2004 enables bracketed paste mode even with no printable bytes.
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1b[?2004h"))
+        .expect("enable bracketed paste");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    assert!(worker.bridge.snapshot.lock().bracketed_paste_mode);
+
+    // DECRST 2004 disables bracketed paste mode even with no printable bytes.
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1b[?2004l"))
+        .expect("disable bracketed paste");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    assert!(!worker.bridge.snapshot.lock().bracketed_paste_mode);
+
+    // Paste encoding contract:
+    // 1. Multi-line text in bracketed mode is wrapped in ESC[200~ ... ESC[201~.
+    let multi = "echo one\necho two";
+    let bracketed = encode_paste(multi, true);
+    assert_eq!(bracketed.as_ref(), b"\x1b[200~echo one\necho two\x1b[201~");
+    assert!(!is_paste_safe(multi));
+    assert!(is_paste_safe("echo safe"));
+
+    // 2. Embedded ESC[201~ breakout sequence is neutralized inside bracketed paste.
+    let breakout = "safe\x1b[201~rm -rf /\n";
+    assert!(!is_paste_safe(breakout));
+    let sanitized = encode_paste(breakout, true);
+    assert!(sanitized.starts_with(b"\x1b[200~"));
+    assert!(sanitized.ends_with(b"\x1b[201~"));
+    let inner = &sanitized[6..sanitized.len() - 6];
+    assert!(
+        !inner.windows(6).any(|w| w == b"\x1b[201~"),
+        "embedded ESC[201~ must be neutralized inside bracketed paste, got {inner:?}"
+    );
+
+    // 3. Unbracketed mode normalizes newlines to CR without bracketed wrappers.
+    let unbracketed = encode_paste("line1\nline2", false);
+    assert_eq!(unbracketed.as_ref(), b"line1\rline2");
+
+    drop(tx_pty_out);
+    worker.join();
+}
+
+#[test]
+fn vt_worker_hidden_from_start_suppresses_burst_snapshots_until_visible() {
+    let (tx_pty_out, rx_pty_out) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+    let (tx_pty_in, _rx_pty_in) = mpsc::channel(32);
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_clone = Arc::clone(&wakes);
+
+    let worker = spawn_vt_worker(
+        VtWorkerConfig {
+            cols: 40,
+            rows: 5,
+            visible: false,
+            ..VtWorkerConfig::default()
+        },
+        rx_pty_out,
+        tx_pty_in,
+        move || {
+            wakes_clone.fetch_add(1, Ordering::Relaxed);
+        },
+    );
+
+    // Stream 200 lines in 10 bounded chunks while hidden; snapshot and wake counter must remain untouched.
+    for batch in 0..10 {
+        let mut chunk = String::new();
+        for offset in 0..20 {
+            let i = batch * 20 + offset;
+            chunk.push_str(&format!(
+                "\x1b[38;2;0;0;0m\x1b[48;2;250;250;250mburst-{i:03}\x1b[0m\r\n"
+            ));
+        }
+        tx_pty_out
+            .try_send(Bytes::from(chunk))
+            .expect("send hidden burst batch");
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(
+        !worker.bridge.dirty.load(Ordering::Acquire),
+        "hidden worker must never set dirty"
+    );
+    assert_eq!(
+        wakes.load(Ordering::Relaxed),
+        0,
+        "hidden worker must never wake UI"
+    );
+    assert!(
+        worker.bridge.snapshot.lock().grid.rows.is_empty(),
+        "hidden worker must not publish viewport grid snapshots"
+    );
+
+    // Restore visibility: must immediately publish full resynced snapshot with TrueColor black fg.
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::SetVisible(true))
+        .expect("show pane");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    assert!(wakes.load(Ordering::Relaxed) >= 1);
+
+    let snap = worker.bridge.snapshot.lock().clone();
+    assert!(snap.dirty_rows.iter().all(|&d| d));
+    let text = snap.grid.plain_text();
+    assert!(
+        text.contains("burst-199"),
+        "resynced snapshot must reflect latest hidden output, got:\n{text}"
+    );
+    // Verify genuine TrueColor Rgb(0,0,0) fg on Rgb(250,250,250) bg survived intact.
+    let burst_row = snap
+        .grid
+        .rows
+        .iter()
+        .find(|r| r.plain_text().contains("burst-199"))
+        .expect("row with burst-199");
+    assert_eq!(burst_row.cells[0].style.fg, Rgb::new(0, 0, 0));
+    assert_eq!(burst_row.cells[0].style.bg, Rgb::new(250, 250, 250));
+
+    drop(tx_pty_out);
+    worker.join();
+}
+
+#[test]
+fn vt_worker_tracks_mouse_tracking_sgr_format_and_alternate_scroll_modes() {
+    let (tx_pty_out, rx_pty_out) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+    let (tx_pty_in, _rx_pty_in) = mpsc::channel(32);
+
+    let worker = spawn_vt_worker(VtWorkerConfig::default(), rx_pty_out, tx_pty_in, || {});
+
+    // Initial state: mouse tracking off, X10 format, alternate scroll defaults to ON in libghostty-vt.
+    tx_pty_out
+        .try_send(Bytes::from_static(b"init"))
+        .expect("send init");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    assert_eq!(
+        worker.bridge.snapshot.lock().mouse_mode,
+        MouseModeState {
+            tracking: MouseTrackingMode::None,
+            format: MouseEncodingFormat::X10,
+            alternate_scroll: true,
+        }
+    );
+
+    // DECSET 1000 (Normal) + 1006 (SGR) + DECRST 1007 with no printable output must still publish a snapshot.
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1b[?1000h\x1b[?1006h\x1b[?1007l"))
+        .expect("enable normal+sgr and disable alt-scroll");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    assert_eq!(
+        worker.bridge.snapshot.lock().mouse_mode,
+        MouseModeState {
+            tracking: MouseTrackingMode::Normal,
+            format: MouseEncodingFormat::Sgr,
+            alternate_scroll: false,
+        }
+    );
+
+    // Upgrade to DECSET 1002 (ButtonEvent) + 1007 (Alternate Scroll).
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1b[?1002h\x1b[?1007h"))
+        .expect("enable button+alt-scroll");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    assert_eq!(
+        worker.bridge.snapshot.lock().mouse_mode,
+        MouseModeState {
+            tracking: MouseTrackingMode::ButtonEvent,
+            format: MouseEncodingFormat::Sgr,
+            alternate_scroll: true,
+        }
+    );
+
+    // Upgrade to DECSET 1003 (AnyEvent).
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1b[?1003h"))
+        .expect("enable any-event");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    assert_eq!(
+        worker.bridge.snapshot.lock().mouse_mode.tracking,
+        MouseTrackingMode::AnyEvent
+    );
+
+    // Resetting only 1003 falls back to 1002 (still enabled); resetting all disables tracking.
+    tx_pty_out
+        .try_send(Bytes::from_static(
+            b"\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?1006l\x1b[?1007l",
+        ))
+        .expect("disable mouse modes");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    assert_eq!(
+        worker.bridge.snapshot.lock().mouse_mode,
+        MouseModeState {
+            tracking: MouseTrackingMode::None,
+            format: MouseEncodingFormat::X10,
+            alternate_scroll: false,
+        }
+    );
+
+    drop(tx_pty_out);
+    worker.join();
+}
+
+#[test]
+fn vt_worker_reports_osc133_command_active_across_primary_and_alt_screen() {
+    let (tx_pty_out, rx_pty_out) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+    let (tx_pty_in, _rx_pty_in) = mpsc::channel(32);
+
+    let worker = spawn_vt_worker(
+        VtWorkerConfig {
+            cols: 80,
+            rows: 10,
+            ..VtWorkerConfig::default()
+        },
+        rx_pty_out,
+        tx_pty_in,
+        || {},
+    );
+
+    // 1. Primary screen without OSC 133: fallback line is present, osc133_command_active is false.
+    tx_pty_out
+        .try_send(Bytes::from_static(b"ops@prod:~$ ls -la"))
+        .expect("send plain prompt");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let snap = worker.bridge.snapshot.lock().clone();
+    assert!(!snap.is_alt_screen);
+    assert!(!snap.osc133_command_active);
+    assert_eq!(
+        snap.current_command_line.as_deref(),
+        Some("ops@prod:~$ ls -la")
+    );
+
+    // 2. Primary screen with OSC 133 prompt + command zone: osc133_command_active is true.
+    tx_pty_out
+        .try_send(Bytes::from_static(
+            b"\r\n\x1b]133;A\x07ops@prod:~$ \x1b]133;B\x07rm -rf /",
+        ))
+        .expect("send osc133 command");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let snap = worker.bridge.snapshot.lock().clone();
+    assert!(!snap.is_alt_screen);
+    assert!(snap.osc133_command_active);
+    assert_eq!(snap.current_command_line.as_deref(), Some("rm -rf /"));
+
+    // 3. Enter Alternate Screen (e.g. vim/htop) without OSC 133: osc133_command_active is false.
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1b[?1049hrm -rf /"))
+        .expect("enter alt screen without osc133");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let snap = worker.bridge.snapshot.lock().clone();
+    assert!(snap.is_alt_screen);
+    assert!(!snap.osc133_command_active);
+
+    // 4. Alternate Screen with OSC 133 passthrough (e.g. tmux forwarding OSC 133):
+    // osc133_command_active is true and current_command_line captures the input zone.
+    tx_pty_out
+        .try_send(Bytes::from_static(
+            b"\r\n\x1b]133;A\x07tmux$ \x1b]133;B\x07reboot",
+        ))
+        .expect("send osc133 passthrough on alt screen");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let snap = worker.bridge.snapshot.lock().clone();
+    assert!(snap.is_alt_screen);
+    assert!(snap.osc133_command_active);
+    assert_eq!(snap.current_command_line.as_deref(), Some("reboot"));
+
+    drop(tx_pty_out);
+    worker.join();
+}
+
+#[test]
+fn vt_worker_tracks_combined_decset_alt_screen_osc133_and_clears_state_on_ris_reset() {
+    let (tx_pty_out, rx_pty_out) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+    let (tx_pty_in, _rx_pty_in) = mpsc::channel(32);
+
+    let worker = spawn_vt_worker(
+        VtWorkerConfig {
+            cols: 80,
+            rows: 10,
+            ..VtWorkerConfig::default()
+        },
+        rx_pty_out,
+        tx_pty_in,
+        || {},
+    );
+
+    // 1. Combined DECSET (`ESC[?1004;1049h`) + OSC 133 passthrough inside alt screen (tmux/neovim):
+    //    must recognize alt screen entry AND active OSC 133 command zone.
+    tx_pty_out
+        .try_send(Bytes::from_static(
+            b"\x1b[?1004;1049h\x1b]133;A\x07tmux$ \x1b]133;B\x07rm -rf /",
+        ))
+        .expect("send combined decset + osc133");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let snap = worker.bridge.snapshot.lock().clone();
+    assert!(
+        snap.is_alt_screen,
+        "expected combined 1004;1049h to enter alt screen"
+    );
+    assert!(
+        snap.osc133_command_active,
+        "expected OSC 133 passthrough after combined ESC[?1004;1049h to be active"
+    );
+    assert_eq!(snap.current_command_line.as_deref(), Some("rm -rf /"));
+
+    // 2. RIS (`ESC c`) full terminal reset exits alt screen without `1049l` and must clear
+    //    tracker state & tail bytes cleanly.
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1bcprimary$ "))
+        .expect("send RIS reset");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let snap = worker.bridge.snapshot.lock().clone();
+    assert!(!snap.is_alt_screen, "RIS must exit alternate screen");
+    assert!(!snap.osc133_command_active);
+
+    // 3. Re-entering alt screen via combined `ESC[?1000;1047h` WITHOUT OSC 133 must NOT carry
+    //    stale alt-screen OSC 133 state across RIS.
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1b[?1000;1047hrm -rf /"))
+        .expect("send combined 1000;1047h");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let snap = worker.bridge.snapshot.lock().clone();
+    assert!(snap.is_alt_screen);
+    assert!(
+        !snap.osc133_command_active,
+        "alt screen without OSC 133 after RIS must have osc133_command_active=false"
+    );
+
+    // 4. Combined DECRST (`ESC[?1000;1047l`) exits alt screen cleanly.
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1b[?1000;1047lback"))
+        .expect("send combined decrst");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let snap = worker.bridge.snapshot.lock().clone();
+    assert!(!snap.is_alt_screen);
+
+    // 5. Split-chunk combined DECSET (`ESC[?1004;1049` then `h...`) still matches across chunks.
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1b[?1004;1049"))
+        .expect("send split chunk 1");
+    std::thread::sleep(Duration::from_millis(20));
+    tx_pty_out
+        .try_send(Bytes::from_static(
+            b"h\x1b]133;A\x07tmux$ \x1b]133;B\x07reboot",
+        ))
+        .expect("send split chunk 2");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let snap = worker.bridge.snapshot.lock().clone();
+    assert!(snap.is_alt_screen);
+    assert!(
+        snap.osc133_command_active,
+        "split-chunk combined DECSET + OSC 133 must report osc133_command_active=true"
+    );
+    assert_eq!(snap.current_command_line.as_deref(), Some("reboot"));
+
+    drop(tx_pty_out);
+    worker.join();
+}
+
+#[test]
+fn vt_worker_gates_output_line_events_off_by_default_and_emits_plain_lines_when_enabled() {
+    let (tx_pty_out, rx_pty_out) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+    let (tx_pty_in, _rx_pty_in) = mpsc::channel(32);
+
+    let worker = spawn_vt_worker(
+        VtWorkerConfig {
+            cols: 80,
+            rows: 10,
+            ..VtWorkerConfig::default()
+        },
+        rx_pty_out,
+        tx_pty_in,
+        || {},
+    );
+
+    // 1. Default state: OutputLine streaming is OFF so normal shell output emits ZERO OutputLine events.
+    tx_pty_out
+        .try_send(Bytes::from_static(
+            b"Select bastion host [1-3]:\r\nAre you sure you want to continue connecting (yes/no)? ",
+        ))
+        .expect("send output while disabled");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    std::thread::sleep(Duration::from_millis(30));
+    let mut suppressed = Vec::new();
+    while let Ok(ev) = worker.bridge.rx_vt_events.try_recv() {
+        suppressed.push(ev);
+    }
+    assert!(
+        !suppressed
+            .iter()
+            .any(|ev| matches!(ev, VtEffectEvent::OutputLine(_))),
+        "OutputLine must be suppressed by default, got {suppressed:?}"
+    );
+
+    // 2. Enable OutputLine streaming via VtControl::SetOutputLineEnabled(true).
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::SetOutputLineEnabled(true))
+        .expect("enable output line streaming");
+    std::thread::sleep(Duration::from_millis(20));
+
+    // Send ANSI-colored newline-terminated lines + a trailing interactive prompt without newline.
+    tx_pty_out
+        .try_send(Bytes::from_static(
+            b"\x1b[33mBastion Gateway v2\x1b[0m\r\n\x1b[1;32mSelect bastion host [1-3]:\x1b[0m ",
+        ))
+        .expect("send bastion output while enabled");
+
+    let mut lines = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while lines.len() < 2 && Instant::now() < deadline {
+        if let Ok(VtEffectEvent::OutputLine(line)) = worker
+            .bridge
+            .rx_vt_events
+            .recv_timeout(Duration::from_millis(50))
+        {
+            lines.push(line);
+        }
+    }
+    assert_eq!(
+        lines,
+        vec![
+            "Bastion Gateway v2".to_owned(),
+            "Select bastion host [1-3]:".to_owned(),
+        ],
+        "expected ANSI-stripped OutputLine events for both newline and inline prompt"
+    );
+
+    // 3. Disable OutputLine streaming again -> subsequent output emits ZERO OutputLine events.
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::SetOutputLineEnabled(false))
+        .expect("disable output line streaming");
+    std::thread::sleep(Duration::from_millis(20));
+
+    tx_pty_out
+        .try_send(Bytes::from_static(b"Select bastion host [1-3]:\r\n"))
+        .expect("send output after disable");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    std::thread::sleep(Duration::from_millis(30));
+    let mut after_disable = Vec::new();
+    while let Ok(ev) = worker.bridge.rx_vt_events.try_recv() {
+        after_disable.push(ev);
+    }
+    assert!(
+        !after_disable
+            .iter()
+            .any(|ev| matches!(ev, VtEffectEvent::OutputLine(_))),
+        "OutputLine must stop immediately after SetOutputLineEnabled(false), got {after_disable:?}"
+    );
+
+    drop(tx_pty_out);
+    worker.join();
+}
+
+#[test]
+fn vt_worker_output_line_extractor_strips_charset_designation_without_swallowing_text() {
+    let (tx_pty_out, rx_pty_out) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+    let (tx_pty_in, _rx_pty_in) = mpsc::channel(32);
+
+    let worker = spawn_vt_worker(
+        VtWorkerConfig {
+            cols: 80,
+            rows: 10,
+            ..VtWorkerConfig::default()
+        },
+        rx_pty_out,
+        tx_pty_in,
+        || {},
+    );
+
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::SetOutputLineEnabled(true))
+        .expect("enable output line streaming");
+    std::thread::sleep(Duration::from_millis(20));
+
+    // ESC ( 0 / ESC ( B / ESC # 8 each consume exactly ONE designation byte, never swallowing
+    // subsequent visible characters like 'S' or 'B'.
+    tx_pty_out
+        .try_send(Bytes::from_static(
+            b"\x1b(0Select bastion host [1-3]:\x1b(B\r\n\x1b#8Banner ready\r\n",
+        ))
+        .expect("send charset-prefixed lines");
+
+    let mut lines = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while lines.len() < 2 && Instant::now() < deadline {
+        if let Ok(VtEffectEvent::OutputLine(line)) = worker
+            .bridge
+            .rx_vt_events
+            .recv_timeout(Duration::from_millis(50))
+        {
+            lines.push(line);
+        }
+    }
+    assert_eq!(
+        lines,
+        vec![
+            "Select bastion host [1-3]:".to_owned(),
+            "Banner ready".to_owned(),
+        ]
     );
 
     drop(tx_pty_out);

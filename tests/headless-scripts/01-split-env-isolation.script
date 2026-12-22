@@ -1,0 +1,7 @@
+[
+  {"t": 0.02, "type": "mark", "name": "initial_dev"},
+  {"t": 0.08, "type": "click", "key": "pane-6-terminal-viewport"},
+  {"t": 0.24, "type": "mark", "name": "focused_prod"},
+  {"t": 0.32, "type": "click", "key": "pane-1-terminal-viewport"},
+  {"t": 0.48, "type": "mark", "name": "returned_dev"}
+]

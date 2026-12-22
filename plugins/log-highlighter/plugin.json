@@ -1,0 +1,8 @@
+{
+  "id": "log-highlighter",
+  "name": "Log Highlighter",
+  "version": "1.0.0",
+  "entry": "index.js",
+  "capabilities": ["log-highlighter"],
+  "description": "Dirty-row cached log severity, IPv4, HTTP 4xx/5xx, and exception/stacktrace highlighter."
+}

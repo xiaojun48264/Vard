@@ -9,6 +9,7 @@ app-kernel.workspace = true
 app-kit.workspace = true
 bytes.workspace = true
 rune.workspace = true
+rune-kit.workspace = true
 vt-core.workspace = true
 
 [lints]

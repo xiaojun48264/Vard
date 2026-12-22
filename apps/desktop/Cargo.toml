@@ -4,18 +4,39 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "vard_desktop"
+crate-type = ["rlib", "cdylib"]
+
 [dependencies]
 app-kernel.workspace = true
 app-kit.workspace = true
 bytes.workspace = true
 crossbeam-channel.workspace = true
+feature-host-explorer.workspace = true
+feature-metrics-bar.workspace = true
+feature-port-forward.workspace = true
+feature-sftp-browser.workspace = true
+feature-snippets.workspace = true
 feature-terminal-surface.workspace = true
 parking_lot.workspace = true
-rune.workspace = true
+plugin-runtime.workspace = true
+rune = { workspace = true, features = ["tooling"] }
 rune-kit.workspace = true
+sftp-core.workspace = true
 ssh-core.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "sync"] }
+vault-core.workspace = true
 vt-core.workspace = true
+
+[dev-dependencies]
+rand = "0.10"
+russh.workspace = true
+russh-sftp.workspace = true
+serde_json = "1"
+sha2 = "0.11"
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "time"] }
 
 [lints]
 workspace = true

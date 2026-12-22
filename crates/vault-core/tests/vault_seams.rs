@@ -1,0 +1,564 @@
+use std::sync::Arc;
+
+use app_kernel::{Environment, HostId};
+use tempfile::TempDir;
+use vault_core::{
+    Argon2Params, DEFAULT_KEYRING_ACCOUNT, DEFAULT_KEYRING_SERVICE, GroupId, HostGroup,
+    InMemorySecretStore, SecretStore, SecretStoreError, SecretString, SnippetId, SnippetRecord,
+    TunnelId, TunnelKind, TunnelRecord, UnlockMode, VaultError, VaultHostEntry, VaultSession,
+};
+
+fn sample_host() -> VaultHostEntry {
+    VaultHostEntry {
+        id: HostId(1),
+        alias: "prod-web-01".to_owned(),
+        label: Some("Production Web 01".to_owned()),
+        hostname: "10.20.30.40".to_owned(),
+        port: Some(2222),
+        user: Some("deploy".to_owned()),
+        environment: Environment::Prod,
+        group_id: Some(GroupId(10)),
+        tags: vec!["web".to_owned(), "critical".to_owned()],
+        jump_chain: Some(vec!["bastion-eu".to_owned(), "jump-internal".to_owned()]),
+        identity_file: Some("~/.ssh/prod_ed25519".to_owned()),
+        password: Some(SecretString::new("super-secret-prod-password")),
+        passphrase: Some(SecretString::new("key-passphrase-999")),
+        totp_secret: Some(SecretString::new("JBSWY3DPEHPK3PXP")),
+        forward_agent: Some(false),
+        export_to_ssh_config: true,
+        strict_danger_guard: false,
+        auto_expect: false,
+        auto_tmux_session: None,
+    }
+}
+
+#[test]
+fn keyring_default_unlock_round_trips_encrypted_vault_without_plaintext_leak() {
+    let dir = TempDir::new().expect("tempdir");
+    let vault_path = dir.path().join("vault.vard");
+    let store = Arc::new(InMemorySecretStore::new());
+
+    let mut session = VaultSession::init_default(&vault_path, store.clone(), 1.0)
+        .expect("default keyring init should succeed");
+    assert_eq!(session.mode(), UnlockMode::Keyring);
+    assert!(session.is_unlocked());
+
+    {
+        let data = session.data_mut().expect("unlocked data_mut");
+        data.groups.push(HostGroup {
+            id: GroupId(10),
+            name: "Production".to_owned(),
+            parent_id: None,
+        });
+        data.hosts.push(sample_host());
+        data.snippets.push(SnippetRecord {
+            id: SnippetId(1),
+            name: "Tail Nginx".to_owned(),
+            body: "tail -n {{lines}} /var/log/nginx/error.log".to_owned(),
+            tags: vec!["logs".to_owned()],
+            group_id: Some(GroupId(10)),
+        });
+        data.tunnels.push(TunnelRecord {
+            id: TunnelId(1),
+            host_id: HostId(1),
+            name: "PG Local".to_owned(),
+            kind: TunnelKind::Local {
+                bind_addr: "127.0.0.1".to_owned(),
+                bind_port: 15432,
+                target_host: "127.0.0.1".to_owned(),
+                target_port: 5432,
+            },
+            auto_start: true,
+        });
+    }
+
+    session.save().expect("atomic vault save should succeed");
+    assert!(vault_path.exists(), "vault file must exist after save");
+
+    // Verify zero plaintext leakage of secrets or payload on disk.
+    let raw_disk = std::fs::read_to_string(&vault_path).expect("read vault file");
+    for secret in [
+        "super-secret-prod-password",
+        "key-passphrase-999",
+        "JBSWY3DPEHPK3PXP",
+        "10.20.30.40",
+        "tail -n {{lines}}",
+    ] {
+        assert!(
+            !raw_disk.contains(secret),
+            "on-disk vault file must never contain plaintext `{secret}`"
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&vault_path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "vault file must enforce 0600 permissions");
+    }
+
+    drop(session);
+
+    // Reload from disk seamlessly via OS Keyring adapter without any master password prompt.
+    let reloaded = VaultSession::open(&vault_path, store, 2.0).expect("open vault");
+    assert_eq!(reloaded.mode(), UnlockMode::Keyring);
+    assert!(reloaded.is_unlocked());
+
+    let data = reloaded.data().expect("reloaded data");
+    assert_eq!(data.groups.len(), 1);
+    assert_eq!(data.groups[0].name, "Production");
+    assert_eq!(data.hosts.len(), 1);
+    let host = &data.hosts[0];
+    assert_eq!(host.alias, "prod-web-01");
+    assert_eq!(host.environment, Environment::Prod);
+    assert_eq!(
+        host.jump_chain.as_deref(),
+        Some(&["bastion-eu".to_owned(), "jump-internal".to_owned()][..])
+    );
+    assert_eq!(
+        host.password.as_ref().map(SecretString::expose),
+        Some("super-secret-prod-password")
+    );
+    assert_eq!(
+        host.passphrase.as_ref().map(SecretString::expose),
+        Some("key-passphrase-999")
+    );
+    assert_eq!(
+        host.totp_secret.as_ref().map(SecretString::expose),
+        Some("JBSWY3DPEHPK3PXP")
+    );
+    assert_eq!(data.snippets.len(), 1);
+    assert_eq!(
+        data.snippets[0].body,
+        "tail -n {{lines}} /var/log/nginx/error.log"
+    );
+    assert_eq!(data.tunnels.len(), 1);
+    assert!(matches!(
+        data.tunnels[0].kind,
+        TunnelKind::Local {
+            bind_port: 15432,
+            target_port: 5432,
+            ..
+        }
+    ));
+
+    // Debug output of SecretString must redact secrets.
+    let dbg_str = format!("{host:?}");
+    assert!(!dbg_str.contains("super-secret-prod-password"));
+    assert!(!dbg_str.contains("JBSWY3DPEHPK3PXP"));
+
+    // Keep imports used across slices.
+    let _ = (Argon2Params::fast_for_tests(), VaultError::Locked);
+}
+
+#[test]
+fn envelope_mode_switches_keyring_and_argon2id_header_only_and_rejects_wrong_password() {
+    let dir = TempDir::new().expect("tempdir");
+    let vault_path = dir.path().join("vault.vard");
+    let store = Arc::new(InMemorySecretStore::new());
+
+    let mut session =
+        VaultSession::init_default(&vault_path, store.clone(), 0.0).expect("init keyring");
+    session.data_mut().unwrap().hosts.push(sample_host());
+    session.save().expect("save");
+
+    let (nonce_before, ciphertext_before) = {
+        let (n, c) = session.encrypted_payload_parts();
+        (n.to_owned(), c.to_owned())
+    };
+
+    // Switch Keyring -> Argon2id: ONLY envelope header is rewritten, ciphertext stays identical.
+    session
+        .switch_to_argon2id(
+            "Correct-Horse-Battery-Staple!",
+            Argon2Params::fast_for_tests(),
+        )
+        .expect("switch to argon2id");
+    assert_eq!(session.mode(), UnlockMode::Argon2id);
+    assert_eq!(
+        session.encrypted_payload_parts(),
+        (nonce_before.as_str(), ciphertext_before.as_str()),
+        "switching envelope mode must NOT re-encrypt payload records"
+    );
+
+    let disk_bytes_after_switch = std::fs::read(&vault_path).expect("read disk");
+    drop(session);
+
+    // Re-open in Argon2id mode starts locked.
+    let mut locked = VaultSession::open(&vault_path, store.clone(), 10.0).expect("open argon2id");
+    assert_eq!(locked.mode(), UnlockMode::Argon2id);
+    assert!(!locked.is_unlocked());
+    assert!(!locked.has_active_dek());
+    assert!(matches!(locked.data(), Err(VaultError::Locked)));
+
+    // Wrong master password rejects decryption and NEVER modifies on-disk file bytes.
+    let err = locked
+        .unlock_with_password("wrong-password", 11.0)
+        .expect_err("wrong password must fail");
+    assert!(matches!(err, VaultError::InvalidPassword));
+    assert!(!locked.is_unlocked());
+    assert_eq!(
+        std::fs::read(&vault_path).expect("read disk after failed unlock"),
+        disk_bytes_after_switch,
+        "failed unlock must never corrupt or modify disk file"
+    );
+
+    // Correct password unlocks with lossless data.
+    locked
+        .unlock_with_password("Correct-Horse-Battery-Staple!", 12.0)
+        .expect("correct password must unlock");
+    assert!(locked.is_unlocked());
+    assert_eq!(locked.data().unwrap().hosts[0].alias, "prod-web-01");
+    assert_eq!(
+        locked.data().unwrap().hosts[0]
+            .totp_secret
+            .as_ref()
+            .map(SecretString::expose),
+        Some("JBSWY3DPEHPK3PXP")
+    );
+
+    // Switch back Argon2id -> Keyring: again header-only rewrite!
+    locked.switch_to_keyring().expect("switch back to keyring");
+    assert_eq!(locked.mode(), UnlockMode::Keyring);
+    assert_eq!(
+        locked.encrypted_payload_parts(),
+        (nonce_before.as_str(), ciphertext_before.as_str()),
+        "switching back to Keyring must NOT re-encrypt payload records"
+    );
+    drop(locked);
+
+    // Reload unlocks transparently via Keyring again.
+    let reopened = VaultSession::open(&vault_path, store, 20.0).expect("reopen keyring");
+    assert_eq!(reopened.mode(), UnlockMode::Keyring);
+    assert!(reopened.is_unlocked());
+    assert_eq!(reopened.data().unwrap().hosts[0].alias, "prod-web-01");
+}
+
+#[test]
+fn auto_lock_timeout_and_manual_lock_clear_in_memory_dek() {
+    let dir = TempDir::new().expect("tempdir");
+    let vault_path = dir.path().join("vault.vard");
+    let store = Arc::new(InMemorySecretStore::new());
+
+    let mut session = VaultSession::init_argon2id(
+        &vault_path,
+        store,
+        "master-pw-123",
+        Argon2Params::fast_for_tests(),
+        100.0,
+    )
+    .expect("init argon2id");
+
+    session.data_mut().unwrap().settings.auto_lock_timeout_secs = Some(60);
+    session.data_mut().unwrap().hosts.push(sample_host());
+    session.save().expect("save");
+
+    // Before timeout elapses: stays unlocked.
+    assert!(!session.check_auto_lock(130.0));
+    assert!(session.is_unlocked());
+    assert!(session.has_active_dek());
+
+    // Activity refreshes the idle timer.
+    session.record_activity(150.0);
+    assert!(!session.check_auto_lock(209.0));
+    assert!(session.is_unlocked());
+
+    // At 150 + 60 = 210s: auto-lock triggers and drops/zeroizes DEK + decrypted records.
+    assert!(session.check_auto_lock(210.0));
+    assert!(!session.is_unlocked());
+    assert!(!session.has_active_dek());
+    assert!(matches!(session.data(), Err(VaultError::Locked)));
+    assert!(matches!(session.save(), Err(VaultError::Locked)));
+
+    // Re-unlock with master password restores full state.
+    session
+        .unlock_with_password("master-pw-123", 215.0)
+        .expect("re-unlock");
+    assert!(session.is_unlocked());
+    assert_eq!(session.data().unwrap().hosts[0].alias, "prod-web-01");
+
+    // Manual lock immediately clears DEK.
+    session.lock();
+    assert!(!session.is_unlocked());
+    assert!(!session.has_active_dek());
+}
+
+#[test]
+fn headless_unavailable_keyring_triggers_argon2id_fallback() {
+    let dir = TempDir::new().expect("tempdir");
+    let vault_path = dir.path().join("vault.vard");
+    let unavailable_store = Arc::new(InMemorySecretStore::unavailable(
+        "D-Bus Secret Service unavailable in headless session",
+    ));
+
+    let err = match VaultSession::init_default(&vault_path, unavailable_store.clone(), 0.0) {
+        Ok(_) => panic!("init_default must fail when OS keyring is unavailable"),
+        Err(err) => err,
+    };
+    assert!(
+        matches!(err, VaultError::KeyringUnavailable(_)),
+        "expected KeyringUnavailable, got {err:?}"
+    );
+    assert!(
+        !vault_path.exists(),
+        "failed keyring init must not write any file to disk"
+    );
+
+    // Fallback to Argon2id succeeds cleanly even with unavailable keyring.
+    let mut fallback = VaultSession::init_argon2id(
+        &vault_path,
+        unavailable_store.clone(),
+        "headless-master-pw",
+        Argon2Params::fast_for_tests(),
+        1.0,
+    )
+    .expect("argon2id fallback init should succeed");
+    assert_eq!(fallback.mode(), UnlockMode::Argon2id);
+    fallback.data_mut().unwrap().hosts.push(sample_host());
+    fallback.save().expect("save fallback vault");
+    drop(fallback);
+
+    // Re-opening in headless environment starts locked and unlocks with master password.
+    let mut reopened =
+        VaultSession::open(&vault_path, unavailable_store, 2.0).expect("open argon2id vault");
+    assert!(!reopened.is_unlocked());
+    reopened
+        .unlock_with_password("headless-master-pw", 3.0)
+        .expect("unlock with password");
+    assert_eq!(reopened.data().unwrap().hosts[0].alias, "prod-web-01");
+
+    // Also verify: existing Keyring vault opened after keyring becomes unavailable reports KeyringUnavailable.
+    let kr_path = dir.path().join("keyring-vault.vard");
+    let toggle_store = Arc::new(InMemorySecretStore::new());
+    let kr_session =
+        VaultSession::init_default(&kr_path, toggle_store.clone(), 0.0).expect("init keyring");
+    drop(kr_session);
+
+    toggle_store.set_available(false);
+    let err = match VaultSession::open(&kr_path, toggle_store, 5.0) {
+        Ok(_) => panic!("opening keyring vault without keyring must fail"),
+        Err(err) => err,
+    };
+    assert!(matches!(err, VaultError::KeyringUnavailable(_)));
+}
+
+#[test]
+fn encrypted_backup_export_and_import_round_trip_without_keyring() {
+    let dir = TempDir::new().expect("tempdir");
+    let vault_path = dir.path().join("vault.vard");
+    let store = Arc::new(InMemorySecretStore::new());
+
+    let mut session = VaultSession::init_default(&vault_path, store, 0.0).expect("init keyring");
+    session.data_mut().unwrap().hosts.push(sample_host());
+    session.save().expect("save");
+
+    let backup_bytes = session
+        .export_encrypted_backup("backup-passphrase-2026", Argon2Params::fast_for_tests())
+        .expect("export encrypted backup");
+
+    let backup_text = String::from_utf8_lossy(&backup_bytes);
+    assert!(
+        !backup_text.contains("super-secret-prod-password"),
+        "backup must never leak plaintext secrets"
+    );
+    assert!(
+        !backup_text.contains("JBSWY3DPEHPK3PXP"),
+        "backup must never leak plaintext TOTP seed"
+    );
+
+    // Wrong backup password is rejected cleanly.
+    let err = VaultSession::import_encrypted_backup(&backup_bytes, "wrong-backup-pw")
+        .expect_err("wrong backup password must fail");
+    assert!(matches!(err, VaultError::InvalidPassword));
+
+    // Correct backup password restores full VaultData on a clean machine without OS Keyring.
+    let restored = VaultSession::import_encrypted_backup(&backup_bytes, "backup-passphrase-2026")
+        .expect("valid backup import");
+    assert_eq!(restored.hosts.len(), 1);
+    assert_eq!(restored.hosts[0].alias, "prod-web-01");
+    assert_eq!(
+        restored.hosts[0]
+            .password
+            .as_ref()
+            .map(SecretString::expose),
+        Some("super-secret-prod-password")
+    );
+}
+
+#[test]
+fn switch_to_keyring_rolls_back_previous_keyring_secret_and_envelope_when_disk_write_fails() {
+    let dir = TempDir::new().expect("tempdir");
+    let vault_path = dir.path().join("vault.vard");
+    let store = Arc::new(InMemorySecretStore::new());
+
+    let mut session = VaultSession::init_argon2id(
+        &vault_path,
+        store.clone(),
+        "master-pw-rollback",
+        Argon2Params::fast_for_tests(),
+        0.0,
+    )
+    .expect("init argon2id");
+    session.data_mut().unwrap().hosts.push(sample_host());
+    session.save().expect("save");
+
+    // Force atomic_write_private(&vault_path) to fail by replacing the file with a non-empty directory.
+    std::fs::remove_file(&vault_path).expect("remove vault file");
+    std::fs::create_dir(&vault_path).expect("create blocking dir");
+    std::fs::write(vault_path.join("blocker"), b"block").expect("write blocker");
+
+    // Case A: no prior keyring secret -> failed switch must NOT leave an orphaned secret behind.
+    let err = session
+        .switch_to_keyring()
+        .expect_err("disk write failure must fail switch_to_keyring");
+    assert!(matches!(err, VaultError::Io(_)));
+    assert_eq!(
+        session.mode(),
+        UnlockMode::Argon2id,
+        "envelope mode must roll back on disk write failure"
+    );
+    assert!(
+        matches!(
+            store.get_secret(DEFAULT_KEYRING_SERVICE, DEFAULT_KEYRING_ACCOUNT),
+            Err(SecretStoreError::NotFound { .. })
+        ),
+        "failed switch_to_keyring must delete newly written secret when none existed before"
+    );
+
+    // Case B: pre-existing keyring secret -> failed switch must restore the exact previous secret.
+    let prior_secret = [0x5Au8; 32];
+    store
+        .set_secret(
+            DEFAULT_KEYRING_SERVICE,
+            DEFAULT_KEYRING_ACCOUNT,
+            &prior_secret,
+        )
+        .expect("seed prior secret");
+    let err = session
+        .switch_to_keyring()
+        .expect_err("disk write failure must fail switch_to_keyring");
+    assert!(matches!(err, VaultError::Io(_)));
+    assert_eq!(session.mode(), UnlockMode::Argon2id);
+    let restored_secret = store
+        .get_secret(DEFAULT_KEYRING_SERVICE, DEFAULT_KEYRING_ACCOUNT)
+        .expect("previous keyring secret must be restored after failed disk write");
+    assert_eq!(restored_secret.as_slice(), &prior_secret);
+}
+
+#[test]
+fn switch_envelope_flushes_unsaved_in_memory_edits_so_disk_never_has_stale_ciphertext() {
+    let dir = TempDir::new().expect("tempdir");
+    let vault_path = dir.path().join("vault.vard");
+    let store = Arc::new(InMemorySecretStore::new());
+
+    let mut session =
+        VaultSession::init_default(&vault_path, store.clone(), 0.0).expect("init keyring");
+
+    // Mutate in-memory VaultData WITHOUT calling `save()`, then switch to Argon2id.
+    session.data_mut().unwrap().hosts.push(sample_host());
+    session
+        .switch_to_argon2id("flush-on-switch-pw", Argon2Params::fast_for_tests())
+        .expect("switch to argon2id");
+    drop(session);
+
+    let mut reopened = VaultSession::open(&vault_path, store.clone(), 1.0).expect("open argon2id");
+    reopened
+        .unlock_with_password("flush-on-switch-pw", 2.0)
+        .expect("unlock");
+    assert_eq!(
+        reopened.data().unwrap().hosts.len(),
+        1,
+        "switch_to_argon2id must persist dirty in-memory edits instead of writing stale ciphertext"
+    );
+    assert_eq!(reopened.data().unwrap().hosts[0].alias, "prod-web-01");
+
+    // Now mutate again WITHOUT calling `save()`, then switch back to Keyring.
+    let mut second = sample_host();
+    second.id = HostId(2);
+    second.alias = "prod-db-02".to_owned();
+    reopened.data_mut().unwrap().hosts.push(second);
+    reopened.switch_to_keyring().expect("switch to keyring");
+    drop(reopened);
+
+    let reopened_kr = VaultSession::open(&vault_path, store, 3.0).expect("open keyring");
+    assert_eq!(
+        reopened_kr.data().unwrap().hosts.len(),
+        2,
+        "switch_to_keyring must persist dirty in-memory edits instead of writing stale ciphertext"
+    );
+    assert!(
+        reopened_kr
+            .data()
+            .unwrap()
+            .hosts
+            .iter()
+            .any(|h| h.alias == "prod-db-02")
+    );
+}
+
+#[test]
+fn vault_tunnel_id_is_unified_with_app_kernel_tunnel_id() {
+    assert_eq!(
+        std::any::TypeId::of::<vault_core::TunnelId>(),
+        std::any::TypeId::of::<app_kernel::TunnelId>(),
+        "vault_core::TunnelId must be a re-export of app_kernel::TunnelId"
+    );
+}
+
+#[test]
+fn vault_host_m4_policy_fields_deserialize_backwards_compatibly_and_round_trip_encrypted() {
+    // 1. Legacy VaultHostEntry JSON without M4 policy fields must deserialize cleanly with defaults.
+    let legacy_json = r#"{
+        "id": 7,
+        "alias": "legacy-prod",
+        "label": "Legacy Prod",
+        "hostname": "10.0.0.7",
+        "port": 22,
+        "user": "ops",
+        "environment": "prod",
+        "group_id": null,
+        "tags": [],
+        "jump_chain": null,
+        "identity_file": null,
+        "password": null,
+        "passphrase": null,
+        "totp_secret": null,
+        "forward_agent": null,
+        "export_to_ssh_config": true
+    }"#;
+    let legacy: VaultHostEntry =
+        serde_json::from_str(legacy_json).expect("legacy VaultHostEntry JSON must deserialize");
+    assert!(!legacy.strict_danger_guard);
+    assert!(!legacy.auto_expect);
+    assert_eq!(legacy.auto_tmux_session, None);
+
+    // 2. New M4 policy fields must round-trip across encrypted save + reopen and MergedHost -> HostSummary.
+    let dir = TempDir::new().expect("tempdir");
+    let vault_path = dir.path().join("vault-m4.vard");
+    let store = Arc::new(InMemorySecretStore::new());
+
+    let mut session = VaultSession::init_default(&vault_path, store.clone(), 0.0).expect("init");
+    let mut entry = sample_host();
+    entry.strict_danger_guard = true;
+    entry.auto_expect = true;
+    entry.auto_tmux_session = Some("prod-ops".to_owned());
+    session.data_mut().unwrap().hosts.push(entry);
+    session.save().expect("save");
+    drop(session);
+
+    let reopened = VaultSession::open(&vault_path, store, 1.0).expect("reopen");
+    let reloaded = &reopened.data().unwrap().hosts[0];
+    assert!(reloaded.strict_danger_guard);
+    assert!(reloaded.auto_expect);
+    assert_eq!(reloaded.auto_tmux_session.as_deref(), Some("prod-ops"));
+
+    let merged = vault_core::merge_vault_and_ssh_hosts(&reopened.data().unwrap().hosts, &[]);
+    let summary = merged[0].to_summary();
+    assert!(summary.strict_danger_guard);
+    assert!(summary.auto_expect);
+    assert_eq!(summary.auto_tmux_session.as_deref(), Some("prod-ops"));
+}

@@ -1,0 +1,25 @@
+[package]
+name = "sftp-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+app-kernel.workspace = true
+bytes.workspace = true
+hex = "0.4"
+parking_lot.workspace = true
+russh.workspace = true
+russh-sftp.workspace = true
+sha2 = "0.10"
+ssh-core.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util", "rt", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+rand = "0.10"
+tempfile = "3"
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "time"] }
+
+[lints]
+workspace = true

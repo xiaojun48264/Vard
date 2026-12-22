@@ -1,0 +1,9 @@
+[
+  {"t": 0.02, "type": "mark", "name": "before_enter"},
+  {"t": 0.08, "type": "key", "name": "Enter"},
+  {"t": 0.18, "type": "mark", "name": "blocked_primary"},
+  {"t": 0.26, "type": "key", "name": "Enter"},
+  {"t": 0.36, "type": "mark", "name": "still_blocked_after_double_enter"},
+  {"t": 0.44, "type": "click", "key": "danger-guard-cancel-btn"},
+  {"t": 0.95, "type": "mark", "name": "cancelled"}
+]

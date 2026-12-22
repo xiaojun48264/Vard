@@ -1,0 +1,7 @@
+[
+  {"t": 0.02, "type": "mark", "name": "conflict_open"},
+  {"t": 0.10, "type": "click", "key": "vard-sftp-diff-mode-btn"},
+  {"t": 0.25, "type": "mark", "name": "conflict_split"},
+  {"t": 0.35, "type": "click", "key": "vard-sftp-diff-cancel-btn"},
+  {"t": 0.85, "type": "mark", "name": "conflict_closed"}
+]

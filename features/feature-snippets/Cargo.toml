@@ -1,0 +1,16 @@
+[package]
+name = "feature-snippets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+app-kernel.workspace = true
+app-kit.workspace = true
+bytes.workspace = true
+rune.workspace = true
+rune-kit.workspace = true
+vt-core.workspace = true
+
+[lints]
+workspace = true

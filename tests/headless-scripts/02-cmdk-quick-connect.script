@@ -1,0 +1,10 @@
+[
+  {"t": 0.02, "type": "mark", "name": "before_cmdk"},
+  {"t": 0.06, "type": "key", "name": "k", "cmd": true},
+  {"t": 0.16, "type": "mark", "name": "cmdk_open"},
+  {"t": 0.22, "type": "click", "key": "quick-connect-pill-prod"},
+  {"t": 0.36, "type": "click", "key": "quick-connect-pill-jump"},
+  {"t": 0.50, "type": "mark", "name": "filtered_prod_jump"},
+  {"t": 0.58, "type": "key", "name": "Escape"},
+  {"t": 1.05, "type": "mark", "name": "closed"}
+]

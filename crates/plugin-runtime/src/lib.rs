@@ -1,0 +1,444 @@
+//! Synchronous, event-loop-free `rune-psychoscript` plugin runtime for Vard (Milestone 4).
+//!
+//! Enforces `docs/architecture.md` Red Lines #4 & #6 and `ADR-0004`:
+//! - Strict bounded step (`max_steps`), CPU slice (`slice_ms`), and heap memory limits so a
+//!   runaway or infinite-loop plugin script aborts cleanly in microseconds without freezing the
+//!   Rune GPU UI thread.
+//! - Hosts all three Tier-1 Psychoscript plugins (`danger-guard`, dirty-row cached
+//!   `log-highlighter`, and stage-gated rate-limited `auto-expect`) inside isolated `SyncPluginVm`
+//!   sandboxes.
+//! - Zero sync disk I/O during `Derive`/`React`: hot-reload watches/polls plugin files on a
+//!   background OS thread and delivers reloaded source over a bounded non-blocking channel drained
+//!   in `Ingest`.
+
+#![forbid(unsafe_code)]
+
+mod auto_expect;
+mod danger_guard;
+pub mod hot_reload;
+mod log_highlighter;
+pub mod vm;
+
+pub use auto_expect::{
+    AutoExpectContext, AutoExpectDecision, AutoExpectRateLimitConfig, AutoExpectStage,
+    DEFAULT_AUTO_EXPECT_JS,
+};
+pub use danger_guard::{
+    DEFAULT_DANGER_GUARD_JS, DangerCheckContext, DangerGuardVerdict, DangerSeverity,
+};
+pub use hot_reload::{PluginHotReloader, ReloadedPluginSource};
+pub use log_highlighter::{DEFAULT_LOG_HIGHLIGHTER_JS, HighlightCacheStats, PaneHighlightCache};
+pub use vm::{SyncPluginVm, VmLimits};
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use app_kernel::{PaneId, RowHighlightSpan};
+use thiserror::Error;
+use vt_core::ViewportRow;
+
+use crate::auto_expect::{AutoExpectPlugin, AutoExpectRateLimiter, RawAutoExpectMatch};
+use crate::danger_guard::DangerGuardPlugin;
+use crate::log_highlighter::LogHighlighterPlugin;
+
+/// Supported Tier-1 Psychoscript plugin slots hosted by [`PluginRuntime`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PluginKind {
+    DangerGuard,
+    LogHighlighter,
+    AutoExpect,
+}
+
+impl PluginKind {
+    /// Relative plugin directory name under `plugins/`.
+    pub const fn dir_name(self) -> &'static str {
+        match self {
+            Self::DangerGuard => "danger-guard",
+            Self::LogHighlighter => "log-highlighter",
+            Self::AutoExpect => "auto-expect",
+        }
+    }
+
+    /// All built-in Tier-1 plugin kinds watched by `--plugin-hot`.
+    pub const ALL: [Self; 3] = [Self::DangerGuard, Self::LogHighlighter, Self::AutoExpect];
+}
+
+/// Errors produced when compiling, loading, or invoking a Psychoscript plugin.
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum PluginError {
+    #[error("plugin compile error: {0}")]
+    CompileError(String),
+    #[error("plugin exports error: {0}")]
+    InvalidExports(String),
+    #[error("plugin execution budget exceeded: {0}")]
+    ExecutionBudgetExceeded(String),
+    #[error("plugin runtime error: {0}")]
+    RuntimeError(String),
+}
+
+/// Configuration for bootstrapping [`PluginRuntime`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PluginRuntimeConfig {
+    /// Maximum VM steps per synchronous plugin entry (prevents infinite loops).
+    pub max_steps: u64,
+    /// Secondary per-entry thread-CPU slice cap in milliseconds.
+    pub slice_ms: u64,
+    /// Reachable JS heap byte limit per plugin VM.
+    pub max_heap_bytes: usize,
+    /// Optional root directory containing `<plugin>/index.js` (falls back to bundled defaults).
+    pub plugins_dir: Option<PathBuf>,
+    /// Enable background `--plugin-hot` reload watching `plugins_dir`.
+    pub hot_reload: bool,
+    /// Background polling interval for `--plugin-hot` file change detection.
+    pub hot_reload_poll_interval: Duration,
+    /// Anti-loop cooldown and sliding-window rate-limit config for `auto-expect`.
+    pub auto_expect_rate_limit: AutoExpectRateLimitConfig,
+}
+
+impl Default for PluginRuntimeConfig {
+    fn default() -> Self {
+        let vm = VmLimits::default();
+        Self {
+            max_steps: vm.max_steps,
+            slice_ms: vm.slice_ms,
+            max_heap_bytes: vm.max_heap_bytes,
+            plugins_dir: None,
+            hot_reload: false,
+            hot_reload_poll_interval: Duration::from_millis(120),
+            auto_expect_rate_limit: AutoExpectRateLimitConfig::default(),
+        }
+    }
+}
+
+impl PluginRuntimeConfig {
+    pub fn vm_limits(&self) -> VmLimits {
+        VmLimits {
+            max_steps: self.max_steps,
+            slice_ms: self.slice_ms,
+            max_heap_bytes: self.max_heap_bytes,
+            ..VmLimits::default()
+        }
+    }
+}
+
+/// Host runtime managing synchronous Psychoscript plugins and non-blocking hot reloads.
+#[derive(Debug)]
+pub struct PluginRuntime {
+    limits: VmLimits,
+    danger_guard: DangerGuardPlugin,
+    log_highlighter: LogHighlighterPlugin,
+    auto_expect: AutoExpectPlugin,
+    auto_expect_limiter: AutoExpectRateLimiter,
+    hot_reloader: Option<PluginHotReloader>,
+    reload_generation: u64,
+    log_highlighter_generation: u64,
+    auto_expect_generation: u64,
+    last_reload_error: Option<String>,
+}
+
+impl PluginRuntime {
+    /// Initializes the runtime without a UI wake callback.
+    pub fn new(config: PluginRuntimeConfig) -> Result<Self, PluginError> {
+        Self::build(config, None)
+    }
+
+    /// Initializes the runtime with a wake callback triggered whenever the background
+    /// `--plugin-hot` thread detects and queues a modified plugin source.
+    pub fn new_with_waker<W>(config: PluginRuntimeConfig, wake: W) -> Result<Self, PluginError>
+    where
+        W: Fn() + Send + Sync + 'static,
+    {
+        Self::build(config, Some(Arc::new(wake)))
+    }
+
+    fn build(
+        config: PluginRuntimeConfig,
+        wake: Option<Arc<dyn Fn() + Send + Sync + 'static>>,
+    ) -> Result<Self, PluginError> {
+        let limits = config.vm_limits();
+        let mut initial_map = HashMap::new();
+        let mut last_reload_error: Option<String> = None;
+
+        let dg_disk = config
+            .plugins_dir
+            .as_deref()
+            .and_then(|dir| read_plugin_entry_from_dir(dir, PluginKind::DangerGuard));
+        let danger_guard = load_with_fallback(
+            dg_disk.as_deref(),
+            DEFAULT_DANGER_GUARD_JS,
+            |src| DangerGuardPlugin::load(src, limits),
+            &mut last_reload_error,
+        )?;
+        if let Some(src) = dg_disk {
+            initial_map.insert(PluginKind::DangerGuard, src);
+        }
+
+        let hl_disk = config
+            .plugins_dir
+            .as_deref()
+            .and_then(|dir| read_plugin_entry_from_dir(dir, PluginKind::LogHighlighter));
+        let log_highlighter = load_with_fallback(
+            hl_disk.as_deref(),
+            DEFAULT_LOG_HIGHLIGHTER_JS,
+            |src| LogHighlighterPlugin::load(src, limits),
+            &mut last_reload_error,
+        )?;
+        if let Some(src) = hl_disk {
+            initial_map.insert(PluginKind::LogHighlighter, src);
+        }
+
+        let ae_disk = config
+            .plugins_dir
+            .as_deref()
+            .and_then(|dir| read_plugin_entry_from_dir(dir, PluginKind::AutoExpect));
+        let auto_expect = load_with_fallback(
+            ae_disk.as_deref(),
+            DEFAULT_AUTO_EXPECT_JS,
+            |src| AutoExpectPlugin::load(src, limits),
+            &mut last_reload_error,
+        )?;
+        if let Some(src) = ae_disk {
+            initial_map.insert(PluginKind::AutoExpect, src);
+        }
+
+        let hot_reloader = if config.hot_reload
+            && let Some(dir) = config.plugins_dir
+        {
+            Some(PluginHotReloader::spawn(
+                dir,
+                PluginKind::ALL.to_vec(),
+                config.hot_reload_poll_interval,
+                initial_map,
+                wake,
+            ))
+        } else {
+            None
+        };
+
+        Ok(Self {
+            limits,
+            danger_guard,
+            log_highlighter,
+            auto_expect,
+            auto_expect_limiter: AutoExpectRateLimiter::new(config.auto_expect_rate_limit),
+            hot_reloader,
+            reload_generation: 0,
+            log_highlighter_generation: 0,
+            auto_expect_generation: 0,
+            last_reload_error,
+        })
+    }
+
+    /// Attaches or replaces the wake callback for an active `--plugin-hot` background watcher.
+    pub fn set_waker<W>(&self, wake: W)
+    where
+        W: Fn() + Send + Sync + 'static,
+    {
+        if let Some(reloader) = &self.hot_reloader {
+            reloader.set_waker(wake);
+        }
+    }
+
+    /// Whether `--plugin-hot` background watching is currently active.
+    pub fn is_hot_reload_enabled(&self) -> bool {
+        self.hot_reloader.is_some()
+    }
+
+    /// Phase 1 (`Ingest`): non-blockingly drains reloaded JS sources produced by the background
+    /// `PluginHotReloader` thread and swaps VMs atomically.
+    ///
+    /// Performs ZERO disk I/O on the calling (Rune UI) thread. Returns `true` if at least one
+    /// plugin reload event was processed (whether applied or recorded as a fail-safe error).
+    pub fn ingest_hot_reloads(&mut self) -> bool {
+        let Some(reloader) = &self.hot_reloader else {
+            return false;
+        };
+        let pending = reloader.drain_nonblocking();
+        if pending.is_empty() {
+            return false;
+        }
+        for ev in pending {
+            match ev.kind {
+                PluginKind::DangerGuard => {
+                    let _ = self.reload_danger_guard_source(&ev.source);
+                }
+                PluginKind::LogHighlighter => {
+                    let _ = self.reload_log_highlighter_source(&ev.source);
+                }
+                PluginKind::AutoExpect => {
+                    let _ = self.reload_auto_expect_source(&ev.source);
+                }
+            }
+        }
+        true
+    }
+
+    /// Synchronously evaluates **Danger Guard** for one outgoing command context.
+    pub fn check_danger(
+        &mut self,
+        ctx: &DangerCheckContext,
+    ) -> Result<DangerGuardVerdict, PluginError> {
+        self.danger_guard.check(ctx)
+    }
+
+    /// Synchronously highlights one dirty visible terminal [`ViewportRow`] with column-bounded
+    /// [`RowHighlightSpan`]s (accounting for wide CJK cells).
+    pub fn highlight_viewport_row(
+        &mut self,
+        vrow: &ViewportRow,
+    ) -> Result<Vec<RowHighlightSpan>, PluginError> {
+        self.log_highlighter.highlight_viewport_row(vrow)
+    }
+
+    /// Synchronously evaluates controlled `auto-expect` against one gated output line, enforcing
+    /// both the stage safety gate (`Inactive` -> immediate `NoMatch`) and anti-loop rate limits.
+    pub fn evaluate_auto_expect(
+        &mut self,
+        ctx: &AutoExpectContext,
+        now_secs: f64,
+    ) -> Result<AutoExpectDecision, PluginError> {
+        if ctx.stage == AutoExpectStage::Inactive || ctx.line.trim().is_empty() {
+            return Ok(AutoExpectDecision::NoMatch);
+        }
+        match self.auto_expect.match_line(ctx)? {
+            RawAutoExpectMatch::None => Ok(AutoExpectDecision::NoMatch),
+            RawAutoExpectMatch::Send {
+                rule_id,
+                response,
+                summary,
+            } => match self
+                .auto_expect_limiter
+                .check_and_record(ctx.pane_id, &rule_id, now_secs)
+            {
+                Ok(()) => Ok(AutoExpectDecision::Send {
+                    rule_id,
+                    response,
+                    summary,
+                }),
+                Err(reason) => Ok(AutoExpectDecision::RateLimited {
+                    rule_id,
+                    summary,
+                    reason,
+                }),
+            },
+        }
+    }
+
+    /// Clears `auto-expect` rate-limiter history for a closed **Pane**.
+    pub fn clear_auto_expect_pane(&mut self, pane_id: PaneId) {
+        self.auto_expect_limiter.clear_pane(pane_id);
+    }
+
+    /// Compiles and swaps a new **Danger Guard** JS source atomically (fail-safe retains prior VM).
+    pub fn reload_danger_guard_source(&mut self, source: &str) -> Result<(), PluginError> {
+        match DangerGuardPlugin::load(source, self.limits) {
+            Ok(next) => {
+                self.danger_guard = next;
+                self.reload_generation = self.reload_generation.saturating_add(1);
+                self.last_reload_error = None;
+                Ok(())
+            }
+            Err(err) => {
+                self.last_reload_error = Some(err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    /// Compiles and swaps a new `log-highlighter` JS source atomically (increments
+    /// `log_highlighter_generation` so per-Pane caches invalidate cleanly on the next `Derive`).
+    pub fn reload_log_highlighter_source(&mut self, source: &str) -> Result<(), PluginError> {
+        match LogHighlighterPlugin::load(source, self.limits) {
+            Ok(next) => {
+                self.log_highlighter = next;
+                self.reload_generation = self.reload_generation.saturating_add(1);
+                self.log_highlighter_generation = self.log_highlighter_generation.saturating_add(1);
+                self.last_reload_error = None;
+                Ok(())
+            }
+            Err(err) => {
+                self.last_reload_error = Some(err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    /// Compiles and swaps a new `auto-expect` JS source atomically (fail-safe retains prior VM).
+    pub fn reload_auto_expect_source(&mut self, source: &str) -> Result<(), PluginError> {
+        match AutoExpectPlugin::load(source, self.limits) {
+            Ok(next) => {
+                self.auto_expect = next;
+                self.reload_generation = self.reload_generation.saturating_add(1);
+                self.auto_expect_generation = self.auto_expect_generation.saturating_add(1);
+                self.last_reload_error = None;
+                Ok(())
+            }
+            Err(err) => {
+                self.last_reload_error = Some(err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    /// Total number of successful plugin hot-reloads applied across all plugin slots since startup.
+    pub fn reload_generation(&self) -> u64 {
+        self.reload_generation
+    }
+
+    /// Monotonic generation incremented whenever `log-highlighter` is reloaded (drives cache invalidation).
+    pub fn log_highlighter_generation(&self) -> u64 {
+        self.log_highlighter_generation
+    }
+
+    /// Monotonic generation incremented whenever `auto-expect` is reloaded.
+    pub fn auto_expect_generation(&self) -> u64 {
+        self.auto_expect_generation
+    }
+
+    /// Most recent plugin reload error, if the latest hot-reload failed and retained the prior VM.
+    pub fn last_reload_error(&self) -> Option<&str> {
+        self.last_reload_error.as_deref()
+    }
+}
+
+fn load_with_fallback<T>(
+    disk_source: Option<&str>,
+    bundled_default: &str,
+    loader: impl Fn(&str) -> Result<T, PluginError>,
+    last_reload_error: &mut Option<String>,
+) -> Result<T, PluginError> {
+    if let Some(src) = disk_source {
+        match loader(src) {
+            Ok(plugin) => Ok(plugin),
+            Err(err) => {
+                *last_reload_error = Some(err.to_string());
+                loader(bundled_default)
+            }
+        }
+    } else {
+        loader(bundled_default)
+    }
+}
+
+pub(crate) fn resolve_plugin_entry_path(
+    plugins_dir: &std::path::Path,
+    kind: PluginKind,
+) -> Option<PathBuf> {
+    let plugin_dir = plugins_dir.join(kind.dir_name());
+    let index_js = plugin_dir.join("index.js");
+    if index_js.is_file() {
+        return Some(index_js);
+    }
+    let named_js = plugin_dir.join(format!("{}.js", kind.dir_name()));
+    if named_js.is_file() {
+        return Some(named_js);
+    }
+    None
+}
+
+fn read_plugin_entry_from_dir(plugins_dir: &std::path::Path, kind: PluginKind) -> Option<String> {
+    let path = resolve_plugin_entry_path(plugins_dir, kind)?;
+    std::fs::read_to_string(path).ok()
+}

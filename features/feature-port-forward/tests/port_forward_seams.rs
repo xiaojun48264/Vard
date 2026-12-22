@@ -1,0 +1,401 @@
+use app_kernel::{
+    AppCommand, AppEvent, Environment, HostId, HostSource, HostSummary, TunnelDraft, TunnelEvent,
+    TunnelHost, TunnelId, TunnelKind, TunnelSpec, TunnelStatus, TunnelTrafficSnapshot, VaultHost,
+    VaultLockState, VaultStatusProjection, VaultUnlockMode,
+};
+use feature_port_forward::{
+    PortForwardAction, PortForwardState, TunnelFormField, format_bytes_compact,
+};
+use vt_core::{TerminalKey, TerminalModifiers};
+
+struct FakeTunnelHost {
+    hosts: Vec<HostSummary>,
+    focused_host: Option<(HostId, String)>,
+    tunnels: Vec<TunnelSpec>,
+    next_id: u64,
+    queued_events: Vec<TunnelEvent>,
+    commands: Vec<AppCommand>,
+    emitted_events: Vec<AppEvent>,
+    vault_dirty_count: usize,
+}
+
+impl FakeTunnelHost {
+    fn with_two_hosts() -> Self {
+        Self {
+            hosts: vec![
+                HostSummary {
+                    host_id: HostId(10),
+                    alias: "prod-db".to_owned(),
+                    label: "prod-db".to_owned(),
+                    hostname: "10.0.1.10".to_owned(),
+                    port: 22,
+                    user: Some("ops".to_owned()),
+                    environment: Environment::Prod,
+                    group_id: None,
+                    jump_chain: Vec::new(),
+                    identity_file: None,
+                    export_to_ssh_config: true,
+                    strict_danger_guard: false,
+                    auto_expect: false,
+                    auto_tmux_session: None,
+                    tags: Vec::new(),
+                    source: HostSource::Vault,
+                },
+                HostSummary {
+                    host_id: HostId(20),
+                    alias: "dev-box".to_owned(),
+                    label: "dev-box".to_owned(),
+                    hostname: "10.0.2.20".to_owned(),
+                    port: 22,
+                    user: Some("dev".to_owned()),
+                    environment: Environment::Dev,
+                    group_id: None,
+                    jump_chain: Vec::new(),
+                    identity_file: None,
+                    export_to_ssh_config: true,
+                    strict_danger_guard: false,
+                    auto_expect: false,
+                    auto_tmux_session: None,
+                    tags: Vec::new(),
+                    source: HostSource::Vault,
+                },
+            ],
+            focused_host: Some((HostId(10), "prod-db".to_owned())),
+            tunnels: vec![TunnelSpec::local(
+                TunnelId(1),
+                HostId(10),
+                "Postgres Primary",
+                "127.0.0.1",
+                5432,
+                "127.0.0.1",
+                5432,
+                false,
+            )],
+            next_id: 2,
+            queued_events: Vec::new(),
+            commands: Vec::new(),
+            emitted_events: Vec::new(),
+            vault_dirty_count: 0,
+        }
+    }
+}
+
+impl VaultHost for FakeTunnelHost {
+    fn vault_status(&self) -> VaultStatusProjection {
+        VaultStatusProjection {
+            lock_state: VaultLockState::Unlocked {
+                mode: VaultUnlockMode::Keyring,
+            },
+            host_count: self.hosts.len(),
+            snippet_count: 0,
+            tunnel_count: self.tunnels.len(),
+            ssh_config_diagnostics: Vec::new(),
+            managed_export_enabled: false,
+            managed_include_configured: false,
+            last_error: None,
+        }
+    }
+
+    fn host_summaries(&self) -> Vec<HostSummary> {
+        self.hosts.clone()
+    }
+
+    fn tunnel_specs(&self) -> Vec<TunnelSpec> {
+        self.tunnels.clone()
+    }
+
+    fn upsert_tunnel(&mut self, draft: TunnelDraft) -> Result<TunnelId, String> {
+        draft.validate()?;
+        if let Some(id) = draft.id {
+            let spec = draft.into_spec(id);
+            if let Some(existing) = self.tunnels.iter_mut().find(|t| t.id == id) {
+                *existing = spec;
+            } else {
+                self.tunnels.push(spec);
+            }
+            Ok(id)
+        } else {
+            let id = TunnelId(self.next_id);
+            self.next_id += 1;
+            self.tunnels.push(draft.into_spec(id));
+            Ok(id)
+        }
+    }
+
+    fn delete_tunnel(&mut self, tunnel_id: TunnelId) -> Result<bool, String> {
+        let before = self.tunnels.len();
+        self.tunnels.retain(|t| t.id != tunnel_id);
+        Ok(self.tunnels.len() != before)
+    }
+
+    fn mark_vault_dirty(&mut self) {
+        self.vault_dirty_count += 1;
+    }
+
+    fn mark_vard_ssh_config_dirty(&mut self) {}
+}
+
+impl TunnelHost for FakeTunnelHost {
+    fn drain_tunnel_events(&mut self) -> Vec<TunnelEvent> {
+        std::mem::take(&mut self.queued_events)
+    }
+
+    fn focused_tunnel_host(&self) -> Option<(HostId, String)> {
+        self.focused_host.clone()
+    }
+
+    fn push_tunnel_command(&mut self, cmd: AppCommand) {
+        self.commands.push(cmd);
+    }
+
+    fn emit_tunnel_event(&mut self, event: AppEvent) {
+        self.emitted_events.push(event);
+    }
+}
+
+#[test]
+fn card_toggle_emits_start_and_stop_commands_via_narrow_tunnel_host() {
+    let mut host = FakeTunnelHost::with_two_hosts();
+    let mut state = PortForwardState::new();
+    assert!(state.derive(&mut host));
+
+    // Initially Stopped -> Toggle emits TunnelStart.
+    assert!(state.react_action(PortForwardAction::ToggleTunnel(TunnelId(1)), &mut host));
+    assert_eq!(
+        host.commands,
+        vec![AppCommand::TunnelStart {
+            tunnel_id: TunnelId(1)
+        }]
+    );
+    host.commands.clear();
+
+    // Simulate runtime transitioning tunnel to Active via Ingest.
+    host.queued_events.push(TunnelEvent::StatusChanged {
+        tunnel_id: TunnelId(1),
+        host_id: HostId(10),
+        status: TunnelStatus::Active,
+        effective_bind_port: Some(5432),
+    });
+    assert!(state.ingest(&mut host));
+    assert_eq!(state.status(TunnelId(1)), TunnelStatus::Active);
+
+    // Now Active -> Toggle emits TunnelStop.
+    assert!(state.react_action(PortForwardAction::ToggleTunnel(TunnelId(1)), &mut host));
+    assert_eq!(
+        host.commands,
+        vec![AppCommand::TunnelStop {
+            tunnel_id: TunnelId(1)
+        }]
+    );
+}
+
+#[test]
+fn crud_persists_through_vault_host_marks_vault_dirty_and_stops_deleted_tunnel() {
+    let mut host = FakeTunnelHost::with_two_hosts();
+    let mut state = PortForwardState::new();
+    state.derive(&mut host);
+
+    // Create a -D SOCKS5 tunnel through the form + keyboard entry seam.
+    state.react_action(PortForwardAction::OpenCreateForm, &mut host);
+    assert!(state.is_form_open());
+    state.react_action(
+        PortForwardAction::SetFormKind(TunnelKind::Dynamic),
+        &mut host,
+    );
+    state.react_action(
+        PortForwardAction::FocusFormField(TunnelFormField::Name),
+        &mut host,
+    );
+    for ch in "Office SOCKS".chars() {
+        state.react_key(
+            &TerminalKey::Text(ch.to_string()),
+            TerminalModifiers::NONE,
+            &mut host,
+        );
+    }
+    state.react_action(
+        PortForwardAction::FocusFormField(TunnelFormField::BindPort),
+        &mut host,
+    );
+    for _ in 0..8 {
+        state.react_key(&TerminalKey::Backspace, TerminalModifiers::NONE, &mut host);
+    }
+    for ch in "1080".chars() {
+        state.react_key(
+            &TerminalKey::Text(ch.to_string()),
+            TerminalModifiers::NONE,
+            &mut host,
+        );
+    }
+    state.react_action(PortForwardAction::ToggleFormAutoStart, &mut host);
+    state.react_action(PortForwardAction::SubmitForm, &mut host);
+
+    assert!(!state.is_form_open());
+    assert_eq!(host.vault_dirty_count, 1);
+    assert_eq!(host.tunnels.len(), 2);
+    let created_id = {
+        let created = &host.tunnels[1];
+        assert_eq!(created.kind, TunnelKind::Dynamic);
+        assert_eq!(created.bind_port, 1080);
+        assert!(created.auto_start);
+        created.id
+    };
+    assert!(host.emitted_events.iter().any(|e| matches!(
+        e,
+        AppEvent::TunnelSaved {
+            tunnel_id,
+            host_id: HostId(10)
+        } if *tunnel_id == created_id
+    )));
+
+    // Edit existing tunnel via SaveDraft -> marks vault_dirty again.
+    let mut edit_draft = TunnelDraft {
+        id: Some(TunnelId(1)),
+        host_id: HostId(10),
+        name: "Postgres Read Replica".to_owned(),
+        kind: TunnelKind::Local,
+        bind_addr: "127.0.0.1".to_owned(),
+        bind_port: 15432,
+        target_host: Some("10.0.1.50".to_owned()),
+        target_port: Some(5432),
+        auto_start: true,
+    };
+    state.react_action(PortForwardAction::SaveDraft(edit_draft.clone()), &mut host);
+    assert_eq!(host.vault_dirty_count, 2);
+    assert_eq!(host.tunnels[0].name, "Postgres Read Replica");
+    assert_eq!(host.tunnels[0].bind_port, 15432);
+
+    // Invalid draft rejected without dirtying Vault.
+    edit_draft.name = "   ".to_owned();
+    state.react_action(PortForwardAction::SaveDraft(edit_draft), &mut host);
+    assert_eq!(host.vault_dirty_count, 2);
+    assert!(
+        host.emitted_events
+            .iter()
+            .any(|e| matches!(e, AppEvent::TunnelValidationFailed { .. }))
+    );
+
+    // Delete tunnel -> marks vault_dirty AND emits TunnelStop so any live port is released.
+    host.commands.clear();
+    state.react_action(PortForwardAction::DeleteTunnel(created_id), &mut host);
+    assert_eq!(host.vault_dirty_count, 3);
+    assert_eq!(host.tunnels.len(), 1);
+    assert_eq!(
+        host.commands,
+        vec![AppCommand::TunnelStop {
+            tunnel_id: created_id
+        }]
+    );
+    assert!(
+        host.emitted_events.iter().any(
+            |e| matches!(e, AppEvent::TunnelDeleted { tunnel_id } if *tunnel_id == created_id)
+        )
+    );
+}
+
+#[test]
+fn ingest_updates_live_traffic_status_and_card_projections_with_host_filter() {
+    let mut host = FakeTunnelHost::with_two_hosts();
+    host.tunnels.push(TunnelSpec::remote(
+        TunnelId(2),
+        HostId(20),
+        "Dev Callback",
+        "0.0.0.0",
+        9000,
+        "127.0.0.1",
+        3000,
+        false,
+    ));
+
+    let mut state = PortForwardState::new();
+    state.derive(&mut host);
+    assert_eq!(state.cards().len(), 2);
+
+    host.queued_events.push(TunnelEvent::StatusChanged {
+        tunnel_id: TunnelId(1),
+        host_id: HostId(10),
+        status: TunnelStatus::Active,
+        effective_bind_port: Some(5432),
+    });
+    host.queued_events.push(TunnelEvent::TrafficUpdated {
+        tunnel_id: TunnelId(1),
+        host_id: HostId(10),
+        traffic: TunnelTrafficSnapshot {
+            bytes_tx: 2048,
+            bytes_rx: 8192,
+            active_connections: 3,
+        },
+    });
+    host.queued_events.push(TunnelEvent::StatusChanged {
+        tunnel_id: TunnelId(2),
+        host_id: HostId(20),
+        status: TunnelStatus::Error("port 9000 in use".to_owned()),
+        effective_bind_port: None,
+    });
+
+    assert!(state.ingest(&mut host));
+
+    let card1 = state.card(TunnelId(1)).expect("card 1");
+    assert_eq!(card1.host_label, "prod-db");
+    assert_eq!(card1.status, TunnelStatus::Active);
+    assert_eq!(card1.traffic.bytes_tx, 2048);
+    assert_eq!(card1.traffic.bytes_rx, 8192);
+    assert_eq!(card1.traffic.active_connections, 3);
+
+    let card2 = state.card(TunnelId(2)).expect("card 2");
+    assert_eq!(card2.host_label, "dev-box");
+    assert_eq!(
+        card2.status,
+        TunnelStatus::Error("port 9000 in use".to_owned())
+    );
+
+    // Filter to focused host (HostId(10)) -> shows only card 1.
+    state.react_action(PortForwardAction::ToggleHostFilter, &mut host);
+    assert!(state.filter_focused_host_only());
+    let filtered = state.cards();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].spec.id, TunnelId(1));
+
+    assert_eq!(format_bytes_compact(512), "512 B");
+    assert_eq!(format_bytes_compact(2048), "2.0 KiB");
+    assert_eq!(format_bytes_compact(3 * 1024 * 1024), "3.0 MiB");
+}
+
+#[test]
+fn form_consumes_paste_and_ime_only_when_open_preserving_lossless_terminal_input() {
+    let mut host = FakeTunnelHost::with_two_hosts();
+    let mut state = PortForwardState::new();
+    state.derive(&mut host);
+
+    // Panel open, form closed -> keys, paste, and IME MUST NOT be intercepted (Red Line #5).
+    state.set_panel_open(true);
+    assert!(!state.react_key(
+        &TerminalKey::Text("c".to_owned()),
+        TerminalModifiers {
+            ctrl: true,
+            ..TerminalModifiers::NONE
+        },
+        &mut host,
+    ));
+    assert!(!state.react_paste("hello"));
+    assert!(!state.react_ime_commit("world"));
+
+    // Open form -> paste and IME populate the active field (filtering non-digits on port fields).
+    state.react_action(PortForwardAction::OpenCreateForm, &mut host);
+    assert!(state.react_paste("Staging DB\n"));
+    assert_eq!(state.editor().name, "Staging DB");
+
+    state.react_action(
+        PortForwardAction::FocusFormField(TunnelFormField::BindPort),
+        &mut host,
+    );
+    state.react_action(
+        PortForwardAction::FocusFormField(TunnelFormField::TargetPort),
+        &mut host,
+    );
+    for _ in 0..4 {
+        state.react_key(&TerminalKey::Backspace, TerminalModifiers::NONE, &mut host);
+    }
+    assert!(state.react_ime_commit("54ab32"));
+    assert_eq!(state.editor().target_port, "5432");
+}

@@ -18,12 +18,10 @@ const GHOSTTY_VT_VERSION: &str = "1.1.0";
 const RELEASE_BASE_URL: &str = "https://release.files.ghostty.org/libghostty-vt/1.1.0";
 
 const WIN_X86_64_ARCHIVE: &str = "ghostty-vt-1.1.0-x86_64-windows-gnu.zip";
-const WIN_X86_64_SHA256: &str =
-    "60682358c929102311e06f73581359bbf2f14deeb6aa146ceb56d013755a2d7c";
+const WIN_X86_64_SHA256: &str = "60682358c929102311e06f73581359bbf2f14deeb6aa146ceb56d013755a2d7c";
 
 const WIN_AARCH64_ARCHIVE: &str = "ghostty-vt-1.1.0-aarch64-windows-gnu.zip";
-const WIN_AARCH64_SHA256: &str =
-    "23186ef7ae9984d3a490f576694b24f8519144fefc88b4dc56192356e7e04d3e";
+const WIN_AARCH64_SHA256: &str = "23186ef7ae9984d3a490f576694b24f8519144fefc88b4dc56192356e7e04d3e";
 
 const MACOS_XCFRAMEWORK_ARCHIVE: &str = "ghostty-vt-1.1.0.xcframework.zip";
 const MACOS_XCFRAMEWORK_SHA256: &str =
@@ -240,15 +238,29 @@ fn download_file(url: &str, dst: &Path) {
     };
 
     let status = std::process::Command::new(&curl)
-        .args(["--fail", "--location", "--silent", "--show-error", "--output"])
+        .args([
+            "--fail",
+            "--location",
+            "--silent",
+            "--show-error",
+            "--output",
+        ])
         .arg(&tmp)
         .arg(url)
         .status()
-        .unwrap_or_else(|e| panic!("failed to run `{}` to download `{url}`: {e}", curl.display()));
+        .unwrap_or_else(|e| {
+            panic!(
+                "failed to run `{}` to download `{url}`: {e}",
+                curl.display()
+            )
+        });
 
     if !status.success() {
         let _ = fs::remove_file(&tmp);
-        panic!("`{}` exited with {status} while downloading `{url}`", curl.display());
+        panic!(
+            "`{}` exited with {status} while downloading `{url}`",
+            curl.display()
+        );
     }
 
     fs::rename(&tmp, dst).unwrap_or_else(|e| {
@@ -265,7 +277,9 @@ fn verify_sha256(path: &Path, expected_hex: &str) -> Result<(), String> {
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
-        let n = file.read(&mut buf).map_err(|e| format!("read error: {e}"))?;
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("read error: {e}"))?;
         if n == 0 {
             break;
         }

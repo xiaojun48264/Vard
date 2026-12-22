@@ -1,14 +1,21 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use app_kernel::{
-    AppCommand, AppEvent, Environment, HostId, PaneId, PaneSummary, PtySendResult, TabId,
-    TerminalHost, WorkspaceHost, WorkspaceSummary,
+    AppCommand, AppEvent, Environment, HostExplorerHost, HostId, HostSummary, PaneId, PaneSummary,
+    PtySendResult, TabId, TerminalHost, VaultHost, VaultLockState, VaultStatusProjection,
+    VaultUnlockMode, WorkspaceHost, WorkspaceSummary,
 };
 use bytes::Bytes;
-use vard_desktop::AppState;
-use vard_desktop::tick::{FrameCtx, TickHost, TickInput, run_tick};
+use crossbeam_channel::{Receiver, TryRecvError};
+use feature_terminal_surface::HoverLinkAction;
+use vard_desktop::tick::{FrameCtx, PENDING_PTY_OUTBOUND_CAPACITY, TickHost, TickInput, run_tick};
+use vard_desktop::{AppState, DesktopHost};
 use vt_core::{
-    PtyOutbound, RenderSnapshot, TerminalKey, TerminalModifiers, VtControl, VtEffectEvent,
+    Cell, CellStyle, CellWidth, GridPos, MouseButton, MouseEncodingFormat, MouseModeState,
+    MouseTrackingMode, PtyOutbound, RenderSnapshot, TerminalKey, TerminalModifiers, ViewportGrid,
+    ViewportRow, VtControl, VtEffectEvent,
 };
 
 struct FakeHost {
@@ -20,6 +27,7 @@ struct FakeHost {
     pending_vt_events: Vec<VtEffectEvent>,
     sent_vt_controls: Vec<VtControl>,
     sent_pty_outbounds: Vec<PtyOutbound>,
+    pending_copy_replies: VecDeque<(PaneId, Receiver<String>)>,
     pty_send_mode: PtySendResult,
     commands: VecDeque<AppCommand>,
     events: Vec<AppEvent>,
@@ -47,6 +55,7 @@ impl FakeHost {
             pending_vt_events: Vec::new(),
             sent_vt_controls: Vec::new(),
             sent_pty_outbounds: Vec::new(),
+            pending_copy_replies: VecDeque::new(),
             pty_send_mode: PtySendResult::Sent,
             commands: VecDeque::new(),
             events: Vec::new(),
@@ -118,6 +127,109 @@ impl WorkspaceHost for FakeHost {
     }
 }
 
+impl VaultHost for FakeHost {
+    fn vault_status(&self) -> VaultStatusProjection {
+        VaultStatusProjection {
+            lock_state: VaultLockState::Unlocked {
+                mode: VaultUnlockMode::Keyring,
+            },
+            host_count: 0,
+            snippet_count: 0,
+            tunnel_count: 0,
+            ssh_config_diagnostics: Vec::new(),
+            managed_export_enabled: false,
+            managed_include_configured: false,
+            last_error: None,
+        }
+    }
+
+    fn host_summaries(&self) -> Vec<HostSummary> {
+        Vec::new()
+    }
+
+    fn mark_vault_dirty(&mut self) {}
+
+    fn mark_vard_ssh_config_dirty(&mut self) {}
+}
+
+impl HostExplorerHost for FakeHost {
+    fn push_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+
+    fn emit_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
+}
+
+impl app_kernel::SftpHost for FakeHost {
+    fn drain_sftp_events(&mut self) -> Vec<app_kernel::SftpEvent> {
+        Vec::new()
+    }
+
+    fn push_sftp_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+
+    fn emit_sftp_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
+}
+
+impl app_kernel::MetricsHost for FakeHost {
+    fn drain_metrics_samples(&mut self) -> Vec<app_kernel::MetricsSample> {
+        Vec::new()
+    }
+
+    fn focused_metrics_target(&self) -> Option<app_kernel::MetricsTarget> {
+        None
+    }
+
+    fn queue_metrics_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+
+    fn emit_metrics_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
+}
+
+impl app_kernel::TunnelHost for FakeHost {
+    fn drain_tunnel_events(&mut self) -> Vec<app_kernel::TunnelEvent> {
+        Vec::new()
+    }
+
+    fn focused_tunnel_host(&self) -> Option<(app_kernel::HostId, String)> {
+        None
+    }
+
+    fn push_tunnel_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+
+    fn emit_tunnel_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
+}
+
+impl app_kernel::SnippetsHost for FakeHost {
+    fn snippet_pane_summaries(&self) -> Vec<PaneSummary> {
+        vec![self.summary.clone()]
+    }
+
+    fn snippet_focused_pane(&self) -> Option<PaneId> {
+        Some(self.owned_pane_id)
+    }
+
+    fn queue_snippet_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+
+    fn emit_snippet_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
+}
+
 impl TickHost for FakeHost {
     fn send_vt_control(&mut self, pane_id: PaneId, ctrl: VtControl) -> bool {
         if pane_id != self.owned_pane_id {
@@ -135,6 +247,34 @@ impl TickHost for FakeHost {
             self.sent_pty_outbounds.push(outbound);
         }
         self.pty_send_mode
+    }
+
+    fn request_copy_selection(&mut self, pane_id: PaneId, start: GridPos, end: GridPos) -> bool {
+        if pane_id != self.owned_pane_id {
+            return false;
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.sent_vt_controls.push(VtControl::CopySelection {
+            start,
+            end,
+            reply: tx,
+        });
+        self.pending_copy_replies.push_back((pane_id, rx));
+        true
+    }
+
+    fn drain_completed_copies(&mut self) -> Vec<(PaneId, String)> {
+        let mut completed = Vec::new();
+        let mut remaining = VecDeque::new();
+        while let Some((pane_id, rx)) = self.pending_copy_replies.pop_front() {
+            match rx.try_recv() {
+                Ok(text) => completed.push((pane_id, text)),
+                Err(TryRecvError::Empty) => remaining.push_back((pane_id, rx)),
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+        self.pending_copy_replies = remaining;
+        completed
     }
 
     fn pop_command(&mut self) -> Option<AppCommand> {
@@ -186,11 +326,11 @@ fn tick_ingest_swaps_snapshot_only_when_dirty_and_skips_when_hidden() {
 
     run_tick(&mut state, &mut host, &frame);
 
-    assert_eq!(state.terminal.snapshot().cols, 90);
-    assert_eq!(state.terminal.snapshot().rows, 30);
+    assert_eq!(state.terminal(pane).unwrap().snapshot().cols, 90);
+    assert_eq!(state.terminal(pane).unwrap().snapshot().rows, 30);
     assert_eq!(host.summary.title, "prod-shell");
     assert_eq!(host.summary.cwd.as_deref(), Some("/etc/nginx"));
-    assert_eq!(state.terminal.bell_count(), 1);
+    assert_eq!(state.terminal(pane).unwrap().bell_count(), 1);
     assert!(
         host.events
             .contains(&AppEvent::PaneSnapshotUpdated { pane_id: pane })
@@ -293,7 +433,8 @@ fn tick_react_routes_resize_scroll_keys_focus_and_debounced_persist() {
         "Shift+PageUp must scroll into scrollback"
     );
 
-    // Non-blocking backpressure when PTY outbound channel is full.
+    // Non-blocking bounded retry queue when PTY outbound channel is transiently full:
+    // buffers without dropping and flushes FIFO once channel accepts writes again.
     host.pty_send_mode = PtySendResult::Full;
     state.push_input(TickInput::Key {
         key: TerminalKey::Text("x".into()),
@@ -307,10 +448,78 @@ fn tick_react_routes_resize_scroll_keys_focus_and_debounced_persist() {
             dark: true,
         },
     );
+    assert_eq!(state.pending_pty_outbound_len(), 1);
+    assert_eq!(state.terminal(pane).unwrap().backpressure_drops(), 0);
+    assert!(
+        !host
+            .events
+            .contains(&AppEvent::PtyBackpressure { pane_id: pane }),
+        "transient Full within bounded retry queue capacity must buffer instead of dropping"
+    );
+
+    // Recover: next tick flushes the queued byte non-blockingly in FIFO order.
+    host.pty_send_mode = PtySendResult::Sent;
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: 0.21,
+            dark: true,
+        },
+    );
+    assert_eq!(state.pending_pty_outbound_len(), 0);
+    assert!(
+        host.sent_pty_outbounds
+            .contains(&PtyOutbound::Bytes(Bytes::from_static(b"x"))),
+        "buffered outbound bytes must flush non-blockingly once PTY channel accepts sends"
+    );
+
+    // Sustained Full past PENDING_PTY_OUTBOUND_CAPACITY drops excess and emits PtyBackpressure.
+    host.pty_send_mode = PtySendResult::Full;
+    for _ in 0..=PENDING_PTY_OUTBOUND_CAPACITY {
+        state.push_input(TickInput::Key {
+            key: TerminalKey::Text("y".into()),
+            mods: TerminalModifiers::NONE,
+        });
+    }
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: 0.22,
+            dark: true,
+        },
+    );
+    assert_eq!(
+        state.pending_pty_outbound_len(),
+        PENDING_PTY_OUTBOUND_CAPACITY
+    );
+    assert_eq!(state.terminal(pane).unwrap().backpressure_drops(), 1);
     assert!(
         host.events
             .contains(&AppEvent::PtyBackpressure { pane_id: pane }),
-        "full outbound channel must never block and must emit PtyBackpressure"
+        "exceeding bounded outbound queue capacity must emit PtyBackpressure"
+    );
+
+    // Disconnected discards pending outbound bytes cleanly without counting as backpressure.
+    host.pty_send_mode = PtySendResult::Disconnected;
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: 0.25,
+            dark: true,
+        },
+    );
+    assert_eq!(state.pending_pty_outbound_len(), 0);
+    assert_eq!(
+        state.terminal(pane).unwrap().backpressure_drops(),
+        1,
+        "Disconnected must discard pending outbound bytes without incrementing backpressure_drops"
+    );
+    assert!(
+        host.events
+            .contains(&AppEvent::PtyDisconnected { pane_id: pane })
     );
 
     // FocusPane to another Pane unfocuses this Pane without breaking owned-pane lookups,
@@ -326,7 +535,7 @@ fn tick_react_routes_resize_scroll_keys_focus_and_debounced_persist() {
             dark: true,
         },
     );
-    assert!(!state.terminal.focused());
+    assert!(!state.terminal(pane).unwrap().focused());
     assert_eq!(host.pane_summary(pane).map(|s| s.pane_id), Some(pane));
 
     state.push_input(TickInput::Key {
@@ -384,4 +593,265 @@ fn tick_react_routes_resize_scroll_keys_focus_and_debounced_persist() {
         },
     );
     assert_eq!(host.persist_dispatches, 1);
+}
+
+#[test]
+fn tick_react_enforces_whitelist_passthrough_bracketed_paste_ime_copy_and_hover_actions() {
+    let pane = PaneId(1);
+    let mut state = AppState::new(pane);
+    let mut host = FakeHost::new(pane, Environment::Dev);
+    let frame = FrameCtx {
+        now_secs: 0.0,
+        dark: true,
+    };
+
+    // Seed a snapshot with scrollback, bracketed paste enabled, and a row containing a URL.
+    let url_row = ViewportRow {
+        cells: "visit https://example.com/status"
+            .chars()
+            .map(|ch| Cell {
+                text: ch.to_string(),
+                width: CellWidth::Narrow,
+                style: CellStyle::default(),
+            })
+            .collect(),
+        wrapped: false,
+    };
+    host.dirty_snapshot = Some(RenderSnapshot {
+        cols: 80,
+        rows: 10,
+        scrollback_len: 15,
+        viewport_offset: 0,
+        bracketed_paste_mode: true,
+        grid: ViewportGrid {
+            rows: vec![url_row],
+            ..ViewportGrid::default()
+        },
+        ..RenderSnapshot::default()
+    });
+    run_tick(&mut state, &mut host, &frame);
+
+    // 1. Ctrl+C and Ctrl+R MUST pass losslessly to PTY, while Ctrl+K (`takes_from_pane = true`)
+    //    opens Quick Connect without leaking bytes to PTY (Issue #8).
+    state.push_input(TickInput::Key {
+        key: TerminalKey::Text("c".into()),
+        mods: TerminalModifiers::CTRL,
+    });
+    state.push_input(TickInput::Key {
+        key: TerminalKey::Text("r".into()),
+        mods: TerminalModifiers::CTRL,
+    });
+    state.push_input(TickInput::Key {
+        key: TerminalKey::Text("k".into()),
+        mods: TerminalModifiers::CTRL,
+    });
+    run_tick(&mut state, &mut host, &frame);
+
+    assert_eq!(
+        host.sent_pty_outbounds,
+        vec![
+            PtyOutbound::Bytes(Bytes::from_static(b"\x03")),
+            PtyOutbound::Bytes(Bytes::from_static(b"\x12")),
+        ],
+        "Ctrl+C and Ctrl+R must pass losslessly to focused terminal PTY; Ctrl+K must not leak"
+    );
+    assert!(
+        state.host_explorer.is_quick_connect_open(),
+        "Ctrl+K must open Quick Connect modal even when terminal Pane is focused"
+    );
+    // Close Quick Connect before continuing terminal paste / IME checks below.
+    state.push_input(TickInput::Key {
+        key: TerminalKey::Escape,
+        mods: TerminalModifiers::NONE,
+    });
+    run_tick(&mut state, &mut host, &frame);
+    assert!(!state.host_explorer.is_quick_connect_open());
+    host.sent_pty_outbounds.clear();
+
+    // 2. Multi-line paste in bracketed paste mode wraps in ESC[200~ ... ESC[201~.
+    state.push_input(TickInput::Paste("cmd1\ncmd2".to_owned()));
+    run_tick(&mut state, &mut host, &frame);
+    assert_eq!(
+        host.sent_pty_outbounds,
+        vec![PtyOutbound::Bytes(Bytes::from_static(
+            b"\x1b[200~cmd1\ncmd2\x1b[201~"
+        ))]
+    );
+    host.sent_pty_outbounds.clear();
+
+    // 3. IME preedit displays without sending; IME commit clears preedit and emits UTF-8 bytes.
+    state.push_input(TickInput::ImePreedit {
+        text: "ceshi".to_owned(),
+        cursor_range: Some((0, 5)),
+    });
+    run_tick(&mut state, &mut host, &frame);
+    assert_eq!(
+        state
+            .terminal(pane)
+            .unwrap()
+            .ime_preedit()
+            .map(|p| p.text.as_str()),
+        Some("ceshi")
+    );
+    assert!(host.sent_pty_outbounds.is_empty());
+
+    state.push_input(TickInput::ImeCommit("测试".to_owned()));
+    run_tick(&mut state, &mut host, &frame);
+    assert!(state.terminal(pane).unwrap().ime_preedit().is_none());
+    assert_eq!(
+        host.sent_pty_outbounds,
+        vec![PtyOutbound::Bytes(Bytes::from("测试"))]
+    );
+    host.sent_pty_outbounds.clear();
+
+    // 4. Selection + Ctrl+Shift+C dispatches VtControl::CopySelection and drains reply non-blockingly.
+    let (cell_w, cell_h) = state.terminal(pane).unwrap().cell_size();
+    state.push_input(TickInput::PointerSelectStart {
+        x_pt: 12.0 + 0.5 * cell_w,
+        y_pt: 10.0 + 0.5 * cell_h,
+    });
+    state.push_input(TickInput::PointerSelectEnd {
+        x_pt: 12.0 + 4.5 * cell_w,
+        y_pt: 10.0 + 0.5 * cell_h,
+        cancelled: false,
+    });
+    state.push_input(TickInput::Key {
+        key: TerminalKey::Text("c".into()),
+        mods: TerminalModifiers {
+            ctrl: true,
+            shift: true,
+            ..TerminalModifiers::NONE
+        },
+    });
+    run_tick(&mut state, &mut host, &frame);
+
+    // Simulate VT worker answering the non-blocking CopySelection reply channel.
+    let mut replied = false;
+    for ctrl in &host.sent_vt_controls {
+        if let VtControl::CopySelection { start, end, reply } = ctrl {
+            assert_eq!(*start, GridPos { row: 15, col: 0 });
+            assert_eq!(*end, GridPos { row: 15, col: 4 });
+            let _ = reply.try_send("visit".to_owned());
+            replied = true;
+        }
+    }
+    assert!(
+        replied,
+        "expected VtControl::CopySelection to be dispatched"
+    );
+
+    // Next tick Ingest drains the completed copy non-blockingly and emits ClipboardCopyReady.
+    run_tick(&mut state, &mut host, &frame);
+    assert!(
+        host.events.contains(&AppEvent::ClipboardCopyReady {
+            pane_id: pane,
+            text: "visit".to_owned(),
+        }),
+        "expected ClipboardCopyReady after async VT copy completes, got {:?}",
+        host.events
+    );
+
+    // 5. Ctrl+Shift+V (takes_from_pane = true) triggers ClipboardPasteRequested without sending PTY bytes.
+    state.push_input(TickInput::Key {
+        key: TerminalKey::Text("v".into()),
+        mods: TerminalModifiers {
+            ctrl: true,
+            shift: true,
+            ..TerminalModifiers::NONE
+        },
+    });
+    run_tick(&mut state, &mut host, &frame);
+    assert!(
+        host.events
+            .contains(&AppEvent::ClipboardPasteRequested { pane_id: pane })
+    );
+    assert!(host.sent_pty_outbounds.is_empty());
+
+    // 6. Hovering the URL and activating OpenUrl emits OpenExternalUrlRequested.
+    state.push_input(TickInput::PointerHover {
+        x_pt: 12.0 + 8.5 * cell_w,
+        y_pt: 10.0 + 0.5 * cell_h,
+    });
+    state.push_input(TickInput::HoverLinkAction(HoverLinkAction::OpenUrl));
+    run_tick(&mut state, &mut host, &frame);
+    assert!(host.events.contains(&AppEvent::OpenExternalUrlRequested {
+        url: "https://example.com/status".to_owned(),
+    }));
+}
+
+#[test]
+fn desktop_host_set_waker_triggers_immediate_wake_for_early_startup_events() {
+    let host = DesktopHost::new(PaneId(1), "startup-race", Environment::Dev);
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_clone = Arc::clone(&wakes);
+    host.set_waker(Arc::new(move || {
+        wakes_clone.fetch_add(1, Ordering::Relaxed);
+    }));
+    assert!(
+        wakes.load(Ordering::Relaxed) >= 1,
+        "DesktopHost::set_waker must wake once immediately after registration to avoid lost startup wakeups"
+    );
+}
+
+#[test]
+fn tick_react_routes_remote_mouse_events_viewport_origin_and_hover_card_state() {
+    let pane = PaneId(1);
+    let mut state = AppState::new(pane);
+    let mut host = FakeHost::new(pane, Environment::Dev);
+    let frame = FrameCtx {
+        now_secs: 0.0,
+        dark: true,
+    };
+
+    host.dirty_snapshot = Some(RenderSnapshot {
+        cols: 80,
+        rows: 24,
+        is_alt_screen: true,
+        mouse_mode: MouseModeState {
+            tracking: MouseTrackingMode::AnyEvent,
+            format: MouseEncodingFormat::Sgr,
+            alternate_scroll: true,
+        },
+        ..RenderSnapshot::default()
+    });
+    run_tick(&mut state, &mut host, &frame);
+
+    let (cell_w, cell_h) = state.terminal(pane).unwrap().cell_size();
+    let x = 12.0 + 2.5 * cell_w; // col 2 -> 1-based 3
+    let y = 10.0 + 1.5 * cell_h; // row 1 -> 1-based 2
+
+    state.push_input(TickInput::ViewportOrigin {
+        x_pt: 8.0,
+        y_pt: 40.0,
+    });
+    state.push_input(TickInput::HoverCardHovered(false));
+    state.push_input(TickInput::PointerDown {
+        x_pt: x,
+        y_pt: y,
+        button: MouseButton::Left,
+        mods: TerminalModifiers::NONE,
+    });
+    state.push_input(TickInput::PointerUp {
+        x_pt: x,
+        y_pt: y,
+        button: MouseButton::Left,
+        mods: TerminalModifiers::NONE,
+        cancelled: false,
+    });
+    state.push_input(TickInput::Wheel {
+        x_pt: x,
+        y_pt: y,
+        delta_lines: -1,
+        mods: TerminalModifiers::NONE,
+    });
+    run_tick(&mut state, &mut host, &frame);
+
+    assert_eq!(
+        host.sent_pty_outbounds,
+        vec![
+            PtyOutbound::Bytes(Bytes::from_static(b"\x1b[<0;3;2M")),
+            PtyOutbound::Bytes(Bytes::from_static(b"\x1b[<0;3;2m")),
+            PtyOutbound::Bytes(Bytes::from_static(b"\x1b[<65;3;2M")),
+        ]
+    );
 }

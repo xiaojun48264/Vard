@@ -1,0 +1,8 @@
+{
+  "id": "auto-expect",
+  "name": "Controlled Auto-Expect",
+  "version": "1.0.0",
+  "entry": "index.js",
+  "capabilities": ["auto-expect"],
+  "description": "Stage-gated, rate-limited bastion menu and verification prompt auto-responder."
+}

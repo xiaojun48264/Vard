@@ -1,0 +1,695 @@
+use app_kernel::{AppCommand, AppEvent, PaneId, TerminalHost};
+use bytes::Bytes;
+use feature_terminal_surface::{
+    HoverLinkAction, LinkKind, TerminalSurfaceState, detect_links_in_row,
+};
+use vt_core::{
+    Cell, CellStyle, CellWidth, GridPos, MouseButton, MouseEncodingFormat, MouseModeState,
+    MouseTrackingMode, RenderSnapshot, TerminalKey, TerminalModifiers, ViewportGrid, ViewportRow,
+    VtEffectEvent,
+};
+
+#[derive(Default)]
+struct FakeTerminalHost {
+    dirty_snapshot: Option<RenderSnapshot>,
+    commands: Vec<AppCommand>,
+    events: Vec<AppEvent>,
+}
+
+impl TerminalHost for FakeTerminalHost {
+    fn take_dirty_snapshot(&mut self, _pane_id: PaneId) -> Option<RenderSnapshot> {
+        self.dirty_snapshot.take()
+    }
+
+    fn drain_vt_events(&mut self, _pane_id: PaneId) -> Vec<VtEffectEvent> {
+        Vec::new()
+    }
+
+    fn push_command(&mut self, cmd: AppCommand) {
+        self.commands.push(cmd);
+    }
+
+    fn emit_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
+}
+
+fn make_row(text: &str) -> ViewportRow {
+    let mut cells = Vec::new();
+    for ch in text.chars() {
+        let is_wide = !ch.is_ascii() && (ch as u32) >= 0x1100;
+        cells.push(Cell {
+            text: ch.to_string(),
+            width: if is_wide {
+                CellWidth::Wide
+            } else {
+                CellWidth::Narrow
+            },
+            style: CellStyle::default(),
+        });
+        if is_wide {
+            cells.push(Cell {
+                text: String::new(),
+                width: CellWidth::WideTail,
+                style: CellStyle::default(),
+            });
+        }
+    }
+    ViewportRow {
+        cells,
+        wrapped: false,
+    }
+}
+
+#[test]
+fn bracketed_paste_and_ime_composition_emit_safe_pty_bytes() {
+    let pane = PaneId(1);
+    let mut surface = TerminalSurfaceState::new(pane);
+    let mut host = FakeTerminalHost {
+        dirty_snapshot: Some(RenderSnapshot {
+            cols: 80,
+            rows: 24,
+            bracketed_paste_mode: true,
+            ..RenderSnapshot::default()
+        }),
+        ..FakeTerminalHost::default()
+    };
+    assert!(surface.ingest(&mut host));
+
+    // Multi-line paste in bracketed mode wraps in ESC[200~ ... ESC[201~ and neutralizes ESC[201~.
+    assert!(surface.react_paste("echo a\necho b", &mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SendPtyBytes {
+            pane_id: pane,
+            bytes: Bytes::from_static(b"\x1b[200~echo a\necho b\x1b[201~"),
+        })
+    );
+
+    // Disable bracketed paste mode: newlines normalize to CR without brackets.
+    host.dirty_snapshot = Some(RenderSnapshot {
+        cols: 80,
+        rows: 24,
+        bracketed_paste_mode: false,
+        ..RenderSnapshot::default()
+    });
+    assert!(surface.ingest(&mut host));
+    assert!(surface.react_paste("echo a\necho b", &mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SendPtyBytes {
+            pane_id: pane,
+            bytes: Bytes::from_static(b"echo a\recho b"),
+        })
+    );
+
+    // IME preedit updates composition overlay without sending bytes; commit clears and sends UTF-8.
+    assert!(surface.react_ime_preedit("nihao".to_owned(), Some((0, 5))));
+    assert_eq!(
+        surface.ime_preedit().map(|p| p.text.as_str()),
+        Some("nihao")
+    );
+    assert!(host.commands.is_empty());
+
+    assert!(surface.react_ime_commit("你好", &mut host));
+    assert!(surface.ime_preedit().is_none());
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SendPtyBytes {
+            pane_id: pane,
+            bytes: Bytes::from("你好"),
+        })
+    );
+
+    // IME cancel clears active preedit without emitting PTY bytes.
+    assert!(surface.react_ime_preedit("zhong".to_owned(), None));
+    assert!(surface.react_ime_cancel());
+    assert!(surface.ime_preedit().is_none());
+    assert!(host.commands.is_empty());
+}
+
+#[test]
+fn cross_viewport_mouse_selection_and_shortcuts_emit_copy_selection_with_screen_coords() {
+    let pane = PaneId(1);
+    let mut surface = TerminalSurfaceState::new(pane);
+    // Terminal has 20 scrollback rows, currently scrolled UP by 10 (viewport top = screen row 10).
+    let mut host = FakeTerminalHost {
+        dirty_snapshot: Some(RenderSnapshot {
+            cols: 80,
+            rows: 10,
+            scrollback_len: 20,
+            viewport_offset: 10,
+            ..RenderSnapshot::default()
+        }),
+        ..FakeTerminalHost::default()
+    };
+    assert!(surface.ingest(&mut host));
+
+    let (cell_w, cell_h) = surface.cell_size();
+    // Start drag at viewport row 2, col 3 -> absolute screen row = (20 - 10) + 2 = 12, col = 3.
+    surface.react_pointer_select_start(12.0 + 3.5 * cell_w, 10.0 + 2.5 * cell_h);
+
+    // User scrolls down to live bottom (viewport_offset = 0, viewport top = screen row 20).
+    host.dirty_snapshot = Some(RenderSnapshot {
+        cols: 80,
+        rows: 10,
+        scrollback_len: 20,
+        viewport_offset: 0,
+        ..RenderSnapshot::default()
+    });
+    assert!(surface.ingest(&mut host));
+
+    // Finish drag at viewport row 4, col 12 -> absolute screen row = (20 - 0) + 4 = 24, col = 12.
+    surface.react_pointer_select_move(12.0 + 12.5 * cell_w, 10.0 + 4.5 * cell_h);
+    surface.react_pointer_select_end(12.0 + 12.5 * cell_w, 10.0 + 4.5 * cell_h, false);
+
+    // Press Ctrl+Shift+C (takes_from_pane = true WindowAccelerator) to trigger CopySelection.
+    let ctrl_shift = TerminalModifiers {
+        ctrl: true,
+        shift: true,
+        ..TerminalModifiers::NONE
+    };
+    assert!(surface.react_key(&TerminalKey::Text("c".into()), ctrl_shift, &mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::CopySelection {
+            pane_id: pane,
+            start: GridPos { row: 12, col: 3 },
+            end: GridPos { row: 24, col: 12 },
+        })
+    );
+
+    // Ctrl+C without Shift MUST still pass losslessly as 0x03!
+    assert!(surface.react_key(
+        &TerminalKey::Text("c".into()),
+        TerminalModifiers::CTRL,
+        &mut host
+    ));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SendPtyBytes {
+            pane_id: pane,
+            bytes: Bytes::from_static(b"\x03"),
+        })
+    );
+}
+
+#[test]
+fn link_detection_handles_urls_paths_errors_cjk_columns_and_hover_card_actions() {
+    // 1. Row with CJK prefix ("中文 ") occupies 5 columns before URL starts at col 5.
+    let cjk_url_row = make_row("中文 https://vard.dev/docs?v=1.");
+    let links = detect_links_in_row(0, &cjk_url_row);
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].kind, LinkKind::Url);
+    assert_eq!(links[0].target, "https://vard.dev/docs?v=1");
+    assert_eq!(links[0].start_col, 5);
+
+    // 2. Row with compiler error location and unix file path.
+    let err_row = make_row("error at crates/vt-core/src/worker.rs:42:10 in /var/log/app.log");
+    let err_links = detect_links_in_row(1, &err_row);
+    assert_eq!(err_links.len(), 2, "got {err_links:?}");
+    assert_eq!(err_links[0].kind, LinkKind::ErrorLocation);
+    assert_eq!(err_links[0].target, "crates/vt-core/src/worker.rs:42:10");
+    assert_eq!(err_links[0].line, Some(42));
+    assert_eq!(err_links[0].col, Some(10));
+    assert_eq!(err_links[1].kind, LinkKind::FilePath);
+    assert_eq!(err_links[1].target, "/var/log/app.log");
+
+    // 3. Hover state + HoverCard quick actions route via AppCommand (never auto-executing Enter!).
+    let pane = PaneId(1);
+    let mut surface = TerminalSurfaceState::new(pane);
+    let mut host = FakeTerminalHost {
+        dirty_snapshot: Some(RenderSnapshot {
+            cols: 80,
+            rows: 4,
+            grid: ViewportGrid {
+                rows: vec![cjk_url_row, err_row],
+                ..ViewportGrid::default()
+            },
+            ..RenderSnapshot::default()
+        }),
+        ..FakeTerminalHost::default()
+    };
+    assert!(surface.ingest(&mut host));
+
+    let (cell_w, cell_h) = surface.cell_size();
+    // Hover over URL at row 0, col 8.
+    assert!(surface.react_pointer_hover(12.0 + 8.5 * cell_w, 10.0 + 0.5 * cell_h));
+    assert_eq!(
+        surface.hovered_link().map(|l| l.target.as_str()),
+        Some("https://vard.dev/docs?v=1")
+    );
+    assert!(surface.react_hover_card_action(HoverLinkAction::OpenUrl, &mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::OpenExternalUrl {
+            url: "https://vard.dev/docs?v=1".to_owned(),
+        })
+    );
+
+    // Hover over file path at row 1, col 50 ("/var/log/app.log").
+    assert!(surface.react_pointer_hover(12.0 + 50.5 * cell_w, 10.0 + 1.5 * cell_h));
+    assert_eq!(
+        surface.hovered_link().map(|l| l.kind),
+        Some(LinkKind::FilePath)
+    );
+    assert!(surface.react_hover_card_action(HoverLinkAction::CopyTarget, &mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::CopyText {
+            pane_id: pane,
+            text: "/var/log/app.log".to_owned(),
+        })
+    );
+    assert!(surface.react_hover_card_action(HoverLinkAction::InsertPath, &mut host));
+    let inserted = host.commands.pop();
+    assert_eq!(
+        inserted,
+        Some(AppCommand::SendPtyBytes {
+            pane_id: pane,
+            bytes: Bytes::from("/var/log/app.log"),
+        }),
+        "InsertPath must insert path without trailing Enter (Red Line #6)"
+    );
+}
+
+#[test]
+fn insert_path_uses_rsplit_for_error_locations_with_colons_in_path() {
+    let pane = PaneId(1);
+    let mut surface = TerminalSurfaceState::new(pane);
+    let row = make_row("failed at /tmp/foo:bar/main.rs:42:10 now");
+    let mut host = FakeTerminalHost {
+        dirty_snapshot: Some(RenderSnapshot {
+            cols: 80,
+            rows: 4,
+            grid: ViewportGrid {
+                rows: vec![row],
+                ..ViewportGrid::default()
+            },
+            ..RenderSnapshot::default()
+        }),
+        ..FakeTerminalHost::default()
+    };
+    assert!(surface.ingest(&mut host));
+
+    let (cell_w, cell_h) = surface.cell_size();
+    // "failed at " is 10 cols; hover col 15 inside `/tmp/foo:bar/main.rs:42:10`.
+    assert!(surface.react_pointer_hover(12.0 + 15.5 * cell_w, 10.0 + 0.5 * cell_h));
+    assert_eq!(
+        surface.hovered_link().map(|l| (l.kind, l.target.as_str())),
+        Some((LinkKind::ErrorLocation, "/tmp/foo:bar/main.rs:42:10"))
+    );
+
+    assert!(surface.react_hover_card_action(HoverLinkAction::InsertPath, &mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SendPtyBytes {
+            pane_id: pane,
+            bytes: Bytes::from("/tmp/foo:bar/main.rs"),
+        }),
+        "InsertPath must strip only :line[:col] from the right, preserving colons in the path"
+    );
+}
+
+#[test]
+fn remote_mouse_reporting_forwards_pointer_and_wheel_to_pty_with_shift_local_override() {
+    let pane = PaneId(1);
+    let mut surface = TerminalSurfaceState::new(pane);
+    let mut host = FakeTerminalHost {
+        dirty_snapshot: Some(RenderSnapshot {
+            cols: 80,
+            rows: 24,
+            scrollback_len: 20,
+            is_alt_screen: true,
+            mouse_mode: MouseModeState {
+                tracking: MouseTrackingMode::ButtonEvent,
+                format: MouseEncodingFormat::Sgr,
+                alternate_scroll: true,
+            },
+            ..RenderSnapshot::default()
+        }),
+        ..FakeTerminalHost::default()
+    };
+    assert!(surface.ingest(&mut host));
+    let (cell_w, cell_h) = surface.cell_size();
+
+    let x1 = 12.0 + 3.5 * cell_w; // col 3 -> 1-based 4
+    let y1 = 10.0 + 2.5 * cell_h; // row 2 -> 1-based 3
+    let x2 = 12.0 + 5.5 * cell_w; // col 5 -> 1-based 6
+
+    // 1. Focused + mouse reporting ON (no Shift): press, drag, release forward to PTY, no local selection.
+    assert!(surface.react_pointer_down(
+        x1,
+        y1,
+        MouseButton::Left,
+        TerminalModifiers::NONE,
+        &mut host
+    ));
+    assert!(surface.selection().is_none());
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SendPtyBytes {
+            pane_id: pane,
+            bytes: Bytes::from_static(b"\x1b[<0;4;3M"),
+        })
+    );
+
+    assert!(surface.react_pointer_drag(
+        x2,
+        y1,
+        MouseButton::Left,
+        TerminalModifiers::NONE,
+        &mut host
+    ));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SendPtyBytes {
+            pane_id: pane,
+            bytes: Bytes::from_static(b"\x1b[<32;6;3M"),
+        })
+    );
+
+    assert!(surface.react_pointer_up(
+        x2,
+        y1,
+        MouseButton::Left,
+        TerminalModifiers::NONE,
+        false,
+        &mut host
+    ));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SendPtyBytes {
+            pane_id: pane,
+            bytes: Bytes::from_static(b"\x1b[<0;6;3m"),
+        })
+    );
+
+    // 2. Wheel while mouse reporting ON (no Shift) forwards SGR wheel to PTY, not local scrollback.
+    assert!(surface.react_wheel(x1, y1, 2, TerminalModifiers::NONE, &mut host));
+    assert_eq!(surface.scroll_offset(), 0);
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SendPtyBytes {
+            pane_id: pane,
+            bytes: Bytes::from_static(b"\x1b[<64;4;3M\x1b[<64;4;3M"),
+        })
+    );
+
+    // 3. Shift override bypasses remote mouse reporting for local selection and local scrollback.
+    assert!(surface.react_pointer_down(
+        x1,
+        y1,
+        MouseButton::Left,
+        TerminalModifiers::SHIFT,
+        &mut host
+    ));
+    assert!(surface.selection().is_some());
+    assert!(host.commands.is_empty());
+    // Releasing Shift mid-drag keeps the gesture in local selection mode until release.
+    assert!(surface.react_pointer_drag(
+        x2,
+        y1,
+        MouseButton::Left,
+        TerminalModifiers::NONE,
+        &mut host
+    ));
+    assert!(surface.react_pointer_up(
+        x2,
+        y1,
+        MouseButton::Left,
+        TerminalModifiers::NONE,
+        false,
+        &mut host
+    ));
+    assert!(host.commands.is_empty());
+    assert!(surface.selection().is_some());
+
+    assert!(surface.react_wheel(x1, y1, 3, TerminalModifiers::SHIFT, &mut host));
+    assert_eq!(surface.scroll_offset(), 3);
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::ScrollPane {
+            pane_id: pane,
+            offset_from_bottom: 3,
+        })
+    );
+
+    // 4. AnyEvent (1003) forwards hover pointer motion and deduplicates within the same cell.
+    host.dirty_snapshot = Some(RenderSnapshot {
+        cols: 80,
+        rows: 24,
+        is_alt_screen: true,
+        mouse_mode: MouseModeState {
+            tracking: MouseTrackingMode::AnyEvent,
+            format: MouseEncodingFormat::Sgr,
+            alternate_scroll: true,
+        },
+        ..RenderSnapshot::default()
+    });
+    assert!(surface.ingest(&mut host));
+    assert!(surface.react_pointer_move(x1, y1, TerminalModifiers::NONE, &mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SendPtyBytes {
+            pane_id: pane,
+            bytes: Bytes::from_static(b"\x1b[<35;4;3M"),
+        })
+    );
+    assert!(!surface.react_pointer_move(x1 + 1.0, y1, TerminalModifiers::NONE, &mut host));
+    assert!(host.commands.is_empty());
+
+    // 5. Alternate Scroll (1007) on alt screen with tracking=None converts wheel -> Up/Down arrows.
+    host.dirty_snapshot = Some(RenderSnapshot {
+        cols: 80,
+        rows: 24,
+        scrollback_len: 20,
+        is_alt_screen: true,
+        mouse_mode: MouseModeState {
+            tracking: MouseTrackingMode::None,
+            format: MouseEncodingFormat::X10,
+            alternate_scroll: true,
+        },
+        ..RenderSnapshot::default()
+    });
+    assert!(surface.ingest(&mut host));
+    assert!(surface.react_wheel(x1, y1, 1, TerminalModifiers::NONE, &mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SendPtyBytes {
+            pane_id: pane,
+            bytes: Bytes::from_static(b"\x1b[A"),
+        })
+    );
+    assert!(surface.react_wheel(x1, y1, -2, TerminalModifiers::NONE, &mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SendPtyBytes {
+            pane_id: pane,
+            bytes: Bytes::from_static(b"\x1b[B\x1b[B"),
+        })
+    );
+}
+
+#[test]
+fn resize_emits_only_when_cols_or_rows_change_and_workspace_shortcuts_emit_commands() {
+    use app_kernel::SplitAxis;
+    use feature_terminal_surface::{
+        pane_frame_key, pane_grid_key, pane_header_key, pane_viewport_key,
+    };
+
+    let pane = PaneId(7);
+    let mut surface = TerminalSurfaceState::new(pane);
+    let mut host = FakeTerminalHost::default();
+    let (cell_w, cell_h) = surface.cell_size();
+
+    // 1. Initial resize to 50x15 emits ResizePane.
+    let w50 = 24.0 + 50.0 * cell_w + 1.0;
+    let h15 = 20.0 + 15.0 * cell_h + 1.0;
+    assert!(surface.react_viewport_resize(w50, h15, &mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::ResizePane {
+            pane_id: pane,
+            cols: 50,
+            rows: 15,
+            pixel_w: (w50 - 24.0).round() as u16,
+            pixel_h: (h15 - 20.0).round() as u16,
+        })
+    );
+
+    // 2. Sub-cell pixel jitter that keeps (cols=50, rows=15) MUST NOT emit a redundant ResizePane.
+    assert!(!surface.react_viewport_resize(w50 + 2.0, h15 + 2.0, &mut host));
+    assert!(
+        host.commands.is_empty(),
+        "sub-cell pixel change without (cols, rows) change must not emit ResizePane"
+    );
+
+    // 3. Workspace shortcuts route via AppCommand while bare Ctrl+D/Ctrl+W pass losslessly to PTY.
+    let ctrl_shift = TerminalModifiers {
+        ctrl: true,
+        shift: true,
+        ..TerminalModifiers::NONE
+    };
+    assert!(surface.react_key(&TerminalKey::Text("d".into()), ctrl_shift, &mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SplitPane {
+            pane_id: pane,
+            axis: SplitAxis::Horizontal,
+        })
+    );
+    assert!(surface.react_key(&TerminalKey::Text("e".into()), ctrl_shift, &mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SplitPane {
+            pane_id: pane,
+            axis: SplitAxis::Vertical,
+        })
+    );
+    assert!(surface.react_key(&TerminalKey::Text("t".into()), ctrl_shift, &mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::CreateTab { title: None })
+    );
+    assert!(surface.react_key(&TerminalKey::Text("w".into()), ctrl_shift, &mut host));
+    assert_eq!(host.commands.pop(), Some(AppCommand::ClosePane(pane)));
+    assert!(surface.react_key(&TerminalKey::Text("]".into()), ctrl_shift, &mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::FocusNextPane { reverse: false })
+    );
+
+    // 4. Pane-scoped element keys are unique per PaneId.
+    assert_ne!(pane_frame_key(PaneId(1)), pane_frame_key(PaneId(2)));
+    assert_ne!(pane_header_key(PaneId(1)), pane_header_key(PaneId(2)));
+    assert_ne!(pane_viewport_key(PaneId(1)), pane_viewport_key(PaneId(2)));
+    assert_ne!(pane_grid_key(PaneId(1)), pane_grid_key(PaneId(2)));
+}
+
+#[test]
+fn pane_header_always_renders_own_environment_badge_and_distinct_focused_border() {
+    use app_kernel::{Environment, HostId, PaneSummary, TabId};
+    use app_kit::EnvironmentTokens;
+    use feature_terminal_surface::pane_env_badge_key;
+
+    fn find_by_key<'a>(el: &'a rune::El, target: &str) -> Option<&'a rune::El> {
+        if el.key.as_deref() == Some(target) {
+            return Some(el);
+        }
+        for child in &el.children {
+            if let Some(found) = find_by_key(child, target) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn collect_text(el: &rune::El, out: &mut String) {
+        if let Some(spec) = &el.text {
+            out.push_str(&spec.content);
+        }
+        for child in &el.children {
+            collect_text(child, out);
+        }
+    }
+
+    let dev_pane = PaneId(1);
+    let prod_pane = PaneId(2);
+    let mut dev_surface = TerminalSurfaceState::with_initial_state(dev_pane, true, true);
+    let mut prod_surface = TerminalSurfaceState::with_initial_state(prod_pane, true, false);
+
+    let dev_summary = PaneSummary {
+        pane_id: dev_pane,
+        tab_id: TabId(1),
+        host_id: HostId(1),
+        host_label: "dev-app".to_owned(),
+        environment: Environment::Dev,
+        title: "bash".to_owned(),
+        cwd: Some("/srv/dev".to_owned()),
+        connected: true,
+    };
+    let prod_summary = PaneSummary {
+        pane_id: prod_pane,
+        tab_id: TabId(1),
+        host_id: HostId(2),
+        host_label: "prod-db".to_owned(),
+        environment: Environment::Prod,
+        title: "psql".to_owned(),
+        cwd: Some("/var/lib/postgresql".to_owned()),
+        connected: true,
+    };
+
+    // 1. Focus on `dev` Pane: `active_tokens` is Dev, yet `prod` Pane header MUST still show `PROD`!
+    let dev_tokens = EnvironmentTokens::for_environment(Environment::Dev, true);
+    let dev_frame = dev_surface.build_pane_frame(
+        &dev_summary,
+        &dev_tokens,
+        dev_surface.build_viewport(&dev_tokens),
+    );
+    let prod_frame = prod_surface.build_pane_frame(
+        &prod_summary,
+        &dev_tokens,
+        prod_surface.build_viewport(&dev_tokens),
+    );
+
+    let mut dev_badge_text = String::new();
+    collect_text(
+        find_by_key(&dev_frame, &pane_env_badge_key(dev_pane)).expect("dev badge"),
+        &mut dev_badge_text,
+    );
+    let mut prod_badge_text = String::new();
+    collect_text(
+        find_by_key(&prod_frame, &pane_env_badge_key(prod_pane)).expect("prod badge"),
+        &mut prod_badge_text,
+    );
+    assert_eq!(dev_badge_text, "DEV");
+    assert_eq!(
+        prod_badge_text, "PROD",
+        "unfocused prod Pane header must render its own PROD badge even when Dev is focused"
+    );
+
+    // 2. Focus switches to `prod` Pane: `active_tokens` is Prod, yet `dev` Pane header MUST still show `DEV`!
+    dev_surface.set_focused(false);
+    prod_surface.set_focused(true);
+    let prod_tokens = EnvironmentTokens::for_environment(Environment::Prod, true);
+    let dev_frame_2 = dev_surface.build_pane_frame(
+        &dev_summary,
+        &prod_tokens,
+        dev_surface.build_viewport(&prod_tokens),
+    );
+    let prod_frame_2 = prod_surface.build_pane_frame(
+        &prod_summary,
+        &prod_tokens,
+        prod_surface.build_viewport(&prod_tokens),
+    );
+
+    let mut dev_badge_text_2 = String::new();
+    collect_text(
+        find_by_key(&dev_frame_2, &pane_env_badge_key(dev_pane)).expect("dev badge"),
+        &mut dev_badge_text_2,
+    );
+    let mut prod_badge_text_2 = String::new();
+    collect_text(
+        find_by_key(&prod_frame_2, &pane_env_badge_key(prod_pane)).expect("prod badge"),
+        &mut prod_badge_text_2,
+    );
+    assert_eq!(
+        dev_badge_text_2, "DEV",
+        "unfocused dev Pane header must keep its own DEV badge when Prod is focused"
+    );
+    assert_eq!(prod_badge_text_2, "PROD");
+
+    // 3. Focused Prod pane frame must carry the thicker prod warning border while unfocused Dev pane stays subdued.
+    assert_eq!(
+        prod_frame_2.vis.border_width(),
+        prod_tokens.focused_pane_border_width
+    );
+    assert_eq!(prod_frame_2.vis.border(), prod_tokens.focused_pane_border);
+    assert_eq!(dev_frame_2.vis.border_width(), 1.0);
+    assert_ne!(
+        dev_frame_2.vis.border(),
+        prod_tokens.focused_pane_border,
+        "unfocused dev Pane must not inherit focused prod warning border"
+    );
+}

@@ -1,0 +1,7 @@
+[
+  {"t": 0.02, "type": "mark", "name": "before_paste"},
+  {"t": 0.08, "type": "paste", "text": "rm -rf /var/lib/postgresql"},
+  {"t": 0.42, "type": "mark", "name": "blocked_tmux_paste"},
+  {"t": 0.52, "type": "key", "name": "Escape"},
+  {"t": 1.02, "type": "mark", "name": "cancelled"}
+]

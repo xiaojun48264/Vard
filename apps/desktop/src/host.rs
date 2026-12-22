@@ -1,50 +1,227 @@
-//! Live `DesktopHost` wiring `vt-core` VT Worker and `ssh-core` local loopback channel to the
-//! 4-phase tick loop with zero blocking I/O and zero `blocking_send` on the Rune GPU thread.
+//! Live `DesktopHost` wiring multi-**Pane** `vt-core` VT Workers and `ssh-core` (real `russh`
+//! sessions or local loopback channels) to the 4-phase tick loop with zero blocking I/O and zero
+//! `blocking_send` on the Rune GPU thread.
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use app_kernel::{
-    AppCommand, AppEvent, Environment, HostId, PaneId, PaneSummary, PtySendResult, TabId,
-    TerminalHost, WorkspaceHost, WorkspaceSummary,
+    AppCommand, AppEvent, ClosePaneOutcome, CloseTabOutcome, CreateTabOutcome, DetachedWindowId,
+    Environment, GroupId, HostDraft, HostExplorerHost, HostGroupSummary, HostId, HostSummary,
+    MetricsHost, MetricsSample, MetricsTarget, OpenHostTarget, PaneId, PaneSummary, PersistTarget,
+    PtySendResult, ReattachTabOutcome, SftpEvent, SftpHost, SnippetDraft, SnippetId,
+    SnippetSummary, SnippetsHost, SplitAxis, SplitId, SplitPaneOutcome, TabId, TabSummary,
+    TearOffTabOutcome, TerminalHost, TunnelDraft, TunnelEvent, TunnelHost, TunnelId, TunnelSpec,
+    VaultHost, VaultStatusProjection, WorkspaceHost, WorkspaceLayout, WorkspaceSummary,
+    WorkspaceVisibilityDiff,
 };
+use crossbeam_channel::{Receiver, TryRecvError};
 use parking_lot::Mutex;
 use rune::Waker;
-use ssh_core::LocalLoopbackPty;
+use ssh_core::{AuthChallenge, LocalLoopbackPty, PooledTransportHandle, SshEvent, TransportKey};
 use tokio::sync::mpsc::error::TrySendError;
 use vt_core::{
-    PtyOutbound, RenderSnapshot, VtControl, VtEffectEvent, VtWorkerConfig, VtWorkerHandle,
+    GridPos, PtyOutbound, RenderSnapshot, VtControl, VtEffectEvent, VtWorkerConfig, VtWorkerHandle,
     spawn_vt_worker,
 };
 
-use crate::tick::TickHost;
+use crate::metrics_runtime::DesktopMetricsRuntime;
+use crate::reconnect_runtime::{handle_host_reconnecting, handle_transport_reconnected};
+use crate::session_bridge::DesktopSessionBridge;
+use crate::sftp_runtime::DesktopSftpRuntime;
+use crate::ssh_launch::SshLaunchConfig;
+use crate::tick::{OpenHostPaneOutcome, TickHost};
+use crate::tunnel_runtime::DesktopTunnelRuntime;
+use crate::vault_runtime::{VaultBootstrapConfig, VaultRuntime};
 
-/// Production host implementation for the desktop shell.
-pub struct DesktopHost {
-    owned_pane_id: PaneId,
-    focused_pane_id: Option<PaneId>,
+enum TransportBackend {
+    Loopback(LocalLoopbackPty),
+    /// Backed by `DesktopHost::session_bridge` (`ssh_core::SessionPool` single-transport mux).
+    Pooled,
+}
+
+struct PaneRuntime {
     summary: PaneSummary,
     worker: Option<VtWorkerHandle>,
-    loopback: Option<LocalLoopbackPty>,
+    backend: Option<TransportBackend>,
+    metrics_transport: Option<(tokio::runtime::Handle, PooledTransportHandle)>,
+}
+
+impl PaneRuntime {
+    fn shutdown_blocking(mut self) {
+        if let Some(worker) = self.worker.take() {
+            worker.join();
+        }
+        if let Some(backend) = self.backend.take() {
+            match backend {
+                TransportBackend::Loopback(loopback) => loopback.join(),
+                TransportBackend::Pooled => {}
+            }
+        }
+    }
+
+    /// Reaps closed Pane worker/backend off the Rune GPU UI thread (Red Line #4).
+    fn shutdown_nonblocking(self) {
+        let _ = std::thread::Builder::new()
+            .name("vard-pane-reaper".to_owned())
+            .spawn(move || self.shutdown_blocking());
+    }
+}
+
+/// Production host implementation for the multi-**Tab** / multi-**Pane** desktop shell.
+pub struct DesktopHost {
+    layout: WorkspaceLayout,
+    panes: BTreeMap<PaneId, PaneRuntime>,
+    default_host_label: String,
+    default_environment: Environment,
+    layout_path: Option<PathBuf>,
     waker_slot: Arc<Mutex<Option<Waker>>>,
     commands: VecDeque<AppCommand>,
     events: Vec<AppEvent>,
+    pending_copy_replies: VecDeque<(PaneId, Receiver<String>)>,
     layout_dirty: bool,
     persist_scheduled_count: Arc<AtomicU64>,
+    vault: VaultRuntime,
+    extra_host_labels: HashMap<HostId, String>,
+    session_bridge: Option<DesktopSessionBridge>,
+    sftp: DesktopSftpRuntime,
+    metrics: DesktopMetricsRuntime,
+    tunnel: DesktopTunnelRuntime,
+    strict_danger_guard_overrides: HashMap<HostId, bool>,
+    auto_expect_overrides: HashMap<HostId, bool>,
+    scene_snapshots: BTreeMap<PaneId, RenderSnapshot>,
 }
 
 impl DesktopHost {
-    pub fn new(
+    pub fn new(pane_id: PaneId, host_label: impl Into<String>, environment: Environment) -> Self {
+        Self::build_single(pane_id, host_label, environment, None, None)
+    }
+
+    pub fn new_with_vault(
         pane_id: PaneId,
         host_label: impl Into<String>,
         environment: Environment,
+        vault_config: VaultBootstrapConfig,
+    ) -> Self {
+        let layout_path = Some(vault_config.default_layout_path());
+        Self::build_single(
+            pane_id,
+            host_label,
+            environment,
+            Some(vault_config),
+            layout_path,
+        )
+    }
+
+    /// Creates a loopback `DesktopHost` bound to an explicit atomic workspace layout JSON path
+    /// (used for deterministic debounced layout persistence tests without touching OS Keyring).
+    pub fn new_with_layout_path(
+        pane_id: PaneId,
+        host_label: impl Into<String>,
+        environment: Environment,
+        layout_path: PathBuf,
+    ) -> Self {
+        Self::build_single(pane_id, host_label, environment, None, Some(layout_path))
+    }
+
+    /// Bootstraps a `DesktopHost` restoring **Tabs**, nested split trees, and focus pointers from
+    /// `layout_path` if it exists and decodes validly (falling back to a single initial **Pane**).
+    ///
+    /// Note: called once during startup before entering the Rune GPU frame loop.
+    pub fn new_restoring_layout(
+        layout_path: PathBuf,
+        host_label: impl Into<String>,
+        environment: Environment,
+        vault_config: Option<VaultBootstrapConfig>,
     ) -> Self {
         let host_label = host_label.into();
-        let waker_slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
-        let waker_for_worker = Arc::clone(&waker_slot);
+        let layout = std::fs::read(&layout_path)
+            .ok()
+            .and_then(|bytes| WorkspaceLayout::from_json_bytes(&bytes).ok())
+            .unwrap_or_else(|| {
+                WorkspaceLayout::single_pane(TabId(1), PaneId(1), host_label.clone())
+            });
 
-        let (loopback, rx_pty_out, tx_pty_in) = LocalLoopbackPty::spawn(host_label.clone());
+        let waker_slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+        let waker_for_vault = Arc::clone(&waker_slot);
+        let waker_for_metrics = Arc::clone(&waker_slot);
+        let vault = match vault_config {
+            Some(cfg) => VaultRuntime::bootstrap(cfg, waker_for_vault, 0.0),
+            None => VaultRuntime::new_ephemeral(waker_for_vault),
+        };
+        let metrics = DesktopMetricsRuntime::new(waker_for_metrics);
+
+        let visible_panes: HashSet<PaneId> = layout.visible_pane_ids().into_iter().collect();
+        let mut panes = BTreeMap::new();
+
+        for tab in &layout.tabs {
+            for pane_id in tab.pane_ids() {
+                let visible = visible_panes.contains(&pane_id);
+                let runtime = Self::spawn_loopback_pane(
+                    &waker_slot,
+                    tab.id,
+                    pane_id,
+                    &host_label,
+                    environment,
+                    visible,
+                );
+                panes.insert(pane_id, runtime);
+            }
+        }
+        for win in &layout.detached_windows {
+            for tab in &win.tabs {
+                for pane_id in tab.pane_ids() {
+                    let runtime = Self::spawn_loopback_pane(
+                        &waker_slot,
+                        tab.id,
+                        pane_id,
+                        &host_label,
+                        environment,
+                        false,
+                    );
+                    panes.insert(pane_id, runtime);
+                }
+            }
+        }
+
+        let waker_for_sftp = Arc::clone(&waker_slot);
+        let waker_for_tunnel = Arc::clone(&waker_slot);
+        Self {
+            layout,
+            panes,
+            default_host_label: host_label,
+            default_environment: environment,
+            layout_path: Some(layout_path),
+            waker_slot,
+            commands: VecDeque::new(),
+            events: Vec::new(),
+            pending_copy_replies: VecDeque::new(),
+            layout_dirty: false,
+            persist_scheduled_count: Arc::new(AtomicU64::new(0)),
+            vault,
+            extra_host_labels: HashMap::new(),
+            session_bridge: None,
+            sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
+            metrics,
+            tunnel: DesktopTunnelRuntime::new_disconnected(waker_for_tunnel),
+            strict_danger_guard_overrides: HashMap::new(),
+            auto_expect_overrides: HashMap::new(),
+            scene_snapshots: BTreeMap::new(),
+        }
+    }
+
+    fn spawn_loopback_pane(
+        waker_slot: &Arc<Mutex<Option<Waker>>>,
+        tab_id: TabId,
+        pane_id: PaneId,
+        host_label: &str,
+        environment: Environment,
+        visible: bool,
+    ) -> PaneRuntime {
+        let waker_for_worker = Arc::clone(waker_slot);
+        let (loopback, rx_pty_out, tx_pty_in) = LocalLoopbackPty::spawn(host_label.to_owned());
         let worker = spawn_vt_worker(
             VtWorkerConfig::default(),
             rx_pty_out,
@@ -55,78 +232,546 @@ impl DesktopHost {
                 }
             },
         );
-
-        Self {
-            owned_pane_id: pane_id,
-            focused_pane_id: Some(pane_id),
+        if !visible {
+            let _ = worker
+                .bridge
+                .tx_vt_ctrl
+                .try_send(VtControl::SetVisible(false));
+        }
+        PaneRuntime {
             summary: PaneSummary {
                 pane_id,
-                tab_id: TabId(1),
-                host_id: HostId(1),
-                host_label,
+                tab_id,
+                host_id: HostId(pane_id.0),
+                host_label: host_label.to_owned(),
                 environment,
                 title: "local loopback".to_owned(),
                 cwd: Some("/workspace".to_owned()),
                 connected: true,
             },
             worker: Some(worker),
-            loopback: Some(loopback),
-            waker_slot,
-            commands: VecDeque::new(),
-            events: Vec::new(),
-            layout_dirty: false,
-            persist_scheduled_count: Arc::new(AtomicU64::new(0)),
+            backend: Some(TransportBackend::Loopback(loopback)),
+            metrics_transport: None,
         }
     }
 
-    /// Registers the Rune UI `Waker` from `AppSpec::setup` so VT Worker snapshots wake frames.
-    pub fn set_waker(&self, waker: Waker) {
-        *self.waker_slot.lock() = Some(waker);
+    fn build_single(
+        pane_id: PaneId,
+        host_label: impl Into<String>,
+        environment: Environment,
+        vault_config: Option<VaultBootstrapConfig>,
+        layout_path: Option<PathBuf>,
+    ) -> Self {
+        let host_label = host_label.into();
+        let waker_slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+        let waker_for_vault = Arc::clone(&waker_slot);
+        let waker_for_metrics = Arc::clone(&waker_slot);
+
+        let initial_pane = Self::spawn_loopback_pane(
+            &waker_slot,
+            TabId(1),
+            pane_id,
+            &host_label,
+            environment,
+            true,
+        );
+        let mut panes = BTreeMap::new();
+        panes.insert(pane_id, initial_pane);
+
+        let vault = match vault_config {
+            Some(cfg) => VaultRuntime::bootstrap(cfg, waker_for_vault, 0.0),
+            None => VaultRuntime::new_ephemeral(waker_for_vault),
+        };
+        let metrics = DesktopMetricsRuntime::new(waker_for_metrics);
+
+        let layout = WorkspaceLayout::single_pane(TabId(1), pane_id, host_label.clone());
+        let waker_for_sftp = Arc::clone(&waker_slot);
+        let waker_for_tunnel = Arc::clone(&waker_slot);
+
+        Self {
+            layout,
+            panes,
+            default_host_label: host_label,
+            default_environment: environment,
+            layout_path,
+            waker_slot,
+            commands: VecDeque::new(),
+            events: Vec::new(),
+            pending_copy_replies: VecDeque::new(),
+            layout_dirty: false,
+            persist_scheduled_count: Arc::new(AtomicU64::new(0)),
+            vault,
+            extra_host_labels: HashMap::new(),
+            session_bridge: None,
+            sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
+            metrics,
+            tunnel: DesktopTunnelRuntime::new_disconnected(waker_for_tunnel),
+            strict_danger_guard_overrides: HashMap::new(),
+            auto_expect_overrides: HashMap::new(),
+            scene_snapshots: BTreeMap::new(),
+        }
     }
 
+    /// Launches a real `russh` SSH2 PTY session on a background Tokio runtime (zero sync I/O or
+    /// `block_on` on the Rune UI thread) wired into a dedicated `vt-core` VT Worker and an
+    /// ephemeral in-memory Vault (used by tests and default `DesktopApp::new_ssh`).
+    pub fn connect_ssh(pane_id: PaneId, launch: SshLaunchConfig) -> Self {
+        Self::connect_ssh_inner(pane_id, launch, None)
+    }
+
+    /// Launches a real `russh` SSH2 PTY session paired with an explicit **Vault** bootstrap config.
+    pub fn connect_ssh_with_vault(
+        pane_id: PaneId,
+        launch: SshLaunchConfig,
+        vault_config: VaultBootstrapConfig,
+    ) -> Self {
+        Self::connect_ssh_inner(pane_id, launch, Some(vault_config))
+    }
+
+    fn connect_ssh_inner(
+        pane_id: PaneId,
+        launch: SshLaunchConfig,
+        vault_config: Option<VaultBootstrapConfig>,
+    ) -> Self {
+        let waker_slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+        let waker_for_vault = Arc::clone(&waker_slot);
+        let waker_for_sftp = Arc::clone(&waker_slot);
+        let waker_for_metrics = Arc::clone(&waker_slot);
+        let waker_for_tunnel = Arc::clone(&waker_slot);
+
+        let mut extra_host_labels = HashMap::new();
+        Self::record_jump_hop_labels(&mut extra_host_labels, &launch);
+
+        let mut bridge = DesktopSessionBridge::new(Arc::clone(&waker_slot));
+        let sftp = DesktopSftpRuntime::new_with_pool(
+            bridge.runtime_handle(),
+            bridge.pool().clone(),
+            waker_for_sftp,
+        );
+        sftp.register_host_config(launch.connect.clone());
+        let tunnel = DesktopTunnelRuntime::new_with_pool(
+            bridge.runtime_handle(),
+            bridge.pool().clone(),
+            waker_for_tunnel,
+        );
+        tunnel.register_host_config(launch.connect.clone());
+
+        let host_label = launch.host_label.clone();
+        let environment = launch.environment;
+        let summary = bridge.open_pooled_pane(pane_id, TabId(1), launch);
+
+        let layout_path = vault_config
+            .as_ref()
+            .map(VaultBootstrapConfig::default_layout_path);
+        let vault = match vault_config {
+            Some(cfg) => VaultRuntime::bootstrap(cfg, waker_for_vault, 0.0),
+            None => VaultRuntime::new_ephemeral(waker_for_vault),
+        };
+        let metrics = DesktopMetricsRuntime::new(waker_for_metrics);
+
+        let layout = WorkspaceLayout::single_pane(TabId(1), pane_id, host_label.clone());
+
+        let mut panes = BTreeMap::new();
+        panes.insert(
+            pane_id,
+            PaneRuntime {
+                summary,
+                worker: None,
+                backend: Some(TransportBackend::Pooled),
+                metrics_transport: None,
+            },
+        );
+
+        Self {
+            layout,
+            panes,
+            default_host_label: host_label,
+            default_environment: environment,
+            layout_path,
+            waker_slot,
+            commands: VecDeque::new(),
+            events: Vec::new(),
+            pending_copy_replies: VecDeque::new(),
+            layout_dirty: false,
+            persist_scheduled_count: Arc::new(AtomicU64::new(0)),
+            vault,
+            extra_host_labels,
+            session_bridge: Some(bridge),
+            sftp,
+            metrics,
+            tunnel,
+            strict_danger_guard_overrides: HashMap::new(),
+            auto_expect_overrides: HashMap::new(),
+            scene_snapshots: BTreeMap::new(),
+        }
+    }
+
+    fn record_jump_hop_labels(
+        extra_host_labels: &mut HashMap<HostId, String>,
+        launch: &SshLaunchConfig,
+    ) {
+        for hop in &launch.connect.jump_chain {
+            let label = if hop.port == 22 {
+                format!("{}@{}", hop.user, hop.host)
+            } else {
+                format!("{}@{}:{}", hop.user, hop.host, hop.port)
+            };
+            extra_host_labels.insert(hop.host_id, label);
+        }
+    }
+
+    /// Registers the Rune UI `Waker` from `AppSpec::setup` so VT Worker snapshots and SSH events
+    /// wake frames, and immediately triggers one wake to prevent lost-wakeup races for any early
+    /// `AuthChallenge`, `SshEvent`, or coalesced `dirty` snapshot produced before `setup`.
+    pub fn set_waker(&self, waker: Waker) {
+        let initial_wake = Arc::clone(&waker);
+        *self.waker_slot.lock() = Some(waker);
+        initial_wake();
+    }
+
+    /// Returns the summary for the currently focused **Pane** (or first available **Pane**).
     pub fn summary(&self) -> &PaneSummary {
-        &self.summary
+        self.layout
+            .focused_pane_id
+            .and_then(|id| self.panes.get(&id))
+            .or_else(|| self.panes.values().next())
+            .map(|p| &p.summary)
+            .expect("DesktopHost always owns at least one Pane")
+    }
+
+    pub fn summary_for_pane(&self, pane_id: PaneId) -> Option<&PaneSummary> {
+        self.panes.get(&pane_id).map(|p| &p.summary)
+    }
+
+    /// Overrides a **Pane**'s displayed **Host** label and **Environment** (used by headless UI
+    /// regression tests verifying mixed-environment split layouts deterministically).
+    pub fn set_pane_host_profile_for_test(
+        &mut self,
+        pane_id: PaneId,
+        host_label: impl Into<String>,
+        environment: Environment,
+    ) {
+        if let Some(pane) = self.panes.get_mut(&pane_id) {
+            pane.summary.host_label = host_label.into();
+            pane.summary.environment = environment;
+        }
+    }
+
+    /// Injects a deterministic [`RenderSnapshot`] into `pane_id` for hermetic headless UI scenes,
+    /// detaching any local loopback worker off-thread so async loopback banners cannot overwrite it.
+    pub fn inject_pane_snapshot_for_scene(&mut self, pane_id: PaneId, snapshot: RenderSnapshot) {
+        if let Some(pane) = self.panes.get_mut(&pane_id) {
+            let worker = pane.worker.take();
+            let backend = pane.backend.take();
+            if worker.is_some() || backend.is_some() {
+                let reaper = PaneRuntime {
+                    summary: pane.summary.clone(),
+                    worker,
+                    backend,
+                    metrics_transport: None,
+                };
+                reaper.shutdown_nonblocking();
+            }
+        }
+        self.scene_snapshots.insert(pane_id, snapshot);
+    }
+
+    /// Enables or disables per-**Host** strict screen-scraping mode on Alternate Screen (`ADR-0004`),
+    /// persisting the update to the encrypted **Vault** when `host_id` is stored there.
+    pub fn set_host_strict_danger_guard(&mut self, host_id: HostId, enabled: bool) {
+        self.strict_danger_guard_overrides.insert(host_id, enabled);
+        let _ = self.vault.set_host_strict_danger_guard(host_id, enabled);
+    }
+
+    /// Explicitly binds or unbinds controlled `auto-expect` rules on a **Host**, persisting the
+    /// update to the encrypted **Vault** when `host_id` is stored there.
+    pub fn set_host_auto_expect(&mut self, host_id: HostId, enabled: bool) {
+        self.auto_expect_overrides.insert(host_id, enabled);
+        let _ = self.vault.set_host_auto_expect(host_id, enabled);
+    }
+
+    /// Resolves a human-readable host label for `host_id` (used by `AuthDialog` so challenges from
+    /// background Panes or intermediate `ProxyJump` bastion hops display the true target host).
+    pub fn resolve_host_label(&self, host_id: HostId) -> String {
+        if let Some(pane) = self.panes.values().find(|p| p.summary.host_id == host_id) {
+            return pane.summary.host_label.clone();
+        }
+        if let Some(label) = self.vault.resolve_host_label(host_id) {
+            return label;
+        }
+        if let Some(label) = self.extra_host_labels.get(&host_id) {
+            return label.clone();
+        }
+        format!("Host #{}", host_id.0)
+    }
+
+    /// Resolves a merged **Host** into an [`SshLaunchConfig`] via the internal `VaultRuntime`
+    /// (used by integration tests verifying `ProxyJump` inline hop IDs & `TransportKey`s).
+    pub fn resolve_host_launch_for_test(&self, host_id: HostId) -> Result<SshLaunchConfig, String> {
+        self.vault.resolve_host_launch(host_id)
+    }
+
+    /// Drains observable `AppEvent`s produced during ticks so the Rune shell can dispatch
+    /// clipboard/URL side effects cleanly via `Tx`.
+    pub fn drain_events(&mut self) -> Vec<AppEvent> {
+        std::mem::take(&mut self.events)
+    }
+
+    /// Drains recorded `AppEvent`s (used by integration tests verifying async tick outcomes).
+    pub fn drain_events_for_test(&mut self) -> Vec<AppEvent> {
+        self.drain_events()
+    }
+
+    /// Reports whether the active Vault session currently holds an in-memory DEK.
+    pub fn vault_has_active_dek(&self) -> bool {
+        self.vault.has_active_dek()
+    }
+
+    /// Number of active multiplexed SSH **Transport Sessions** held by the shared `SessionPool`.
+    pub fn active_pooled_transport_count(&self) -> usize {
+        self.session_bridge
+            .as_ref()
+            .map_or(0, DesktopSessionBridge::active_transport_count)
+    }
+
+    /// Attaches a pooled **Transport Session** to `pane_id` for agentless lightweight Exec metrics
+    /// collection reusing the existing authenticated connection.
+    pub fn attach_metrics_transport(
+        &mut self,
+        pane_id: PaneId,
+        rt: tokio::runtime::Handle,
+        transport: PooledTransportHandle,
+    ) {
+        if let Some(pane) = self.panes.get_mut(&pane_id) {
+            pane.metrics_transport = Some((rt, transport));
+        }
+    }
+
+    /// Injects a deterministic [`MetricsSample`] into the desktop metrics runtime for headless UI
+    /// tests.
+    pub fn inject_metrics_sample_for_test(&mut self, sample: MetricsSample) {
+        self.metrics.inject_sample_for_test(sample);
+    }
+
+    /// Injects a deterministic [`TunnelEvent`] into the desktop tunnel runtime for headless UI
+    /// tests.
+    pub fn inject_tunnel_event_for_test(&mut self, event: TunnelEvent) {
+        self.tunnel.inject_event_for_test(event);
+    }
+
+    /// Reports whether a background metrics Exec poller is currently running.
+    pub fn is_metrics_polling(&self) -> bool {
+        self.metrics.is_polling()
+    }
+
+    /// Overrides the background metrics poller cadence (used by fast integration tests).
+    pub fn set_metrics_poller_config_for_test(&mut self, config: ssh_core::MetricsPollerConfig) {
+        self.metrics.set_config(config);
+    }
+
+    /// Configures the isolated SFTP safe-edit temp root & watch cadence (used by integration tests).
+    pub fn set_sftp_safe_edit_config_for_test(&self, config: sftp_core::SafeEditConfig) {
+        self.sftp.set_safe_edit_config(config);
+    }
+
+    /// Enables launching the local system editor when remote files are opened for safe editing.
+    pub fn enable_sftp_system_editor_launcher(&self) {
+        self.sftp.enable_system_editor_launcher();
+    }
+
+    /// Triggers a non-blocking background sweep of stale SFTP edit directories left by prior
+    /// crashes (zero UI thread I/O).
+    pub fn trigger_sftp_stale_sweep(&self) {
+        self.sftp.trigger_stale_sweep();
+    }
+
+    /// Opens a new pooled SSH2 **Pane** (split or new **Tab**) using an explicit [`SshLaunchConfig`],
+    /// multiplexing onto any existing `SessionPool` **Transport Session** with the same endpoint and
+    /// **Jump Chain**.
+    pub fn open_pooled_pane_with_launch(
+        &mut self,
+        launch: SshLaunchConfig,
+        target: OpenHostTarget,
+    ) -> Result<OpenHostPaneOutcome, String> {
+        let host_id = launch.connect.host_id;
+        let label = launch.host_label.clone();
+
+        let (tab_id, pane_id, split_id, parent_pane_id, split_axis, created_tab, visibility) =
+            match target {
+                OpenHostTarget::NewTab => {
+                    let out = self.layout.create_tab(Some(label));
+                    (
+                        out.tab_id,
+                        out.pane_id,
+                        None,
+                        None,
+                        None,
+                        true,
+                        out.visibility,
+                    )
+                }
+                OpenHostTarget::CurrentTabSplit => {
+                    if let Some(parent) = self.layout.focused_pane_id
+                        && let Some(out) = self.layout.split_pane(parent, SplitAxis::Horizontal)
+                    {
+                        (
+                            out.tab_id,
+                            out.new_pane_id,
+                            Some(out.split_id),
+                            Some(parent),
+                            Some(SplitAxis::Horizontal),
+                            false,
+                            WorkspaceVisibilityDiff::default(),
+                        )
+                    } else {
+                        let out = self.layout.create_tab(Some(label));
+                        (
+                            out.tab_id,
+                            out.pane_id,
+                            None,
+                            None,
+                            None,
+                            true,
+                            out.visibility,
+                        )
+                    }
+                }
+            };
+
+        Self::record_jump_hop_labels(&mut self.extra_host_labels, &launch);
+
+        let bridge = self
+            .session_bridge
+            .get_or_insert_with(|| DesktopSessionBridge::new(Arc::clone(&self.waker_slot)));
+        self.sftp
+            .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
+        self.sftp.register_host_config(launch.connect.clone());
+        self.tunnel
+            .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
+        self.tunnel.register_host_config(launch.connect.clone());
+        let summary = bridge.open_pooled_pane(pane_id, tab_id, launch);
+
+        self.panes.insert(
+            pane_id,
+            PaneRuntime {
+                summary,
+                worker: None,
+                backend: Some(TransportBackend::Pooled),
+                metrics_transport: None,
+            },
+        );
+
+        Ok(OpenHostPaneOutcome {
+            host_id,
+            tab_id,
+            pane_id,
+            split_id,
+            parent_pane_id,
+            split_axis,
+            created_tab,
+            visibility,
+        })
+    }
+
+    fn sync_metrics_for_pane(&mut self, pane_id: PaneId) {
+        if !self.metrics.is_enabled() {
+            self.metrics.stop_poller();
+            return;
+        }
+        let Some(pane) = self.panes.get(&pane_id) else {
+            self.metrics.stop_poller();
+            return;
+        };
+        let target = MetricsTarget {
+            pane_id,
+            host_id: pane.summary.host_id,
+            host_label: pane.summary.host_label.clone(),
+        };
+        let transport = pane.metrics_transport.clone().or_else(|| {
+            if matches!(pane.backend, Some(TransportBackend::Pooled)) && pane.summary.connected {
+                self.session_bridge
+                    .as_ref()
+                    .and_then(|bridge| bridge.connected_transport_for_pane(pane_id))
+            } else {
+                None
+            }
+        });
+        if let Some((rt, transport)) = transport {
+            self.metrics.start_for_transport(&rt, transport, target);
+        } else {
+            self.metrics.stop_poller();
+        }
+    }
+
+    fn refresh_focused_metrics_poller(&mut self) {
+        if !self.metrics.is_enabled() {
+            self.metrics.stop_poller();
+            return;
+        }
+        if let Some(pane_id) = self.layout.focused_pane_id {
+            self.sync_metrics_for_pane(pane_id);
+        } else {
+            self.metrics.stop_poller();
+        }
     }
 }
 
 impl Drop for DesktopHost {
     fn drop(&mut self) {
-        if let Some(worker) = self.worker.take() {
-            worker.join();
+        self.sftp.close_all_edit_sessions_blocking();
+        self.tunnel.stop_all_nonblocking();
+        self.metrics.stop_poller();
+        let panes = std::mem::take(&mut self.panes);
+        for (_, pane) in panes {
+            pane.shutdown_blocking();
         }
-        if let Some(loopback) = self.loopback.take() {
-            loopback.join();
-        }
+        drop(self.session_bridge.take());
     }
 }
 
 impl TerminalHost for DesktopHost {
     fn take_dirty_snapshot(&mut self, pane_id: PaneId) -> Option<RenderSnapshot> {
-        if pane_id != self.owned_pane_id {
-            return None;
+        if let Some(snapshot) = self.scene_snapshots.remove(&pane_id) {
+            return Some(snapshot);
         }
-        let worker = self.worker.as_ref()?;
-        // Microsecond O(1) swap: only lock `FairMutex` when dirty, moving the snapshot out
-        // without deep-cloning cells under the lock (ADR-0001).
-        if !worker.bridge.dirty.swap(false, Ordering::Acquire) {
-            return None;
+        let pane = self.panes.get(&pane_id)?;
+        if let Some(worker) = pane.worker.as_ref() {
+            // Microsecond O(1) swap: only lock `FairMutex` when dirty, moving the snapshot out
+            // without deep-cloning cells under the lock (ADR-0001).
+            if !worker.bridge.dirty.swap(false, Ordering::Acquire) {
+                return None;
+            }
+            let mut guard = worker.bridge.snapshot.lock();
+            return Some(std::mem::take(&mut *guard));
         }
-        let mut guard = worker.bridge.snapshot.lock();
-        Some(std::mem::take(&mut *guard))
+        if matches!(pane.backend, Some(TransportBackend::Pooled)) {
+            return self
+                .session_bridge
+                .as_ref()
+                .and_then(|bridge| bridge.take_dirty_snapshot(pane_id));
+        }
+        None
     }
 
     fn drain_vt_events(&mut self, pane_id: PaneId) -> Vec<VtEffectEvent> {
-        if pane_id != self.owned_pane_id {
-            return Vec::new();
-        }
-        let Some(worker) = self.worker.as_ref() else {
+        let Some(pane) = self.panes.get(&pane_id) else {
             return Vec::new();
         };
-        let mut out = Vec::new();
-        while let Ok(ev) = worker.bridge.rx_vt_events.try_recv() {
-            out.push(ev);
+        if let Some(worker) = pane.worker.as_ref() {
+            let mut out = Vec::new();
+            while let Ok(ev) = worker.bridge.rx_vt_events.try_recv() {
+                out.push(ev);
+            }
+            return out;
         }
-        out
+        if matches!(pane.backend, Some(TransportBackend::Pooled)) {
+            return self
+                .session_bridge
+                .as_ref()
+                .map(|bridge| bridge.drain_vt_events(pane_id))
+                .unwrap_or_default();
+        }
+        Vec::new()
     }
 
     fn push_command(&mut self, cmd: AppCommand) {
@@ -141,63 +786,376 @@ impl TerminalHost for DesktopHost {
 impl WorkspaceHost for DesktopHost {
     fn workspace_summary(&self) -> WorkspaceSummary {
         WorkspaceSummary {
-            active_tab_id: self.summary.tab_id,
-            focused_pane_id: self.focused_pane_id,
+            active_tab_id: self.layout.active_tab_id,
+            focused_pane_id: self.layout.focused_pane_id,
         }
     }
 
     fn focused_pane(&self) -> Option<PaneId> {
-        self.focused_pane_id
+        self.layout.focused_pane_id
     }
 
     fn pane_summary(&self, pane_id: PaneId) -> Option<PaneSummary> {
-        (pane_id == self.owned_pane_id).then(|| self.summary.clone())
+        self.panes.get(&pane_id).map(|p| p.summary.clone())
     }
 
     fn set_focused_pane(&mut self, pane_id: PaneId) {
-        self.focused_pane_id = Some(pane_id);
+        if self.layout.focus_pane(pane_id).is_none() {
+            self.layout.focused_pane_id = Some(pane_id);
+        }
     }
 
     fn update_pane_title(&mut self, pane_id: PaneId, title: String) {
-        if pane_id == self.owned_pane_id {
-            self.summary.title = title;
+        if let Some(pane) = self.panes.get_mut(&pane_id) {
+            pane.summary.title = title;
         }
     }
 
     fn update_pane_cwd(&mut self, pane_id: PaneId, cwd: String) {
-        if pane_id == self.owned_pane_id {
-            self.summary.cwd = Some(cwd);
+        if let Some(pane) = self.panes.get_mut(&pane_id) {
+            pane.summary.cwd = Some(cwd);
         }
     }
 
     fn mark_layout_dirty(&mut self) {
         self.layout_dirty = true;
     }
+
+    fn tab_summaries(&self) -> Vec<TabSummary> {
+        self.layout.tab_summaries()
+    }
+
+    fn workspace_layout(&self) -> WorkspaceLayout {
+        self.layout.clone()
+    }
+
+    fn create_tab(&mut self, title: Option<String>) -> Option<CreateTabOutcome> {
+        let out = self.layout.create_tab(title);
+        let runtime = Self::spawn_loopback_pane(
+            &self.waker_slot,
+            out.tab_id,
+            out.pane_id,
+            &self.default_host_label,
+            self.default_environment,
+            true,
+        );
+        self.panes.insert(out.pane_id, runtime);
+        Some(out)
+    }
+
+    fn switch_tab(&mut self, tab_id: TabId) -> Option<WorkspaceVisibilityDiff> {
+        self.layout.switch_tab(tab_id)
+    }
+
+    fn close_tab(&mut self, tab_id: TabId) -> Option<CloseTabOutcome> {
+        let out = self.layout.close_tab(tab_id)?;
+        self.sftp.close_edit_sessions_for_tab(tab_id);
+        for closed_pid in &out.closed_pane_ids {
+            self.sftp.close_edit_sessions_for_pane(*closed_pid);
+            if let Some(pane) = self.panes.remove(closed_pid) {
+                if matches!(pane.backend, Some(TransportBackend::Pooled)) {
+                    if let Some(bridge) = self.session_bridge.as_mut() {
+                        bridge.close_pane_nonblocking(*closed_pid);
+                    }
+                } else {
+                    pane.shutdown_nonblocking();
+                }
+            }
+        }
+        self.refresh_focused_metrics_poller();
+        Some(out)
+    }
+
+    fn reorder_tab(&mut self, from_index: usize, to_index: usize) -> bool {
+        self.layout.reorder_tab(from_index, to_index)
+    }
+
+    fn tear_off_tab(
+        &mut self,
+        tab_id: TabId,
+        drop_position: Option<[f32; 2]>,
+    ) -> Option<TearOffTabOutcome> {
+        self.layout.tear_off_tab(tab_id, drop_position)
+    }
+
+    fn reattach_tab(
+        &mut self,
+        window_id: DetachedWindowId,
+        tab_id: TabId,
+    ) -> Option<ReattachTabOutcome> {
+        self.layout.reattach_tab(window_id, tab_id)
+    }
+
+    fn split_pane(&mut self, pane_id: PaneId, axis: SplitAxis) -> Option<SplitPaneOutcome> {
+        let out = self.layout.split_pane(pane_id, axis)?;
+        let visible = self.layout.active_tab_id == out.tab_id;
+        let runtime = Self::spawn_loopback_pane(
+            &self.waker_slot,
+            out.tab_id,
+            out.new_pane_id,
+            &self.default_host_label,
+            self.default_environment,
+            visible,
+        );
+        self.panes.insert(out.new_pane_id, runtime);
+        Some(out)
+    }
+
+    fn close_pane(&mut self, pane_id: PaneId) -> Option<ClosePaneOutcome> {
+        let out = self.layout.close_pane(pane_id)?;
+        self.sftp.close_edit_sessions_for_pane(pane_id);
+        if let Some(closed_tab_id) = out.closed_tab_id {
+            self.sftp.close_edit_sessions_for_tab(closed_tab_id);
+        }
+        if let Some(pane) = self.panes.remove(&pane_id) {
+            if matches!(pane.backend, Some(TransportBackend::Pooled)) {
+                if let Some(bridge) = self.session_bridge.as_mut() {
+                    bridge.close_pane_nonblocking(pane_id);
+                }
+            } else {
+                pane.shutdown_nonblocking();
+            }
+        }
+        self.refresh_focused_metrics_poller();
+        Some(out)
+    }
+
+    fn set_split_ratio(&mut self, split_id: SplitId, ratio: f32) -> Option<Vec<PaneId>> {
+        self.layout.set_split_ratio(split_id, ratio)
+    }
+
+    fn focus_next_pane(&mut self, reverse: bool) -> Option<PaneId> {
+        self.layout.focus_next_pane_in_active_tab(reverse)
+    }
+}
+
+impl VaultHost for DesktopHost {
+    fn vault_status(&self) -> VaultStatusProjection {
+        self.vault.status()
+    }
+
+    fn host_summaries(&self) -> Vec<HostSummary> {
+        self.vault.host_summaries()
+    }
+
+    fn group_summaries(&self) -> Vec<HostGroupSummary> {
+        self.vault.group_summaries()
+    }
+
+    fn upsert_host(&mut self, draft: HostDraft) -> Result<HostId, String> {
+        let host_id = self.vault.upsert_host(draft)?;
+        self.strict_danger_guard_overrides.remove(&host_id);
+        self.auto_expect_overrides.remove(&host_id);
+        Ok(host_id)
+    }
+
+    fn delete_host(&mut self, host_id: HostId) -> Result<bool, String> {
+        self.vault.delete_host(host_id)
+    }
+
+    fn create_group(
+        &mut self,
+        name: String,
+        parent_id: Option<GroupId>,
+    ) -> Result<GroupId, String> {
+        self.vault.create_group(name, parent_id)
+    }
+
+    fn delete_group(&mut self, group_id: GroupId) -> Result<bool, String> {
+        self.vault.delete_group(group_id)
+    }
+
+    fn tunnel_specs(&self) -> Vec<TunnelSpec> {
+        self.vault.tunnel_specs()
+    }
+
+    fn upsert_tunnel(&mut self, draft: TunnelDraft) -> Result<TunnelId, String> {
+        self.vault.upsert_tunnel(draft)
+    }
+
+    fn delete_tunnel(&mut self, tunnel_id: TunnelId) -> Result<bool, String> {
+        self.vault.delete_tunnel(tunnel_id)
+    }
+
+    fn snippet_summaries(&self) -> Vec<SnippetSummary> {
+        self.vault.snippet_summaries()
+    }
+
+    fn upsert_snippet(&mut self, draft: SnippetDraft) -> Result<SnippetId, String> {
+        self.vault.upsert_snippet(draft)
+    }
+
+    fn delete_snippet(&mut self, snippet_id: SnippetId) -> Result<bool, String> {
+        self.vault.delete_snippet(snippet_id)
+    }
+
+    fn mark_vault_dirty(&mut self) {
+        self.vault.mark_vault_dirty();
+    }
+
+    fn mark_vard_ssh_config_dirty(&mut self) {
+        self.vault.mark_vard_ssh_config_dirty();
+    }
+}
+
+impl HostExplorerHost for DesktopHost {
+    fn push_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+
+    fn emit_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
+}
+
+impl SftpHost for DesktopHost {
+    fn drain_sftp_events(&mut self) -> Vec<SftpEvent> {
+        self.sftp.drain_events()
+    }
+
+    fn push_sftp_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+
+    fn emit_sftp_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
+}
+
+impl MetricsHost for DesktopHost {
+    fn drain_metrics_samples(&mut self) -> Vec<MetricsSample> {
+        self.metrics.drain_samples()
+    }
+
+    fn focused_metrics_target(&self) -> Option<MetricsTarget> {
+        let pane_id = self.layout.focused_pane_id?;
+        let summary = &self.panes.get(&pane_id)?.summary;
+        Some(MetricsTarget {
+            pane_id,
+            host_id: summary.host_id,
+            host_label: summary.host_label.clone(),
+        })
+    }
+
+    fn queue_metrics_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+
+    fn emit_metrics_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
+}
+
+impl TunnelHost for DesktopHost {
+    fn drain_tunnel_events(&mut self) -> Vec<TunnelEvent> {
+        self.tunnel.drain_events()
+    }
+
+    fn focused_tunnel_host(&self) -> Option<(HostId, String)> {
+        let pane_id = self.layout.focused_pane_id?;
+        let summary = &self.panes.get(&pane_id)?.summary;
+        Some((summary.host_id, summary.host_label.clone()))
+    }
+
+    fn push_tunnel_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+
+    fn emit_tunnel_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
+}
+
+impl SnippetsHost for DesktopHost {
+    fn snippet_pane_summaries(&self) -> Vec<PaneSummary> {
+        self.panes.values().map(|p| p.summary.clone()).collect()
+    }
+
+    fn snippet_focused_pane(&self) -> Option<PaneId> {
+        self.layout.focused_pane_id
+    }
+
+    fn queue_snippet_command(&mut self, cmd: AppCommand) {
+        self.commands.push_back(cmd);
+    }
+
+    fn emit_snippet_event(&mut self, event: AppEvent) {
+        self.events.push(event);
+    }
 }
 
 impl TickHost for DesktopHost {
     fn send_vt_control(&mut self, pane_id: PaneId, ctrl: VtControl) -> bool {
-        if pane_id != self.owned_pane_id {
+        let Some(pane) = self.panes.get(&pane_id) else {
             return false;
+        };
+        if let Some(worker) = pane.worker.as_ref() {
+            return worker.bridge.tx_vt_ctrl.try_send(ctrl).is_ok();
         }
-        self.worker
-            .as_ref()
-            .is_some_and(|w| w.bridge.tx_vt_ctrl.try_send(ctrl).is_ok())
+        if matches!(pane.backend, Some(TransportBackend::Pooled)) {
+            return self
+                .session_bridge
+                .as_mut()
+                .is_some_and(|bridge| bridge.send_vt_control(pane_id, ctrl));
+        }
+        false
     }
 
     fn try_send_pty(&mut self, pane_id: PaneId, outbound: PtyOutbound) -> PtySendResult {
-        if pane_id != self.owned_pane_id {
-            return PtySendResult::Disconnected;
-        }
-        let Some(worker) = self.worker.as_ref() else {
+        let Some(pane) = self.panes.get(&pane_id) else {
             return PtySendResult::Disconnected;
         };
-        // Red Line #4: UI thread MUST use non-blocking `try_send`, never `blocking_send`.
-        match worker.bridge.tx_pty_input.try_send(outbound) {
-            Ok(()) => PtySendResult::Sent,
-            Err(TrySendError::Full(_)) => PtySendResult::Full,
-            Err(TrySendError::Closed(_)) => PtySendResult::Disconnected,
+        if let Some(worker) = pane.worker.as_ref() {
+            // Red Line #4: UI thread MUST use non-blocking `try_send`, never `blocking_send`.
+            return match worker.bridge.tx_pty_input.try_send(outbound) {
+                Ok(()) => PtySendResult::Sent,
+                Err(TrySendError::Full(_)) => PtySendResult::Full,
+                Err(TrySendError::Closed(_)) => PtySendResult::Disconnected,
+            };
         }
+        if matches!(pane.backend, Some(TransportBackend::Pooled)) {
+            return self
+                .session_bridge
+                .as_ref()
+                .map_or(PtySendResult::Disconnected, |bridge| {
+                    bridge.try_send_pty(pane_id, outbound)
+                });
+        }
+        PtySendResult::Disconnected
+    }
+
+    fn request_copy_selection(&mut self, pane_id: PaneId, start: GridPos, end: GridPos) -> bool {
+        if !self.panes.contains_key(&pane_id) {
+            return false;
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        if self.send_vt_control(
+            pane_id,
+            VtControl::CopySelection {
+                start,
+                end,
+                reply: tx,
+            },
+        ) {
+            self.pending_copy_replies.push_back((pane_id, rx));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn drain_completed_copies(&mut self) -> Vec<(PaneId, String)> {
+        let mut completed = Vec::new();
+        let mut remaining = VecDeque::with_capacity(self.pending_copy_replies.len());
+        while let Some((pane_id, rx)) = self.pending_copy_replies.pop_front() {
+            match rx.try_recv() {
+                Ok(text) => completed.push((pane_id, text)),
+                Err(TryRecvError::Empty) => remaining.push_back((pane_id, rx)),
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+        self.pending_copy_replies = remaining;
+        completed
     }
 
     fn pop_command(&mut self) -> Option<AppCommand> {
@@ -208,9 +1166,208 @@ impl TickHost for DesktopHost {
         std::mem::take(&mut self.layout_dirty)
     }
 
+    fn take_vault_dirty(&mut self) -> bool {
+        self.vault.take_vault_dirty()
+    }
+
+    fn take_vard_ssh_config_dirty(&mut self) -> bool {
+        self.vault.take_vard_ssh_config_dirty()
+    }
+
     fn schedule_async_persist(&mut self) {
-        // M1 has no on-disk layout/Vault persistence yet (M2 adds Vault/layout files).
-        // Record the debounced dispatch without performing any sync I/O on the UI thread.
+        self.schedule_async_persist_target(PersistTarget::Layout);
+    }
+
+    fn drain_auth_challenges(&mut self) -> Vec<AuthChallenge> {
+        self.session_bridge
+            .as_mut()
+            .map_or_else(Vec::new, DesktopSessionBridge::drain_auth_challenges)
+    }
+
+    fn drain_ssh_events(&mut self) -> Vec<SshEvent> {
+        self.session_bridge
+            .as_mut()
+            .map_or_else(Vec::new, DesktopSessionBridge::drain_ssh_events)
+    }
+
+    fn set_pane_connected(&mut self, pane_id: PaneId, connected: bool) {
+        if let Some(pane) = self.panes.get_mut(&pane_id) {
+            pane.summary.connected = connected;
+            if connected && pane.summary.title == "connecting..." {
+                pane.summary.title = "ssh".to_owned();
+            }
+        }
+        self.refresh_focused_metrics_poller();
+    }
+
+    fn set_host_connected(&mut self, host_id: HostId, fallback_pane: PaneId, connected: bool) {
+        let mut matched_any = false;
+        for pane in self.panes.values_mut() {
+            if pane.summary.host_id == host_id {
+                pane.summary.connected = connected;
+                if connected && pane.summary.title == "connecting..." {
+                    pane.summary.title = "ssh".to_owned();
+                }
+                matched_any = true;
+            }
+        }
+        if !matched_any {
+            self.set_pane_connected(fallback_pane, connected);
+        } else {
+            self.refresh_focused_metrics_poller();
+        }
+    }
+
+    fn open_host_pane(
+        &mut self,
+        host_id: HostId,
+        target: OpenHostTarget,
+    ) -> Result<OpenHostPaneOutcome, String> {
+        let launch = self.vault.resolve_host_launch(host_id)?;
+        self.open_pooled_pane_with_launch(launch, target)
+    }
+
+    fn schedule_async_persist_target(&mut self, target: PersistTarget) {
         self.persist_scheduled_count.fetch_add(1, Ordering::Relaxed);
+        match target {
+            PersistTarget::Layout => {
+                let Some(path) = self.layout_path.clone() else {
+                    return;
+                };
+                match self.layout.to_json_bytes() {
+                    Ok(bytes) => {
+                        self.vault
+                            .schedule_layout_persist(path, bytes, &mut self.events);
+                    }
+                    Err(err) => {
+                        self.events.push(AppEvent::PersistFailed {
+                            target: PersistTarget::Layout,
+                            reason: err.to_string(),
+                        });
+                    }
+                }
+            }
+            PersistTarget::Vault | PersistTarget::VardSshConfig => {
+                self.vault.schedule_async_persist(target, &mut self.events);
+            }
+        }
+    }
+
+    fn ingest_vault(&mut self, now_secs: f64) -> bool {
+        self.vault.ingest(now_secs, &mut self.events)
+    }
+
+    fn record_vault_activity(&mut self, now_secs: f64) {
+        self.vault.record_activity(now_secs);
+    }
+
+    fn handle_vault_command(&mut self, cmd: AppCommand, now_secs: f64) -> bool {
+        self.vault.handle_command(cmd, now_secs, &mut self.events)
+    }
+
+    fn handle_sftp_command(&mut self, cmd: AppCommand) -> bool {
+        self.sftp.handle_command(cmd)
+    }
+
+    fn handle_tunnel_command(&mut self, cmd: AppCommand) -> bool {
+        match cmd {
+            AppCommand::TunnelStart { tunnel_id } => {
+                let Some(spec) = self.vault.tunnel_spec(tunnel_id) else {
+                    return false;
+                };
+                let fallback_cfg = match self.vault.resolve_host_launch(spec.host_id) {
+                    Ok(launch) => {
+                        Self::record_jump_hop_labels(&mut self.extra_host_labels, &launch);
+                        let bridge = self.session_bridge.get_or_insert_with(|| {
+                            DesktopSessionBridge::new(Arc::clone(&self.waker_slot))
+                        });
+                        self.sftp
+                            .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
+                        self.sftp.register_host_config(launch.connect.clone());
+                        self.tunnel
+                            .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
+                        self.tunnel.register_host_config(launch.connect.clone());
+                        Some(launch.connect)
+                    }
+                    Err(_) => None,
+                };
+                self.tunnel.start_tunnel(spec, fallback_cfg)
+            }
+            AppCommand::TunnelStop { tunnel_id } => self.tunnel.stop_tunnel(tunnel_id),
+            _ => false,
+        }
+    }
+
+    fn sync_metrics_collection(&mut self, enabled: bool, target_pane: Option<PaneId>) {
+        self.metrics.set_enabled(enabled);
+        if !enabled {
+            return;
+        }
+        let Some(pane_id) = target_pane else {
+            self.metrics.stop_poller();
+            return;
+        };
+        self.sync_metrics_for_pane(pane_id);
+    }
+
+    fn is_pane_strict_danger_guard(&self, pane_id: PaneId) -> bool {
+        let Some(pane) = self.panes.get(&pane_id) else {
+            return false;
+        };
+        let host_id = pane.summary.host_id;
+        if let Some(&override_val) = self.strict_danger_guard_overrides.get(&host_id) {
+            return override_val;
+        }
+        self.vault
+            .host_strict_danger_guard(host_id)
+            .unwrap_or(false)
+    }
+
+    fn set_host_strict_danger_guard(&mut self, host_id: HostId, enabled: bool) -> bool {
+        DesktopHost::set_host_strict_danger_guard(self, host_id, enabled);
+        true
+    }
+
+    fn on_host_reconnecting(&mut self, host_id: HostId) {
+        handle_host_reconnecting(host_id, self.session_bridge.as_mut(), &mut self.metrics);
+    }
+
+    fn on_transport_reconnected(&mut self, host_id: HostId, transport_key: &TransportKey) {
+        let focused_pane = self.layout.focused_pane_id.and_then(|pid| {
+            self.panes
+                .get(&pid)
+                .map(|p| (pid, p.summary.host_id, p.summary.host_label.clone()))
+        });
+        let _report = handle_transport_reconnected(
+            host_id,
+            transport_key,
+            focused_pane,
+            self.session_bridge.as_mut(),
+            &mut self.tunnel,
+            &self.sftp,
+            &mut self.metrics,
+        );
+    }
+
+    fn trigger_manual_reconnect(&mut self, host_id: HostId) -> bool {
+        self.session_bridge
+            .as_ref()
+            .is_some_and(|bridge| bridge.trigger_manual_reconnect_host(host_id))
+    }
+
+    fn is_host_auto_expect(&self, host_id: HostId) -> bool {
+        if let Some(&override_val) = self.auto_expect_overrides.get(&host_id) {
+            return override_val;
+        }
+        self.vault.host_auto_expect(host_id).unwrap_or(false)
+    }
+
+    fn set_host_auto_expect(&mut self, host_id: HostId, enabled: bool) -> bool {
+        DesktopHost::set_host_auto_expect(self, host_id, enabled);
+        true
+    }
+
+    fn current_totp_for_host(&self, host_id: HostId) -> Option<String> {
+        self.vault.current_totp_for_host(host_id)
     }
 }
