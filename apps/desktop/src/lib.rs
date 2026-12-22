@@ -4,10 +4,12 @@
 //! Rune frame (`Ingest -> Derive -> React -> Persist`), and renders the multi-**Tab**, arbitrarily
 //! nested `SplitPane` + `SplitView` + tear-off `TabStrip` terminal workspace.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 pub mod auth_dialog;
 pub mod danger_dialog;
+pub mod ffi;
+pub mod headless_scenes;
 pub mod host;
 pub mod metrics_runtime;
 pub mod plugin_launch;
@@ -1569,22 +1571,80 @@ pub fn app_spec() -> AppSpec<DesktopApp> {
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),
+        scenes: headless_scenes::HEADLESS_SCENES,
         ..AppSpec::new("Vard", WINDOW_SIZE, DesktopApp::new, view)
     }
 }
 
-/// Launches the Vard native desktop application (or runs headless when passed `--snap`/`--tree`).
-pub fn run_native() {
+/// Normalizes Vard-specific headless scene aliases (`--headless-scene <name>` or
+/// `--headless-scene=<name>`) into Rune's native `--scene <name>` flag while preserving every
+/// other CLI argument verbatim.
+pub fn normalize_cli_args(raw: impl IntoIterator<Item = String>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut iter = raw.into_iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--headless-scene" {
+            out.push("--scene".to_owned());
+            if let Some(scene) = iter.next() {
+                out.push(scene);
+            }
+        } else if let Some(scene) = arg.strip_prefix("--headless-scene=") {
+            out.push("--scene".to_owned());
+            out.push(scene.to_owned());
+        } else {
+            out.push(arg);
+        }
+    }
+    out
+}
+
+/// Returns `true` when normalized CLI arguments request a Rune headless/non-windowed run
+/// (`--snap`, `--tree`, `--script`, `--scene`, `--list-scenes`, etc.), allowing `run_native` to
+/// stay completely isolated from the host user's OS Keyring, `~/.ssh/config`, and layout files.
+pub fn is_headless_cli_invocation(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        matches!(
+            arg.as_str(),
+            "--snap"
+                | "--tree"
+                | "--script"
+                | "--scene"
+                | "--list-scenes"
+                | "--plan"
+                | "--html"
+                | "--strip"
+                | "--frames"
+                | "--video"
+                | "--help"
+                | "-h"
+        ) || arg.starts_with("--snap=")
+            || arg.starts_with("--tree=")
+            || arg.starts_with("--script=")
+            || arg.starts_with("--scene=")
+    })
+}
+
+/// Runs Vard desktop using explicit CLI arguments (without `argv[0]`), returning `Ok(())` on clean
+/// completion or a formatted error message on CLI / headless / window startup failure.
+pub fn run_native_with_args(raw_args: impl IntoIterator<Item = String>) -> Result<(), String> {
+    let args = normalize_cli_args(raw_args);
+    let headless = is_headless_cli_invocation(&args);
+    let plugin_launch = PluginLaunchConfig::parse_from(&args, |var| std::env::var(var).ok());
+
     let spec = AppSpec {
         setup: Some(setup),
         poll: Some(poll),
         on_key: Some(on_key),
-        ..AppSpec::new(
-            "Vard",
-            WINDOW_SIZE,
-            || {
+        scenes: headless_scenes::HEADLESS_SCENES,
+        ..AppSpec::new("Vard", WINDOW_SIZE, DesktopApp::new_loopback, view)
+    };
+
+    let app = App::new(spec)
+        .init(move || {
+            if headless {
+                DesktopApp::new_loopback().with_plugin_launch(&plugin_launch)
+            } else {
                 let vault = VaultBootstrapConfig::os_default();
-                let plugin_launch = PluginLaunchConfig::from_env_and_args();
                 let app = if let Some(launch) = SshLaunchConfig::from_env_and_args() {
                     DesktopApp::new_ssh_with_vault(launch, vault)
                 } else {
@@ -1595,9 +1655,34 @@ pub fn run_native() {
                 app.host.enable_sftp_system_editor_launcher();
                 app.host.trigger_sftp_stale_sweep();
                 app
-            },
-            view,
-        )
-    };
-    App::new(spec).on_ime(on_ime).run();
+            }
+        })
+        .args(args)
+        .on_ime(on_ime);
+
+    app.try_run()
+}
+
+/// Runs Vard desktop using the current process CLI arguments and returns a process exit code
+/// (`0` on success, `2` on error). Called by both `vard-desktop` (`main.rs`) and the C ABI DLL
+/// entry point (`vard_desktop_run_native`) used by `vard-desktop-thin`.
+pub fn run_native_exit_code() -> i32 {
+    let raw_args = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned());
+    match run_native_with_args(raw_args) {
+        Ok(()) => 0,
+        Err(err) => {
+            eprintln!("vard-desktop: {err}");
+            2
+        }
+    }
+}
+
+/// Launches the Vard native desktop application (or runs headless when passed `--snap`/`--tree`).
+pub fn run_native() {
+    let code = run_native_exit_code();
+    if code != 0 {
+        std::process::exit(code);
+    }
 }

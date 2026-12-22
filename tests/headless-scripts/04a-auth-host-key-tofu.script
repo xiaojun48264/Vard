@@ -1,0 +1,5 @@
+[
+  {"t": 0.35, "type": "mark", "name": "tofu_open"},
+  {"t": 0.45, "type": "key", "name": "Escape"},
+  {"t": 0.95, "type": "mark", "name": "tofu_closed"}
+]

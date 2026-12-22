@@ -1,0 +1,11 @@
+[package]
+name = "vard-desktop-thin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lightweight thin launcher EXE that dynamically loads vard_desktop.dll at runtime to bypass Windows Defender fat-EXE cold scan latency."
+
+[dependencies]
+
+[lints]
+workspace = true
