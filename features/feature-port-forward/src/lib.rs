@@ -28,6 +28,7 @@ use app_kernel::{
     AppCommand, AppEvent, HostId, TunnelCardProjection, TunnelDraft, TunnelEvent, TunnelHost,
     TunnelId, TunnelKind, TunnelSpec, TunnelStatus, TunnelTrafficSnapshot,
 };
+use rune::TextEdit;
 use vt_core::{TerminalKey, TerminalModifiers};
 
 /// Editable field focus inside the `+ Tunnel` creation/edit form.
@@ -66,7 +67,7 @@ impl TunnelFormField {
 }
 
 /// Private UI form state for creating or editing a **Tunnel**.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub struct TunnelFormState {
     pub editing_id: Option<TunnelId>,
     pub host_id: Option<HostId>,
@@ -79,11 +80,16 @@ pub struct TunnelFormState {
     pub auto_start: bool,
     pub active_field: TunnelFormField,
     pub validation_error: Option<String>,
+    pub name_edit: TextEdit,
+    pub bind_addr_edit: TextEdit,
+    pub bind_port_edit: TextEdit,
+    pub target_host_edit: TextEdit,
+    pub target_port_edit: TextEdit,
 }
 
 impl Default for TunnelFormState {
     fn default() -> Self {
-        Self {
+        let mut s = Self {
             editing_id: None,
             host_id: None,
             kind: TunnelKind::Local,
@@ -95,7 +101,14 @@ impl Default for TunnelFormState {
             auto_start: false,
             active_field: TunnelFormField::Name,
             validation_error: None,
-        }
+            name_edit: TextEdit::default(),
+            bind_addr_edit: TextEdit::default(),
+            bind_port_edit: TextEdit::default(),
+            target_host_edit: TextEdit::default(),
+            target_port_edit: TextEdit::default(),
+        };
+        s.sync_edits_from_strings();
+        s
     }
 }
 
@@ -108,7 +121,7 @@ impl TunnelFormState {
     }
 
     fn from_spec(spec: &TunnelSpec) -> Self {
-        Self {
+        let mut s = Self {
             editing_id: Some(spec.id),
             host_id: Some(spec.host_id),
             kind: spec.kind,
@@ -120,6 +133,78 @@ impl TunnelFormState {
             auto_start: spec.auto_start,
             active_field: TunnelFormField::Name,
             validation_error: None,
+            name_edit: TextEdit::default(),
+            bind_addr_edit: TextEdit::default(),
+            bind_port_edit: TextEdit::default(),
+            target_host_edit: TextEdit::default(),
+            target_port_edit: TextEdit::default(),
+        };
+        s.sync_edits_from_strings();
+        s
+    }
+
+    pub fn sync_edits_from_strings(&mut self) {
+        if self.name_edit.text != self.name {
+            self.name_edit.replace_text(&self.name);
+        }
+        if self.bind_addr_edit.text != self.bind_addr {
+            self.bind_addr_edit.replace_text(&self.bind_addr);
+        }
+        if self.bind_port_edit.text != self.bind_port {
+            self.bind_port_edit.replace_text(&self.bind_port);
+        }
+        if self.target_host_edit.text != self.target_host {
+            self.target_host_edit.replace_text(&self.target_host);
+        }
+        if self.target_port_edit.text != self.target_port {
+            self.target_port_edit.replace_text(&self.target_port);
+        }
+    }
+
+    pub fn sync_strings_from_edits(&mut self) {
+        self.name = self.name_edit.text.clone();
+        self.bind_addr = self.bind_addr_edit.text.clone();
+        let bp: String = self
+            .bind_port_edit
+            .text
+            .chars()
+            .filter(char::is_ascii_digit)
+            .collect();
+        if bp != self.bind_port_edit.text {
+            self.bind_port_edit.replace_text(&bp);
+        }
+        self.bind_port = bp;
+        self.target_host = self.target_host_edit.text.clone();
+        let tp: String = self
+            .target_port_edit
+            .text
+            .chars()
+            .filter(char::is_ascii_digit)
+            .collect();
+        if tp != self.target_port_edit.text {
+            self.target_port_edit.replace_text(&tp);
+        }
+        self.target_port = tp;
+        self.validation_error = None;
+    }
+
+    pub fn edit_for(&self, field: TunnelFormField) -> &TextEdit {
+        match field {
+            TunnelFormField::Name => &self.name_edit,
+            TunnelFormField::BindAddr => &self.bind_addr_edit,
+            TunnelFormField::BindPort => &self.bind_port_edit,
+            TunnelFormField::TargetHost => &self.target_host_edit,
+            TunnelFormField::TargetPort => &self.target_port_edit,
+        }
+    }
+
+    pub fn edit_for_mut(&mut self, field: TunnelFormField) -> &mut TextEdit {
+        match field {
+            TunnelFormField::Name => &mut self.name_edit,
+            TunnelFormField::BindAddr => &mut self.bind_addr_edit,
+            TunnelFormField::BindPort => &mut self.bind_port_edit,
+            TunnelFormField::TargetHost => &mut self.target_host_edit,
+            TunnelFormField::TargetPort => &mut self.target_port_edit,
         }
     }
 
@@ -189,6 +274,7 @@ pub enum PortForwardAction {
     SubmitForm,
     SaveDraft(TunnelDraft),
     DeleteTunnel(TunnelId),
+    SyncFormFromEdits,
 }
 
 /// Private Tier-2 UI state owned exclusively by `feature-port-forward` (`ADR-0003`).
@@ -262,6 +348,10 @@ impl PortForwardState {
 
     pub fn editor(&self) -> &TunnelFormState {
         &self.editor
+    }
+
+    pub fn editor_mut(&mut self) -> &mut TunnelFormState {
+        &mut self.editor
     }
 
     pub fn status(&self, tunnel_id: TunnelId) -> TunnelStatus {
@@ -501,6 +591,10 @@ impl PortForwardState {
                 }
             },
             PortForwardAction::DeleteTunnel(tunnel_id) => self.react_delete_tunnel(tunnel_id, host),
+            PortForwardAction::SyncFormFromEdits => {
+                self.editor.sync_strings_from_edits();
+                true
+            }
         }
     }
 
@@ -607,10 +701,12 @@ impl PortForwardState {
             TerminalKey::Backspace => {
                 self.editor.active_buffer_mut().pop();
                 self.editor.validation_error = None;
+                self.editor.sync_edits_from_strings();
                 true
             }
             TerminalKey::Text(s) if !mods.ctrl && !mods.alt && !mods.super_key => {
                 self.append_form_text(s);
+                self.editor.sync_edits_from_strings();
                 true
             }
             _ => true,

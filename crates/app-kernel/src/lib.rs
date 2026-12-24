@@ -31,8 +31,9 @@ pub use sftp::{
 
 pub mod vault;
 pub use vault::{
-    HostDraft, HostExplorerHost, HostGroupSummary, HostSource, HostSummary, PersistTarget,
-    RedactedString, VaultHost, VaultLockState, VaultStatusProjection, VaultUnlockMode,
+    HostAuthMode, HostDraft, HostExplorerHost, HostGroupSummary, HostSource, HostSummary,
+    PersistTarget, RedactedString, VaultHost, VaultLockState, VaultStatusProjection,
+    VaultUnlockMode,
 };
 
 pub mod metrics;

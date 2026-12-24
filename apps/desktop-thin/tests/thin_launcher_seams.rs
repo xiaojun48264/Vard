@@ -235,8 +235,7 @@ fn thin_launcher_exe_loads_desktop_dll_and_executes_headless_cli_flags() {
     );
     let after_tree = fs::read_to_string(&after_tree_path).expect("read post-script --tree JSON");
     assert!(
-        after_tree.contains("\"vard-env-warning-bar\"")
-            && after_tree.contains("PRODUCTION ENVIRONMENT"),
+        after_tree.contains("\"vard-env-warning-bar\"") && after_tree.contains("生产环境聚焦中"),
         "expected clicking prod Pane via --script through thin launcher to activate prod warning bar"
     );
 

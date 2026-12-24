@@ -1,0 +1,2093 @@
+//! Desktop shell overlays, popovers, Launch canvas, Connection Lifecycle views, pointer-anchored
+//! Context Menu, and Universal Secondary Delete Confirmation modal matching `vard_design_final.html`.
+
+use app_kernel::{Environment, GroupId, HostId, HostSummary, PaneId, TabId, VaultHost};
+use app_kit::{EnvironmentTokens, icons};
+use rune::{
+    Color, ColorScheme, El, TextEdit, TextStyle, Transition, Tx, Vec2, col, el, icon, row, spacer,
+    text,
+};
+use rune_kit::TextInput;
+
+use crate::DesktopApp;
+
+pub const LAUNCH_CANVAS_KEY: &str = "vard-launch-canvas";
+pub const VAULT_POPOVER_KEY: &str = "vard-vault-popover";
+pub const TRANSPORT_POPOVER_KEY: &str = "vard-transport-popover";
+pub const SETTINGS_MODAL_KEY: &str = "vard-settings-modal";
+pub const SSH_DIAG_MODAL_KEY: &str = "vard-ssh-diag-modal";
+pub const CONTEXT_MENU_KEY: &str = "vard-context-menu";
+pub const CONFIRM_DELETE_MODAL_KEY: &str = "vard-confirm-delete-modal";
+pub const CONN_LIFECYCLE_CARD_KEY: &str = "vard-conn-lifecycle-card";
+
+/// Which feature tab is currently active inside the unified 372px right tool drawer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RightDrawerTab {
+    Sftp,
+    Tunnels,
+    Snippets,
+}
+
+/// User theme preference; defaults to [`ThemeMode::System`] (follow OS appearance).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemeMode {
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
+impl ThemeMode {
+    /// Resolves whether dark mode should render given the live OS `system_dark` flag.
+    pub fn resolve(self, system_dark: bool) -> bool {
+        match self {
+            Self::System => system_dark,
+            Self::Dark => true,
+            Self::Light => false,
+        }
+    }
+
+    /// Maps this theme preference to Rune's native window [`ColorScheme`].
+    pub fn to_color_scheme(self) -> ColorScheme {
+        match self {
+            Self::System => ColorScheme::System,
+            Self::Dark => ColorScheme::Dark,
+            Self::Light => ColorScheme::Light,
+        }
+    }
+}
+
+/// Active tab inside the 3-tab Settings modal.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SettingsTab {
+    #[default]
+    Appearance,
+    Plugins,
+    Binds,
+}
+
+/// Explicit connection lifecycle presentation mode (drives Connecting / Failed / ConnectedFresh UI).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectionUiStage {
+    Connecting {
+        jump_label: Option<String>,
+        identity_hint: String,
+    },
+    Failed {
+        error_code: String,
+        summary: String,
+        trace_lines: Vec<String>,
+    },
+    ConnectedFresh {
+        cipher: String,
+        rtt_ms: u32,
+        tunnel_count: usize,
+    },
+}
+
+/// One action item inside the global pointer-anchored right-click Context Menu.
+#[derive(Clone, Debug)]
+pub enum ContextMenuEntry {
+    Action {
+        label: String,
+        kbd: Option<String>,
+        danger: bool,
+        disabled: bool,
+        action: ContextMenuAction,
+    },
+    Divider,
+}
+
+/// Concrete action dispatched when clicking an entry in the Context Menu.
+#[derive(Clone, Debug)]
+pub enum ContextMenuAction {
+    DuplicateTabMux(TabId),
+    TearOffTab(TabId),
+    CloseOtherTabs(TabId),
+    CloseTab(TabId),
+    ConnectHost {
+        host_id: HostId,
+        in_split: bool,
+    },
+    EditHost(HostId),
+    RequestDeleteHost {
+        host_id: HostId,
+        label: String,
+        endpoint: String,
+        env: Environment,
+    },
+    AddHostInGroup(GroupId),
+    AddHostRoot,
+    NewGroup,
+    ToggleGroup(GroupId),
+    RequestDeleteGroup {
+        group_id: GroupId,
+        name: String,
+    },
+    PaneFind(PaneId),
+    PaneToggleZoom(PaneId),
+    PaneSplit(PaneId),
+    PaneOpenTransportInspector,
+    PaneClose(PaneId),
+    SftpOpenDir {
+        host_id: HostId,
+        path: String,
+    },
+    SftpNewDir,
+    SftpToggleShowHidden,
+    SftpSafeEdit {
+        host_id: HostId,
+        remote_path: String,
+    },
+    SftpDownload {
+        host_id: HostId,
+        remote_path: String,
+    },
+    SftpRename(String),
+    SftpRenameSelected,
+    RequestDeleteSftp {
+        host_id: HostId,
+        path: String,
+        is_dir: bool,
+        host_label: String,
+        env: Environment,
+    },
+}
+
+/// Active pointer-anchored Context Menu state.
+#[derive(Clone, Debug)]
+pub struct ContextMenuState {
+    pub x: f32,
+    pub y: f32,
+    pub items: Vec<ContextMenuEntry>,
+}
+
+/// Action executed ONLY after explicit click on `Confirm Delete` in the Secondary Confirm Modal.
+#[derive(Clone, Debug)]
+pub enum PendingDeleteTarget {
+    Host(HostId),
+    Group(GroupId),
+    SftpEntry {
+        host_id: HostId,
+        path: String,
+        is_dir: bool,
+    },
+    Tunnel(app_kernel::TunnelId),
+    Snippet(app_kernel::SnippetId),
+}
+
+/// Universal Secondary Delete Confirmation Modal state (`Enter` NEVER confirms!).
+#[derive(Clone, Debug)]
+pub struct DeleteConfirmState {
+    pub badge: String,
+    pub env: Option<Environment>,
+    pub host_name: Option<String>,
+    pub title: String,
+    pub desc: String,
+    pub target_text: String,
+    pub target: PendingDeleteTarget,
+}
+
+/// Desktop shell transient UI state (popovers, modals, drawer tab, launch mode, context menu).
+#[derive(Debug, Default)]
+pub struct DesktopShellUi {
+    pub right_drawer_tab: Option<RightDrawerTab>,
+    pub metrics_popover_open: bool,
+    pub transport_popover_open: bool,
+    pub vault_popover_open: bool,
+    pub settings_open: bool,
+    pub settings_tab: SettingsTab,
+    pub ssh_diag_open: bool,
+    pub launch_mode: bool,
+    pub launch_input: String,
+    pub launch_input_edit: TextEdit,
+    pub zoomed_pane: Option<PaneId>,
+    pub context_menu: Option<ContextMenuState>,
+    pub delete_confirm: Option<DeleteConfirmState>,
+    pub connection_stage: Option<ConnectionUiStage>,
+    pub vault_unlock_argon2_tab: bool,
+    pub term_font_size: f32,
+    pub theme_mode: ThemeMode,
+}
+
+impl DesktopShellUi {
+    pub fn new() -> Self {
+        Self {
+            term_font_size: 13.0,
+            ..Self::default()
+        }
+    }
+
+    pub fn close_all_popovers(&mut self) {
+        self.metrics_popover_open = false;
+        self.transport_popover_open = false;
+        self.vault_popover_open = false;
+        self.context_menu = None;
+    }
+
+    pub fn close_topmost_overlay(&mut self) -> bool {
+        if self.delete_confirm.take().is_some() {
+            return true;
+        }
+        if self.context_menu.take().is_some() {
+            return true;
+        }
+        if self.settings_open {
+            self.settings_open = false;
+            return true;
+        }
+        if self.ssh_diag_open {
+            self.ssh_diag_open = false;
+            return true;
+        }
+        if self.vault_popover_open || self.metrics_popover_open || self.transport_popover_open {
+            self.close_all_popovers();
+            return true;
+        }
+        false
+    }
+}
+
+/// Builds the OpenCode-style centered cold-start / New Tab Launch canvas (`ref_01_launch_dark.png`).
+pub fn build_launch_canvas(
+    hosts: &[HostSummary],
+    launch_input_edit: &TextEdit,
+    tokens: &EnvironmentTokens,
+    on_connect_host: impl Fn(&mut DesktopApp, HostId, &mut Tx) + Copy + 'static,
+    on_new_host: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    on_open_palette: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+) -> El {
+    let brand_header = row()
+        .w_full()
+        .gap(10.0)
+        .items_center()
+        .child(
+            el().key("vard-launch-brand-icon")
+                .size(30.0, 30.0)
+                .radius(7.0)
+                .fill(Color::srgb(0x131317))
+                .border(1.0, Color::srgb(0x3F3F46))
+                .items_center()
+                .justify_center()
+                .child(icon(&icons::BRAND_MARK, 18.0).color(Color::srgb(0xF4F4F5))),
+        )
+        .child(
+            text("Vard")
+                .font(TextStyle::new(16.0, 600.0))
+                .color(tokens.terminal_fg),
+        );
+
+    let quick_input = TextInput::new(launch_input_edit)
+        .label("快速 SSH 连接")
+        .placeholder("输入 user@host 或别名，按 Enter 连接...")
+        .plain()
+        .width(None)
+        .height(28.0)
+        .text_style(TextStyle::new(12.0, 400.0).mono().lh(18.0))
+        .on_edit(|app: &mut DesktopApp| &mut app.app_state.shell_ui.launch_input_edit)
+        .on_change(|app: &mut DesktopApp, _tx: &mut Tx| {
+            app.app_state.shell_ui.launch_input =
+                app.app_state.shell_ui.launch_input_edit.text.clone();
+        })
+        .on_submit(move |app: &mut DesktopApp, tx: &mut Tx| {
+            let query = app
+                .app_state
+                .shell_ui
+                .launch_input_edit
+                .text
+                .trim()
+                .to_ascii_lowercase();
+            if !query.is_empty() {
+                let matched = app
+                    .host
+                    .host_summaries()
+                    .into_iter()
+                    .find(|h| {
+                        h.alias.to_ascii_lowercase() == query
+                            || h.hostname.to_ascii_lowercase() == query
+                            || h.alias.to_ascii_lowercase().contains(&query)
+                    })
+                    .map(|h| h.host_id);
+                if let Some(hid) = matched {
+                    on_connect_host(app, hid, tx);
+                    return;
+                }
+            }
+            on_open_palette(app, tx);
+        })
+        .build(&tokens.kit);
+
+    let quick_bar = row()
+        .w_full()
+        .px(8.0)
+        .py(6.0)
+        .gap(8.0)
+        .items_center()
+        .radius(8.0)
+        .fill(tokens.chrome_bg)
+        .border(1.0, tokens.border_strong)
+        .child(
+            text("ssh")
+                .font(TextStyle::new(12.0, 500.0).mono())
+                .color(tokens.fg_muted),
+        )
+        .child(el().w(0.0).grow(1.0).min_w(0.0).child(quick_input))
+        .child(
+            el().role("button")
+                .label("连接")
+                .h(28.0)
+                .px(12.0)
+                .radius(6.0)
+                .items_center()
+                .justify_center()
+                .fill(tokens.btn_primary_bg)
+                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    let query = app
+                        .app_state
+                        .shell_ui
+                        .launch_input_edit
+                        .text
+                        .trim()
+                        .to_ascii_lowercase();
+                    if !query.is_empty()
+                        && let Some(hid) = app
+                            .host
+                            .host_summaries()
+                            .into_iter()
+                            .find(|h| {
+                                h.alias.to_ascii_lowercase() == query
+                                    || h.hostname.to_ascii_lowercase() == query
+                                    || h.alias.to_ascii_lowercase().contains(&query)
+                            })
+                            .map(|h| h.host_id)
+                    {
+                        on_connect_host(app, hid, tx);
+                        return;
+                    }
+                    on_open_palette(app, tx);
+                })
+                .child(
+                    text("连接")
+                        .font(TextStyle::new(11.5, 600.0))
+                        .color(tokens.btn_primary_fg),
+                ),
+        );
+
+    let mut recent_list = col()
+        .w_full()
+        .radius(8.0)
+        .fill(tokens.chrome_bg)
+        .border(1.0, tokens.border_hairline)
+        .clip_soft(8.0);
+
+    if hosts.is_empty() {
+        recent_list = recent_list.child(
+            row()
+                .key("launch-recent-empty")
+                .w_full()
+                .px(14.0)
+                .py(18.0)
+                .items_center()
+                .justify_center()
+                .child(
+                    text("暂无主机")
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(tokens.fg_muted),
+                ),
+        );
+    }
+
+    for (idx, h) in hosts.iter().take(4).enumerate() {
+        if idx > 0 {
+            recent_list = recent_list.child(el().w_full().h(1.0).fill(tokens.border_hairline));
+        }
+        let b = EnvironmentTokens::badge_for(h.environment, tokens.dark);
+        let hid = h.host_id;
+        let ep = if let Some(u) = h.user.as_deref() {
+            format!("{u}@{}", h.hostname)
+        } else {
+            h.hostname.clone()
+        };
+        let ep_full = if h.jump_chain.is_empty() {
+            ep
+        } else {
+            format!("{ep} · via {}", h.jump_chain.join("→"))
+        };
+        recent_list = recent_list.child(
+            row()
+                .key(format!("launch-recent-{}", h.host_id.0))
+                .role("button")
+                .label(format!("Connect {}", h.alias))
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .gap(10.0)
+                .items_center()
+                .hover_fill(tokens.hover_bg)
+                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    on_connect_host(app, hid, tx);
+                })
+                .child(el().size(6.0, 6.0).radius(3.0).fill(b.dot))
+                .child(
+                    text(h.alias.clone())
+                        .font(TextStyle::new(12.0, 500.0).mono())
+                        .color(tokens.terminal_fg),
+                )
+                .child(
+                    text(ep_full)
+                        .font(TextStyle::new(11.0, 400.0).mono())
+                        .color(tokens.fg_muted)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink(),
+                )
+                .child(
+                    el().px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(tokens.surface_bg)
+                        .border(1.0, tokens.border_strong)
+                        .child(
+                            text(format!("{}", idx + 1))
+                                .font(TextStyle::new(10.0, 500.0).mono())
+                                .color(tokens.fg_secondary),
+                        ),
+                ),
+        );
+    }
+
+    let recent_block = col()
+        .w_full()
+        .gap(6.0)
+        .child(
+            row().w_full().px(4.0).child(
+                text("最近连接")
+                    .font(TextStyle::new(11.0, 400.0))
+                    .color(tokens.fg_muted),
+            ),
+        )
+        .child(recent_list);
+
+    let footer_actions = row()
+        .w_full()
+        .gap(14.0)
+        .items_center()
+        .child(
+            el().role("button")
+                .label("添加 SSH 连接")
+                .px(4.0)
+                .py(2.0)
+                .radius(4.0)
+                .hover_fill(tokens.hover_bg)
+                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    on_new_host(app, tx);
+                })
+                .child(
+                    text("+ 添加连接")
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(tokens.fg_secondary),
+                ),
+        )
+        .child(
+            el().role("button")
+                .label("搜索全部主机")
+                .px(4.0)
+                .py(2.0)
+                .radius(4.0)
+                .hover_fill(tokens.hover_bg)
+                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    on_open_palette(app, tx);
+                })
+                .child(
+                    text("⌘K 搜索主机")
+                        .font(TextStyle::new(12.0, 400.0))
+                        .color(tokens.fg_secondary),
+                ),
+        );
+
+    col()
+        .key(LAUNCH_CANVAS_KEY)
+        .w_full()
+        .h_full()
+        .items_center()
+        .justify_center()
+        .px(24.0)
+        .fill(tokens.surface_bg)
+        .child(
+            col()
+                .w(480.0)
+                .max_w(480.0)
+                .gap(20.0)
+                .child(brand_header)
+                .child(quick_bar)
+                .child(recent_block)
+                .child(footer_actions),
+        )
+}
+
+/// Builds the Connecting / Connection Failed lifecycle cards (`ref_05a_conn_connecting_dark.png`,
+/// `ref_05b_conn_failed_dark.png`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_connection_lifecycle_canvas(
+    host_name: &str,
+    env: Environment,
+    stage: &ConnectionUiStage,
+    tokens: &EnvironmentTokens,
+    on_retry: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    on_edit_host: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    on_open_diag: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    on_cancel: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+) -> Option<El> {
+    let env_b = EnvironmentTokens::badge_for(env, tokens.dark);
+    let stg_b = EnvironmentTokens::badge_for(Environment::Staging, tokens.dark);
+    let prod_b = EnvironmentTokens::badge_for(Environment::Prod, tokens.dark);
+
+    match stage {
+        ConnectionUiStage::Connecting {
+            jump_label,
+            identity_hint,
+        } => {
+            let jump_str = jump_label.as_deref().unwrap_or("direct");
+            let card = col()
+                .key(CONN_LIFECYCLE_CARD_KEY)
+                .w(460.0)
+                .px(20.0)
+                .py(18.0)
+                .gap(14.0)
+                .radius(12.0)
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_strong)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(12.0)
+                        .items_center()
+                        .child(
+                            el().size(32.0, 32.0)
+                                .radius(8.0)
+                                .fill(stg_b.bg)
+                                .items_center()
+                                .justify_center()
+                                .child(icon(&icons::SPINNER, 16.0).color(stg_b.dot)),
+                        )
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(
+                                    row()
+                                        .gap(7.0)
+                                        .items_center()
+                                        .child(
+                                            text("正在建立 SSH2 连接...")
+                                                .font(TextStyle::new(13.0, 600.0))
+                                                .color(tokens.terminal_fg),
+                                        )
+                                        .child(
+                                            el().px(5.0).py(1.5).radius(3.0).fill(env_b.bg).child(
+                                                text(env_b.label)
+                                                    .font(TextStyle::new(9.5, 600.0).mono())
+                                                    .color(env_b.fg),
+                                            ),
+                                        ),
+                                )
+                                .child(
+                                    text(format!("{host_name} · via {jump_str}"))
+                                        .font(TextStyle::new(11.0, 400.0).mono())
+                                        .color(tokens.fg_muted)
+                                        .truncate(),
+                                ),
+                        )
+                        .child(
+                            text("0.4s")
+                                .font(TextStyle::new(11.0, 400.0).mono())
+                                .color(tokens.fg_muted),
+                        ),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .px(12.0)
+                        .py(10.0)
+                        .gap(7.0)
+                        .radius(8.0)
+                        .fill(tokens.surface_bg)
+                        .border(1.0, tokens.border_hairline)
+                        .child(step_row(
+                            &format!("✓ 1. 跳板链路 direct-tcpip ({jump_str})"),
+                            "18ms",
+                            tokens.ok_fg,
+                            tokens.fg_muted,
+                        ))
+                        .child(step_row(
+                            "✓ 2. SSH2 KEX (curve25519) 与 known_hosts 校验",
+                            "11ms",
+                            tokens.ok_fg,
+                            tokens.fg_muted,
+                        ))
+                        .child(step_row(
+                            &format!("● 3. 公钥认证 ({identity_hint})..."),
+                            "进行中",
+                            tokens.terminal_fg,
+                            stg_b.dot,
+                        ))
+                        .child(step_row(
+                            "○ 4. 分配 PTY Channel · 挂载 SFTP / Tunnels",
+                            "等待",
+                            tokens.fg_muted,
+                            tokens.fg_muted,
+                        )),
+                )
+                .child(
+                    row().w_full().items_center().child(spacer()).child(
+                        el().role("button")
+                            .label("取消连接")
+                            .px(12.0)
+                            .py(6.0)
+                            .radius(6.0)
+                            .fill(tokens.hover_bg)
+                            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                on_cancel(app, tx);
+                            })
+                            .child(
+                                text("取消连接")
+                                    .font(TextStyle::new(11.5, 500.0))
+                                    .color(tokens.fg_secondary),
+                            ),
+                    ),
+                );
+
+            Some(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .items_center()
+                    .justify_center()
+                    .px(24.0)
+                    .fill(tokens.surface_bg)
+                    .child(card),
+            )
+        }
+        ConnectionUiStage::Failed {
+            error_code,
+            summary,
+            trace_lines,
+        } => {
+            let mut trace_box = col()
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .gap(4.0)
+                .radius(8.0)
+                .fill(tokens.surface_bg)
+                .border(1.0, tokens.border_hairline);
+            for (idx, line) in trace_lines.iter().enumerate() {
+                let is_last = idx + 1 == trace_lines.len();
+                trace_box = trace_box.child(
+                    text(line.clone())
+                        .font(TextStyle::new(11.0, 400.0).mono().lh(16.0))
+                        .color(if is_last {
+                            tokens.err_fg
+                        } else {
+                            tokens.fg_muted
+                        })
+                        .wrap(),
+                );
+            }
+
+            let card = col()
+                .key(CONN_LIFECYCLE_CARD_KEY)
+                .w(490.0)
+                .radius(12.0)
+                .fill(tokens.chrome_bg)
+                .border(1.0, prod_b.dot.alpha(0.35))
+                .clip_soft(0.0)
+                .child(el().w_full().h(3.0).fill(prod_b.dot))
+                .child(
+                    col()
+                        .w_full()
+                        .px(20.0)
+                        .py(18.0)
+                        .gap(14.0)
+                        .child(
+                            col()
+                                .w_full()
+                                .gap(5.0)
+                                .child(
+                                    row()
+                                        .gap(8.0)
+                                        .items_center()
+                                        .child(
+                                            el().px(6.0).py(2.0).radius(4.0).fill(prod_b.bg).child(
+                                                text("连接失败")
+                                                    .font(TextStyle::new(9.5, 600.0).mono())
+                                                    .color(prod_b.fg),
+                                            ),
+                                        )
+                                        .child(
+                                            text(error_code.clone())
+                                                .font(TextStyle::new(10.5, 400.0).mono())
+                                                .color(tokens.fg_muted),
+                                        ),
+                                )
+                                .child(
+                                    text(format!("无法连接到 {host_name}"))
+                                        .font(TextStyle::new(14.0, 600.0))
+                                        .color(tokens.terminal_fg),
+                                )
+                                .child(
+                                    text(summary.clone())
+                                        .font(TextStyle::new(12.0, 400.0).lh(18.0))
+                                        .color(tokens.fg_secondary)
+                                        .wrap(),
+                                ),
+                        )
+                        .child(trace_box)
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(8.0)
+                                .items_center()
+                                .child(
+                                    el().role("button")
+                                        .label("查看 SSH Config 诊断")
+                                        .px(4.0)
+                                        .py(2.0)
+                                        .radius(4.0)
+                                        .hover_fill(tokens.hover_bg)
+                                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                            on_open_diag(app, tx);
+                                        })
+                                        .child(
+                                            text("查看 ~/.ssh/config 诊断")
+                                                .font(TextStyle::new(11.0, 400.0).mono())
+                                                .color(tokens.fg_muted),
+                                        ),
+                                )
+                                .child(spacer())
+                                .child(
+                                    el().role("button")
+                                        .label("编辑连接配置")
+                                        .px(12.0)
+                                        .py(6.0)
+                                        .radius(6.0)
+                                        .fill(tokens.hover_bg)
+                                        .border(1.0, tokens.border_hairline)
+                                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                            on_edit_host(app, tx);
+                                        })
+                                        .child(
+                                            text("编辑连接配置")
+                                                .font(TextStyle::new(11.5, 500.0))
+                                                .color(tokens.terminal_fg),
+                                        ),
+                                )
+                                .child(
+                                    el().role("button")
+                                        .label("重试连接")
+                                        .px(14.0)
+                                        .py(6.0)
+                                        .radius(6.0)
+                                        .fill(tokens.btn_primary_bg)
+                                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                            on_retry(app, tx);
+                                        })
+                                        .child(
+                                            text("重试连接")
+                                                .font(TextStyle::new(11.5, 600.0))
+                                                .color(tokens.btn_primary_fg),
+                                        ),
+                                ),
+                        ),
+                );
+
+            Some(
+                col()
+                    .w_full()
+                    .grow(1.0)
+                    .items_center()
+                    .justify_center()
+                    .px(24.0)
+                    .fill(tokens.surface_bg)
+                    .child(card),
+            )
+        }
+        ConnectionUiStage::ConnectedFresh { .. } => None,
+    }
+}
+
+fn step_row(left: &str, right: &str, left_color: Color, right_color: Color) -> El {
+    row()
+        .w_full()
+        .gap(8.0)
+        .items_center()
+        .child(
+            text(left.to_owned())
+                .font(TextStyle::new(11.0, 400.0).mono())
+                .color(left_color)
+                .truncate()
+                .grow(1.0)
+                .shrink(),
+        )
+        .child(
+            text(right.to_owned())
+                .font(TextStyle::new(10.5, 400.0).mono())
+                .color(right_color),
+        )
+}
+
+/// Builds the floating Vault Popover (anchored top-right beneath the Vault lock icon).
+pub fn build_vault_popover(
+    export_enabled: bool,
+    tokens: &EnvironmentTokens,
+    on_toggle_export: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    on_lock: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    on_open_diag: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    on_close: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    overlays: &mut Vec<El>,
+) {
+    let card = col()
+        .key(VAULT_POPOVER_KEY)
+        .w(268.0)
+        .px(12.0)
+        .py(12.0)
+        .gap(10.0)
+        .radius(8.0)
+        .fill(tokens.elevated_bg)
+        .border(1.0, tokens.border_strong)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .child(
+                    text("Vault")
+                        .font(TextStyle::new(12.0, 600.0))
+                        .color(tokens.terminal_fg),
+                )
+                .child(spacer())
+                .child(
+                    el().px(6.0).py(2.0).radius(4.0).fill(tokens.ok_bg).child(
+                        text("钥匙串")
+                            .font(TextStyle::new(10.0, 600.0).mono())
+                            .color(tokens.ok_fg),
+                    ),
+                ),
+        )
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(
+            row()
+                .key(crate::VARD_CONF_EXPORT_TOGGLE_KEY)
+                .role("button")
+                .label("切换托管 vard.conf 导出")
+                .w_full()
+                .px(8.0)
+                .py(6.0)
+                .radius(6.0)
+                .items_center()
+                .fill(tokens.surface_bg)
+                .border(1.0, tokens.border_hairline)
+                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    on_toggle_export(app, tx);
+                })
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(1.0)
+                        .child(
+                            text("导出 vard.conf")
+                                .font(TextStyle::new(11.5, 500.0))
+                                .color(tokens.terminal_fg),
+                        )
+                        .child(
+                            text("~/.ssh/config.d/vard.conf")
+                                .font(TextStyle::new(10.0, 400.0).mono())
+                                .color(tokens.fg_muted),
+                        ),
+                )
+                .child(
+                    el().px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(if export_enabled {
+                            tokens.ok_bg
+                        } else {
+                            tokens.chrome_bg
+                        })
+                        .child(
+                            text(if export_enabled { "开启" } else { "关闭" })
+                                .font(TextStyle::new(10.0, 600.0).mono())
+                                .color(if export_enabled {
+                                    tokens.ok_fg
+                                } else {
+                                    tokens.fg_muted
+                                }),
+                        ),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .child(
+                    el().role("button")
+                        .label("SSH 配置诊断")
+                        .w(0.0)
+                        .grow(1.2)
+                        .h(28.0)
+                        .radius(6.0)
+                        .items_center()
+                        .justify_center()
+                        .fill(tokens.surface_bg)
+                        .border(1.0, tokens.border_hairline)
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_open_diag(app, tx);
+                        })
+                        .child(
+                            text("~/.ssh/config")
+                                .font(TextStyle::new(10.5, 500.0).mono())
+                                .color(tokens.fg_secondary),
+                        ),
+                )
+                .child(
+                    el().key(crate::VAULT_LOCK_BUTTON_KEY)
+                        .role("button")
+                        .label("锁定凭据库")
+                        .w(0.0)
+                        .grow(1.0)
+                        .h(28.0)
+                        .radius(6.0)
+                        .items_center()
+                        .justify_center()
+                        .fill(tokens.active_bg)
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_lock(app, tx);
+                        })
+                        .child(
+                            text("锁定 Vault")
+                                .font(TextStyle::new(11.0, 500.0))
+                                .color(tokens.terminal_fg),
+                        ),
+                ),
+        );
+
+    let overlay_motion = tokens.kit.motion.overlay;
+    let card = card
+        .transition(Transition::scale_anchor(0.96, Vec2::new(0.88, 0.0)))
+        .motion(overlay_motion)
+        .modal_tx(true, move |app: &mut DesktopApp, tx: &mut Tx| {
+            on_close(app, tx);
+        });
+
+    overlays.push(
+        row()
+            .key("vard-vault-popover-layer")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .pt(40.0)
+            .pr(12.0)
+            .child(spacer())
+            .child(card),
+    );
+}
+
+/// Builds the Transport Session & SSH2 Mux Inspector popover anchored bottom-left above the 26px
+/// footer.
+pub fn build_transport_popover(
+    host_label: &str,
+    active_panes: usize,
+    active_tunnels: usize,
+    backpressure_drops: u64,
+    tokens: &EnvironmentTokens,
+    on_close: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    overlays: &mut Vec<El>,
+) {
+    let ch_count = active_panes + active_tunnels + 1;
+    let card = col()
+        .key(TRANSPORT_POPOVER_KEY)
+        .w(396.0)
+        .px(14.0)
+        .py(12.0)
+        .gap(10.0)
+        .radius(8.0)
+        .fill(tokens.elevated_bg)
+        .border(1.0, tokens.border_strong)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .child(
+                    col()
+                        .gap(2.0)
+                        .child(
+                            text("连接诊断")
+                                .font(TextStyle::new(12.0, 600.0))
+                                .color(tokens.terminal_fg),
+                        )
+                        .child(
+                            text(host_label.to_owned())
+                                .font(TextStyle::new(11.0, 400.0).mono())
+                                .color(tokens.fg_muted),
+                        ),
+                )
+                .child(spacer())
+                .child(
+                    el().role("button")
+                        .label("关闭传输诊断")
+                        .size(22.0, 22.0)
+                        .radius(4.0)
+                        .items_center()
+                        .justify_center()
+                        .hover_fill(tokens.hover_bg)
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_close(app, tx);
+                        })
+                        .child(icon(&icons::CLOSE, 11.0).color(tokens.fg_muted)),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .px(8.0)
+                        .py(6.0)
+                        .gap(2.0)
+                        .radius(6.0)
+                        .fill(tokens.surface_bg)
+                        .border(1.0, tokens.border_hairline)
+                        .child(
+                            text("密钥交换 / 加密套件")
+                                .font(TextStyle::new(10.0, 400.0).mono())
+                                .color(tokens.fg_muted),
+                        )
+                        .child(
+                            text("curve25519 · chacha20")
+                                .font(TextStyle::new(10.5, 500.0).mono())
+                                .color(tokens.terminal_fg),
+                        ),
+                )
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .px(8.0)
+                        .py(6.0)
+                        .gap(2.0)
+                        .radius(6.0)
+                        .fill(tokens.surface_bg)
+                        .border(1.0, tokens.border_hairline)
+                        .child(
+                            text("缓冲水位")
+                                .font(TextStyle::new(10.0, 400.0).mono())
+                                .color(tokens.fg_muted),
+                        )
+                        .child(
+                            text(if backpressure_drops == 0 {
+                                "4 / 64 · 正常".to_owned()
+                            } else {
+                                format!("{backpressure_drops} 次丢弃")
+                            })
+                            .font(TextStyle::new(10.5, 500.0).mono())
+                            .color(if backpressure_drops == 0 {
+                                tokens.ok_fg
+                            } else {
+                                tokens.warn_fg
+                            }),
+                        ),
+                ),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(5.0)
+                .child(
+                    row()
+                        .w_full()
+                        .child(
+                            text(format!("复用通道（{ch_count} 活跃）"))
+                                .font(TextStyle::new(11.0, 400.0))
+                                .color(tokens.fg_muted),
+                        )
+                        .child(spacer())
+                        .child(
+                            text("心跳保活 15s")
+                                .font(TextStyle::new(10.5, 400.0).mono())
+                                .color(tokens.fg_muted),
+                        ),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .radius(6.0)
+                        .fill(tokens.surface_bg)
+                        .border(1.0, tokens.border_hairline)
+                        .child(channel_row(
+                            "PTY",
+                            &format!("{active_panes} 个终端窗格"),
+                            "64×16 KB",
+                            tokens,
+                        ))
+                        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+                        .child(channel_row("SFTP", "SFTP 通道", "就绪", tokens))
+                        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+                        .child(channel_row(
+                            "TUN",
+                            &format!("{active_tunnels} 条活跃隧道"),
+                            "复用",
+                            tokens,
+                        )),
+                ),
+        );
+
+    let overlay_motion = tokens.kit.motion.overlay;
+    let card = card
+        .transition(Transition::scale_anchor(0.96, Vec2::new(0.2, 1.0)))
+        .motion(overlay_motion)
+        .modal_tx(true, move |app: &mut DesktopApp, tx: &mut Tx| {
+            on_close(app, tx);
+        });
+
+    overlays.push(
+        col()
+            .key("vard-transport-popover-layer")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .pb(32.0)
+            .pl(12.0)
+            .child(spacer())
+            .child(card),
+    );
+}
+
+fn channel_row(kind: &str, label: &str, meta: &str, tokens: &EnvironmentTokens) -> El {
+    row()
+        .w_full()
+        .px(10.0)
+        .py(6.0)
+        .gap(8.0)
+        .items_center()
+        .child(
+            el().px(5.0)
+                .py(1.5)
+                .radius(3.0)
+                .fill(tokens.hover_bg)
+                .child(
+                    text(kind)
+                        .font(TextStyle::new(9.5, 600.0).mono())
+                        .color(tokens.fg_secondary),
+                ),
+        )
+        .child(
+            text(label)
+                .font(TextStyle::new(11.0, 400.0).mono())
+                .color(tokens.terminal_fg)
+                .truncate()
+                .grow(1.0)
+                .shrink(),
+        )
+        .child(
+            text(meta)
+                .font(TextStyle::new(10.5, 400.0).mono())
+                .color(tokens.fg_muted),
+        )
+}
+
+/// Builds the `~/.ssh/config` Read-Only Import & Diagnostics Modal (ADR-0002).
+pub fn build_ssh_diag_modal(
+    diagnostics: &[String],
+    export_enabled: bool,
+    tokens: &EnvironmentTokens,
+    on_close: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    overlays: &mut Vec<El>,
+) {
+    let mut diag_body = col().w_full().px(18.0).py(14.0).gap(12.0).child(
+        col()
+            .w_full()
+            .px(12.0)
+            .py(10.0)
+            .gap(6.0)
+            .radius(8.0)
+            .fill(tokens.surface_bg)
+            .border(1.0, tokens.border_hairline)
+            .child(
+                row()
+                    .w_full()
+                    .child(
+                        text("导出到 vard.conf")
+                            .font(TextStyle::new(12.0, 500.0))
+                            .color(tokens.terminal_fg),
+                    )
+                    .child(spacer())
+                    .child(
+                        text(if export_enabled {
+                            "~/.ssh/config.d/vard.conf（已开启）"
+                        } else {
+                            "~/.ssh/config.d/vard.conf（已关闭）"
+                        })
+                        .font(TextStyle::new(10.5, 500.0).mono())
+                        .color(tokens.ok_fg),
+                    ),
+            )
+            .child(
+                text("如需在外部终端使用，请在 ~/.ssh/config 中添加：")
+                    .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                    .color(tokens.fg_secondary)
+                    .wrap(),
+            )
+            .child(
+                el().w_full()
+                    .px(10.0)
+                    .py(6.0)
+                    .radius(6.0)
+                    .fill(tokens.chrome_bg)
+                    .border(1.0, tokens.border_hairline)
+                    .child(
+                        text("Include ~/.ssh/config.d/vard.conf")
+                            .font(TextStyle::new(11.0, 500.0).mono())
+                            .color(tokens.terminal_fg),
+                    ),
+            ),
+    );
+
+    if diagnostics.is_empty() {
+        diag_body = diag_body.child(
+            el().w_full()
+                .px(12.0)
+                .py(8.0)
+                .radius(8.0)
+                .fill(tokens.ok_bg)
+                .child(
+                    text("解析正常，0 条告警")
+                        .font(TextStyle::new(11.0, 500.0).mono())
+                        .color(tokens.ok_fg),
+                ),
+        );
+    } else {
+        let mut warn_box = col()
+            .w_full()
+            .px(12.0)
+            .py(10.0)
+            .gap(4.0)
+            .radius(8.0)
+            .fill(tokens.warn_bg)
+            .border(1.0, Color::srgb(0xF59E0B).alpha(0.3));
+        for d in diagnostics.iter().take(5) {
+            warn_box = warn_box.child(
+                text(d.clone())
+                    .font(TextStyle::new(11.0, 400.0).mono())
+                    .color(tokens.warn_fg)
+                    .wrap(),
+            );
+        }
+        diag_body = diag_body.child(warn_box);
+    }
+
+    let card = col()
+        .key(SSH_DIAG_MODAL_KEY)
+        .w(600.0)
+        .radius(12.0)
+        .fill(tokens.elevated_bg)
+        .border(1.0, tokens.border_strong)
+        .clip_soft(0.0)
+        .child(
+            row()
+                .w_full()
+                .px(18.0)
+                .py(12.0)
+                .gap(8.0)
+                .items_center()
+                .child(
+                    text("~/.ssh/config 诊断")
+                        .font(TextStyle::new(13.5, 600.0))
+                        .color(tokens.terminal_fg),
+                )
+                .child(spacer())
+                .child(
+                    el().role("button")
+                        .label("关闭")
+                        .size(24.0, 24.0)
+                        .radius(4.0)
+                        .items_center()
+                        .justify_center()
+                        .hover_fill(tokens.hover_bg)
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_close(app, tx);
+                        })
+                        .child(icon(&icons::CLOSE, 12.0).color(tokens.fg_muted)),
+                ),
+        )
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(diag_body)
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(
+            row()
+                .w_full()
+                .px(18.0)
+                .py(10.0)
+                .items_center()
+                .fill(tokens.chrome_bg)
+                .child(spacer())
+                .child(
+                    el().role("button")
+                        .label("完成")
+                        .px(14.0)
+                        .py(6.0)
+                        .radius(6.0)
+                        .fill(tokens.btn_primary_bg)
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_close(app, tx);
+                        })
+                        .child(
+                            text("完成")
+                                .font(TextStyle::new(11.5, 600.0))
+                                .color(tokens.btn_primary_fg),
+                        ),
+                ),
+        );
+
+    push_centered_modal(card, tokens, on_close, overlays);
+}
+
+/// Builds the Settings Modal with a left navigation sidebar and right content panel
+/// (外观 / 插件与安全 / 快捷键).
+#[allow(clippy::too_many_arguments)]
+pub fn build_settings_modal(
+    active_tab: SettingsTab,
+    theme_mode: ThemeMode,
+    system_dark: bool,
+    tokens: &EnvironmentTokens,
+    on_select_tab: impl Fn(&mut DesktopApp, SettingsTab, &mut Tx) + Copy + 'static,
+    on_select_theme: impl Fn(&mut DesktopApp, ThemeMode, &mut Tx) + Copy + 'static,
+    on_close: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    overlays: &mut Vec<El>,
+) {
+    let nav_item = |tab: SettingsTab, key: &'static str, label: &'static str| {
+        let active = active_tab == tab;
+        row()
+            .key(key)
+            .role("button")
+            .label(label)
+            .w_full()
+            .px(10.0)
+            .py(7.0)
+            .gap(8.0)
+            .radius(6.0)
+            .items_center()
+            .fill(if active {
+                tokens.active_bg
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover_fill(if active {
+                tokens.active_bg
+            } else {
+                tokens.hover_bg
+            })
+            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                on_select_tab(app, tab, tx);
+            })
+            .child(el().size(4.0, 12.0).radius(2.0).fill(if active {
+                tokens.btn_primary_bg
+            } else {
+                Color::TRANSPARENT
+            }))
+            .child(
+                text(label)
+                    .font(TextStyle::new(12.0, if active { 600.0 } else { 400.0 }))
+                    .color(if active {
+                        tokens.terminal_fg
+                    } else {
+                        tokens.fg_secondary
+                    }),
+            )
+    };
+
+    let sidebar = col()
+        .key("settings-sidebar")
+        .w(168.0)
+        .h_full()
+        .px(10.0)
+        .py(14.0)
+        .gap(4.0)
+        .fill(tokens.chrome_bg)
+        .child(
+            row()
+                .gap(7.0)
+                .items_center()
+                .px(10.0)
+                .pb(10.0)
+                .child(icon(&icons::BRAND_MARK, 15.0).color(tokens.terminal_fg))
+                .child(
+                    text("Vard 设置")
+                        .font(TextStyle::new(13.0, 600.0))
+                        .color(tokens.terminal_fg),
+                ),
+        )
+        .child(nav_item(
+            SettingsTab::Appearance,
+            "settings-nav-appearance",
+            "外观",
+        ))
+        .child(nav_item(
+            SettingsTab::Plugins,
+            "settings-nav-plugins",
+            "插件与安全",
+        ))
+        .child(nav_item(SettingsTab::Binds, "settings-nav-binds", "快捷键"))
+        .child(spacer())
+        .child(
+            text("Vard")
+                .font(TextStyle::new(10.0, 400.0).mono())
+                .color(tokens.fg_muted)
+                .px(10.0),
+        );
+
+    let theme_seg_btn = |mode: ThemeMode, key: &'static str, label: &'static str| {
+        let active = theme_mode == mode;
+        el().key(key)
+            .role("button")
+            .label(label)
+            .px(10.0)
+            .py(4.5)
+            .radius(5.0)
+            .fill(if active {
+                tokens.active_bg
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover_fill(if active {
+                tokens.active_bg
+            } else {
+                tokens.hover_bg
+            })
+            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                on_select_theme(app, mode, tx);
+            })
+            .child(
+                text(label)
+                    .font(TextStyle::new(11.0, if active { 600.0 } else { 400.0 }))
+                    .color(if active {
+                        tokens.terminal_fg
+                    } else {
+                        tokens.fg_muted
+                    }),
+            )
+    };
+
+    let theme_segment = row()
+        .px(2.0)
+        .py(2.0)
+        .gap(2.0)
+        .radius(6.0)
+        .fill(tokens.chrome_bg)
+        .border(1.0, tokens.border_hairline)
+        .child(theme_seg_btn(
+            ThemeMode::System,
+            "vard-theme-system",
+            "跟随系统",
+        ))
+        .child(theme_seg_btn(ThemeMode::Dark, "vard-theme-dark", "深色"))
+        .child(theme_seg_btn(ThemeMode::Light, "vard-theme-light", "浅色"));
+
+    let sys_label = if system_dark { "深色" } else { "浅色" };
+    let section_title = match active_tab {
+        SettingsTab::Appearance => "外观",
+        SettingsTab::Plugins => "插件与安全",
+        SettingsTab::Binds => "快捷键",
+    };
+
+    let body = match active_tab {
+        SettingsTab::Appearance => col()
+            .key("settings-tab-body-appearance")
+            .w_full()
+            .min_w(0.0)
+            .gap(10.0)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .px(14.0)
+                    .py(12.0)
+                    .gap(12.0)
+                    .radius(8.0)
+                    .items_center()
+                    .fill(tokens.surface_bg)
+                    .border(1.0, tokens.border_hairline)
+                    .child(
+                        col()
+                            .w(0.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(3.0)
+                            .child(
+                                text("外观主题")
+                                    .font(TextStyle::new(12.0, 500.0))
+                                    .color(tokens.terminal_fg),
+                            )
+                            .child(
+                                text(format!("当前：{sys_label}"))
+                                    .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                                    .color(tokens.fg_muted)
+                                    .w_full()
+                                    .wrap(),
+                            ),
+                    )
+                    .child(theme_segment),
+            ),
+        SettingsTab::Plugins => col()
+            .key("settings-tab-body-plugins")
+            .w_full()
+            .min_w(0.0)
+            .gap(8.0)
+            .child(plugin_row("danger-guard", "发送高危命令前弹窗确认", tokens))
+            .child(plugin_row(
+                "log-highlighter",
+                "日志关键字与错误着色",
+                tokens,
+            ))
+            .child(plugin_row(
+                "auto-expect",
+                "堡垒机与交互菜单自动应答",
+                tokens,
+            )),
+        SettingsTab::Binds => col()
+            .key("settings-tab-body-binds")
+            .w_full()
+            .min_w(0.0)
+            .gap(10.0)
+            .child(
+                col()
+                    .key("settings-binds-notice")
+                    .w_full()
+                    .min_w(0.0)
+                    .px(12.0)
+                    .py(9.0)
+                    .radius(6.0)
+                    .fill(tokens.ok_bg)
+                    .child(
+                        text("终端聚焦时，Ctrl+C / R / Z 等按键直接发送到远端。")
+                            .key("settings-binds-notice-text")
+                            .font(TextStyle::new(11.0, 400.0).lh(17.0))
+                            .color(tokens.ok_fg)
+                            .w_full()
+                            .wrap(),
+                    ),
+            )
+            .child(
+                col()
+                    .w_full()
+                    .min_w(0.0)
+                    .radius(8.0)
+                    .fill(tokens.surface_bg)
+                    .border(1.0, tokens.border_hairline)
+                    .child(bind_row("快捷连接 / 命令面板", "Ctrl / ⌘ + K", tokens))
+                    .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+                    .child(bind_row("终端内查找", "Ctrl + Shift + F", tokens))
+                    .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+                    .child(bind_row("左右 / 上下分屏", "Ctrl + Shift + D / E", tokens))
+                    .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+                    .child(bind_row(
+                        "Ctrl+C / Ctrl+R / Ctrl+Z / Vim",
+                        "100% 透传 PTY",
+                        tokens,
+                    )),
+            ),
+    };
+
+    let content_pane = col()
+        .key("settings-content-pane")
+        .w(0.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .h_full()
+        .child(
+            row()
+                .key("settings-modal-header")
+                .w_full()
+                .px(20.0)
+                .py(13.0)
+                .items_center()
+                .child(
+                    text(section_title)
+                        .font(TextStyle::new(13.5, 600.0))
+                        .color(tokens.terminal_fg),
+                )
+                .child(spacer())
+                .child(
+                    el().role("button")
+                        .label("关闭设置")
+                        .size(24.0, 24.0)
+                        .radius(4.0)
+                        .items_center()
+                        .justify_center()
+                        .hover_fill(tokens.hover_bg)
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_close(app, tx);
+                        })
+                        .child(icon(&icons::CLOSE, 12.0).color(tokens.fg_muted)),
+                ),
+        )
+        .child(
+            el().key("settings-div-top")
+                .w_full()
+                .h(1.0)
+                .fill(tokens.border_hairline),
+        )
+        .child(
+            col()
+                .key("settings-content-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .min_w(0.0)
+                .px(20.0)
+                .py(16.0)
+                .child(body),
+        )
+        .child(
+            el().key("settings-div-bot")
+                .w_full()
+                .h(1.0)
+                .fill(tokens.border_hairline),
+        )
+        .child(
+            row()
+                .key("settings-modal-footer")
+                .w_full()
+                .px(20.0)
+                .py(10.0)
+                .fill(tokens.chrome_bg)
+                .child(spacer())
+                .child(
+                    el().role("button")
+                        .label("完成")
+                        .px(14.0)
+                        .py(6.0)
+                        .radius(6.0)
+                        .fill(tokens.btn_primary_bg)
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_close(app, tx);
+                        })
+                        .child(
+                            text("完成")
+                                .font(TextStyle::new(11.5, 600.0))
+                                .color(tokens.btn_primary_fg),
+                        ),
+                ),
+        );
+
+    let card = row()
+        .key(SETTINGS_MODAL_KEY)
+        .w(660.0)
+        .h(420.0)
+        .radius(12.0)
+        .fill(tokens.elevated_bg)
+        .border(1.0, tokens.border_strong)
+        .clip_soft(12.0)
+        .child(sidebar)
+        .child(
+            el().key("settings-sidebar-div")
+                .w(1.0)
+                .h_full()
+                .fill(tokens.border_hairline),
+        )
+        .child(content_pane);
+
+    push_centered_modal(card, tokens, on_close, overlays);
+}
+
+fn plugin_row(name: &str, desc: &str, tokens: &EnvironmentTokens) -> El {
+    row()
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(9.0)
+        .gap(10.0)
+        .radius(8.0)
+        .items_center()
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .child(
+            col()
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text(name)
+                        .font(TextStyle::new(12.0, 500.0).mono())
+                        .color(tokens.terminal_fg),
+                )
+                .child(
+                    text(desc)
+                        .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                        .color(tokens.fg_muted)
+                        .w_full()
+                        .wrap(),
+                ),
+        )
+        .child(
+            el().px(6.0).py(2.0).radius(4.0).fill(tokens.ok_bg).child(
+                text("已启用")
+                    .font(TextStyle::new(9.5, 600.0).mono())
+                    .color(tokens.ok_fg),
+            ),
+        )
+}
+
+fn bind_row(action: &str, key: &str, tokens: &EnvironmentTokens) -> El {
+    row()
+        .w_full()
+        .px(12.0)
+        .py(7.0)
+        .items_center()
+        .child(
+            text(action)
+                .font(TextStyle::new(11.5, 400.0))
+                .color(tokens.terminal_fg),
+        )
+        .child(spacer())
+        .child(
+            el().px(6.0)
+                .py(2.0)
+                .radius(4.0)
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_strong)
+                .child(
+                    text(key)
+                        .font(TextStyle::new(10.5, 500.0).mono())
+                        .color(tokens.fg_secondary),
+                ),
+        )
+}
+
+/// Builds the global pointer-anchored right-click Context Menu clamped safely inside the window.
+pub fn build_context_menu_overlay(
+    menu: &ContextMenuState,
+    window_size: [f32; 2],
+    tokens: &EnvironmentTokens,
+    on_action: impl Fn(&mut DesktopApp, ContextMenuAction, &mut Tx) + Copy + 'static,
+    on_close: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    overlays: &mut Vec<El>,
+) {
+    let est_w = menu
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            ContextMenuEntry::Action { label, kbd, .. } => {
+                let label_w: f32 = label
+                    .chars()
+                    .map(|ch| if ch.is_ascii() { 7.0 } else { 12.0 })
+                    .sum();
+                let kbd_w: f32 = kbd
+                    .as_deref()
+                    .map(|k| {
+                        k.chars()
+                            .map(|ch| if ch.is_ascii() { 6.5 } else { 10.5 })
+                            .sum::<f32>()
+                            + 24.0
+                    })
+                    .unwrap_or(0.0);
+                Some(label_w + kbd_w + 32.0)
+            }
+            ContextMenuEntry::Divider => None,
+        })
+        .fold(112.0_f32, f32::max)
+        .clamp(112.0, 260.0);
+    let est_h = (menu.items.len() as f32 * 28.0 + 12.0).max(52.0);
+    let left = menu.x.clamp(8.0, (window_size[0] - est_w - 8.0).max(8.0));
+    let top = menu.y.clamp(8.0, (window_size[1] - est_h - 8.0).max(8.0));
+
+    let mut box_col = col()
+        .key(CONTEXT_MENU_KEY)
+        .role("menu")
+        .absolute(left, top)
+        .min_w(112.0)
+        .max_w(260.0)
+        .px(4.0)
+        .py(4.0)
+        .gap(1.0)
+        .radius(8.0)
+        .fill(tokens.elevated_bg)
+        .border(1.0, tokens.border_strong);
+
+    for (idx, item) in menu.items.iter().enumerate() {
+        match item {
+            ContextMenuEntry::Divider => {
+                box_col = box_col.child(
+                    el().w_full()
+                        .py(3.0)
+                        .child(el().w_full().h(1.0).fill(tokens.border_hairline)),
+                );
+            }
+            ContextMenuEntry::Action {
+                label,
+                kbd,
+                danger,
+                disabled,
+                action,
+            } => {
+                let fg = if *disabled {
+                    tokens.fg_muted
+                } else if *danger {
+                    tokens.err_fg
+                } else {
+                    tokens.terminal_fg
+                };
+                let hover = if *disabled {
+                    Color::TRANSPARENT
+                } else if *danger {
+                    tokens.err_bg
+                } else {
+                    tokens.hover_bg
+                };
+                let mut item_row = row()
+                    .key(format!("ctx-menu-item-{idx}"))
+                    .role("button")
+                    .label(label.clone())
+                    .w_full()
+                    .px(10.0)
+                    .py(6.0)
+                    .gap(12.0)
+                    .items_center()
+                    .radius(5.0)
+                    .hover_fill(hover)
+                    .child(
+                        text(label.clone())
+                            .font(TextStyle::new(11.5, 400.0))
+                            .color(fg)
+                            .single_line(),
+                    );
+                if let Some(k) = kbd {
+                    item_row = item_row.child(spacer()).child(
+                        el().px(4.5)
+                            .py(1.5)
+                            .radius(3.0)
+                            .fill(tokens.chrome_bg)
+                            .border(1.0, tokens.border_hairline)
+                            .child(
+                                text(k.clone())
+                                    .font(TextStyle::new(9.5, 500.0).mono())
+                                    .color(tokens.fg_muted),
+                            ),
+                    );
+                }
+                if !*disabled {
+                    let act = action.clone();
+                    item_row = item_row.on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                        on_action(app, act.clone(), tx);
+                    });
+                }
+                box_col = box_col.child(item_row);
+            }
+        }
+    }
+
+    let overlay_motion = tokens.kit.motion.overlay;
+    let box_col = box_col
+        .transition(Transition::scale_anchor(0.96, Vec2::new(0.0, 0.0)))
+        .motion(overlay_motion)
+        .modal_tx(true, move |app: &mut DesktopApp, tx: &mut Tx| {
+            on_close(app, tx);
+        });
+
+    overlays.push(
+        el().key("vard-context-menu-layer")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .child(box_col),
+    );
+}
+
+/// Builds the Universal Secondary Delete Confirmation Modal (2px red top bar, Host/Env pill,
+/// safe default `Cancel (Esc)` primary button; `Enter` NEVER triggers delete).
+pub fn build_delete_confirm_overlay(
+    spec: &DeleteConfirmState,
+    tokens: &EnvironmentTokens,
+    on_cancel: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    on_confirm: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    overlays: &mut Vec<El>,
+) {
+    let prod_b = EnvironmentTokens::badge_for(Environment::Prod, tokens.dark);
+    let mut badges_row = row().gap(6.0).items_center().child(
+        el().px(6.0).py(2.0).radius(4.0).fill(prod_b.bg).child(
+            text(spec.badge.clone())
+                .font(TextStyle::new(9.5, 600.0).mono())
+                .color(prod_b.fg),
+        ),
+    );
+    if let Some(env) = spec.env {
+        let eb = EnvironmentTokens::badge_for(env, tokens.dark);
+        let lbl = match &spec.host_name {
+            Some(hn) => format!("{} · {hn}", eb.label),
+            None => eb.label.to_owned(),
+        };
+        badges_row = badges_row.child(
+            el().px(6.0).py(2.0).radius(4.0).fill(eb.bg).child(
+                text(lbl)
+                    .font(TextStyle::new(9.5, 600.0).mono())
+                    .color(eb.fg),
+            ),
+        );
+    }
+
+    let card = col()
+        .key(CONFIRM_DELETE_MODAL_KEY)
+        .w(440.0)
+        .radius(12.0)
+        .fill(tokens.elevated_bg)
+        .border(1.0, tokens.border_strong)
+        .clip_soft(12.0)
+        .child(
+            col()
+                .w_full()
+                .px(20.0)
+                .py(18.0)
+                .gap(14.0)
+                .child(
+                    col()
+                        .w_full()
+                        .gap(6.0)
+                        .child(badges_row)
+                        .child(
+                            text(spec.title.clone())
+                                .font(TextStyle::new(14.0, 600.0))
+                                .color(tokens.terminal_fg),
+                        )
+                        .child(
+                            text(spec.desc.clone())
+                                .font(TextStyle::new(12.0, 400.0).lh(18.0))
+                                .color(tokens.fg_secondary)
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    el().w_full()
+                        .px(12.0)
+                        .py(9.0)
+                        .radius(8.0)
+                        .fill(tokens.surface_bg)
+                        .border(1.0, prod_b.dot.alpha(0.32))
+                        .child(
+                            text(spec.target_text.clone())
+                                .font(TextStyle::new(11.5, 500.0).mono())
+                                .color(tokens.err_fg)
+                                .wrap(),
+                        ),
+                )
+                .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(spacer())
+                        .child(
+                            el().key("vard-confirm-delete-cancel")
+                                .role("button")
+                                .label("取消删除")
+                                .px(13.0)
+                                .py(6.5)
+                                .radius(6.0)
+                                .fill(tokens.btn_primary_bg)
+                                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                    on_cancel(app, tx);
+                                })
+                                .child(
+                                    text("取消 (Esc)")
+                                        .font(TextStyle::new(11.5, 600.0))
+                                        .color(tokens.btn_primary_fg),
+                                ),
+                        )
+                        .child(
+                            el().key("vard-confirm-delete-ok")
+                                .role("button")
+                                .label("确认删除")
+                                .px(13.0)
+                                .py(6.5)
+                                .radius(6.0)
+                                .fill(Color::srgb(0xEF4444).alpha(0.18))
+                                .border(1.0, Color::srgb(0xEF4444).alpha(0.45))
+                                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                    on_confirm(app, tx);
+                                })
+                                .child(
+                                    text("确认删除")
+                                        .font(TextStyle::new(11.5, 600.0))
+                                        .color(tokens.err_fg),
+                                ),
+                        ),
+                ),
+        );
+
+    push_centered_modal_opts(
+        "vard-confirm-delete",
+        card,
+        tokens,
+        false,
+        on_cancel,
+        overlays,
+    );
+}
+
+fn push_centered_modal(
+    card: El,
+    tokens: &EnvironmentTokens,
+    on_dismiss: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    overlays: &mut Vec<El>,
+) {
+    push_centered_modal_opts(
+        "vard-centered-modal",
+        card,
+        tokens,
+        true,
+        on_dismiss,
+        overlays,
+    );
+}
+
+fn push_centered_modal_opts(
+    key_prefix: &'static str,
+    card: El,
+    tokens: &EnvironmentTokens,
+    click_outside: bool,
+    on_dismiss: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    overlays: &mut Vec<El>,
+) {
+    let overlay_motion = tokens.kit.motion.overlay;
+    let scrim = el()
+        .key(format!("{key_prefix}-scrim"))
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(Color::srgb(0x000000).alpha(if tokens.dark { 0.62 } else { 0.38 }))
+        .transition(Transition::opacity())
+        .motion(overlay_motion)
+        .a11y_hidden();
+
+    let modal_card = card
+        .transition(Transition::scale(0.96))
+        .motion(overlay_motion)
+        .modal_tx(click_outside, move |app: &mut DesktopApp, tx: &mut Tx| {
+            on_dismiss(app, tx);
+        });
+
+    let layer_box = col()
+        .key(format!("{key_prefix}-layer"))
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .items_center()
+        .justify_center()
+        .px(16.0)
+        .child(modal_card);
+
+    overlays.push(scrim);
+    overlays.push(layer_box);
+}

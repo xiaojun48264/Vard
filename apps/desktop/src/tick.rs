@@ -35,6 +35,7 @@ use crate::auth_dialog::{AuthDialogAction, AuthDialogState};
 use crate::danger_dialog::{
     BlockedCommandBatch, DangerDialogAction, DangerGuardDialogState, DangerTargetPane,
 };
+use crate::ui_overlays::{DesktopShellUi, RightDrawerTab};
 
 /// Default persistence debounce window (`docs/architecture.md` §5 Phase 4).
 pub const PERSIST_DEBOUNCE_SECS: f64 = 0.5;
@@ -370,9 +371,11 @@ pub struct AppState {
     pub host_transport_errors: BTreeMap<HostId, String>,
     pub vault_status: VaultStatusProjection,
     pub vault_password_input: RedactedString,
+    pub vault_password_edit: rune::TextEdit,
     pub metrics_bar: MetricsBarState,
     pub port_forward: PortForwardState,
     pub snippets: SnippetsState,
+    pub shell_ui: DesktopShellUi,
     pub manual_reconnect_count: u64,
     active_tab_id: TabId,
     focused_pane_id: Option<PaneId>,
@@ -415,7 +418,7 @@ impl AppState {
             terminals,
             host_explorer: HostExplorerState::new(),
             sftp: SftpBrowserState::new(),
-            sftp_inspector: PaneState::new(340.0).range(240.0, 560.0).collapsed(),
+            sftp_inspector: PaneState::new(372.0).range(280.0, 520.0).collapsed(),
             workspace_layout: layout.clone(),
             tab_drag: TabDragState::default(),
             active_tokens: EnvironmentTokens::for_environment(Environment::Dev, true),
@@ -441,9 +444,11 @@ impl AppState {
                 last_error: None,
             },
             vault_password_input: RedactedString::default(),
+            vault_password_edit: rune::TextEdit::default(),
             metrics_bar: MetricsBarState::new(),
             port_forward: PortForwardState::new(),
             snippets: SnippetsState::new(),
+            shell_ui: DesktopShellUi::new(),
             manual_reconnect_count: 0,
             active_tab_id: layout.active_tab_id,
             focused_pane_id: layout.focused_pane_id,
@@ -569,6 +574,9 @@ impl AppState {
             || self.auth_dialog.is_open()
             || self.sftp.is_diff_modal_open()
             || self.host_explorer.is_modal_open()
+            || self.shell_ui.delete_confirm.is_some()
+            || self.shell_ui.settings_open
+            || self.shell_ui.ssh_diag_open
     }
 
     /// Whether Phase 2 (`Derive`) has pending UI projection updates invalidated by Phase 3 (`React`).
@@ -747,7 +755,8 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
     }
 
     let focused_summary = host_focused.and_then(|id| host.pane_summary(id));
-    changed |= derive_active_environment_tokens(state, host, frame.dark);
+    let effective_dark = state.shell_ui.theme_mode.resolve(frame.dark);
+    changed |= derive_active_environment_tokens(state, host, effective_dark);
 
     changed |= sync_focused_transport_status(state, host);
     changed |= state.host_explorer.derive(host);
@@ -760,8 +769,22 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         connected: s.connected,
     });
     changed |= state.sftp.derive_focused_pane(sftp_ctx.as_ref(), host);
-    if state.sftp_inspector.is_open() != state.sftp.panel_open() {
-        state.sftp_inspector.set_open(state.sftp.panel_open());
+
+    let any_drawer_open = state.shell_ui.right_drawer_tab.is_some()
+        || state.sftp.panel_open()
+        || state.port_forward.is_panel_open()
+        || state.snippets.panel_open();
+    if state.shell_ui.right_drawer_tab.is_none() && any_drawer_open {
+        state.shell_ui.right_drawer_tab = if state.sftp.panel_open() {
+            Some(RightDrawerTab::Sftp)
+        } else if state.port_forward.is_panel_open() {
+            Some(RightDrawerTab::Tunnels)
+        } else {
+            Some(RightDrawerTab::Snippets)
+        };
+    }
+    if state.sftp_inspector.is_open() != any_drawer_open {
+        state.sftp_inspector.set_open(any_drawer_open);
         changed = true;
     }
 
@@ -791,6 +814,21 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             TickInput::Key { key, mods } => {
                 let handled = if !vault_unlocked {
                     react_vault_lock_key(state, host, &key, mods)
+                } else if state.shell_ui.delete_confirm.is_some() {
+                    // Universal Secondary Delete Confirmation: Esc cancels; Enter NEVER confirms.
+                    if key == TerminalKey::Escape {
+                        state.shell_ui.delete_confirm = None;
+                    }
+                    true
+                } else if state.shell_ui.context_menu.is_some() && key == TerminalKey::Escape {
+                    state.shell_ui.context_menu = None;
+                    true
+                } else if state.shell_ui.settings_open || state.shell_ui.ssh_diag_open {
+                    if key == TerminalKey::Escape {
+                        state.shell_ui.settings_open = false;
+                        state.shell_ui.ssh_diag_open = false;
+                    }
+                    true
                 } else if state.danger_dialog.is_open() {
                     host.record_vault_activity(frame.now_secs);
                     if let Some(action) = state.danger_dialog.handle_key(&key, mods) {
@@ -811,7 +849,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.host_explorer.is_modal_open() {
                     host.record_vault_activity(frame.now_secs);
                     state.host_explorer.react_key(&key, mods, host)
-                } else if state.sftp.is_name_prompt_open() {
+                } else if state.sftp.is_name_prompt_capturing() {
                     host.record_vault_activity(frame.now_secs);
                     state.sftp.react_key(&key, mods, host)
                 } else if state.port_forward.is_form_open() {
@@ -820,6 +858,40 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.snippets.captures_input() {
                     host.record_vault_activity(frame.now_secs);
                     state.snippets.react_key(&key, mods, host)
+                } else if key == TerminalKey::Escape && state.shell_ui.close_topmost_overlay() {
+                    true
+                } else if state
+                    .focused_terminal()
+                    .is_some_and(TerminalSurfaceState::find_open)
+                {
+                    host.record_vault_activity(frame.now_secs);
+                    if let Some(surface) = state.focused_terminal_mut() {
+                        match &key {
+                            TerminalKey::Escape => {
+                                surface.set_find_open(false);
+                                true
+                            }
+                            TerminalKey::Backspace => surface.pop_find_char(),
+                            TerminalKey::Text(s) if !mods.ctrl && !mods.alt && !mods.super_key => {
+                                surface.push_find_char(s);
+                                true
+                            }
+                            _ => true,
+                        }
+                    } else {
+                        false
+                    }
+                } else if (mods.ctrl && mods.shift || mods.super_key)
+                    && matches!(&key, TerminalKey::Text(s) if s.eq_ignore_ascii_case("f"))
+                {
+                    host.record_vault_activity(frame.now_secs);
+                    if let Some(surface) = state.focused_terminal_mut() {
+                        let next = !surface.find_open();
+                        surface.set_find_open(next);
+                        true
+                    } else {
+                        false
+                    }
                 } else {
                     host.record_vault_activity(frame.now_secs);
                     react_focused_terminal_key(state, host, &key, mods)
@@ -886,7 +958,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.host_explorer.is_modal_open() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.host_explorer.react_paste(&text, host);
-                } else if state.sftp.is_name_prompt_open() {
+                } else if state.sftp.is_name_prompt_capturing() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.sftp.react_paste(&text);
                 } else if state.port_forward.is_form_open() {
@@ -925,7 +997,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.host_explorer.is_modal_open() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.host_explorer.react_ime_commit(&text, host);
-                } else if state.sftp.is_name_prompt_open() {
+                } else if state.sftp.is_name_prompt_capturing() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.sftp.react_ime_commit(&text);
                 } else if state.port_forward.is_form_open() {
@@ -954,6 +1026,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     if !state.snippets.is_editor_open() && state.snippets.captures_input() {
                         state.snippets.set_input_focused(false);
                     }
+                    state.sftp.set_name_prompt_focused(false);
                     if let Some(surface) = state.focused_terminal_mut() {
                         host.record_vault_activity(frame.now_secs);
                         changed |= surface.react_pointer_down(x_pt, y_pt, button, mods, host);
@@ -1020,6 +1093,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     if !state.snippets.is_editor_open() && state.snippets.captures_input() {
                         state.snippets.set_input_focused(false);
                     }
+                    state.sftp.set_name_prompt_focused(false);
                     host.record_vault_activity(frame.now_secs);
                     if state.focused_pane_id != Some(pane_id) {
                         TerminalHost::push_command(host, AppCommand::FocusPane(pane_id));
@@ -1247,7 +1321,8 @@ fn drain_commands(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameCt
 
 fn sync_post_command_dependents(state: &mut AppState, host: &mut dyn TickHost, dark: bool) -> bool {
     let mut changed = false;
-    changed |= derive_active_environment_tokens(state, host, dark);
+    let effective_dark = state.shell_ui.theme_mode.resolve(dark);
+    changed |= derive_active_environment_tokens(state, host, effective_dark);
     changed |= sync_focused_transport_status(state, host);
     changed |= sync_sftp_target_from_focused_pane(state, host);
     changed |= state.metrics_bar.sync_target(host);
@@ -1511,6 +1586,11 @@ fn append_vault_password_text(state: &mut AppState, text_input: &str) -> bool {
             pushed = true;
         }
     }
+    if pushed {
+        state
+            .vault_password_edit
+            .replace_text(state.vault_password_input.expose());
+    }
     pushed
 }
 
@@ -1525,14 +1605,24 @@ fn react_vault_lock_key(
     }
     match key {
         TerminalKey::Text(text) => append_vault_password_text(state, text),
-        TerminalKey::Backspace => state.vault_password_input.pop().is_some(),
+        TerminalKey::Backspace => {
+            let popped = state.vault_password_input.pop().is_some();
+            if popped {
+                state
+                    .vault_password_edit
+                    .replace_text(state.vault_password_input.expose());
+            }
+            popped
+        }
         TerminalKey::Escape => {
             let had_input = !state.vault_password_input.is_empty();
             state.vault_password_input.clear();
+            state.vault_password_edit.replace_text("");
             had_input
         }
         TerminalKey::Enter => {
             let password = std::mem::take(&mut state.vault_password_input);
+            state.vault_password_edit.replace_text("");
             let cmd = match state.vault_status.lock_state {
                 VaultLockState::KeyringUnavailableFallbackRequired { .. } => {
                     AppCommand::InitializeVaultArgon2 { password }
@@ -1682,7 +1772,12 @@ fn route_command(
             }
             apply_visibility_diff(state, host, &out.visibility);
             sync_layout_projection(state, host);
-            sync_focus_flags(state, Some(out.new_focused_pane_id));
+            sync_focus_flags(state, host.focused_pane());
+            if state.workspace_layout.tabs.is_empty() {
+                state.shell_ui.launch_mode = true;
+                state.transport_state = TransportSessionState::Disconnected;
+                state.last_transport_error = None;
+            }
             host.mark_layout_dirty();
             TerminalHost::emit_event(host, AppEvent::TabClosed { tab_id });
             true
@@ -1715,7 +1810,12 @@ fn route_command(
             };
             apply_visibility_diff(state, host, &out.visibility);
             sync_layout_projection(state, host);
-            sync_focus_flags(state, Some(out.new_focused_pane_id));
+            sync_focus_flags(state, host.focused_pane());
+            if state.workspace_layout.tabs.is_empty() {
+                state.shell_ui.launch_mode = true;
+                state.transport_state = TransportSessionState::Disconnected;
+                state.last_transport_error = None;
+            }
             host.mark_layout_dirty();
             TerminalHost::emit_event(
                 host,
@@ -1911,6 +2011,8 @@ fn route_command(
                     sync_layout_projection(state, host);
                     sync_focus_flags(state, Some(out.pane_id));
                     host.mark_layout_dirty();
+                    state.shell_ui.launch_mode = false;
+                    state.shell_ui.connection_stage = None;
                     state
                         .host_transport_states
                         .entry(out.host_id)
@@ -1968,6 +2070,7 @@ fn route_command(
         | AppCommand::ImportEncryptedBackup { .. }) => {
             if matches!(cmd, AppCommand::LockVault) {
                 state.vault_password_input.clear();
+                state.vault_password_edit.replace_text("");
                 state.vault_dirty_since = None;
             }
             let handled = host.handle_vault_command(cmd, now_secs);
@@ -1975,9 +2078,27 @@ fn route_command(
             handled
         }
         AppCommand::SftpTogglePanel => {
-            let changed = state.sftp.react_toggle_panel(host);
-            state.sftp_inspector.set_open(state.sftp.panel_open());
-            changed
+            if state.shell_ui.right_drawer_tab == Some(RightDrawerTab::Sftp) {
+                state.shell_ui.right_drawer_tab = None;
+                if state.sftp.panel_open() {
+                    state.sftp.react_toggle_panel(host);
+                }
+                state.sftp_inspector.set_open(false);
+                true
+            } else {
+                if state.port_forward.is_panel_open() {
+                    state.port_forward.toggle_panel();
+                }
+                if state.snippets.panel_open() {
+                    state.snippets.toggle_panel();
+                }
+                if !state.sftp.panel_open() {
+                    state.sftp.react_toggle_panel(host);
+                }
+                state.shell_ui.right_drawer_tab = Some(RightDrawerTab::Sftp);
+                state.sftp_inspector.set_open(true);
+                true
+            }
         }
         AppCommand::SftpSetFollowCwd(enabled) => state.sftp.react_set_follow_cwd(enabled, host),
         cmd @ (AppCommand::SftpNavigate { .. }
@@ -2042,7 +2163,29 @@ fn route_command(
             host.emit_metrics_event(AppEvent::MetricsEnabledChanged { enabled });
             true
         }
-        AppCommand::TunnelTogglePanel => state.port_forward.toggle_panel(),
+        AppCommand::TunnelTogglePanel => {
+            if state.shell_ui.right_drawer_tab == Some(RightDrawerTab::Tunnels) {
+                state.shell_ui.right_drawer_tab = None;
+                if state.port_forward.is_panel_open() {
+                    state.port_forward.toggle_panel();
+                }
+                state.sftp_inspector.set_open(false);
+                true
+            } else {
+                if state.sftp.panel_open() {
+                    state.sftp.react_toggle_panel(host);
+                }
+                if state.snippets.panel_open() {
+                    state.snippets.toggle_panel();
+                }
+                if !state.port_forward.is_panel_open() {
+                    state.port_forward.toggle_panel();
+                }
+                state.shell_ui.right_drawer_tab = Some(RightDrawerTab::Tunnels);
+                state.sftp_inspector.set_open(true);
+                true
+            }
+        }
         AppCommand::TunnelSave { draft } => state
             .port_forward
             .react_action(PortForwardAction::SaveDraft(draft), host),
@@ -2083,7 +2226,29 @@ fn route_command(
             process_pane_output_line_auto_expect(state, host, pane_id, line, now_secs)
         }
         AppCommand::DismissAutoExpectNotice => state.auto_expect_notice.take().is_some(),
-        AppCommand::ToggleSnippetsPanel => state.snippets.toggle_panel(),
+        AppCommand::ToggleSnippetsPanel => {
+            if state.shell_ui.right_drawer_tab == Some(RightDrawerTab::Snippets) {
+                state.shell_ui.right_drawer_tab = None;
+                if state.snippets.panel_open() {
+                    state.snippets.toggle_panel();
+                }
+                state.sftp_inspector.set_open(false);
+                true
+            } else {
+                if state.sftp.panel_open() {
+                    state.sftp.react_toggle_panel(host);
+                }
+                if state.port_forward.is_panel_open() {
+                    state.port_forward.toggle_panel();
+                }
+                if !state.snippets.panel_open() {
+                    state.snippets.toggle_panel();
+                }
+                state.shell_ui.right_drawer_tab = Some(RightDrawerTab::Snippets);
+                state.sftp_inspector.set_open(true);
+                true
+            }
+        }
         AppCommand::ReconnectHost { host_id } => {
             state.manual_reconnect_count = state.manual_reconnect_count.saturating_add(1);
             let _ = host.trigger_manual_reconnect(host_id);

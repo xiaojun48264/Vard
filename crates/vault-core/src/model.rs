@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-use app_kernel::{Environment, HostId};
+use app_kernel::{Environment, HostAuthMode, HostId};
 pub use app_kernel::{GroupId, SnippetId, TunnelId};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -59,6 +59,9 @@ pub struct VaultHostEntry {
     pub tags: Vec<String>,
     /// Ordered list of intermediate bastion **Hosts** (`Jump Chain`).
     pub jump_chain: Option<Vec<String>>,
+    /// Explicit preferred authentication mode (`None` infers from password / identity_file / agent).
+    #[serde(default)]
+    pub auth_mode: Option<HostAuthMode>,
     /// Path to private key identity file (path only; passphrase is stored separately).
     pub identity_file: Option<String>,
     /// Sensitive password (NEVER exported to plaintext SSH config).

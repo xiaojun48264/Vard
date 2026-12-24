@@ -1,17 +1,23 @@
-//! Rune / `rune-kit` UI builders for `feature-host-explorer`.
+//! Rune / `rune-kit` UI builders for `feature-host-explorer` matching Vard's OpenCode Minimal
+//! design specification (`vard_design_final.html`).
 //!
-//! Uses real `rune_kit::Sidebar` (`virtual_rows`), `SidebarRow`, and `PopupList` / `PopupItem`.
+//! Uses real `rune_kit::Sidebar` (`virtual_rows`) and `PopupList` / `PopupItem`.
 //! Strict 4-phase tick compliance: NO direct state mutation inside view closures — every
-//! interaction routes through the caller's `HostExplorerAction` dispatcher.
+//! interaction routes through the caller's `HostExplorerAction` dispatcher or context callbacks.
 
 use std::borrow::Cow;
 use std::rc::Rc;
 
-use app_kernel::{Environment, GroupId, HostId, HostSource, HostSummary, OpenHostTarget};
-use app_kit::EnvironmentTokens;
-use rune::{Color, El, TextStyle, Tx, col, el, row, text};
-use rune_kit::shell::{Sidebar, SidebarRow};
-use rune_kit::{PopupItem, PopupList};
+use app_kernel::{
+    Environment, GroupId, HostAuthMode, HostId, HostSource, HostSummary, OpenHostTarget,
+};
+use app_kit::{EnvironmentTokens, icons};
+use rune::{
+    Color, El, Key, KeyEvent, PointerPress, TextStyle, Transition, Tx, TxHandler, col, el, icon,
+    row, spacer, text,
+};
+use rune_kit::shell::Sidebar;
+use rune_kit::{PopupItem, PopupList, TextInput};
 
 use crate::{
     ExplorerTreeRow, FilterPill, HostEditorField, HostExplorerAction, HostExplorerState,
@@ -22,6 +28,8 @@ pub const HOST_SIDEBAR_ROOT_KEY: &str = "host-explorer-sidebar";
 pub const HOST_SIDEBAR_QUICK_CONNECT_BTN_KEY: &str = "host-explorer-quick-connect-btn";
 pub const HOST_SIDEBAR_NEW_HOST_BTN_KEY: &str = "host-explorer-new-host-btn";
 pub const HOST_SIDEBAR_NEW_GROUP_BTN_KEY: &str = "host-explorer-new-group-btn";
+pub const HOST_SIDEBAR_FILTER_INPUT_KEY: &str = "host-explorer-filter-input";
+pub const HOST_SIDEBAR_VARD_CONF_BTN_KEY: &str = "host-explorer-vard-conf-btn";
 pub const QUICK_CONNECT_OVERLAY_KEY: &str = "quick-connect-overlay";
 pub const QUICK_CONNECT_PANEL_KEY: &str = "quick-connect-panel";
 pub const QUICK_CONNECT_QUERY_KEY: &str = "quick-connect-query";
@@ -31,6 +39,11 @@ pub const QUICK_CONNECT_PILL_STAGING_KEY: &str = "quick-connect-pill-staging";
 pub const QUICK_CONNECT_PILL_DEV_KEY: &str = "quick-connect-pill-dev";
 pub const QUICK_CONNECT_PILL_JUMP_KEY: &str = "quick-connect-pill-jump";
 pub const HOST_EDITOR_PANEL_KEY: &str = "host-editor-panel";
+pub const HOST_EDITOR_AUTH_ROW_KEY: &str = "host-editor-auth-row";
+pub const HOST_EDITOR_AUTH_PASSWORD_BTN_KEY: &str = "host-editor-auth-password";
+pub const HOST_EDITOR_AUTH_PRIVATE_KEY_BTN_KEY: &str = "host-editor-auth-private-key";
+pub const HOST_EDITOR_AUTH_PROMPT_BTN_KEY: &str = "host-editor-auth-prompt";
+pub const HOST_EDITOR_AUTH_AGENT_BTN_KEY: &str = "host-editor-auth-agent";
 pub const HOST_EDITOR_GROUP_ROW_KEY: &str = "host-editor-group-row";
 pub const HOST_EDITOR_EXPORT_TOGGLE_KEY: &str = "host-editor-export-toggle";
 pub const HOST_GROUP_EDITOR_PANEL_KEY: &str = "host-group-editor-panel";
@@ -40,6 +53,38 @@ pub fn host_group_delete_btn_key(group_id: GroupId) -> String {
 }
 
 pub const SIDEBAR_ROW_HEIGHT: f32 = 42.0;
+
+/// Target metadata passed to Tier 4 when a user right-clicks a Host, Group, or empty sidebar area.
+#[derive(Clone, Debug)]
+pub enum HostTreeContextTarget {
+    Host(HostSummary),
+    Group {
+        group_id: GroupId,
+        name: String,
+        host_count: usize,
+        collapsed: bool,
+    },
+    EmptyArea,
+}
+
+/// Callback invoked when the user right-clicks a Host, Group, or empty area in the sidebar.
+pub type HostTreeContextHandler<S> = Rc<dyn Fn(&mut S, HostTreeContextTarget, [f32; 2], &mut Tx)>;
+
+/// Optional Tier-4 callbacks for sidebar secondary interactions (right-click menus & `vard.conf`
+/// diagnostics drawer trigger).
+pub struct HostSidebarCallbacks<S: 'static> {
+    pub on_context_menu: Option<HostTreeContextHandler<S>>,
+    pub on_open_vard_conf_diag: Option<TxHandler>,
+}
+
+impl<S: 'static> Default for HostSidebarCallbacks<S> {
+    fn default() -> Self {
+        Self {
+            on_context_menu: None,
+            on_open_vard_conf_diag: None,
+        }
+    }
+}
 
 pub fn host_tree_row_key(row_item: &ExplorerTreeRow) -> String {
     match row_item {
@@ -60,18 +105,14 @@ fn parse_quick_connect_item_id(id: &str) -> Option<HostId> {
     id.strip_prefix("qc-host-")?.parse::<u64>().ok().map(HostId)
 }
 
-fn env_badge_style(env: Environment, dark: bool) -> (&'static str, Color, Color) {
-    let badge = EnvironmentTokens::badge_for(env, dark);
-    (badge.label, badge.bg, badge.fg)
-}
-
-fn source_badge_style(source: HostSource) -> (&'static str, Color, Color) {
+fn source_badge_style(
+    source: HostSource,
+    tokens: &EnvironmentTokens,
+) -> (&'static str, Color, Color) {
     match source {
-        HostSource::Vault => ("VAULT", Color::srgb(0x1E293B), Color::srgb(0x94A3B8)),
-        HostSource::SshConfigReadOnly => ("SSH·RO", Color::srgb(0x27272A), Color::srgb(0xA1A1AA)),
-        HostSource::VaultOverridingSshConfig => {
-            ("OVERRIDE", Color::srgb(0x312E81), Color::srgb(0xC7D2FE))
-        }
+        HostSource::Vault => ("VAULT", tokens.chrome_bg, tokens.fg_muted),
+        HostSource::SshConfigReadOnly => ("SSH·RO", tokens.chrome_bg, tokens.fg_muted),
+        HostSource::VaultOverridingSshConfig => ("OVERRIDE", tokens.chrome_bg, tokens.fg_secondary),
     }
 }
 
@@ -79,16 +120,40 @@ fn mini_pill(key: impl Into<String>, label: &str, bg: Color, fg: Color) -> El {
     el().key(key.into())
         .px(5.0)
         .py(1.5)
-        .radius(4.0)
+        .radius(3.0)
         .fill(bg)
         .child(
             text(label)
-                .font(TextStyle::new(9.5, 700.0).mono())
+                .font(TextStyle::new(9.5, 600.0).mono())
                 .color(fg),
         )
 }
 
-fn format_endpoint(host: &HostSummary) -> String {
+fn kbd_chip(label: &str, tokens: &EnvironmentTokens) -> El {
+    el().px(5.0)
+        .py(2.0)
+        .radius(4.0)
+        .fill(tokens.chrome_bg)
+        .border(1.0, tokens.border_strong)
+        .child(
+            text(label)
+                .font(TextStyle::new(10.0, 500.0).mono())
+                .color(tokens.fg_secondary),
+        )
+}
+
+fn format_endpoint_short(host: &HostSummary) -> String {
+    if !host.jump_chain.is_empty() {
+        return format!("via {}", host.jump_chain.join("→"));
+    }
+    if host.port == 22 {
+        host.hostname.clone()
+    } else {
+        format!("{}:{}", host.hostname, host.port)
+    }
+}
+
+fn format_endpoint_full(host: &HostSummary) -> String {
     let user_prefix = host
         .user
         .as_deref()
@@ -102,136 +167,182 @@ fn format_endpoint(host: &HostSummary) -> String {
     if host.jump_chain.is_empty() {
         base
     } else {
-        format!("{base} via {}", host.jump_chain.join("→"))
+        format!("{base} · via {}", host.jump_chain.join("→"))
     }
 }
 
-/// Builds the left **Host** Explorer sidebar using real `rune_kit::Sidebar::virtual_rows`.
+fn ghost_icon_btn(
+    key: &'static str,
+    label: &'static str,
+    ic: &'static rune::Icon,
+    tokens: &EnvironmentTokens,
+) -> El {
+    el().key(key)
+        .role("button")
+        .label(label)
+        .size(24.0, 24.0)
+        .radius(4.0)
+        .items_center()
+        .justify_center()
+        .hover_fill(tokens.hover_bg)
+        .child(icon(ic, 13.5).color(tokens.fg_secondary))
+}
+
+/// Builds the flush 232px left **Host** Explorer sidebar using real `rune_kit::Sidebar::virtual_rows`.
 pub fn build_host_sidebar<S: 'static>(
     explorer: &HostExplorerState,
     tokens: &EnvironmentTokens,
     read_state: impl Fn(&S) -> &HostExplorerState + 'static,
+    read_mut: impl Fn(&mut S) -> &mut HostExplorerState + 'static,
     dispatch: impl Fn(&mut S, HostExplorerAction, &mut Tx) + 'static,
 ) -> El {
+    build_host_sidebar_with_callbacks(
+        explorer,
+        tokens,
+        read_state,
+        read_mut,
+        dispatch,
+        HostSidebarCallbacks::default(),
+    )
+}
+
+/// Builds the flush 232px left **Host** Explorer sidebar with right-click context menus and footer
+/// `vard.conf` diagnostics wiring.
+pub fn build_host_sidebar_with_callbacks<S: 'static>(
+    explorer: &HostExplorerState,
+    tokens: &EnvironmentTokens,
+    read_state: impl Fn(&S) -> &HostExplorerState + 'static,
+    read_mut: impl Fn(&mut S) -> &mut HostExplorerState + 'static,
+    dispatch: impl Fn(&mut S, HostExplorerAction, &mut Tx) + 'static,
+    callbacks: HostSidebarCallbacks<S>,
+) -> El {
     let read_state = Rc::new(read_state);
+    let read_mut = Rc::new(read_mut);
     let dispatch = Rc::new(dispatch);
     let kit = tokens.kit.clone();
-    let header_bg = tokens.header_bg;
-    let accent = tokens.accent_border;
-    let fg = tokens.terminal_fg;
-    let muted = tokens.status_fg;
 
     let dispatch_qc = Rc::clone(&dispatch);
-    let quick_connect_btn = el()
-        .key(HOST_SIDEBAR_QUICK_CONNECT_BTN_KEY)
-        .role("button")
-        .label("Quick Connect (Ctrl+K)")
-        .w_full()
-        .px(8.0)
-        .py(5.0)
-        .radius(6.0)
-        .fill(header_bg)
-        .border(1.0, accent.alpha(0.35))
-        .on_press(move |s: &mut S, tx: &mut Tx| {
-            dispatch_qc(s, HostExplorerAction::OpenQuickConnect, tx);
-        })
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .child(
-                    text("Quick Connect...")
-                        .font(TextStyle::new(11.5, 500.0))
-                        .color(muted)
-                        .grow(1.0)
-                        .shrink(),
-                )
-                .child(mini_pill(
-                    "qc-shortcut-hint",
-                    if cfg!(target_os = "macos") {
-                        "⌘K"
-                    } else {
-                        "Ctrl+K"
-                    },
-                    tokens.surface_bg,
-                    fg,
-                )),
-        );
-
-    let dispatch_new = Rc::clone(&dispatch);
-    let new_host_btn = el()
-        .key(HOST_SIDEBAR_NEW_HOST_BTN_KEY)
-        .role("button")
-        .label("New Host")
-        .px(7.0)
-        .py(3.5)
-        .radius(5.0)
-        .fill(header_bg)
-        .border(1.0, accent.alpha(0.4))
-        .on_press(move |s: &mut S, tx: &mut Tx| {
-            dispatch_new(
-                s,
-                HostExplorerAction::OpenNewHostEditor { group_id: None },
-                tx,
-            );
-        })
-        .child(
-            text("+ Host")
-                .font(TextStyle::new(10.5, 700.0).mono())
-                .color(fg),
-        );
+    let search_btn = ghost_icon_btn(
+        HOST_SIDEBAR_QUICK_CONNECT_BTN_KEY,
+        "快速连接 (Ctrl+K)",
+        &icons::SEARCH,
+        tokens,
+    )
+    .on_press(move |s: &mut S, tx: &mut Tx| {
+        dispatch_qc(s, HostExplorerAction::OpenQuickConnect, tx);
+    });
 
     let dispatch_new_group = Rc::clone(&dispatch);
-    let new_group_btn = el()
-        .key(HOST_SIDEBAR_NEW_GROUP_BTN_KEY)
-        .role("button")
-        .label("New Group")
-        .px(6.0)
-        .py(3.5)
-        .radius(5.0)
-        .fill(header_bg)
-        .border(1.0, accent.alpha(0.35))
-        .on_press(move |s: &mut S, tx: &mut Tx| {
-            dispatch_new_group(
-                s,
-                HostExplorerAction::OpenNewGroupEditor { parent_id: None },
-                tx,
-            );
-        })
-        .child(
-            text("+ Grp")
-                .font(TextStyle::new(10.0, 700.0).mono())
-                .color(fg),
+    let new_group_btn = ghost_icon_btn(
+        HOST_SIDEBAR_NEW_GROUP_BTN_KEY,
+        "新建分组",
+        &icons::FOLDER_PLUS,
+        tokens,
+    )
+    .on_press(move |s: &mut S, tx: &mut Tx| {
+        dispatch_new_group(
+            s,
+            HostExplorerAction::OpenNewGroupEditor { parent_id: None },
+            tx,
         );
+    });
 
-    let title_bar = row()
-        .key("host-explorer-title-bar")
+    let dispatch_new = Rc::clone(&dispatch);
+    let new_host_btn = ghost_icon_btn(
+        HOST_SIDEBAR_NEW_HOST_BTN_KEY,
+        "新建主机",
+        &icons::PLUS,
+        tokens,
+    )
+    .on_press(move |s: &mut S, tx: &mut Tx| {
+        dispatch_new(
+            s,
+            HostExplorerAction::OpenNewHostEditor { group_id: None },
+            tx,
+        );
+    });
+
+    let title_bar = col()
         .w_full()
-        .items_center()
-        .gap(4.0)
         .child(
-            text("HOSTS")
-                .font(TextStyle::new(11.0, 700.0).mono())
-                .color(muted)
-                .grow(1.0),
+            row()
+                .key("host-explorer-title-bar")
+                .w_full()
+                .h(36.0)
+                .px(10.0)
+                .items_center()
+                .gap(2.0)
+                .child(
+                    text("主机")
+                        .font(TextStyle::new(11.5, 600.0))
+                        .color(tokens.fg_muted)
+                        .grow(1.0),
+                )
+                .child(search_btn)
+                .child(new_group_btn)
+                .child(new_host_btn),
         )
-        .child(new_group_btn)
-        .child(new_host_btn);
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline));
+
+    let rm_filter = Rc::clone(&read_mut);
+    let rm_filter_esc = Rc::clone(&read_mut);
+    let d_filter_change = Rc::clone(&dispatch);
+    let d_filter_esc = Rc::clone(&dispatch);
+    let mut filter_ti = TextInput::new(explorer.sidebar_filter_edit())
+        .label("筛选主机 / IP / 标签")
+        .placeholder("筛选主机 / IP / 标签...")
+        .plain()
+        .width(None)
+        .height(24.0)
+        .text_style(TextStyle::new(11.0, 400.0).lh(16.0))
+        .on_edit(move |s: &mut S| rm_filter(s).sidebar_filter_edit_mut())
+        .on_change(move |s: &mut S, tx: &mut Tx| {
+            d_filter_change(s, HostExplorerAction::SyncSidebarFilter, tx);
+        })
+        .on_key_preview(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+            if ev.key == Key::Escape {
+                let ex = rm_filter_esc(s);
+                if !ex.sidebar_filter_edit().text.is_empty() {
+                    ex.sidebar_filter_edit_mut().replace_text("");
+                    d_filter_esc(s, HostExplorerAction::SyncSidebarFilter, tx);
+                    return true;
+                }
+            }
+            false
+        });
+    if !explorer.sidebar_filter_query().is_empty() {
+        filter_ti = filter_ti.clear_button();
+    }
+    let filter_input = el()
+        .key(HOST_SIDEBAR_FILTER_INPUT_KEY)
+        .w_full()
+        .h(26.0)
+        .px(6.0)
+        .radius(5.0)
+        .items_center()
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .child(filter_ti.build(&kit));
+
+    let filter_bar = col()
+        .w_full()
+        .child(el().w_full().px(8.0).py(6.0).child(filter_input))
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline));
 
     let row_count = explorer.tree_rows().len();
     let read_for_key = Rc::clone(&read_state);
     let read_for_build = Rc::clone(&read_state);
     let dispatch_for_row = Rc::clone(&dispatch);
-    let kit_for_row = kit.clone();
-    let dark_mode = tokens.dark;
+    let ctx_for_row = callbacks.on_context_menu.clone();
+    let tokens_for_row = tokens.clone();
 
     let mut sidebar = Sidebar::new()
         .label("Host Explorer")
-        .inset(6.0)
-        .header_gap(6.0)
-        .header_padding(4.0, 6.0)
+        .inset(0.0)
+        .header_gap(0.0)
+        .header_padding(0.0, 0.0)
         .header(title_bar)
-        .header(quick_connect_btn)
+        .header(filter_bar)
         .row_height(SIDEBAR_ROW_HEIGHT)
         .virtual_rows::<S>(
             row_count,
@@ -246,44 +357,86 @@ pub fn build_host_sidebar<S: 'static>(
                 let Some(item) = read_for_build(s).tree_rows().get(idx) else {
                     return el().h(SIDEBAR_ROW_HEIGHT);
                 };
-                build_tree_row_el(item, &kit_for_row, dark_mode, &dispatch_for_row)
+                build_tree_row_el(item, &tokens_for_row, &dispatch_for_row, &ctx_for_row)
             },
         );
 
     if let Some(feedback) = explorer.last_feedback() {
         sidebar = sidebar.footer(
-            text(feedback.to_owned())
-                .key("host-explorer-feedback")
-                .font(TextStyle::new(10.5, 500.0).mono())
-                .color(muted)
-                .truncate(),
+            el().w_full().px(10.0).py(4.0).child(
+                text(feedback.to_owned())
+                    .key("host-explorer-feedback")
+                    .font(TextStyle::new(10.0, 500.0).mono())
+                    .color(tokens.fg_secondary)
+                    .truncate(),
+            ),
         );
     }
 
     let host_total = explorer.host_count();
-    sidebar = sidebar.footer(
-        text(format!("{host_total} hosts · Vault + ~/.ssh/config (RO)"))
-            .key("host-explorer-footer-summary")
-            .font(TextStyle::new(10.0, 500.0).mono())
-            .color(muted)
-            .truncate(),
-    );
+    let mut vard_conf_btn = el()
+        .key(HOST_SIDEBAR_VARD_CONF_BTN_KEY)
+        .role("button")
+        .label("SSH Config & vard.conf Diagnostics")
+        .px(4.0)
+        .py(2.0)
+        .radius(3.0)
+        .hover_fill(tokens.hover_bg)
+        .child(
+            text("vard.conf")
+                .font(TextStyle::new(10.0, 400.0).mono())
+                .color(tokens.fg_muted),
+        );
+    if let Some(h) = callbacks.on_open_vard_conf_diag {
+        vard_conf_btn = vard_conf_btn.on_press(h);
+    }
 
-    el().key(HOST_SIDEBAR_ROOT_KEY)
+    let footer_bar = col()
+        .w_full()
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(
+            row()
+                .w_full()
+                .h(32.0)
+                .px(12.0)
+                .gap(6.0)
+                .items_center()
+                .child(el().size(6.0, 6.0).radius(3.0).fill(tokens.ok_fg))
+                .child(
+                    text(format!("Vault · {host_total} 台主机"))
+                        .key("host-explorer-footer-summary")
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(tokens.fg_muted)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink(),
+                )
+                .child(vard_conf_btn),
+        );
+
+    sidebar = sidebar.footer(footer_bar);
+
+    let mut root_el = el()
+        .key(HOST_SIDEBAR_ROOT_KEY)
         .w_full()
         .h_full()
         .min_h(0.0)
-        .fill(tokens.header_bg.alpha(0.65))
-        .radius(6.0)
-        .clip_soft(6.0)
-        .child(sidebar.build(&kit))
+        .fill(tokens.chrome_bg)
+        .clip_soft(0.0)
+        .child(sidebar.build(&kit));
+    if let Some(ctx_cb) = callbacks.on_context_menu {
+        root_el = root_el.on_secondary_press(move |s: &mut S, p: PointerPress, tx: &mut Tx| {
+            ctx_cb(s, HostTreeContextTarget::EmptyArea, [p.x, p.y], tx);
+        });
+    }
+    root_el
 }
 
 fn build_tree_row_el<S: 'static>(
     item: &ExplorerTreeRow,
-    kit: &rune_kit::Kit,
-    dark: bool,
+    tokens: &EnvironmentTokens,
     dispatch: &Rc<impl Fn(&mut S, HostExplorerAction, &mut Tx) + 'static>,
+    on_context_menu: &Option<HostTreeContextHandler<S>>,
 ) -> El {
     let key = host_tree_row_key(item);
     match item {
@@ -296,35 +449,67 @@ fn build_tree_row_el<S: 'static>(
         } => {
             let gid = *group_id;
             let dispatch_toggle = Rc::clone(dispatch);
-            let dispatch_delete = Rc::clone(dispatch);
-            let glyph = if *collapsed { "▸" } else { "▾" };
-            let title = format!("{glyph} {name}");
-            let delete_btn = el()
-                .key(host_group_delete_btn_key(gid))
+            let ctx_cb = on_context_menu.clone();
+            let name_owned = name.clone();
+            let is_collapsed = *collapsed;
+            let count = *host_count;
+            let glyph = if is_collapsed { "▸" } else { "▾" };
+            let indent = f32::from(*depth) * 10.0;
+
+            let mut row_el = row()
+                .key(key)
                 .role("button")
-                .label(format!("Delete group {name}"))
-                .px(4.0)
-                .py(1.5)
-                .radius(4.0)
-                .fill(kit.c.layer_03)
+                .label(format!("Group {name}"))
+                .w_full()
+                .h(SIDEBAR_ROW_HEIGHT)
+                .pl(10.0 + indent)
+                .pr(10.0)
+                .pt(8.0)
+                .gap(5.0)
+                .items_center()
+                .radius(5.0)
+                .hover_fill(tokens.hover_bg)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
-                    dispatch_delete(s, HostExplorerAction::DeleteGroup(gid), tx);
-                })
-                .child(
-                    text("×")
-                        .font(TextStyle::new(10.0, 700.0).mono())
-                        .color(kit.c.text_muted),
-                );
-            SidebarRow::new(title)
-                .depth(*depth)
-                .height(SIDEBAR_ROW_HEIGHT)
-                .badge(host_count.to_string())
-                .trailing(delete_btn)
-                .on_select(move |s: &mut S, tx: &mut Tx| {
                     dispatch_toggle(s, HostExplorerAction::ToggleGroup(gid), tx);
                 })
-                .build(kit)
-                .key(key)
+                .child(
+                    text(glyph)
+                        .font(TextStyle::new(9.5, 500.0))
+                        .color(tokens.fg_muted)
+                        .w(10.0),
+                )
+                .child(
+                    text(name.clone())
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(tokens.fg_muted)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink(),
+                )
+                .child(
+                    text(host_count.to_string())
+                        .font(TextStyle::new(10.0, 400.0).mono())
+                        .color(tokens.fg_muted),
+                );
+            if let Some(cb) = ctx_cb {
+                row_el =
+                    row_el.on_secondary_press(move |s: &mut S, p: PointerPress, tx: &mut Tx| {
+                        cb(
+                            s,
+                            HostTreeContextTarget::Group {
+                                group_id: gid,
+                                name: name_owned.clone(),
+                                host_count: count,
+                                collapsed: is_collapsed,
+                            },
+                            [p.x, p.y],
+                            tx,
+                        );
+                    });
+            }
+
+            row_el = el().w_full().h(SIDEBAR_ROW_HEIGHT).px(4.0).child(row_el);
+            row_el
         }
         ExplorerTreeRow::Section {
             kind,
@@ -335,14 +520,41 @@ fn build_tree_row_el<S: 'static>(
             let section_kind = *kind;
             let dispatch_toggle = Rc::clone(dispatch);
             let glyph = if *collapsed { "▸" } else { "▾" };
-            SidebarRow::new(format!("{glyph} {title}"))
-                .height(SIDEBAR_ROW_HEIGHT)
-                .badge(host_count.to_string())
-                .on_select(move |s: &mut S, tx: &mut Tx| {
+            let row_el = row()
+                .key(key)
+                .role("button")
+                .label(title.clone())
+                .w_full()
+                .h(SIDEBAR_ROW_HEIGHT)
+                .px(10.0)
+                .pt(8.0)
+                .gap(5.0)
+                .items_center()
+                .radius(5.0)
+                .hover_fill(tokens.hover_bg)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch_toggle(s, HostExplorerAction::ToggleSection(section_kind), tx);
                 })
-                .build(kit)
-                .key(key)
+                .child(
+                    text(glyph)
+                        .font(TextStyle::new(9.5, 500.0))
+                        .color(tokens.fg_muted)
+                        .w(10.0),
+                )
+                .child(
+                    text(title.clone())
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(tokens.fg_muted)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink(),
+                )
+                .child(
+                    text(host_count.to_string())
+                        .font(TextStyle::new(10.0, 400.0).mono())
+                        .color(tokens.fg_muted),
+                );
+            el().w_full().h(SIDEBAR_ROW_HEIGHT).px(4.0).child(row_el)
         }
         ExplorerTreeRow::Host {
             host,
@@ -350,62 +562,65 @@ fn build_tree_row_el<S: 'static>(
             selected,
         } => {
             let host_id = host.host_id;
+            let host_clone = host.clone();
             let dispatch_open = Rc::clone(dispatch);
-            let dispatch_edit = Rc::clone(dispatch);
-            let (env_label, env_bg, env_fg) = env_badge_style(host.environment, dark);
-            let (src_label, src_bg, src_fg) = source_badge_style(host.source);
+            let ctx_cb = on_context_menu.clone();
+            let badge = EnvironmentTokens::badge_for(host.environment, tokens.dark);
+            let indent = f32::from(*depth) * 8.0;
 
-            let edit_btn = el()
-                .key(format!("host-edit-btn-{}", host_id.0))
-                .role("button")
-                .label(format!("Edit {}", host.label))
-                .px(4.0)
-                .py(1.5)
-                .radius(4.0)
-                .fill(kit.c.layer_03)
-                .on_press(move |s: &mut S, tx: &mut Tx| {
-                    dispatch_edit(s, HostExplorerAction::OpenEditHostEditor(host_id), tx);
-                })
-                .child(
-                    text("Edit")
-                        .font(TextStyle::new(9.0, 600.0).mono())
-                        .color(kit.c.text_muted),
+            let mut title_line = row().gap(5.0).items_center().min_w(0.0).child(
+                text(host.alias.clone())
+                    .font(TextStyle::new(12.0, if *selected { 500.0 } else { 400.0 }).mono())
+                    .color(if *selected {
+                        tokens.terminal_fg
+                    } else {
+                        tokens.fg_secondary
+                    })
+                    .truncate()
+                    .shrink(),
+            );
+            if host.source == HostSource::VaultOverridingSshConfig {
+                title_line = title_line.child(
+                    el().px(4.0)
+                        .py(1.0)
+                        .radius(3.0)
+                        .fill(tokens.surface_bg)
+                        .child(
+                            text("OVR")
+                                .font(TextStyle::new(9.0, 600.0).mono())
+                                .color(tokens.fg_muted),
+                        ),
                 );
-
-            let mut trailing = row()
-                .key(format!("host-badges-{}", host_id.0))
-                .gap(4.0)
-                .items_center()
-                .child(mini_pill(
-                    format!("host-env-{}", host_id.0),
-                    env_label,
-                    env_bg,
-                    env_fg,
-                ))
-                .child(mini_pill(
-                    format!("host-src-{}", host_id.0),
-                    src_label,
-                    src_bg,
-                    src_fg,
-                ));
-
-            if !host.jump_chain.is_empty() {
-                trailing = trailing.child(mini_pill(
-                    format!("host-jump-{}", host_id.0),
-                    "@jump",
-                    Color::srgb(0x164E63),
-                    Color::srgb(0xA5F3FC),
-                ));
             }
-            trailing = trailing.child(edit_btn);
 
-            SidebarRow::new(&host.label)
-                .subtitle(format_endpoint(host))
-                .depth(*depth)
-                .height(SIDEBAR_ROW_HEIGHT)
-                .selected(*selected)
-                .trailing(trailing)
-                .on_select(move |s: &mut S, tx: &mut Tx| {
+            let subtitle = text(format_endpoint_short(host))
+                .font(TextStyle::new(10.5, 400.0).mono())
+                .color(tokens.fg_muted)
+                .truncate()
+                .shrink();
+
+            let mut row_btn = row()
+                .key(key)
+                .role("button")
+                .label(format!("Host {}", host.label))
+                .w_full()
+                .h(SIDEBAR_ROW_HEIGHT - 2.0)
+                .pl(10.0 + indent)
+                .pr(8.0)
+                .gap(8.0)
+                .items_center()
+                .radius(6.0)
+                .fill(if *selected {
+                    tokens.active_bg
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(if *selected {
+                    tokens.active_bg
+                } else {
+                    tokens.hover_bg
+                })
+                .on_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch_open(
                         s,
                         HostExplorerAction::ActivateHost {
@@ -415,8 +630,32 @@ fn build_tree_row_el<S: 'static>(
                         tx,
                     );
                 })
-                .build(kit)
-                .key(key)
+                .child(el().size(6.0, 6.0).radius(3.0).fill(badge.dot))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(title_line)
+                        .child(subtitle),
+                );
+            if let Some(cb) = ctx_cb {
+                row_btn =
+                    row_btn.on_secondary_press(move |s: &mut S, p: PointerPress, tx: &mut Tx| {
+                        cb(
+                            s,
+                            HostTreeContextTarget::Host(host_clone.clone()),
+                            [p.x, p.y],
+                            tx,
+                        );
+                    });
+            }
+
+            el().w_full()
+                .h(SIDEBAR_ROW_HEIGHT)
+                .px(6.0)
+                .py(1.0)
+                .child(row_btn)
         }
     }
 }
@@ -425,6 +664,7 @@ fn build_tree_row_el<S: 'static>(
 pub fn build_quick_connect_overlay<S: 'static>(
     explorer: &HostExplorerState,
     tokens: &EnvironmentTokens,
+    read_mut: impl Fn(&mut S) -> &mut HostExplorerState + 'static,
     dispatch: impl Fn(&mut S, HostExplorerAction, &mut Tx) + 'static,
     overlays: &mut Vec<El>,
 ) {
@@ -432,47 +672,95 @@ pub fn build_quick_connect_overlay<S: 'static>(
         return;
     }
 
+    let read_mut = Rc::new(read_mut);
     let dispatch = Rc::new(dispatch);
+
+    let all_active = explorer.active_pills().is_empty();
+    let all_pill = {
+        let d = Rc::clone(&dispatch);
+        let active_pills = explorer.active_pills().to_vec();
+        el().key("quick-connect-pill-all")
+            .role("button")
+            .label("Show All Hosts")
+            .px(8.0)
+            .py(3.0)
+            .radius(5.0)
+            .fill(if all_active {
+                tokens.active_bg
+            } else {
+                Color::TRANSPARENT
+            })
+            .border(
+                1.0,
+                if all_active {
+                    tokens.border_strong
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
+            .hover_fill(tokens.hover_bg)
+            .on_press(move |s: &mut S, tx: &mut Tx| {
+                for pill in &active_pills {
+                    d(s, HostExplorerAction::ToggleFilterPill(*pill), tx);
+                }
+            })
+            .child(
+                text("全部")
+                    .font(TextStyle::new(11.0, 500.0))
+                    .color(if all_active {
+                        tokens.terminal_fg
+                    } else {
+                        tokens.fg_muted
+                    }),
+            )
+    };
 
     let pill_chip = |key: &'static str, pill: FilterPill, label: &'static str| {
         let active = explorer.active_pills().contains(&pill);
         let d = Rc::clone(&dispatch);
-        let (bg, fg, border) = if active {
-            (
-                tokens.accent_border.alpha(0.28),
-                tokens.terminal_fg,
-                tokens.accent_border,
-            )
-        } else {
-            (
-                tokens.surface_bg,
-                tokens.status_fg,
-                tokens.accent_border.alpha(0.25),
-            )
-        };
         el().key(key)
             .role("button")
             .label(format!("Toggle filter {label}"))
-            .px(7.0)
+            .px(8.0)
             .py(3.0)
-            .radius(10.0)
-            .fill(bg)
-            .border(1.0, border)
+            .radius(5.0)
+            .fill(if active {
+                tokens.active_bg
+            } else {
+                Color::TRANSPARENT
+            })
+            .border(
+                1.0,
+                if active {
+                    tokens.border_strong
+                } else {
+                    Color::TRANSPARENT
+                },
+            )
+            .hover_fill(tokens.hover_bg)
             .on_press(move |s: &mut S, tx: &mut Tx| {
                 d(s, HostExplorerAction::ToggleFilterPill(pill), tx);
             })
             .child(
                 text(label)
-                    .font(TextStyle::new(10.5, 700.0).mono())
-                    .color(fg),
+                    .font(TextStyle::new(11.0, 500.0).mono())
+                    .color(if active {
+                        tokens.terminal_fg
+                    } else {
+                        tokens.fg_muted
+                    }),
             )
     };
 
     let pills_row = row()
         .key("quick-connect-pills")
         .w_full()
+        .px(14.0)
+        .py(8.0)
         .gap(6.0)
         .items_center()
+        .fill(tokens.chrome_bg)
+        .child(all_pill)
         .child(pill_chip(
             QUICK_CONNECT_PILL_PROD_KEY,
             FilterPill::Prod,
@@ -494,57 +782,103 @@ pub fn build_quick_connect_overlay<S: 'static>(
             "@jump",
         ));
 
-    let query_display = if explorer.quick_connect_query().is_empty() {
-        "Search hosts by alias, IP, #prod, @jump...".to_owned()
-    } else {
-        explorer.quick_connect_query().to_owned()
-    };
-    let query_color = if explorer.quick_connect_query().is_empty() {
-        tokens.status_fg
-    } else {
-        tokens.terminal_fg
-    };
+    let rm_qc = Rc::clone(&read_mut);
+    let rm_qc_key = Rc::clone(&read_mut);
+    let d_qc_change = Rc::clone(&dispatch);
+    let d_qc_key = Rc::clone(&dispatch);
+    let qc_input = TextInput::new(explorer.quick_connect_edit())
+        .label("快速连接搜索")
+        .placeholder("搜索主机、输入 #prod / @jump 过滤，或直接输入别名...")
+        .plain()
+        .width(None)
+        .height(34.0)
+        .text_style(TextStyle::new(13.0, 400.0).lh(20.0))
+        .on_edit(move |s: &mut S| rm_qc(s).quick_connect_edit_mut())
+        .on_change(move |s: &mut S, tx: &mut Tx| {
+            d_qc_change(s, HostExplorerAction::SyncQuickConnectQuery, tx);
+        })
+        .on_key_preview(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| match &ev.key {
+            Key::Escape => {
+                d_qc_key(s, HostExplorerAction::CloseQuickConnect, tx);
+                true
+            }
+            Key::Down => {
+                let ex = rm_qc_key(s);
+                let len = ex.quick_connect_matches().len();
+                if len > 0 {
+                    let next = (ex.quick_connect_active_index() + 1) % len;
+                    d_qc_key(s, HostExplorerAction::SetQuickConnectActive(next), tx);
+                }
+                true
+            }
+            Key::Up => {
+                let ex = rm_qc_key(s);
+                let len = ex.quick_connect_matches().len();
+                if len > 0 {
+                    let next = (ex.quick_connect_active_index() + len - 1) % len;
+                    d_qc_key(s, HostExplorerAction::SetQuickConnectActive(next), tx);
+                }
+                true
+            }
+            Key::Enter => {
+                let chosen = {
+                    let ex = rm_qc_key(s);
+                    ex.quick_connect_matches()
+                        .get(ex.quick_connect_active_index())
+                        .map(|m| m.host.host_id)
+                };
+                if let Some(host_id) = chosen {
+                    let target = if ev.mods.shift || ev.mods.logo {
+                        OpenHostTarget::NewTab
+                    } else {
+                        OpenHostTarget::CurrentTabSplit
+                    };
+                    d_qc_key(
+                        s,
+                        HostExplorerAction::ChooseQuickConnectHost { host_id, target },
+                        tx,
+                    );
+                }
+                true
+            }
+            _ => false,
+        })
+        .build(&tokens.kit);
 
     let search_header = col()
         .key("quick-connect-header")
         .w_full()
-        .px(12.0)
-        .py(10.0)
-        .gap(8.0)
         .child(
             row()
                 .key(QUICK_CONNECT_QUERY_KEY)
                 .w_full()
-                .px(10.0)
-                .py(7.0)
-                .radius(6.0)
-                .fill(tokens.surface_bg)
-                .border(1.0, tokens.accent_border.alpha(0.6))
+                .h(44.0)
+                .px(14.0)
+                .gap(10.0)
                 .items_center()
-                .child(
-                    text(query_display)
-                        .font(TextStyle::new(13.0, 500.0).mono())
-                        .color(query_color)
-                        .truncate()
-                        .grow(1.0),
-                ),
+                .fill(tokens.elevated_bg)
+                .child(icon(&icons::SEARCH, 15.0).color(tokens.fg_muted))
+                .child(el().w(0.0).grow(1.0).min_w(0.0).child(qc_input))
+                .child(kbd_chip("Esc", tokens)),
         )
-        .child(pills_row);
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(pills_row)
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline));
 
     let items: Vec<PopupItem> = explorer
         .quick_connect_matches()
         .iter()
         .map(|m| {
-            let (env_label, env_bg, env_fg) = env_badge_style(m.host.environment, tokens.dark);
-            let (src_label, src_bg, src_fg) = source_badge_style(m.host.source);
+            let badge = EnvironmentTokens::badge_for(m.host.environment, tokens.dark);
+            let (src_label, src_bg, src_fg) = source_badge_style(m.host.source, tokens);
             let mut trailing = row()
-                .gap(4.0)
+                .gap(5.0)
                 .items_center()
                 .child(mini_pill(
                     format!("qc-env-{}", m.host.host_id.0),
-                    env_label,
-                    env_bg,
-                    env_fg,
+                    badge.label,
+                    badge.bg,
+                    badge.fg,
                 ))
                 .child(mini_pill(
                     format!("qc-src-{}", m.host.host_id.0),
@@ -556,15 +890,20 @@ pub fn build_quick_connect_overlay<S: 'static>(
                 trailing = trailing.child(mini_pill(
                     format!("qc-jump-{}", m.host.host_id.0),
                     "@jump",
-                    Color::srgb(0x164E63),
-                    Color::srgb(0xA5F3FC),
+                    tokens.chrome_bg,
+                    tokens.fg_secondary,
                 ));
             }
+            trailing = trailing.child(
+                text("连接")
+                    .font(TextStyle::new(10.5, 400.0))
+                    .color(tokens.fg_muted),
+            );
             let desc = match &m.group_path {
-                Some(gp) => format!("{} · {gp}", format_endpoint(&m.host)),
-                None => format_endpoint(&m.host),
+                Some(gp) => format!("{} · {gp}", format_endpoint_full(&m.host)),
+                None => format_endpoint_full(&m.host),
             };
-            PopupItem::new(quick_connect_item_id(m.host.host_id), &m.host.label)
+            PopupItem::new(quick_connect_item_id(m.host.host_id), &m.host.alias)
                 .description(desc)
                 .trailing(trailing)
         })
@@ -573,28 +912,62 @@ pub fn build_quick_connect_overlay<S: 'static>(
     let active_opt = (!items.is_empty()).then_some(explorer.quick_connect_active_index());
     let d_choose = Rc::clone(&dispatch);
 
-    let footer = row()
-        .key("quick-connect-footer")
+    let footer = col()
         .w_full()
-        .px(12.0)
-        .py(7.0)
-        .items_center()
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
         .child(
-            text("↑↓ select · Enter split pane · Shift+Enter new tab · Esc close")
-                .font(TextStyle::new(10.5, 500.0).mono())
-                .color(tokens.status_fg)
-                .truncate(),
+            row()
+                .key("quick-connect-footer")
+                .w_full()
+                .px(14.0)
+                .py(8.0)
+                .gap(12.0)
+                .items_center()
+                .fill(tokens.chrome_bg)
+                .child(
+                    row()
+                        .gap(4.0)
+                        .items_center()
+                        .child(kbd_chip("↑↓", tokens))
+                        .child(
+                            text("上下选择")
+                                .font(TextStyle::new(11.0, 400.0))
+                                .color(tokens.fg_muted),
+                        ),
+                )
+                .child(
+                    row()
+                        .gap(4.0)
+                        .items_center()
+                        .child(kbd_chip("↵", tokens))
+                        .child(
+                            text("连接")
+                                .font(TextStyle::new(11.0, 400.0))
+                                .color(tokens.fg_muted),
+                        ),
+                )
+                .child(
+                    row()
+                        .gap(4.0)
+                        .items_center()
+                        .child(kbd_chip("⇧↵", tokens))
+                        .child(
+                            text("分屏打开")
+                                .font(TextStyle::new(11.0, 400.0))
+                                .color(tokens.fg_muted),
+                        ),
+                ),
         );
 
     let list_el = PopupList::<S>::new(QUICK_CONNECT_LIST_KEY, "")
-        .label("Quick Connect Hosts")
-        .max_height(260.0)
+        .label("快速连接主机")
+        .max_height(310.0)
         .padding(6.0)
         .header(search_header)
         .footer(footer)
         .items(items)
         .active(active_opt)
-        .empty_message("No matching hosts")
+        .empty_message("未匹配到任何主机")
         .on_choose(move |s: &mut S, item_id: &str, tx: &mut Tx| {
             if let Some(host_id) = parse_quick_connect_item_id(item_id) {
                 d_choose(
@@ -609,56 +982,60 @@ pub fn build_quick_connect_overlay<S: 'static>(
         })
         .build_list(&tokens.kit);
 
+    let d_close = Rc::clone(&dispatch);
+    let overlay_motion = tokens.kit.motion.overlay;
+
     let panel = col()
         .key(QUICK_CONNECT_PANEL_KEY)
         .w(560.0)
         .max_w(560.0)
-        .radius(10.0)
-        .fill(tokens.header_bg)
-        .border(1.0, tokens.accent_border.alpha(0.65))
-        .clip_soft(10.0)
+        .radius(12.0)
+        .fill(tokens.elevated_bg)
+        .border(1.0, tokens.border_strong)
+        .clip_soft(12.0)
+        .transition(Transition::scale(0.96))
+        .motion(overlay_motion)
+        .modal_tx(true, move |s: &mut S, tx: &mut Tx| {
+            d_close(s, HostExplorerAction::CloseQuickConnect, tx);
+        })
         .child(list_el);
 
-    let d_close = Rc::clone(&dispatch);
     let scrim = el()
         .key("quick-connect-scrim")
+        .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        .fill(Color::srgb(0x000000).alpha(0.48))
-        .on_press(move |s: &mut S, tx: &mut Tx| {
-            d_close(s, HostExplorerAction::CloseQuickConnect, tx);
-        });
+        .fill(Color::srgb(0x000000).alpha(if tokens.dark { 0.56 } else { 0.32 }))
+        .transition(Transition::opacity())
+        .motion(overlay_motion)
+        .a11y_hidden();
 
-    let container = el()
+    let layer_box = col()
         .key(QUICK_CONNECT_OVERLAY_KEY)
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        .child(scrim.absolute(0.0, 0.0))
-        .child(
-            col()
-                .w_full()
-                .h_full()
-                .pt(56.0)
-                .px(16.0)
-                .items_center()
-                .child(panel),
-        );
+        .pt(68.0)
+        .px(16.0)
+        .items_center()
+        .child(panel);
 
-    overlays.push(container);
+    overlays.push(scrim);
+    overlays.push(layer_box);
 }
 
-/// Mounts the centered Host Editor (or Group Editor) overlay when creating or editing records in
-/// the **Vault**.
+/// Mounts the centered Host Editor (or Group Editor) overlay matching `ref_08a_host_editor_dark.png`.
 pub fn build_host_editor_overlay<S: 'static>(
     explorer: &HostExplorerState,
     tokens: &EnvironmentTokens,
+    read_mut: impl Fn(&mut S) -> &mut HostExplorerState + 'static,
     dispatch: impl Fn(&mut S, HostExplorerAction, &mut Tx) + 'static,
     overlays: &mut Vec<El>,
 ) {
+    let read_mut = Rc::new(read_mut);
     let dispatch = Rc::new(dispatch);
     if explorer.is_group_editor_open() {
-        build_group_editor_overlay_inner(explorer, tokens, &dispatch, overlays);
+        build_group_editor_overlay_inner(explorer, tokens, &read_mut, &dispatch, overlays);
         return;
     }
 
@@ -666,138 +1043,262 @@ pub fn build_host_editor_overlay<S: 'static>(
     if !editor.open {
         return;
     }
+
+    let env_badge = EnvironmentTokens::badge_for(editor.environment, tokens.dark);
+    let is_ro_override = editor.editing_source == Some(HostSource::SshConfigReadOnly);
     let title = match editor.editing_source {
-        Some(HostSource::SshConfigReadOnly) => "Override ~/.ssh/config Host in Vault",
-        Some(_) => "Edit Vault Host",
-        None => "New Vault Host",
+        Some(HostSource::SshConfigReadOnly) => {
+            format!("覆盖只读主机 · {}", editor.alias)
+        }
+        Some(_) => format!("编辑连接 · {}", editor.alias),
+        None => "新建 SSH 连接".to_owned(),
     };
 
-    let field_row = |label: &'static str, field: HostEditorField, value: &str| {
-        let focused = editor.active_field == field;
+    // Build live SSH command preview (`$ ssh -J ... -i ... -p ... user@host`).
+    let mut ssh_parts = vec!["ssh".to_owned()];
+    let jc = editor.jump_chain.trim();
+    if !jc.is_empty() {
+        ssh_parts.push(format!("-J {jc}"));
+    }
+    let idf = editor.identity_file.trim();
+    if editor.auth_mode == HostAuthMode::PrivateKey && !idf.is_empty() {
+        ssh_parts.push(format!("-i {idf}"));
+    }
+    let port_trim = editor.port.trim();
+    if !port_trim.is_empty() && port_trim != "22" {
+        ssh_parts.push(format!("-p {port_trim}"));
+    }
+    let user_trim = editor.user.trim();
+    let host_trim = editor.hostname.trim();
+    let dest = if host_trim.is_empty() {
+        "<hostname>"
+    } else {
+        host_trim
+    };
+    if user_trim.is_empty() {
+        ssh_parts.push(dest.to_owned());
+    } else {
+        ssh_parts.push(format!("{user_trim}@{dest}"));
+    }
+    let preview_cmd = ssh_parts.join(" ");
+
+    let field_box_opts = |label: &'static str,
+                          key_suffix: &'static str,
+                          field: HostEditorField,
+                          placeholder: &'static str,
+                          required: bool,
+                          secure: bool| {
+        let rm_edit = Rc::clone(&read_mut);
+        let d_change = Rc::clone(&dispatch);
+        let d_focus = Rc::clone(&dispatch);
+        let d_submit = Rc::clone(&dispatch);
+        let d_esc = Rc::clone(&dispatch);
+        let mut lbl_row = row().gap(3.0).items_center().child(
+            text(label)
+                .font(TextStyle::new(11.0, 500.0))
+                .color(tokens.fg_secondary),
+        );
+        if required {
+            lbl_row = lbl_row.child(
+                text("*")
+                    .font(TextStyle::new(11.0, 600.0))
+                    .color(tokens.err_fg),
+            );
+        }
+
+        let mut input = TextInput::new(editor.edit_for(field))
+            .label(label)
+            .placeholder(placeholder)
+            .width(None)
+            .height(30.0)
+            .text_style(TextStyle::new(11.5, 400.0).mono().lh(17.0))
+            .on_edit(move |s: &mut S| rm_edit(s).editor_mut().edit_for_mut(field))
+            .on_change(move |s: &mut S, tx: &mut Tx| {
+                d_change(s, HostExplorerAction::SyncEditorFromEdits, tx);
+            })
+            .on_focus_change(move |s: &mut S, focused: bool, tx: &mut Tx| {
+                if focused {
+                    d_focus(s, HostExplorerAction::FocusEditorField(field), tx);
+                }
+            })
+            .on_submit(move |s: &mut S, tx: &mut Tx| {
+                d_submit(s, HostExplorerAction::SaveHostEditor, tx);
+            })
+            .on_key_preview(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+                if ev.key == Key::Escape {
+                    d_esc(s, HostExplorerAction::CloseHostEditor, tx);
+                    return true;
+                }
+                false
+            });
+        if secure {
+            input = input.secure();
+        }
+        let input_el = input.build(&tokens.kit);
+
+        col()
+            .key(format!("host-editor-field-{key_suffix}"))
+            .w(0.0)
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(4.0)
+            .child(lbl_row)
+            .child(input_el)
+    };
+
+    let field_box = |label: &'static str,
+                     key_suffix: &'static str,
+                     field: HostEditorField,
+                     placeholder: &'static str,
+                     required: bool| {
+        field_box_opts(label, key_suffix, field, placeholder, required, false)
+    };
+
+    let auth_seg_btn = |mode: HostAuthMode, key: &'static str, label: &'static str| {
+        let active = editor.auth_mode == mode;
         let d = Rc::clone(&dispatch);
-        let border = if focused {
-            tokens.accent_border
-        } else {
-            tokens.accent_border.alpha(0.25)
-        };
-        let display = if value.is_empty() {
-            format!("Enter {label}...")
-        } else {
-            value.to_owned()
-        };
-        let text_color = if value.is_empty() {
-            tokens.status_fg
-        } else {
-            tokens.terminal_fg
-        };
-        row()
-            .key(format!("host-editor-field-{label}"))
-            .w_full()
-            .gap(8.0)
-            .items_center()
+        el().key(key)
+            .role("button")
+            .label(label)
+            .px(10.0)
+            .py(4.0)
+            .radius(5.0)
+            .fill(if active {
+                tokens.active_bg
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover_fill(if active {
+                tokens.active_bg
+            } else {
+                tokens.hover_bg
+            })
+            .on_press(move |s: &mut S, tx: &mut Tx| {
+                d(s, HostExplorerAction::SetEditorAuthMode(mode), tx);
+            })
             .child(
                 text(label)
-                    .font(TextStyle::new(11.0, 600.0).mono())
-                    .color(tokens.status_fg)
-                    .w(104.0),
-            )
-            .child(
-                el().role("button")
-                    .label(label)
-                    .grow(1.0)
-                    .px(8.0)
-                    .py(3.5)
-                    .radius(5.0)
-                    .fill(tokens.surface_bg)
-                    .border(1.0, border)
-                    .on_press(move |s: &mut S, tx: &mut Tx| {
-                        d(s, HostExplorerAction::FocusEditorField(field), tx);
-                    })
-                    .child(
-                        text(display)
-                            .font(TextStyle::new(11.5, 500.0).mono())
-                            .color(text_color)
-                            .truncate(),
-                    ),
+                    .font(TextStyle::new(11.0, if active { 600.0 } else { 400.0 }))
+                    .color(if active {
+                        tokens.terminal_fg
+                    } else {
+                        tokens.fg_muted
+                    }),
             )
     };
 
-    let env_btn = |env: Environment, label: &'static str| {
+    let auth_segmented = row()
+        .key(HOST_EDITOR_AUTH_ROW_KEY)
+        .px(2.0)
+        .py(2.0)
+        .gap(2.0)
+        .radius(6.0)
+        .fill(tokens.chrome_bg)
+        .border(1.0, tokens.border_hairline)
+        .items_center()
+        .child(auth_seg_btn(
+            HostAuthMode::Password,
+            HOST_EDITOR_AUTH_PASSWORD_BTN_KEY,
+            "密码",
+        ))
+        .child(auth_seg_btn(
+            HostAuthMode::PrivateKey,
+            HOST_EDITOR_AUTH_PRIVATE_KEY_BTN_KEY,
+            "私钥",
+        ))
+        .child(auth_seg_btn(
+            HostAuthMode::PasswordPrompt,
+            HOST_EDITOR_AUTH_PROMPT_BTN_KEY,
+            "询问密码",
+        ))
+        .child(auth_seg_btn(
+            HostAuthMode::Agent,
+            HOST_EDITOR_AUTH_AGENT_BTN_KEY,
+            "SSH Agent",
+        ));
+
+    let env_seg_btn = |env: Environment, label: &'static str| {
         let active = editor.environment == env;
         let d = Rc::clone(&dispatch);
-        let (_, bg, fg) = env_badge_style(env, tokens.dark);
+        let b = EnvironmentTokens::badge_for(env, tokens.dark);
         el().key(format!("host-editor-env-{label}"))
             .role("button")
             .label(label)
             .px(8.0)
-            .py(3.5)
-            .radius(5.0)
-            .fill(if active { bg } else { tokens.surface_bg })
-            .border(
-                1.0,
-                if active {
-                    tokens.accent_border
-                } else {
-                    tokens.accent_border.alpha(0.25)
-                },
-            )
+            .py(3.0)
+            .radius(4.0)
+            .fill(if active { b.bg } else { Color::TRANSPARENT })
+            .hover_fill(if active { b.bg } else { tokens.hover_bg })
             .on_press(move |s: &mut S, tx: &mut Tx| {
                 d(s, HostExplorerAction::SetEditorEnvironment(env), tx);
             })
             .child(
-                text(label)
-                    .font(TextStyle::new(10.5, 700.0).mono())
-                    .color(if active { fg } else { tokens.status_fg }),
+                row()
+                    .gap(5.0)
+                    .items_center()
+                    .child(el().size(6.0, 6.0).radius(3.0).fill(b.dot))
+                    .child(
+                        text(label)
+                            .font(TextStyle::new(10.5, 600.0).mono())
+                            .color(if active { b.fg } else { tokens.fg_muted }),
+                    ),
             )
     };
+
+    let env_segmented = row()
+        .px(2.0)
+        .py(2.0)
+        .gap(2.0)
+        .radius(6.0)
+        .fill(tokens.chrome_bg)
+        .border(1.0, tokens.border_hairline)
+        .items_center()
+        .child(env_seg_btn(Environment::Dev, "DEV"))
+        .child(env_seg_btn(Environment::Staging, "STAGING"))
+        .child(env_seg_btn(Environment::Prod, "PROD"));
 
     let mut group_chips = row()
         .key(HOST_EDITOR_GROUP_ROW_KEY)
         .w_full()
-        .gap(6.0)
-        .items_center()
-        .child(
-            text("Group")
-                .font(TextStyle::new(11.0, 600.0).mono())
-                .color(tokens.status_fg)
-                .w(104.0),
-        );
+        .gap(5.0)
+        .items_center();
 
     {
         let active = editor.group_id.is_none();
         let d = Rc::clone(&dispatch);
-        group_chips =
-            group_chips.child(
-                el().key("host-editor-group-none")
-                    .role("button")
-                    .label("Group None")
-                    .px(7.0)
-                    .py(3.0)
-                    .radius(5.0)
-                    .fill(if active {
-                        tokens.accent_border.alpha(0.25)
+        group_chips = group_chips.child(
+            el().key("host-editor-group-none")
+                .role("button")
+                .label("Group None")
+                .px(8.0)
+                .py(4.0)
+                .radius(5.0)
+                .fill(if active {
+                    tokens.active_bg
+                } else {
+                    tokens.surface_bg
+                })
+                .border(
+                    1.0,
+                    if active {
+                        tokens.border_strong
                     } else {
-                        tokens.surface_bg
-                    })
-                    .border(
-                        1.0,
-                        if active {
-                            tokens.accent_border
-                        } else {
-                            tokens.accent_border.alpha(0.25)
-                        },
-                    )
-                    .on_press(move |s: &mut S, tx: &mut Tx| {
-                        d(s, HostExplorerAction::SetEditorGroup(None), tx);
-                    })
-                    .child(text("None").font(TextStyle::new(10.5, 600.0).mono()).color(
-                        if active {
+                        tokens.border_hairline
+                    },
+                )
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    d(s, HostExplorerAction::SetEditorGroup(None), tx);
+                })
+                .child(
+                    text("未分组")
+                        .font(TextStyle::new(10.5, 500.0))
+                        .color(if active {
                             tokens.terminal_fg
                         } else {
-                            tokens.status_fg
-                        },
-                    )),
-            );
+                            tokens.fg_muted
+                        }),
+                ),
+        );
     }
 
     for grp in explorer.groups().iter().take(4) {
@@ -808,20 +1309,20 @@ pub fn build_host_editor_overlay<S: 'static>(
             el().key(format!("host-editor-group-{}", gid.0))
                 .role("button")
                 .label(format!("Group {}", grp.name))
-                .px(7.0)
-                .py(3.0)
+                .px(8.0)
+                .py(4.0)
                 .radius(5.0)
                 .fill(if active {
-                    tokens.accent_border.alpha(0.25)
+                    tokens.active_bg
                 } else {
                     tokens.surface_bg
                 })
                 .border(
                     1.0,
                     if active {
-                        tokens.accent_border
+                        tokens.border_strong
                     } else {
-                        tokens.accent_border.alpha(0.25)
+                        tokens.border_hairline
                     },
                 )
                 .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -829,11 +1330,11 @@ pub fn build_host_editor_overlay<S: 'static>(
                 })
                 .child(
                     text(grp.name.clone())
-                        .font(TextStyle::new(10.5, 600.0).mono())
+                        .font(TextStyle::new(10.5, 500.0).mono())
                         .color(if active {
                             tokens.terminal_fg
                         } else {
-                            tokens.status_fg
+                            tokens.fg_muted
                         })
                         .truncate(),
                 ),
@@ -841,128 +1342,465 @@ pub fn build_host_editor_overlay<S: 'static>(
     }
 
     let d_export = Rc::clone(&dispatch);
-    let export_row = row()
+    let export_card = row()
+        .key(HOST_EDITOR_EXPORT_TOGGLE_KEY)
+        .role("button")
+        .label("Toggle Export to vard.conf")
         .w_full()
-        .gap(8.0)
+        .px(10.0)
+        .py(8.0)
+        .radius(7.0)
+        .fill(tokens.surface_bg)
+        .border(
+            1.0,
+            if editor.export_to_ssh_config {
+                tokens.border_strong
+            } else {
+                tokens.border_hairline
+            },
+        )
         .items_center()
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            d_export(s, HostExplorerAction::ToggleEditorExportToSshConfig, tx);
+        })
         .child(
-            text("vard.conf")
-                .font(TextStyle::new(11.0, 600.0).mono())
-                .color(tokens.status_fg)
-                .w(104.0),
+            col()
+                .grow(1.0)
+                .gap(1.0)
+                .child(
+                    text("导出 vard.conf")
+                        .font(TextStyle::new(11.5, 500.0))
+                        .color(tokens.terminal_fg),
+                )
+                .child(
+                    text("~/.ssh/config.d/vard.conf")
+                        .font(TextStyle::new(10.0, 400.0).mono())
+                        .color(tokens.fg_muted),
+                ),
         )
         .child(
-            el().key(HOST_EDITOR_EXPORT_TOGGLE_KEY)
-                .role("button")
-                .label("Toggle Export to vard.conf")
-                .px(8.0)
-                .py(3.5)
-                .radius(5.0)
+            el().px(7.0)
+                .py(2.5)
+                .radius(4.0)
                 .fill(if editor.export_to_ssh_config {
-                    tokens.accent_border.alpha(0.25)
+                    tokens.ok_bg
                 } else {
-                    tokens.surface_bg
-                })
-                .border(
-                    1.0,
-                    if editor.export_to_ssh_config {
-                        tokens.accent_border
-                    } else {
-                        tokens.accent_border.alpha(0.25)
-                    },
-                )
-                .on_press(move |s: &mut S, tx: &mut Tx| {
-                    d_export(s, HostExplorerAction::ToggleEditorExportToSshConfig, tx);
+                    tokens.chrome_bg
                 })
                 .child(
                     text(if editor.export_to_ssh_config {
-                        "Export to vard.conf: ON"
+                        "已开启"
                     } else {
-                        "Export to vard.conf: OFF"
+                        "已关闭"
                     })
-                    .font(TextStyle::new(10.5, 600.0).mono())
+                    .font(TextStyle::new(10.0, 600.0))
                     .color(if editor.export_to_ssh_config {
-                        tokens.terminal_fg
+                        tokens.ok_fg
                     } else {
-                        tokens.status_fg
+                        tokens.fg_muted
                     }),
                 ),
         );
 
+    let d_close_x = Rc::clone(&dispatch);
+    let close_x = el()
+        .key("host-editor-close-x")
+        .role("button")
+        .label("Close")
+        .size(24.0, 24.0)
+        .radius(4.0)
+        .items_center()
+        .justify_center()
+        .hover_fill(tokens.hover_bg)
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            d_close_x(s, HostExplorerAction::CloseHostEditor, tx);
+        })
+        .child(icon(&icons::CLOSE, 12.0).color(tokens.fg_muted));
+
     let mut card = col()
         .key(HOST_EDITOR_PANEL_KEY)
-        .w(540.0)
-        .px(14.0)
-        .py(10.0)
-        .gap(5.0)
-        .radius(10.0)
-        .fill(tokens.header_bg)
-        .border(1.0, tokens.accent_border.alpha(0.65))
-        .child(
-            text(title)
-                .font(TextStyle::new(14.0, 700.0))
-                .color(tokens.terminal_fg),
-        );
+        .w(600.0)
+        .max_w(600.0)
+        .radius(12.0)
+        .fill(tokens.elevated_bg)
+        .border(1.0, tokens.border_strong)
+        .clip_soft(0.0);
 
-    if editor.editing_source == Some(HostSource::SshConfigReadOnly) {
+    // 3px top env accent stripe for Staging / Prod.
+    if editor.environment != Environment::Dev {
         card = card.child(
-            text("Saving stores an override in the encrypted Vault. ~/.ssh/config is NEVER modified.")
-                .font(TextStyle::new(10.5, 500.0))
-                .color(tokens.status_fg),
+            el().key("host-editor-env-stripe")
+                .w_full()
+                .h(3.0)
+                .fill(env_badge.dot),
         );
     }
 
+    // Header bar.
     card = card
-        .child(field_row("Alias", HostEditorField::Alias, &editor.alias))
-        .child(field_row("Label", HostEditorField::Label, &editor.label))
-        .child(field_row(
-            "Hostname",
-            HostEditorField::Hostname,
-            &editor.hostname,
-        ))
-        .child(field_row("Port", HostEditorField::Port, &editor.port))
-        .child(field_row("User", HostEditorField::User, &editor.user))
-        .child(field_row(
-            "JumpChain",
-            HostEditorField::JumpChain,
-            &editor.jump_chain,
-        ))
-        .child(field_row("Tags", HostEditorField::Tags, &editor.tags))
-        .child(field_row(
-            "IdentityFile",
-            HostEditorField::IdentityFile,
-            &editor.identity_file,
-        ))
-        .child(group_chips)
-        .child(export_row)
         .child(
             row()
+                .key("host-editor-header")
                 .w_full()
+                .px(18.0)
+                .py(11.0)
                 .gap(8.0)
                 .items_center()
                 .child(
-                    text("Environment")
-                        .font(TextStyle::new(11.0, 600.0).mono())
-                        .color(tokens.status_fg)
-                        .w(104.0),
+                    text(title)
+                        .font(TextStyle::new(13.5, 600.0))
+                        .color(tokens.terminal_fg)
+                        .truncate(),
                 )
-                .child(env_btn(Environment::Dev, "DEV"))
-                .child(env_btn(Environment::Staging, "STAGING"))
-                .child(env_btn(Environment::Prod, "PROD")),
+                .child(mini_pill(
+                    "host-editor-env-pill",
+                    env_badge.label,
+                    env_badge.bg,
+                    env_badge.fg,
+                ))
+                .child(spacer())
+                .child(close_x),
+        )
+        .child(
+            el().key("host-editor-div-header")
+                .w_full()
+                .h(1.0)
+                .fill(tokens.border_hairline),
+        )
+        // Live SSH preview strip.
+        .child(
+            row()
+                .key("host-editor-preview")
+                .w_full()
+                .px(18.0)
+                .py(7.0)
+                .gap(8.0)
+                .items_center()
+                .fill(tokens.surface_bg)
+                .child(
+                    text("$ ")
+                        .font(TextStyle::new(11.0, 400.0).mono())
+                        .color(tokens.fg_muted),
+                )
+                .child(
+                    text(preview_cmd)
+                        .font(TextStyle::new(11.0, 400.0).mono())
+                        .color(tokens.fg_secondary)
+                        .truncate()
+                        .grow(1.0)
+                        .shrink(),
+                ),
+        )
+        .child(
+            el().key("host-editor-div-preview")
+                .w_full()
+                .h(1.0)
+                .fill(tokens.border_hairline),
         );
 
+    if is_ro_override {
+        let dev_b = EnvironmentTokens::badge_for(Environment::Dev, tokens.dark);
+        card = card
+            .child(
+                row()
+                    .key("host-editor-ro-banner")
+                    .w_full()
+                    .px(18.0)
+                    .py(7.0)
+                    .gap(8.0)
+                    .items_center()
+                    .fill(dev_b.bg)
+                    .child(
+                        text("只读覆盖")
+                            .font(TextStyle::new(10.5, 600.0).mono())
+                            .color(dev_b.fg),
+                    )
+                    .child(
+                        text("仅保存于 Vault，不修改 ~/.ssh/config。")
+                            .font(TextStyle::new(11.0, 400.0))
+                            .color(dev_b.fg)
+                            .truncate()
+                            .shrink(),
+                    ),
+            )
+            .child(
+                el().key("host-editor-div-ro")
+                    .w_full()
+                    .h(1.0)
+                    .fill(tokens.border_hairline),
+            );
+    }
+
+    let auth_detail_row = match editor.auth_mode {
+        HostAuthMode::Password => {
+            let pw_placeholder = if editor.has_saved_password {
+                "已保存（留空不变）"
+            } else {
+                "输入 SSH 密码"
+            };
+            row()
+                .key("host-editor-auth-detail-password")
+                .w_full()
+                .gap(10.0)
+                .child(field_box_opts(
+                    "登录密码",
+                    "Password",
+                    HostEditorField::Password,
+                    pw_placeholder,
+                    !editor.has_saved_password,
+                    true,
+                ))
+        }
+        HostAuthMode::PrivateKey => row()
+            .key("host-editor-auth-detail-key")
+            .w_full()
+            .gap(10.0)
+            .child(field_box(
+                "私钥路径",
+                "IdentityFile",
+                HostEditorField::IdentityFile,
+                "~/.ssh/id_ed25519",
+                false,
+            ))
+            .child(field_box_opts(
+                "私钥口令",
+                "Passphrase",
+                HostEditorField::Passphrase,
+                "无口令可留空",
+                false,
+                true,
+            )),
+        HostAuthMode::PasswordPrompt => row()
+            .key("host-editor-auth-detail-prompt")
+            .w_full()
+            .px(10.0)
+            .py(8.0)
+            .radius(6.0)
+            .fill(tokens.surface_bg)
+            .border(1.0, tokens.border_hairline)
+            .child(
+                text("每次连接时手动输入密码。")
+                    .font(TextStyle::new(11.0, 400.0))
+                    .color(tokens.fg_secondary),
+            ),
+        HostAuthMode::Agent => row()
+            .key("host-editor-auth-detail-agent")
+            .w_full()
+            .px(10.0)
+            .py(8.0)
+            .radius(6.0)
+            .fill(tokens.surface_bg)
+            .border(1.0, tokens.border_hairline)
+            .child(
+                text("使用系统 SSH Agent 认证。")
+                    .font(TextStyle::new(11.0, 400.0))
+                    .color(tokens.fg_secondary),
+            ),
+    };
+
+    let mut form_body = col()
+        .key("host-editor-form-body")
+        .w_full()
+        .px(18.0)
+        .py(14.0)
+        .gap(10.0)
+        .child(
+            row()
+                .key("host-editor-section-basic")
+                .w_full()
+                .items_center()
+                .child(
+                    text("基础连接")
+                        .font(TextStyle::new(11.0, 600.0))
+                        .color(tokens.fg_muted),
+                )
+                .child(spacer())
+                .child(env_segmented),
+        )
+        .child(
+            row()
+                .key("host-editor-row-alias")
+                .w_full()
+                .gap(10.0)
+                .child(field_box(
+                    "别名",
+                    "Alias",
+                    HostEditorField::Alias,
+                    "prod-cache-01",
+                    true,
+                ))
+                .child(field_box(
+                    "显示备注",
+                    "Label",
+                    HostEditorField::Label,
+                    "可选显示名称",
+                    false,
+                )),
+        )
+        .child(
+            row()
+                .key("host-editor-row-endpoint")
+                .w_full()
+                .gap(10.0)
+                .child(field_box(
+                    "主机 / IP",
+                    "Hostname",
+                    HostEditorField::Hostname,
+                    "10.0.4.35",
+                    true,
+                ))
+                .child(
+                    col()
+                        .key("host-editor-field-Port")
+                        .w(78.0)
+                        .gap(4.0)
+                        .child(
+                            text("端口")
+                                .font(TextStyle::new(11.0, 500.0))
+                                .color(tokens.fg_secondary),
+                        )
+                        .child({
+                            let rm_p = Rc::clone(&read_mut);
+                            let d_p_ch = Rc::clone(&dispatch);
+                            let d_p_f = Rc::clone(&dispatch);
+                            let d_p_s = Rc::clone(&dispatch);
+                            let d_p_e = Rc::clone(&dispatch);
+                            TextInput::new(editor.edit_for(HostEditorField::Port))
+                                .label("端口")
+                                .placeholder("22")
+                                .width(None)
+                                .height(30.0)
+                                .text_style(TextStyle::new(11.5, 400.0).mono().lh(17.0))
+                                .on_edit(move |s: &mut S| {
+                                    rm_p(s).editor_mut().edit_for_mut(HostEditorField::Port)
+                                })
+                                .on_change(move |s: &mut S, tx: &mut Tx| {
+                                    d_p_ch(s, HostExplorerAction::SyncEditorFromEdits, tx);
+                                })
+                                .on_focus_change(move |s: &mut S, focused: bool, tx: &mut Tx| {
+                                    if focused {
+                                        d_p_f(
+                                            s,
+                                            HostExplorerAction::FocusEditorField(
+                                                HostEditorField::Port,
+                                            ),
+                                            tx,
+                                        );
+                                    }
+                                })
+                                .on_submit(move |s: &mut S, tx: &mut Tx| {
+                                    d_p_s(s, HostExplorerAction::SaveHostEditor, tx);
+                                })
+                                .on_key_preview(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+                                    if ev.key == Key::Escape {
+                                        d_p_e(s, HostExplorerAction::CloseHostEditor, tx);
+                                        return true;
+                                    }
+                                    false
+                                })
+                                .build(&tokens.kit)
+                        }),
+                )
+                .child(field_box(
+                    "用户名",
+                    "User",
+                    HostEditorField::User,
+                    "root",
+                    false,
+                )),
+        )
+        .child(
+            col()
+                .key("host-editor-section-auth")
+                .w_full()
+                .gap(6.0)
+                .child(
+                    row()
+                        .w_full()
+                        .items_center()
+                        .child(
+                            text("认证方式")
+                                .font(TextStyle::new(11.0, 600.0))
+                                .color(tokens.fg_muted),
+                        )
+                        .child(spacer())
+                        .child(auth_segmented),
+                )
+                .child(auth_detail_row),
+        )
+        .child(
+            row()
+                .key("host-editor-row-jump-tags")
+                .w_full()
+                .gap(10.0)
+                .child(field_box(
+                    "跳板链路 (ProxyJump)",
+                    "JumpChain",
+                    HostEditorField::JumpChain,
+                    "bastion-hk（多跳以逗号分隔）",
+                    false,
+                ))
+                .child(field_box(
+                    "标签",
+                    "Tags",
+                    HostEditorField::Tags,
+                    "redis, hk, core",
+                    false,
+                )),
+        )
+        .child(
+            col()
+                .key("host-editor-section-group")
+                .w_full()
+                .gap(4.0)
+                .child(
+                    text("所属分组")
+                        .font(TextStyle::new(11.0, 600.0))
+                        .color(tokens.fg_muted),
+                )
+                .child(group_chips),
+        )
+        .child(export_card);
+
     if let Some(err) = &editor.validation_error {
-        card = card.child(
-            text(err.clone())
-                .key("host-editor-error")
-                .font(TextStyle::new(11.5, 600.0))
-                .color(Color::srgb(0xFCA5A5)),
+        form_body = form_body.child(
+            el().key("host-editor-error")
+                .w_full()
+                .px(10.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(tokens.err_bg)
+                .child(
+                    text(err.clone())
+                        .font(TextStyle::new(11.5, 500.0).mono())
+                        .color(tokens.err_fg),
+                ),
         );
     }
 
+    card = card.child(form_body).child(
+        el().key("host-editor-div-footer")
+            .w_full()
+            .h(1.0)
+            .fill(tokens.border_hairline),
+    );
+
     let d_save = Rc::clone(&dispatch);
     let d_cancel = Rc::clone(&dispatch);
-    let mut actions = row().w_full().gap(8.0).items_center();
+    let mut actions = row()
+        .key("host-editor-actions")
+        .w_full()
+        .px(18.0)
+        .py(11.0)
+        .gap(8.0)
+        .items_center()
+        .fill(tokens.chrome_bg)
+        .child(
+            text("AES-256-GCM · Keyring DEK")
+                .font(TextStyle::new(10.5, 400.0).mono())
+                .color(tokens.fg_muted),
+        )
+        .child(spacer());
 
     if let Some(host_id) = editor.editing_host_id {
         let d_del = Rc::clone(&dispatch);
@@ -970,213 +1808,233 @@ pub fn build_host_editor_overlay<S: 'static>(
             el().key("host-editor-delete-btn")
                 .role("button")
                 .label("Delete Host")
-                .px(10.0)
-                .py(5.0)
-                .radius(5.0)
-                .fill(Color::srgb(0x7F1D1D))
+                .px(11.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(tokens.err_bg)
+                .border(1.0, Color::srgb(0xEF4444).alpha(0.4))
                 .on_press(move |s: &mut S, tx: &mut Tx| {
                     d_del(s, HostExplorerAction::DeleteHost(host_id), tx);
                 })
                 .child(
-                    text("Delete")
-                        .font(TextStyle::new(11.5, 600.0))
-                        .color(Color::srgb(0xFECACA)),
+                    text("删除")
+                        .font(TextStyle::new(11.5, 500.0))
+                        .color(tokens.err_fg),
                 ),
         );
     }
 
     actions = actions
-        .child(el().grow(1.0))
         .child(
             el().key("host-editor-cancel-btn")
                 .role("button")
-                .label("Cancel")
-                .px(10.0)
-                .py(5.0)
-                .radius(5.0)
-                .fill(tokens.surface_bg)
+                .label("取消")
+                .px(12.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(tokens.hover_bg)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
                     d_cancel(s, HostExplorerAction::CloseHostEditor, tx);
                 })
                 .child(
-                    text("Cancel")
-                        .font(TextStyle::new(11.5, 600.0))
-                        .color(tokens.terminal_fg),
+                    text("取消")
+                        .font(TextStyle::new(11.5, 500.0))
+                        .color(tokens.fg_secondary),
                 ),
         )
         .child(
             el().key("host-editor-save-btn")
                 .role("button")
-                .label("Save Host")
-                .px(12.0)
-                .py(5.0)
-                .radius(5.0)
-                .fill(tokens.accent_border)
+                .label("保存主机")
+                .px(14.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(tokens.btn_primary_bg)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
                     d_save(s, HostExplorerAction::SaveHostEditor, tx);
                 })
                 .child(
-                    text("Save")
-                        .font(TextStyle::new(11.5, 700.0))
-                        .color(Color::srgb(0xFFFFFF)),
+                    text("保存")
+                        .font(TextStyle::new(11.5, 600.0))
+                        .color(tokens.btn_primary_fg),
                 ),
         );
 
-    card = card.child(actions);
-
+    let overlay_motion = tokens.kit.motion.overlay;
     let d_scrim = Rc::clone(&dispatch);
-    let container = el()
+    card = card
+        .child(actions)
+        .transition(Transition::scale(0.96))
+        .motion(overlay_motion)
+        .modal_tx(true, move |s: &mut S, tx: &mut Tx| {
+            d_scrim(s, HostExplorerAction::CloseHostEditor, tx);
+        });
+
+    let scrim = el()
+        .key("host-editor-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(Color::srgb(0x000000).alpha(if tokens.dark { 0.56 } else { 0.34 }))
+        .transition(Transition::opacity())
+        .motion(overlay_motion)
+        .a11y_hidden();
+
+    let layer_box = col()
         .key("host-editor-overlay")
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        .child(
-            el().w_full()
-                .h_full()
-                .fill(Color::srgb(0x000000).alpha(0.48))
-                .on_press(move |s: &mut S, tx: &mut Tx| {
-                    d_scrim(s, HostExplorerAction::CloseHostEditor, tx);
-                })
-                .absolute(0.0, 0.0),
-        )
-        .child(
-            col()
-                .w_full()
-                .h_full()
-                .pt(24.0)
-                .px(16.0)
-                .items_center()
-                .child(card),
-        );
+        .pt(32.0)
+        .px(16.0)
+        .items_center()
+        .child(card);
 
-    overlays.push(container);
+    overlays.push(scrim);
+    overlays.push(layer_box);
 }
 
 fn build_group_editor_overlay_inner<S: 'static>(
     explorer: &HostExplorerState,
     tokens: &EnvironmentTokens,
+    read_mut: &Rc<impl Fn(&mut S) -> &mut HostExplorerState + 'static>,
     dispatch: &Rc<impl Fn(&mut S, HostExplorerAction, &mut Tx) + 'static>,
     overlays: &mut Vec<El>,
 ) {
     let ge = explorer.group_editor();
-    let display = if ge.name.is_empty() {
-        "Enter group name...".to_owned()
-    } else {
-        ge.name.clone()
-    };
-    let text_color = if ge.name.is_empty() {
-        tokens.status_fg
-    } else {
-        tokens.terminal_fg
-    };
+    let rm_ge = Rc::clone(read_mut);
+    let d_ge_change = Rc::clone(dispatch);
+    let d_ge_submit = Rc::clone(dispatch);
+    let d_ge_esc = Rc::clone(dispatch);
 
-    let mut card = col()
-        .key(HOST_GROUP_EDITOR_PANEL_KEY)
-        .w(420.0)
-        .px(16.0)
-        .py(14.0)
-        .gap(10.0)
-        .radius(10.0)
-        .fill(tokens.header_bg)
-        .border(1.0, tokens.accent_border.alpha(0.65))
-        .child(
-            text("New Vault Group")
-                .font(TextStyle::new(14.5, 700.0))
-                .color(tokens.terminal_fg),
-        )
-        .child(
-            el().key("host-group-editor-name-input")
-                .w_full()
-                .px(10.0)
-                .py(7.0)
-                .radius(6.0)
-                .fill(tokens.surface_bg)
-                .border(1.0, tokens.accent_border)
-                .child(
-                    text(display)
-                        .font(TextStyle::new(12.5, 500.0).mono())
-                        .color(text_color)
-                        .truncate(),
-                ),
-        );
+    let name_input = el().key("host-group-editor-name-input").w_full().child(
+        TextInput::new(&ge.name_edit)
+            .label("分组名称")
+            .placeholder("输入分组名称...")
+            .width(None)
+            .height(32.0)
+            .text_style(TextStyle::new(12.0, 400.0).lh(18.0))
+            .on_edit(move |s: &mut S| &mut rm_ge(s).group_editor_mut().name_edit)
+            .on_change(move |s: &mut S, tx: &mut Tx| {
+                d_ge_change(s, HostExplorerAction::SyncGroupEditorFromEdit, tx);
+            })
+            .on_submit(move |s: &mut S, tx: &mut Tx| {
+                d_ge_submit(s, HostExplorerAction::SaveGroupEditor, tx);
+            })
+            .on_key_preview(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+                if ev.key == Key::Escape {
+                    d_ge_esc(s, HostExplorerAction::CloseGroupEditor, tx);
+                    return true;
+                }
+                false
+            })
+            .build(&tokens.kit),
+    );
+
+    let mut body = col().w_full().px(18.0).py(14.0).gap(10.0).child(name_input);
 
     if let Some(err) = &ge.validation_error {
-        card = card.child(
+        body = body.child(
             text(err.clone())
                 .key("host-group-editor-error")
-                .font(TextStyle::new(11.5, 600.0))
-                .color(Color::srgb(0xFCA5A5)),
+                .font(TextStyle::new(11.5, 500.0))
+                .color(tokens.err_fg),
         );
     }
 
     let d_cancel = Rc::clone(dispatch);
     let d_save = Rc::clone(dispatch);
-    card = card.child(
-        row()
-            .w_full()
-            .gap(8.0)
-            .items_center()
-            .child(el().grow(1.0))
-            .child(
-                el().key("host-group-editor-cancel-btn")
-                    .role("button")
-                    .label("Cancel")
-                    .px(10.0)
-                    .py(5.0)
-                    .radius(5.0)
-                    .fill(tokens.surface_bg)
-                    .on_press(move |s: &mut S, tx: &mut Tx| {
-                        d_cancel(s, HostExplorerAction::CloseGroupEditor, tx);
-                    })
-                    .child(
-                        text("Cancel")
-                            .font(TextStyle::new(11.5, 600.0))
-                            .color(tokens.terminal_fg),
-                    ),
-            )
-            .child(
-                el().key("host-group-editor-save-btn")
-                    .role("button")
-                    .label("Create Group")
-                    .px(12.0)
-                    .py(5.0)
-                    .radius(5.0)
-                    .fill(tokens.accent_border)
-                    .on_press(move |s: &mut S, tx: &mut Tx| {
-                        d_save(s, HostExplorerAction::SaveGroupEditor, tx);
-                    })
-                    .child(
-                        text("Create")
-                            .font(TextStyle::new(11.5, 700.0))
-                            .color(Color::srgb(0xFFFFFF)),
-                    ),
+    let card = col()
+        .key(HOST_GROUP_EDITOR_PANEL_KEY)
+        .w(420.0)
+        .radius(12.0)
+        .fill(tokens.elevated_bg)
+        .border(1.0, tokens.border_strong)
+        .clip_soft(12.0)
+        .child(
+            row().w_full().px(18.0).py(12.0).items_center().child(
+                text("新建 Vault 分组")
+                    .font(TextStyle::new(13.5, 600.0))
+                    .color(tokens.terminal_fg),
             ),
-    );
+        )
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(body)
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(
+            row()
+                .w_full()
+                .px(18.0)
+                .py(10.0)
+                .gap(8.0)
+                .items_center()
+                .fill(tokens.chrome_bg)
+                .child(spacer())
+                .child(
+                    el().key("host-group-editor-cancel-btn")
+                        .role("button")
+                        .label("取消")
+                        .px(12.0)
+                        .py(6.0)
+                        .radius(6.0)
+                        .fill(tokens.hover_bg)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            d_cancel(s, HostExplorerAction::CloseGroupEditor, tx);
+                        })
+                        .child(
+                            text("取消")
+                                .font(TextStyle::new(11.5, 500.0))
+                                .color(tokens.fg_secondary),
+                        ),
+                )
+                .child(
+                    el().key("host-group-editor-save-btn")
+                        .role("button")
+                        .label("创建分组")
+                        .px(14.0)
+                        .py(6.0)
+                        .radius(6.0)
+                        .fill(tokens.btn_primary_bg)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            d_save(s, HostExplorerAction::SaveGroupEditor, tx);
+                        })
+                        .child(
+                            text("创建")
+                                .font(TextStyle::new(11.5, 600.0))
+                                .color(tokens.btn_primary_fg),
+                        ),
+                ),
+        );
 
+    let overlay_motion = tokens.kit.motion.overlay;
     let d_scrim = Rc::clone(dispatch);
-    let container = el()
+    let card = card
+        .transition(Transition::scale(0.96))
+        .motion(overlay_motion)
+        .modal_tx(true, move |s: &mut S, tx: &mut Tx| {
+            d_scrim(s, HostExplorerAction::CloseGroupEditor, tx);
+        });
+
+    let scrim = el()
+        .key("host-group-editor-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(Color::srgb(0x000000).alpha(if tokens.dark { 0.56 } else { 0.34 }))
+        .transition(Transition::opacity())
+        .motion(overlay_motion)
+        .a11y_hidden();
+
+    let layer_box = col()
         .key("host-group-editor-overlay")
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        .child(
-            el().w_full()
-                .h_full()
-                .fill(Color::srgb(0x000000).alpha(0.48))
-                .on_press(move |s: &mut S, tx: &mut Tx| {
-                    d_scrim(s, HostExplorerAction::CloseGroupEditor, tx);
-                })
-                .absolute(0.0, 0.0),
-        )
-        .child(
-            col()
-                .w_full()
-                .h_full()
-                .pt(80.0)
-                .px(16.0)
-                .items_center()
-                .child(card),
-        );
+        .pt(88.0)
+        .px(16.0)
+        .items_center()
+        .child(card);
 
-    overlays.push(container);
+    overlays.push(scrim);
+    overlays.push(layer_box);
 }

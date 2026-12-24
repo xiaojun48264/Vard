@@ -7,11 +7,14 @@
 use std::path::PathBuf;
 
 use app_kernel::{
-    AppCommand, ChallengeId, CommandBatchSource, Environment, GroupId, HostDraft, HostId, PaneId,
-    SftpEditConflict, SftpEditId, SftpEditStatus, SftpEntry, SftpEntryKind, SplitAxis, TabId,
-    VaultHost, WorkspaceHost,
+    AppCommand, ChallengeId, CommandBatchSource, DiskUsageSample, Environment, GroupId, HostDraft,
+    HostId, MetricsSample, MetricsStatus, PaneId, ProcessSample, SftpEditConflict, SftpEditId,
+    SftpEditStatus, SftpEntry, SftpEntryKind, SftpTransferDirection, SftpTransferId,
+    SftpTransferItem, SftpTransferStatus, SnippetDraft, SplitAxis, TabId, TunnelDraft, TunnelKind,
+    VaultHost, VaultLockState, VaultUnlockMode, WorkspaceHost,
 };
 use bytes::Bytes;
+use feature_host_explorer::HostExplorerAction;
 use feature_sftp_browser::SftpEditSessionUi;
 use ssh_core::{AuthChallenge, AuthChallengeKind, TransportSessionState};
 use tokio::sync::oneshot;
@@ -19,6 +22,7 @@ use vt_core::{Cell, CellStyle, CursorSnapshot, RenderSnapshot, Rgb, ViewportGrid
 
 use crate::DesktopApp;
 use crate::tick::TickInput;
+use crate::ui_overlays::{ConnectionUiStage, DeleteConfirmState, PendingDeleteTarget, ThemeMode};
 
 /// Named deterministic scene setup entry registered on `AppSpec::scenes`.
 pub type HeadlessSceneEntry = (&'static str, fn(&mut DesktopApp));
@@ -38,6 +42,22 @@ pub static HEADLESS_SCENES: &[HeadlessSceneEntry] = &[
     ("danger-guard-tmux-paste", scene_danger_guard_tmux_paste),
     ("danger-guard-broadcast", scene_danger_guard_broadcast),
     ("reconnecting-banner", scene_reconnecting_banner),
+    // Design-parity visual comparison scenes (1360x752)
+    ("design-launch", scene_design_launch),
+    ("design-main", scene_design_main),
+    ("design-split-prod", scene_design_split_prod),
+    ("design-split-prod-light", scene_design_split_prod_light),
+    ("design-drawer-sftp", scene_design_drawer_sftp),
+    ("design-drawer-tunnels", scene_design_drawer_tunnels),
+    ("design-drawer-snippets", scene_design_drawer_snippets),
+    ("design-conn-connecting", scene_design_conn_connecting),
+    ("design-conn-failed", scene_design_conn_failed),
+    ("design-palette", scene_design_palette),
+    ("design-host-editor", scene_design_host_editor),
+    ("design-vault-lock", scene_design_vault_lock),
+    ("design-metrics-popover", scene_design_metrics_popover),
+    ("design-confirm-delete", scene_design_confirm_delete),
+    ("design-settings", scene_design_settings),
 ];
 
 /// Path 1: Multi-**Tab** `TabStrip` + nested `SplitPane` (`dev` | (`prod` / `staging`)) inside
@@ -192,8 +212,10 @@ pub fn scene_cmdk_quick_connect(app: &mut DesktopApp) {
             jump_chain: spec
                 .jump
                 .map(|j| j.iter().map(|s| (*s).to_owned()).collect()),
+            auth_mode: app_kernel::HostAuthMode::Agent,
             identity_file: None,
             password: None,
+            passphrase: None,
             export_to_ssh_config: true,
             strict_danger_guard: false,
             auto_expect: false,
@@ -506,4 +528,656 @@ pub fn scene_reconnecting_banner(app: &mut DesktopApp) {
     );
     app.step_tick_for_test(0.0);
     app.step_tick_for_test(1.0 / 60.0);
+}
+
+// ---------------------------------------------------------------------------
+// Design-parity visual comparison scenes (matching `vard_design_final.html`)
+// ---------------------------------------------------------------------------
+
+fn seed_design_fleet(app: &mut DesktopApp) -> Vec<HostId> {
+    let prod_group = app
+        .host
+        .create_group("Production".to_owned(), None)
+        .expect("create Production group");
+    let stg_group = app
+        .host
+        .create_group("Staging".to_owned(), None)
+        .expect("create Staging group");
+    let dev_group = app
+        .host
+        .create_group("Development".to_owned(), None)
+        .expect("create Development group");
+
+    struct FleetHostSpec<'a> {
+        alias: &'a str,
+        label: &'a str,
+        hostname: &'a str,
+        env: Environment,
+        gid: GroupId,
+        jump: Option<&'a [&'a str]>,
+    }
+
+    let specs = [
+        FleetHostSpec {
+            alias: "prod-db-01",
+            label: "prod-db-01",
+            hostname: "10.10.1.10",
+            env: Environment::Prod,
+            gid: prod_group,
+            jump: Some(&["bastion-eu"]),
+        },
+        FleetHostSpec {
+            alias: "prod-api-eu",
+            label: "prod-api-eu",
+            hostname: "10.10.1.14",
+            env: Environment::Prod,
+            gid: prod_group,
+            jump: Some(&["bastion-eu"]),
+        },
+        FleetHostSpec {
+            alias: "prod-k8s-01",
+            label: "prod-k8s-01",
+            hostname: "10.10.2.20",
+            env: Environment::Prod,
+            gid: prod_group,
+            jump: None,
+        },
+        FleetHostSpec {
+            alias: "staging-api-01",
+            label: "staging-api-01",
+            hostname: "10.20.0.10",
+            env: Environment::Staging,
+            gid: stg_group,
+            jump: Some(&["bastion-stg"]),
+        },
+        FleetHostSpec {
+            alias: "staging-db-01",
+            label: "staging-db-01",
+            hostname: "10.20.0.18",
+            env: Environment::Staging,
+            gid: stg_group,
+            jump: None,
+        },
+        FleetHostSpec {
+            alias: "dev-app-01",
+            label: "dev-app-01",
+            hostname: "10.30.0.11",
+            env: Environment::Dev,
+            gid: dev_group,
+            jump: None,
+        },
+        FleetHostSpec {
+            alias: "dev-worker-02",
+            label: "dev-worker-02",
+            hostname: "10.30.0.12",
+            env: Environment::Dev,
+            gid: dev_group,
+            jump: None,
+        },
+    ];
+
+    let mut ids = Vec::new();
+    for spec in specs {
+        if let Ok(hid) = app.host.upsert_host(HostDraft {
+            host_id: None,
+            alias: spec.alias.to_owned(),
+            label: Some(spec.label.to_owned()),
+            hostname: spec.hostname.to_owned(),
+            port: Some(22),
+            user: Some("ops".to_owned()),
+            environment: spec.env,
+            group_id: Some(spec.gid),
+            tags: vec!["fleet".to_owned()],
+            jump_chain: spec
+                .jump
+                .map(|j| j.iter().map(|s| (*s).to_owned()).collect()),
+            auth_mode: app_kernel::HostAuthMode::PrivateKey,
+            identity_file: Some("~/.ssh/id_ed25519".to_owned()),
+            password: None,
+            passphrase: None,
+            export_to_ssh_config: true,
+            strict_danger_guard: spec.env == Environment::Prod,
+            auto_expect: false,
+            auto_tmux_session: None,
+        }) {
+            ids.push(hid);
+        }
+    }
+    ids
+}
+
+fn seed_design_metrics(app: &mut DesktopApp, host_id: HostId, pane_id: PaneId) {
+    let _ = app.app_state.metrics_bar.set_enabled(true);
+    let points: &[(u64, u16, u64)] = &[
+        (1, 142, 6_120_000),
+        (2, 168, 6_210_000),
+        (3, 195, 6_340_000),
+        (4, 240, 6_480_000),
+        (5, 212, 6_520_000),
+        (6, 178, 6_490_000),
+        (7, 184, 6_610_000),
+    ];
+    for &(seq, cpu, mem) in points {
+        app.app_state.metrics_bar.apply_sample(&MetricsSample {
+            host_id,
+            pane_id: Some(pane_id),
+            sample_seq: seq,
+            status: MetricsStatus::Active,
+            cpu_tenths: Some(cpu),
+            mem_used_kib: mem,
+            mem_total_kib: 16_777_216,
+            disks: vec![
+                DiskUsageSample {
+                    mount: "/".to_owned(),
+                    filesystem: "/dev/nvme0n1p1".to_owned(),
+                    used_kib: 42_000_000,
+                    total_kib: 100_000_000,
+                },
+                DiskUsageSample {
+                    mount: "/var/lib/pg".to_owned(),
+                    filesystem: "/dev/nvme1n1".to_owned(),
+                    used_kib: 148_000_000,
+                    total_kib: 200_000_000,
+                },
+            ],
+            processes: vec![
+                ProcessSample {
+                    pid: 1842,
+                    user: "postgres".to_owned(),
+                    cpu_tenths: 124,
+                    mem_tenths: 285,
+                    rss_kib: 4_782_080,
+                    command: "postgres: primary writer".to_owned(),
+                },
+                ProcessSample {
+                    pid: 2104,
+                    user: "ops".to_owned(),
+                    cpu_tenths: 38,
+                    mem_tenths: 64,
+                    rss_kib: 1_073_152,
+                    command: "nginx: worker process".to_owned(),
+                },
+                ProcessSample {
+                    pid: 941,
+                    user: "root".to_owned(),
+                    cpu_tenths: 12,
+                    mem_tenths: 18,
+                    rss_kib: 301_056,
+                    command: "systemd-journald".to_owned(),
+                },
+            ],
+        });
+    }
+}
+
+fn seed_design_tunnels(app: &mut DesktopApp, host_id: HostId) {
+    let drafts = [
+        TunnelDraft {
+            id: None,
+            host_id,
+            name: "Postgres Primary".to_owned(),
+            kind: TunnelKind::Local,
+            bind_addr: "127.0.0.1".to_owned(),
+            bind_port: 15432,
+            target_host: Some("127.0.0.1".to_owned()),
+            target_port: Some(5432),
+            auto_start: true,
+        },
+        TunnelDraft {
+            id: None,
+            host_id,
+            name: "Webhook Reverse".to_owned(),
+            kind: TunnelKind::Remote,
+            bind_addr: "0.0.0.0".to_owned(),
+            bind_port: 9090,
+            target_host: Some("127.0.0.1".to_owned()),
+            target_port: Some(3000),
+            auto_start: false,
+        },
+        TunnelDraft {
+            id: None,
+            host_id,
+            name: "EU Cluster SOCKS5".to_owned(),
+            kind: TunnelKind::Dynamic,
+            bind_addr: "127.0.0.1".to_owned(),
+            bind_port: 1080,
+            target_host: None,
+            target_port: None,
+            auto_start: true,
+        },
+    ];
+    for draft in drafts {
+        let _ = app.host.upsert_tunnel(draft);
+    }
+}
+
+fn seed_design_snippets(app: &mut DesktopApp) {
+    let drafts = [
+        SnippetDraft {
+            id: None,
+            name: "Nginx Reload & Verify".to_owned(),
+            body: "sudo nginx -t && sudo systemctl reload {{service=nginx}}".to_owned(),
+            tags: vec!["nginx".to_owned(), "ops".to_owned()],
+            group_id: None,
+        },
+        SnippetDraft {
+            id: None,
+            name: "Purge Stale Cache (High Risk)".to_owned(),
+            body: "rm -rf /var/cache/{{app=api}}/tmp/*".to_owned(),
+            tags: vec!["danger".to_owned(), "cache".to_owned()],
+            group_id: None,
+        },
+        SnippetDraft {
+            id: None,
+            name: "Tail Error Logs".to_owned(),
+            body: "journalctl -u {{unit=api.service}} -p err -n 50 --no-pager".to_owned(),
+            tags: vec!["logs".to_owned()],
+            group_id: None,
+        },
+    ];
+    for draft in drafts {
+        let _ = app.host.upsert_snippet(draft);
+    }
+}
+
+fn build_design_snapshot(lines: &[&str], dark: bool) -> RenderSnapshot {
+    let cols: u16 = 100;
+    let rows: u16 = 28;
+    let (default_fg, default_bg) = if dark {
+        (
+            Rgb {
+                r: 0xEE,
+                g: 0xEE,
+                b: 0xEE,
+            },
+            Rgb {
+                r: 0x0C,
+                g: 0x0C,
+                b: 0x0E,
+            },
+        )
+    } else {
+        (
+            Rgb {
+                r: 0x18,
+                g: 0x18,
+                b: 0x1B,
+            },
+            Rgb {
+                r: 0xFF,
+                g: 0xFF,
+                b: 0xFF,
+            },
+        )
+    };
+    let default_style = CellStyle {
+        fg: default_fg,
+        bg: default_bg,
+        ..CellStyle::default()
+    };
+    let mut grid_rows = Vec::with_capacity(rows as usize);
+    for row_idx in 0..rows as usize {
+        let line = lines.get(row_idx).copied().unwrap_or("");
+        let mut cells: Vec<Cell> = line
+            .chars()
+            .take(cols as usize)
+            .map(|ch| Cell {
+                text: ch.to_string(),
+                style: default_style,
+                ..Cell::default()
+            })
+            .collect();
+        while cells.len() < cols as usize {
+            cells.push(Cell {
+                style: default_style,
+                ..Cell::default()
+            });
+        }
+        grid_rows.push(ViewportRow {
+            cells,
+            wrapped: false,
+        });
+    }
+    let cursor_row = lines.len().saturating_sub(1).min((rows - 1) as usize) as u16;
+    let cursor_col = lines
+        .last()
+        .map(|l| l.chars().count().min((cols - 1) as usize) as u16)
+        .unwrap_or(0);
+    RenderSnapshot {
+        cols,
+        rows,
+        viewport_offset: 0,
+        scrollback_len: 240,
+        dirty_rows: vec![true; rows as usize],
+        grid: ViewportGrid {
+            rows: grid_rows,
+            cursor: CursorSnapshot {
+                col: cursor_col,
+                row: cursor_row,
+                visible: true,
+                ..CursorSnapshot::default()
+            },
+            default_fg,
+            default_bg,
+            cursor_color: None,
+        },
+        ..RenderSnapshot::default()
+    }
+}
+
+pub fn scene_design_launch(app: &mut DesktopApp) {
+    seed_design_fleet(app);
+    app.app_state.shell_ui.launch_mode = true;
+    app.step_tick_for_test(0.0);
+    app.step_tick_for_test(1.0 / 60.0);
+}
+
+pub fn scene_design_main(app: &mut DesktopApp) {
+    let _ids = seed_design_fleet(app);
+    app.host
+        .set_pane_host_profile_for_test(PaneId(1), "dev-app-01", Environment::Dev);
+    app.host
+        .update_pane_cwd(PaneId(1), "/srv/vard-api".to_owned());
+    let snap = build_design_snapshot(
+        &[
+            "Last login: Tue Dec 22 09:14:28 2026 from 10.30.0.1",
+            "ops@dev-app-01:/srv/vard-api$ cargo test --workspace --quiet",
+            "running 48 tests ... ok (0.42s)",
+            "ops@dev-app-01:/srv/vard-api$ tail -n 6 /var/log/vard-api.log",
+            "2026-12-22 09:15:01 INFO  mux_pool: reused transport session for dev-app-01 (rtt=11ms)",
+            "2026-12-22 09:15:02 INFO  http_srv: listening on 0.0.0.0:8080 (workers=4)",
+            "2026-12-22 09:15:04 WARN  cache_gc: 14 expired entries evicted in 1.2ms",
+            "2026-12-22 09:15:06 INFO  healthz:  200 OK (db=connected, redis=connected)",
+            "ops@dev-app-01:/srv/vard-api$ ",
+        ],
+        true,
+    );
+    app.host.inject_pane_snapshot_for_scene(PaneId(1), snap);
+    app.step_tick_for_test(0.0);
+    let hid = app.host.summary().host_id;
+    seed_design_metrics(app, hid, PaneId(1));
+    app.step_tick_for_test(1.0 / 60.0);
+}
+
+fn setup_design_split_prod(app: &mut DesktopApp, dark: bool) {
+    let ids = seed_design_fleet(app);
+    app.app_state.shell_ui.theme_mode = if dark {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
+    let mut t = 0.0;
+    app.step_tick_with_dark_for_test(t, dark);
+
+    let dev_pane = PaneId(1);
+    t += 1.0 / 60.0;
+    app.app_state
+        .push_input(TickInput::Command(AppCommand::SplitPane {
+            pane_id: dev_pane,
+            axis: SplitAxis::Horizontal,
+        }));
+    app.step_tick_with_dark_for_test(t, dark);
+    let prod_pane = app.app_state.focused_pane_id().expect("prod pane");
+
+    t += 1.0 / 60.0;
+    app.app_state
+        .push_input(TickInput::Command(AppCommand::SplitPane {
+            pane_id: prod_pane,
+            axis: SplitAxis::Vertical,
+        }));
+    app.step_tick_with_dark_for_test(t, dark);
+    let stg_pane = app.app_state.focused_pane_id().expect("staging pane");
+
+    app.host
+        .set_pane_host_profile_for_test(dev_pane, "dev-app-01", Environment::Dev);
+    app.host.update_pane_cwd(dev_pane, "/srv/app".to_owned());
+    app.host
+        .set_pane_host_profile_for_test(prod_pane, "prod-db-01", Environment::Prod);
+    app.host
+        .update_pane_cwd(prod_pane, "/var/lib/postgresql".to_owned());
+    app.host
+        .set_pane_host_profile_for_test(stg_pane, "staging-api-01", Environment::Staging);
+    app.host
+        .update_pane_cwd(stg_pane, "/opt/staging".to_owned());
+
+    app.host.inject_pane_snapshot_for_scene(
+        dev_pane,
+        build_design_snapshot(
+            &[
+                "ops@dev-app-01:/srv/app$ git status -sb",
+                "## main...origin/main",
+                " M src/router.rs",
+                "ops@dev-app-01:/srv/app$ cargo check",
+                "    Finished `dev` profile in 0.84s",
+                "ops@dev-app-01:/srv/app$ ",
+            ],
+            dark,
+        ),
+    );
+    app.host.inject_pane_snapshot_for_scene(
+        prod_pane,
+        build_design_snapshot(
+            &[
+                "ops@prod-db-01:/var/lib/postgresql$ psql -c 'SELECT state, count(*) FROM pg_stat_activity GROUP BY 1;'",
+                "        state        | count",
+                "---------------------+-------",
+                " active              |    14",
+                " idle                |    62",
+                " idle in transaction |     0",
+                "(3 rows)",
+                "ops@prod-db-01:/var/lib/postgresql$ ",
+            ],
+            dark,
+        ),
+    );
+    app.host.inject_pane_snapshot_for_scene(
+        stg_pane,
+        build_design_snapshot(
+            &[
+                "ops@staging-api-01:/opt/staging$ journalctl -u api -n 4 --no-pager",
+                "Dec 22 09:14:51 staging-api-01 api[412]: INFO deploy v2.18.0-rc3 ready",
+                "Dec 22 09:14:54 staging-api-01 api[412]: WARN slow_query 184ms SELECT * FROM orders",
+                "ops@staging-api-01:/opt/staging$ ",
+            ],
+            dark,
+        ),
+    );
+
+    t += 1.0 / 60.0;
+    app.app_state
+        .push_input(TickInput::Command(AppCommand::FocusPane(prod_pane)));
+    app.step_tick_with_dark_for_test(t, dark);
+
+    let hid = ids.first().copied().unwrap_or(HostId(1));
+    seed_design_metrics(app, hid, prod_pane);
+    app.step_tick_with_dark_for_test(t + 1.0 / 60.0, dark);
+}
+
+pub fn scene_design_split_prod(app: &mut DesktopApp) {
+    setup_design_split_prod(app, true);
+}
+
+pub fn scene_design_split_prod_light(app: &mut DesktopApp) {
+    setup_design_split_prod(app, false);
+}
+
+pub fn scene_design_drawer_sftp(app: &mut DesktopApp) {
+    scene_design_main(app);
+    app.host
+        .set_pane_host_profile_for_test(PaneId(1), "prod-db-01", Environment::Prod);
+    app.host.update_pane_cwd(PaneId(1), "/etc/nginx".to_owned());
+    app.app_state
+        .push_input(TickInput::Command(AppCommand::SftpTogglePanel));
+    app.step_tick_for_test(2.0 / 60.0);
+    app.app_state.sftp.set_entries_for_test(vec![
+        SftpEntry {
+            path: "/etc/nginx/sites-enabled".to_owned(),
+            name: "sites-enabled".to_owned(),
+            kind: SftpEntryKind::Directory,
+            size: 4096,
+            modified_epoch_secs: Some(1_700_000_000),
+            permissions: Some(0o755),
+        },
+        SftpEntry {
+            path: "/etc/nginx/nginx.conf".to_owned(),
+            name: "nginx.conf".to_owned(),
+            kind: SftpEntryKind::File,
+            size: 2840,
+            modified_epoch_secs: Some(1_700_000_120),
+            permissions: Some(0o644),
+        },
+        SftpEntry {
+            path: "/etc/nginx/ssl-prod.key".to_owned(),
+            name: "ssl-prod.key".to_owned(),
+            kind: SftpEntryKind::File,
+            size: 1704,
+            modified_epoch_secs: Some(1_700_000_060),
+            permissions: Some(0o600),
+        },
+        SftpEntry {
+            path: "/etc/nginx/.env.local".to_owned(),
+            name: ".env.local".to_owned(),
+            kind: SftpEntryKind::File,
+            size: 512,
+            modified_epoch_secs: Some(1_699_999_000),
+            permissions: Some(0o600),
+        },
+        SftpEntry {
+            path: "/etc/nginx/backup-2026.tar.gz".to_owned(),
+            name: "backup-2026.tar.gz".to_owned(),
+            kind: SftpEntryKind::File,
+            size: 4_820_120,
+            modified_epoch_secs: Some(1_699_990_000),
+            permissions: Some(0o644),
+        },
+        SftpEntry {
+            path: "/etc/nginx/README.md".to_owned(),
+            name: "README.md".to_owned(),
+            kind: SftpEntryKind::File,
+            size: 1120,
+            modified_epoch_secs: Some(1_699_980_000),
+            permissions: Some(0o644),
+        },
+    ]);
+    app.app_state
+        .sftp
+        .upsert_transfer_for_test(SftpTransferItem {
+            id: SftpTransferId(1),
+            host_id: app.host.summary().host_id,
+            direction: SftpTransferDirection::Upload,
+            local_path: PathBuf::from("nginx.conf"),
+            remote_path: "/etc/nginx/nginx.conf".to_owned(),
+            bytes_transferred: 1_920,
+            total_bytes: Some(2_840),
+            resumed_from_offset: 0,
+            status: SftpTransferStatus::Running,
+        });
+    app.step_tick_for_test(3.0 / 60.0);
+}
+
+pub fn scene_design_drawer_tunnels(app: &mut DesktopApp) {
+    scene_design_main(app);
+    let hid = app.host.summary().host_id;
+    seed_design_tunnels(app, hid);
+    app.app_state
+        .push_input(TickInput::Command(AppCommand::TunnelTogglePanel));
+    app.step_tick_for_test(2.0 / 60.0);
+    app.step_tick_for_test(3.0 / 60.0);
+}
+
+pub fn scene_design_drawer_snippets(app: &mut DesktopApp) {
+    setup_design_split_prod(app, true);
+    seed_design_snippets(app);
+    app.app_state
+        .push_input(TickInput::Command(AppCommand::ToggleSnippetsPanel));
+    app.step_tick_for_test(4.0 / 60.0);
+    app.step_tick_for_test(5.0 / 60.0);
+}
+
+pub fn scene_design_conn_connecting(app: &mut DesktopApp) {
+    seed_design_fleet(app);
+    app.host
+        .set_pane_host_profile_for_test(PaneId(1), "prod-db-01", Environment::Prod);
+    app.app_state.shell_ui.connection_stage = Some(ConnectionUiStage::Connecting {
+        jump_label: Some("bastion-eu (10.10.0.2:22)".to_owned()),
+        identity_hint: "~/.ssh/id_ed25519 (Agent)".to_owned(),
+    });
+    app.step_tick_for_test(0.0);
+    app.step_tick_for_test(1.0 / 60.0);
+}
+
+pub fn scene_design_conn_failed(app: &mut DesktopApp) {
+    seed_design_fleet(app);
+    app.host
+        .set_pane_host_profile_for_test(PaneId(1), "prod-db-01", Environment::Prod);
+    app.app_state.shell_ui.connection_stage = Some(ConnectionUiStage::Failed {
+        error_code: "AUTH_PERMISSION_DENIED".to_owned(),
+        summary: "Permission denied (publickey) on ops@prod-db-01 via bastion-eu.".to_owned(),
+        trace_lines: vec![
+            "debug1: Connecting to bastion-eu [10.10.0.2] port 22.".to_owned(),
+            "debug1: Jump channel direct-tcpip -> 10.10.1.10:22 established.".to_owned(),
+            "debug1: Host key verified against ~/.ssh/known_hosts (ED25519).".to_owned(),
+            "debug1: Offering public key: ~/.ssh/id_ed25519 SHA256:9xK2v...".to_owned(),
+            "debug1: Authentications that can continue: publickey".to_owned(),
+            "error:  No more authentication methods to try.".to_owned(),
+        ],
+    });
+    app.step_tick_for_test(0.0);
+    app.step_tick_for_test(1.0 / 60.0);
+}
+
+pub fn scene_design_palette(app: &mut DesktopApp) {
+    scene_design_main(app);
+    app.app_state
+        .push_input(TickInput::Command(AppCommand::RequestQuickConnect));
+    app.step_tick_for_test(2.0 / 60.0);
+    app.step_tick_for_test(3.0 / 60.0);
+}
+
+pub fn scene_design_host_editor(app: &mut DesktopApp) {
+    let ids = seed_design_fleet(app);
+    app.step_tick_for_test(0.0);
+    if let Some(&first_id) = ids.first() {
+        app.app_state.push_input(TickInput::HostExplorer(
+            HostExplorerAction::OpenEditHostEditor(first_id),
+        ));
+    }
+    app.step_tick_for_test(1.0 / 60.0);
+    app.step_tick_for_test(2.0 / 60.0);
+}
+
+pub fn scene_design_vault_lock(app: &mut DesktopApp) {
+    app.app_state
+        .push_input(TickInput::Command(AppCommand::LockVault));
+    app.step_tick_for_test(0.0);
+    app.app_state.vault_status.lock_state = VaultLockState::Locked {
+        mode: VaultUnlockMode::Argon2id,
+    };
+}
+
+pub fn scene_design_metrics_popover(app: &mut DesktopApp) {
+    scene_design_main(app);
+    app.app_state.shell_ui.metrics_popover_open = true;
+    app.step_tick_for_test(2.0 / 60.0);
+}
+
+pub fn scene_design_confirm_delete(app: &mut DesktopApp) {
+    setup_design_split_prod(app, true);
+    app.app_state.shell_ui.delete_confirm = Some(DeleteConfirmState {
+        badge: "删除主机".to_owned(),
+        env: Some(Environment::Prod),
+        host_name: Some("prod-db-01".to_owned()),
+        title: "确认删除主机 \"prod-db-01\"？".to_owned(),
+        desc: "将从本地加密 Vault 与托管 vard.conf 导出中移除该主机配置，~/.ssh/config 始终只读不会被修改。".to_owned(),
+        target_text: "prod-db-01 (10.10.1.10:22 · via bastion-eu)".to_owned(),
+        target: PendingDeleteTarget::Host(HostId(1)),
+    });
+    app.step_tick_for_test(3.0 / 60.0);
+}
+
+pub fn scene_design_settings(app: &mut DesktopApp) {
+    scene_design_main(app);
+    app.app_state.shell_ui.theme_mode = ThemeMode::System;
+    app.app_state.shell_ui.settings_open = true;
+    app.step_tick_for_test(2.0 / 60.0);
 }

@@ -390,6 +390,22 @@ pub struct WorkspaceLayout {
 }
 
 impl WorkspaceLayout {
+    /// Creates an empty workspace layout with zero open **Tabs** (used before the user connects
+    /// to a real remote SSH **Host**).
+    pub fn empty() -> Self {
+        Self {
+            version: WORKSPACE_LAYOUT_VERSION,
+            tabs: Vec::new(),
+            active_tab_id: TabId(0),
+            focused_pane_id: None,
+            detached_windows: Vec::new(),
+            next_tab_id: 1,
+            next_pane_id: 1,
+            next_split_id: 1,
+            next_window_id: 1,
+        }
+    }
+
     pub fn single_pane(tab_id: TabId, pane_id: PaneId, title: impl Into<String>) -> Self {
         Self {
             version: WORKSPACE_LAYOUT_VERSION,
@@ -551,6 +567,18 @@ impl WorkspaceLayout {
             new_focused_pane_id,
             visibility,
         })
+    }
+
+    /// Closes the sole remaining **Tab**, transitioning the workspace cleanly to an empty state
+    /// (`tabs.is_empty()`, `focused_pane_id == None`).
+    pub fn close_last_tab_to_empty(&mut self, tab_id: TabId) -> Option<Vec<PaneId>> {
+        if self.tabs.len() != 1 || self.tabs[0].id != tab_id {
+            return None;
+        }
+        let removed = self.tabs.remove(0);
+        self.active_tab_id = TabId(0);
+        self.focused_pane_id = None;
+        Some(removed.pane_ids())
     }
 
     /// Splits `target_pane_id` along `axis`, creating and focusing a new sibling **Pane**.

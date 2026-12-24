@@ -14,9 +14,9 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use app_kernel::{
-    AppCommand, AppEvent, GroupId, HostDraft, HostGroupSummary, HostId, HostSummary, PersistTarget,
-    RedactedString, SnippetDraft, SnippetId, SnippetSummary, TunnelDraft, TunnelId, TunnelKind,
-    TunnelSpec, VaultLockState, VaultStatusProjection, VaultUnlockMode,
+    AppCommand, AppEvent, GroupId, HostAuthMode, HostDraft, HostGroupSummary, HostId, HostSummary,
+    PersistTarget, RedactedString, SnippetDraft, SnippetId, SnippetSummary, TunnelDraft, TunnelId,
+    TunnelKind, TunnelSpec, VaultLockState, VaultStatusProjection, VaultUnlockMode,
 };
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use parking_lot::Mutex;
@@ -611,9 +611,21 @@ impl VaultRuntime {
             entry.group_id = draft.group_id;
             entry.tags = draft.tags;
             entry.jump_chain = draft.jump_chain;
+            entry.auth_mode = Some(draft.auth_mode);
             entry.identity_file = draft.identity_file;
-            if let Some(pw) = draft.password {
-                entry.password = (!pw.is_empty()).then(|| SecretString::new(pw.expose()));
+            if draft.auth_mode == HostAuthMode::Password {
+                if let Some(pw) = draft.password {
+                    entry.password = (!pw.is_empty()).then(|| SecretString::new(pw.expose()));
+                }
+            } else {
+                entry.password = None;
+            }
+            if draft.auth_mode == HostAuthMode::PrivateKey {
+                if let Some(pp) = draft.passphrase {
+                    entry.passphrase = (!pp.is_empty()).then(|| SecretString::new(pp.expose()));
+                }
+            } else {
+                entry.passphrase = None;
             }
             entry.export_to_ssh_config = draft.export_to_ssh_config;
             entry.strict_danger_guard = draft.strict_danger_guard;
@@ -648,12 +660,24 @@ impl VaultRuntime {
             group_id: draft.group_id,
             tags: draft.tags,
             jump_chain: draft.jump_chain,
+            auth_mode: Some(draft.auth_mode),
             identity_file: draft.identity_file,
-            password: draft
-                .password
-                .filter(|pw| !pw.is_empty())
-                .map(|pw| SecretString::new(pw.expose())),
-            passphrase: None,
+            password: if draft.auth_mode == HostAuthMode::Password {
+                draft
+                    .password
+                    .filter(|pw| !pw.is_empty())
+                    .map(|pw| SecretString::new(pw.expose()))
+            } else {
+                None
+            },
+            passphrase: if draft.auth_mode == HostAuthMode::PrivateKey {
+                draft
+                    .passphrase
+                    .filter(|pp| !pp.is_empty())
+                    .map(|pp| SecretString::new(pp.expose()))
+            } else {
+                None
+            },
             totp_secret: None,
             forward_agent: None,
             export_to_ssh_config: draft.export_to_ssh_config,
@@ -1639,35 +1663,52 @@ fn resolve_auth_for_host(
             Err(_) => TotpAuthMode::Interactive,
         });
 
-    if let Some(password) = vault_entry
-        .and_then(|e| e.password.as_ref())
-        .filter(|p| !p.is_empty())
-    {
-        return (
-            SshAuthMethod::Password(password.expose().to_owned()),
-            totp_mode,
-        );
-    }
+    let effective_mode = vault_entry
+        .and_then(|e| e.auth_mode)
+        .unwrap_or(merged.auth_mode);
 
-    if let Some(identity) = merged.identity_file.as_deref().filter(|s| !s.is_empty()) {
-        let passphrase = vault_entry
-            .and_then(|e| e.passphrase.as_ref())
-            .filter(|p| !p.is_empty())
-            .map(|p| p.expose().to_owned());
-        return (
-            SshAuthMethod::PrivateKeyFile {
-                path: expand_tilde(identity, home_dir),
-                passphrase,
-            },
-            totp_mode,
-        );
+    match effective_mode {
+        HostAuthMode::Password => {
+            if let Some(password) = vault_entry
+                .and_then(|e| e.password.as_ref())
+                .filter(|p| !p.is_empty())
+            {
+                (
+                    SshAuthMethod::Password(password.expose().to_owned()),
+                    totp_mode,
+                )
+            } else {
+                (SshAuthMethod::PasswordPrompt, totp_mode)
+            }
+        }
+        HostAuthMode::PasswordPrompt => (SshAuthMethod::PasswordPrompt, totp_mode),
+        HostAuthMode::PrivateKey => {
+            if let Some(identity) = merged.identity_file.as_deref().filter(|s| !s.is_empty()) {
+                let passphrase = vault_entry
+                    .and_then(|e| e.passphrase.as_ref())
+                    .filter(|p| !p.is_empty())
+                    .map(|p| p.expose().to_owned());
+                (
+                    SshAuthMethod::PrivateKeyFile {
+                        path: expand_tilde(identity, home_dir),
+                        passphrase,
+                    },
+                    totp_mode,
+                )
+            } else if let Some(totp) = totp_mode {
+                (SshAuthMethod::Totp(totp), None)
+            } else {
+                (SshAuthMethod::Agent(AgentConnector::System), None)
+            }
+        }
+        HostAuthMode::Agent => {
+            if let Some(totp) = totp_mode {
+                (SshAuthMethod::Totp(totp), None)
+            } else {
+                (SshAuthMethod::Agent(AgentConnector::System), None)
+            }
+        }
     }
-
-    if let Some(totp) = totp_mode {
-        return (SshAuthMethod::Totp(totp), None);
-    }
-
-    (SshAuthMethod::Agent(AgentConnector::System), None)
 }
 
 fn parse_inline_hop(spec: &str, default_user: &str) -> (String, String, u16) {

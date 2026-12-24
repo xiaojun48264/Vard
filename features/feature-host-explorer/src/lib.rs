@@ -12,23 +12,28 @@ mod view;
 use std::collections::HashSet;
 
 use app_kernel::{
-    AppCommand, AppEvent, Environment, GroupId, HostDraft, HostExplorerHost, HostGroupSummary,
-    HostId, HostSummary, OpenHostTarget, VaultHost,
+    AppCommand, AppEvent, Environment, GroupId, HostAuthMode, HostDraft, HostExplorerHost,
+    HostGroupSummary, HostId, HostSummary, OpenHostTarget, VaultHost,
 };
+use rune::TextEdit;
 use rune_kit::shell::PaneState;
 use vt_core::{TerminalKey, TerminalModifiers};
 
 pub use editor::{GroupEditorState, HostEditorState};
 pub use search::{compute_quick_connect_matches, fuzzy_score};
 pub use view::{
-    HOST_EDITOR_EXPORT_TOGGLE_KEY, HOST_EDITOR_GROUP_ROW_KEY, HOST_EDITOR_PANEL_KEY,
-    HOST_GROUP_EDITOR_PANEL_KEY, HOST_SIDEBAR_NEW_GROUP_BTN_KEY, HOST_SIDEBAR_NEW_HOST_BTN_KEY,
-    HOST_SIDEBAR_QUICK_CONNECT_BTN_KEY, HOST_SIDEBAR_ROOT_KEY, QUICK_CONNECT_LIST_KEY,
-    QUICK_CONNECT_OVERLAY_KEY, QUICK_CONNECT_PANEL_KEY, QUICK_CONNECT_PILL_DEV_KEY,
-    QUICK_CONNECT_PILL_JUMP_KEY, QUICK_CONNECT_PILL_PROD_KEY, QUICK_CONNECT_PILL_STAGING_KEY,
-    QUICK_CONNECT_QUERY_KEY, SIDEBAR_ROW_HEIGHT, build_host_editor_overlay, build_host_sidebar,
-    build_quick_connect_overlay, host_group_delete_btn_key, host_tree_row_key,
-    quick_connect_item_id,
+    HOST_EDITOR_AUTH_AGENT_BTN_KEY, HOST_EDITOR_AUTH_PASSWORD_BTN_KEY,
+    HOST_EDITOR_AUTH_PRIVATE_KEY_BTN_KEY, HOST_EDITOR_AUTH_PROMPT_BTN_KEY,
+    HOST_EDITOR_AUTH_ROW_KEY, HOST_EDITOR_EXPORT_TOGGLE_KEY, HOST_EDITOR_GROUP_ROW_KEY,
+    HOST_EDITOR_PANEL_KEY, HOST_GROUP_EDITOR_PANEL_KEY, HOST_SIDEBAR_FILTER_INPUT_KEY,
+    HOST_SIDEBAR_NEW_GROUP_BTN_KEY, HOST_SIDEBAR_NEW_HOST_BTN_KEY,
+    HOST_SIDEBAR_QUICK_CONNECT_BTN_KEY, HOST_SIDEBAR_ROOT_KEY, HOST_SIDEBAR_VARD_CONF_BTN_KEY,
+    HostSidebarCallbacks, HostTreeContextTarget, QUICK_CONNECT_LIST_KEY, QUICK_CONNECT_OVERLAY_KEY,
+    QUICK_CONNECT_PANEL_KEY, QUICK_CONNECT_PILL_DEV_KEY, QUICK_CONNECT_PILL_JUMP_KEY,
+    QUICK_CONNECT_PILL_PROD_KEY, QUICK_CONNECT_PILL_STAGING_KEY, QUICK_CONNECT_QUERY_KEY,
+    SIDEBAR_ROW_HEIGHT, build_host_editor_overlay, build_host_sidebar,
+    build_host_sidebar_with_callbacks, build_quick_connect_overlay, host_group_delete_btn_key,
+    host_tree_row_key, quick_connect_item_id,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -85,6 +90,8 @@ pub enum HostEditorField {
     JumpChain,
     Tags,
     IdentityFile,
+    Password,
+    Passphrase,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,6 +119,7 @@ pub enum HostExplorerAction {
     CloseHostEditor,
     FocusEditorField(HostEditorField),
     SetEditorEnvironment(Environment),
+    SetEditorAuthMode(HostAuthMode),
     SetEditorGroup(Option<GroupId>),
     ToggleEditorExportToSshConfig,
     SaveHostEditor,
@@ -127,6 +135,10 @@ pub enum HostExplorerAction {
     },
     CloseGroupEditor,
     SaveGroupEditor,
+    SyncSidebarFilter,
+    SyncQuickConnectQuery,
+    SyncEditorFromEdits,
+    SyncGroupEditorFromEdit,
 }
 
 /// Private UI state slice owned exclusively by `feature-host-explorer` (`ADR-0003`).
@@ -139,9 +151,12 @@ pub struct HostExplorerState {
     collapsed_groups: HashSet<GroupId>,
     collapsed_sections: HashSet<TreeSectionKind>,
     selected_host_id: Option<HostId>,
+    sidebar_filter_edit: TextEdit,
+    last_sidebar_filter: String,
     tree_rows: Vec<ExplorerTreeRow>,
     quick_connect_open: bool,
     quick_connect_query: String,
+    quick_connect_edit: TextEdit,
     active_pills: Vec<FilterPill>,
     quick_connect_active: usize,
     quick_connect_matches: Vec<QuickConnectMatch>,
@@ -160,16 +175,19 @@ impl Default for HostExplorerState {
 impl HostExplorerState {
     pub fn new() -> Self {
         Self {
-            sidebar_pane: PaneState::new(236.0).range(180.0, 360.0),
+            sidebar_pane: PaneState::new(232.0).range(180.0, 360.0),
             hosts: Vec::new(),
             groups: Vec::new(),
             managed_export_enabled: false,
             collapsed_groups: HashSet::new(),
             collapsed_sections: HashSet::new(),
             selected_host_id: None,
+            sidebar_filter_edit: TextEdit::default(),
+            last_sidebar_filter: String::new(),
             tree_rows: Vec::new(),
             quick_connect_open: false,
             quick_connect_query: String::new(),
+            quick_connect_edit: TextEdit::default(),
             active_pills: Vec::new(),
             quick_connect_active: 0,
             quick_connect_matches: Vec::new(),
@@ -186,10 +204,12 @@ impl HostExplorerState {
         let latest_hosts = host.host_summaries();
         let latest_groups = host.group_summaries();
         let latest_export = host.vault_status().managed_export_enabled;
+        let filter_changed = self.sidebar_filter_edit.text != self.last_sidebar_filter;
 
         let source_changed = latest_hosts != self.hosts
             || latest_groups != self.groups
-            || latest_export != self.managed_export_enabled;
+            || latest_export != self.managed_export_enabled
+            || filter_changed;
 
         if !source_changed && !self.derive_dirty {
             return false;
@@ -198,6 +218,7 @@ impl HostExplorerState {
         self.hosts = latest_hosts;
         self.groups = latest_groups;
         self.managed_export_enabled = latest_export;
+        self.last_sidebar_filter = self.sidebar_filter_edit.text.clone();
         self.derive_dirty = false;
 
         let next_tree = tree::build_tree_rows(
@@ -206,6 +227,7 @@ impl HostExplorerState {
             &self.collapsed_groups,
             &self.collapsed_sections,
             self.selected_host_id,
+            &self.last_sidebar_filter,
         );
         let group_paths = tree::build_group_paths(&self.groups);
         let next_matches = search::compute_quick_connect_matches(
@@ -239,10 +261,39 @@ impl HostExplorerState {
         self.group_editor.close();
         self.quick_connect_open = true;
         self.quick_connect_query.clear();
+        self.quick_connect_edit.replace_text("");
         self.active_pills.clear();
         self.quick_connect_active = 0;
         self.derive_dirty = true;
         true
+    }
+
+    pub fn sidebar_filter_edit(&self) -> &TextEdit {
+        &self.sidebar_filter_edit
+    }
+
+    pub fn sidebar_filter_edit_mut(&mut self) -> &mut TextEdit {
+        &mut self.sidebar_filter_edit
+    }
+
+    pub fn sidebar_filter_query(&self) -> &str {
+        &self.sidebar_filter_edit.text
+    }
+
+    pub fn quick_connect_edit(&self) -> &TextEdit {
+        &self.quick_connect_edit
+    }
+
+    pub fn quick_connect_edit_mut(&mut self) -> &mut TextEdit {
+        &mut self.quick_connect_edit
+    }
+
+    pub fn editor_mut(&mut self) -> &mut HostEditorState {
+        &mut self.editor
+    }
+
+    pub fn group_editor_mut(&mut self) -> &mut GroupEditorState {
+        &mut self.group_editor
     }
 
     pub fn close_quick_connect(&mut self) -> bool {
@@ -362,6 +413,8 @@ impl HostExplorerState {
                     return false;
                 }
                 self.quick_connect_query = query;
+                self.quick_connect_edit
+                    .replace_text(&self.quick_connect_query);
                 self.quick_connect_active = 0;
                 self.derive_dirty = true;
                 true
@@ -430,6 +483,14 @@ impl HostExplorerState {
                     return false;
                 }
                 self.editor.environment = env;
+                true
+            }
+            HostExplorerAction::SetEditorAuthMode(mode) => {
+                if !self.editor.open || self.editor.auth_mode == mode {
+                    return false;
+                }
+                self.editor.auth_mode = mode;
+                self.editor.validation_error = None;
                 true
             }
             HostExplorerAction::SetEditorGroup(group_id) => {
@@ -529,6 +590,29 @@ impl HostExplorerState {
                 true
             }
             HostExplorerAction::SaveGroupEditor => self.save_group_editor(host),
+            HostExplorerAction::SyncSidebarFilter => {
+                self.derive_dirty = true;
+                true
+            }
+            HostExplorerAction::SyncQuickConnectQuery => {
+                let next = self.quick_connect_edit.text.clone();
+                if self.quick_connect_query != next {
+                    self.quick_connect_query = next;
+                    self.quick_connect_active = 0;
+                    self.derive_dirty = true;
+                    true
+                } else {
+                    false
+                }
+            }
+            HostExplorerAction::SyncEditorFromEdits => {
+                self.editor.sync_strings_from_edits();
+                true
+            }
+            HostExplorerAction::SyncGroupEditorFromEdit => {
+                self.group_editor.sync_from_edit();
+                true
+            }
         }
     }
 
@@ -611,6 +695,8 @@ impl HostExplorerState {
                 }
             }
             if pushed {
+                self.quick_connect_edit
+                    .replace_text(&self.quick_connect_query);
                 self.quick_connect_active = 0;
                 self.derive_dirty = true;
             }
@@ -685,6 +771,8 @@ impl HostExplorerState {
             }
             TerminalKey::Backspace => {
                 if self.quick_connect_query.pop().is_some() || self.active_pills.pop().is_some() {
+                    self.quick_connect_edit
+                        .replace_text(&self.quick_connect_query);
                     self.quick_connect_active = 0;
                     self.derive_dirty = true;
                 }

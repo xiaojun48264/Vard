@@ -1,8 +1,11 @@
 //! Vard desktop application shell (Tier 4).
 //!
 //! Aggregates `AppState` and `DesktopHost`, runs the unidirectional 4-phase tick loop on every
-//! Rune frame (`Ingest -> Derive -> React -> Persist`), and renders the multi-**Tab**, arbitrarily
-//! nested `SplitPane` + `SplitView` + tear-off `TabStrip` terminal workspace.
+//! Rune frame (`Ingest -> Derive -> React -> Persist`), and renders the OpenCode Minimal flush
+//! terminal workspace with multi-**Tab** `TabStrip`, arbitrarily nested `SplitPane`, 232px Host
+//! sidebar, unified 372px right tool drawer (SFTP / Tunnels / Snippets), 26px bottom status
+//! footer, floating Metrics/Transport/Vault popovers, right-click Context Menus, and Universal
+//! Secondary Delete Confirmation.
 
 #![deny(unsafe_code)]
 
@@ -19,6 +22,7 @@ pub mod sftp_runtime;
 pub mod ssh_launch;
 pub mod tick;
 pub mod tunnel_runtime;
+pub mod ui_overlays;
 pub mod vault_runtime;
 
 pub use host::DesktopHost;
@@ -26,34 +30,45 @@ pub use plugin_launch::PluginLaunchConfig;
 pub use ssh_launch::SshLaunchConfig;
 pub use tick::AppState;
 
+use std::borrow::Cow;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use app_kernel::{
-    AppCommand, AppEvent, Environment, PaneId, SplitAxis, SplitNode, TabId, VaultHost,
-    VaultLockState, WorkspaceHost,
+    AppCommand, AppEvent, Environment, OpenHostTarget, PaneId, SftpEntryKind, SplitAxis, SplitNode,
+    TabId, TabLayout, VaultHost, VaultLockState, WorkspaceHost,
 };
+use app_kit::{EnvironmentTokens, icons};
 use feature_host_explorer::{
-    HostExplorerAction, build_host_editor_overlay, build_host_sidebar, build_quick_connect_overlay,
+    HostExplorerAction, HostSidebarCallbacks, HostTreeContextTarget, build_host_editor_overlay,
+    build_host_sidebar_with_callbacks, build_quick_connect_overlay,
 };
 use feature_port_forward::{PortForwardAction, build_port_forward_panel};
+use feature_sftp_browser::SftpContextTarget;
 use feature_snippets::SnippetsAction;
-use feature_terminal_surface::{HoverCardHandlers, HoverLinkAction};
+use feature_terminal_surface::{HoverCardHandlers, HoverLinkAction, PaneHeaderActions};
 use rune::{
-    App, AppSpec, Color, Cx, El, Icon, Ime, Key, KeyEvent, Mods, PasteHandler, Phase,
-    PointerButton, TextStyle, Tx, TxHandler, Waker, col, el, row, text,
+    App, AppSpec, Color, ColorScheme, Cx, El, Icon, Ime, Key, KeyEvent, Mods, PasteHandler, Phase,
+    PointerButton, TextStyle, Titlebar, Transition, Tx, TxHandler, Vec2, Waker, col, el, icon, row,
+    spacer, text,
 };
 use rune_kit::shell::{
     SplitView, TabItem, TabOrientation, TabReorder, TabStrip, TabTearOut, TearOutSpec,
 };
-use rune_kit::{SplitAxis as KitSplitAxis, SplitPane};
+use rune_kit::{SplitAxis as KitSplitAxis, SplitPane, TextInput};
 use ssh_core::TransportSessionState;
 use vt_core::{MouseButton, TerminalKey, TerminalModifiers};
 
 use crate::tick::{FrameCtx, TickInput, run_tick};
+use crate::ui_overlays::{
+    ContextMenuAction, ContextMenuEntry, ContextMenuState, DeleteConfirmState, PendingDeleteTarget,
+    RightDrawerTab, SettingsTab, ThemeMode,
+};
 use crate::vault_runtime::VaultBootstrapConfig;
 
 const INITIAL_PANE_ID: PaneId = PaneId(1);
-const WINDOW_SIZE: (f32, f32) = (960.0, 620.0);
+const WINDOW_SIZE: (f32, f32) = (1360.0, 752.0);
+const VARD_APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/brand/icon-256.png");
 pub const STATUS_BANNER_KEY: &str = "pane-status-banner";
 pub const AUTO_EXPECT_NOTICE_KEY: &str = "vard-auto-expect-notice";
 pub const AUTO_EXPECT_DISMISS_BTN_KEY: &str = "vard-auto-expect-dismiss-btn";
@@ -72,6 +87,14 @@ pub const VARD_CONF_INCLUDE_BANNER_KEY: &str = "vard-ssh-include-guidance";
 pub const SFTP_TOGGLE_BUTTON_KEY: &str = "vard-sftp-toggle-btn";
 pub const TUNNELS_TOGGLE_BUTTON_KEY: &str = "vard-tunnels-toggle-btn";
 pub const SNIPPETS_TOGGLE_BUTTON_KEY: &str = "vard-snippets-toggle-btn";
+pub const SIDEBAR_TOGGLE_BUTTON_KEY: &str = "vard-sidebar-toggle-btn";
+pub const CMDK_TRIGGER_BUTTON_KEY: &str = "vard-cmdk-trigger-btn";
+pub const VAULT_TRIGGER_BUTTON_KEY: &str = "vard-vault-trigger-btn";
+pub const SETTINGS_TRIGGER_BUTTON_KEY: &str = "vard-settings-trigger-btn";
+pub const BOTTOM_FOOTER_KEY: &str = "vard-bottom-footer";
+pub const TRANSPORT_FOOTER_BTN_KEY: &str = "vard-transport-footer-btn";
+pub const RIGHT_DRAWER_KEY: &str = "vard-right-drawer";
+pub const RIGHT_DRAWER_CLOSE_BTN_KEY: &str = "vard-right-drawer-close-btn";
 
 static TAB_CLOSE_ICON: Icon = Icon {
     name: "vard-tab-close",
@@ -99,6 +122,8 @@ pub struct DesktopApp {
     pub host: DesktopHost,
     last_now: f64,
     last_dark: bool,
+    last_window_size: [f32; 2],
+    last_pointer_pos: [f32; 2],
 }
 
 impl DesktopApp {
@@ -131,6 +156,8 @@ impl DesktopApp {
             host,
             last_now: 0.0,
             last_dark: true,
+            last_window_size: [WINDOW_SIZE.0, WINDOW_SIZE.1],
+            last_pointer_pos: [240.0, 160.0],
         }
     }
 
@@ -147,6 +174,27 @@ impl DesktopApp {
             host,
             last_now: 0.0,
             last_dark: true,
+            last_window_size: [WINDOW_SIZE.0, WINDOW_SIZE.1],
+            last_pointer_pos: [240.0, 160.0],
+        }
+    }
+
+    /// Creates an empty native workspace wired to the user's **Vault** without spawning any fake
+    /// `local-dev` loopback session (default native startup so users connect directly to real
+    /// servers).
+    pub fn new_workspace_with_vault(config: VaultBootstrapConfig) -> Self {
+        let host = DesktopHost::new_empty_with_vault(config);
+        let mut app_state = AppState::from_layout(&host.workspace_layout());
+        app_state.transport_state = TransportSessionState::Disconnected;
+        app_state.vault_status = host.vault_status();
+        app_state.shell_ui.launch_mode = true;
+        Self {
+            app_state,
+            host,
+            last_now: 0.0,
+            last_dark: true,
+            last_window_size: [WINDOW_SIZE.0, WINDOW_SIZE.1],
+            last_pointer_pos: [240.0, 160.0],
         }
     }
 
@@ -163,6 +211,8 @@ impl DesktopApp {
             host,
             last_now: 0.0,
             last_dark: true,
+            last_window_size: [WINDOW_SIZE.0, WINDOW_SIZE.1],
+            last_pointer_pos: [240.0, 160.0],
         }
     }
 
@@ -185,6 +235,8 @@ impl DesktopApp {
             host,
             last_now: 0.0,
             last_dark: true,
+            last_window_size: [WINDOW_SIZE.0, WINDOW_SIZE.1],
+            last_pointer_pos: [240.0, 160.0],
         }
     }
 
@@ -201,16 +253,22 @@ impl DesktopApp {
             host,
             last_now: 0.0,
             last_dark: true,
+            last_window_size: [WINDOW_SIZE.0, WINDOW_SIZE.1],
+            last_pointer_pos: [240.0, 160.0],
         }
     }
 
     fn step_tick(&mut self, now_secs: f64, dark: bool) -> bool {
         self.last_now = now_secs;
         self.last_dark = dark;
+        let effective_dark = self.app_state.shell_ui.theme_mode.resolve(dark);
         run_tick(
             &mut self.app_state,
             &mut self.host,
-            &FrameCtx { now_secs, dark },
+            &FrameCtx {
+                now_secs,
+                dark: effective_dark,
+            },
         )
     }
 
@@ -318,6 +376,302 @@ impl DesktopApp {
     pub fn step_tick_with_dark_for_test(&mut self, now_secs: f64, dark: bool) -> bool {
         self.step_tick(now_secs, dark)
     }
+
+    fn close_right_drawer(&mut self, tx: &mut Tx) {
+        self.app_state.shell_ui.right_drawer_tab = None;
+        if self.app_state.sftp.panel_open() {
+            self.dispatch_input(TickInput::Command(AppCommand::SftpTogglePanel), tx);
+        }
+        if self.app_state.port_forward.is_panel_open() {
+            self.dispatch_input(TickInput::Command(AppCommand::TunnelTogglePanel), tx);
+        }
+        if self.app_state.snippets.panel_open() {
+            self.dispatch_input(TickInput::Command(AppCommand::ToggleSnippetsPanel), tx);
+        }
+        self.app_state.sftp_inspector.set_open(false);
+        let _ = tx;
+    }
+
+    fn execute_context_menu_action(&mut self, action: ContextMenuAction, tx: &mut Tx) {
+        self.app_state.shell_ui.context_menu = None;
+        match action {
+            ContextMenuAction::DuplicateTabMux(_) => {
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::CreateTab { title: None }),
+                    tx,
+                );
+            }
+            ContextMenuAction::TearOffTab(tab_id) => {
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::TearOffTab {
+                        tab_id,
+                        drop_position_tenths: None,
+                    }),
+                    tx,
+                );
+            }
+            ContextMenuAction::CloseOtherTabs(keep_id) => {
+                let to_close: Vec<TabId> = self
+                    .app_state
+                    .workspace_layout
+                    .tabs
+                    .iter()
+                    .filter(|t| t.id != keep_id)
+                    .map(|t| t.id)
+                    .collect();
+                for tid in to_close {
+                    self.dispatch_input(TickInput::Command(AppCommand::CloseTab(tid)), tx);
+                }
+            }
+            ContextMenuAction::CloseTab(tab_id) => {
+                self.dispatch_input(TickInput::Command(AppCommand::CloseTab(tab_id)), tx);
+            }
+            ContextMenuAction::ConnectHost { host_id, in_split } => {
+                let target = if in_split {
+                    OpenHostTarget::CurrentTabSplit
+                } else {
+                    OpenHostTarget::NewTab
+                };
+                self.dispatch_input(
+                    TickInput::HostExplorer(HostExplorerAction::ActivateHost { host_id, target }),
+                    tx,
+                );
+            }
+            ContextMenuAction::EditHost(host_id) => {
+                self.dispatch_input(
+                    TickInput::HostExplorer(HostExplorerAction::OpenEditHostEditor(host_id)),
+                    tx,
+                );
+            }
+            ContextMenuAction::RequestDeleteHost {
+                host_id,
+                label,
+                endpoint,
+                env,
+            } => {
+                self.app_state.shell_ui.delete_confirm = Some(DeleteConfirmState {
+                    badge: "删除主机".to_owned(),
+                    env: Some(env),
+                    host_name: Some(label.clone()),
+                    title: format!("确认删除主机 \"{label}\"？"),
+                    desc: "从 Vault 移除该主机，不影响 ~/.ssh/config。".to_owned(),
+                    target_text: format!("{label} ({endpoint})"),
+                    target: PendingDeleteTarget::Host(host_id),
+                });
+            }
+            ContextMenuAction::AddHostInGroup(group_id) => {
+                self.dispatch_input(
+                    TickInput::HostExplorer(HostExplorerAction::OpenNewHostEditor {
+                        group_id: Some(group_id),
+                    }),
+                    tx,
+                );
+            }
+            ContextMenuAction::AddHostRoot => {
+                self.dispatch_input(
+                    TickInput::HostExplorer(HostExplorerAction::OpenNewHostEditor {
+                        group_id: None,
+                    }),
+                    tx,
+                );
+            }
+            ContextMenuAction::NewGroup => {
+                self.dispatch_input(
+                    TickInput::HostExplorer(HostExplorerAction::OpenNewGroupEditor {
+                        parent_id: None,
+                    }),
+                    tx,
+                );
+            }
+            ContextMenuAction::ToggleGroup(group_id) => {
+                self.dispatch_input(
+                    TickInput::HostExplorer(HostExplorerAction::ToggleGroup(group_id)),
+                    tx,
+                );
+            }
+            ContextMenuAction::RequestDeleteGroup { group_id, name } => {
+                self.app_state.shell_ui.delete_confirm = Some(DeleteConfirmState {
+                    badge: "删除分组".to_owned(),
+                    env: None,
+                    host_name: None,
+                    title: format!("确认删除分组 \"{name}\"？"),
+                    desc: "分组内主机将移至未分组，不会删除主机配置。".to_owned(),
+                    target_text: format!("分组：{name}"),
+                    target: PendingDeleteTarget::Group(group_id),
+                });
+            }
+            ContextMenuAction::PaneFind(pane_id) => {
+                if let Some(surface) = self.app_state.terminal_mut(pane_id) {
+                    surface.set_find_open(true);
+                }
+            }
+            ContextMenuAction::PaneToggleZoom(pane_id) => {
+                if self.app_state.shell_ui.zoomed_pane == Some(pane_id) {
+                    self.app_state.shell_ui.zoomed_pane = None;
+                } else {
+                    self.app_state.shell_ui.zoomed_pane = Some(pane_id);
+                }
+            }
+            ContextMenuAction::PaneSplit(pane_id) => {
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::SplitPane {
+                        pane_id,
+                        axis: SplitAxis::Horizontal,
+                    }),
+                    tx,
+                );
+            }
+            ContextMenuAction::PaneOpenTransportInspector => {
+                self.app_state.shell_ui.close_all_popovers();
+                self.app_state.shell_ui.transport_popover_open = true;
+            }
+            ContextMenuAction::PaneClose(pane_id) => {
+                if self.app_state.shell_ui.zoomed_pane == Some(pane_id) {
+                    self.app_state.shell_ui.zoomed_pane = None;
+                }
+                self.dispatch_input(TickInput::Command(AppCommand::ClosePane(pane_id)), tx);
+            }
+            ContextMenuAction::SftpOpenDir { host_id, path } => {
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::SftpNavigate { host_id, path }),
+                    tx,
+                );
+            }
+            ContextMenuAction::SftpNewDir => {
+                if self.app_state.sftp.open_create_dir_prompt() {
+                    tx.focus_when_shown_in(
+                        feature_sftp_browser::SFTP_NAME_PROMPT_INPUT_KEY,
+                        "input",
+                        false,
+                    );
+                }
+            }
+            ContextMenuAction::SftpToggleShowHidden => {
+                let _ = self.app_state.sftp.toggle_show_hidden();
+            }
+            ContextMenuAction::SftpSafeEdit {
+                host_id,
+                remote_path,
+            } => {
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::SftpOpenRemoteEdit {
+                        host_id,
+                        remote_path,
+                        tab_id: Some(self.app_state.active_tab_id()),
+                        pane_id: self.app_state.focused_pane_id(),
+                    }),
+                    tx,
+                );
+            }
+            ContextMenuAction::SftpDownload {
+                host_id,
+                remote_path,
+            } => {
+                let filename = remote_path.rsplit('/').next().unwrap_or("download");
+                let local_path = std::env::temp_dir().join(filename);
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::SftpDownloadFile {
+                        host_id,
+                        remote_path,
+                        local_path,
+                    }),
+                    tx,
+                );
+            }
+            ContextMenuAction::SftpRename(path) => {
+                if self.app_state.sftp.open_rename_prompt_for(&path) {
+                    tx.focus_when_shown_in(
+                        feature_sftp_browser::SFTP_NAME_PROMPT_INPUT_KEY,
+                        "input",
+                        false,
+                    );
+                }
+            }
+            ContextMenuAction::SftpRenameSelected => {
+                if self.app_state.sftp.open_rename_selected_prompt() {
+                    tx.focus_when_shown_in(
+                        feature_sftp_browser::SFTP_NAME_PROMPT_INPUT_KEY,
+                        "input",
+                        false,
+                    );
+                }
+            }
+            ContextMenuAction::RequestDeleteSftp {
+                host_id,
+                path,
+                is_dir,
+                host_label,
+                env,
+            } => {
+                let kind = if is_dir { "目录" } else { "文件" };
+                self.app_state.shell_ui.delete_confirm = Some(DeleteConfirmState {
+                    badge: if env == Environment::Prod {
+                        "远端删除 · 生产环境"
+                    } else {
+                        "远端删除"
+                    }
+                    .to_owned(),
+                    env: Some(env),
+                    host_name: Some(host_label),
+                    title: format!("确认永久删除远端{kind}？"),
+                    desc: "将直接删除远端文件，无法撤销。".to_owned(),
+                    target_text: path.clone(),
+                    target: PendingDeleteTarget::SftpEntry {
+                        host_id,
+                        path,
+                        is_dir,
+                    },
+                });
+            }
+        }
+    }
+
+    fn execute_pending_delete(&mut self, tx: &mut Tx) {
+        let Some(confirm) = self.app_state.shell_ui.delete_confirm.take() else {
+            return;
+        };
+        tx.instant();
+        match confirm.target {
+            PendingDeleteTarget::Host(host_id) => {
+                self.dispatch_input(
+                    TickInput::HostExplorer(HostExplorerAction::DeleteHost(host_id)),
+                    tx,
+                );
+            }
+            PendingDeleteTarget::Group(group_id) => {
+                self.dispatch_input(
+                    TickInput::HostExplorer(HostExplorerAction::DeleteGroup(group_id)),
+                    tx,
+                );
+            }
+            PendingDeleteTarget::SftpEntry {
+                host_id,
+                path,
+                is_dir,
+            } => {
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::SftpDelete {
+                        host_id,
+                        path,
+                        is_dir,
+                    }),
+                    tx,
+                );
+            }
+            PendingDeleteTarget::Tunnel(tunnel_id) => {
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::TunnelDelete { tunnel_id }),
+                    tx,
+                );
+            }
+            PendingDeleteTarget::Snippet(snippet_id) => {
+                self.dispatch_input(
+                    TickInput::Snippets(SnippetsAction::DeleteSnippet(snippet_id)),
+                    tx,
+                );
+            }
+        }
+    }
 }
 
 impl Default for DesktopApp {
@@ -355,6 +709,18 @@ pub fn on_key(app: &mut DesktopApp, event: &KeyEvent, tx: &mut Tx) -> bool {
     app.app_state.last_key_handled()
 }
 
+/// Window-level key capture (`App::on_key_capture`) enforcing Red Line #5 (Lossless Terminal
+/// Input): runs *before* Rune's focus traversal (`Tab` / `F6`) and control activation (`Space`
+/// pressing a focused button/region) so `Space`, `Tab`, `Ctrl+Space`, and function keys always
+/// reach the active terminal PTY or custom modal editor unless a native Rune `TextInput`/`TextArea`
+/// currently owns text focus.
+pub fn on_key_capture(app: &mut DesktopApp, event: &KeyEvent, tx: &mut Tx) -> bool {
+    if tx.text_focused() {
+        return false;
+    }
+    on_key(app, event, tx)
+}
+
 pub fn on_ime(app: &mut DesktopApp, event: &Ime, tx: &mut Tx) -> bool {
     let input = match event {
         Ime::Preedit(text, range, _clauses) => TickInput::ImePreedit {
@@ -370,14 +736,27 @@ pub fn on_ime(app: &mut DesktopApp, event: &Ime, tx: &mut Tx) -> bool {
     true
 }
 
+fn v_divider(tokens: &EnvironmentTokens, height: f32) -> El {
+    el().w(1.0).h(height).fill(tokens.border_hairline)
+}
+
+fn tab_environment_for(app: &DesktopApp, tab: &TabLayout) -> Environment {
+    for pid in tab.pane_ids() {
+        if let Some(summary) = app.host.summary_for_pane(pid) {
+            return summary.environment;
+        }
+    }
+    Environment::Dev
+}
+
 fn build_workspace_tab_bar(
     app: &DesktopApp,
     cx: &mut Cx<DesktopApp>,
-    tokens: &app_kit::EnvironmentTokens,
+    tokens: &EnvironmentTokens,
     overlays: &mut Vec<El>,
 ) -> El {
     let layout = &app.app_state.workspace_layout;
-    let can_close = layout.tabs.len() > 1;
+    let can_close = layout.tabs.len() > 1 || !app.host.allows_loopback_tabs();
     let active_id = tab_item_id(layout.active_tab_id);
 
     let tab_items: Vec<TabItem<'_, DesktopApp>> = layout
@@ -385,95 +764,200 @@ fn build_workspace_tab_bar(
         .iter()
         .map(|tab| {
             let pane_count = tab.pane_ids().len();
+            let env = tab_environment_for(app, tab);
+            let dot_color = EnvironmentTokens::badge_for(env, tokens.dark).dot;
+            let dot = el().size(6.0, 6.0).radius(3.0).fill(dot_color);
             let label = if pane_count > 1 {
                 format!("{} ({pane_count})", tab.title)
             } else {
                 tab.title.clone()
             };
-            TabItem::new(tab_item_id(tab.id), label).closable(can_close)
+            TabItem::new(tab_item_id(tab.id), label)
+                .avatar(dot)
+                .closable(can_close)
         })
         .collect();
+
+    let sidebar_open = app.app_state.host_explorer.sidebar_pane.is_open();
+    let sidebar_toggle_btn = el()
+        .key(SIDEBAR_TOGGLE_BUTTON_KEY)
+        .role("button")
+        .label("切换主机侧边栏")
+        .no_window_drag()
+        .size(26.0, 26.0)
+        .radius(5.0)
+        .items_center()
+        .justify_center()
+        .fill(if sidebar_open {
+            tokens.active_bg
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(tokens.hover_bg)
+        .on_press(|app: &mut DesktopApp, _tx: &mut Tx| {
+            let open = app.app_state.host_explorer.sidebar_pane.is_open();
+            app.app_state.host_explorer.sidebar_pane.set_open(!open);
+        })
+        .child(icon(&icons::SIDEBAR_TOGGLE, 14.0).color(if sidebar_open {
+            tokens.terminal_fg
+        } else {
+            tokens.fg_muted
+        }));
 
     let new_tab_btn = el()
         .key(NEW_TAB_BUTTON_KEY)
         .role("button")
-        .label("New Tab")
-        .px(8.0)
-        .py(4.0)
+        .label("新建连接")
+        .no_window_drag()
+        .size(24.0, 24.0)
         .radius(5.0)
-        .fill(tokens.header_bg)
-        .border(1.0, tokens.accent_border.alpha(0.35))
+        .items_center()
+        .justify_center()
+        .hover_fill(tokens.hover_bg)
         .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
-            app.dispatch_input(
-                TickInput::Command(AppCommand::CreateTab { title: None }),
-                tx,
-            );
-        })
-        .child(
-            text("+")
-                .font(TextStyle::new(12.5, 700.0).mono())
-                .color(tokens.terminal_fg),
-        );
-
-    let strip = TabStrip::new(TAB_STRIP_KEY, TabOrientation::Horizontal)
-        .tabs(tab_items)
-        .active(Some(active_id.as_str()))
-        .viewport_width(cx.layout_size("vard-tab-strip-slot").map(|z| z[0]))
-        .drag_state(&app.app_state.tab_drag, |app: &mut DesktopApp| {
-            &mut app.app_state.tab_drag
-        })
-        .tear_out(Some(TearOutSpec::default()))
-        .close_icon(&TAB_CLOSE_ICON)
-        .trailing_action(new_tab_btn)
-        .on_select(|app: &mut DesktopApp, id: &str, tx: &mut Tx| {
-            if let Some(tab_id) = parse_tab_item_id(id) {
-                app.dispatch_input(TickInput::Command(AppCommand::SwitchTab(tab_id)), tx);
-            }
-        })
-        .on_close(|app: &mut DesktopApp, id: &str, tx: &mut Tx| {
-            if let Some(tab_id) = parse_tab_item_id(id) {
-                app.dispatch_input(TickInput::Command(AppCommand::CloseTab(tab_id)), tx);
-            }
-        })
-        .on_reorder(|app: &mut DesktopApp, r: TabReorder, tx: &mut Tx| {
-            app.dispatch_input(
-                TickInput::Command(AppCommand::ReorderTab {
-                    from_index: r.from,
-                    to_index: r.to,
-                }),
-                tx,
-            );
-        })
-        .on_tear_out(|app: &mut DesktopApp, t: TabTearOut, tx: &mut Tx| {
-            if let Some(tab_id) = parse_tab_item_id(&t.id) {
-                let drop_position_tenths = t
-                    .window_point
-                    .map(|[x, y]| [(x * 10.0).round() as i32, (y * 10.0).round() as i32]);
-                tx.instant();
+            if app.host.allows_loopback_tabs() {
                 app.dispatch_input(
-                    TickInput::Command(AppCommand::TearOffTab {
-                        tab_id,
-                        drop_position_tenths,
+                    TickInput::Command(AppCommand::CreateTab { title: None }),
+                    tx,
+                );
+            } else {
+                app.app_state.shell_ui.close_all_popovers();
+                app.dispatch_input(TickInput::Command(AppCommand::RequestQuickConnect), tx);
+            }
+        })
+        .child(icon(&icons::PLUS, 13.0).color(tokens.fg_muted));
+
+    let strip = if tab_items.is_empty() {
+        row()
+            .key(TAB_STRIP_KEY)
+            .h(28.0)
+            .items_center()
+            .child(new_tab_btn)
+    } else {
+        TabStrip::new(TAB_STRIP_KEY, TabOrientation::Horizontal)
+            .tabs(tab_items)
+            .active(Some(active_id.as_str()))
+            .viewport_width(cx.layout_size("vard-tab-strip-slot").map(|z| z[0]))
+            .drag_state(&app.app_state.tab_drag, |app: &mut DesktopApp| {
+                &mut app.app_state.tab_drag
+            })
+            .tear_out(Some(TearOutSpec::default()))
+            .close_icon(&TAB_CLOSE_ICON)
+            .trailing_action(new_tab_btn)
+            .on_select(|app: &mut DesktopApp, id: &str, tx: &mut Tx| {
+                if let Some(tab_id) = parse_tab_item_id(id) {
+                    app.app_state.shell_ui.launch_mode = false;
+                    app.app_state.shell_ui.zoomed_pane = None;
+                    app.dispatch_input(TickInput::Command(AppCommand::SwitchTab(tab_id)), tx);
+                }
+            })
+            .on_close(|app: &mut DesktopApp, id: &str, tx: &mut Tx| {
+                if let Some(tab_id) = parse_tab_item_id(id) {
+                    app.dispatch_input(TickInput::Command(AppCommand::CloseTab(tab_id)), tx);
+                }
+            })
+            .on_reorder(|app: &mut DesktopApp, r: TabReorder, tx: &mut Tx| {
+                app.dispatch_input(
+                    TickInput::Command(AppCommand::ReorderTab {
+                        from_index: r.from,
+                        to_index: r.to,
                     }),
                     tx,
                 );
-            }
-        })
-        .build_layered(&tokens.kit, overlays);
+            })
+            .on_tear_out(|app: &mut DesktopApp, t: TabTearOut, tx: &mut Tx| {
+                if let Some(tab_id) = parse_tab_item_id(&t.id) {
+                    let drop_position_tenths = t
+                        .window_point
+                        .map(|[x, y]| [(x * 10.0).round() as i32, (y * 10.0).round() as i32]);
+                    tx.instant();
+                    app.dispatch_input(
+                        TickInput::Command(AppCommand::TearOffTab {
+                            tab_id,
+                            drop_position_tenths,
+                        }),
+                        tx,
+                    );
+                }
+            })
+            .build_layered(&tokens.kit, overlays)
+    };
 
     let focused_pane = app.app_state.focused_pane_id().unwrap_or(INITIAL_PANE_ID);
+
+    let cmdk_pill = row()
+        .key(CMDK_TRIGGER_BUTTON_KEY)
+        .role("button")
+        .label("快捷连接 (⌘K)")
+        .no_window_drag()
+        .h(24.0)
+        .px(8.0)
+        .gap(6.0)
+        .radius(6.0)
+        .items_center()
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .hover_fill(tokens.hover_bg)
+        .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+            app.app_state.shell_ui.close_all_popovers();
+            app.dispatch_input(TickInput::Command(AppCommand::RequestQuickConnect), tx);
+        })
+        .child(icon(&icons::SEARCH, 12.0).color(tokens.fg_muted))
+        .child(
+            text("连接或命令...")
+                .font(TextStyle::new(11.0, 400.0))
+                .color(tokens.fg_muted),
+        )
+        .child(
+            el().px(4.0)
+                .py(1.0)
+                .radius(3.0)
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_hairline)
+                .child(
+                    text("⌘K")
+                        .font(TextStyle::new(9.5, 500.0).mono())
+                        .color(tokens.fg_muted),
+                ),
+        );
 
     let split_h_btn = el()
         .key(SPLIT_H_BUTTON_KEY)
         .role("button")
-        .label("Split Horizontal")
-        .px(7.0)
-        .py(4.0)
+        .label("左右分屏")
+        .no_window_drag()
+        .size(26.0, 26.0)
         .radius(5.0)
-        .fill(tokens.header_bg)
-        .border(1.0, tokens.accent_border.alpha(0.35))
+        .items_center()
+        .justify_center()
+        .hover_fill(tokens.hover_bg)
         .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+            if !app.host.allows_loopback_tabs() {
+                if let Some(summary) = app
+                    .app_state
+                    .focused_pane_id()
+                    .and_then(|pid| app.host.summary_for_pane(pid))
+                    .or_else(|| app.host.active_summary())
+                {
+                    let host_id = summary.host_id;
+                    app.app_state.shell_ui.launch_mode = false;
+                    app.app_state.shell_ui.zoomed_pane = None;
+                    app.dispatch_input(
+                        TickInput::Command(AppCommand::OpenHostPane {
+                            host_id,
+                            target: OpenHostTarget::CurrentTabSplit,
+                        }),
+                        tx,
+                    );
+                } else {
+                    app.app_state.shell_ui.close_all_popovers();
+                    app.dispatch_input(TickInput::Command(AppCommand::RequestQuickConnect), tx);
+                }
+                return;
+            }
             let target = app.app_state.focused_pane_id().unwrap_or(focused_pane);
+            app.app_state.shell_ui.launch_mode = false;
+            app.app_state.shell_ui.zoomed_pane = None;
             app.dispatch_input(
                 TickInput::Command(AppCommand::SplitPane {
                     pane_id: target,
@@ -482,23 +966,45 @@ fn build_workspace_tab_bar(
                 tx,
             );
         })
-        .child(
-            text("Split |")
-                .font(TextStyle::new(11.0, 600.0).mono())
-                .color(tokens.terminal_fg),
-        );
+        .child(icon(&icons::SPLIT_GRID, 13.5).color(tokens.fg_secondary));
 
     let split_v_btn = el()
         .key(SPLIT_V_BUTTON_KEY)
         .role("button")
-        .label("Split Vertical")
-        .px(7.0)
-        .py(4.0)
+        .label("上下分屏")
+        .no_window_drag()
+        .size(26.0, 26.0)
         .radius(5.0)
-        .fill(tokens.header_bg)
-        .border(1.0, tokens.accent_border.alpha(0.35))
+        .items_center()
+        .justify_center()
+        .hover_fill(tokens.hover_bg)
         .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+            if !app.host.allows_loopback_tabs() {
+                if let Some(summary) = app
+                    .app_state
+                    .focused_pane_id()
+                    .and_then(|pid| app.host.summary_for_pane(pid))
+                    .or_else(|| app.host.active_summary())
+                {
+                    let host_id = summary.host_id;
+                    app.app_state.shell_ui.launch_mode = false;
+                    app.app_state.shell_ui.zoomed_pane = None;
+                    app.dispatch_input(
+                        TickInput::Command(AppCommand::OpenHostPane {
+                            host_id,
+                            target: OpenHostTarget::CurrentTabSplit,
+                        }),
+                        tx,
+                    );
+                } else {
+                    app.app_state.shell_ui.close_all_popovers();
+                    app.dispatch_input(TickInput::Command(AppCommand::RequestQuickConnect), tx);
+                }
+                return;
+            }
             let target = app.app_state.focused_pane_id().unwrap_or(focused_pane);
+            app.app_state.shell_ui.launch_mode = false;
+            app.app_state.shell_ui.zoomed_pane = None;
             app.dispatch_input(
                 TickInput::Command(AppCommand::SplitPane {
                     pane_id: target,
@@ -507,188 +1013,194 @@ fn build_workspace_tab_bar(
                 tx,
             );
         })
-        .child(
-            text("Split —")
-                .font(TextStyle::new(11.0, 600.0).mono())
-                .color(tokens.terminal_fg),
-        );
+        .child(icon(&icons::SPLIT_HORIZONTAL, 13.5).color(tokens.fg_secondary));
 
-    let sftp_open = app.app_state.sftp.panel_open();
-    let sftp_toggle_btn = el()
+    let active_drawer = app.app_state.shell_ui.right_drawer_tab;
+    let sftp_open = active_drawer == Some(RightDrawerTab::Sftp);
+    let tunnels_open = active_drawer == Some(RightDrawerTab::Tunnels);
+    let snippets_open = active_drawer == Some(RightDrawerTab::Snippets);
+    let active_tunnels = app.app_state.port_forward.active_tunnel_count();
+
+    let sftp_toggle_btn = row()
         .key(SFTP_TOGGLE_BUTTON_KEY)
         .role("button")
-        .label("Toggle SFTP Browser")
+        .label("切换 SFTP 文件浏览器")
+        .no_window_drag()
+        .h(26.0)
         .px(7.0)
-        .py(4.0)
+        .gap(5.0)
         .radius(5.0)
+        .items_center()
         .fill(if sftp_open {
-            tokens.badge_bg
+            tokens.active_bg
         } else {
-            tokens.header_bg
+            Color::TRANSPARENT
         })
-        .border(1.0, tokens.accent_border.alpha(0.45))
+        .hover_fill(tokens.hover_bg)
         .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
-            tx.instant();
             app.dispatch_input(TickInput::Command(AppCommand::SftpTogglePanel), tx);
         })
+        .child(icon(&icons::FOLDER, 13.0).color(if sftp_open {
+            tokens.terminal_fg
+        } else {
+            tokens.fg_secondary
+        }))
         .child(
             text("SFTP")
-                .font(TextStyle::new(11.0, 600.0).mono())
+                .font(TextStyle::new(11.5, if sftp_open { 500.0 } else { 400.0 }))
                 .color(if sftp_open {
-                    tokens.badge_fg
-                } else {
                     tokens.terminal_fg
+                } else {
+                    tokens.fg_secondary
                 }),
         );
 
-    let tunnels_open = app.app_state.port_forward.is_panel_open();
-    let active_tunnels = app.app_state.port_forward.active_tunnel_count();
-    let tunnels_label = if active_tunnels > 0 {
-        format!("Tunnels ({active_tunnels})")
-    } else {
-        "Tunnels".to_owned()
-    };
-    let tunnels_toggle_btn = el()
+    let mut tunnels_toggle_btn = row()
         .key(TUNNELS_TOGGLE_BUTTON_KEY)
         .role("button")
-        .label("Toggle Port Forwarding Panel")
+        .label("切换端口转发面板")
+        .no_window_drag()
+        .h(26.0)
         .px(7.0)
-        .py(4.0)
+        .gap(5.0)
         .radius(5.0)
+        .items_center()
         .fill(if tunnels_open {
-            tokens.badge_bg
+            tokens.active_bg
         } else {
-            tokens.header_bg
+            Color::TRANSPARENT
         })
-        .border(1.0, tokens.accent_border.alpha(0.45))
+        .hover_fill(tokens.hover_bg)
         .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
-            tx.instant();
             app.dispatch_input(TickInput::Command(AppCommand::TunnelTogglePanel), tx);
         })
+        .child(icon(&icons::TUNNELS, 13.0).color(if tunnels_open {
+            tokens.terminal_fg
+        } else {
+            tokens.fg_secondary
+        }))
         .child(
-            text(tunnels_label)
-                .font(TextStyle::new(11.0, 600.0).mono())
+            text("隧道")
+                .font(TextStyle::new(
+                    11.5,
+                    if tunnels_open { 500.0 } else { 400.0 },
+                ))
                 .color(if tunnels_open {
-                    tokens.badge_fg
-                } else {
                     tokens.terminal_fg
+                } else {
+                    tokens.fg_secondary
                 }),
         );
+    if active_tunnels > 0 {
+        tunnels_toggle_btn = tunnels_toggle_btn.child(
+            el().px(4.5).py(1.0).radius(4.0).fill(tokens.ok_bg).child(
+                text(active_tunnels.to_string())
+                    .font(TextStyle::new(9.5, 600.0).mono())
+                    .color(tokens.ok_fg),
+            ),
+        );
+    }
 
-    let snippets_open = app.app_state.snippets.panel_open();
-    let snippets_toggle_btn = el()
+    let snippets_toggle_btn = row()
         .key(SNIPPETS_TOGGLE_BUTTON_KEY)
         .role("button")
-        .label("Toggle Snippets")
+        .label("切换命令片段")
+        .no_window_drag()
+        .h(26.0)
         .px(7.0)
-        .py(4.0)
+        .gap(5.0)
         .radius(5.0)
+        .items_center()
         .fill(if snippets_open {
-            tokens.badge_bg
+            tokens.active_bg
         } else {
-            tokens.header_bg
+            Color::TRANSPARENT
         })
-        .border(1.0, tokens.accent_border.alpha(0.45))
+        .hover_fill(tokens.hover_bg)
         .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
-            tx.instant();
             app.dispatch_input(TickInput::Command(AppCommand::ToggleSnippetsPanel), tx);
         })
+        .child(icon(&icons::CODE, 13.0).color(if snippets_open {
+            tokens.terminal_fg
+        } else {
+            tokens.fg_secondary
+        }))
         .child(
-            text("Snippets")
-                .font(TextStyle::new(11.0, 600.0).mono())
+            text("片段")
+                .font(TextStyle::new(
+                    11.5,
+                    if snippets_open { 500.0 } else { 400.0 },
+                ))
                 .color(if snippets_open {
-                    tokens.badge_fg
-                } else {
                     tokens.terminal_fg
+                } else {
+                    tokens.fg_secondary
                 }),
         );
 
-    let export_enabled = app.app_state.vault_status.managed_export_enabled;
-    let export_toggle_btn = el()
-        .key(VARD_CONF_EXPORT_TOGGLE_KEY)
+    let vault_open = app.app_state.shell_ui.vault_popover_open;
+    let vault_btn = row()
+        .key(VAULT_TRIGGER_BUTTON_KEY)
         .role("button")
-        .label("Toggle Managed vard.conf Export")
-        .px(7.0)
-        .py(4.0)
+        .label("凭据库状态与操作")
+        .no_window_drag()
+        .h(26.0)
+        .px(6.0)
+        .gap(4.0)
         .radius(5.0)
-        .fill(if export_enabled {
-            tokens.accent_border.alpha(0.24)
+        .items_center()
+        .fill(if vault_open {
+            tokens.active_bg
         } else {
-            tokens.header_bg
+            Color::TRANSPARENT
         })
-        .border(
-            1.0,
-            if export_enabled {
-                tokens.accent_border
-            } else {
-                tokens.accent_border.alpha(0.35)
-            },
-        )
-        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
-            let next = !app.app_state.vault_status.managed_export_enabled;
-            app.dispatch_input(
-                TickInput::Command(AppCommand::SetManagedSshConfigExport { enabled: next }),
-                tx,
-            );
+        .hover_fill(tokens.hover_bg)
+        .on_press(|app: &mut DesktopApp, _tx: &mut Tx| {
+            let next = !app.app_state.shell_ui.vault_popover_open;
+            app.app_state.shell_ui.close_all_popovers();
+            app.app_state.shell_ui.vault_popover_open = next;
         })
-        .child(
-            text(if export_enabled {
-                "vard.conf: ON"
-            } else {
-                "vard.conf: OFF"
-            })
-            .font(TextStyle::new(10.5, 600.0).mono())
-            .color(if export_enabled {
-                tokens.terminal_fg
-            } else {
-                tokens.status_fg
-            }),
-        );
+        .child(icon(&icons::LOCK_OPEN, 13.5).color(if vault_open {
+            tokens.terminal_fg
+        } else {
+            tokens.fg_secondary
+        }))
+        .child(el().size(5.0, 5.0).radius(2.5).fill(tokens.ok_fg));
 
-    let vault_lock_btn = el()
-        .key(VAULT_LOCK_BUTTON_KEY)
+    let settings_btn = el()
+        .key(SETTINGS_TRIGGER_BUTTON_KEY)
         .role("button")
-        .label("Lock Vault")
-        .px(7.0)
-        .py(4.0)
+        .label("设置")
+        .no_window_drag()
+        .size(26.0, 26.0)
         .radius(5.0)
-        .fill(tokens.header_bg)
-        .border(1.0, tokens.accent_border.alpha(0.35))
-        .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
-            app.dispatch_input(TickInput::Command(AppCommand::LockVault), tx);
+        .items_center()
+        .justify_center()
+        .fill(if app.app_state.shell_ui.settings_open {
+            tokens.active_bg
+        } else {
+            Color::TRANSPARENT
         })
-        .child(
-            text("Lock")
-                .font(TextStyle::new(10.5, 600.0).mono())
-                .color(tokens.terminal_fg),
-        );
-
-    let env_status_cue = el()
-        .key(ENV_STATUS_CUE_KEY)
-        .role("status")
-        .label(format!("Focused environment: {}", tokens.status_prompt))
-        .px(7.0)
-        .py(3.5)
-        .radius(5.0)
-        .fill(tokens.badge_bg)
-        .border(1.0, tokens.focused_pane_border)
-        .child(
-            text(tokens.status_prompt)
-                .font(TextStyle::new(10.0, 700.0).mono())
-                .color(tokens.badge_fg),
-        );
+        .hover_fill(tokens.hover_bg)
+        .on_press(|app: &mut DesktopApp, _tx: &mut Tx| {
+            app.app_state.shell_ui.close_all_popovers();
+            app.app_state.shell_ui.settings_open = true;
+        })
+        .child(icon(&icons::SETTINGS, 14.0).color(tokens.fg_secondary));
 
     let mut actions = row()
-        .gap(6.0)
+        .gap(4.0)
         .items_center()
-        .child(env_status_cue)
+        .child(cmdk_pill)
         .child(split_h_btn)
         .child(split_v_btn)
+        .child(v_divider(tokens, 16.0))
         .child(sftp_toggle_btn)
         .child(tunnels_toggle_btn)
         .child(snippets_toggle_btn)
-        .child(export_toggle_btn)
-        .child(vault_lock_btn);
+        .child(v_divider(tokens, 16.0))
+        .child(vault_btn)
+        .child(settings_btn);
 
     for detached in &layout.detached_windows {
         for tab in &detached.tabs {
@@ -697,12 +1209,14 @@ fn build_workspace_tab_bar(
             let chip = el()
                 .key(format!("detached-tab-{}", tab_id.0))
                 .role("button")
-                .label(format!("Reattach {}", tab.title))
+                .label(format!("重新吸附 {}", tab.title))
+                .h(24.0)
                 .px(7.0)
-                .py(4.0)
                 .radius(5.0)
-                .fill(tokens.badge_bg)
-                .border(1.0, tokens.accent_border)
+                .items_center()
+                .justify_center()
+                .fill(tokens.active_bg)
+                .border(1.0, tokens.border_strong)
                 .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
                     tx.instant();
                     app.dispatch_input(
@@ -715,39 +1229,53 @@ fn build_workspace_tab_bar(
                 })
                 .child(
                     text(format!("↩ {}", tab.title))
-                        .font(TextStyle::new(11.0, 600.0).mono())
-                        .color(tokens.badge_fg),
+                        .font(TextStyle::new(10.5, 500.0).mono())
+                        .color(tokens.terminal_fg),
                 );
             actions = actions.child(chip);
         }
     }
 
-    row()
+    let chrome = cx.chrome_insets();
+    let mut top_row = row()
         .key(WORKSPACE_BAR_KEY)
         .w_full()
-        .h(38.0)
-        .px(4.0)
-        .gap(8.0)
+        .h(36.0)
+        .pl(8.0 + chrome.leading)
+        .pr(8.0 + chrome.trailing)
+        .gap(6.0)
         .items_center()
-        .fill(tokens.header_bg)
-        .radius(6.0)
-        .clip_soft(6.0)
+        .fill(tokens.chrome_bg)
+        .window_drag()
+        .clip_soft(0.0)
+        .child(sidebar_toggle_btn)
+        .child(v_divider(tokens, 16.0))
         .child(
             el().key("vard-tab-strip-slot")
                 .w(0.0)
                 .grow(1.0)
                 .min_w(0.0)
-                .h_full()
+                .h(28.0)
+                .items_center()
+                .window_drag()
                 .clip_soft(0.0)
                 .child(strip),
         )
-        .child(actions)
+        .child(actions);
+
+    let _ = &mut top_row;
+
+    col()
+        .w_full()
+        .child(top_row)
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
 }
 
 fn build_pane_element(
     app: &DesktopApp,
     pane_id: PaneId,
-    tokens: &app_kit::EnvironmentTokens,
+    is_split: bool,
+    tokens: &EnvironmentTokens,
 ) -> El {
     let Some(surface) = app.app_state.terminal(pane_id) else {
         return el()
@@ -755,14 +1283,183 @@ fn build_pane_element(
             .w_full()
             .h_full();
     };
-    let summary = app
+    let Some(summary) = app
         .host
         .summary_for_pane(pane_id)
-        .unwrap_or_else(|| app.host.summary());
+        .or_else(|| app.host.active_summary())
+    else {
+        return el()
+            .key(format!("missing-pane-summary-{}", pane_id.0))
+            .w_full()
+            .h_full();
+    };
+
+    let all_hosts = app.host.host_summaries();
+    let jump_label = all_hosts
+        .iter()
+        .find(|h| h.label == summary.host_label || h.alias == summary.host_label)
+        .or_else(|| all_hosts.iter().find(|h| h.host_id == summary.host_id))
+        .and_then(|h| {
+            if h.jump_chain.is_empty() {
+                None
+            } else {
+                Some(h.jump_chain.join("→"))
+            }
+        });
+
+    let is_zoomed = app.app_state.shell_ui.zoomed_pane == Some(pane_id);
+    let actions = PaneHeaderActions {
+        is_split,
+        is_zoomed,
+        jump_label,
+        rtt_label: None,
+        on_find: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
+            if let Some(s) = app.app_state.terminal_mut(pane_id) {
+                let next = !s.find_open();
+                s.set_find_open(next);
+            }
+            tx.instant();
+        })),
+        on_clear: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
+            app.dispatch_input(
+                TickInput::Command(AppCommand::SendPtyBytes {
+                    pane_id,
+                    bytes: bytes::Bytes::from_static(b"\x0c"),
+                }),
+                tx,
+            );
+        })),
+        on_split: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
+            app.dispatch_input(
+                TickInput::Command(AppCommand::SplitPane {
+                    pane_id,
+                    axis: SplitAxis::Horizontal,
+                }),
+                tx,
+            );
+        })),
+        on_zoom: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
+            if app.app_state.shell_ui.zoomed_pane == Some(pane_id) {
+                app.app_state.shell_ui.zoomed_pane = None;
+            } else {
+                app.app_state.shell_ui.zoomed_pane = Some(pane_id);
+            }
+            tx.instant();
+        })),
+        on_close: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
+            if app.app_state.shell_ui.zoomed_pane == Some(pane_id) {
+                app.app_state.shell_ui.zoomed_pane = None;
+            }
+            app.dispatch_input(TickInput::Command(AppCommand::ClosePane(pane_id)), tx);
+        })),
+        on_context_menu: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
+            let [x, y] = app.last_pointer_pos;
+            let zoomed = app.app_state.shell_ui.zoomed_pane == Some(pane_id);
+            app.app_state.shell_ui.context_menu = Some(ContextMenuState {
+                x,
+                y,
+                items: vec![
+                    ContextMenuEntry::Action {
+                        label: "在终端中查找".to_owned(),
+                        kbd: Some("Ctrl+Shift+F".to_owned()),
+                        danger: false,
+                        disabled: false,
+                        action: ContextMenuAction::PaneFind(pane_id),
+                    },
+                    ContextMenuEntry::Action {
+                        label: if zoomed {
+                            "还原分屏布局".to_owned()
+                        } else {
+                            "最大化当前窗格".to_owned()
+                        },
+                        kbd: None,
+                        danger: false,
+                        disabled: !is_split,
+                        action: ContextMenuAction::PaneToggleZoom(pane_id),
+                    },
+                    ContextMenuEntry::Action {
+                        label: "左右分屏".to_owned(),
+                        kbd: None,
+                        danger: false,
+                        disabled: false,
+                        action: ContextMenuAction::PaneSplit(pane_id),
+                    },
+                    ContextMenuEntry::Divider,
+                    ContextMenuEntry::Action {
+                        label: "传输会话诊断".to_owned(),
+                        kbd: None,
+                        danger: false,
+                        disabled: false,
+                        action: ContextMenuAction::PaneOpenTransportInspector,
+                    },
+                    ContextMenuEntry::Divider,
+                    ContextMenuEntry::Action {
+                        label: "关闭窗格".to_owned(),
+                        kbd: None,
+                        danger: true,
+                        disabled: !is_split,
+                        action: ContextMenuAction::PaneClose(pane_id),
+                    },
+                ],
+            });
+            tx.instant();
+        })),
+        on_find_toggle_case: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
+            if let Some(s) = app.app_state.terminal_mut(pane_id) {
+                s.toggle_find_case_sensitive();
+            }
+            tx.instant();
+        })),
+        on_find_toggle_regex: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
+            if let Some(s) = app.app_state.terminal_mut(pane_id) {
+                s.toggle_find_regex();
+            }
+            tx.instant();
+        })),
+        on_find_close: Some(TxHandler::new(move |app: &mut DesktopApp, _tx: &mut Tx| {
+            if let Some(s) = app.app_state.terminal_mut(pane_id) {
+                s.set_find_open(false);
+            }
+        })),
+        find_input_el: (surface.focused() && surface.find_open()).then(|| {
+            TextInput::new(surface.find_edit())
+                .label("在终端回滚记录中查找")
+                .placeholder("在终端回滚记录中查找 (WARN / ERROR / nginx)...")
+                .plain()
+                .width(None)
+                .height(24.0)
+                .text_style(TextStyle::new(11.5, 400.0).mono().lh(16.0))
+                .on_edit(move |app: &mut DesktopApp| {
+                    app.app_state
+                        .terminals
+                        .entry(pane_id)
+                        .or_insert_with(|| {
+                            feature_terminal_surface::TerminalSurfaceState::new(pane_id)
+                        })
+                        .find_edit_mut()
+                })
+                .on_change(move |app: &mut DesktopApp, _tx: &mut Tx| {
+                    if let Some(s) = app.app_state.terminal_mut(pane_id) {
+                        s.sync_find_from_edit();
+                    }
+                })
+                .on_key_preview(move |app: &mut DesktopApp, ev: &KeyEvent, _tx: &mut Tx| {
+                    if ev.key == Key::Escape {
+                        if let Some(s) = app.app_state.terminal_mut(pane_id) {
+                            s.set_find_open(false);
+                        }
+                        return true;
+                    }
+                    false
+                })
+                .build(&tokens.kit)
+        }),
+    };
 
     let viewport = surface
         .build_viewport(tokens)
         .pointer_buttons([PointerButton::Secondary, PointerButton::Middle])
+        .on_key(on_key)
         .on_layout(move |app: &mut DesktopApp, [x, y, w, h]| {
             app.app_state.push_input(TickInput::PaneViewportOrigin {
                 pane_id,
@@ -780,13 +1477,16 @@ fn build_pane_element(
                 return;
             };
             let input = match drag.phase {
-                Phase::Down => TickInput::PanePointerDown {
-                    pane_id,
-                    x_pt: drag.x,
-                    y_pt: drag.y,
-                    button,
-                    mods: translate_rune_mods(drag.press_mods()),
-                },
+                Phase::Down => {
+                    tx.focus(feature_terminal_surface::pane_viewport_key(pane_id), false);
+                    TickInput::PanePointerDown {
+                        pane_id,
+                        x_pt: drag.x,
+                        y_pt: drag.y,
+                        button,
+                        mods: translate_rune_mods(drag.press_mods()),
+                    }
+                }
                 Phase::Move => TickInput::PanePointerDrag {
                     pane_id,
                     x_pt: drag.x,
@@ -822,7 +1522,6 @@ fn build_pane_element(
             }
         })
         .on_wheel(move |app: &mut DesktopApp, ev, tx: &mut Tx| {
-            // Positive dy moves content down (scrolling up into scrollback history / WheelUp).
             let lines = if ev.dy.abs() < 1.0 {
                 0
             } else {
@@ -845,12 +1544,53 @@ fn build_pane_element(
             }
         });
 
-    surface.build_pane_frame(summary, tokens, viewport)
+    let inline_banner = if surface.focused() {
+        if let Some(stage) = app.app_state.shell_ui.connection_stage.as_ref() {
+            ui_overlays::build_connection_lifecycle_canvas(
+                &summary.host_label,
+                summary.environment,
+                stage,
+                tokens,
+                |app: &mut DesktopApp, tx: &mut Tx| {
+                    app.app_state.shell_ui.connection_stage = None;
+                    tx.instant();
+                },
+                |app: &mut DesktopApp, tx: &mut Tx| {
+                    app.app_state.shell_ui.connection_stage = None;
+                    if let Some(hid) = app.host.active_summary().map(|s| s.host_id) {
+                        app.dispatch_input(
+                            TickInput::HostExplorer(HostExplorerAction::OpenEditHostEditor(hid)),
+                            tx,
+                        );
+                    }
+                },
+                |app: &mut DesktopApp, tx: &mut Tx| {
+                    app.app_state.shell_ui.ssh_diag_open = true;
+                    tx.instant();
+                },
+                |app: &mut DesktopApp, tx: &mut Tx| {
+                    app.app_state.shell_ui.connection_stage = None;
+                    tx.instant();
+                },
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    surface.build_pane_frame_with_chrome(summary, tokens, viewport, actions, inline_banner)
 }
 
-fn build_split_tree(app: &DesktopApp, node: &SplitNode, tokens: &app_kit::EnvironmentTokens) -> El {
+fn build_split_tree(
+    app: &DesktopApp,
+    node: &SplitNode,
+    is_split: bool,
+    tokens: &EnvironmentTokens,
+) -> El {
     match node {
-        SplitNode::Leaf(pane_id) => build_pane_element(app, *pane_id, tokens),
+        SplitNode::Leaf(pane_id) => build_pane_element(app, *pane_id, is_split, tokens),
         SplitNode::Split {
             id,
             axis,
@@ -859,8 +1599,8 @@ fn build_split_tree(app: &DesktopApp, node: &SplitNode, tokens: &app_kit::Enviro
             second,
         } => {
             let split_id = *id;
-            let first_el = build_split_tree(app, first, tokens);
-            let second_el = build_split_tree(app, second, tokens);
+            let first_el = build_split_tree(app, first, true, tokens);
+            let second_el = build_split_tree(app, second, true, tokens);
             let kit_axis = match axis {
                 SplitAxis::Horizontal => KitSplitAxis::Horizontal,
                 SplitAxis::Vertical => KitSplitAxis::Vertical,
@@ -868,6 +1608,8 @@ fn build_split_tree(app: &DesktopApp, node: &SplitNode, tokens: &app_kit::Enviro
             SplitPane::new(kit_axis, *ratio, first_el, second_el)
                 .key(split_node_key(split_id))
                 .min_sizes(120.0, 90.0)
+                .divider_width(1.0)
+                .divider_color(tokens.border_hairline)
                 .on_change(move |app: &mut DesktopApp, next_ratio| {
                     let ratio_bps = (next_ratio.clamp(0.0, 1.0) * 10_000.0).round() as u16;
                     app.dispatch_input_no_tx(TickInput::Command(AppCommand::SetSplitRatio {
@@ -886,43 +1628,670 @@ fn build_split_tree(app: &DesktopApp, node: &SplitNode, tokens: &app_kit::Enviro
     }
 }
 
+fn build_unified_right_drawer(app: &DesktopApp, tokens: &EnvironmentTokens) -> El {
+    let active_tab = app
+        .app_state
+        .shell_ui
+        .right_drawer_tab
+        .unwrap_or(RightDrawerTab::Sftp);
+    let active_tunnels = app.app_state.port_forward.active_tunnel_count();
+
+    let tab_btn = |tab: RightDrawerTab,
+                   key: &'static str,
+                   label: &'static str,
+                   count: Option<usize>,
+                   cmd: AppCommand| {
+        let active = active_tab == tab;
+        let mut r = row()
+            .key(key)
+            .role("tab")
+            .label(label)
+            .h(26.0)
+            .px(8.0)
+            .gap(5.0)
+            .radius(5.0)
+            .items_center()
+            .fill(if active {
+                tokens.active_bg
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover_fill(tokens.hover_bg)
+            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                if app.app_state.shell_ui.right_drawer_tab != Some(tab) {
+                    app.dispatch_input(TickInput::Command(cmd.clone()), tx);
+                }
+            })
+            .child(
+                text(label)
+                    .font(TextStyle::new(11.5, if active { 600.0 } else { 400.0 }))
+                    .color(if active {
+                        tokens.terminal_fg
+                    } else {
+                        tokens.fg_muted
+                    }),
+            );
+        if let Some(c) = count.filter(|c| *c > 0) {
+            r = r.child(
+                el().px(4.5).py(1.0).radius(4.0).fill(tokens.ok_bg).child(
+                    text(c.to_string())
+                        .font(TextStyle::new(9.5, 600.0).mono())
+                        .color(tokens.ok_fg),
+                ),
+            );
+        }
+        r
+    };
+
+    let drawer_header = col()
+        .w_full()
+        .child(
+            row()
+                .w_full()
+                .h(36.0)
+                .px(8.0)
+                .gap(4.0)
+                .items_center()
+                .fill(tokens.chrome_bg)
+                .child(tab_btn(
+                    RightDrawerTab::Sftp,
+                    "vard-drawer-tab-sftp",
+                    "SFTP",
+                    None,
+                    AppCommand::SftpTogglePanel,
+                ))
+                .child(tab_btn(
+                    RightDrawerTab::Tunnels,
+                    "vard-drawer-tab-tunnels",
+                    "隧道",
+                    Some(active_tunnels),
+                    AppCommand::TunnelTogglePanel,
+                ))
+                .child(tab_btn(
+                    RightDrawerTab::Snippets,
+                    "vard-drawer-tab-snippets",
+                    "片段",
+                    None,
+                    AppCommand::ToggleSnippetsPanel,
+                ))
+                .child(spacer())
+                .child(
+                    el().key(RIGHT_DRAWER_CLOSE_BTN_KEY)
+                        .role("button")
+                        .label("关闭右侧工具抽屉")
+                        .size(24.0, 24.0)
+                        .radius(5.0)
+                        .items_center()
+                        .justify_center()
+                        .hover_fill(tokens.hover_bg)
+                        .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+                            app.close_right_drawer(tx);
+                        })
+                        .child(icon(&icons::CLOSE, 12.0).color(tokens.fg_muted)),
+                ),
+        )
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline));
+
+    let body = match active_tab {
+        RightDrawerTab::Sftp => {
+            let sftp_ctx_cb: feature_sftp_browser::SftpContextHandler<DesktopApp> = Rc::new(
+                |app: &mut DesktopApp,
+                 target: SftpContextTarget,
+                 [x, y]: [f32; 2],
+                 _tx: &mut Tx| {
+                    let summary = app
+                        .app_state
+                        .focused_pane_id()
+                        .and_then(|pid| app.host.summary_for_pane(pid))
+                        .or_else(|| app.host.active_summary());
+                    let Some(host_id) = app
+                        .app_state
+                        .sftp
+                        .active_host_id()
+                        .or_else(|| summary.map(|s| s.host_id))
+                    else {
+                        return;
+                    };
+                    let summary_host_label = summary
+                        .map(|s| s.host_label.clone())
+                        .unwrap_or_else(|| "远程主机".to_owned());
+                    let summary_env = summary.map(|s| s.environment).unwrap_or(Environment::Dev);
+                    let items = match target {
+                        SftpContextTarget::Entry(entry) => {
+                            let is_dir = entry.kind == SftpEntryKind::Directory;
+                            let mut v = Vec::new();
+                            if is_dir {
+                                v.push(ContextMenuEntry::Action {
+                                    label: "进入目录".to_owned(),
+                                    kbd: None,
+                                    danger: false,
+                                    disabled: false,
+                                    action: ContextMenuAction::SftpOpenDir {
+                                        host_id,
+                                        path: entry.path.clone(),
+                                    },
+                                });
+                            } else {
+                                v.push(ContextMenuEntry::Action {
+                                    label: "安全编辑（Diff 预览）".to_owned(),
+                                    kbd: None,
+                                    danger: false,
+                                    disabled: false,
+                                    action: ContextMenuAction::SftpSafeEdit {
+                                        host_id,
+                                        remote_path: entry.path.clone(),
+                                    },
+                                });
+                                v.push(ContextMenuEntry::Action {
+                                    label: "下载到本地".to_owned(),
+                                    kbd: None,
+                                    danger: false,
+                                    disabled: false,
+                                    action: ContextMenuAction::SftpDownload {
+                                        host_id,
+                                        remote_path: entry.path.clone(),
+                                    },
+                                });
+                            }
+                            v.push(ContextMenuEntry::Action {
+                                label: "重命名".to_owned(),
+                                kbd: None,
+                                danger: false,
+                                disabled: false,
+                                action: ContextMenuAction::SftpRename(entry.path.clone()),
+                            });
+                            v.push(ContextMenuEntry::Divider);
+                            v.push(ContextMenuEntry::Action {
+                                label: "删除...".to_owned(),
+                                kbd: None,
+                                danger: true,
+                                disabled: false,
+                                action: ContextMenuAction::RequestDeleteSftp {
+                                    host_id,
+                                    path: entry.path,
+                                    is_dir,
+                                    host_label: summary_host_label.clone(),
+                                    env: summary_env,
+                                },
+                            });
+                            v
+                        }
+                        SftpContextTarget::EmptyViewport { .. } => {
+                            let show_hidden = app.app_state.sftp.show_hidden();
+                            vec![
+                                ContextMenuEntry::Action {
+                                    label: "新建目录...".to_owned(),
+                                    kbd: None,
+                                    danger: false,
+                                    disabled: false,
+                                    action: ContextMenuAction::SftpNewDir,
+                                },
+                                ContextMenuEntry::Action {
+                                    label: if show_hidden {
+                                        "隐藏以 . 开头的文件".to_owned()
+                                    } else {
+                                        "显示隐藏文件 / 文件夹".to_owned()
+                                    },
+                                    kbd: None,
+                                    danger: false,
+                                    disabled: false,
+                                    action: ContextMenuAction::SftpToggleShowHidden,
+                                },
+                            ]
+                        }
+                    };
+                    app.app_state.shell_ui.context_menu = Some(ContextMenuState { x, y, items });
+                },
+            );
+
+            feature_sftp_browser::build_sftp_panel_with_context(
+                app,
+                tokens,
+                |app: &DesktopApp| &app.app_state.sftp,
+                |app: &mut DesktopApp| &mut app.app_state.sftp,
+                |app: &mut DesktopApp, cmd: AppCommand, tx: &mut Tx| {
+                    app.dispatch_input(TickInput::Command(cmd), tx);
+                },
+                Some(sftp_ctx_cb),
+            )
+        }
+        RightDrawerTab::Tunnels => build_port_forward_panel(
+            &app.app_state.port_forward,
+            tokens,
+            |app: &mut DesktopApp| &mut app.app_state.port_forward,
+            |app: &mut DesktopApp, action: PortForwardAction, tx: &mut Tx| {
+                app.dispatch_input(TickInput::PortForward(action), tx);
+            },
+        ),
+        RightDrawerTab::Snippets => feature_snippets::build_snippets_panel(
+            app,
+            tokens,
+            |a: &DesktopApp| &a.app_state.snippets,
+            |a: &mut DesktopApp| &mut a.app_state.snippets,
+            |a: &mut DesktopApp, action: SnippetsAction, tx: &mut Tx| {
+                a.dispatch_input(TickInput::Snippets(action), tx);
+            },
+        ),
+    };
+
+    col()
+        .key(RIGHT_DRAWER_KEY)
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .fill(tokens.chrome_bg)
+        .child(drawer_header)
+        .child(el().w_full().grow(1.0).min_h(0.0).child(body))
+}
+
+fn build_bottom_status_footer(app: &DesktopApp, tokens: &EnvironmentTokens) -> El {
+    let summary = app
+        .app_state
+        .focused_pane_id()
+        .and_then(|pid| app.host.summary_for_pane(pid))
+        .or_else(|| app.host.active_summary());
+
+    let active_panes = app
+        .app_state
+        .workspace_layout
+        .active_tab()
+        .map_or(0, |t| t.pane_ids().len());
+    let active_tunnels = app.app_state.port_forward.active_tunnel_count();
+
+    let (env_status_cue, transport_label, cwd_label, strict_guard, guard_env) =
+        if let Some(summary) = summary {
+            let env_badge = EnvironmentTokens::badge_for(summary.environment, tokens.dark);
+            let cue = row()
+                .key(ENV_STATUS_CUE_KEY)
+                .role("status")
+                .label(format!("Focused environment: {}", tokens.status_prompt))
+                .gap(6.0)
+                .items_center()
+                .child(el().size(6.0, 6.0).radius(3.0).fill(env_badge.dot))
+                .child(
+                    text(summary.host_label.clone())
+                        .font(TextStyle::new(10.5, 600.0).mono())
+                        .color(tokens.terminal_fg),
+                )
+                .child(
+                    el().px(4.5).py(1.0).radius(3.0).fill(env_badge.bg).child(
+                        text(env_badge.label)
+                            .font(TextStyle::new(9.0, 600.0).mono())
+                            .color(env_badge.fg),
+                    ),
+                );
+            let mux_ch = active_panes.max(1) + active_tunnels + 1;
+            let strict = app.app_state.is_host_strict_danger_guard(summary.host_id)
+                || summary.environment == Environment::Prod;
+            (
+                cue,
+                format!("{mux_ch} 通道"),
+                summary.cwd.as_deref().unwrap_or("~").to_owned(),
+                strict,
+                summary.environment,
+            )
+        } else {
+            let cue = row()
+                .key(ENV_STATUS_CUE_KEY)
+                .role("status")
+                .label("未连接")
+                .gap(6.0)
+                .items_center()
+                .child(el().size(6.0, 6.0).radius(3.0).fill(tokens.fg_muted))
+                .child(
+                    text("未连接")
+                        .font(TextStyle::new(10.5, 500.0))
+                        .color(tokens.fg_secondary),
+                );
+            (
+                cue,
+                "空闲".to_owned(),
+                String::new(),
+                false,
+                Environment::Dev,
+            )
+        };
+
+    let transport_open = app.app_state.shell_ui.transport_popover_open;
+    let transport_btn = row()
+        .key(TRANSPORT_FOOTER_BTN_KEY)
+        .role("button")
+        .label("切换传输会话诊断")
+        .px(6.0)
+        .py(2.0)
+        .gap(5.0)
+        .radius(4.0)
+        .items_center()
+        .fill(if transport_open {
+            tokens.active_bg
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(tokens.hover_bg)
+        .on_press(|app: &mut DesktopApp, _tx: &mut Tx| {
+            let next = !app.app_state.shell_ui.transport_popover_open;
+            app.app_state.shell_ui.close_all_popovers();
+            app.app_state.shell_ui.transport_popover_open = next;
+        })
+        .child(
+            text(transport_label)
+                .font(TextStyle::new(10.5, 400.0).mono())
+                .color(if transport_open {
+                    tokens.terminal_fg
+                } else {
+                    tokens.fg_secondary
+                }),
+        );
+
+    let cwd_text = text(cwd_label)
+        .font(TextStyle::new(10.5, 400.0).mono())
+        .color(tokens.fg_muted)
+        .truncate()
+        .shrink();
+
+    let metrics_summary = feature_metrics_bar::build_metrics_footer_summary(
+        &app.app_state.metrics_bar,
+        tokens,
+        TxHandler::new(|app: &mut DesktopApp, _tx: &mut Tx| {
+            let next = !app.app_state.shell_ui.metrics_popover_open;
+            app.app_state.shell_ui.close_all_popovers();
+            app.app_state.shell_ui.metrics_popover_open = next;
+        }),
+    );
+
+    let guard_color = if guard_env == Environment::Prod {
+        tokens.err_fg
+    } else {
+        tokens.fg_secondary
+    };
+    let guard_cue = row()
+        .gap(4.0)
+        .items_center()
+        .child(icon(&icons::SHIELD, 11.5).color(guard_color))
+        .child(
+            text(if strict_guard {
+                "严格防护"
+            } else {
+                "防护就绪"
+            })
+            .font(TextStyle::new(10.5, 500.0).mono())
+            .color(guard_color),
+        );
+
+    col()
+        .w_full()
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(
+            row()
+                .key(BOTTOM_FOOTER_KEY)
+                .w_full()
+                .h(26.0)
+                .px(12.0)
+                .gap(8.0)
+                .items_center()
+                .fill(tokens.chrome_bg)
+                .clip_soft(0.0)
+                .child(env_status_cue)
+                .child(v_divider(tokens, 12.0))
+                .child(transport_btn)
+                .child(v_divider(tokens, 12.0))
+                .child(cwd_text)
+                .child(spacer())
+                .child(metrics_summary)
+                .child(v_divider(tokens, 12.0))
+                .child(guard_cue),
+        )
+}
+
 pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
-    let tokens = &app.app_state.active_tokens;
+    let system_dark = cx.system_dark();
+    let effective_dark = app.app_state.shell_ui.theme_mode.resolve(system_dark);
+    let tokens_cow: Cow<'_, EnvironmentTokens> =
+        if app.app_state.active_tokens.dark == effective_dark {
+            Cow::Borrowed(&app.app_state.active_tokens)
+        } else {
+            Cow::Owned(EnvironmentTokens::for_environment(
+                app.app_state.active_tokens.environment,
+                effective_dark,
+            ))
+        };
+    let tokens = tokens_cow.as_ref();
+    cx.caption_color(tokens.fg_secondary);
 
     let paste_handler = PasteHandler::new(|app: &mut DesktopApp, text: &str, tx: &mut Tx| {
         app.dispatch_input(TickInput::Paste(text.to_owned()), tx);
     });
 
     if !app.app_state.vault_status.lock_state.is_unlocked() {
-        return build_vault_lock_screen(app).on_paste_handler(paste_handler);
+        return build_vault_lock_screen(app, cx, tokens).on_paste_handler(paste_handler);
     }
 
     let mut overlays = Vec::new();
     let tab_bar = build_workspace_tab_bar(app, cx, tokens, &mut overlays);
 
-    let active_content = match app.app_state.workspace_layout.active_tab() {
-        Some(tab) => build_split_tree(app, &tab.root, tokens),
-        None => el().key("empty-workspace").w_full().h_full(),
+    let focused_summary = app
+        .app_state
+        .focused_pane_id()
+        .and_then(|pid| app.host.summary_for_pane(pid))
+        .or_else(|| app.host.active_summary());
+
+    let active_content =
+        if app.app_state.shell_ui.launch_mode || app.app_state.workspace_layout.tabs.is_empty() {
+            let hosts = app.host.host_summaries();
+            ui_overlays::build_launch_canvas(
+                &hosts,
+                &app.app_state.shell_ui.launch_input_edit,
+                tokens,
+                |app: &mut DesktopApp, host_id, tx: &mut Tx| {
+                    app.app_state.shell_ui.launch_mode = false;
+                    app.dispatch_input(
+                        TickInput::HostExplorer(HostExplorerAction::ActivateHost {
+                            host_id,
+                            target: OpenHostTarget::NewTab,
+                        }),
+                        tx,
+                    );
+                },
+                |app: &mut DesktopApp, tx: &mut Tx| {
+                    app.dispatch_input(
+                        TickInput::HostExplorer(HostExplorerAction::OpenNewHostEditor {
+                            group_id: None,
+                        }),
+                        tx,
+                    );
+                },
+                |app: &mut DesktopApp, tx: &mut Tx| {
+                    app.dispatch_input(TickInput::Command(AppCommand::RequestQuickConnect), tx);
+                },
+            )
+        } else if let Some(stage) = app
+            .app_state
+            .shell_ui
+            .connection_stage
+            .as_ref()
+            .filter(|s| {
+                matches!(
+                    s,
+                    ui_overlays::ConnectionUiStage::Connecting { .. }
+                        | ui_overlays::ConnectionUiStage::Failed { .. }
+                )
+            })
+        {
+            let stage_host_label = focused_summary
+                .map(|s| s.host_label.as_str())
+                .unwrap_or("SSH 主机");
+            let stage_env = focused_summary
+                .map(|s| s.environment)
+                .unwrap_or(Environment::Dev);
+            ui_overlays::build_connection_lifecycle_canvas(
+                stage_host_label,
+                stage_env,
+                stage,
+                tokens,
+                |app: &mut DesktopApp, tx: &mut Tx| {
+                    app.app_state.shell_ui.connection_stage = None;
+                    tx.instant();
+                },
+                |app: &mut DesktopApp, tx: &mut Tx| {
+                    app.app_state.shell_ui.connection_stage = None;
+                    if let Some(hid) = app.host.active_summary().map(|s| s.host_id) {
+                        app.dispatch_input(
+                            TickInput::HostExplorer(HostExplorerAction::OpenEditHostEditor(hid)),
+                            tx,
+                        );
+                    }
+                },
+                |app: &mut DesktopApp, _tx: &mut Tx| {
+                    app.app_state.shell_ui.ssh_diag_open = true;
+                },
+                |app: &mut DesktopApp, tx: &mut Tx| {
+                    app.app_state.shell_ui.connection_stage = None;
+                    tx.instant();
+                },
+            )
+            .unwrap_or_else(|| el().w_full().h_full())
+        } else {
+            match app.app_state.workspace_layout.active_tab() {
+                Some(tab) => {
+                    let pane_ids = tab.pane_ids();
+                    let is_split = pane_ids.len() > 1;
+                    if let Some(zoomed_id) = app
+                        .app_state
+                        .shell_ui
+                        .zoomed_pane
+                        .filter(|pid| pane_ids.contains(pid))
+                    {
+                        build_pane_element(app, zoomed_id, is_split, tokens)
+                    } else {
+                        build_split_tree(app, &tab.root, is_split, tokens)
+                    }
+                }
+                None => el().key("empty-workspace").w_full().h_full(),
+            }
+        };
+
+    let sidebar_callbacks = HostSidebarCallbacks {
+        on_context_menu: Some(Rc::new(
+            |app: &mut DesktopApp,
+             target: HostTreeContextTarget,
+             [x, y]: [f32; 2],
+             _tx: &mut Tx| {
+                let items = match target {
+                    HostTreeContextTarget::Host(host) => vec![
+                        ContextMenuEntry::Action {
+                            label: "在新标签页连接".to_owned(),
+                            kbd: None,
+                            danger: false,
+                            disabled: false,
+                            action: ContextMenuAction::ConnectHost {
+                                host_id: host.host_id,
+                                in_split: false,
+                            },
+                        },
+                        ContextMenuEntry::Action {
+                            label: "在分屏窗格打开".to_owned(),
+                            kbd: None,
+                            danger: false,
+                            disabled: false,
+                            action: ContextMenuAction::ConnectHost {
+                                host_id: host.host_id,
+                                in_split: true,
+                            },
+                        },
+                        ContextMenuEntry::Divider,
+                        ContextMenuEntry::Action {
+                            label: "编辑主机配置...".to_owned(),
+                            kbd: None,
+                            danger: false,
+                            disabled: false,
+                            action: ContextMenuAction::EditHost(host.host_id),
+                        },
+                        ContextMenuEntry::Divider,
+                        ContextMenuEntry::Action {
+                            label: "删除主机...".to_owned(),
+                            kbd: None,
+                            danger: true,
+                            disabled: false,
+                            action: ContextMenuAction::RequestDeleteHost {
+                                host_id: host.host_id,
+                                label: host.label,
+                                endpoint: format!("{}:{}", host.hostname, host.port),
+                                env: host.environment,
+                            },
+                        },
+                    ],
+                    HostTreeContextTarget::Group {
+                        group_id,
+                        name,
+                        collapsed,
+                        ..
+                    } => vec![
+                        ContextMenuEntry::Action {
+                            label: if collapsed {
+                                "展开分组".to_owned()
+                            } else {
+                                "折叠分组".to_owned()
+                            },
+                            kbd: None,
+                            danger: false,
+                            disabled: false,
+                            action: ContextMenuAction::ToggleGroup(group_id),
+                        },
+                        ContextMenuEntry::Action {
+                            label: "在此分组下添加主机...".to_owned(),
+                            kbd: None,
+                            danger: false,
+                            disabled: false,
+                            action: ContextMenuAction::AddHostInGroup(group_id),
+                        },
+                        ContextMenuEntry::Divider,
+                        ContextMenuEntry::Action {
+                            label: "删除分组...".to_owned(),
+                            kbd: None,
+                            danger: true,
+                            disabled: false,
+                            action: ContextMenuAction::RequestDeleteGroup { group_id, name },
+                        },
+                    ],
+                    HostTreeContextTarget::EmptyArea => vec![
+                        ContextMenuEntry::Action {
+                            label: "添加 SSH 连接...".to_owned(),
+                            kbd: None,
+                            danger: false,
+                            disabled: false,
+                            action: ContextMenuAction::AddHostRoot,
+                        },
+                        ContextMenuEntry::Action {
+                            label: "新建主机分组...".to_owned(),
+                            kbd: None,
+                            danger: false,
+                            disabled: false,
+                            action: ContextMenuAction::NewGroup,
+                        },
+                    ],
+                };
+                app.app_state.shell_ui.context_menu = Some(ContextMenuState { x, y, items });
+            },
+        )),
+        on_open_vard_conf_diag: Some(TxHandler::new(|app: &mut DesktopApp, _tx: &mut Tx| {
+            app.app_state.shell_ui.close_all_popovers();
+            app.app_state.shell_ui.ssh_diag_open = true;
+        })),
     };
 
-    let sidebar_el = build_host_sidebar(
+    let sidebar_el = build_host_sidebar_with_callbacks(
         &app.app_state.host_explorer,
         tokens,
         |app: &DesktopApp| &app.app_state.host_explorer,
+        |app: &mut DesktopApp| &mut app.app_state.host_explorer,
         |app: &mut DesktopApp, action: HostExplorerAction, tx: &mut Tx| {
             app.dispatch_input(TickInput::HostExplorer(action), tx);
         },
+        sidebar_callbacks,
     );
 
-    let sftp_panel = feature_sftp_browser::build_sftp_panel(
-        app,
-        tokens,
-        |app: &DesktopApp| &app.app_state.sftp,
-        |app: &mut DesktopApp| &mut app.app_state.sftp,
-        |app: &mut DesktopApp, cmd: AppCommand, tx: &mut Tx| {
-            app.dispatch_input(TickInput::Command(cmd), tx);
-        },
-    );
+    let unified_drawer = build_unified_right_drawer(app, tokens);
 
     let shell_main = SplitView::new(active_content)
         .sidebar(
@@ -933,36 +2302,45 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         .inspector(
             &app.app_state.sftp_inspector,
             |app: &mut DesktopApp| &mut app.app_state.sftp_inspector,
-            sftp_panel,
+            unified_drawer,
         )
         .hide_sidebar_toggle()
         .titlebar(false)
         .flat_main(true)
         .no_background()
-        .reduced_motion(true)
         .build(&tokens.kit);
 
     let mut base = col()
         .key("vard-root")
         .w_full()
         .h_full()
-        .px(8.0)
-        .py(8.0)
-        .gap(6.0)
-        .fill(tokens.surface_bg);
+        .fill(tokens.surface_bg)
+        .on_layout(|app: &mut DesktopApp, [_x, _y, w, h]| {
+            app.last_window_size = [w, h];
+        })
+        .on_pointer_move_local(|app: &mut DesktopApp, ev, _tx: &mut Tx| {
+            app.last_pointer_pos = [ev.x, ev.y];
+        });
 
+    // Top-edge 2.0px / 2.5px environment isolation stripe (y = 0) for Staging / Prod.
+    if let Some(stripe) = build_environment_warning_stripe(tokens) {
+        base = base.child(stripe);
+    }
+
+    // 36px flush workspace top bar.
+    base = base.child(tab_bar);
+
+    // 25px flush caution strip immediately below top bar for Staging / Prod.
     if let Some(env_warning_bar) = build_environment_warning_bar(app, tokens) {
         base = base.child(env_warning_bar);
     }
-
-    base = base.child(tab_bar);
 
     let focused_host_id = app
         .app_state
         .focused_pane_id()
         .and_then(|pid| app.host.summary_for_pane(pid))
         .map(|s| s.host_id)
-        .or_else(|| Some(app.host.summary().host_id));
+        .or_else(|| app.host.active_summary().map(|s| s.host_id));
     if let Some(banner) = build_status_banner(&app.app_state, focused_host_id, tokens) {
         base = base.child(banner);
     }
@@ -973,70 +2351,105 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         base = base.child(include_banner);
     }
 
-    let metrics_panel = feature_metrics_bar::build_metrics_panel(
-        app,
-        |a: &DesktopApp| &a.app_state.metrics_bar,
-        |a: &mut DesktopApp| &mut a.app_state.metrics_bar,
-        tokens,
-        TxHandler::new(|app: &mut DesktopApp, tx: &mut Tx| {
-            let next = !app.app_state.metrics_bar.is_enabled();
-            tx.instant();
-            app.dispatch_input(TickInput::Command(AppCommand::SetMetricsEnabled(next)), tx);
-        }),
-    );
+    let workspace_body = el()
+        .key("vard-workspace-body")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(shell_main);
 
-    let workspace_body = if app.app_state.snippets.panel_open() {
-        let snippets_panel = feature_snippets::build_snippets_panel(
+    let base = base
+        .child(workspace_body)
+        .child(build_bottom_status_footer(app, tokens));
+
+    // Overlay layer 1: Floating Metrics Popover (anchored bottom-right above 26px footer).
+    if app.app_state.shell_ui.metrics_popover_open {
+        let overlay_motion = tokens.kit.motion.overlay;
+        let metrics_card = feature_metrics_bar::build_metrics_popover(
             app,
+            |a: &DesktopApp| &a.app_state.metrics_bar,
+            |a: &mut DesktopApp| &mut a.app_state.metrics_bar,
             tokens,
-            |a: &DesktopApp| &a.app_state.snippets,
-            |a: &mut DesktopApp| &mut a.app_state.snippets,
-            |a: &mut DesktopApp, action: SnippetsAction, tx: &mut Tx| {
-                a.dispatch_input(TickInput::Snippets(action), tx);
-            },
-        );
-        row()
-            .key("vard-workspace-body")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .gap(6.0)
-            .child(
-                el().key("vard-shell-main-slot")
-                    .w(0.0)
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .h_full()
-                    .min_h(0.0)
-                    .child(shell_main),
-            )
-            .child(snippets_panel)
-    } else {
-        el().key("vard-workspace-body")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .child(shell_main)
-    };
+            TxHandler::new(|app: &mut DesktopApp, tx: &mut Tx| {
+                let next = !app.app_state.metrics_bar.is_enabled();
+                app.dispatch_input(TickInput::Command(AppCommand::SetMetricsEnabled(next)), tx);
+            }),
+            Some(TxHandler::new(|app: &mut DesktopApp, _tx: &mut Tx| {
+                app.app_state.shell_ui.metrics_popover_open = false;
+            })),
+        )
+        .transition(Transition::scale_anchor(0.96, Vec2::new(0.85, 1.0)))
+        .motion(overlay_motion)
+        .modal_tx(true, |app: &mut DesktopApp, _tx: &mut Tx| {
+            app.app_state.shell_ui.metrics_popover_open = false;
+        });
 
-    let mut base = base.child(workspace_body);
-    if app.app_state.port_forward.is_panel_open() {
-        let port_forward_panel = build_port_forward_panel(
-            &app.app_state.port_forward,
-            tokens,
-            |app: &mut DesktopApp, action: PortForwardAction, tx: &mut Tx| {
-                tx.instant();
-                app.dispatch_input(TickInput::PortForward(action), tx);
-            },
+        overlays.push(
+            col()
+                .key("vard-metrics-popover-layer")
+                .absolute(0.0, 0.0)
+                .w_full()
+                .h_full()
+                .pb(34.0)
+                .pr(12.0)
+                .child(spacer())
+                .child(row().w_full().child(spacer()).child(metrics_card)),
         );
-        base = base.child(port_forward_panel);
     }
-    let base = base.child(metrics_panel);
 
-    if !app.app_state.danger_dialog.is_open()
-        && !app.app_state.auth_dialog.is_open()
-        && !app.app_state.sftp.is_diff_modal_open()
-        && !app.app_state.host_explorer.is_modal_open()
+    // Overlay layer 2: Transport Session Diagnostics Popover (anchored bottom-left).
+    if app.app_state.shell_ui.transport_popover_open {
+        let active_panes = app
+            .app_state
+            .workspace_layout
+            .active_tab()
+            .map_or(0, |t| t.pane_ids().len());
+        let active_tunnels = app.app_state.port_forward.active_tunnel_count();
+        let transport_host_label = focused_summary
+            .map(|s| s.host_label.as_str())
+            .unwrap_or("未连接");
+        ui_overlays::build_transport_popover(
+            transport_host_label,
+            active_panes,
+            active_tunnels,
+            app.app_state.total_backpressure_drops(),
+            tokens,
+            |app: &mut DesktopApp, _tx: &mut Tx| {
+                app.app_state.shell_ui.transport_popover_open = false;
+            },
+            &mut overlays,
+        );
+    }
+
+    // Overlay layer 3: Vault Popover (anchored top-right beneath Vault icon).
+    if app.app_state.shell_ui.vault_popover_open {
+        ui_overlays::build_vault_popover(
+            app.app_state.vault_status.managed_export_enabled,
+            tokens,
+            |app: &mut DesktopApp, tx: &mut Tx| {
+                let next = !app.app_state.vault_status.managed_export_enabled;
+                app.dispatch_input(
+                    TickInput::Command(AppCommand::SetManagedSshConfigExport { enabled: next }),
+                    tx,
+                );
+            },
+            |app: &mut DesktopApp, tx: &mut Tx| {
+                app.app_state.shell_ui.vault_popover_open = false;
+                app.dispatch_input(TickInput::Command(AppCommand::LockVault), tx);
+            },
+            |app: &mut DesktopApp, _tx: &mut Tx| {
+                app.app_state.shell_ui.vault_popover_open = false;
+                app.app_state.shell_ui.ssh_diag_open = true;
+            },
+            |app: &mut DesktopApp, _tx: &mut Tx| {
+                app.app_state.shell_ui.vault_popover_open = false;
+            },
+            &mut overlays,
+        );
+    }
+
+    // Overlay layer 4: Terminal Link HoverCard.
+    if !app.app_state.has_blocking_modal()
         && let Some(focused_pane_id) = app.app_state.focused_pane_id()
         && let Some(surface) = app.app_state.terminal(focused_pane_id)
     {
@@ -1086,10 +2499,12 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         }
     }
 
+    // Overlay layer 5: Quick Connect (⌘K), Host Editor, SFTP DiffView.
     if !app.app_state.danger_dialog.is_open() && !app.app_state.auth_dialog.is_open() {
         build_quick_connect_overlay(
             &app.app_state.host_explorer,
             tokens,
+            |app: &mut DesktopApp| &mut app.app_state.host_explorer,
             |app: &mut DesktopApp, action: HostExplorerAction, tx: &mut Tx| {
                 app.dispatch_input(TickInput::HostExplorer(action), tx);
             },
@@ -1098,6 +2513,7 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         build_host_editor_overlay(
             &app.app_state.host_explorer,
             tokens,
+            |app: &mut DesktopApp| &mut app.app_state.host_explorer,
             |app: &mut DesktopApp, action: HostExplorerAction, tx: &mut Tx| {
                 app.dispatch_input(TickInput::HostExplorer(action), tx);
             },
@@ -1115,25 +2531,65 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         );
     }
 
+    // Overlay layer 6: Settings Modal & ~/.ssh/config Diagnostics Modal.
+    if app.app_state.shell_ui.settings_open {
+        ui_overlays::build_settings_modal(
+            app.app_state.shell_ui.settings_tab,
+            app.app_state.shell_ui.theme_mode,
+            system_dark,
+            tokens,
+            |app: &mut DesktopApp, tab: SettingsTab, _tx: &mut Tx| {
+                app.app_state.shell_ui.settings_tab = tab;
+            },
+            move |app: &mut DesktopApp, mode: ThemeMode, tx: &mut Tx| {
+                app.app_state.shell_ui.theme_mode = mode;
+                tx.set_color_scheme(mode.to_color_scheme());
+                app.step_tick(app.last_now, system_dark);
+                tx.instant();
+            },
+            |app: &mut DesktopApp, _tx: &mut Tx| {
+                app.app_state.shell_ui.settings_open = false;
+            },
+            &mut overlays,
+        );
+    }
+
+    if app.app_state.shell_ui.ssh_diag_open {
+        ui_overlays::build_ssh_diag_modal(
+            &app.app_state.vault_status.ssh_config_diagnostics,
+            app.app_state.vault_status.managed_export_enabled,
+            tokens,
+            |app: &mut DesktopApp, _tx: &mut Tx| {
+                app.app_state.shell_ui.ssh_diag_open = false;
+            },
+            &mut overlays,
+        );
+    }
+
+    // Overlay layer 7: Auth Dialog (TOFU / Host Key Mismatch / Password / Passphrase).
     if !app.app_state.danger_dialog.is_open() {
         let auth_host_label = app
             .app_state
             .auth_dialog
             .active_host_id()
             .map(|hid| app.host.resolve_host_label(hid))
-            .unwrap_or_else(|| app.host.summary().host_label.clone());
+            .unwrap_or_else(|| {
+                app.host
+                    .active_summary()
+                    .map(|s| s.host_label.clone())
+                    .unwrap_or_else(|| "SSH 主机".to_owned())
+            });
         let overlays_before_dialog = overlays.len();
         auth_dialog::build_auth_dialog(
             &app.app_state.auth_dialog,
             &auth_host_label,
             tokens,
+            |app: &mut DesktopApp| &mut app.app_state.auth_dialog,
             |app: &mut DesktopApp, action| {
                 app.dispatch_input_no_tx(TickInput::AuthDialog(action));
             },
             &mut overlays,
         );
-        // Rune scopes root paste dispatch to the active modal panel while a modal Dialog is open;
-        // install the same paste handler on the dialog's modal panel so secret prompts accept paste.
         if overlays.len() > overlays_before_dialog
             && let Some(container) = overlays.last_mut()
             && let Some(panel) = container.children.first_mut()
@@ -1143,6 +2599,7 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         }
     }
 
+    // Overlay layer 8: Danger Guard Dialog (highest safety priority).
     danger_dialog::build_danger_dialog(
         &app.app_state.danger_dialog,
         tokens,
@@ -1152,100 +2609,145 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         &mut overlays,
     );
 
-    // Always wrap in `rune_kit::root` so mounting overlays (such as `TabStrip` tear-out ghosts,
-    // `HoverCard`, or `AuthDialog`) never alters root tree topology or cancels active pointer drags.
-    let root = rune_kit::root(base, overlays);
-
-    // Attach paste handler to the outermost root so clipboard paste works even while non-modal
-    // overlays (such as `HoverCard` or `TabStrip` drag ghosts) are open.
-    root.on_paste_handler(paste_handler)
-}
-
-fn build_environment_warning_bar(
-    app: &DesktopApp,
-    tokens: &app_kit::EnvironmentTokens,
-) -> Option<El> {
-    let theme_override = tokens.theme_override();
-    let stripe_color = theme_override.warning_stripe_color?;
-    let focused_host = app.host.summary().host_label.as_str();
-
-    let mut bar = col()
-        .key(ENV_WARNING_BAR_KEY)
-        .role("status")
-        .label(format!(
-            "{} environment warning for {focused_host}",
-            tokens.badge_label
-        ))
-        .w_full()
-        .radius(6.0)
-        .fill(theme_override.status_banner_bg)
-        .border(1.0, theme_override.status_banner_border)
-        .clip_soft(6.0)
-        .child(
-            el().key(ENV_WARNING_STRIPE_KEY)
-                .w_full()
-                .h(theme_override.warning_stripe_height)
-                .fill(stripe_color),
-        );
-
-    if let Some(banner_text) = theme_override.status_banner_text {
-        let badge = el()
-            .key("vard-env-warning-badge")
-            .px(6.0)
-            .py(1.5)
-            .radius(4.0)
-            .fill(tokens.badge_bg)
-            .border(1.0, tokens.focused_pane_border)
-            .child(
-                text(tokens.badge_label)
-                    .font(TextStyle::new(10.0, 700.0).mono())
-                    .color(tokens.badge_fg),
-            );
-
-        let message = text(format!("{banner_text} · Host: {focused_host}"))
-            .key("vard-env-warning-text")
-            .font(TextStyle::new(11.0, 700.0).mono().lh(15.0))
-            .color(theme_override.status_banner_fg)
-            .truncate()
-            .shrink();
-
-        bar = bar.child(
-            row()
-                .w_full()
-                .px(10.0)
-                .py(4.0)
-                .gap(8.0)
-                .items_center()
-                .child(badge)
-                .child(message),
+    // Overlay layer 9: Pointer-anchored Context Menu.
+    if let Some(menu) = app.app_state.shell_ui.context_menu.as_ref() {
+        ui_overlays::build_context_menu_overlay(
+            menu,
+            app.last_window_size,
+            tokens,
+            |app: &mut DesktopApp, action, tx: &mut Tx| {
+                app.execute_context_menu_action(action, tx);
+            },
+            |app: &mut DesktopApp, _tx: &mut Tx| {
+                app.app_state.shell_ui.context_menu = None;
+            },
+            &mut overlays,
         );
     }
 
-    Some(bar)
+    // Overlay layer 10: Universal Secondary Delete Confirmation Modal.
+    if let Some(confirm) = app.app_state.shell_ui.delete_confirm.as_ref() {
+        ui_overlays::build_delete_confirm_overlay(
+            confirm,
+            tokens,
+            |app: &mut DesktopApp, _tx: &mut Tx| {
+                app.app_state.shell_ui.delete_confirm = None;
+            },
+            |app: &mut DesktopApp, tx: &mut Tx| {
+                app.execute_pending_delete(tx);
+            },
+            &mut overlays,
+        );
+    }
+
+    let root = rune_kit::root(base, overlays);
+    root.on_paste_handler(paste_handler)
+}
+
+fn build_environment_warning_stripe(tokens: &EnvironmentTokens) -> Option<El> {
+    let theme_override = tokens.theme_override();
+    let stripe_color = theme_override.warning_stripe_color?;
+    Some(
+        el().key(ENV_WARNING_STRIPE_KEY)
+            .w_full()
+            .h(theme_override.warning_stripe_height)
+            .fill(stripe_color),
+    )
+}
+
+fn build_environment_warning_bar(app: &DesktopApp, tokens: &EnvironmentTokens) -> Option<El> {
+    let theme_override = tokens.theme_override();
+    let banner_text = theme_override.status_banner_text?;
+    let focused_host = app
+        .app_state
+        .focused_pane_id()
+        .and_then(|pid| app.host.summary_for_pane(pid))
+        .map(|s| s.host_label.clone())
+        .or_else(|| app.host.active_summary().map(|s| s.host_label.clone()))
+        .unwrap_or_else(|| "未连接".to_owned());
+
+    let badge = el()
+        .key("vard-env-warning-badge")
+        .px(5.5)
+        .py(1.5)
+        .radius(3.0)
+        .fill(tokens.badge_bg)
+        .child(
+            text(tokens.badge_label)
+                .font(TextStyle::new(9.5, 700.0).mono())
+                .color(tokens.badge_fg),
+        );
+
+    let message = text(banner_text)
+        .key("vard-env-warning-text")
+        .font(TextStyle::new(11.0, 500.0))
+        .color(theme_override.status_banner_fg)
+        .truncate()
+        .shrink();
+
+    let host_cue = text(format!("当前聚焦：{focused_host}"))
+        .font(TextStyle::new(10.5, 500.0).mono())
+        .color(tokens.fg_secondary);
+
+    Some(
+        col()
+            .key(ENV_WARNING_BAR_KEY)
+            .role("status")
+            .label(format!(
+                "{} environment warning for {focused_host}",
+                tokens.badge_label
+            ))
+            .w_full()
+            .child(
+                row()
+                    .w_full()
+                    .h(25.0)
+                    .px(12.0)
+                    .gap(8.0)
+                    .items_center()
+                    .fill(theme_override.status_banner_bg)
+                    .child(badge)
+                    .child(message)
+                    .child(spacer())
+                    .child(host_cue),
+            )
+            .child(
+                el().w_full()
+                    .h(1.0)
+                    .fill(theme_override.status_banner_border),
+            ),
+    )
 }
 
 fn build_status_banner(
     state: &AppState,
     focused_host_id: Option<app_kernel::HostId>,
-    tokens: &app_kit::EnvironmentTokens,
+    tokens: &EnvironmentTokens,
 ) -> Option<El> {
     let mut parts: Vec<String> = Vec::new();
     let mut is_error = false;
     let mut is_reconnecting = false;
     let mut show_manual_retry = false;
 
+    if state.workspace_layout.tabs.is_empty()
+        && state.last_transport_error.is_none()
+        && state.total_backpressure_drops() == 0
+    {
+        return None;
+    }
+
     match state.transport_state {
         TransportSessionState::Connected => {}
         TransportSessionState::Connecting => {
-            parts.push("Connecting to SSH host...".to_owned());
+            parts.push("正在连接 SSH 主机...".to_owned());
         }
         TransportSessionState::Disconnected => {
-            parts.push("Disconnected".to_owned());
+            parts.push("连接已断开".to_owned());
             is_error = true;
             show_manual_retry = true;
         }
         TransportSessionState::Reconnecting { attempt } => {
-            parts.push(format!("Reconnecting (attempt {attempt})..."));
+            parts.push(format!("正在自动重连（第 {attempt} 次尝试）..."));
             is_reconnecting = true;
             show_manual_retry = true;
         }
@@ -1260,43 +2762,55 @@ fn build_status_banner(
 
     let drops = state.total_backpressure_drops();
     if drops > 0 {
-        parts.push(format!("PTY backpressure: {drops} dropped"));
+        parts.push(format!("PTY 背压限流：已丢弃 {drops} 条"));
     }
 
     if parts.is_empty() {
         return None;
     }
 
-    let (bg, border, fg) = if is_reconnecting {
+    let (bg, border, fg, badge_lbl) = if is_reconnecting {
         (
-            Color::srgb(0x451A03),
-            Color::srgb(0xF59E0B),
-            Color::srgb(0xFEF3C7),
+            tokens.warn_bg,
+            tokens.warn_fg.alpha(0.35),
+            tokens.warn_fg,
+            "断线重连",
         )
     } else if is_error {
         (
-            Color::srgb(0x450A0A),
-            Color::srgb(0xEF4444),
-            Color::srgb(0xFECACA),
+            tokens.err_bg,
+            tokens.err_fg.alpha(0.35),
+            tokens.err_fg,
+            "已断开",
         )
     } else {
-        (tokens.header_bg, tokens.accent_border, tokens.terminal_fg)
+        (
+            tokens.chrome_bg,
+            tokens.border_strong,
+            tokens.terminal_fg,
+            "连接中",
+        )
     };
 
     let mut banner = row()
         .key(STATUS_BANNER_KEY)
         .w_full()
-        .px(10.0)
-        .py(5.0)
-        .gap(10.0)
-        .radius(6.0)
+        .h(28.0)
+        .px(12.0)
+        .gap(8.0)
         .fill(bg)
-        .border(1.0, border)
         .items_center()
+        .child(
+            el().px(5.5).py(1.5).radius(3.0).fill(fg.alpha(0.18)).child(
+                text(badge_lbl)
+                    .font(TextStyle::new(9.5, 700.0).mono())
+                    .color(fg),
+            ),
+        )
         .child(
             el().grow(1.0).min_w(0.0).child(
                 text(parts.join(" · "))
-                    .font(TextStyle::new(11.5, 600.0).mono().lh(16.0))
+                    .font(TextStyle::new(11.0, 500.0).mono())
                     .color(fg)
                     .truncate(),
             ),
@@ -1306,12 +2820,14 @@ fn build_status_banner(
         let retry_btn = el()
             .key(RECONNECT_NOW_BUTTON_KEY)
             .role("button")
-            .label("Reconnect Now")
+            .label("立即重连")
+            .h(20.0)
             .px(8.0)
-            .py(3.0)
-            .radius(5.0)
-            .fill(border.alpha(0.22))
-            .border(1.0, border)
+            .radius(4.0)
+            .items_center()
+            .justify_center()
+            .fill(fg.alpha(0.16))
+            .border(1.0, fg.alpha(0.45))
             .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
                 tx.instant();
                 app.dispatch_input(
@@ -1319,124 +2835,123 @@ fn build_status_banner(
                     tx,
                 );
             })
-            .child(
-                text("Reconnect Now")
-                    .font(TextStyle::new(11.0, 700.0).mono())
-                    .color(fg),
-            );
+            .child(text("立即重连").font(TextStyle::new(10.5, 600.0)).color(fg));
         banner = banner.child(retry_btn);
     }
 
-    Some(banner)
+    Some(
+        col()
+            .w_full()
+            .child(banner)
+            .child(el().w_full().h(1.0).fill(border)),
+    )
 }
 
-fn build_auto_expect_notice_banner(
-    state: &AppState,
-    tokens: &app_kit::EnvironmentTokens,
-) -> Option<El> {
+fn build_auto_expect_notice_banner(state: &AppState, tokens: &EnvironmentTokens) -> Option<El> {
     let notice = state.auto_expect_notice.as_ref()?;
-    let (badge_label, bg, border, fg, badge_bg, badge_fg) = if notice.rate_limited {
+    let (badge_label, bg, border, fg) = if notice.rate_limited {
         (
-            "AUTO-EXPECT LIMIT",
-            Color::srgb(0x451A03),
-            Color::srgb(0xF59E0B),
-            Color::srgb(0xFEF3C7),
-            Color::srgb(0xD97706),
-            Color::srgb(0xFFFFFF),
+            "自动应答限流",
+            tokens.warn_bg,
+            tokens.warn_fg.alpha(0.35),
+            tokens.warn_fg,
         )
     } else {
         (
-            "AUTO-EXPECT",
-            tokens.header_bg,
-            tokens.accent_border,
+            "自动应答",
+            tokens.chrome_bg,
+            tokens.border_hairline,
             tokens.terminal_fg,
-            tokens.badge_bg,
-            tokens.badge_fg,
         )
     };
-
-    let badge = el()
-        .key("vard-auto-expect-badge")
-        .px(6.0)
-        .py(1.5)
-        .radius(4.0)
-        .fill(badge_bg)
-        .child(
-            text(badge_label)
-                .font(TextStyle::new(10.0, 700.0).mono())
-                .color(badge_fg),
-        );
-
-    let msg = text(format!(
-        "Pane #{} [{}]: {}",
-        notice.pane_id.0, notice.rule_id, notice.summary
-    ))
-    .key("vard-auto-expect-text")
-    .font(TextStyle::new(11.5, 500.0).mono().lh(16.0))
-    .color(fg)
-    .truncate()
-    .shrink();
 
     let dismiss_btn = el()
         .key(AUTO_EXPECT_DISMISS_BTN_KEY)
         .role("button")
-        .label("Dismiss Auto-Expect Notice")
-        .px(6.0)
-        .py(2.0)
+        .label("关闭自动应答提示")
+        .size(20.0, 20.0)
         .radius(4.0)
-        .fill(bg)
-        .border(1.0, border.alpha(0.6))
+        .items_center()
+        .justify_center()
+        .hover_fill(tokens.hover_bg)
         .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
             tx.instant();
             app.dispatch_input(TickInput::Command(AppCommand::DismissAutoExpectNotice), tx);
         })
-        .child(text("×").font(TextStyle::new(11.5, 700.0).mono()).color(fg));
+        .child(icon(&icons::CLOSE, 11.0).color(fg));
 
     Some(
-        row()
-            .key(AUTO_EXPECT_NOTICE_KEY)
-            .role("status")
-            .label(format!("Auto-Expect notice: {}", notice.summary))
+        col()
             .w_full()
-            .px(10.0)
-            .py(5.0)
-            .gap(8.0)
-            .radius(6.0)
-            .fill(bg)
-            .border(1.0, border)
-            .items_center()
-            .child(badge)
-            .child(msg)
-            .child(rune::spacer())
-            .child(dismiss_btn),
+            .child(
+                row()
+                    .key(AUTO_EXPECT_NOTICE_KEY)
+                    .role("status")
+                    .label(format!("Auto-Expect notice: {}", notice.summary))
+                    .w_full()
+                    .h(26.0)
+                    .px(12.0)
+                    .gap(8.0)
+                    .fill(bg)
+                    .items_center()
+                    .child(
+                        el().key("vard-auto-expect-badge")
+                            .px(5.5)
+                            .py(1.5)
+                            .radius(3.0)
+                            .fill(fg.alpha(0.16))
+                            .child(
+                                text(badge_label)
+                                    .font(TextStyle::new(9.5, 700.0).mono())
+                                    .color(fg),
+                            ),
+                    )
+                    .child(
+                        text(format!(
+                            "窗格 #{} [{}]: {}",
+                            notice.pane_id.0, notice.rule_id, notice.summary
+                        ))
+                        .key("vard-auto-expect-text")
+                        .font(TextStyle::new(11.0, 500.0).mono())
+                        .color(fg)
+                        .truncate()
+                        .shrink(),
+                    )
+                    .child(spacer())
+                    .child(dismiss_btn),
+            )
+            .child(el().w_full().h(1.0).fill(border)),
     )
 }
 
 fn build_managed_include_guidance_banner(
     state: &AppState,
-    tokens: &app_kit::EnvironmentTokens,
+    tokens: &EnvironmentTokens,
 ) -> Option<El> {
     if !state.vault_status.managed_export_enabled || state.vault_status.managed_include_configured {
         return None;
     }
     Some(
-        row()
-            .key(VARD_CONF_INCLUDE_BANNER_KEY)
+        col()
             .w_full()
-            .px(10.0)
-            .py(5.0)
-            .radius(6.0)
-            .fill(tokens.header_bg)
-            .border(1.0, tokens.accent_border.alpha(0.55))
-            .items_center()
             .child(
-                text(
-                    "Managed export writes ~/.ssh/config.d/vard.conf. Add `Include config.d/vard.conf` to ~/.ssh/config manually (Vard never edits ~/.ssh/config).",
-                )
-                .font(TextStyle::new(11.0, 500.0).mono().lh(16.0))
-                .color(tokens.terminal_fg)
-                .truncate(),
-            ),
+                row()
+                    .key(VARD_CONF_INCLUDE_BANNER_KEY)
+                    .w_full()
+                    .h(26.0)
+                    .px(12.0)
+                    .fill(tokens.chrome_bg)
+                    .items_center()
+                    .child(
+                        text(
+                            "托管导出将写入 ~/.ssh/config.d/vard.conf。请在 ~/.ssh/config 中手动添加 `Include config.d/vard.conf`（Vard 永不修改 ~/.ssh/config）。",
+                        )
+                        .font(TextStyle::new(10.5, 400.0).mono())
+                        .color(tokens.fg_secondary)
+                        .truncate(),
+                    ),
+            )
+            .child(el().w_full().h(1.0).fill(tokens.border_hairline)),
     )
 }
 
@@ -1458,77 +2973,258 @@ fn translate_pointer_button(button: PointerButton) -> Option<MouseButton> {
     }
 }
 
-fn build_vault_lock_screen(app: &DesktopApp) -> El {
-    let tokens = &app.app_state.active_tokens;
+fn build_vault_lock_screen(
+    app: &DesktopApp,
+    cx: &mut Cx<DesktopApp>,
+    tokens: &EnvironmentTokens,
+) -> El {
     let status = &app.app_state.vault_status;
+    let argon2_fallback = matches!(
+        status.lock_state,
+        VaultLockState::KeyringUnavailableFallbackRequired { .. }
+    );
+    let use_argon2 = argon2_fallback || app.app_state.shell_ui.vault_unlock_argon2_tab;
+
     let (title, subtitle) = match &status.lock_state {
         VaultLockState::KeyringUnavailableFallbackRequired { reason } => (
-            "OS Keyring Unavailable — Create Argon2id Master Password",
-            format!("Fallback required ({reason}). Enter a new master password and press Enter."),
+            "系统钥匙串不可用",
+            format!("请使用主密码解锁（{reason}）。"),
         ),
-        VaultLockState::Locked { .. } | VaultLockState::Unlocked { .. } => (
-            "Vard Vault Locked",
-            "Enter your Argon2id master password and press Enter to unlock.".to_owned(),
-        ),
+        VaultLockState::Locked { .. } | VaultLockState::Unlocked { .. } => {
+            ("Vault 已锁定", "输入密码以解锁主机与凭据。".to_owned())
+        }
     };
 
-    let masked = if app.app_state.vault_password_input.is_empty() {
-        "Master password...".to_owned()
-    } else {
-        "*".repeat(app.app_state.vault_password_input.expose().chars().count())
-    };
+    let mode_tabs = row()
+        .w_full()
+        .px(3.0)
+        .py(3.0)
+        .gap(3.0)
+        .radius(8.0)
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .child(
+            el().role("button")
+                .label("系统钥匙串解锁")
+                .w(0.0)
+                .grow(1.0)
+                .h(26.0)
+                .radius(5.0)
+                .items_center()
+                .justify_center()
+                .fill(if !use_argon2 {
+                    tokens.active_bg
+                } else {
+                    Color::TRANSPARENT
+                })
+                .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+                    app.app_state.shell_ui.vault_unlock_argon2_tab = false;
+                    tx.instant();
+                })
+                .child(text("系统钥匙串").font(TextStyle::new(11.0, 500.0)).color(
+                    if !use_argon2 {
+                        tokens.terminal_fg
+                    } else {
+                        tokens.fg_muted
+                    },
+                )),
+        )
+        .child(
+            el().role("button")
+                .label("主密码")
+                .w(0.0)
+                .grow(1.0)
+                .h(26.0)
+                .radius(5.0)
+                .items_center()
+                .justify_center()
+                .fill(if use_argon2 {
+                    tokens.active_bg
+                } else {
+                    Color::TRANSPARENT
+                })
+                .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+                    app.app_state.shell_ui.vault_unlock_argon2_tab = true;
+                    tx.instant();
+                })
+                .child(
+                    text("主密码")
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(if use_argon2 {
+                            tokens.terminal_fg
+                        } else {
+                            tokens.fg_muted
+                        }),
+                ),
+        );
 
     let mut card = col()
         .key("vault-lock-screen")
-        .w(460.0)
-        .px(20.0)
-        .py(20.0)
-        .gap(12.0)
-        .radius(8.0)
-        .fill(tokens.header_bg)
+        .w(420.0)
+        .px(24.0)
+        .py(22.0)
+        .gap(14.0)
+        .radius(12.0)
+        .fill(tokens.elevated_bg)
+        .border(1.0, tokens.border_strong)
         .child(
-            text(title)
-                .key("vault-lock-title")
-                .font(TextStyle::new(16.0, 700.0))
-                .color(tokens.terminal_fg),
+            row()
+                .w_full()
+                .gap(10.0)
+                .items_center()
+                .child(
+                    el().size(28.0, 28.0)
+                        .radius(6.0)
+                        .fill(Color::srgb(0x131317))
+                        .border(1.0, Color::srgb(0x3F3F46))
+                        .items_center()
+                        .justify_center()
+                        .child(icon(&icons::BRAND_MARK, 16.0).color(Color::srgb(0xF4F4F5))),
+                )
+                .child(
+                    text(title)
+                        .key("vault-lock-title")
+                        .font(TextStyle::new(15.0, 600.0))
+                        .color(tokens.terminal_fg),
+                ),
         )
         .child(
             text(subtitle)
                 .key("vault-lock-subtitle")
-                .font(TextStyle::new(12.0, 400.0))
-                .color(tokens.status_fg),
+                .font(TextStyle::new(12.0, 400.0).lh(17.0))
+                .color(tokens.fg_secondary)
+                .wrap(),
         )
+        .child(mode_tabs)
         .child(
-            el().key("vault-password-box")
+            row()
+                .key("vault-password-box")
                 .w_full()
+                .h(36.0)
                 .px(12.0)
-                .py(10.0)
-                .radius(6.0)
+                .gap(8.0)
+                .items_center()
+                .radius(7.0)
                 .fill(tokens.surface_bg)
+                .border(1.0, tokens.border_strong)
+                .child(icon(&icons::LOCK, 13.0).color(tokens.fg_muted))
                 .child(
-                    text(masked)
-                        .font(TextStyle::new(13.0, 500.0).mono())
-                        .color(tokens.terminal_fg),
+                    el().w(0.0).grow(1.0).min_w(0.0).child(
+                        TextInput::new(&app.app_state.vault_password_edit)
+                            .label("主密码")
+                            .placeholder("输入主密码...")
+                            .secure()
+                            .plain()
+                            .width(None)
+                            .height(28.0)
+                            .text_style(TextStyle::new(12.5, 500.0).mono().lh(18.0))
+                            .on_edit(|app: &mut DesktopApp| &mut app.app_state.vault_password_edit)
+                            .on_change(|app: &mut DesktopApp, _tx: &mut Tx| {
+                                app.app_state.vault_password_input =
+                                    app_kernel::RedactedString::new(
+                                        app.app_state.vault_password_edit.text.clone(),
+                                    );
+                            })
+                            .on_submit(|app: &mut DesktopApp, tx: &mut Tx| {
+                                let password = app_kernel::RedactedString::new(
+                                    app.app_state.vault_password_edit.text.clone(),
+                                );
+                                app.app_state.vault_password_input.clear();
+                                app.app_state.vault_password_edit.replace_text("");
+                                let cmd = match app.app_state.vault_status.lock_state {
+                                    VaultLockState::KeyringUnavailableFallbackRequired {
+                                        ..
+                                    } => AppCommand::InitializeVaultArgon2 { password },
+                                    VaultLockState::Locked { .. }
+                                    | VaultLockState::Unlocked { .. } => {
+                                        AppCommand::UnlockVaultWithPassword { password }
+                                    }
+                                };
+                                app.dispatch_input(TickInput::Command(cmd), tx);
+                            })
+                            .build(&tokens.kit),
+                    ),
                 ),
         );
 
     if let Some(err) = &status.last_error {
         card = card.child(
-            text(err.clone())
-                .key("vault-lock-error")
-                .font(TextStyle::new(12.0, 600.0))
-                .color(tokens.badge_bg),
+            el().w_full()
+                .px(10.0)
+                .py(7.0)
+                .radius(6.0)
+                .fill(tokens.err_bg)
+                .child(
+                    text(err.clone())
+                        .key("vault-lock-error")
+                        .font(TextStyle::new(11.5, 500.0))
+                        .color(tokens.err_fg)
+                        .wrap(),
+                ),
         );
     }
+
+    card = card.child(
+        el().key("vault-unlock-submit-btn")
+            .role("button")
+            .label("解锁凭据库")
+            .w_full()
+            .h(34.0)
+            .radius(7.0)
+            .items_center()
+            .justify_center()
+            .fill(tokens.btn_primary_bg)
+            .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+                let password = std::mem::take(&mut app.app_state.vault_password_input);
+                let cmd = match app.app_state.vault_status.lock_state {
+                    VaultLockState::KeyringUnavailableFallbackRequired { .. } => {
+                        AppCommand::InitializeVaultArgon2 { password }
+                    }
+                    VaultLockState::Locked { .. } | VaultLockState::Unlocked { .. } => {
+                        AppCommand::UnlockVaultWithPassword { password }
+                    }
+                };
+                app.dispatch_input(TickInput::Command(cmd), tx);
+            })
+            .child(
+                text("解锁 Vault")
+                    .font(TextStyle::new(12.0, 600.0))
+                    .color(tokens.btn_primary_fg),
+            ),
+    );
+
+    let chrome = cx.chrome_insets();
+    let titlebar = row()
+        .w_full()
+        .h(36.0)
+        .pl(12.0 + chrome.leading)
+        .pr(12.0 + chrome.trailing)
+        .gap(7.0)
+        .items_center()
+        .fill(tokens.chrome_bg)
+        .window_drag()
+        .child(icon(&icons::BRAND_MARK, 14.0).color(tokens.terminal_fg))
+        .child(
+            text("Vard")
+                .font(TextStyle::new(12.0, 600.0).mono())
+                .color(tokens.fg_secondary),
+        );
 
     col()
         .key("vard-root")
         .w_full()
         .h_full()
-        .px(24.0)
-        .py(24.0)
         .fill(tokens.surface_bg)
-        .child(card)
+        .child(titlebar)
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(
+            col()
+                .w_full()
+                .grow(1.0)
+                .items_center()
+                .justify_center()
+                .child(card),
+        )
 }
 
 fn translate_rune_key(event: &KeyEvent) -> Option<(TerminalKey, TerminalModifiers)> {
@@ -1537,7 +3233,6 @@ fn translate_rune_key(event: &KeyEvent) -> Option<(TerminalKey, TerminalModifier
     let key = match &event.key {
         Key::Text(s) => TerminalKey::Text(s.clone()),
         Key::Command(ch) => {
-            // On Windows/Linux, `Key::Command(c)` represents Ctrl+<c>; preserve Ctrl for PTY.
             if !cfg!(target_os = "macos") {
                 mods.ctrl = true;
             } else {
@@ -1639,7 +3334,14 @@ pub fn run_native_with_args(raw_args: impl IntoIterator<Item = String>) -> Resul
         ..AppSpec::new("Vard", WINDOW_SIZE, DesktopApp::new_loopback, view)
     };
 
+    if !headless {
+        let _ = rune::set_app_icon(VARD_APP_ICON_PNG);
+    }
+
     let app = App::new(spec)
+        .color_scheme(ColorScheme::System)
+        .titlebar(Titlebar::new(36.0).controls(true).own_frame(true))
+        .on_key_capture(on_key_capture)
         .init(move || {
             if headless {
                 DesktopApp::new_loopback().with_plugin_launch(&plugin_launch)
@@ -1648,8 +3350,7 @@ pub fn run_native_with_args(raw_args: impl IntoIterator<Item = String>) -> Resul
                 let app = if let Some(launch) = SshLaunchConfig::from_env_and_args() {
                     DesktopApp::new_ssh_with_vault(launch, vault)
                 } else {
-                    let layout_path = vault.default_layout_path();
-                    DesktopApp::new_restoring_layout(layout_path, Some(vault))
+                    DesktopApp::new_workspace_with_vault(vault)
                 }
                 .with_plugin_launch(&plugin_launch);
                 app.host.enable_sftp_system_editor_launcher();

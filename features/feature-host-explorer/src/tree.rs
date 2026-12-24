@@ -40,7 +40,20 @@ pub fn build_tree_rows(
     collapsed_groups: &HashSet<GroupId>,
     collapsed_sections: &HashSet<TreeSectionKind>,
     selected_host_id: Option<HostId>,
+    sidebar_filter: &str,
 ) -> Vec<ExplorerTreeRow> {
+    let filter_terms: Vec<String> = sidebar_filter
+        .split_whitespace()
+        .map(|s| s.to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let filtering = !filter_terms.is_empty();
+    let group_paths = if filtering {
+        build_group_paths(groups)
+    } else {
+        HashMap::new()
+    };
+
     let group_ids: HashSet<GroupId> = groups.iter().map(|g| g.id).collect();
     let mut child_groups: HashMap<Option<GroupId>, Vec<&HostGroupSummary>> = HashMap::new();
     for g in groups {
@@ -63,6 +76,9 @@ pub fn build_tree_rows(
     let mut ungrouped_ssh_ro: Vec<&HostSummary> = Vec::new();
 
     for h in hosts {
+        if filtering && !host_matches_sidebar_filter(h, &group_paths, &filter_terms) {
+            continue;
+        }
         if let Some(gid) = h.group_id
             && group_ids.contains(&gid)
         {
@@ -85,15 +101,27 @@ pub fn build_tree_rows(
 
     let mut rows = Vec::new();
     let mut visited_groups = HashSet::new();
+    let empty_collapsed = HashSet::new();
+    let effective_collapsed_groups = if filtering {
+        &empty_collapsed
+    } else {
+        collapsed_groups
+    };
 
     if let Some(roots) = child_groups.get(&None) {
         for root in roots {
+            if filtering
+                && count_subtree_hosts(root.id, &child_groups, &hosts_by_group, &mut HashSet::new())
+                    == 0
+            {
+                continue;
+            }
             append_group_subtree(
                 root,
                 0,
                 &child_groups,
                 &hosts_by_group,
-                collapsed_groups,
+                effective_collapsed_groups,
                 selected_host_id,
                 &mut visited_groups,
                 &mut rows,
@@ -102,10 +130,10 @@ pub fn build_tree_rows(
     }
 
     if !ungrouped_vault.is_empty() {
-        let collapsed = collapsed_sections.contains(&TreeSectionKind::VaultUngrouped);
+        let collapsed = !filtering && collapsed_sections.contains(&TreeSectionKind::VaultUngrouped);
         rows.push(ExplorerTreeRow::Section {
             kind: TreeSectionKind::VaultUngrouped,
-            title: "Vault Hosts".to_owned(),
+            title: "Vault 主机".to_owned(),
             collapsed,
             host_count: ungrouped_vault.len(),
         });
@@ -121,10 +149,11 @@ pub fn build_tree_rows(
     }
 
     if !ungrouped_ssh_ro.is_empty() {
-        let collapsed = collapsed_sections.contains(&TreeSectionKind::SshConfigReadOnly);
+        let collapsed =
+            !filtering && collapsed_sections.contains(&TreeSectionKind::SshConfigReadOnly);
         rows.push(ExplorerTreeRow::Section {
             kind: TreeSectionKind::SshConfigReadOnly,
-            title: "~/.ssh/config (Read-Only)".to_owned(),
+            title: "~/.ssh/config (只读)".to_owned(),
             collapsed,
             host_count: ungrouped_ssh_ro.len(),
         });
@@ -140,6 +169,44 @@ pub fn build_tree_rows(
     }
 
     rows
+}
+
+fn host_matches_sidebar_filter(
+    host: &HostSummary,
+    group_paths: &HashMap<GroupId, String>,
+    terms: &[String],
+) -> bool {
+    let env_tag = match host.environment {
+        app_kernel::Environment::Dev => "dev",
+        app_kernel::Environment::Staging => "staging",
+        app_kernel::Environment::Prod => "prod",
+    };
+    let group_str = host
+        .group_id
+        .and_then(|gid| group_paths.get(&gid))
+        .map(String::as_str)
+        .unwrap_or("");
+    let haystack = format!(
+        "{} {} {} {} {} {} {} {} {}",
+        host.alias,
+        host.label,
+        host.hostname,
+        host.port,
+        host.user.as_deref().unwrap_or(""),
+        host.tags.join(" "),
+        host.jump_chain.join(" "),
+        env_tag,
+        group_str,
+    )
+    .to_ascii_lowercase();
+    terms.iter().all(|term| {
+        let cleaned = term.trim_start_matches(['#', '@']);
+        if term.starts_with("@jump") {
+            !host.jump_chain.is_empty()
+        } else {
+            haystack.contains(cleaned)
+        }
+    })
 }
 
 fn sort_hosts(list: &mut [&HostSummary]) {

@@ -18,8 +18,8 @@ use app_kernel::{
     AppCommand, AppEvent, DiskUsageSample, MetricsHost, MetricsSample, MetricsStatus,
     MetricsTarget, ProcessSample,
 };
-use app_kit::EnvironmentTokens;
-use rune::{Align, Color, El, TextStyle, TxHandler, col, el, row, text};
+use app_kit::{EnvironmentTokens, icons};
+use rune::{Align, Color, El, TextStyle, TxHandler, col, el, icon, row, spacer, text};
 use rune_kit::{BarChart, Cell, LineChart, SortDir, Table, TableColumn, TableState};
 
 /// Maximum number of rolling telemetry points retained for the CPU/Memory `LineChart`.
@@ -35,6 +35,8 @@ pub const METRICS_TOGGLE_BTN_KEY: &str = "vard-metrics-toggle-btn";
 pub const METRICS_CPU_MEM_CHART_KEY: &str = "vard-metrics-cpu-mem-chart";
 pub const METRICS_DISK_CHART_KEY: &str = "vard-metrics-disk-chart";
 pub const METRICS_PROCESS_TABLE_KEY: &str = "vard-metrics-process-table";
+pub const METRICS_FOOTER_BTN_KEY: &str = "vard-metrics-footer-btn";
+pub const METRICS_CLOSE_BTN_KEY: &str = "vard-metrics-close-btn";
 
 /// One rolling sample point rendered by the CPU / Memory `LineChart`.
 #[derive(Clone, Debug, PartialEq)]
@@ -391,8 +393,94 @@ impl MetricsBarState {
     }
 }
 
-/// Builds the lightweight monitoring bar element using real `rune-kit` `LineChart`, `BarChart`,
-/// and `Table` (`TableState`) widgets with a one-click enable/disable toggle button.
+/// Builds the ultra-compact inline metrics readout for the 26px bottom status bar
+/// (`CPU 18%  MEM 6.4G  DISK 42%` / `Metrics Idle` / `Metrics OFF`).
+pub fn build_metrics_footer_summary(
+    state: &MetricsBarState,
+    tokens: &EnvironmentTokens,
+    on_press: TxHandler,
+) -> El {
+    let mut content = row().gap(8.0).items_center();
+
+    if !state.is_enabled() {
+        content = content.child(
+            text("监控已关闭")
+                .font(TextStyle::new(11.0, 400.0))
+                .color(tokens.fg_muted),
+        );
+    } else if state.latest_cpu_pct.is_none() && state.latest_mem_total_kib == 0 {
+        content = content.child(
+            text("监控空闲")
+                .font(TextStyle::new(11.0, 400.0))
+                .color(tokens.fg_muted),
+        );
+    } else {
+        if let Some(cpu) = state.latest_cpu_pct {
+            content = content.child(
+                row()
+                    .gap(3.0)
+                    .items_center()
+                    .child(
+                        text("CPU")
+                            .font(TextStyle::new(10.5, 400.0).mono())
+                            .color(tokens.fg_muted),
+                    )
+                    .child(
+                        text(format!("{cpu:.0}%"))
+                            .font(TextStyle::new(10.5, 600.0).mono())
+                            .color(tokens.terminal_fg),
+                    ),
+            );
+        }
+        if state.latest_mem_total_kib > 0 {
+            content = content.child(
+                row()
+                    .gap(3.0)
+                    .items_center()
+                    .child(
+                        text("MEM")
+                            .font(TextStyle::new(10.5, 400.0).mono())
+                            .color(tokens.fg_muted),
+                    )
+                    .child(
+                        text(format_kib_short(state.latest_mem_used_kib))
+                            .font(TextStyle::new(10.5, 600.0).mono())
+                            .color(tokens.terminal_fg),
+                    ),
+            );
+        }
+        if let Some(root_disk) = state.disks.first() {
+            content = content.child(
+                row()
+                    .gap(3.0)
+                    .items_center()
+                    .child(
+                        text("DISK")
+                            .font(TextStyle::new(10.5, 400.0).mono())
+                            .color(tokens.fg_muted),
+                    )
+                    .child(
+                        text(format!("{:.0}%", root_disk.usage_percent()))
+                            .font(TextStyle::new(10.5, 600.0).mono())
+                            .color(tokens.terminal_fg),
+                    ),
+            );
+        }
+    }
+
+    el().key(METRICS_FOOTER_BTN_KEY)
+        .role("button")
+        .label("Toggle Agentless Metrics Popover")
+        .px(6.0)
+        .py(2.0)
+        .radius(4.0)
+        .hover_fill(tokens.hover_bg)
+        .on_press(on_press)
+        .child(content)
+}
+
+/// Builds the 388px floating agentless monitoring popover card using real `rune-kit` `LineChart`,
+/// `BarChart`, and `Table` (`TableState`) widgets matching `ref_09_metrics_popover_dark.png`.
 pub fn build_metrics_panel<S: 'static>(
     app: &S,
     get: impl Fn(&S) -> &MetricsBarState + Copy + 'static,
@@ -400,66 +488,76 @@ pub fn build_metrics_panel<S: 'static>(
     tokens: &EnvironmentTokens,
     on_toggle: TxHandler,
 ) -> El {
+    build_metrics_popover(app, get, get_mut, tokens, on_toggle, None)
+}
+
+/// Builds the 388px floating agentless monitoring popover with an optional close button callback.
+pub fn build_metrics_popover<S: 'static>(
+    app: &S,
+    get: impl Fn(&S) -> &MetricsBarState + Copy + 'static,
+    get_mut: impl Fn(&mut S) -> &mut MetricsBarState + Copy + 'static,
+    tokens: &EnvironmentTokens,
+    on_toggle: TxHandler,
+    on_close: Option<TxHandler>,
+) -> El {
     let state = get(app);
-    let header = build_header_row(state, tokens, on_toggle);
+    let header = build_header_row(state, tokens, on_toggle, on_close);
 
     if !state.is_enabled() {
         return col()
             .key(METRICS_BAR_KEY)
-            .w_full()
-            .px(8.0)
-            .py(5.0)
-            .radius(6.0)
-            .fill(tokens.header_bg)
-            .border(1.0, tokens.accent_border.alpha(0.3))
-            .clip_soft(6.0)
-            .child(header);
+            .w(388.0)
+            .px(12.0)
+            .py(10.0)
+            .gap(6.0)
+            .radius(8.0)
+            .fill(tokens.elevated_bg)
+            .border(1.0, tokens.border_strong)
+            .clip_soft(8.0)
+            .child(header)
+            .child(
+                text("指标采集已关闭 · 零远端 Exec 开销")
+                    .font(TextStyle::new(11.0, 400.0))
+                    .color(tokens.fg_muted),
+            );
     }
 
     let trend_card = build_cpu_mem_chart(state, get_mut, tokens);
     let disk_card = build_disk_bar_chart(state, get_mut, tokens);
     let proc_card = build_process_table(app, get, get_mut, tokens);
 
-    let body = row()
-        .key("vard-metrics-body")
-        .w_full()
-        .h(128.0)
-        .gap(8.0)
-        .items_stretch()
-        .clip_soft(4.0)
-        .child(trend_card)
-        .child(disk_card)
-        .child(proc_card);
-
     col()
         .key(METRICS_BAR_KEY)
-        .w_full()
-        .px(8.0)
-        .py(6.0)
-        .gap(6.0)
-        .radius(6.0)
-        .fill(tokens.header_bg)
-        .border(1.0, tokens.accent_border.alpha(0.45))
-        .clip_soft(6.0)
+        .w(388.0)
+        .px(12.0)
+        .py(12.0)
+        .gap(10.0)
+        .radius(8.0)
+        .fill(tokens.elevated_bg)
+        .border(1.0, tokens.border_strong)
+        .clip_soft(8.0)
         .child(header)
-        .child(body)
+        .child(trend_card)
+        .child(disk_card)
+        .child(proc_card)
 }
 
 fn build_header_row(
     state: &MetricsBarState,
     tokens: &EnvironmentTokens,
     on_toggle: TxHandler,
+    on_close: Option<TxHandler>,
 ) -> El {
     let (badge_bg, badge_fg) = status_badge_colors(&state.status, tokens);
     let status_badge = el()
         .key(METRICS_STATUS_BADGE_KEY)
-        .px(6.0)
-        .py(2.0)
-        .radius(4.0)
+        .px(5.0)
+        .py(1.5)
+        .radius(3.0)
         .fill(badge_bg)
         .child(
             text(state.status.short_label())
-                .font(TextStyle::new(10.0, 700.0).mono())
+                .font(TextStyle::new(9.5, 600.0).mono())
                 .color(badge_fg)
                 .single_line(),
         );
@@ -467,19 +565,17 @@ fn build_header_row(
     let host_label = state
         .target()
         .map(|t| t.host_label.as_str())
-        .unwrap_or("no active host");
-
-    let summary_text = format_header_summary(state);
+        .unwrap_or("无主机");
 
     let toggle_label = if state.is_enabled() {
-        "Disable Metrics"
+        "关闭指标采集"
     } else {
-        "Enable Metrics"
+        "开启指标采集"
     };
     let toggle_text = if state.is_enabled() {
-        "Metrics: ON"
+        "关闭采集"
     } else {
-        "Metrics: OFF"
+        "开启采集"
     };
 
     let toggle_btn = el()
@@ -489,45 +585,55 @@ fn build_header_row(
         .px(8.0)
         .py(3.0)
         .radius(4.0)
-        .fill(if state.is_enabled() {
-            tokens.badge_bg
-        } else {
-            tokens.surface_bg
-        })
-        .border(1.0, tokens.accent_border.alpha(0.5))
+        .fill(tokens.hover_bg)
+        .border(1.0, tokens.border_hairline)
         .on_press(on_toggle)
         .child(
             text(toggle_text)
-                .font(TextStyle::new(10.5, 600.0).mono())
-                .color(if state.is_enabled() {
-                    tokens.badge_fg
-                } else {
-                    tokens.status_fg
-                })
+                .font(TextStyle::new(10.5, 500.0))
+                .color(tokens.fg_secondary)
                 .single_line(),
         );
 
-    row()
+    let mut header = row()
         .key(METRICS_HEADER_KEY)
         .w_full()
         .h(22.0)
-        .gap(8.0)
+        .gap(6.0)
         .items_center()
-        .child(status_badge)
         .child(
-            text(format!("Metrics · {host_label}"))
-                .font(TextStyle::new(11.5, 600.0))
+            text("系统监控")
+                .font(TextStyle::new(12.0, 600.0))
                 .color(tokens.terminal_fg)
                 .single_line(),
         )
         .child(
-            text(summary_text)
+            text(host_label)
                 .font(TextStyle::new(11.0, 400.0).mono())
-                .color(tokens.status_fg)
-                .single_line(),
+                .color(tokens.fg_muted)
+                .truncate()
+                .shrink(),
         )
-        .child(el().grow(1.0).min_w(0.0))
-        .child(toggle_btn)
+        .child(status_badge)
+        .child(spacer())
+        .child(toggle_btn);
+
+    if let Some(close_h) = on_close {
+        header = header.child(
+            el().key(METRICS_CLOSE_BTN_KEY)
+                .role("button")
+                .label("Close Metrics")
+                .size(20.0, 20.0)
+                .radius(4.0)
+                .items_center()
+                .justify_center()
+                .hover_fill(tokens.hover_bg)
+                .on_press(close_h)
+                .child(icon(&icons::CLOSE, 11.0).color(tokens.fg_muted)),
+        );
+    }
+
+    header
 }
 
 fn build_cpu_mem_chart<S: 'static>(
@@ -550,12 +656,12 @@ fn build_cpu_mem_chart<S: 'static>(
     };
 
     let chart = LineChart::new(METRICS_CPU_MEM_CHART_KEY)
-        .label("CPU and Memory Trend")
+        .label("CPU 与内存趋势")
         .labels(labels)
         .series("CPU", cpu_vals)
-        .series("Memory", mem_vals)
+        .series("内存", mem_vals)
         .range(0.0, 100.0)
-        .height(64.0)
+        .height(68.0)
         .max_x_labels(4)
         .format(|v| format!("{v:.0}%"))
         .hovered(state.hovered_trend)
@@ -564,18 +670,24 @@ fn build_cpu_mem_chart<S: 'static>(
         })
         .build(&tokens.kit);
 
+    let summary_text = format_header_summary(state);
+
     col()
         .key("vard-metrics-trend-card")
-        .w(0.0)
-        .grow(1.15)
-        .min_w(0.0)
-        .h_full()
-        .px(8.0)
-        .py(6.0)
-        .gap(4.0)
-        .radius(5.0)
+        .w_full()
+        .px(10.0)
+        .py(8.0)
+        .gap(5.0)
+        .radius(6.0)
         .fill(tokens.surface_bg)
-        .clip_soft(5.0)
+        .border(1.0, tokens.border_hairline)
+        .clip_soft(6.0)
+        .child(
+            text(summary_text)
+                .font(TextStyle::new(10.5, 500.0).mono())
+                .color(tokens.fg_secondary)
+                .truncate(),
+        )
         .child(chart)
 }
 
@@ -595,7 +707,7 @@ fn build_disk_bar_chart<S: 'static>(
         });
 
     if state.disks.is_empty() {
-        bar = bar.bar("no mounts", f32::NAN);
+        bar = bar.bar("暂无挂载", f32::NAN);
     } else {
         for disk in state.disks.iter().take(MAX_DISK_BARS) {
             bar = bar.bar(truncate_label(&disk.mount, 16), disk.usage_percent());
@@ -604,20 +716,18 @@ fn build_disk_bar_chart<S: 'static>(
 
     col()
         .key("vard-metrics-disk-card")
-        .w(0.0)
-        .grow(0.85)
-        .min_w(0.0)
-        .h_full()
-        .px(8.0)
-        .py(6.0)
+        .w_full()
+        .px(10.0)
+        .py(8.0)
         .gap(4.0)
-        .radius(5.0)
+        .radius(6.0)
         .fill(tokens.surface_bg)
-        .clip_soft(5.0)
+        .border(1.0, tokens.border_hairline)
+        .clip_soft(6.0)
         .child(
-            text("Disk Mounts")
-                .font(TextStyle::new(10.5, 600.0))
-                .color(tokens.status_fg)
+            text("磁盘挂载")
+                .font(TextStyle::new(10.5, 500.0))
+                .color(tokens.fg_muted)
                 .single_line(),
         )
         .child(bar.build(&tokens.kit))
@@ -644,36 +754,29 @@ fn build_process_table<S: 'static>(
     .key(METRICS_PROCESS_TABLE_KEY)
     .column(
         TableColumn::new("pid", "PID")
-            .width(52.0)
-            .min(44.0)
+            .width(48.0)
+            .min(40.0)
             .align(Align::End)
             .sortable(),
     )
     .column(
-        TableColumn::new("cpu", "CPU%")
-            .width(56.0)
-            .min(48.0)
-            .align(Align::End)
+        TableColumn::new("cmd", "进程命令")
+            .flex(1.4)
+            .min(96.0)
             .sortable(),
     )
     .column(
-        TableColumn::new("mem", "MEM%")
-            .width(56.0)
-            .min(48.0)
-            .align(Align::End)
-            .sortable(),
-    )
-    .column(
-        TableColumn::new("rss", "RSS")
-            .width(66.0)
+        TableColumn::new("cpu", "CPU")
+            .width(62.0)
             .min(54.0)
             .align(Align::End)
             .sortable(),
     )
     .column(
-        TableColumn::new("cmd", "Process")
-            .flex(1.0)
-            .min(72.0)
+        TableColumn::new("rss", "RSS")
+            .width(76.0)
+            .min(64.0)
+            .align(Align::End)
             .sortable(),
     )
     .cell(move |s: &S, idx: usize, col_id: &str| {
@@ -681,11 +784,10 @@ fn build_process_table<S: 'static>(
             return Cell::text("");
         };
         match col_id {
-            "pid" => Cell::text(proc_row.pid.to_string()).mono(),
+            "pid" => Cell::text(proc_row.pid.to_string()).muted().mono(),
             "cpu" => Cell::text(format!("{:.1}%", proc_row.cpu_percent())).mono(),
-            "mem" => Cell::text(format!("{:.1}%", proc_row.mem_percent())).mono(),
             "rss" => Cell::text(format_kib_compact(proc_row.rss_kib)).mono(),
-            _ => Cell::text(proc_row.command.clone()),
+            _ => Cell::text(proc_row.command.clone()).mono(),
         }
     })
     .on_sort(move |s: &mut S, col_id: &str, dir: SortDir, _| {
@@ -693,44 +795,48 @@ fn build_process_table<S: 'static>(
     })
     .build(app, &tokens.kit)
     .w_full()
-    .h_full()
-    .min_h(0.0);
+    .h(120.0);
 
     col()
         .key("vard-metrics-process-card")
-        .w(0.0)
-        .grow(1.4)
-        .min_w(0.0)
-        .h_full()
-        .min_h(0.0)
-        .px(6.0)
-        .py(4.0)
-        .radius(5.0)
+        .w_full()
+        .radius(6.0)
         .fill(tokens.surface_bg)
-        .clip_soft(5.0)
+        .border(1.0, tokens.border_hairline)
+        .clip_soft(6.0)
         .child(table)
 }
 
 fn status_badge_colors(status: &MetricsStatus, tokens: &EnvironmentTokens) -> (Color, Color) {
     match status {
-        MetricsStatus::Active => (Color::srgb(0x14532D), Color::srgb(0x86EFAC)),
-        MetricsStatus::Idle => (tokens.badge_bg, tokens.badge_fg),
-        MetricsStatus::Disabled => (tokens.surface_bg, tokens.status_fg),
-        MetricsStatus::Degraded { .. } => (Color::srgb(0x78350F), Color::srgb(0xFDE68A)),
-        MetricsStatus::Unsupported { .. } => (Color::srgb(0x3F3F46), Color::srgb(0xE4E4E7)),
+        MetricsStatus::Active => (tokens.ok_bg, tokens.ok_fg),
+        MetricsStatus::Idle => (tokens.chrome_bg, tokens.fg_muted),
+        MetricsStatus::Disabled => (tokens.chrome_bg, tokens.fg_muted),
+        MetricsStatus::Degraded { .. } => (tokens.warn_bg, tokens.warn_fg),
+        MetricsStatus::Unsupported { .. } => (tokens.chrome_bg, tokens.fg_secondary),
+    }
+}
+
+fn format_kib_short(kib: u64) -> String {
+    if kib >= 1024 * 1024 {
+        format!("{:.1}G", kib as f64 / (1024.0 * 1024.0))
+    } else if kib >= 1024 {
+        format!("{:.0}M", kib as f64 / 1024.0)
+    } else {
+        format!("{kib}K")
     }
 }
 
 fn format_header_summary(state: &MetricsBarState) -> String {
     match state.status() {
-        MetricsStatus::Disabled => "off · 0 remote Exec overhead".to_owned(),
-        MetricsStatus::Idle => "waiting for sample (agentless SSH Exec)".to_owned(),
+        MetricsStatus::Disabled => "已关闭 · 0 远端 Exec 开销".to_owned(),
+        MetricsStatus::Idle => "等待采样（无 Agent SSH Exec）".to_owned(),
         MetricsStatus::Unsupported { reason } => reason.clone(),
         MetricsStatus::Degraded { reason } => {
             if let Some(mem_pct) = state.latest_mem_percent() {
-                format!("degraded ({reason}) · MEM {mem_pct:.1}%")
+                format!("降级 ({reason}) · MEM {mem_pct:.1}%")
             } else {
-                format!("degraded: {reason}")
+                format!("降级：{reason}")
             }
         }
         MetricsStatus::Active => {

@@ -631,7 +631,25 @@ fn headless_metrics_bar_renders_charts_and_table_within_bounds_and_toggles_clean
     );
     assert_eq!(rt.state.app_state.metrics_bar.history().len(), 2);
 
-    // Verify MetricsBar, header, badge, toggle button, LineChart, BarChart, and Process Table all
+    // Click the compact footer metrics summary trigger to open the floating 388px Metrics Popover.
+    assert_within_window(
+        &rt,
+        feature_metrics_bar::METRICS_FOOTER_BTN_KEY,
+        win_w,
+        win_h,
+    );
+    let (fx, fy) = rt
+        .find(feature_metrics_bar::METRICS_FOOTER_BTN_KEY)
+        .expect("metrics footer trigger");
+    rt.pointer_move(fx, fy);
+    rt.pointer_down(fx, fy);
+    rt.pointer_up(fx, fy);
+    for _ in 0..45 {
+        t += 1.0 / 60.0;
+        rt.frame(t);
+    }
+
+    // Verify MetricsBar popover, header, badge, toggle button, LineChart, BarChart, and Process Table all
     // render strictly within window bounds with zero overflow!
     for key in [
         METRICS_BAR_KEY,
@@ -654,8 +672,10 @@ fn headless_metrics_bar_renders_charts_and_table_within_bounds_and_toggles_clean
     rt.pointer_move(bx, by);
     rt.pointer_down(bx, by);
     rt.pointer_up(bx, by);
-    t += 1.0 / 60.0;
-    rt.frame(t);
+    for _ in 0..45 {
+        t += 1.0 / 60.0;
+        rt.frame(t);
+    }
 
     assert!(!rt.state.app_state.metrics_bar.is_enabled());
     assert_eq!(
@@ -678,8 +698,10 @@ fn headless_metrics_bar_renders_charts_and_table_within_bounds_and_toggles_clean
     rt.pointer_move(bx2, by2);
     rt.pointer_down(bx2, by2);
     rt.pointer_up(bx2, by2);
-    t += 1.0 / 60.0;
-    rt.frame(t);
+    for _ in 0..45 {
+        t += 1.0 / 60.0;
+        rt.frame(t);
+    }
 
     assert!(rt.state.app_state.metrics_bar.is_enabled());
     assert_within_window(&rt, METRICS_CPU_MEM_CHART_KEY, win_w, win_h);

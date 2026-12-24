@@ -194,6 +194,7 @@ fn cmdk_connecting_same_host_twice_opens_two_workspace_panes_with_single_ssh_aut
             group_id: None,
             tags: vec!["api".to_owned()],
             jump_chain: None,
+            auth_mode: None,
             identity_file: None,
             password: Some(SecretString::new("secret")),
             passphrase: None,
@@ -403,8 +404,10 @@ fn cmdk_connecting_same_host_twice_opens_two_workspace_panes_with_single_ssh_aut
             group_id: None,
             tags: vec!["web".to_owned()],
             jump_chain: Some(vec!["bastion-stg".to_owned()]),
+            auth_mode: app_kernel::HostAuthMode::Password,
             identity_file: None,
             password: Some(RedactedString::new("top-secret-password")),
+            passphrase: None,
             export_to_ssh_config: true,
             strict_danger_guard: false,
             auto_expect: false,
@@ -494,8 +497,10 @@ fn inline_proxyjump_hops_use_deterministic_endpoint_host_ids_and_upsert_rejects_
             group_id: None,
             tags: Vec::new(),
             jump_chain: Some(vec!["jump@bastion-a.internal:2222".to_owned()]),
+            auth_mode: app_kernel::HostAuthMode::Agent,
             identity_file: None,
             password: None,
+            passphrase: None,
             export_to_ssh_config: true,
             strict_danger_guard: false,
             auto_expect: false,
@@ -518,8 +523,10 @@ fn inline_proxyjump_hops_use_deterministic_endpoint_host_ids_and_upsert_rejects_
         group_id: None,
         tags: Vec::new(),
         jump_chain: Some(vec!["jump@bastion-b.internal:2222".to_owned()]),
+        auth_mode: app_kernel::HostAuthMode::Agent,
         identity_file: None,
         password: None,
+        passphrase: None,
         export_to_ssh_config: true,
         strict_danger_guard: false,
         auto_expect: false,
@@ -555,8 +562,10 @@ fn inline_proxyjump_hops_use_deterministic_endpoint_host_ids_and_upsert_rejects_
                 "jump@bastion-dup:22".to_owned(),
                 "jump@bastion-dup:22".to_owned(),
             ]),
+            auth_mode: app_kernel::HostAuthMode::Agent,
             identity_file: None,
             password: None,
+            passphrase: None,
             export_to_ssh_config: true,
             strict_danger_guard: false,
             auto_expect: false,
@@ -584,8 +593,10 @@ fn inline_proxyjump_hops_use_deterministic_endpoint_host_ids_and_upsert_rejects_
             group_id: None,
             tags: Vec::new(),
             jump_chain: None,
+            auth_mode: app_kernel::HostAuthMode::Agent,
             identity_file: None,
             password: None,
+            passphrase: None,
             export_to_ssh_config: true,
             strict_danger_guard: false,
             auto_expect: false,
@@ -593,4 +604,118 @@ fn inline_proxyjump_hops_use_deterministic_endpoint_host_ids_and_upsert_rejects_
         })
         .expect_err("renaming to an existing Vault alias must be rejected");
     assert!(dup_err.contains("already exists"));
+}
+
+#[test]
+fn host_auth_modes_resolve_password_prompt_key_and_preserve_saved_password() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    fs::create_dir_all(home_dir.join(".ssh")).expect("create .ssh");
+    let vault_cfg = VaultBootstrapConfig {
+        vault_path: tmp.path().join("vault.vard"),
+        home_dir,
+        secret_store: Arc::new(InMemorySecretStore::new()),
+        argon2_params: Argon2Params::fast_for_tests(),
+    };
+
+    let mut host = DesktopHost::new_with_vault(PaneId(1), "local-dev", Environment::Dev, vault_cfg);
+
+    // 1. Password auth saves encrypted password & resolves SshAuthMethod::Password.
+    let pw_id = host
+        .upsert_host(HostDraft {
+            host_id: None,
+            alias: "pw-srv".to_owned(),
+            label: Some("Password Server".to_owned()),
+            hostname: "10.0.5.1".to_owned(),
+            port: Some(22),
+            user: Some("root".to_owned()),
+            environment: Environment::Prod,
+            group_id: None,
+            tags: Vec::new(),
+            jump_chain: None,
+            auth_mode: app_kernel::HostAuthMode::Password,
+            identity_file: None,
+            password: Some(RedactedString::new("my-ssh-pass-123")),
+            passphrase: None,
+            export_to_ssh_config: true,
+            strict_danger_guard: false,
+            auto_expect: false,
+            auto_tmux_session: None,
+        })
+        .expect("create pw-srv");
+
+    let summary = host
+        .host_summaries()
+        .into_iter()
+        .find(|h| h.host_id == pw_id)
+        .expect("summary");
+    assert_eq!(summary.auth_mode, app_kernel::HostAuthMode::Password);
+    assert!(summary.has_saved_password);
+
+    let launch_pw = host.resolve_host_launch_for_test(pw_id).expect("launch pw");
+    assert_eq!(
+        launch_pw.connect.auth,
+        ssh_core::SshAuthMethod::Password("my-ssh-pass-123".to_owned())
+    );
+
+    // Editing another field with `password: None` preserves the existing saved password.
+    host.upsert_host(HostDraft {
+        host_id: Some(pw_id),
+        alias: "pw-srv".to_owned(),
+        label: Some("Password Server Updated".to_owned()),
+        hostname: "10.0.5.1".to_owned(),
+        port: Some(2222),
+        user: Some("root".to_owned()),
+        environment: Environment::Prod,
+        group_id: None,
+        tags: Vec::new(),
+        jump_chain: None,
+        auth_mode: app_kernel::HostAuthMode::Password,
+        identity_file: None,
+        password: None,
+        passphrase: None,
+        export_to_ssh_config: true,
+        strict_danger_guard: false,
+        auto_expect: false,
+        auto_tmux_session: None,
+    })
+    .expect("update pw-srv");
+    let launch_pw2 = host
+        .resolve_host_launch_for_test(pw_id)
+        .expect("launch pw2");
+    assert_eq!(
+        launch_pw2.connect.auth,
+        ssh_core::SshAuthMethod::Password("my-ssh-pass-123".to_owned())
+    );
+
+    // 2. PasswordPrompt resolves SshAuthMethod::PasswordPrompt and clears saved password.
+    let prompt_id = host
+        .upsert_host(HostDraft {
+            host_id: None,
+            alias: "prompt-srv".to_owned(),
+            label: None,
+            hostname: "10.0.5.2".to_owned(),
+            port: Some(22),
+            user: Some("admin".to_owned()),
+            environment: Environment::Staging,
+            group_id: None,
+            tags: Vec::new(),
+            jump_chain: None,
+            auth_mode: app_kernel::HostAuthMode::PasswordPrompt,
+            identity_file: None,
+            password: None,
+            passphrase: None,
+            export_to_ssh_config: true,
+            strict_danger_guard: false,
+            auto_expect: false,
+            auto_tmux_session: None,
+        })
+        .expect("create prompt-srv");
+    let launch_prompt = host
+        .resolve_host_launch_for_test(prompt_id)
+        .expect("launch prompt");
+    assert_eq!(
+        launch_prompt.connect.auth,
+        ssh_core::SshAuthMethod::PasswordPrompt
+    );
 }

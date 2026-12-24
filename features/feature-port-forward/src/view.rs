@@ -1,16 +1,17 @@
-//! Rune UI view for `feature-port-forward`: Tunnel card list (`-L`/`-R`/`-D` badge, endpoints,
-//! status badge, live TX/RX byte counters & active connections, Start/Stop switch, Edit, Delete)
-//! and inline `+ Tunnel` creation/edit form.
+//! Rune UI view for `feature-port-forward` tailored for the 372px unified right tool drawer
+//! matching `ref_04b_drawer_tunnels_dark.png`.
 
 use std::rc::Rc;
 
-use app_kernel::{TunnelCardProjection, TunnelId, TunnelKind, TunnelStatus};
+use app_kernel::{Environment, TunnelCardProjection, TunnelId, TunnelKind, TunnelStatus};
 use app_kit::EnvironmentTokens;
-use rune::{Color, El, TextStyle, Tx, col, el, row, text};
+use rune::{Color, El, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, el, row, spacer, text};
+use rune_kit::TextInput;
 
 use crate::{PortForwardAction, PortForwardState, TunnelFormField, format_bytes_compact};
 
 type ActionCallback<S> = Rc<dyn Fn(&mut S, PortForwardAction, &mut Tx)>;
+type StateMutCallback<S> = Rc<dyn Fn(&mut S) -> &mut PortForwardState>;
 
 pub const PORT_FORWARD_PANEL_KEY: &str = "vard-port-forward-panel";
 pub const PORT_FORWARD_HEADER_KEY: &str = "vard-port-forward-header";
@@ -49,13 +50,14 @@ pub fn tunnel_traffic_key(id: TunnelId) -> String {
     format!("vard-tunnel-traffic-{}", id.0)
 }
 
-/// Builds the Port Forward panel containing the header toolbar, optional inline `+ Tunnel` form,
-/// and live Tunnel cards.
+/// Builds the Port Forward vertical drawer view matching `vard_design_final.html`.
 pub fn build_port_forward_panel<S: 'static>(
     state: &PortForwardState,
     tokens: &EnvironmentTokens,
+    get_mut: impl Fn(&mut S) -> &mut PortForwardState + 'static,
     on_action: impl Fn(&mut S, PortForwardAction, &mut Tx) + 'static,
 ) -> El {
+    let get_mut: StateMutCallback<S> = Rc::new(get_mut);
     let on_action: ActionCallback<S> = Rc::new(on_action);
 
     let header = build_header(state, tokens, Rc::clone(&on_action));
@@ -63,39 +65,47 @@ pub fn build_port_forward_panel<S: 'static>(
     let mut panel = col()
         .key(PORT_FORWARD_PANEL_KEY)
         .w_full()
-        .px(8.0)
-        .py(6.0)
-        .gap(6.0)
-        .radius(6.0)
-        .fill(tokens.header_bg)
-        .border(1.0, tokens.accent_border.alpha(0.45))
-        .clip_soft(6.0)
-        .child(header);
+        .h_full()
+        .min_h(0.0)
+        .fill(tokens.chrome_bg)
+        .clip_soft(0.0)
+        .child(header)
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline));
 
     if state.is_form_open() {
-        panel = panel.child(build_tunnel_form(state, tokens, Rc::clone(&on_action)));
+        panel = panel
+            .child(build_tunnel_form(
+                state,
+                tokens,
+                Rc::clone(&get_mut),
+                Rc::clone(&on_action),
+            ))
+            .child(el().w_full().h(1.0).fill(tokens.border_hairline));
     }
 
     let cards = state.cards();
     let mut list = col()
         .key(PORT_FORWARD_LIST_KEY)
         .w_full()
-        .gap(5.0)
-        .clip_soft(4.0);
+        .grow(1.0)
+        .min_h(0.0)
+        .px(10.0)
+        .py(10.0)
+        .gap(8.0)
+        .scroll(ScrollSpec::default());
 
     if cards.is_empty() {
         list = list.child(
             el().key("vard-tunnel-empty")
                 .w_full()
-                .px(8.0)
-                .py(8.0)
-                .radius(5.0)
-                .fill(tokens.surface_bg)
+                .px(12.0)
+                .py(24.0)
+                .items_center()
+                .justify_center()
                 .child(
-                    text("No tunnels configured yet. Click + Tunnel to add a -L, -R, or -D rule.")
-                        .font(TextStyle::new(11.0, 400.0))
-                        .color(tokens.status_fg)
-                        .single_line(),
+                    text("暂无隧道")
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(tokens.fg_muted),
                 ),
         );
     } else {
@@ -112,8 +122,6 @@ fn build_header<S: 'static>(
     tokens: &EnvironmentTokens,
     on_action: ActionCallback<S>,
 ) -> El {
-    let active = state.active_tunnel_count();
-    let total = state.total_tunnel_count();
     let filter_only = state.filter_focused_host_only();
 
     let on_filter = Rc::clone(&on_action);
@@ -121,29 +129,30 @@ fn build_header<S: 'static>(
         .key(PORT_FORWARD_FILTER_BTN_KEY)
         .role("button")
         .label("Filter by Focused Host")
-        .px(7.0)
-        .py(3.0)
-        .radius(4.0)
+        .px(8.0)
+        .py(3.5)
+        .radius(5.0)
         .fill(if filter_only {
-            tokens.badge_bg
+            tokens.active_bg
         } else {
-            tokens.surface_bg
+            Color::TRANSPARENT
         })
-        .border(1.0, tokens.accent_border.alpha(0.45))
+        .border(1.0, tokens.border_hairline)
+        .hover_fill(tokens.hover_bg)
         .on_press(move |s: &mut S, tx: &mut Tx| {
             on_filter(s, PortForwardAction::ToggleHostFilter, tx);
         })
         .child(
             text(if filter_only {
-                "Host: Focused"
+                "当前主机"
             } else {
-                "Host: All"
+                "全部主机"
             })
-            .font(TextStyle::new(10.5, 600.0).mono())
+            .font(TextStyle::new(11.0, 400.0))
             .color(if filter_only {
-                tokens.badge_fg
+                tokens.terminal_fg
             } else {
-                tokens.status_fg
+                tokens.fg_muted
             })
             .single_line(),
         );
@@ -152,48 +161,36 @@ fn build_header<S: 'static>(
     let add_btn = el()
         .key(PORT_FORWARD_ADD_BTN_KEY)
         .role("button")
-        .label("Add Tunnel")
-        .px(8.0)
-        .py(3.0)
-        .radius(4.0)
-        .fill(tokens.badge_bg)
-        .border(1.0, tokens.accent_border.alpha(0.6))
+        .label("新建隧道")
+        .px(9.0)
+        .py(4.0)
+        .radius(5.0)
+        .fill(tokens.active_bg)
+        .border(1.0, tokens.border_strong)
+        .hover_fill(tokens.hover_bg)
         .on_press(move |s: &mut S, tx: &mut Tx| {
             on_add(s, PortForwardAction::OpenCreateForm, tx);
         })
         .child(
-            text("+ Tunnel")
-                .font(TextStyle::new(10.5, 700.0).mono())
-                .color(tokens.badge_fg)
-                .single_line(),
+            text(if state.is_form_open() {
+                "收起表单"
+            } else {
+                "+ 新建隧道"
+            })
+            .font(TextStyle::new(11.0, 500.0))
+            .color(tokens.terminal_fg)
+            .single_line(),
         );
 
     row()
         .key(PORT_FORWARD_HEADER_KEY)
         .w_full()
-        .h(24.0)
+        .px(10.0)
+        .py(8.0)
         .gap(8.0)
         .items_center()
-        .child(
-            text("Port Forwarding")
-                .font(TextStyle::new(11.5, 700.0))
-                .color(tokens.terminal_fg)
-                .single_line(),
-        )
-        .child(
-            el().px(6.0)
-                .py(2.0)
-                .radius(4.0)
-                .fill(tokens.surface_bg)
-                .child(
-                    text(format!("{active}/{total} active"))
-                        .font(TextStyle::new(10.0, 600.0).mono())
-                        .color(tokens.status_fg)
-                        .single_line(),
-                ),
-        )
-        .child(el().grow(1.0).min_w(0.0))
         .child(filter_btn)
+        .child(spacer())
         .child(add_btn)
 }
 
@@ -203,82 +200,81 @@ fn build_tunnel_card<S: 'static>(
     on_action: ActionCallback<S>,
 ) -> El {
     let tid = card.spec.id;
-    let (kind_bg, kind_fg) = kind_badge_colors(card.spec.kind);
-    let (status_bg, status_fg) = status_badge_colors(&card.status, tokens);
     let is_on = card.status.is_running_or_starting();
+    let is_err = matches!(card.status, TunnelStatus::Error(_));
+    let stg = EnvironmentTokens::badge_for(Environment::Staging, tokens.dark);
 
     let kind_badge = el()
         .key(tunnel_kind_badge_key(tid))
         .px(6.0)
         .py(2.0)
         .radius(4.0)
-        .fill(kind_bg)
+        .fill(tokens.hover_bg)
         .child(
             text(card.spec.kind.flag())
-                .font(TextStyle::new(10.0, 700.0).mono())
-                .color(kind_fg)
+                .font(TextStyle::new(10.0, 600.0).mono())
+                .color(tokens.fg_secondary)
                 .single_line(),
         );
 
+    let (status_bg, status_fg) = status_badge_colors(&card.status, tokens);
     let status_badge = el()
         .key(tunnel_status_badge_key(tid))
-        .px(6.0)
-        .py(2.0)
-        .radius(4.0)
+        .px(5.0)
+        .py(1.5)
+        .radius(3.0)
         .fill(status_bg)
         .child(
             text(card.status.short_label())
-                .font(TextStyle::new(10.0, 700.0).mono())
+                .font(TextStyle::new(9.5, 600.0).mono())
                 .color(status_fg)
                 .single_line(),
         );
 
+    // Real pill toggle switch matching `ref_04b_drawer_tunnels_dark.png`.
     let on_toggle = Rc::clone(&on_action);
-    let toggle_btn = el()
+    let knob = el()
+        .size(12.0, 12.0)
+        .radius(6.0)
+        .fill(Color::srgb(0xFFFFFF));
+    let mut toggle_switch = row()
         .key(tunnel_toggle_btn_key(tid))
         .role("button")
         .label(if is_on { "Stop Tunnel" } else { "Start Tunnel" })
-        .px(8.0)
-        .py(3.0)
-        .radius(4.0)
+        .size(32.0, 16.0)
+        .px(2.0)
+        .items_center()
+        .radius(8.0)
         .fill(if is_on {
-            Color::srgb(0x14532D)
+            tokens.ok_fg
         } else {
-            tokens.header_bg
+            tokens.active_bg
         })
-        .border(1.0, tokens.accent_border.alpha(0.5))
         .on_press(move |s: &mut S, tx: &mut Tx| {
             on_toggle(s, PortForwardAction::ToggleTunnel(tid), tx);
-        })
-        .child(
-            text(if is_on { "Stop" } else { "Start" })
-                .font(TextStyle::new(10.5, 600.0).mono())
-                .color(if is_on {
-                    Color::srgb(0x86EFAC)
-                } else {
-                    tokens.terminal_fg
-                })
-                .single_line(),
-        );
+        });
+    if is_on {
+        toggle_switch = toggle_switch.child(spacer()).child(knob);
+    } else {
+        toggle_switch = toggle_switch.child(knob).child(spacer());
+    }
 
     let on_edit = Rc::clone(&on_action);
     let edit_btn = el()
         .key(tunnel_edit_btn_key(tid))
         .role("button")
         .label("Edit Tunnel")
-        .px(6.0)
-        .py(3.0)
+        .px(4.0)
+        .py(2.0)
         .radius(4.0)
-        .fill(tokens.header_bg)
-        .border(1.0, tokens.accent_border.alpha(0.35))
+        .hover_fill(tokens.hover_bg)
         .on_press(move |s: &mut S, tx: &mut Tx| {
             on_edit(s, PortForwardAction::OpenEditForm(tid), tx);
         })
         .child(
-            text("Edit")
-                .font(TextStyle::new(10.0, 600.0).mono())
-                .color(tokens.status_fg)
-                .single_line(),
+            text("✎")
+                .font(TextStyle::new(10.5, 400.0))
+                .color(tokens.fg_muted),
         );
 
     let on_delete = Rc::clone(&on_action);
@@ -286,69 +282,79 @@ fn build_tunnel_card<S: 'static>(
         .key(tunnel_delete_btn_key(tid))
         .role("button")
         .label("Delete Tunnel")
-        .px(6.0)
-        .py(3.0)
+        .px(4.0)
+        .py(2.0)
         .radius(4.0)
-        .fill(tokens.header_bg)
-        .border(1.0, Color::srgb(0x7F1D1D))
+        .hover_fill(tokens.err_bg)
         .on_press(move |s: &mut S, tx: &mut Tx| {
             on_delete(s, PortForwardAction::DeleteTunnel(tid), tx);
         })
         .child(
-            text("Del")
-                .font(TextStyle::new(10.0, 600.0).mono())
-                .color(Color::srgb(0xFCA5A5))
-                .single_line(),
+            text("✕")
+                .font(TextStyle::new(10.0, 500.0))
+                .color(tokens.fg_muted),
         );
 
     let endpoint = card.spec.endpoint_summary(card.effective_bind_port);
-    let traffic_text = format!(
-        "TX {} · RX {} · {} conn",
-        format_bytes_compact(card.traffic.bytes_tx),
-        format_bytes_compact(card.traffic.bytes_rx),
-        card.traffic.active_connections,
-    );
+    let traffic_text = if is_on {
+        format!(
+            "↑{} ↓{} · {} 连接",
+            format_bytes_compact(card.traffic.bytes_tx),
+            format_bytes_compact(card.traffic.bytes_rx),
+            card.traffic.active_connections,
+        )
+    } else {
+        "已停止".to_owned()
+    };
 
-    let top_row = row()
+    let mut top_row = row()
         .w_full()
         .gap(6.0)
         .items_center()
         .child(kind_badge)
         .child(
             text(card.spec.name.clone())
-                .font(TextStyle::new(11.5, 600.0))
+                .font(TextStyle::new(12.0, 500.0))
                 .color(tokens.terminal_fg)
-                .single_line(),
-        )
-        .child(
-            text(format!("@ {}", card.host_label))
-                .font(TextStyle::new(10.5, 500.0).mono())
-                .color(tokens.status_fg)
-                .single_line(),
-        )
-        .child(status_badge)
-        .child(el().grow(1.0).min_w(0.0))
-        .child(toggle_btn)
-        .child(edit_btn)
-        .child(delete_btn);
+                .truncate()
+                .grow(1.0)
+                .shrink(),
+        );
+    if is_err {
+        top_row = top_row
+            .child(status_badge)
+            .child(edit_btn)
+            .child(delete_btn)
+            .child(toggle_switch);
+    } else {
+        top_row = top_row
+            .child(edit_btn)
+            .child(delete_btn)
+            .child(el().key(tunnel_status_badge_key(tid)).child(toggle_switch));
+    }
 
-    let detail_row = row()
+    let endpoint_row = text(endpoint)
+        .font(TextStyle::new(11.0, 400.0).mono())
+        .color(tokens.fg_secondary)
+        .truncate();
+
+    let meta_row = row()
         .w_full()
-        .gap(10.0)
+        .gap(8.0)
         .items_center()
         .child(
-            el().w(0.0).grow(1.0).min_w(0.0).clip_soft(0.0).child(
-                text(endpoint)
-                    .font(TextStyle::new(10.5, 500.0).mono())
-                    .color(tokens.terminal_fg)
-                    .single_line(),
-            ),
+            text(format!("via {}", card.host_label))
+                .font(TextStyle::new(10.5, 400.0).mono())
+                .color(tokens.fg_muted)
+                .truncate()
+                .grow(1.0)
+                .shrink(),
         )
         .child(
             el().key(tunnel_traffic_key(tid)).child(
                 text(traffic_text)
-                    .font(TextStyle::new(10.0, 500.0).mono())
-                    .color(tokens.status_fg)
+                    .font(TextStyle::new(10.5, 400.0).mono())
+                    .color(tokens.fg_muted)
                     .single_line(),
             ),
         );
@@ -356,22 +362,30 @@ fn build_tunnel_card<S: 'static>(
     let mut card_col = col()
         .key(tunnel_card_key(tid))
         .w_full()
-        .px(8.0)
-        .py(6.0)
-        .gap(4.0)
-        .radius(5.0)
+        .px(11.0)
+        .py(10.0)
+        .gap(5.0)
+        .radius(8.0)
         .fill(tokens.surface_bg)
-        .border(1.0, tokens.accent_border.alpha(0.3))
-        .clip_soft(5.0)
+        .border(
+            1.0,
+            if is_err {
+                stg.dot
+            } else {
+                tokens.border_hairline
+            },
+        )
+        .clip_soft(8.0)
         .child(top_row)
-        .child(detail_row);
+        .child(endpoint_row)
+        .child(meta_row);
 
     if let TunnelStatus::Error(ref reason) = card.status {
         card_col = card_col.child(
-            text(format!("Error: {reason}"))
+            text(format!("错误：{reason}"))
                 .font(TextStyle::new(10.0, 500.0).mono())
-                .color(Color::srgb(0xFCA5A5))
-                .single_line(),
+                .color(tokens.err_fg)
+                .truncate(),
         );
     }
 
@@ -381,14 +395,10 @@ fn build_tunnel_card<S: 'static>(
 fn build_tunnel_form<S: 'static>(
     state: &PortForwardState,
     tokens: &EnvironmentTokens,
+    get_mut: StateMutCallback<S>,
     on_action: ActionCallback<S>,
 ) -> El {
     let ed = state.editor();
-    let title = if ed.editing_id.is_some() {
-        "Edit Tunnel"
-    } else {
-        "New Tunnel"
-    };
 
     let kind_pills = row()
         .gap(4.0)
@@ -417,29 +427,29 @@ fn build_tunnel_form<S: 'static>(
         .key("vard-tunnel-form-autostart")
         .role("button")
         .label("Toggle Auto-Start")
-        .px(6.0)
-        .py(3.0)
-        .radius(4.0)
+        .px(7.0)
+        .py(3.5)
+        .radius(5.0)
         .fill(if ed.auto_start {
-            tokens.badge_bg
+            tokens.active_bg
         } else {
-            tokens.header_bg
+            tokens.chrome_bg
         })
-        .border(1.0, tokens.accent_border.alpha(0.4))
+        .border(1.0, tokens.border_hairline)
         .on_press(move |s: &mut S, tx: &mut Tx| {
             on_auto(s, PortForwardAction::ToggleFormAutoStart, tx);
         })
         .child(
             text(if ed.auto_start {
-                "Auto: ON"
+                "自启：开"
             } else {
-                "Auto: OFF"
+                "自启：关"
             })
-            .font(TextStyle::new(10.0, 600.0).mono())
+            .font(TextStyle::new(10.0, 500.0))
             .color(if ed.auto_start {
-                tokens.badge_fg
+                tokens.terminal_fg
             } else {
-                tokens.status_fg
+                tokens.fg_muted
             })
             .single_line(),
         );
@@ -448,130 +458,139 @@ fn build_tunnel_form<S: 'static>(
     let save_btn = el()
         .key(PORT_FORWARD_FORM_SAVE_BTN_KEY)
         .role("button")
-        .label("Save Tunnel")
-        .px(8.0)
-        .py(3.0)
-        .radius(4.0)
-        .fill(Color::srgb(0x14532D))
-        .border(1.0, Color::srgb(0x22C55E))
+        .label("保存隧道")
+        .px(10.0)
+        .py(4.5)
+        .radius(5.0)
+        .fill(tokens.btn_primary_bg)
         .on_press(move |s: &mut S, tx: &mut Tx| {
             on_save(s, PortForwardAction::SubmitForm, tx);
         })
         .child(
-            text("Save")
-                .font(TextStyle::new(10.5, 700.0).mono())
-                .color(Color::srgb(0x86EFAC))
-                .single_line(),
+            text(if ed.editing_id.is_some() {
+                "保存修改"
+            } else {
+                "保存并启动"
+            })
+            .font(TextStyle::new(11.0, 600.0))
+            .color(tokens.btn_primary_fg)
+            .single_line(),
         );
 
     let on_cancel = Rc::clone(&on_action);
     let cancel_btn = el()
         .key(PORT_FORWARD_FORM_CANCEL_BTN_KEY)
         .role("button")
-        .label("Cancel Tunnel Form")
-        .px(7.0)
-        .py(3.0)
-        .radius(4.0)
-        .fill(tokens.header_bg)
-        .border(1.0, tokens.accent_border.alpha(0.35))
+        .label("取消")
+        .px(8.0)
+        .py(4.5)
+        .radius(5.0)
+        .fill(tokens.hover_bg)
         .on_press(move |s: &mut S, tx: &mut Tx| {
             on_cancel(s, PortForwardAction::CancelForm, tx);
         })
         .child(
-            text("Cancel")
-                .font(TextStyle::new(10.5, 600.0).mono())
-                .color(tokens.status_fg)
+            text("取消")
+                .font(TextStyle::new(11.0, 500.0))
+                .color(tokens.fg_secondary)
                 .single_line(),
         );
 
-    let mut fields = row()
+    let row1 = row().w_full().gap(6.0).child(form_field_box(
+        "Name",
+        "名称",
+        ed.edit_for(TunnelFormField::Name),
+        TunnelFormField::Name,
+        tokens,
+        Rc::clone(&get_mut),
+        Rc::clone(&on_action),
+    ));
+
+    let row2 = row()
         .w_full()
         .gap(6.0)
-        .items_center()
         .child(form_field_box(
-            "Name",
-            &ed.name,
-            TunnelFormField::Name,
-            ed.active_field == TunnelFormField::Name,
-            tokens,
-            Rc::clone(&on_action),
-        ))
-        .child(form_field_box(
-            "Bind Addr",
-            &ed.bind_addr,
+            "Bind",
+            "监听",
+            ed.edit_for(TunnelFormField::BindAddr),
             TunnelFormField::BindAddr,
-            ed.active_field == TunnelFormField::BindAddr,
             tokens,
+            Rc::clone(&get_mut),
             Rc::clone(&on_action),
         ))
         .child(form_field_box(
-            "Bind Port",
-            &ed.bind_port,
+            "Port",
+            "端口",
+            ed.edit_for(TunnelFormField::BindPort),
             TunnelFormField::BindPort,
-            ed.active_field == TunnelFormField::BindPort,
             tokens,
+            Rc::clone(&get_mut),
             Rc::clone(&on_action),
         ));
-
-    if ed.kind.requires_target() {
-        fields = fields
-            .child(form_field_box(
-                "Target Host",
-                &ed.target_host,
-                TunnelFormField::TargetHost,
-                ed.active_field == TunnelFormField::TargetHost,
-                tokens,
-                Rc::clone(&on_action),
-            ))
-            .child(form_field_box(
-                "Target Port",
-                &ed.target_port,
-                TunnelFormField::TargetPort,
-                ed.active_field == TunnelFormField::TargetPort,
-                tokens,
-                Rc::clone(&on_action),
-            ));
-    }
 
     let mut form = col()
         .key(PORT_FORWARD_FORM_KEY)
         .w_full()
-        .px(8.0)
-        .py(6.0)
+        .px(10.0)
+        .py(10.0)
         .gap(6.0)
-        .radius(5.0)
         .fill(tokens.surface_bg)
-        .border(1.0, tokens.accent_border.alpha(0.55))
-        .clip_soft(5.0)
         .child(
             row()
                 .w_full()
-                .gap(8.0)
+                .gap(6.0)
                 .items_center()
-                .child(
-                    text(title)
-                        .font(TextStyle::new(11.0, 700.0))
-                        .color(tokens.terminal_fg)
-                        .single_line(),
-                )
                 .child(kind_pills)
-                .child(el().grow(1.0).min_w(0.0))
-                .child(auto_btn)
-                .child(save_btn)
-                .child(cancel_btn),
+                .child(spacer())
+                .child(auto_btn),
         )
-        .child(fields);
+        .child(row1)
+        .child(row2);
+
+    if ed.kind.requires_target() {
+        form = form.child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .child(form_field_box(
+                    "Target",
+                    "目标",
+                    ed.edit_for(TunnelFormField::TargetHost),
+                    TunnelFormField::TargetHost,
+                    tokens,
+                    Rc::clone(&get_mut),
+                    Rc::clone(&on_action),
+                ))
+                .child(form_field_box(
+                    "TPort",
+                    "目标端口",
+                    ed.edit_for(TunnelFormField::TargetPort),
+                    TunnelFormField::TargetPort,
+                    tokens,
+                    Rc::clone(&get_mut),
+                    Rc::clone(&on_action),
+                )),
+        );
+    }
 
     if let Some(ref err) = ed.validation_error {
         form = form.child(
             text(err.clone())
-                .font(TextStyle::new(10.0, 500.0).mono())
-                .color(Color::srgb(0xFCA5A5))
-                .single_line(),
+                .font(TextStyle::new(10.5, 500.0).mono())
+                .color(tokens.err_fg)
+                .truncate(),
         );
     }
 
-    form
+    form.child(
+        row()
+            .w_full()
+            .gap(6.0)
+            .items_center()
+            .child(spacer())
+            .child(cancel_btn)
+            .child(save_btn),
+    )
 }
 
 fn kind_pill<S: 'static>(
@@ -580,93 +599,93 @@ fn kind_pill<S: 'static>(
     tokens: &EnvironmentTokens,
     on_action: ActionCallback<S>,
 ) -> El {
-    let (bg, fg) = if selected {
-        kind_badge_colors(kind)
-    } else {
-        (tokens.header_bg, tokens.status_fg)
-    };
     el().key(format!("vard-tunnel-form-kind-{}", kind.flag()))
         .role("button")
         .label(format!("Select {} {}", kind.flag(), kind.short_label()))
-        .px(6.0)
-        .py(2.0)
+        .px(7.0)
+        .py(3.0)
         .radius(4.0)
-        .fill(bg)
+        .fill(if selected {
+            tokens.active_bg
+        } else {
+            tokens.chrome_bg
+        })
         .border(
             1.0,
-            tokens.accent_border.alpha(if selected { 0.7 } else { 0.3 }),
+            if selected {
+                tokens.border_strong
+            } else {
+                tokens.border_hairline
+            },
         )
         .on_press(move |s: &mut S, tx: &mut Tx| {
             on_action(s, PortForwardAction::SetFormKind(kind), tx);
         })
         .child(
             text(format!("{} {}", kind.flag(), kind.short_label()))
-                .font(TextStyle::new(10.0, 600.0).mono())
-                .color(fg)
-                .single_line(),
-        )
-}
-
-fn form_field_box<S: 'static>(
-    label: &'static str,
-    value: &str,
-    field: TunnelFormField,
-    active: bool,
-    tokens: &EnvironmentTokens,
-    on_action: ActionCallback<S>,
-) -> El {
-    let display = if value.is_empty() {
-        format!("{label}...")
-    } else {
-        value.to_owned()
-    };
-    el().key(format!("vard-tunnel-field-{label}"))
-        .role("button")
-        .label(format!("Edit {label}"))
-        .w(0.0)
-        .grow(1.0)
-        .min_w(0.0)
-        .px(6.0)
-        .py(4.0)
-        .radius(4.0)
-        .fill(tokens.header_bg)
-        .border(
-            1.0,
-            if active {
-                tokens.accent_border
-            } else {
-                tokens.accent_border.alpha(0.3)
-            },
-        )
-        .clip_soft(4.0)
-        .on_press(move |s: &mut S, tx: &mut Tx| {
-            on_action(s, PortForwardAction::FocusFormField(field), tx);
-        })
-        .child(
-            text(format!("{label}: {display}"))
                 .font(TextStyle::new(10.0, 500.0).mono())
-                .color(if value.is_empty() {
-                    tokens.status_fg
-                } else {
+                .color(if selected {
                     tokens.terminal_fg
+                } else {
+                    tokens.fg_muted
                 })
                 .single_line(),
         )
 }
 
-fn kind_badge_colors(kind: TunnelKind) -> (Color, Color) {
-    match kind {
-        TunnelKind::Local => (Color::srgb(0x1E3A8A), Color::srgb(0x93C5FD)),
-        TunnelKind::Remote => (Color::srgb(0x581C87), Color::srgb(0xD8B4FE)),
-        TunnelKind::Dynamic => (Color::srgb(0x134E4A), Color::srgb(0x5EEAD4)),
-    }
+#[allow(clippy::too_many_arguments)]
+fn form_field_box<S: 'static>(
+    key_suffix: &'static str,
+    label: &'static str,
+    edit: &rune::TextEdit,
+    field: TunnelFormField,
+    tokens: &EnvironmentTokens,
+    get_mut: StateMutCallback<S>,
+    on_action: ActionCallback<S>,
+) -> El {
+    let act_change = Rc::clone(&on_action);
+    let act_focus = Rc::clone(&on_action);
+    let act_submit = Rc::clone(&on_action);
+    let act_esc = Rc::clone(&on_action);
+    el().key(format!("vard-tunnel-field-{key_suffix}"))
+        .w(0.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .child(
+            TextInput::new(edit)
+                .label(format!("编辑{label}"))
+                .placeholder(format!("{label}..."))
+                .width(None)
+                .height(28.0)
+                .text_style(TextStyle::new(10.5, 400.0).mono().lh(15.0))
+                .on_edit(move |s: &mut S| get_mut(s).editor_mut().edit_for_mut(field))
+                .on_change(move |s: &mut S, tx: &mut Tx| {
+                    act_change(s, PortForwardAction::SyncFormFromEdits, tx);
+                })
+                .on_focus_change(move |s: &mut S, focused: bool, tx: &mut Tx| {
+                    if focused {
+                        act_focus(s, PortForwardAction::FocusFormField(field), tx);
+                    }
+                })
+                .on_submit(move |s: &mut S, tx: &mut Tx| {
+                    act_submit(s, PortForwardAction::SubmitForm, tx);
+                })
+                .on_key_preview(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+                    if ev.key == Key::Escape {
+                        act_esc(s, PortForwardAction::CancelForm, tx);
+                        return true;
+                    }
+                    false
+                })
+                .build(&tokens.kit),
+        )
 }
 
 fn status_badge_colors(status: &TunnelStatus, tokens: &EnvironmentTokens) -> (Color, Color) {
     match status {
-        TunnelStatus::Active => (Color::srgb(0x14532D), Color::srgb(0x86EFAC)),
-        TunnelStatus::Starting => (Color::srgb(0x78350F), Color::srgb(0xFDE68A)),
-        TunnelStatus::Stopped => (tokens.header_bg, tokens.status_fg),
-        TunnelStatus::Error(_) => (Color::srgb(0x7F1D1D), Color::srgb(0xFCA5A5)),
+        TunnelStatus::Active => (tokens.ok_bg, tokens.ok_fg),
+        TunnelStatus::Starting => (tokens.warn_bg, tokens.warn_fg),
+        TunnelStatus::Stopped => (tokens.chrome_bg, tokens.fg_muted),
+        TunnelStatus::Error(_) => (tokens.err_bg, tokens.err_fg),
     }
 }

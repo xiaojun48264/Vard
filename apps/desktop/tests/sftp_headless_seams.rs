@@ -8,14 +8,15 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use app_kernel::{
-    AppCommand, Environment, HostId, SftpEntry, SftpEntryKind, SftpTransferDirection,
+    AppCommand, Environment, HostId, PaneId, SftpEntry, SftpEntryKind, SftpTransferDirection,
     SftpTransferId, SftpTransferItem, SftpTransferStatus,
 };
 use feature_sftp_browser::{
     SFTP_FILE_TABLE_KEY, SFTP_FOLLOW_CWD_BTN_KEY, SFTP_MKDIR_BTN_KEY,
     SFTP_NAME_PROMPT_CANCEL_BTN_KEY, SFTP_NAME_PROMPT_KEY, SFTP_PANEL_KEY, SFTP_RENAME_BTN_KEY,
-    SFTP_TRANSFER_QUEUE_KEY,
+    SFTP_SHOW_HIDDEN_BTN_KEY, SFTP_TRANSFER_QUEUE_KEY,
 };
+use feature_terminal_surface::pane_viewport_key;
 use rune::{Env, Runtime};
 use russh::keys::{Algorithm, PrivateKey};
 use russh::server::{Auth, ChannelOpenHandle, Msg, Server as _, Session};
@@ -99,6 +100,23 @@ fn headless_virtualized_sftp_browser_renders_large_directory_and_transfers_withi
             permissions: Some(if is_dir { 0o755 } else { 0o644 }),
         });
     }
+    // Include dot-prefixed hidden file & folder to verify hidden-file filtering toggle.
+    large_entries.push(SftpEntry {
+        path: "/workspace/.env".to_owned(),
+        name: ".env".to_owned(),
+        kind: SftpEntryKind::File,
+        size: 128,
+        modified_epoch_secs: Some(1_700_000_999),
+        permissions: Some(0o600),
+    });
+    large_entries.push(SftpEntry {
+        path: "/workspace/.ssh".to_owned(),
+        name: ".ssh".to_owned(),
+        kind: SftpEntryKind::Directory,
+        size: 4096,
+        modified_epoch_secs: Some(1_700_000_999),
+        permissions: Some(0o700),
+    });
     rt.state.app_state.sftp.set_entries_for_test(large_entries);
     rt.state
         .app_state
@@ -125,13 +143,60 @@ fn headless_virtualized_sftp_browser_renders_large_directory_and_transfers_withi
     assert_within_window(&rt, SFTP_PANEL_KEY, win_w, win_h);
     assert_within_window(&rt, SFTP_FILE_TABLE_KEY, win_w, win_h);
     assert_within_window(&rt, SFTP_FOLLOW_CWD_BTN_KEY, win_w, win_h);
+    assert_within_window(&rt, SFTP_SHOW_HIDDEN_BTN_KEY, win_w, win_h);
     assert_within_window(&rt, SFTP_RENAME_BTN_KEY, win_w, win_h);
     assert_within_window(&rt, SFTP_TRANSFER_QUEUE_KEY, win_w, win_h);
 
-    // Clicking +Dir opens the inline name prompt cleanly within bounds, and cancel closes it.
+    // Hidden files/folders are hidden by default; clicking `.*` toggles them visible immediately.
+    assert!(!rt.state.app_state.sftp.show_hidden());
+    assert!(
+        !rt.state
+            .app_state
+            .sftp
+            .visible_entries()
+            .iter()
+            .any(|e| e.name.starts_with('.')),
+        "dotfiles and dotfolders must be filtered out while show_hidden is false"
+    );
+    click_key(&mut rt, SFTP_SHOW_HIDDEN_BTN_KEY, &mut t);
+    assert!(rt.state.app_state.sftp.show_hidden());
+    assert!(
+        rt.state
+            .app_state
+            .sftp
+            .visible_entries()
+            .iter()
+            .any(|e| e.name == ".env")
+            && rt
+                .state
+                .app_state
+                .sftp
+                .visible_entries()
+                .iter()
+                .any(|e| e.name == ".ssh"),
+        "toggling show_hidden on must display hidden files and folders"
+    );
+
+    // Clicking +Dir opens the inline name prompt cleanly within bounds and auto-focuses its input;
+    // clicking back into the terminal viewport releases prompt capture so terminal commands work.
     click_key(&mut rt, SFTP_MKDIR_BTN_KEY, &mut t);
     assert!(rt.state.app_state.sftp.is_name_prompt_open());
+    assert!(rt.state.app_state.sftp.is_name_prompt_focused());
     assert_within_window(&rt, SFTP_NAME_PROMPT_KEY, win_w, win_h);
+    let [vx, vy, vw, vh] = rt
+        .presented(&pane_viewport_key(PaneId(1)))
+        .expect("terminal viewport rect")
+        .0;
+    rt.pointer_down(vx + vw * 0.5, vy + vh * 0.5);
+    rt.pointer_up(vx + vw * 0.5, vy + vh * 0.5);
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    assert!(
+        rt.state.app_state.sftp.is_name_prompt_open()
+            && !rt.state.app_state.sftp.is_name_prompt_focused()
+            && !rt.state.app_state.sftp.is_name_prompt_capturing(),
+        "clicking terminal viewport while +Dir prompt is open must release prompt input capture to terminal"
+    );
     click_key(&mut rt, SFTP_NAME_PROMPT_CANCEL_BTN_KEY, &mut t);
     assert!(!rt.state.app_state.sftp.is_name_prompt_open());
 

@@ -15,6 +15,7 @@ use app_kernel::{
     SftpTransferId, SftpTransferItem, TabId, join_remote_path, normalize_remote_path,
     parent_remote_path, sanitize_local_filename,
 };
+use rune::TextEdit;
 use rune_kit::diff::{DiffMode, DiffState, FileDiff};
 use rune_kit::{SortDir, TableState};
 use vt_core::{TerminalKey, TerminalModifiers};
@@ -27,7 +28,8 @@ pub use view::{
     SFTP_EDIT_BTN_KEY, SFTP_FILE_TABLE_KEY, SFTP_FOLLOW_CWD_BTN_KEY, SFTP_MKDIR_BTN_KEY,
     SFTP_NAME_PROMPT_CANCEL_BTN_KEY, SFTP_NAME_PROMPT_CONFIRM_BTN_KEY, SFTP_NAME_PROMPT_INPUT_KEY,
     SFTP_NAME_PROMPT_KEY, SFTP_PANEL_KEY, SFTP_REFRESH_BTN_KEY, SFTP_RENAME_BTN_KEY,
-    SFTP_TRANSFER_QUEUE_KEY, SFTP_UP_BTN_KEY, build_sftp_diff_overlay, build_sftp_panel,
+    SFTP_SHOW_HIDDEN_BTN_KEY, SFTP_TRANSFER_QUEUE_KEY, SFTP_UP_BTN_KEY, SftpContextHandler,
+    SftpContextTarget, build_sftp_diff_overlay, build_sftp_panel, build_sftp_panel_with_context,
 };
 
 /// Active inline name prompt kind in the SFTP browser panel (`+Dir` or `Rename`).
@@ -78,6 +80,8 @@ pub struct SftpBrowserState {
     loading: bool,
     last_error: Option<String>,
     entries: Vec<SftpEntry>,
+    visible_entries: Vec<SftpEntry>,
+    show_hidden: bool,
     transfers: Vec<SftpTransferItem>,
     active_edits: Vec<SftpEditSessionUi>,
     active_diff_edit_id: Option<SftpEditId>,
@@ -90,6 +94,8 @@ pub struct SftpBrowserState {
     default_download_dir: PathBuf,
     mkdir_counter: u64,
     name_prompt: Option<SftpNamePrompt>,
+    name_prompt_edit: TextEdit,
+    name_prompt_focused: bool,
 }
 
 impl fmt::Debug for SftpBrowserState {
@@ -142,6 +148,8 @@ impl SftpBrowserState {
             loading: false,
             last_error: None,
             entries: Vec::new(),
+            visible_entries: Vec::new(),
+            show_hidden: false,
             transfers: Vec::new(),
             active_edits: Vec::new(),
             active_diff_edit_id: None,
@@ -154,6 +162,8 @@ impl SftpBrowserState {
             default_download_dir,
             mkdir_counter: 0,
             name_prompt: None,
+            name_prompt_edit: TextEdit::default(),
+            name_prompt_focused: false,
         }
     }
 
@@ -201,6 +211,31 @@ impl SftpBrowserState {
         &self.entries
     }
 
+    /// Entries currently visible in the SFTP file table after applying the hidden-files filter.
+    pub fn visible_entries(&self) -> &[SftpEntry] {
+        &self.visible_entries
+    }
+
+    /// Whether dot-prefixed hidden files and folders (e.g. `.env`, `.ssh`) are displayed.
+    pub fn show_hidden(&self) -> bool {
+        self.show_hidden
+    }
+
+    pub fn set_show_hidden(&mut self, show: bool) -> bool {
+        if self.show_hidden == show {
+            return false;
+        }
+        self.show_hidden = show;
+        self.rebuild_visible_entries();
+        true
+    }
+
+    pub fn toggle_show_hidden(&mut self) -> bool {
+        self.show_hidden = !self.show_hidden;
+        self.rebuild_visible_entries();
+        true
+    }
+
     pub fn transfers(&self) -> &[SftpTransferItem] {
         &self.transfers
     }
@@ -217,14 +252,52 @@ impl SftpBrowserState {
         self.name_prompt.is_some()
     }
 
+    pub fn is_name_prompt_focused(&self) -> bool {
+        self.name_prompt_focused
+    }
+
+    pub fn set_name_prompt_focused(&mut self, focused: bool) {
+        self.name_prompt_focused = focused && self.name_prompt.is_some();
+    }
+
+    /// Returns `true` only when the inline Rename / `+Dir` prompt is both open AND actively
+    /// focused, so clicking back on the terminal restores terminal typing immediately.
+    pub fn is_name_prompt_capturing(&self) -> bool {
+        self.is_name_prompt_open() && self.name_prompt_focused
+    }
+
     /// Returns `true` when the SFTP browser is actively capturing keyboard/paste/IME input
-    /// (either via the pre-upload `DiffView` modal or the inline Rename / `+Dir` prompt).
+    /// (either via the pre-upload `DiffView` modal or an actively focused inline Rename / `+Dir`
+    /// prompt).
     pub fn captures_input(&self) -> bool {
-        self.is_diff_modal_open() || self.is_name_prompt_open()
+        self.is_diff_modal_open() || self.is_name_prompt_capturing()
     }
 
     pub fn name_prompt(&self) -> Option<&SftpNamePrompt> {
         self.name_prompt.as_ref()
+    }
+
+    pub fn name_prompt_edit(&self) -> &TextEdit {
+        &self.name_prompt_edit
+    }
+
+    pub fn name_prompt_edit_mut(&mut self) -> &mut TextEdit {
+        &mut self.name_prompt_edit
+    }
+
+    pub fn sync_name_prompt_from_edit(&mut self) {
+        let filtered: String = self
+            .name_prompt_edit
+            .text
+            .chars()
+            .filter(|ch| !ch.is_control() && *ch != '/' && *ch != '\\')
+            .collect();
+        if filtered != self.name_prompt_edit.text {
+            self.name_prompt_edit.replace_text(&filtered);
+        }
+        if let Some(prompt) = self.name_prompt.as_mut() {
+            prompt.input = filtered;
+        }
     }
 
     /// Opens the inline folder-creation name prompt in the current directory.
@@ -238,6 +311,28 @@ impl SftpBrowserState {
             },
             input: String::new(),
         });
+        self.name_prompt_edit.replace_text("");
+        self.name_prompt_focused = true;
+        true
+    }
+
+    /// Opens the inline rename prompt for the entry matching `path` (used by right-click context
+    /// menus so renaming works even when the row was not previously left-clicked).
+    pub fn open_rename_prompt_for(&mut self, path: &str) -> bool {
+        if self.active_host_id.is_none() {
+            return false;
+        }
+        let Some(entry) = self.entries.iter().find(|e| e.path == path).cloned() else {
+            return false;
+        };
+        self.name_prompt_edit.replace_text(&entry.name);
+        self.name_prompt = Some(SftpNamePrompt {
+            kind: SftpNamePromptKind::Rename {
+                old_path: entry.path,
+            },
+            input: entry.name,
+        });
+        self.name_prompt_focused = true;
         true
     }
 
@@ -249,17 +344,21 @@ impl SftpBrowserState {
         let Some(entry) = self.selected_entry().cloned() else {
             return false;
         };
+        self.name_prompt_edit.replace_text(&entry.name);
         self.name_prompt = Some(SftpNamePrompt {
             kind: SftpNamePromptKind::Rename {
                 old_path: entry.path,
             },
             input: entry.name,
         });
+        self.name_prompt_focused = true;
         true
     }
 
     /// Dismisses the active inline Rename / `+Dir` prompt without mutating remote files.
     pub fn cancel_name_prompt(&mut self) -> bool {
+        self.name_prompt_focused = false;
+        self.name_prompt_edit.replace_text("");
         self.name_prompt.take().is_some()
     }
 
@@ -283,6 +382,7 @@ impl SftpBrowserState {
                 let new_norm = join_remote_path(&parent_remote_path(&old_norm), trimmed);
                 if old_norm == new_norm {
                     self.name_prompt = None;
+                    self.name_prompt_focused = false;
                     return None;
                 }
                 AppCommand::SftpRename {
@@ -293,6 +393,8 @@ impl SftpBrowserState {
             }
         };
         self.name_prompt = None;
+        self.name_prompt_focused = false;
+        self.name_prompt_edit.replace_text("");
         Some(cmd)
     }
 
@@ -323,6 +425,7 @@ impl SftpBrowserState {
             TerminalKey::Backspace => {
                 if let Some(prompt) = self.name_prompt.as_mut() {
                     prompt.input.pop();
+                    self.name_prompt_edit.replace_text(&prompt.input);
                 }
                 true
             }
@@ -359,6 +462,7 @@ impl SftpBrowserState {
                     prompt.input.push(ch);
                 }
             }
+            self.name_prompt_edit.replace_text(&prompt.input);
         }
     }
 
@@ -421,7 +525,7 @@ impl SftpBrowserState {
 
     /// Returns the first currently selected entry in the virtualized `TableState`, if any.
     pub fn selected_entry(&self) -> Option<&SftpEntry> {
-        self.entries
+        self.visible_entries
             .iter()
             .find(|entry| self.file_table.is_selected(&entry.path))
     }
@@ -1214,6 +1318,19 @@ impl SftpBrowserState {
                 rune_kit::natural_cmp(&a.name, &b.name)
             }
         });
+        self.rebuild_visible_entries();
+    }
+
+    fn rebuild_visible_entries(&mut self) {
+        self.visible_entries = if self.show_hidden {
+            self.entries.clone()
+        } else {
+            self.entries
+                .iter()
+                .filter(|e| !e.name.starts_with('.'))
+                .cloned()
+                .collect()
+        };
     }
 
     fn upsert_transfer(&mut self, item: SftpTransferItem) {

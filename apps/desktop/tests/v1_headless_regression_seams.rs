@@ -215,17 +215,20 @@ fn v1_headless_path1_multi_tab_nested_split_and_dev_prod_focus_isolation() {
     let stripe = assert_within_window(t_prod, "vard-env-warning-stripe");
     let ws_bar = assert_within_window(t_prod, "vard-workspace-bar");
     assert!(
-        warn_bar[1] + warn_bar[3] <= ws_bar[1] + 1.0,
-        "warning bar must render above workspace bar: warn={warn_bar:?}, ws={ws_bar:?}"
+        stripe[1] + stripe[3] <= ws_bar[1] + 1.0,
+        "prod stripe must render above workspace bar: stripe={stripe:?}, ws={ws_bar:?}"
     );
     assert!(
-        stripe[3] >= 3.0,
-        "prod stripe should be ~4pt tall, got {stripe:?}"
+        warn_bar[1] >= ws_bar[1] + ws_bar[3] - 1.0,
+        "warning caution strip must render immediately below workspace bar: warn={warn_bar:?}, ws={ws_bar:?}"
     );
     assert!(
-        tree_contains_text(t_prod, "PRODUCTION ENVIRONMENT")
-            && tree_contains_text(t_prod, "prod-db-01"),
-        "prod warning bar must display PRODUCTION ENVIRONMENT and prod-db-01"
+        stripe[3] >= 2.0,
+        "prod stripe should be ~2.5pt tall, got {stripe:?}"
+    );
+    assert!(
+        tree_contains_text(t_prod, "生产环境聚焦中") && tree_contains_text(t_prod, "prod-db-01"),
+        "prod warning bar must display 生产环境聚焦中 and prod-db-01"
     );
     assert_within_window(t_prod, "pane-1-frame");
     assert_within_window(t_prod, "pane-6-frame");
@@ -297,11 +300,11 @@ fn v1_headless_path2_cmdk_quick_connect_fuzzy_search_and_pill_filtering() {
         .filter_map(|el| el["label"].as_str())
         .collect();
     assert!(
-        filtered_labels.contains(&"Prod DB EU") && filtered_labels.contains(&"Prod API EU"),
-        "expected Prod DB EU and Prod API EU in filtered Quick Connect options, got {filtered_labels:?}"
+        filtered_labels.contains(&"prod-db-eu") && filtered_labels.contains(&"prod-api-eu"),
+        "expected prod-db-eu and prod-api-eu in filtered Quick Connect options, got {filtered_labels:?}"
     );
     assert!(
-        !filtered_labels.contains(&"Prod Web US"),
+        !filtered_labels.contains(&"prod-web-us"),
         "non-jump prod host must be excluded from filtered Quick Connect options"
     );
 
@@ -429,7 +432,7 @@ fn v1_headless_path4a_auth_challenge_tofu_and_host_key_mismatch_dialogs() {
         "HostKeyMismatch dialog must be active (not inert) when captured"
     );
     assert!(
-        tree_contains_text(m_open, "REMOTE HOST IDENTIFICATION HAS CHANGED!"),
+        tree_contains_text(m_open, "远端主机指纹已发生变化") && tree_contains_text(m_open, "MITM"),
         "HostKeyMismatch dialog must display prominent MITM warning banner"
     );
     assert!(
@@ -553,12 +556,12 @@ fn v1_headless_path5_reconnecting_banner_and_recovery_status() {
             "Reconnect Now button must sit inside status banner: btn={retry_btn:?}, banner={banner:?}"
         );
         assert!(
-            tree_contains_text(tree, "Reconnecting (attempt 2)"),
+            tree_contains_text(tree, "正在自动重连（第 2 次尝试）"),
             "reconnecting banner must show reconnect attempt counter"
         );
         assert!(
-            tree_contains_text(tree, "Reconnect Now"),
-            "reconnecting banner must expose manual Reconnect Now button"
+            tree_contains_text(tree, "立即重连"),
+            "reconnecting banner must expose manual 立即重连 button"
         );
         assert!(
             tree_contains_text(tree, "PRESERVED-SCROLLBACK-HISTORY"),

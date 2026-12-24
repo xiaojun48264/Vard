@@ -138,6 +138,7 @@ pub fn render_terminal_row(
     }
 
     // 1b. Cached `log-highlighter` column-bounded highlight overlays (clamped to row width).
+    let is_light_surface = fallback_fg.r < 0.35 && fallback_fg.g < 0.35 && fallback_fg.b < 0.35;
     let row_cols = vrow.cells.len();
     for (idx, hl) in overlays.highlight_spans.iter().enumerate() {
         let start_col = usize::from(hl.start_col).min(row_cols);
@@ -146,9 +147,9 @@ pub fn render_terminal_row(
             continue;
         }
         let fill_color = if let Some(bg_rgb) = hl.bg {
-            rgb_to_color(bg_rgb).alpha(0.36)
+            rgb_to_color(bg_rgb).alpha(if is_light_surface { 0.22 } else { 0.36 })
         } else if let Some(fg_rgb) = hl.fg {
-            rgb_to_color(fg_rgb).alpha(0.14)
+            rgb_to_color(fg_rgb).alpha(if is_light_surface { 0.16 } else { 0.14 })
         } else {
             accent_color.alpha(0.14)
         };
@@ -239,7 +240,19 @@ pub fn render_terminal_row(
             fallback_fg,
         );
         let fg = hl_override
-            .and_then(|hl| hl.fg.map(rgb_to_color))
+            .and_then(|hl| {
+                hl.fg.map(|rgb| {
+                    if is_light_surface {
+                        Color::srgb_u8(
+                            (f32::from(rgb.r) * 0.48) as u8,
+                            (f32::from(rgb.g) * 0.48) as u8,
+                            (f32::from(rgb.b) * 0.48) as u8,
+                        )
+                    } else {
+                        rgb_to_color(rgb)
+                    }
+                })
+            })
             .unwrap_or(base_fg);
         let is_bold = cell.style.bold || hl_override.is_some_and(|hl| hl.bold);
 
@@ -457,11 +470,12 @@ pub fn build_link_hover_card_overlay(
     let make_action_btn = |key: &'static str, label: &'static str, handler: Option<TxHandler>| {
         let mut btn = el()
             .key(key)
-            .px(8.0)
-            .py(4.0)
-            .radius(5.0)
-            .fill(tokens.header_bg)
-            .border(1.0, tokens.accent_border.alpha(0.5))
+            .px(7.0)
+            .py(3.0)
+            .radius(4.0)
+            .fill(tokens.active_bg)
+            .border(1.0, tokens.border_strong)
+            .hover_fill(tokens.hover_bg)
             .child(text(label).font(action_style).color(tokens.terminal_fg));
         if let Some(h) = handler {
             btn = btn.on_press(h);
@@ -474,12 +488,12 @@ pub fn build_link_hover_card_overlay(
             actions_row = actions_row
                 .child(make_action_btn(
                     "hover-action-open",
-                    "Open URL",
+                    "打开链接",
                     handlers.on_open_url,
                 ))
                 .child(make_action_btn(
                     "hover-action-copy",
-                    "Copy URL",
+                    "复制链接",
                     handlers.on_copy,
                 ));
         }
@@ -487,12 +501,12 @@ pub fn build_link_hover_card_overlay(
             actions_row = actions_row
                 .child(make_action_btn(
                     "hover-action-copy",
-                    "Copy Location",
+                    "复制位置",
                     handlers.on_copy,
                 ))
                 .child(make_action_btn(
                     "hover-action-insert",
-                    "Insert Path",
+                    "插入路径",
                     handlers.on_insert_path,
                 ));
         }
@@ -500,12 +514,12 @@ pub fn build_link_hover_card_overlay(
             actions_row = actions_row
                 .child(make_action_btn(
                     "hover-action-copy",
-                    "Copy Path",
+                    "复制路径",
                     handlers.on_copy,
                 ))
                 .child(make_action_btn(
                     "hover-action-insert",
-                    "Insert Path",
+                    "插入路径",
                     handlers.on_insert_path,
                 ));
         }

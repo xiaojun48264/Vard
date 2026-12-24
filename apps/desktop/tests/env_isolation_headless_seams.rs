@@ -131,12 +131,16 @@ fn headless_mixed_dev_and_prod_split_tab_toggles_warning_bar_badges_and_zero_ove
     let stripe_rect = assert_within_window(&rt, ENV_WARNING_STRIPE_KEY, win_w, win_h);
     let workspace_rect = assert_within_window(&rt, WORKSPACE_BAR_KEY, win_w, win_h);
     assert!(
-        warn_bar_rect[1] + warn_bar_rect[3] <= workspace_rect[1] + 0.5,
-        "top warning bar must render above workspace bar: warn={warn_bar_rect:?} bar={workspace_rect:?}"
+        stripe_rect[1] + stripe_rect[3] <= workspace_rect[1] + 0.5,
+        "top prod stripe must render above workspace bar: stripe={stripe_rect:?} bar={workspace_rect:?}"
+    );
+    assert!(
+        warn_bar_rect[1] >= workspace_rect[1] + workspace_rect[3] - 0.5,
+        "caution strip must render immediately below workspace bar: warn={warn_bar_rect:?} bar={workspace_rect:?}"
     );
     assert!(
         (stripe_rect[3] - rt.state.app_state.active_tokens.warning_stripe_height).abs() <= 0.5,
-        "expected prod stripe height ~4pt, got {stripe_rect:?}"
+        "expected prod stripe height to match token (~2.5pt), got {stripe_rect:?}"
     );
     assert_within_window(&rt, ENV_STATUS_CUE_KEY, win_w, win_h);
     assert_within_window(&rt, &pane_frame_key(dev_pane), win_w, win_h);
@@ -146,8 +150,8 @@ fn headless_mixed_dev_and_prod_split_tab_toggles_warning_bar_badges_and_zero_ove
 
     let prod_tree_dump = format!("{:?}", rt.elements());
     assert!(
-        prod_tree_dump.contains("PRODUCTION ENVIRONMENT") && prod_tree_dump.contains("prod-db-01"),
-        "prod warning bar must identify PRODUCTION ENVIRONMENT and focused Host prod-db-01"
+        prod_tree_dump.contains("生产环境聚焦中") && prod_tree_dump.contains("prod-db-01"),
+        "prod warning bar must identify 生产环境聚焦中 and focused Host prod-db-01"
     );
     assert!(
         prod_tree_dump.contains("DEV") && prod_tree_dump.contains("PROD"),
@@ -155,7 +159,7 @@ fn headless_mixed_dev_and_prod_split_tab_toggles_warning_bar_badges_and_zero_ove
     );
     assert_eq!(
         find_el_label(&rt, ENV_STATUS_CUE_KEY).as_deref(),
-        Some("Focused environment: PROD · LIVE CAUTION")
+        Some("Focused environment: PROD · 生产警示")
     );
 
     // 3. Click back inside left `dev` Pane viewport -> IMMEDIATELY clears top warning bar!

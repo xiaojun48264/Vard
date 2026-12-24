@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" fill="none">
+  <title>Vard App Icon</title>
+  <defs>
+    <linearGradient id="vard-tile-bg" x1="512" y1="64" x2="512" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#222228"/>
+      <stop offset="48%" stop-color="#131317"/>
+      <stop offset="100%" stop-color="#09090B"/>
+    </linearGradient>
+    <radialGradient id="vard-tile-sheen" cx="512" cy="180" r="640" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.09"/>
+      <stop offset="55%" stop-color="#FFFFFF" stop-opacity="0.015"/>
+      <stop offset="100%" stop-color="#000000" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="vard-rim" x1="512" y1="64" x2="512" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#71717A" stop-opacity="0.72"/>
+      <stop offset="35%" stop-color="#3F3F46" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#27272A" stop-opacity="0.55"/>
+    </linearGradient>
+    <linearGradient id="vard-v-fill" x1="512" y1="310" x2="512" y2="746" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FAFAFA"/>
+      <stop offset="65%" stop-color="#E4E4E7"/>
+      <stop offset="100%" stop-color="#D4D4D8"/>
+    </linearGradient>
+    <linearGradient id="vard-cursor-fill" x1="560" y1="542" x2="640" y2="573" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#6EE7B7"/>
+      <stop offset="100%" stop-color="#10B981"/>
+    </linearGradient>
+    <filter id="vard-mark-shadow" x="180" y="260" width="664" height="560" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#000000" flood-opacity="0.55"/>
+    </filter>
+    <filter id="vard-cursor-glow" x="480" y="490" width="220" height="140" filterUnits="userSpaceOnUse" color-interpolation-filters="sRGB">
+      <feDropShadow dx="0" dy="4" stdDeviation="14" flood-color="#34D399" flood-opacity="0.55"/>
+    </filter>
+  </defs>
+  <rect x="64" y="64" width="896" height="896" rx="206" fill="url(#vard-tile-bg)"/>
+  <rect x="64" y="64" width="896" height="896" rx="206" fill="url(#vard-tile-sheen)"/>
+  <rect x="70" y="70" width="884" height="884" rx="200" stroke="url(#vard-rim)" stroke-width="12"/>
+  <g filter="url(#vard-mark-shadow)">
+    <path d="M250.4 310L481.48 310L554.29 431.35L512 501.84L440.5 382.67L375.39 382.67L512.29 610.84L593.1 610.84L512 746Z" fill="url(#vard-v-fill)"/>
+    <path d="M542.52 310L773.6 310L656.75 504.75L575.37 504.75L648.61 382.67L586.12 382.67Z" fill="url(#vard-v-fill)"/>
+  </g>
+  <g filter="url(#vard-cursor-glow)">
+    <path d="M555.6 542.53L634.08 542.53L615.77 573.05L537.29 573.05Z" fill="url(#vard-cursor-fill)"/>
+  </g>
+</svg>

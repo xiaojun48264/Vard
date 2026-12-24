@@ -934,6 +934,7 @@ fn vault_host_policies_persist_strict_danger_guard_auto_expect_auto_tmux_and_liv
             group_id: None,
             tags: vec!["prod".to_owned()],
             jump_chain: None,
+            auth_mode: None,
             identity_file: None,
             password: None,
             passphrase: None,

@@ -3,6 +3,7 @@
 
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 use crate::{
@@ -50,6 +51,21 @@ pub struct HostGroupSummary {
     pub parent_id: Option<GroupId>,
 }
 
+/// Preferred SSH authentication method for a **Host** (`ADR-0002`: credentials stay in Vault).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostAuthMode {
+    /// Encrypted password saved in Vault (never exported to plaintext `vard.conf`).
+    Password,
+    /// Prompt interactively for the SSH password on every connection (never stored on disk).
+    PasswordPrompt,
+    /// Private key file (`-i <path>`) with optional encrypted passphrase in Vault.
+    PrivateKey,
+    /// System SSH Agent (`SSH_AUTH_SOCK` / Windows OpenSSH Agent / Pageant).
+    #[default]
+    Agent,
+}
+
 /// Read-only **Host** summary projection shared across Tier-2 features.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostSummary {
@@ -62,6 +78,8 @@ pub struct HostSummary {
     pub environment: Environment,
     pub group_id: Option<GroupId>,
     pub jump_chain: Vec<String>,
+    pub auth_mode: HostAuthMode,
+    pub has_saved_password: bool,
     pub identity_file: Option<String>,
     pub export_to_ssh_config: bool,
     pub strict_danger_guard: bool,
@@ -88,8 +106,10 @@ pub struct HostDraft {
     pub group_id: Option<GroupId>,
     pub tags: Vec<String>,
     pub jump_chain: Option<Vec<String>>,
+    pub auth_mode: HostAuthMode,
     pub identity_file: Option<String>,
     pub password: Option<RedactedString>,
+    pub passphrase: Option<RedactedString>,
     pub export_to_ssh_config: bool,
     pub strict_danger_guard: bool,
     pub auto_expect: bool,

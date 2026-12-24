@@ -954,8 +954,10 @@ fn headless_port_forward_panel_renders_cards_form_badges_and_traffic_within_boun
     rt.pointer_move(tx, ty);
     rt.pointer_down(tx, ty);
     rt.pointer_up(tx, ty);
-    t += 1.0 / 60.0;
-    rt.frame(t);
+    for _ in 0..45 {
+        t += 1.0 / 60.0;
+        rt.frame(t);
+    }
 
     assert!(rt.state.app_state.port_forward.is_panel_open());
     assert_within_window(&rt, PORT_FORWARD_PANEL_KEY, win_w, win_h);
@@ -1076,8 +1078,10 @@ fn headless_port_forward_panel_renders_cards_form_badges_and_traffic_within_boun
     rt.pointer_move(tx2, ty2);
     rt.pointer_down(tx2, ty2);
     rt.pointer_up(tx2, ty2);
-    t += 1.0 / 60.0;
-    rt.frame(t);
+    for _ in 0..45 {
+        t += 1.0 / 60.0;
+        rt.frame(t);
+    }
 
     assert!(!rt.state.app_state.port_forward.is_panel_open());
     assert!(rt.presented(PORT_FORWARD_PANEL_KEY).is_none());

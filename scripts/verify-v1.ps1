@@ -147,7 +147,7 @@ Invoke-Step "7/7 Thin-Shell (release-quick) Headless Acceptance Suite" {
     Write-Host ("  vard-desktop-thin.exe : {0:N0} bytes ({1:N2} KiB)" -f $exeSize, ($exeSize / 1KB))
     Write-Host ("  vard_desktop.dll      : {0:N0} bytes ({1:N2} MiB)" -f $dllSize, ($dllSize / 1MB))
 
-    $scenesOut = & $thinExe --list-scenes
+    $scenesOut = & $thinExe --list-scenes | ForEach-Object { $_ }
     if ($LASTEXITCODE -ne 0) { throw "vard-desktop-thin --list-scenes failed" }
     Write-Host "  Registered scenes:"
     $scenesOut | ForEach-Object { Write-Host "    $_" }
@@ -181,7 +181,7 @@ Invoke-Step "7/7 Thin-Shell (release-quick) Headless Acceptance Suite" {
             --script $scriptPath `
             --at $c.At `
             --snap $pngPath `
-            --tree $treePath
+            --tree $treePath | Out-Host
         if ($LASTEXITCODE -ne 0) {
             throw "Thin-shell headless acceptance failed for scene '$($c.Scene)'"
         }

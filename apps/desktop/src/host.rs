@@ -76,6 +76,7 @@ pub struct DesktopHost {
     panes: BTreeMap<PaneId, PaneRuntime>,
     default_host_label: String,
     default_environment: Environment,
+    allow_loopback_tabs: bool,
     layout_path: Option<PathBuf>,
     waker_slot: Arc<Mutex<Option<Waker>>>,
     commands: VecDeque<AppCommand>,
@@ -95,6 +96,44 @@ pub struct DesktopHost {
 }
 
 impl DesktopHost {
+    /// Creates an empty native workspace wired to the user's **Vault** without spawning any fake
+    /// `local-dev` loopback tab (used for real-server desktop startup).
+    pub fn new_empty_with_vault(vault_config: VaultBootstrapConfig) -> Self {
+        let layout_path = Some(vault_config.default_layout_path());
+        let waker_slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+        let waker_for_vault = Arc::clone(&waker_slot);
+        let waker_for_metrics = Arc::clone(&waker_slot);
+        let waker_for_sftp = Arc::clone(&waker_slot);
+        let waker_for_tunnel = Arc::clone(&waker_slot);
+
+        let vault = VaultRuntime::bootstrap(vault_config, waker_for_vault, 0.0);
+        let metrics = DesktopMetricsRuntime::new(waker_for_metrics);
+
+        Self {
+            layout: WorkspaceLayout::empty(),
+            panes: BTreeMap::new(),
+            default_host_label: String::new(),
+            default_environment: Environment::Dev,
+            allow_loopback_tabs: false,
+            layout_path,
+            waker_slot,
+            commands: VecDeque::new(),
+            events: Vec::new(),
+            pending_copy_replies: VecDeque::new(),
+            layout_dirty: false,
+            persist_scheduled_count: Arc::new(AtomicU64::new(0)),
+            vault,
+            extra_host_labels: HashMap::new(),
+            session_bridge: None,
+            sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
+            metrics,
+            tunnel: DesktopTunnelRuntime::new_disconnected(waker_for_tunnel),
+            strict_danger_guard_overrides: HashMap::new(),
+            auto_expect_overrides: HashMap::new(),
+            scene_snapshots: BTreeMap::new(),
+        }
+    }
+
     pub fn new(pane_id: PaneId, host_label: impl Into<String>, environment: Environment) -> Self {
         Self::build_single(pane_id, host_label, environment, None, None)
     }
@@ -193,6 +232,7 @@ impl DesktopHost {
             panes,
             default_host_label: host_label,
             default_environment: environment,
+            allow_loopback_tabs: true,
             layout_path: Some(layout_path),
             waker_slot,
             commands: VecDeque::new(),
@@ -293,6 +333,7 @@ impl DesktopHost {
             panes,
             default_host_label: host_label,
             default_environment: environment,
+            allow_loopback_tabs: true,
             layout_path,
             waker_slot,
             commands: VecDeque::new(),
@@ -387,6 +428,7 @@ impl DesktopHost {
             panes,
             default_host_label: host_label,
             default_environment: environment,
+            allow_loopback_tabs: false,
             layout_path,
             waker_slot,
             commands: VecDeque::new(),
@@ -429,13 +471,25 @@ impl DesktopHost {
         initial_wake();
     }
 
-    /// Returns the summary for the currently focused **Pane** (or first available **Pane**).
-    pub fn summary(&self) -> &PaneSummary {
+    /// Whether this host permits spawning local loopback demo tabs (enabled in tests/scenes,
+    /// disabled in real-server native launches).
+    pub fn allows_loopback_tabs(&self) -> bool {
+        self.allow_loopback_tabs
+    }
+
+    /// Returns the summary for the currently focused **Pane** (or first available **Pane**), or
+    /// `None` when the workspace has no open **Panes** yet.
+    pub fn active_summary(&self) -> Option<&PaneSummary> {
         self.layout
             .focused_pane_id
             .and_then(|id| self.panes.get(&id))
             .or_else(|| self.panes.values().next())
             .map(|p| &p.summary)
+    }
+
+    /// Returns the summary for the currently focused **Pane** (or first available **Pane**).
+    pub fn summary(&self) -> &PaneSummary {
+        self.active_summary()
             .expect("DesktopHost always owns at least one Pane")
     }
 
@@ -830,6 +884,9 @@ impl WorkspaceHost for DesktopHost {
     }
 
     fn create_tab(&mut self, title: Option<String>) -> Option<CreateTabOutcome> {
+        if !self.allow_loopback_tabs {
+            return None;
+        }
         let out = self.layout.create_tab(title);
         let runtime = Self::spawn_loopback_pane(
             &self.waker_slot,
@@ -848,7 +905,21 @@ impl WorkspaceHost for DesktopHost {
     }
 
     fn close_tab(&mut self, tab_id: TabId) -> Option<CloseTabOutcome> {
-        let out = self.layout.close_tab(tab_id)?;
+        let out = if let Some(out) = self.layout.close_tab(tab_id) {
+            out
+        } else if !self.allow_loopback_tabs
+            && let Some(closed_pane_ids) = self.layout.close_last_tab_to_empty(tab_id)
+        {
+            CloseTabOutcome {
+                closed_tab_id: tab_id,
+                closed_pane_ids,
+                new_active_tab_id: TabId(0),
+                new_focused_pane_id: PaneId(0),
+                visibility: WorkspaceVisibilityDiff::default(),
+            }
+        } else {
+            return None;
+        };
         self.sftp.close_edit_sessions_for_tab(tab_id);
         for closed_pid in &out.closed_pane_ids {
             self.sftp.close_edit_sessions_for_pane(*closed_pid);
@@ -887,6 +958,9 @@ impl WorkspaceHost for DesktopHost {
     }
 
     fn split_pane(&mut self, pane_id: PaneId, axis: SplitAxis) -> Option<SplitPaneOutcome> {
+        if !self.allow_loopback_tabs {
+            return None;
+        }
         let out = self.layout.split_pane(pane_id, axis)?;
         let visible = self.layout.active_tab_id == out.tab_id;
         let runtime = Self::spawn_loopback_pane(
@@ -1231,6 +1305,9 @@ impl TickHost for DesktopHost {
         self.persist_scheduled_count.fetch_add(1, Ordering::Relaxed);
         match target {
             PersistTarget::Layout => {
+                if self.layout.tabs.is_empty() {
+                    return;
+                }
                 let Some(path) = self.layout_path.clone() else {
                     return;
                 };

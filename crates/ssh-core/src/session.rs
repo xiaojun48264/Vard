@@ -77,6 +77,9 @@ pub enum AgentConnector {
 #[derive(Clone, PartialEq, Eq)]
 pub enum SshAuthMethod {
     Password(String),
+    /// Prompts the user interactively for the SSH password via `AuthChallenge` and authenticates
+    /// with standard SSH `password` auth (without persisting the password on disk).
+    PasswordPrompt,
     PrivateKeyPem {
         pem: String,
         passphrase: Option<String>,
@@ -96,6 +99,7 @@ impl fmt::Debug for SshAuthMethod {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Password(_) => f.debug_tuple("Password").field(&"<redacted>").finish(),
+            Self::PasswordPrompt => f.write_str("PasswordPrompt"),
             Self::PrivateKeyPem {
                 passphrase,
                 key_label,
@@ -1113,6 +1117,27 @@ pub(crate) async fn authenticate_credentials(
     let primary_outcome = match auth {
         SshAuthMethod::Password(password) => {
             let res = handle.authenticate_password(user, password).await?;
+            eval_auth_result(res, "password authentication rejected")?
+        }
+        SshAuthMethod::PasswordPrompt => {
+            let answer = request_challenge(
+                host_id,
+                AuthChallengeKind::KeyboardInteractive {
+                    prompt: format!("请输入 {user} 的 SSH 登录密码："),
+                },
+                tx_challenges,
+                wake,
+            )
+            .await?;
+            let password = match answer {
+                AuthResponse::Secret(secret) => Zeroizing::new(secret),
+                AuthResponse::Reject
+                | AuthResponse::Accept
+                | AuthResponse::ConfirmHostKeyOverride => {
+                    return Err(SshError::HandshakeCancelled);
+                }
+            };
+            let res = handle.authenticate_password(user, &*password).await?;
             eval_auth_result(res, "password authentication rejected")?
         }
         SshAuthMethod::PrivateKeyPem {

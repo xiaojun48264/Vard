@@ -9,7 +9,7 @@ use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-use app_kernel::{Environment, GroupId, HostId, HostSource, HostSummary};
+use app_kernel::{Environment, GroupId, HostAuthMode, HostId, HostSource, HostSummary};
 use ssh2_config::{ForwardAgent, ParseRule, SshConfig};
 
 use crate::atomic_io::atomic_write_private;
@@ -70,6 +70,8 @@ pub struct MergedHost {
     pub environment: Environment,
     pub group_id: Option<GroupId>,
     pub jump_chain: Vec<String>,
+    pub auth_mode: HostAuthMode,
+    pub has_saved_password: bool,
     pub identity_file: Option<String>,
     pub forward_agent: Option<bool>,
     pub export_to_ssh_config: bool,
@@ -92,6 +94,8 @@ impl MergedHost {
             environment: self.environment,
             group_id: self.group_id,
             jump_chain: self.jump_chain.clone(),
+            auth_mode: self.auth_mode,
+            has_saved_password: self.has_saved_password,
             identity_file: self.identity_file.clone(),
             export_to_ssh_config: self.export_to_ssh_config,
             strict_danger_guard: self.strict_danger_guard,
@@ -249,6 +253,20 @@ pub fn merge_vault_and_ssh_hosts(
             } else {
                 vh.hostname.clone()
             };
+            let effective_identity = vh
+                .identity_file
+                .clone()
+                .or_else(|| imported.identity_file.clone());
+            let has_saved_password = vh.password.as_ref().is_some_and(|p| !p.is_empty());
+            let auth_mode = vh.auth_mode.unwrap_or_else(|| {
+                if has_saved_password {
+                    HostAuthMode::Password
+                } else if effective_identity.as_deref().is_some_and(|s| !s.is_empty()) {
+                    HostAuthMode::PrivateKey
+                } else {
+                    HostAuthMode::Agent
+                }
+            });
             merged.push(MergedHost {
                 host_id: vh.id,
                 alias: vh.alias.clone(),
@@ -262,10 +280,9 @@ pub fn merge_vault_and_ssh_hosts(
                     .jump_chain
                     .clone()
                     .unwrap_or_else(|| imported.jump_chain.clone()),
-                identity_file: vh
-                    .identity_file
-                    .clone()
-                    .or_else(|| imported.identity_file.clone()),
+                auth_mode,
+                has_saved_password,
+                identity_file: effective_identity,
                 forward_agent: vh.forward_agent.or(imported.forward_agent),
                 export_to_ssh_config: vh.export_to_ssh_config,
                 strict_danger_guard: vh.strict_danger_guard,
@@ -275,6 +292,16 @@ pub fn merge_vault_and_ssh_hosts(
                 source: HostSource::VaultOverridingSshConfig,
             });
         } else {
+            let has_saved_password = vh.password.as_ref().is_some_and(|p| !p.is_empty());
+            let auth_mode = vh.auth_mode.unwrap_or_else(|| {
+                if has_saved_password {
+                    HostAuthMode::Password
+                } else if vh.identity_file.as_deref().is_some_and(|s| !s.is_empty()) {
+                    HostAuthMode::PrivateKey
+                } else {
+                    HostAuthMode::Agent
+                }
+            });
             merged.push(MergedHost {
                 host_id: vh.id,
                 alias: vh.alias.clone(),
@@ -289,6 +316,8 @@ pub fn merge_vault_and_ssh_hosts(
                 environment: vh.environment,
                 group_id: vh.group_id,
                 jump_chain: vh.jump_chain.clone().unwrap_or_default(),
+                auth_mode,
+                has_saved_password,
                 identity_file: vh.identity_file.clone(),
                 forward_agent: vh.forward_agent,
                 export_to_ssh_config: vh.export_to_ssh_config,
@@ -305,6 +334,11 @@ pub fn merge_vault_and_ssh_hosts(
         if overridden_aliases.contains(imp.alias.as_str()) {
             continue;
         }
+        let auth_mode = if imp.identity_file.as_deref().is_some_and(|s| !s.is_empty()) {
+            HostAuthMode::PrivateKey
+        } else {
+            HostAuthMode::Agent
+        };
         merged.push(MergedHost {
             host_id: synthetic_readonly_host_id(&imp.alias),
             alias: imp.alias.clone(),
@@ -315,6 +349,8 @@ pub fn merge_vault_and_ssh_hosts(
             environment: Environment::Dev,
             group_id: None,
             jump_chain: imp.jump_chain.clone(),
+            auth_mode,
+            has_saved_password: false,
             identity_file: imp.identity_file.clone(),
             forward_agent: imp.forward_agent,
             export_to_ssh_config: true,

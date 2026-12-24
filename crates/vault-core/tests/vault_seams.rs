@@ -20,6 +20,7 @@ fn sample_host() -> VaultHostEntry {
         group_id: Some(GroupId(10)),
         tags: vec!["web".to_owned(), "critical".to_owned()],
         jump_chain: Some(vec!["bastion-eu".to_owned(), "jump-internal".to_owned()]),
+        auth_mode: None,
         identity_file: Some("~/.ssh/prod_ed25519".to_owned()),
         password: Some(SecretString::new("super-secret-prod-password")),
         passphrase: Some(SecretString::new("key-passphrase-999")),

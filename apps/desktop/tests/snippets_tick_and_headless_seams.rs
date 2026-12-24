@@ -672,6 +672,10 @@ fn headless_desktop_snippets_panel_renders_pills_broadcasts_and_toggles_within_b
 
     // Click Snippets toggle button -> opens collapsible panel strictly within window bounds.
     click_key(&mut rt, SNIPPETS_TOGGLE_BUTTON_KEY, &mut t);
+    for _ in 0..45 {
+        t += 1.0 / 60.0;
+        rt.frame(t);
+    }
     assert!(rt.state.app_state.snippets.panel_open());
     assert!(rt.state.app_state.snippets.captures_input());
 
@@ -742,6 +746,10 @@ fn headless_desktop_snippets_panel_renders_pills_broadcasts_and_toggles_within_b
 
     // Click Snippets toggle button again -> collapses panel cleanly.
     click_key(&mut rt, SNIPPETS_TOGGLE_BUTTON_KEY, &mut t);
+    for _ in 0..45 {
+        t += 1.0 / 60.0;
+        rt.frame(t);
+    }
     assert!(!rt.state.app_state.snippets.panel_open());
     assert!(rt.presented(SNIPPETS_PANEL_KEY).is_none());
 }

@@ -3,11 +3,13 @@ use std::sync::Arc;
 
 use app_kernel::{ChallengeId, Environment, GroupId, HostId};
 use feature_host_explorer::{
-    HOST_EDITOR_EXPORT_TOGGLE_KEY, HOST_EDITOR_GROUP_ROW_KEY, HOST_EDITOR_PANEL_KEY,
-    HOST_GROUP_EDITOR_PANEL_KEY, HOST_SIDEBAR_NEW_GROUP_BTN_KEY, HOST_SIDEBAR_NEW_HOST_BTN_KEY,
-    HOST_SIDEBAR_ROOT_KEY, QUICK_CONNECT_LIST_KEY, QUICK_CONNECT_PANEL_KEY,
-    QUICK_CONNECT_PILL_JUMP_KEY, QUICK_CONNECT_PILL_PROD_KEY, QUICK_CONNECT_QUERY_KEY,
-    host_group_delete_btn_key,
+    HOST_EDITOR_AUTH_AGENT_BTN_KEY, HOST_EDITOR_AUTH_PASSWORD_BTN_KEY,
+    HOST_EDITOR_AUTH_PRIVATE_KEY_BTN_KEY, HOST_EDITOR_AUTH_PROMPT_BTN_KEY,
+    HOST_EDITOR_AUTH_ROW_KEY, HOST_EDITOR_EXPORT_TOGGLE_KEY, HOST_EDITOR_GROUP_ROW_KEY,
+    HOST_EDITOR_PANEL_KEY, HOST_GROUP_EDITOR_PANEL_KEY, HOST_SIDEBAR_NEW_GROUP_BTN_KEY,
+    HOST_SIDEBAR_NEW_HOST_BTN_KEY, HOST_SIDEBAR_ROOT_KEY, QUICK_CONNECT_LIST_KEY,
+    QUICK_CONNECT_PANEL_KEY, QUICK_CONNECT_PILL_JUMP_KEY, QUICK_CONNECT_PILL_PROD_KEY,
+    QUICK_CONNECT_QUERY_KEY,
 };
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use ssh_core::{AuthChallenge, AuthChallengeKind};
@@ -16,7 +18,7 @@ use tokio::sync::oneshot;
 use vard_desktop::vault_runtime::VaultBootstrapConfig;
 use vard_desktop::{
     DesktopApp, VARD_CONF_EXPORT_TOGGLE_KEY, VARD_CONF_INCLUDE_BANNER_KEY, VAULT_LOCK_BUTTON_KEY,
-    on_key, view,
+    VAULT_TRIGGER_BUTTON_KEY, on_key, view,
 };
 use vault_core::{Argon2Params, HostGroup, InMemorySecretStore, VaultHostEntry, VaultSession};
 
@@ -107,6 +109,7 @@ fn headless_sidebar_virtual_rows_and_cmdk_popup_list_render_within_bounds_withou
                 } else {
                     None
                 },
+                auth_mode: None,
                 identity_file: None,
                 password: None,
                 passphrase: None,
@@ -205,14 +208,24 @@ fn headless_sidebar_virtual_rows_and_cmdk_popup_list_render_within_bounds_withou
     assert!(!rt.state.app_state.host_explorer.is_quick_connect_open());
     assert!(rt.presented(QUICK_CONNECT_PANEL_KEY).is_none());
 
-    // 5. Click `+ Host` -> opens Host Editor modal strictly within window bounds, including
-    //    IdentityFile, Group chips, and Export to vard.conf toggle.
+    // 5. Click `+ Host` -> opens Host Editor modal strictly within window bounds, starting in
+    //    Password auth mode with switcher to PrivateKey (IdentityFile + Passphrase), Prompt, Agent.
     click_key(&mut rt, HOST_SIDEBAR_NEW_HOST_BTN_KEY, &mut t);
     assert!(rt.state.app_state.host_explorer.is_editor_open());
     assert_within_window(&rt, HOST_EDITOR_PANEL_KEY, win_w, win_h);
-    assert_within_window(&rt, "host-editor-field-IdentityFile", win_w, win_h);
+    assert_within_window(&rt, HOST_EDITOR_AUTH_ROW_KEY, win_w, win_h);
+    assert_within_window(&rt, HOST_EDITOR_AUTH_PASSWORD_BTN_KEY, win_w, win_h);
+    assert_within_window(&rt, HOST_EDITOR_AUTH_PRIVATE_KEY_BTN_KEY, win_w, win_h);
+    assert_within_window(&rt, HOST_EDITOR_AUTH_PROMPT_BTN_KEY, win_w, win_h);
+    assert_within_window(&rt, HOST_EDITOR_AUTH_AGENT_BTN_KEY, win_w, win_h);
+    assert_within_window(&rt, "host-editor-field-Password", win_w, win_h);
     assert_within_window(&rt, HOST_EDITOR_GROUP_ROW_KEY, win_w, win_h);
     assert_within_window(&rt, HOST_EDITOR_EXPORT_TOGGLE_KEY, win_w, win_h);
+
+    // Switch auth mode to PrivateKey -> IdentityFile & Passphrase fields render cleanly within bounds.
+    click_key(&mut rt, HOST_EDITOR_AUTH_PRIVATE_KEY_BTN_KEY, &mut t);
+    assert_within_window(&rt, "host-editor-field-IdentityFile", win_w, win_h);
+    assert_within_window(&rt, "host-editor-field-Passphrase", win_w, win_h);
 
     // Close Host Editor via Escape.
     rt.key(KeyEvent {
@@ -224,9 +237,7 @@ fn headless_sidebar_virtual_rows_and_cmdk_popup_list_render_within_bounds_withou
     rt.frame(t);
     assert!(!rt.state.app_state.host_explorer.is_editor_open());
 
-    // 6. Click `+ Grp` -> opens Group Editor modal strictly within bounds and creates a group;
-    //    verify group delete button renders on group rows.
-    assert_within_window(&rt, &host_group_delete_btn_key(GroupId(1)), win_w, win_h);
+    // 6. Click `+ Grp` -> opens Group Editor modal strictly within bounds.
     click_key(&mut rt, HOST_SIDEBAR_NEW_GROUP_BTN_KEY, &mut t);
     assert!(rt.state.app_state.host_explorer.is_group_editor_open());
     assert_within_window(&rt, HOST_GROUP_EDITOR_PANEL_KEY, win_w, win_h);
@@ -265,14 +276,16 @@ fn headless_sidebar_virtual_rows_and_cmdk_popup_list_render_within_bounds_withou
     t += 1.0 / 60.0;
     rt.frame(t);
 
-    // 8. Click `vard.conf` opt-in toggle -> enables export and renders `Include config.d/vard.conf`
-    //    guidance banner within bounds without modifying `~/.ssh/config`!
+    // 8. Open top-right Vault popover, click `vard.conf` opt-in toggle -> enables export and
+    //    renders `Include config.d/vard.conf` guidance banner without modifying `~/.ssh/config`!
+    assert_within_window(&rt, VAULT_TRIGGER_BUTTON_KEY, win_w, win_h);
+    click_key(&mut rt, VAULT_TRIGGER_BUTTON_KEY, &mut t);
     assert_within_window(&rt, VARD_CONF_EXPORT_TOGGLE_KEY, win_w, win_h);
     click_key(&mut rt, VARD_CONF_EXPORT_TOGGLE_KEY, &mut t);
     assert!(rt.state.app_state.vault_status.managed_export_enabled);
     assert_within_window(&rt, VARD_CONF_INCLUDE_BANNER_KEY, win_w, win_h);
 
-    // 9. Click `Lock` button -> locks Vault and shows vault-lock-screen cleanly within bounds.
+    // 9. Click `Lock Vault` inside Vault popover -> locks Vault and shows vault-lock-screen cleanly.
     assert_within_window(&rt, VAULT_LOCK_BUTTON_KEY, win_w, win_h);
     click_key(&mut rt, VAULT_LOCK_BUTTON_KEY, &mut t);
     assert!(!rt.state.app_state.vault_status.lock_state.is_unlocked());

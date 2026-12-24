@@ -10,7 +10,7 @@ use app_kernel::{CommandBatchSource, Environment, HostId, PaneId};
 use app_kit::EnvironmentTokens;
 use bytes::Bytes;
 use plugin_runtime::DangerSeverity;
-use rune::{Color, El, TextStyle, col, el, row, spacer, text};
+use rune::{El, TextStyle, col, el, row, spacer, text};
 use rune_kit::{Button, ButtonVariant, Dialog};
 use vt_core::{TerminalKey, TerminalModifiers};
 
@@ -126,60 +126,55 @@ pub fn build_danger_dialog<S: 'static>(
     };
 
     let kit = &tokens.kit;
-    let danger_border = Color::srgb(0xEF4444);
-    let danger_bg = Color::srgb(0x450A0A);
-    let danger_fg = Color::srgb(0xFECACA);
-    let prod_badge_bg = Color::srgb(0xDC2626);
-    let prod_badge_fg = Color::srgb(0xFFFFFF);
+    let prod_b = EnvironmentTokens::badge_for(Environment::Prod, tokens.dark);
+    let danger_border = prod_b.dot.alpha(0.35);
 
-    let title_style = TextStyle::new(12.5, 700.0).lh(18.0);
-    let body_style = TextStyle::new(12.5, 400.0).lh(18.0);
-    let label_style = TextStyle::new(11.0, 600.0).lh(15.0);
-    let mono_style = TextStyle::new(12.0, 500.0).mono().lh(17.0);
-    let badge_style = TextStyle::new(10.0, 700.0).mono().lh(14.0);
+    let title_style = TextStyle::new(11.0, 500.0).mono().lh(16.0);
+    let body_style = TextStyle::new(12.0, 400.0).lh(17.0);
+    let label_style = TextStyle::new(10.5, 500.0).lh(15.0);
+    let mono_style = TextStyle::new(12.0, 500.0).mono().lh(18.0);
+    let badge_style = TextStyle::new(9.5, 600.0).mono().lh(13.0);
 
     let source_label = match batch.source {
-        CommandBatchSource::TerminalEnter => "Terminal Enter",
-        CommandBatchSource::TerminalPaste => "Terminal Paste",
-        CommandBatchSource::SnippetSingle => "Snippet Dispatch",
-        CommandBatchSource::SnippetBroadcast => "Multi-Pane Snippet Broadcast",
-        CommandBatchSource::AutoExpect => "Auto-Expect Response",
+        CommandBatchSource::TerminalEnter => "高危防护 · 回车拦截",
+        CommandBatchSource::TerminalPaste => "高危防护 · 粘贴拦截",
+        CommandBatchSource::SnippetSingle => "高危防护 · 片段拦截",
+        CommandBatchSource::SnippetBroadcast => "高危防护 · 广播拦截",
+        CommandBatchSource::AutoExpect => "高危防护 · 自动应答",
     };
 
     let prod_count = batch.prod_pane_count();
     let description = if batch.affected_panes.len() > 1 {
         if prod_count > 0 {
             format!(
-                "{source_label} blocked atomically across {} target Panes ({prod_count} PROD). Zero bytes have been sent.",
+                "已在全部 {} 个目标窗格（含 {prod_count} 台 PROD 生产主机）原子拦截，未发送任何字节。",
                 batch.affected_panes.len()
             )
         } else {
             format!(
-                "{source_label} blocked atomically across {} target Panes. Zero bytes have been sent.",
+                "已在全部 {} 个目标窗格原子拦截，未发送任何字节。",
                 batch.affected_panes.len()
             )
         }
     } else if prod_count > 0 {
-        format!("{source_label} blocked on a PROD Host. Zero bytes have been sent.")
+        "已在 PROD 生产主机发送前拦截，未发送任何字节。".to_owned()
     } else {
-        format!("{source_label} blocked by Danger Guard. Zero bytes have been sent.")
+        "已被 Danger Guard 发送前拦截，未发送任何字节。".to_owned()
     };
 
-    let severity_badge = el().px(6.0).py(2.0).radius(4.0).fill(prod_badge_bg).child(
-        text(batch.severity.badge_label())
-            .font(badge_style)
-            .color(prod_badge_fg),
-    );
+    let top_accent = el().w_full().h(3.0).radius(2.0).fill(prod_b.dot);
+
+    let severity_badge = el()
+        .px(6.0)
+        .py(2.0)
+        .radius(4.0)
+        .fill(prod_b.bg)
+        .child(text(source_label).font(badge_style).color(prod_b.fg));
 
     let rule_banner = col()
         .key("danger-guard-rule-banner")
         .w_full()
-        .px(10.0)
-        .py(8.0)
-        .gap(4.0)
-        .radius(6.0)
-        .fill(danger_bg)
-        .border(1.5, danger_border)
+        .gap(5.0)
         .child(
             row()
                 .w_full()
@@ -187,120 +182,116 @@ pub fn build_danger_dialog<S: 'static>(
                 .items_center()
                 .child(severity_badge)
                 .child(
-                    text(format!("Rule: {}", batch.rule_id))
+                    text(format!("规则：{}", batch.rule_id))
                         .font(title_style)
-                        .color(danger_fg)
+                        .color(tokens.fg_muted)
                         .truncate()
                         .shrink(),
                 ),
         )
-        .child(text(batch.reason.clone()).font(body_style).color(danger_fg));
+        .child(
+            text(batch.reason.clone())
+                .font(body_style)
+                .color(tokens.fg_secondary)
+                .wrap(),
+        );
 
     let preview_text = truncate_preview(&batch.command_preview, 220);
-    let command_box = col()
+    let command_box = row()
         .key(DANGER_DIALOG_COMMAND_KEY)
         .w_full()
-        .px(10.0)
-        .py(8.0)
-        .gap(4.0)
-        .radius(6.0)
-        .fill(tokens.terminal_bg)
+        .px(12.0)
+        .py(10.0)
+        .gap(6.0)
+        .items_center()
+        .radius(8.0)
+        .fill(tokens.surface_bg)
         .border(1.0, danger_border)
+        .child(text("$").font(mono_style).color(tokens.fg_muted))
         .child(
-            text("Blocked Command Preview")
-                .font(label_style)
-                .color(tokens.status_fg),
-        )
-        .child(
-            text(preview_text)
-                .font(mono_style)
-                .color(tokens.terminal_fg)
-                .truncate(),
+            el().px(5.0)
+                .py(1.5)
+                .radius(4.0)
+                .fill(prod_b.dot.alpha(0.22))
+                .child(
+                    text(preview_text)
+                        .font(mono_style)
+                        .color(tokens.err_fg)
+                        .truncate(),
+                ),
         );
 
     let mut targets_list = col()
         .key(DANGER_DIALOG_TARGETS_KEY)
         .w_full()
-        .gap(4.0)
+        .gap(5.0)
         .child(
-            text(format!(
-                "Affected Target Panes ({})",
-                batch.affected_panes.len()
-            ))
-            .font(label_style)
-            .color(tokens.status_fg),
+            text(format!("受影响目标窗格 ({})", batch.affected_panes.len()))
+                .font(label_style)
+                .color(tokens.fg_muted),
         );
 
     for target in &batch.affected_panes {
         let is_prod = target.environment == Environment::Prod;
-        let (env_label, env_bg, env_fg, row_fill, row_border) = match target.environment {
-            Environment::Prod => (
-                "PROD",
-                prod_badge_bg,
-                prod_badge_fg,
-                danger_bg.alpha(0.65),
-                danger_border,
-            ),
-            Environment::Staging => (
-                "STAGING",
-                Color::srgb(0xD97706),
-                Color::srgb(0xFFFFFF),
-                tokens.header_bg,
-                Color::srgb(0xD97706).alpha(0.6),
-            ),
-            Environment::Dev => (
-                "DEV",
-                tokens.badge_bg,
-                tokens.badge_fg,
-                tokens.header_bg,
-                tokens.accent_border.alpha(0.35),
-            ),
+        let eb = EnvironmentTokens::badge_for(target.environment, tokens.dark);
+        let (row_fill, row_border) = if is_prod {
+            (prod_b.dot.alpha(0.08), prod_b.dot.alpha(0.32))
+        } else {
+            (tokens.surface_bg, tokens.border_hairline)
         };
 
-        let trigger_tag = if target.triggered { " · MATCHED" } else { "" };
+        let trigger_tag = if target.triggered {
+            "命中拦截"
+        } else {
+            "同步暂停"
+        };
         let pane_row = row()
             .key(danger_dialog_target_key(target.pane_id))
             .w_full()
-            .px(8.0)
-            .py(5.0)
+            .px(11.0)
+            .py(7.0)
             .gap(8.0)
             .items_center()
-            .radius(5.0)
+            .radius(8.0)
             .fill(row_fill)
-            .border(if is_prod { 1.5 } else { 1.0 }, row_border)
+            .border(1.0, row_border)
+            .child(el().size(6.0, 6.0).radius(3.0).fill(eb.dot))
             .child(
-                el().px(6.0)
-                    .py(1.5)
-                    .radius(4.0)
-                    .fill(env_bg)
-                    .child(text(env_label).font(badge_style).color(env_fg)),
+                text(target.host_label.clone())
+                    .font(TextStyle::new(11.5, 500.0).mono())
+                    .color(tokens.terminal_fg)
+                    .truncate()
+                    .shrink(),
             )
             .child(
-                text(format!(
-                    "{} (Pane #{}{trigger_tag})",
-                    target.host_label, target.pane_id.0
-                ))
-                .font(TextStyle::new(12.0, if is_prod { 700.0 } else { 500.0 }).mono())
-                .color(if is_prod {
-                    danger_fg
-                } else {
-                    tokens.terminal_fg
-                })
-                .truncate()
-                .shrink(),
+                el().px(5.0)
+                    .py(1.5)
+                    .radius(3.0)
+                    .fill(eb.bg)
+                    .child(text(eb.label).font(badge_style).color(eb.fg)),
+            )
+            .child(spacer())
+            .child(
+                text(trigger_tag)
+                    .font(TextStyle::new(10.5, 400.0).mono())
+                    .color(if target.triggered {
+                        prod_b.fg
+                    } else {
+                        tokens.fg_muted
+                    }),
             );
         targets_list = targets_list.child(pane_row);
     }
 
     let cancel_btn = el().key(DANGER_DIALOG_CANCEL_BTN_KEY).child(
-        Button::new("Cancel (Safe)")
+        Button::new("取消发送 (Esc)")
             .variant(ButtonVariant::Contrast)
             .on_press(move |s: &mut S| on_action(s, DangerDialogAction::Cancel))
             .build(kit),
     );
 
     let confirm_btn = el().key(DANGER_DIALOG_CONFIRM_BTN_KEY).child(
-        Button::new("Confirm & Execute")
+        Button::new("确认放行")
             .variant(ButtonVariant::Danger)
             .on_press(move |s: &mut S| on_action(s, DangerDialogAction::ConfirmExecute))
             .build(kit),
@@ -310,26 +301,27 @@ pub fn build_danger_dialog<S: 'static>(
         .w_full()
         .gap(8.0)
         .items_center()
-        .child(confirm_btn)
         .child(spacer())
-        .child(cancel_btn);
+        .child(cancel_btn)
+        .child(confirm_btn);
 
     let dialog_title = if prod_count > 0 {
-        "Danger Guard — High-Risk PROD Command Blocked"
+        "已阻断生产环境高危命令"
     } else {
-        "Danger Guard — High-Risk Command Blocked"
+        "已阻断高危命令"
     };
 
     Dialog::alert(DANGER_DIALOG_KEY, dialog_title)
         .open(true)
         .fit()
-        .width(560.0)
+        .width(540.0)
         .body_padded(true)
         .description(description)
         .child(
             col()
                 .w_full()
-                .gap(10.0)
+                .gap(11.0)
+                .child(top_accent)
                 .child(rule_banner)
                 .child(command_box)
                 .child(targets_list),

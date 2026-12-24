@@ -17,9 +17,9 @@ use app_kernel::{
     AppCommand, AppEvent, BindAction, DEFAULT_BINDS, Environment, KeyRouteOutcome, PaneId,
     PaneSummary, RowHighlightSpan, SplitAxis, TerminalHost, route_key_layered,
 };
-use app_kit::EnvironmentTokens;
+use app_kit::{EnvironmentTokens, icons};
 use bytes::Bytes;
-use rune::{El, TextStyle, col, el, row, spacer, text};
+use rune::{Color, El, PointerButton, TextEdit, TextStyle, TxHandler, col, el, icon, row, text};
 use vt_core::{
     GridPos, KeyEncoder, MouseButton, MouseEncoder, MouseEvent, MouseEventKind, MouseTrackingMode,
     RenderSnapshot, Rgb, TerminalKey, TerminalModifiers, VtEffectEvent, encode_paste,
@@ -109,6 +109,25 @@ pub struct ImeComposition {
     pub cursor_range: Option<(usize, usize)>,
 }
 
+/// Pre-erased optional callbacks for the quiet 27px **Pane** micro-header controls (`ADR-0003`).
+#[derive(Default)]
+pub struct PaneHeaderActions {
+    pub is_split: bool,
+    pub is_zoomed: bool,
+    pub rtt_label: Option<String>,
+    pub jump_label: Option<String>,
+    pub on_find: Option<TxHandler>,
+    pub on_clear: Option<TxHandler>,
+    pub on_split: Option<TxHandler>,
+    pub on_zoom: Option<TxHandler>,
+    pub on_close: Option<TxHandler>,
+    pub on_context_menu: Option<TxHandler>,
+    pub on_find_toggle_case: Option<TxHandler>,
+    pub on_find_toggle_regex: Option<TxHandler>,
+    pub on_find_close: Option<TxHandler>,
+    pub find_input_el: Option<El>,
+}
+
 /// Private UI state slice owned by `feature-terminal-surface` for one Pane.
 #[derive(Debug)]
 pub struct TerminalSurfaceState {
@@ -135,6 +154,11 @@ pub struct TerminalSurfaceState {
     hover_card_hovered: bool,
     bell_count: u64,
     backpressure_drops: u64,
+    find_open: bool,
+    find_query: String,
+    find_edit: TextEdit,
+    find_case_sensitive: bool,
+    find_regex: bool,
 }
 
 impl TerminalSurfaceState {
@@ -175,7 +199,114 @@ impl TerminalSurfaceState {
             hover_card_hovered: false,
             bell_count: 0,
             backpressure_drops: 0,
+            find_open: false,
+            find_query: String::new(),
+            find_edit: TextEdit::default(),
+            find_case_sensitive: false,
+            find_regex: false,
         }
+    }
+
+    pub fn find_open(&self) -> bool {
+        self.find_open
+    }
+
+    pub fn set_find_open(&mut self, open: bool) {
+        self.find_open = open;
+        if !open {
+            self.find_query.clear();
+            self.find_edit.replace_text("");
+        }
+    }
+
+    pub fn find_query(&self) -> &str {
+        &self.find_query
+    }
+
+    pub fn find_edit(&self) -> &TextEdit {
+        &self.find_edit
+    }
+
+    pub fn find_edit_mut(&mut self) -> &mut TextEdit {
+        &mut self.find_edit
+    }
+
+    pub fn sync_find_from_edit(&mut self) {
+        self.find_query = self.find_edit.text.clone();
+    }
+
+    pub fn set_find_query(&mut self, q: String) {
+        self.find_query = q;
+        self.find_edit.replace_text(&self.find_query);
+    }
+
+    pub fn push_find_char(&mut self, text: &str) {
+        for ch in text.chars() {
+            if !ch.is_control() {
+                self.find_query.push(ch);
+            }
+        }
+        self.find_edit.replace_text(&self.find_query);
+    }
+
+    pub fn pop_find_char(&mut self) -> bool {
+        let popped = self.find_query.pop().is_some();
+        if popped {
+            self.find_edit.replace_text(&self.find_query);
+        }
+        popped
+    }
+
+    pub fn find_case_sensitive(&self) -> bool {
+        self.find_case_sensitive
+    }
+
+    pub fn toggle_find_case_sensitive(&mut self) {
+        self.find_case_sensitive = !self.find_case_sensitive;
+    }
+
+    pub fn find_regex(&self) -> bool {
+        self.find_regex
+    }
+
+    pub fn toggle_find_regex(&mut self) {
+        self.find_regex = !self.find_regex;
+    }
+
+    /// Counts occurrences of `find_query` in the currently visible viewport rows.
+    pub fn find_match_count(&self) -> usize {
+        if !self.find_open || self.find_query.is_empty() {
+            return 0;
+        }
+        let needle = if self.find_case_sensitive {
+            self.find_query.clone()
+        } else {
+            self.find_query.to_lowercase()
+        };
+        if needle.is_empty() {
+            return 0;
+        }
+        let mut count = 0usize;
+        for row in &self.snapshot.grid.rows {
+            let line: String = row
+                .cells
+                .iter()
+                .map(|c| {
+                    if c.text.is_empty() {
+                        " "
+                    } else {
+                        c.text.as_str()
+                    }
+                })
+                .collect();
+            let hay = if self.find_case_sensitive {
+                line
+            } else {
+                line.to_lowercase()
+            };
+            count += hay.matches(&needle).count();
+        }
+        count
     }
 
     pub fn pane_id(&self) -> PaneId {
@@ -947,82 +1078,308 @@ impl TerminalSurfaceState {
     ///
     /// Always renders the **Pane**'s own **Host** `Environment` badge independently of whichever
     /// sibling **Pane** is currently focused, so mixed `dev` + `prod` splits remain unambiguous.
+    /// Builds the quiet 27px micro Pane header bar matching the OpenCode Minimal design spec.
     pub fn build_header(&self, summary: &PaneSummary, tokens: &EnvironmentTokens) -> El {
-        let header_style = TextStyle::new(12.0, 500.0);
-        let badge_style = TextStyle::new(10.5, 700.0).mono();
-        let meta_style = TextStyle::new(11.5, 400.0).mono();
+        self.build_header_with_actions(summary, tokens, PaneHeaderActions::default())
+    }
+
+    /// Builds the quiet 27px micro Pane header bar with compact SVG icon actions and optional
+    /// right-click context menu handler.
+    pub fn build_header_with_actions(
+        &self,
+        summary: &PaneSummary,
+        tokens: &EnvironmentTokens,
+        actions: PaneHeaderActions,
+    ) -> El {
+        let host_style = TextStyle::new(11.5, 500.0).mono();
+        let badge_style = TextStyle::new(9.5, 600.0).mono();
+        let meta_style = TextStyle::new(10.5, 400.0).mono();
 
         let pane_badge = EnvironmentTokens::badge_for(summary.environment, tokens.dark);
-        let focused_warning_pane = self.focused && summary.environment != Environment::Dev;
-        let header_bg = if focused_warning_pane {
-            tokens.warning_banner_bg
-        } else {
-            tokens.header_bg
-        };
-        let meta_color = if focused_warning_pane {
-            tokens.warning_banner_fg
-        } else {
-            tokens.status_fg
-        };
+
+        let env_dot = el()
+            .key(format!("pane-{}-env-dot", self.pane_id.0))
+            .size(6.0, 6.0)
+            .radius(3.0)
+            .fill(pane_badge.dot);
+
+        let title_label = text(summary.host_label.clone())
+            .key(pane_title_key(self.pane_id))
+            .font(host_style)
+            .color(if self.focused {
+                tokens.terminal_fg
+            } else {
+                tokens.fg_secondary
+            })
+            .truncate()
+            .shrink();
 
         let environment_badge = el()
             .key(pane_env_badge_key(self.pane_id))
-            .px(6.0)
-            .py(2.0)
-            .radius(4.0)
+            .px(5.0)
+            .py(1.5)
+            .radius(3.0)
             .fill(pane_badge.bg)
-            .border(1.0, pane_badge.border)
             .child(
                 text(pane_badge.label)
                     .font(badge_style)
                     .color(pane_badge.fg),
             );
 
-        let title_label = text(format!("{} — {}", summary.host_label, summary.title))
-            .key(pane_title_key(self.pane_id))
-            .font(header_style)
-            .color(tokens.terminal_fg)
-            .truncate()
-            .shrink();
+        let mut left_group = row()
+            .gap(6.0)
+            .items_center()
+            .grow(1.0)
+            .min_w(0.0)
+            .clip_soft(0.0)
+            .child(env_dot)
+            .child(title_label)
+            .child(environment_badge);
 
-        let cwd_text = summary.cwd.as_deref().unwrap_or("~");
+        if let Some(jump) = actions.jump_label.as_deref().filter(|j| !j.is_empty()) {
+            left_group = left_group.child(
+                text(format!("via {jump}"))
+                    .font(meta_style)
+                    .color(tokens.fg_muted)
+                    .truncate()
+                    .shrink(),
+            );
+        }
+
         let scroll_text = if self.scroll_offset > 0 {
-            format!(
-                " · SCROLL -{}/{}",
-                self.scroll_offset, self.snapshot.scrollback_len
-            )
+            format!(" -{}/{}", self.scroll_offset, self.snapshot.scrollback_len)
         } else {
             String::new()
         };
-        let paste_text = if self.snapshot.bracketed_paste_mode {
-            " · BP"
+        let rtt_or_dims = if let Some(rtt) = actions.rtt_label.as_deref() {
+            format!("{rtt}{scroll_text}")
         } else {
-            ""
+            let cwd_text = summary.cwd.as_deref().unwrap_or("~");
+            format!("{cwd_text}{scroll_text}")
         };
-        let dims_text = format!(
-            "{cwd_text} · {}×{}{scroll_text}{paste_text}",
-            self.snapshot.cols, self.snapshot.rows
+        let meta_label = el().max_w(116.0).min_w(0.0).clip_soft(0.0).child(
+            text(rtt_or_dims)
+                .key(pane_meta_key(self.pane_id))
+                .font(meta_style)
+                .color(tokens.fg_muted)
+                .truncate(),
         );
-        let meta_label = text(dims_text)
-            .key(pane_meta_key(self.pane_id))
-            .font(meta_style)
-            .color(meta_color)
-            .truncate()
-            .shrink();
 
-        row()
+        let ghost_icon_btn = |key: String,
+                              label: &'static str,
+                              ic: &'static rune::Icon,
+                              active: bool,
+                              handler: Option<TxHandler>| {
+            let mut btn = el()
+                .key(key)
+                .role("button")
+                .label(label)
+                .size(20.0, 20.0)
+                .radius(4.0)
+                .items_center()
+                .justify_center()
+                .fill(if active {
+                    tokens.active_bg
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(tokens.hover_bg)
+                .child(icon(ic, 12.0).color(if active {
+                    tokens.terminal_fg
+                } else {
+                    tokens.fg_muted
+                }));
+            if let Some(h) = handler {
+                btn = btn.on_press(h);
+            }
+            btn
+        };
+
+        let mut right_group = row().gap(3.0).items_center().child(meta_label);
+
+        if actions.on_find.is_some() {
+            right_group = right_group.child(ghost_icon_btn(
+                format!("pane-{}-find-btn", self.pane_id.0),
+                "在终端中查找 (Ctrl+Shift+F)",
+                &icons::SEARCH,
+                self.focused && self.find_open,
+                actions.on_find,
+            ));
+        }
+        if actions.on_clear.is_some() {
+            right_group = right_group.child(ghost_icon_btn(
+                format!("pane-{}-clear-btn", self.pane_id.0),
+                "清空输出",
+                &icons::TRASH,
+                false,
+                actions.on_clear,
+            ));
+        }
+        if actions.is_split {
+            if actions.on_zoom.is_some() {
+                right_group = right_group.child(ghost_icon_btn(
+                    format!("pane-{}-zoom-btn", self.pane_id.0),
+                    if actions.is_zoomed {
+                        "恢复分屏"
+                    } else {
+                        "最大化窗格"
+                    },
+                    &icons::MAXIMIZE,
+                    actions.is_zoomed,
+                    actions.on_zoom,
+                ));
+            }
+            if actions.on_close.is_some() {
+                right_group = right_group.child(ghost_icon_btn(
+                    format!("pane-{}-close-btn", self.pane_id.0),
+                    "关闭窗格",
+                    &icons::CLOSE,
+                    false,
+                    actions.on_close,
+                ));
+            }
+        } else if actions.on_split.is_some() {
+            right_group = right_group.child(ghost_icon_btn(
+                format!("pane-{}-split-btn", self.pane_id.0),
+                "分屏打开",
+                &icons::SPLIT_HORIZONTAL,
+                false,
+                actions.on_split,
+            ));
+        }
+
+        let mut header_row = row()
             .key(pane_header_key(self.pane_id))
             .w_full()
-            .h(32.0)
-            .px(12.0)
-            .gap(8.0)
+            .h(27.0)
+            .px(10.0)
+            .gap(6.0)
             .items_center()
-            .fill(header_bg)
+            .fill(tokens.chrome_bg)
             .clip_soft(0.0)
-            .child(environment_badge)
-            .child(title_label)
-            .child(spacer())
-            .child(meta_label)
+            .child(left_group)
+            .child(right_group);
+
+        if let Some(ctx_handler) = actions.on_context_menu {
+            header_row = header_row
+                .pointer_buttons([PointerButton::Secondary])
+                .on_press(ctx_handler);
+        }
+
+        col()
+            .w_full()
+            .child(header_row)
+            .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+    }
+
+    /// Builds the floating in-terminal Find bar (`Ctrl+Shift+F`) shown beneath the 27px header.
+    pub fn build_find_bar(
+        &self,
+        tokens: &EnvironmentTokens,
+        on_toggle_case: Option<TxHandler>,
+        on_toggle_regex: Option<TxHandler>,
+        on_close: Option<TxHandler>,
+        find_input_el: Option<El>,
+    ) -> Option<El> {
+        if !self.focused || !self.find_open {
+            return None;
+        }
+        let matches = self.find_match_count();
+        let find_input_el = find_input_el.unwrap_or_else(|| {
+            let query_display = if self.find_query.is_empty() {
+                "在终端回滚记录中查找 (WARN / ERROR / nginx)...".to_owned()
+            } else {
+                self.find_query.clone()
+            };
+            let query_color = if self.find_query.is_empty() {
+                tokens.fg_muted
+            } else {
+                tokens.terminal_fg
+            };
+            text(query_display)
+                .font(TextStyle::new(11.5, 400.0).mono())
+                .color(query_color)
+                .truncate()
+        });
+
+        let make_toggle =
+            |key: &'static str, label: &'static str, active: bool, h: Option<TxHandler>| {
+                let mut b =
+                    el().key(key)
+                        .role("button")
+                        .label(label)
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(if active {
+                            tokens.active_bg
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .border(1.0, tokens.border_hairline)
+                        .hover_fill(tokens.hover_bg)
+                        .child(text(label).font(TextStyle::new(10.5, 500.0).mono()).color(
+                            if active {
+                                tokens.terminal_fg
+                            } else {
+                                tokens.fg_muted
+                            },
+                        ));
+                if let Some(handler) = h {
+                    b = b.on_press(handler);
+                }
+                b
+            };
+
+        let mut close_btn = el()
+            .key("terminal-find-close-btn")
+            .role("button")
+            .label("Close Find")
+            .size(20.0, 20.0)
+            .radius(4.0)
+            .items_center()
+            .justify_center()
+            .hover_fill(tokens.hover_bg)
+            .child(icon(&icons::CLOSE, 11.0).color(tokens.fg_muted));
+        if let Some(handler) = on_close {
+            close_btn = close_btn.on_press(handler);
+        }
+
+        Some(
+            col()
+                .key(format!("pane-{}-find-bar", self.pane_id.0))
+                .w_full()
+                .child(
+                    row()
+                        .w_full()
+                        .h(30.0)
+                        .px(12.0)
+                        .gap(8.0)
+                        .items_center()
+                        .fill(tokens.elevated_bg)
+                        .child(icon(&icons::SEARCH, 13.0).color(tokens.fg_muted))
+                        .child(el().grow(1.0).min_w(0.0).child(find_input_el))
+                        .child(
+                            text(format!("{matches} 处匹配"))
+                                .font(TextStyle::new(10.5, 400.0).mono())
+                                .color(tokens.fg_muted),
+                        )
+                        .child(make_toggle(
+                            "terminal-find-case-btn",
+                            "Aa",
+                            self.find_case_sensitive,
+                            on_toggle_case,
+                        ))
+                        .child(make_toggle(
+                            "terminal-find-regex-btn",
+                            ".*",
+                            self.find_regex,
+                            on_toggle_regex,
+                        ))
+                        .child(close_btn),
+                )
+                .child(el().w_full().h(1.0).fill(tokens.border_strong)),
+        )
     }
 
     /// Builds the Rune GPU terminal viewport element from the cached `RenderSnapshot`.
@@ -1182,32 +1539,112 @@ impl TerminalSurfaceState {
         );
     }
 
-    /// Composes the complete Pane frame (header + viewport) styled with `EnvironmentTokens`.
+    /// Composes the complete flush Pane frame (27px micro-header + viewport) styled with
+    /// `EnvironmentTokens`.
     pub fn build_pane_frame(
         &self,
         summary: &PaneSummary,
         tokens: &EnvironmentTokens,
         viewport: El,
     ) -> El {
+        self.build_pane_frame_with_chrome(
+            summary,
+            tokens,
+            viewport,
+            PaneHeaderActions::default(),
+            None,
+        )
+    }
+
+    /// Composes the complete flush Pane frame with header actions, optional in-terminal find bar,
+    /// and optional top inline banner (e.g. reconnecting / auto-expect / connected-fresh).
+    pub fn build_pane_frame_with_chrome(
+        &self,
+        summary: &PaneSummary,
+        tokens: &EnvironmentTokens,
+        viewport: El,
+        mut actions: PaneHeaderActions,
+        inline_banner: Option<El>,
+    ) -> El {
+        let is_split = actions.is_split;
+        let on_find_case = actions.on_find_toggle_case.take();
+        let on_find_regex = actions.on_find_toggle_regex.take();
+        let on_find_close = actions.on_find_close.take();
+        let find_input_el = actions.find_input_el.take();
+
         let pane_badge = EnvironmentTokens::badge_for(summary.environment, tokens.dark);
         let (border_w, border_color) = if self.focused {
-            (tokens.focused_pane_border_width, tokens.focused_pane_border)
-        } else if summary.environment != Environment::Dev {
-            (1.0, pane_badge.border.alpha(0.55))
+            match summary.environment {
+                Environment::Prod => (tokens.focused_pane_border_width, tokens.focused_pane_border),
+                Environment::Staging => {
+                    (tokens.focused_pane_border_width, tokens.focused_pane_border)
+                }
+                Environment::Dev if is_split => (1.0, tokens.border_strong),
+                Environment::Dev => (0.0, Color::TRANSPARENT),
+            }
         } else {
             (1.0, tokens.unfocused_pane_border)
         };
-        col()
+
+        let highlight_focus_ring = self.focused
+            && matches!(
+                summary.environment,
+                Environment::Prod | Environment::Staging
+            );
+
+        let mut frame = col()
             .key(pane_frame_key(self.pane_id))
             .w_full()
             .h_full()
             .min_w(0.0)
             .min_h(0.0)
-            .radius(8.0)
-            .border(border_w, border_color)
+            .fill(if highlight_focus_ring {
+                border_color
+            } else {
+                tokens.terminal_bg
+            })
+            .clip_soft(0.0);
+
+        if border_w > 0.0 {
+            frame = frame.border(border_w, border_color);
+        }
+        if highlight_focus_ring {
+            frame = frame.px(border_w).py(border_w);
+        }
+
+        let mut inner = col()
+            .key(format!("pane-{}-inner", self.pane_id.0))
+            .w_full()
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
             .fill(tokens.terminal_bg)
-            .clip_soft(8.0)
-            .child(self.build_header(summary, tokens))
-            .child(viewport)
+            .clip_soft(0.0);
+
+        // Subtle 2px top red tint on unfocused Prod split panes so production stays recognizable.
+        if is_split && !self.focused && summary.environment == Environment::Prod {
+            inner = inner.child(
+                el().key(format!("pane-{}-unfocused-prod-stripe", self.pane_id.0))
+                    .w_full()
+                    .h(2.0)
+                    .fill(pane_badge.dot.alpha(0.35)),
+            );
+        }
+
+        inner = inner.child(self.build_header_with_actions(summary, tokens, actions));
+
+        if let Some(find_bar) = self.build_find_bar(
+            tokens,
+            on_find_case,
+            on_find_regex,
+            on_find_close,
+            find_input_el,
+        ) {
+            inner = inner.child(find_bar);
+        }
+        if let Some(banner) = inline_banner {
+            inner = inner.child(banner);
+        }
+        frame.child(inner.child(viewport))
     }
 }

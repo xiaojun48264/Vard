@@ -13,8 +13,8 @@ use std::fmt;
 
 use app_kernel::HostId;
 use app_kit::EnvironmentTokens;
-use rune::{Color, El, TextStyle, col, el, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, Dialog};
+use rune::{El, Key, KeyEvent, TextEdit, TextStyle, Tx, col, el, row, spacer, text};
+use rune_kit::{Button, ButtonVariant, Dialog, TextInput};
 use ssh_core::{AuthChallenge, AuthChallengeKind, AuthResponse};
 use tokio::sync::oneshot;
 use vt_core::{TerminalKey, TerminalModifiers};
@@ -68,6 +68,7 @@ pub struct AuthDialogState {
     active: Option<ActiveChallenge>,
     queued: VecDeque<AuthChallenge>,
     secret_input: String,
+    secret_edit: TextEdit,
     mismatch_override_armed: bool,
 }
 
@@ -97,6 +98,18 @@ impl AuthDialogState {
 
     pub fn secret_len(&self) -> usize {
         self.secret_input.chars().count()
+    }
+
+    pub fn secret_edit(&self) -> &TextEdit {
+        &self.secret_edit
+    }
+
+    pub fn secret_edit_mut(&mut self) -> &mut TextEdit {
+        &mut self.secret_edit
+    }
+
+    pub fn sync_secret_from_edit(&mut self) {
+        self.secret_input = self.secret_edit.text.clone();
     }
 
     pub fn mismatch_override_armed(&self) -> bool {
@@ -174,6 +187,7 @@ impl AuthDialogState {
                     // immediately and aborts the handshake.
                     self.active = None;
                     self.secret_input.clear();
+                    self.secret_edit.replace_text("");
                     self.mismatch_override_armed = false;
                     self.promote_next();
                     true
@@ -208,7 +222,11 @@ impl AuthDialogState {
             },
             TerminalKey::Backspace => {
                 if self.accepts_secret_text() {
-                    self.secret_input.pop().is_some()
+                    let popped = self.secret_input.pop().is_some();
+                    if popped {
+                        self.secret_edit.replace_text(&self.secret_input);
+                    }
+                    popped
                 } else {
                     false
                 }
@@ -245,6 +263,9 @@ impl AuthDialogState {
                 pushed = true;
             }
         }
+        if pushed {
+            self.secret_edit.replace_text(&self.secret_input);
+        }
         pushed
     }
 
@@ -261,6 +282,7 @@ impl AuthDialogState {
 
     fn activate(&mut self, challenge: AuthChallenge) {
         self.secret_input.clear();
+        self.secret_edit.replace_text("");
         self.mismatch_override_armed = false;
         self.active = Some(ActiveChallenge::from_challenge(challenge));
     }
@@ -270,6 +292,7 @@ impl AuthDialogState {
             active.send_reply(response);
         }
         self.secret_input.clear();
+        self.secret_edit.replace_text("");
         self.mismatch_override_armed = false;
         self.promote_next();
     }
@@ -288,6 +311,7 @@ pub fn build_auth_dialog<S: 'static>(
     state: &AuthDialogState,
     host_label: &str,
     tokens: &EnvironmentTokens,
+    get_mut: impl Fn(&mut S) -> &mut AuthDialogState + Copy + 'static,
     on_action: impl Fn(&mut S, AuthDialogAction) + Copy + 'static,
     layer: &mut Vec<El>,
 ) {
@@ -295,25 +319,49 @@ pub fn build_auth_dialog<S: 'static>(
         return;
     };
 
-    let body_style = TextStyle::new(13.0, 400.0).lh(19.0);
-    let mono_style = TextStyle::new(12.0, 500.0).mono().lh(18.0);
-    let label_style = TextStyle::new(11.5, 600.0).lh(16.0);
+    let body_style = TextStyle::new(12.0, 400.0).lh(18.0);
+    let mono_style = TextStyle::new(11.5, 400.0).mono().lh(17.0);
+    let label_style = TextStyle::new(10.5, 500.0).mono().lh(15.0);
     let kit = &tokens.kit;
 
     match kind {
         AuthChallengeKind::HostKeyTofu { fingerprint } => {
-            let fp_box = el()
+            let fp_box = col()
                 .key("auth-tofu-fingerprint")
                 .w_full()
-                .px(10.0)
-                .py(8.0)
-                .radius(6.0)
-                .fill(tokens.terminal_bg)
-                .border(1.0, tokens.accent_border)
+                .px(12.0)
+                .py(10.0)
+                .gap(6.0)
+                .radius(8.0)
+                .fill(tokens.surface_bg)
+                .border(1.0, tokens.border_hairline)
                 .child(
-                    text(fingerprint.clone())
-                        .font(mono_style)
-                        .color(tokens.terminal_fg),
+                    row()
+                        .w_full()
+                        .child(text("主机").font(label_style).color(tokens.fg_muted))
+                        .child(spacer())
+                        .child(
+                            text(host_label.to_owned())
+                                .font(mono_style)
+                                .color(tokens.terminal_fg),
+                        ),
+                )
+                .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+                .child(
+                    col()
+                        .w_full()
+                        .gap(2.0)
+                        .child(
+                            text("SHA-256 指纹")
+                                .font(label_style)
+                                .color(tokens.fg_muted),
+                        )
+                        .child(
+                            text(fingerprint.clone())
+                                .font(mono_style)
+                                .color(tokens.terminal_fg)
+                                .wrap(),
+                        ),
                 );
 
             let footer = row()
@@ -322,94 +370,104 @@ pub fn build_auth_dialog<S: 'static>(
                 .items_center()
                 .child(spacer())
                 .child(
-                    Button::new("Cancel")
+                    Button::new("拒绝连接")
                         .variant(ButtonVariant::Neutral)
                         .on_press(move |s: &mut S| on_action(s, AuthDialogAction::Reject))
                         .build(kit),
                 )
                 .child(
-                    Button::new("Trust & Connect")
+                    Button::new("信任并连接")
                         .variant(ButtonVariant::Contrast)
                         .on_press(move |s: &mut S| on_action(s, AuthDialogAction::AcceptTofu))
                         .build(kit),
                 );
 
-            Dialog::new(AUTH_DIALOG_KEY, "Verify Host Key (TOFU)")
+            Dialog::new(AUTH_DIALOG_KEY, "确认主机密钥")
                 .open(true)
                 .fit()
-                .width(500.0)
+                .width(520.0)
                 .body_padded(true)
-                .description(format!(
-                    "First connection to {host_label}. Confirm the SSH host fingerprint before saving it to known_hosts."
-                ))
-                .child(
-                    col()
-                        .w_full()
-                        .gap(8.0)
-                        .child(
-                            text("Host SHA-256 Fingerprint")
-                                .font(label_style)
-                                .color(tokens.status_fg),
-                        )
-                        .child(fp_box),
-                )
+                .description(format!("首次连接 {host_label}，请核对公钥指纹。"))
+                .child(fp_box)
                 .footer(footer)
                 .on_close(move |s: &mut S| on_action(s, AuthDialogAction::Reject))
                 .build(kit, layer);
         }
         AuthChallengeKind::HostKeyMismatch { expected, actual } => {
-            let danger_border = Color::srgb(0xEF4444);
-            let danger_bg = Color::srgb(0x450A0A);
-            let danger_fg = Color::srgb(0xFECACA);
+            let prod_b = EnvironmentTokens::badge_for(app_kernel::Environment::Prod, tokens.dark);
 
             let warning_banner = col()
                 .key("auth-mismatch-banner")
                 .w_full()
-                .px(10.0)
-                .py(8.0)
-                .gap(4.0)
-                .radius(6.0)
-                .fill(danger_bg)
-                .border(1.5, danger_border)
+                .gap(6.0)
+                .child(el().w_full().h(3.0).radius(2.0).fill(prod_b.dot))
                 .child(
-                    text("REMOTE HOST IDENTIFICATION HAS CHANGED!")
-                        .font(TextStyle::new(12.5, 700.0).lh(18.0))
-                        .color(danger_fg),
+                    row().gap(6.0).items_center().child(
+                        el().px(6.0).py(2.0).radius(4.0).fill(prod_b.bg).child(
+                            text("主机指纹不匹配 · 硬阻断")
+                                .font(TextStyle::new(9.5, 600.0).mono())
+                                .color(prod_b.fg),
+                        ),
+                    ),
                 )
                 .child(
-                    text("Connection is blocked by default to protect against man-in-the-middle attacks.")
+                    text("远端主机指纹已发生变化，连接已阻断。")
                         .font(body_style)
-                        .color(danger_fg),
+                        .color(tokens.fg_secondary)
+                        .wrap(),
                 );
 
             let fp_block = col()
                 .w_full()
-                .gap(6.0)
-                .px(10.0)
-                .py(8.0)
-                .radius(6.0)
-                .fill(tokens.terminal_bg)
-                .border(1.0, danger_border)
+                .gap(8.0)
+                .px(12.0)
+                .py(10.0)
+                .radius(8.0)
+                .fill(tokens.surface_bg)
+                .border(1.0, prod_b.dot.alpha(0.35))
                 .child(
-                    text(format!("Expected: {expected}"))
-                        .font(mono_style)
-                        .color(tokens.status_fg),
+                    col()
+                        .w_full()
+                        .gap(2.0)
+                        .child(
+                            text("预期指纹 (known_hosts)")
+                                .font(label_style)
+                                .color(tokens.fg_muted),
+                        )
+                        .child(
+                            text(expected.clone())
+                                .font(mono_style)
+                                .color(tokens.ok_fg)
+                                .wrap(),
+                        ),
                 )
+                .child(el().w_full().h(1.0).fill(tokens.border_hairline))
                 .child(
-                    text(format!("Received: {actual}"))
-                        .font(mono_style)
-                        .color(danger_fg),
+                    col()
+                        .w_full()
+                        .gap(2.0)
+                        .child(
+                            text("实际收到指纹")
+                                .font(label_style)
+                                .color(tokens.fg_muted),
+                        )
+                        .child(
+                            text(actual.clone())
+                                .font(mono_style)
+                                .color(tokens.err_fg)
+                                .wrap(),
+                        ),
                 );
 
             let override_btn = if state.mismatch_override_armed() {
-                Button::new("Confirm Overwrite known_hosts")
+                Button::new("确认覆盖 known_hosts")
                     .variant(ButtonVariant::Danger)
                     .on_press(move |s: &mut S| {
                         on_action(s, AuthDialogAction::ConfirmMismatchOverride)
                     })
                     .build(kit)
             } else {
-                Button::new("Allow Override...")
+                Button::new("解锁强制覆盖...")
                     .variant(ButtonVariant::Outline)
                     .on_press(move |s: &mut S| on_action(s, AuthDialogAction::ArmMismatchOverride))
                     .build(kit)
@@ -422,19 +480,19 @@ pub fn build_auth_dialog<S: 'static>(
                 .child(override_btn)
                 .child(spacer())
                 .child(
-                    Button::new("Disconnect (Safe)")
+                    Button::new("安全断开")
                         .variant(ButtonVariant::Contrast)
                         .on_press(move |s: &mut S| on_action(s, AuthDialogAction::Reject))
                         .build(kit),
                 );
 
-            Dialog::alert(AUTH_DIALOG_KEY, "Host Key Mismatch — Blocked")
+            Dialog::alert(AUTH_DIALOG_KEY, "主机指纹不匹配 — 连接已阻断")
                 .open(true)
                 .fit()
                 .width(540.0)
                 .body_padded(true)
                 .description(format!(
-                    "Host {host_label} presented an unexpected public key."
+                    "主机 {host_label} 返回了与本地记录不符的公钥指纹。"
                 ))
                 .child(
                     col()
@@ -450,10 +508,11 @@ pub fn build_auth_dialog<S: 'static>(
         AuthChallengeKind::Passphrase { key_label } => {
             build_secret_dialog(
                 state,
-                format!("Unlock Private Key ({key_label})"),
-                format!("Enter the passphrase for {key_label} to authenticate with {host_label}."),
-                "Passphrase",
+                format!("解锁私钥 ({key_label})"),
+                format!("请输入私钥 {key_label} 的口令以认证连接 {host_label}。"),
+                "私钥口令",
                 tokens,
+                get_mut,
                 on_action,
                 layer,
             );
@@ -461,10 +520,11 @@ pub fn build_auth_dialog<S: 'static>(
         AuthChallengeKind::KeyboardInteractive { prompt } => {
             build_secret_dialog(
                 state,
-                format!("Authentication Prompt — {host_label}"),
+                format!("交互式身份验证 — {host_label}"),
                 prompt.clone(),
-                "Response",
+                "验证响应",
                 tokens,
+                get_mut,
                 on_action,
                 layer,
             );
@@ -472,10 +532,11 @@ pub fn build_auth_dialog<S: 'static>(
         AuthChallengeKind::Totp => {
             build_secret_dialog(
                 state,
-                format!("Two-Factor Verification — {host_label}"),
-                "Enter your 6-digit TOTP verification code.".to_owned(),
-                "TOTP Code",
+                format!("双因素认证 (2FA) — {host_label}"),
+                "请输入 6 位 TOTP 动态验证码。".to_owned(),
+                "TOTP 验证码",
                 tokens,
+                get_mut,
                 on_action,
                 layer,
             );
@@ -483,40 +544,43 @@ pub fn build_auth_dialog<S: 'static>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_secret_dialog<S: 'static>(
     state: &AuthDialogState,
     title: String,
     description: String,
     field_label: &str,
     tokens: &EnvironmentTokens,
+    get_mut: impl Fn(&mut S) -> &mut AuthDialogState + Copy + 'static,
     on_action: impl Fn(&mut S, AuthDialogAction) + Copy + 'static,
     layer: &mut Vec<El>,
 ) {
     let kit = &tokens.kit;
-    let masked = if state.secret_len() == 0 {
-        "Type secret and press Enter...".to_owned()
-    } else {
-        "•".repeat(state.secret_len())
-    };
-    let text_color = if state.secret_len() == 0 {
-        tokens.status_fg
-    } else {
-        tokens.terminal_fg
-    };
-
-    let input_box = el()
-        .key("auth-secret-input")
-        .w_full()
-        .px(10.0)
-        .py(8.0)
-        .radius(6.0)
-        .fill(tokens.terminal_bg)
-        .border(1.0, tokens.accent_border)
-        .child(
-            text(masked)
-                .font(TextStyle::new(13.0, 500.0).mono().lh(18.0))
-                .color(text_color),
-        );
+    let input_box = el().key("auth-secret-input").w_full().child(
+        TextInput::new(state.secret_edit())
+            .label(field_label)
+            .placeholder("请输入后按回车提交...")
+            .secure()
+            .width(None)
+            .height(34.0)
+            .text_style(TextStyle::new(13.0, 500.0).mono().lh(18.0))
+            .on_edit(move |s: &mut S| get_mut(s).secret_edit_mut())
+            .on_change(move |s: &mut S, _tx: &mut Tx| {
+                get_mut(s).sync_secret_from_edit();
+            })
+            .on_submit(move |s: &mut S, _tx: &mut Tx| {
+                get_mut(s).sync_secret_from_edit();
+                on_action(s, AuthDialogAction::SubmitSecret);
+            })
+            .on_key_preview(move |s: &mut S, ev: &KeyEvent, _tx: &mut Tx| {
+                if ev.key == Key::Escape {
+                    on_action(s, AuthDialogAction::Reject);
+                    return true;
+                }
+                false
+            })
+            .build(kit),
+    );
 
     let footer = row()
         .w_full()
@@ -524,13 +588,13 @@ fn build_secret_dialog<S: 'static>(
         .items_center()
         .child(spacer())
         .child(
-            Button::new("Cancel")
+            Button::new("取消")
                 .variant(ButtonVariant::Neutral)
                 .on_press(move |s: &mut S| on_action(s, AuthDialogAction::Reject))
                 .build(kit),
         )
         .child(
-            Button::new("Submit")
+            Button::new("提交")
                 .variant(ButtonVariant::Contrast)
                 .on_press(move |s: &mut S| on_action(s, AuthDialogAction::SubmitSecret))
                 .build(kit),

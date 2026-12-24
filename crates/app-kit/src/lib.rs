@@ -1,9 +1,13 @@
-//! Semantic theme and environment visual isolation tokens built on `rune-kit`.
+//! Semantic theme, Carbon surface ladder, SVG icon library, and environment visual isolation
+//! tokens built on `rune-kit` (`vard_ui_design_spec.md` §2).
 //!
 //! Derives distinct visual tokens from the focused Pane's Host `Environment` (`Dev` / `Staging` /
-//! `Prod`) so mixed-environment layouts always highlight production Hosts unmistakably.
+//! `Prod`) over an OpenCode-inspired neutral Carbon ladder so terminal content stays primary while
+//! production Hosts remain unmistakably isolated.
 
 #![forbid(unsafe_code)]
+
+pub mod icons;
 
 use app_kernel::Environment;
 use rune::Color;
@@ -21,6 +25,7 @@ pub struct EnvironmentBadgeTokens {
     pub bg: Color,
     pub fg: Color,
     pub border: Color,
+    pub dot: Color,
 }
 
 /// Semantic `rune-kit` theme override bundle derived from the focused **Pane**'s `Environment`.
@@ -40,20 +45,60 @@ pub struct EnvironmentThemeOverride {
 }
 
 /// Semantic visual tokens derived for the currently focused Pane's Host `Environment`.
+///
+/// Directly mirrors the Carbon four-step surface ladder from `vard_design_final.html`:
+/// - Dark: `#09090B` (`surface_bg` / `terminal_bg`) → `#101012` (`chrome_bg` / `header_bg`) →
+///   `#151518` (`elevated_bg`) → `#1B1B1F` (`hover_bg`) → `#222227` (`active_bg`).
+/// - Light: `#FFFFFF` (`surface_bg` / `terminal_bg`) → `#F6F6F7` (`chrome_bg` / `header_bg`) →
+///   `#FFFFFF` (`elevated_bg`) → `#ECECEF` (`hover_bg`) → `#E4E4E8` (`active_bg`).
 #[derive(Clone, Debug)]
 pub struct EnvironmentTokens {
     pub environment: Environment,
     pub dark: bool,
     pub kit: Kit,
+    /// Deepest terminal canvas & primary background (`#09090B` / `#FFFFFF`).
     pub surface_bg: Color,
+    /// Structural chrome surface: 36px top bar, 232px sidebar, 372px drawer, 26px footer, 27px pane header.
+    pub chrome_bg: Color,
+    /// Alias of `chrome_bg` retained for crate compatibility.
     pub header_bg: Color,
+    /// Popovers, Command Palette, Modals, HoverCard, Context Menus (`#151518` / `#FFFFFF`).
+    pub elevated_bg: Color,
+    /// Subtle pointer hover surface (`#1B1B1F` / `#ECECEF`).
+    pub hover_bg: Color,
+    /// Selected tab / host / segmented control surface (`#222227` / `#E4E4E8`).
+    pub active_bg: Color,
+    /// 1px structural flush hairline divider (`white/7.2%` / `black/8%`).
+    pub border_hairline: Color,
+    /// Elevated overlay & focused input border (`white/14.5%` / `black/16%`).
+    pub border_strong: Color,
+    /// Terminal canvas fill (`#09090B` / `#FFFFFF`).
     pub terminal_bg: Color,
+    /// Primary foreground ink (`#EDEDEF` / `#18181B`).
     pub terminal_fg: Color,
+    /// Secondary foreground ink (`#9D9DA6` / `#52525B`).
+    pub fg_secondary: Color,
+    /// Muted metadata / kbd ink (`#5E5E66` / `#8C8C96`).
+    pub fg_muted: Color,
+    /// Alias of `fg_muted` / secondary status text retained for crate compatibility.
+    pub status_fg: Color,
+    /// Primary high-contrast CTA button fill (`#F4F4F5` / `#18181B`).
+    pub btn_primary_bg: Color,
+    /// Primary high-contrast CTA button ink (`#09090B` / `#FFFFFF`).
+    pub btn_primary_fg: Color,
+    /// Semantic status colors (OK / emerald, error soft, warning soft, diff add).
+    pub ok_fg: Color,
+    pub ok_bg: Color,
+    pub err_fg: Color,
+    pub err_bg: Color,
+    pub warn_fg: Color,
+    pub warn_bg: Color,
+    pub diff_add_fg: Color,
+    /// Environment-scoped accents & isolation cues.
     pub accent_border: Color,
     pub badge_bg: Color,
     pub badge_fg: Color,
     pub badge_label: &'static str,
-    pub status_fg: Color,
     pub cursor_color: Color,
     pub warning_stripe_color: Option<Color>,
     pub warning_stripe_height: f32,
@@ -70,41 +115,47 @@ pub struct EnvironmentTokens {
 impl EnvironmentTokens {
     /// Returns canonical badge styling for `environment` in dark or light mode.
     pub fn badge_for(environment: Environment, dark: bool) -> EnvironmentBadgeTokens {
-        let (label, bg, fg, border) = match (environment, dark) {
+        let (label, bg, fg, border, dot) = match (environment, dark) {
             (Environment::Dev, true) => (
                 "DEV",
-                Color::srgb(0x1E3A5F),
-                Color::srgb(0x93C5FD),
-                Color::srgb(0x3B82F6),
+                Color::srgb(0x3B82F6).alpha(0.14),
+                Color::srgb(0x60A5FA),
+                Color::srgb(0x60A5FA).alpha(0.32),
+                Color::srgb(0x60A5FA),
             ),
             (Environment::Dev, false) => (
                 "DEV",
-                Color::srgb(0xDBEAFE),
-                Color::srgb(0x1D4ED8),
+                Color::srgb(0x2563EB).alpha(0.10),
+                Color::srgb(0x2563EB),
+                Color::srgb(0x2563EB).alpha(0.28),
                 Color::srgb(0x2563EB),
             ),
             (Environment::Staging, true) => (
                 "STAGING",
-                Color::srgb(0x5C3D0A),
-                Color::srgb(0xFDE68A),
+                Color::srgb(0xF59E0B).alpha(0.14),
+                Color::srgb(0xF59E0B),
+                Color::srgb(0xF59E0B).alpha(0.35),
                 Color::srgb(0xF59E0B),
             ),
             (Environment::Staging, false) => (
                 "STAGING",
-                Color::srgb(0xFEF3C7),
-                Color::srgb(0x92400E),
-                Color::srgb(0xD97706),
+                Color::srgb(0xD97706).alpha(0.12),
+                Color::srgb(0xB45309),
+                Color::srgb(0xD97706).alpha(0.32),
+                Color::srgb(0xB45309),
             ),
             (Environment::Prod, true) => (
                 "PROD",
-                Color::srgb(0x7F1D1D),
-                Color::srgb(0xFECACA),
+                Color::srgb(0xEF4444).alpha(0.16),
+                Color::srgb(0xFCA5A5),
+                Color::srgb(0xEF4444).alpha(0.40),
                 Color::srgb(0xEF4444),
             ),
             (Environment::Prod, false) => (
                 "PROD",
-                Color::srgb(0xFEE2E2),
-                Color::srgb(0x991B1B),
+                Color::srgb(0xDC2626).alpha(0.10),
+                Color::srgb(0xB91C1C),
+                Color::srgb(0xDC2626).alpha(0.32),
                 Color::srgb(0xDC2626),
             ),
         };
@@ -114,31 +165,77 @@ impl EnvironmentTokens {
             bg,
             fg,
             border,
+            dot,
         }
     }
 
     /// Builds accessible semantic tokens for `environment` and `dark` mode via `rune_kit::Kit`.
     pub fn for_environment(environment: Environment, dark: bool) -> Self {
-        let (surface_bg, header_bg, terminal_bg, terminal_fg, status_fg, unfocused_pane_border) =
-            if dark {
-                (
-                    Color::srgb(0x0B0E14),
-                    Color::srgb(0x111622),
-                    Color::srgb(0x0D1117),
-                    Color::srgb(0xE6EDF3),
-                    Color::srgb(0x8B949E),
-                    Color::srgb(0x2A3241),
-                )
-            } else {
-                (
-                    Color::srgb(0xF6F8FA),
-                    Color::srgb(0xEAEFF5),
-                    Color::srgb(0xFFFFFF),
-                    Color::srgb(0x1F2328),
-                    Color::srgb(0x57606A),
-                    Color::srgb(0xCBD5E1),
-                )
-            };
+        let (
+            surface_bg,
+            chrome_bg,
+            elevated_bg,
+            hover_bg,
+            active_bg,
+            border_hairline,
+            border_strong,
+            fg_primary,
+            fg_secondary,
+            fg_muted,
+            btn_primary_bg,
+            btn_primary_fg,
+            ok_fg,
+            ok_bg,
+            err_fg,
+            err_bg,
+            warn_fg,
+            warn_bg,
+            diff_add_fg,
+        ) = if dark {
+            (
+                Color::srgb(0x09090B),
+                Color::srgb(0x101012),
+                Color::srgb(0x151518),
+                Color::srgb(0x1B1B1F),
+                Color::srgb(0x222227),
+                Color::srgb(0xFFFFFF).alpha(0.072),
+                Color::srgb(0xFFFFFF).alpha(0.145),
+                Color::srgb(0xEDEDEF),
+                Color::srgb(0x9D9DA6),
+                Color::srgb(0x5E5E66),
+                Color::srgb(0xF4F4F5),
+                Color::srgb(0x09090B),
+                Color::srgb(0x34D399),
+                Color::srgb(0x34D399).alpha(0.13),
+                Color::srgb(0xFCA5A5),
+                Color::srgb(0xEF4444).alpha(0.14),
+                Color::srgb(0xFCD34D),
+                Color::srgb(0xF59E0B).alpha(0.14),
+                Color::srgb(0x6EE7B7),
+            )
+        } else {
+            (
+                Color::srgb(0xFFFFFF),
+                Color::srgb(0xF6F6F7),
+                Color::srgb(0xFFFFFF),
+                Color::srgb(0xECECEF),
+                Color::srgb(0xE4E4E8),
+                Color::srgb(0x000000).alpha(0.08),
+                Color::srgb(0x000000).alpha(0.16),
+                Color::srgb(0x18181B),
+                Color::srgb(0x52525B),
+                Color::srgb(0x8C8C96),
+                Color::srgb(0x18181B),
+                Color::srgb(0xFFFFFF),
+                Color::srgb(0x047857),
+                Color::srgb(0x059669).alpha(0.10),
+                Color::srgb(0xB91C1C),
+                Color::srgb(0xDC2626).alpha(0.10),
+                Color::srgb(0x92400E),
+                Color::srgb(0xD97706).alpha(0.12),
+                Color::srgb(0x047857),
+            )
+        };
 
         let badge = Self::badge_for(environment, dark);
 
@@ -156,112 +253,163 @@ impl EnvironmentTokens {
             status_prompt,
         ) = match (environment, dark) {
             (Environment::Dev, true) => (
-                Color::srgb(0x3B82F6),
-                Color::srgb(0x58A6FF),
+                Color::srgb(0x60A5FA),
+                Color::srgb(0x60A5FA),
                 None,
                 0.0,
-                Color::srgb(0x3B82F6),
-                1.5,
-                header_bg,
-                Color::srgb(0x3B82F6),
-                terminal_fg,
+                border_strong,
+                1.0,
+                chrome_bg,
+                border_hairline,
+                fg_primary,
                 None,
                 "DEV",
             ),
             (Environment::Dev, false) => (
                 Color::srgb(0x2563EB),
-                Color::srgb(0x1D4ED8),
+                Color::srgb(0x2563EB),
                 None,
                 0.0,
-                Color::srgb(0x2563EB),
-                1.5,
-                header_bg,
-                Color::srgb(0x2563EB),
-                terminal_fg,
+                border_strong,
+                1.0,
+                chrome_bg,
+                border_hairline,
+                fg_primary,
                 None,
                 "DEV",
             ),
             (Environment::Staging, true) => (
                 Color::srgb(0xF59E0B),
-                Color::srgb(0xFBBF24),
+                Color::srgb(0xF59E0B),
                 Some(Color::srgb(0xF59E0B)),
                 2.0,
                 Color::srgb(0xF59E0B),
-                2.0,
-                Color::srgb(0x3D2605),
+                1.5,
+                Color::srgb(0x1C160A),
+                Color::srgb(0xF59E0B).alpha(0.24),
                 Color::srgb(0xF59E0B),
-                Color::srgb(0xFDE68A),
-                Some("STAGING ENVIRONMENT — PRE-PRODUCTION HOST"),
-                "STAGING · PRE-PROD",
+                Some("预发布环境聚焦中 — 修改配置前建议通过 SFTP Diff 核对远端哈希"),
+                "STAGING · 预发布",
             ),
             (Environment::Staging, false) => (
-                Color::srgb(0xD97706),
+                Color::srgb(0xB45309),
                 Color::srgb(0xB45309),
                 Some(Color::srgb(0xD97706)),
                 2.0,
                 Color::srgb(0xD97706),
-                2.0,
-                Color::srgb(0xFEF3C7),
-                Color::srgb(0xD97706),
-                Color::srgb(0x92400E),
-                Some("STAGING ENVIRONMENT — PRE-PRODUCTION HOST"),
-                "STAGING · PRE-PROD",
+                1.5,
+                Color::srgb(0xFFFBEB),
+                Color::srgb(0xD97706).alpha(0.24),
+                Color::srgb(0xB45309),
+                Some("预发布环境聚焦中 — 修改配置前建议通过 SFTP Diff 核对远端哈希"),
+                "STAGING · 预发布",
             ),
             (Environment::Prod, true) => (
                 Color::srgb(0xEF4444),
-                Color::srgb(0xF87171),
+                Color::srgb(0xEF4444),
                 Some(Color::srgb(0xEF4444)),
-                4.0,
-                Color::srgb(0xEF4444),
                 2.5,
-                Color::srgb(0x450A0A),
                 Color::srgb(0xEF4444),
-                Color::srgb(0xFECACA),
-                Some("PRODUCTION ENVIRONMENT — CAUTION: COMMANDS AFFECT LIVE SYSTEMS"),
-                "PROD · LIVE CAUTION",
+                2.0,
+                Color::srgb(0x1F0A0B),
+                Color::srgb(0xEF4444).alpha(0.28),
+                Color::srgb(0xFCA5A5),
+                Some("生产环境聚焦中 — 命令将直接影响线上服务 · Danger Guard 严格模式生效"),
+                "PROD · 生产警示",
             ),
             (Environment::Prod, false) => (
                 Color::srgb(0xDC2626),
-                Color::srgb(0xB91C1C),
+                Color::srgb(0xDC2626),
                 Some(Color::srgb(0xDC2626)),
-                4.0,
-                Color::srgb(0xDC2626),
                 2.5,
-                Color::srgb(0xFEE2E2),
                 Color::srgb(0xDC2626),
-                Color::srgb(0x991B1B),
-                Some("PRODUCTION ENVIRONMENT — CAUTION: COMMANDS AFFECT LIVE SYSTEMS"),
-                "PROD · LIVE CAUTION",
+                2.0,
+                Color::srgb(0xFEF2F2),
+                Color::srgb(0xDC2626).alpha(0.26),
+                Color::srgb(0xB91C1C),
+                Some("生产环境聚焦中 — 命令将直接影响线上服务 · Danger Guard 严格模式生效"),
+                "PROD · 生产警示",
             ),
         };
 
         let mut kit = Kit::from_palette(PaletteSeed {
             bg: surface_bg,
-            fg: terminal_fg,
+            fg: fg_primary,
             accent: accent_border,
         });
+
+        // Align every rune-kit surface, border, and text token with the exact Carbon ladder.
+        kit.c.page = surface_bg;
+        kit.c.bg_base = surface_bg;
+        kit.c.bg_deep = chrome_bg;
+        kit.c.layer_01 = chrome_bg;
+        kit.c.layer_02 = elevated_bg;
+        kit.c.layer_03 = hover_bg;
+        kit.c.layer_04 = active_bg;
+        kit.c.surface_base = chrome_bg;
+        kit.c.surface_weak = surface_bg;
+        kit.c.surface_hover = hover_bg;
+        kit.c.surface_raised = elevated_bg;
+        kit.c.surface_raised_base = elevated_bg;
+        kit.c.surface_raised_hover = hover_bg;
+        kit.c.surface_float = elevated_bg;
+        kit.c.hover = hover_bg;
+        kit.c.pressed = active_bg;
+        kit.c.border_muted = border_hairline;
+        kit.c.border_base = border_hairline;
+        kit.c.border_weak = border_hairline;
+        kit.c.border_strong = border_strong;
+        kit.c.border_hover = border_strong;
         kit.c.border_focus = focused_pane_border;
         kit.c.border_active = focused_pane_border;
+        kit.c.text_base = fg_primary;
+        kit.c.text_strong = fg_primary;
+        kit.c.text_muted = fg_secondary;
+        kit.c.text_weak = fg_secondary;
+        kit.c.text_faint = fg_muted;
+        kit.c.icon_base = fg_primary;
+        kit.c.icon_muted = fg_secondary;
+        kit.c.icon_faint = fg_muted;
+        kit.c.bg_contrast = btn_primary_bg;
+        kit.c.text_contrast = btn_primary_fg;
+        kit.c.scrim = Color::srgb(0x000000).alpha(if dark { 0.62 } else { 0.42 });
 
         Self {
             environment,
             dark,
             kit,
             surface_bg,
-            header_bg,
-            terminal_bg,
-            terminal_fg,
+            chrome_bg,
+            header_bg: chrome_bg,
+            elevated_bg,
+            hover_bg,
+            active_bg,
+            border_hairline,
+            border_strong,
+            terminal_bg: surface_bg,
+            terminal_fg: fg_primary,
+            fg_secondary,
+            fg_muted,
+            status_fg: fg_secondary,
+            btn_primary_bg,
+            btn_primary_fg,
+            ok_fg,
+            ok_bg,
+            err_fg,
+            err_bg,
+            warn_fg,
+            warn_bg,
+            diff_add_fg,
             accent_border,
             badge_bg: badge.bg,
             badge_fg: badge.fg,
             badge_label: badge.label,
-            status_fg,
             cursor_color,
             warning_stripe_color,
             warning_stripe_height,
             focused_pane_border,
             focused_pane_border_width,
-            unfocused_pane_border,
+            unfocused_pane_border: border_hairline,
             warning_banner_bg,
             warning_banner_border,
             warning_banner_fg,

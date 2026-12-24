@@ -70,11 +70,11 @@ fn environment_tokens_isolate_prod_staging_and_dev_across_dark_and_light_themes(
         let staging_banner = staging
             .warning_banner_text
             .expect("staging must provide a caution banner text");
-        assert!(staging_banner.contains("STAGING"));
+        assert!(staging_banner.contains("预发布环境"));
         let prod_banner = prod
             .warning_banner_text
             .expect("prod must provide a production warning banner text");
-        assert!(prod_banner.contains("PRODUCTION"));
+        assert!(prod_banner.contains("生产环境"));
 
         assert_ne!(dev.status_prompt, staging.status_prompt);
         assert_ne!(staging.status_prompt, prod.status_prompt);
@@ -126,4 +126,21 @@ fn environment_tokens_adapt_surfaces_and_banners_for_dark_vs_light_mode() {
     assert_ne!(prod_dark.warning_banner_fg, prod_light.warning_banner_fg);
     assert_ne!(prod_dark.badge_bg, prod_light.badge_bg);
     assert_ne!(prod_dark.badge_fg, prod_light.badge_fg);
+}
+
+#[test]
+fn brand_icons_expose_style_a_vector_variants() {
+    use app_kit::icons::{BRAND_APP_ICON, BRAND_MARK, BRAND_MARK_MONO};
+
+    assert_eq!(BRAND_MARK.view, 24.0);
+    assert!(BRAND_MARK.body.contains("currentColor"));
+    assert!(BRAND_MARK.body.contains("#34D399"));
+
+    assert_eq!(BRAND_MARK_MONO.view, 24.0);
+    assert!(BRAND_MARK_MONO.body.contains("currentColor"));
+    assert!(!BRAND_MARK_MONO.body.contains("#34D399"));
+
+    assert_eq!(BRAND_APP_ICON.view, 24.0);
+    assert!(BRAND_APP_ICON.body.contains("#F4F4F5"));
+    assert!(BRAND_APP_ICON.body.contains("#34D399"));
 }
