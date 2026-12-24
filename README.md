@@ -1,0 +1,243 @@
+# Vard
+
+Vard 是一款使用 Rust（Edition 2024）编写的跨平台原生 SSH 工作站，基于 `anomalyco/rune` GPU 渲染、`libghostty-vt` 终端仿真和 `russh` 异步 SSH2 协议栈实现。它面向同时管理多台远程主机的开发者和运维人员，解决高吞吐输出下终端卡顿、SFTP 与终端割裂、误操作生产环境以及破坏 `~/.ssh/config` 的问题。
+
+当前仓库已完成 Desktop v1 的全部 4 个里程碑，包含 15 个 Workspace Crate 和 3 个内置 Psychoscript 插件。目前尚未提供预编译安装包，需要通过 Cargo 从源码构建运行。
+
+## 核心功能
+
+### 已实现（Desktop v1）
+
+- **终端仿真与渲染**。每个 `Pane` 在独立的 VT Worker 操作系统线程中运行 `libghostty-vt`，通过 `RenderSnapshot` 向 Rune GPU 线程发布视口状态，UI 线程不持终端锁，也不执行阻塞 I/O。支持 TrueColor、CJK 与 IME 输入、OSC 7 目录跟踪、OSC 133 命令边界识别、链接悬停操作、`TabStrip` 撕离以及嵌套分屏。
+- **SSH2 多路复用与背压**。`SessionPool` 按有效端点和 `Jump Chain` 复用单条 `Transport Session`，承载多个 PTY、SFTP、`Tunnel` 和监控 `Channel`。网络读取到 VT Worker 之间使用容量为 `64 x 16 KiB` 的有界通道，依靠 SSH2 `WINDOW_ADJUST` 实施端到端背压。
+- **跳板、认证与断线恢复**。支持多级 `ProxyJump`、`~/.ssh/known_hosts` 首次连接 TOFU 确认与指纹变更硬阻断，以及密码、私钥、系统 SSH Agent、Keyboard-Interactive 和内置 RFC 6238 TOTP 认证。断线重连保留各 `Pane` 的滚动历史，支持可选自动 `tmux attach`，并自动重建已启用的 `Tunnel`、SFTP 和监控采集。
+- **生产环境隔离与 Danger Guard**。界面根据当前聚焦 `Pane` 所属 `Host` 的 `Environment`（`dev`、`staging`、`prod`）切换警示样式。`Danger Guard` 在发送前拦截高危命令行、粘贴文本和 `Snippet` 广播，命中后弹出确认框，在 Alternate Screen 与 `tmux` 下粘贴和广播同样受保护。编译期 `Bind` 白名单确保未注册快捷键（如 `Ctrl+C` 和 `Ctrl+R`）完整透传给远端 PTY。
+- **加密 Vault 与 OpenSSH 配置兼容**。本地 `Vault` 使用 `AES-256-GCM` 加密保存主机、凭据、TOTP 密钥、`Snippet` 和 `Tunnel` 定义。默认使用系统 Keyring 托管数据加密密钥，支持切换为 `Argon2id` 主密码、无 Keyring 降级以及加密备份导入导出。启动时只读导入 `~/.ssh/config`，可选导出到受管文件 `~/.ssh/config.d/vard.conf`，从不修改原有 `~/.ssh/config`。
+- **主机检索与分组管理**。侧边栏支持多级分组与环境标签。按下 `Ctrl+K`（macOS 为 `Cmd+K`）打开模糊检索面板，支持 `#prod` 和 `@jump` 过滤。
+- **集成 SFTP 与安全本地编辑**。SFTP 浏览器复用当前 `Transport Session`，支持随终端 `cd` 自动跟随目录和并发断点续传。编辑远端文件时使用私密临时目录并调用系统编辑器，上传前展示 `DiffView` 并校验远端哈希和 mtime 冲突。
+- **端口转发、命令片段与轻量监控**。端口转发面板管理 `-L`、`-R`、`-D` `Tunnel` 开关并展示连通状态与流量。`Snippet` 支持 `{{var}}` 参数胶囊填充与多 `Pane` 广播。轻量监控通过低频 Exec `Channel` 采集 CPU、内存、磁盘与进程信息，无需在远端安装 Agent，可一键关闭。
+- **嵌入式插件与薄壳启动器**。通过 `rune-psychoscript` 运行 `danger-guard`、脏行缓存 `log-highlighter` 与受控 `auto-expect` 三个同步 JS 插件，受步数、CPU 时间片和堆内存上限约束，支持 `--plugin-hot` 热重载。`vard-desktop-thin` 薄壳启动器动态加载 `vard_desktop.dll`（或平台对应共享库），用于降低 Windows 下的可执行文件冷扫描延迟。
+
+### 规划中与尚未接入的能力
+
+- **FIDO2 与 U2F 硬件密钥**。`ssh-core` 已实现 OpenSSH `PROTOCOL.u2f` 签名逻辑与 `Fido2Authenticator` 接口（含软件测试实现），系统级 CTAP2、HID 与 WebAuthn 硬件后端尚未接入 `apps/desktop`。
+- **Web 前端**。`apps/web/`（wasm32 与 WebGPU）暂未纳入 Desktop v1 Cargo Workspace。
+- **预编译发行版**。尚未提供各平台二进制包和安装程序。
+
+## 技术栈
+
+| 维度 | 选型 | 说明 |
+| :--- | :--- | :--- |
+| 编程语言 | Rust（Edition 2024） | 全栈 Rust，仅通过 C ABI 链接 `libghostty-vt` |
+| UI 与 GPU 渲染 | `anomalyco/rune`、`rune-kit` | 原生 GPU 渲染，支持 DirectX 12、Metal、Vulkan |
+| 终端仿真内核 | `libghostty-vt` `1.1.0` | VT 协议解析、OSC 7 与 OSC 133 语义识别 |
+| SSH 与 SFTP 协议 | `russh` `0.66.2`、`russh-sftp` `4.0.0`、`tokio` | 纯 Rust 异步多路复用传输与 SFTP 客户端 |
+| 加密与配置 | `aes-gcm`、`argon2`、`keyring`、`ssh2-config` | 本地加密 `Vault` 与 `~/.ssh/config` 只读解析 |
+| 插件引擎 | `rune-psychoscript` | 无事件循环的纯 Rust 同步 JS 引擎 |
+
+## 环境要求
+
+构建并运行 Vard 需要满足以下条件：
+
+- 支持 Rust Edition 2024 的 `rustc` 和 `cargo`。本文档命令已在 Windows `x86_64-pc-windows-msvc` 环境使用 `rustc 1.99.1` 验证。
+- 支持 DirectX 12（Windows）、Metal（macOS）或 Vulkan（Linux）的 GPU 驱动。
+- `libghostty-vt` `1.1.0` 运行与链接库：
+  - Windows（`x86_64`、`aarch64`）与 macOS（`xcframework`）在首次构建时，由 `crates/vt-core/build.rs` 调用 `curl` 从 `https://release.files.ghostty.org/libghostty-vt/1.1.0/` 自动下载官方预编译归档、校验 SHA-256 并缓存到本地，无需安装 Zig。
+  - Linux 与 BSD 没有 Ghostty 1.1.0 官方预编译包。你需自行准备 `libghostty-vt` 库文件，通过 `GHOSTTY_VT_LIB_DIR` 指定目录，或安装到系统动态库路径。Linux 与 macOS 平台的构建尚未在当前环境实测。
+
+## 安装与快速开始
+
+克隆仓库并启动桌面应用：
+
+```bash
+git clone https://github.com/xiaojun48264/Vard.git
+cd Vard
+cargo run -p vard-desktop
+```
+
+首次启动会初始化或打开 `~/.vard/vault.vard`，并以只读方式读取 `~/.ssh/config` 中的主机列表。你可以从左侧栏或按下 `Ctrl+K`（macOS 为 `Cmd+K`）连接主机。
+
+如需构建优化版本并验证薄壳启动器，使用 `release-quick` 配置（关闭全量 LTO 以缩短链接时间）：
+
+```bash
+cargo build --profile release-quick -p vard-desktop -p vard-desktop-thin
+```
+
+在 Windows 上运行薄壳启动器，它会自动加载同目录下的 `vard_desktop.dll`：
+
+```powershell
+.\target\release-quick\vard-desktop-thin.exe
+```
+
+在 macOS 或 Linux 上运行 `./target/release-quick/vard-desktop-thin`（该命令未在非 Windows 环境实测）。
+
+## 使用方法与示例
+
+### 通过命令行直连 SSH 主机
+
+传入 `--ssh` 可在启动时直接建立 SSH2 会话。未指定认证参数时，默认使用系统 SSH Agent：
+
+```bash
+cargo run -p vard-desktop -- --ssh ops@10.0.0.5:2222 -i ~/.ssh/id_ed25519 --env prod --tmux-session ops-main
+```
+
+支持的直连参数如下：
+
+| 参数 | 说明 |
+| :--- | :--- |
+| `--ssh <user@host[:port]>` | 目标主机地址，未指定端口时默认 `22`，也可通过 `VARD_SSH_HOST` 设置 |
+| `--identity <path>` 或 `-i <path>` | 使用指定私钥文件认证 |
+| `--password-env <VAR>` | 从指定环境变量读取密码，避免在命令行暴露明文 |
+| `--agent` | 使用系统 SSH Agent（`SSH_AUTH_SOCK`、Windows OpenSSH Agent 或 Pageant） |
+| `--keyboard-interactive` | 使用 Keyboard-Interactive 交互式认证 |
+| `--known-hosts <path>` | 指定自定义 `known_hosts` 文件路径 |
+| `--env dev\|staging\|prod` | 指定会话的 `Environment`，`prod` 会启用生产环境视觉隔离与严格保护 |
+| `--tmux-session <name>` | 断线重连后自动执行该名称的 `tmux attach` |
+
+### 插件开发与热重载
+
+为防止误加载未受信任的本地脚本，默认启动始终使用编译内置插件，忽略当前工作目录下的 `./plugins`。如需启用本地插件热重载，显式传入 `--plugin-hot`：
+
+```bash
+cargo run -p vard-desktop -- --plugin-hot
+```
+
+如需指定自定义插件目录，附加 `--plugins-dir`：
+
+```bash
+cargo run -p vard-desktop -- --plugins-dir ./plugins --plugin-hot
+```
+
+插件目录结构约定为 `<plugins_dir>/<plugin_id>/index.js`，当前支持 3 个内置插件槽位：`danger-guard`、`log-highlighter` 和 `auto-expect`。
+
+### 常用快捷键
+
+当终端 `Pane` 聚焦时，只有下表所列的编译期白名单快捷键由外层拦截。其余按键（包括 `Ctrl+C` 和 `Ctrl+R`）直接发送到远端 PTY：
+
+| 动作 | Windows 与 Linux | macOS |
+| :--- | :--- | :--- |
+| 打开快速连接面板 | `Ctrl+K` | `Cmd+K` |
+| 新建 `Tab` | `Ctrl+Shift+T` | `Cmd+T` |
+| 关闭当前 `Pane` | `Ctrl+Shift+W` | `Cmd+W` |
+| 水平分屏 | `Ctrl+Shift+D` | `Cmd+D` |
+| 垂直分屏 | `Ctrl+Shift+E` | `Cmd+Shift+D` |
+| 切换下一个或上一个 `Pane` | `Ctrl+Shift+]` 与 `Ctrl+Shift+[` | `Cmd+]` 与 `Cmd+[` |
+| 复制选区或粘贴剪贴板 | `Ctrl+Shift+C` 与 `Ctrl+Shift+V` | `Cmd+C` 与 `Cmd+V` |
+| 滚动翻页、回到顶部或底部 | `Shift+PageUp`、`Shift+PageDown`、`Shift+Home`、`Shift+End` | 同左 |
+
+### 无头场景与界面快照
+
+`vard-desktop` 内置 25 个隔离的无头测试场景，在内存与本地回环运行，不访问真实 OS Keyring 或 `~/.ssh/config`。列出全部场景：
+
+```bash
+cargo run -p vard-desktop -- --list-scenes
+```
+
+回放交互脚本并导出 PNG 截图：
+
+```bash
+cargo run -p vard-desktop -- --headless-scene split-env-isolation --size 1120x700 --scale 1 --settle --script tests/headless-scripts/01-split-env-isolation.script --at mark:focused_prod --snap target/headless-snaps/split-env-isolation.png
+```
+
+## 配置说明
+
+### 文件路径
+
+| 路径 | 用途 | 读写策略 |
+| :--- | :--- | :--- |
+| `~/.vard/vault.vard` | 本地加密 `Vault`，存储主机、凭据、TOTP、`Snippet`、`Tunnel` 与设置 | 临时文件加原子重命名写入，权限 `0600` |
+| `~/.vard/workspace-layout.json` | 工作区 `Tab` 与分屏布局持久化 | 500ms 防抖后由后台线程原子写入 |
+| `~/.ssh/config` | 现有 OpenSSH 主机配置导入源 | 严格只读，Vard 从不写入或覆盖 |
+| `~/.ssh/config.d/vard.conf` | 可选受管 SSH 配置导出文件 | 启用导出后仅写入该文件。在 `~/.ssh/config` 中添加 `Include config.d/vard.conf` 可供 OpenSSH CLI 读取 |
+| `~/.ssh/known_hosts` | SSH 主机公钥指纹校验 | 首次连接经 TOFU 弹窗确认后写入，指纹不匹配时默认硬阻断 |
+
+### 环境变量
+
+| 变量名 | 说明 |
+| :--- | :--- |
+| `VARD_SSH_HOST` | 等效于 `--ssh <user@host[:port]>` |
+| `VARD_SSH_PASSWORD` | 未指定私钥或 `--password-env` 时的密码认证回退来源 |
+| `VARD_PLUGIN_HOT` | 设为 `1`、`true`、`yes` 或 `on` 时等效于 `--plugin-hot` |
+| `VARD_PLUGINS_DIR` | 等效于 `--plugins-dir <path>` |
+| `GHOSTTY_VT_LIB_DIR` 或 `GHOSTTY_VT_DIR` | 构建时手动指定本地 `libghostty-vt` 目录，跳过自动下载 |
+| `VARD_GHOSTTY_VT_CACHE_DIR` | 自定义 `libghostty-vt` 预编译包本地缓存根目录。Windows 默认 `%LOCALAPPDATA%\vard\ghostty-vt\1.1.0`，Unix 默认 `$XDG_CACHE_HOME/vard/ghostty-vt/1.1.0` 或 `~/.cache/vard/ghostty-vt/1.1.0` |
+| `VARD_DESKTOP_DLL_PATH` | 指定 `vard-desktop-thin` 加载的主共享库路径，默认查找同目录的 `vard_desktop.dll`、`libvard_desktop.dylib` 或 `libvard_desktop.so` |
+
+## 项目结构
+
+Workspace 采用四层架构，当前共 15 个 Cargo Crate，可通过 `cargo metadata --no-deps --format-version 1` 或验收脚本核对：
+
+```text
+Vard/
+├── apps/                             # Tier 4: 平台装配与启动壳层
+│   ├── desktop/                      # 主桌面应用（vard-desktop，同时产出 rlib 与 cdylib）
+│   └── desktop-thin/                 # 薄壳启动器（vard-desktop-thin）
+├── features/                         # Tier 2: 扁平并行 UI 功能模块（零横向依赖）
+│   ├── feature-terminal-surface/     # 终端快照画布、选区、IME 与链接悬停
+│   ├── feature-host-explorer/        # 主机树侧边栏与快速检索
+│   ├── feature-sftp-browser/         # SFTP 文件表、拖拽传输与保存前 DiffView
+│   ├── feature-port-forward/         # -L、-R、-D Tunnel 管理面板
+│   ├── feature-snippets/             # {{var}} 变量胶囊命令片段与多 Pane 广播
+│   └── feature-metrics-bar/          # 无 Agent 轻量监控面板
+├── crates/                           # Tier 3: 核心基础库（无具体页面视图）
+│   ├── app-kernel/                   # 领域 ID、只读投影、&mut dyn *Host 边界、AppCommand 与 Bind 表
+│   ├── app-kit/                      # Environment 视觉隔离 Token 与图标集
+│   ├── ssh-core/                     # russh 会话池、多路复用、ProxyJump、known_hosts、TOTP、FIDO2 接口与重连
+│   ├── vt-core/                      # libghostty-vt 独占 Worker 与 RenderSnapshot（零 russh 依赖）
+│   ├── vault-core/                   # AES-256-GCM Vault、Keyring 与 Argon2id 解锁、ssh2-config 只读导入
+│   ├── sftp-core/                    # 并发断点续传 SFTP 客户端与安全本地临时编辑
+│   └── plugin-runtime/               # rune-psychoscript 同步沙箱与后台热重载
+├── plugins/                          # Tier 1: 内置 Psychoscript JS 插件
+│   ├── danger-guard/
+│   ├── log-highlighter/
+│   └── auto-expect/
+├── scripts/                          # 一键验收脚本（verify-v1.ps1 与 verify-v1.sh）
+├── tests/headless-scripts/           # 10 个 Rune 无头回归交互脚本
+├── docs/                             # 架构设计文档与 ADR（0001 至 0005）
+├── assets/brand/                     # 应用图标与品牌 SVG 资源
+└── GLOSSARY.md                       # 领域术语表
+```
+
+## 开发与测试
+
+`Cargo.toml` 在 `dev` Profile 下仅对 `vt-core` 和 Rune 渲染热路径开启 `opt-level = 3`，业务 Crate 保持 `opt-level = 0` 以缩短增量编译时间。
+
+以下命令已在 Windows `x86_64-pc-windows-msvc` 环境验证通过：
+
+```bash
+cargo fmt --all -- --check
+cargo check --workspace --all-targets
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+运行完整 v1 验收门禁（包含静态架构边界校验、格式检查、Clippy、全量测试、`release-quick` 构建和 10 项薄壳无头截图回归）：
+
+- Windows PowerShell：
+
+```powershell
+.\scripts\verify-v1.ps1
+```
+
+- Linux 与 macOS（未在非 Windows 环境实测）：
+
+```bash
+./scripts/verify-v1.sh
+```
+
+修改代码前请查阅 [docs/architecture.md](docs/architecture.md) 第 2 节中的架构红线，保持 `features/*` 零横向依赖、`vt-core` 零 `russh` 依赖，以及 Rune UI 线程零阻塞调用。
+
+## 相关文档
+
+- [GLOSSARY.md](GLOSSARY.md) 定义了 `Host`、`Environment`、`Vault`、`Transport Session`、`Danger Guard` 等领域术语。
+- [docs/architecture.md](docs/architecture.md) 描述了分层约束、线程模型、四阶段 Tick 循环与功能规范。
+- 架构决策记录位于 `docs/adr/`：
+  - [ADR-0001](docs/adr/0001-vt-worker-exclusive-terminal-snapshots.md)：VT Worker 独占终端与渲染快照
+  - [ADR-0002](docs/adr/0002-vault-source-of-truth-and-managed-ssh-config.md)：加密 Vault 作为主数据源与受管 SSH 配置导出
+  - [ADR-0003](docs/adr/0003-flat-feature-crates-and-narrow-host-seams.md)：扁平 Tier-2 功能模块与窄动态 Host 接口
+  - [ADR-0004](docs/adr/0004-danger-guard-hybrid-interception.md)：混合 Danger Guard 拦截与 Alternate Screen 分层策略
+  - [ADR-0005](docs/adr/0005-vault-keyring-default-with-argon2-fallback.md)：系统 Keyring 默认解锁与 Argon2id 主密码降级
+
+## 许可证
+
+项目在 [Cargo.toml](Cargo.toml) 中声明使用 MIT 许可证。仓库根目录当前尚未包含独立 `LICENSE` 文件。
