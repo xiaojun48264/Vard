@@ -384,9 +384,11 @@ pub fn build_auth_dialog<S: 'static>(
 
             Dialog::new(AUTH_DIALOG_KEY, "确认主机密钥")
                 .open(true)
+                .click_outside(false)
                 .fit()
                 .width(520.0)
                 .body_padded(true)
+                .body_scrollable(true)
                 .description(format!("首次连接 {host_label}，请核对公钥指纹。"))
                 .child(fp_box)
                 .footer(footer)
@@ -488,9 +490,11 @@ pub fn build_auth_dialog<S: 'static>(
 
             Dialog::alert(AUTH_DIALOG_KEY, "主机指纹不匹配 — 连接已阻断")
                 .open(true)
+                .click_outside(false)
                 .fit()
                 .width(540.0)
                 .body_padded(true)
+                .body_scrollable(true)
                 .description(format!(
                     "主机 {host_label} 返回了与本地记录不符的公钥指纹。"
                 ))
@@ -602,9 +606,11 @@ fn build_secret_dialog<S: 'static>(
 
     Dialog::new(AUTH_DIALOG_KEY, title)
         .open(true)
+        .click_outside(false)
         .fit()
         .width(480.0)
         .body_padded(true)
+        .body_scrollable(true)
         .description(description)
         .child(
             col()

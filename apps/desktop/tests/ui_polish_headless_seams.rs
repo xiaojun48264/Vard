@@ -1,0 +1,887 @@
+use std::fs;
+use std::sync::Arc;
+
+use app_kernel::{AppCommand, ChallengeId, Environment, GroupId, HostId};
+use feature_host_explorer::{
+    HOST_EDITOR_AUTH_AGENT_BTN_KEY, HOST_EDITOR_AUTH_INDICATOR_KEY,
+    HOST_EDITOR_AUTH_PRIVATE_KEY_BTN_KEY, HOST_EDITOR_AUTH_PROMPT_BTN_KEY,
+    HOST_EDITOR_AUTH_ROW_KEY, HOST_EDITOR_ENV_INDICATOR_KEY, HOST_EDITOR_GROUP_COMBOBOX_KEY,
+    HOST_EDITOR_PANEL_KEY, HOST_GROUP_EDITOR_PANEL_KEY, HostExplorerAction,
+    QUICK_CONNECT_PANEL_KEY,
+};
+use rune::{Env, Key, KeyEvent, Mods, Runtime};
+use ssh_core::{AuthChallenge, AuthChallengeKind};
+use tempfile::TempDir;
+use tokio::sync::oneshot;
+use vard_desktop::auth_dialog::AUTH_DIALOG_PANEL_KEY;
+use vard_desktop::tick::TickInput;
+use vard_desktop::ui_overlays::{
+    CONFIRM_DELETE_MODAL_KEY, DeleteConfirmState, PendingDeleteTarget, SETTINGS_MODAL_KEY,
+    SETTINGS_NAV_INDICATOR_KEY, SETTINGS_THEME_INDICATOR_KEY, SSH_DIAG_MODAL_KEY,
+};
+use vard_desktop::vault_runtime::VaultBootstrapConfig;
+use vard_desktop::{
+    DesktopApp, VAULT_UNLOCK_MODE_INDICATOR_KEY, VAULT_UNLOCK_TAB_PASSWORD_KEY, on_key, view,
+};
+use vault_core::{Argon2Params, HostGroup, InMemorySecretStore, VaultHostEntry, VaultSession};
+
+fn build_seeded_runtime(win_w: f32, win_h: f32) -> (TempDir, Runtime<DesktopApp>) {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    let ssh_dir = home_dir.join(".ssh");
+    fs::create_dir_all(&ssh_dir).expect("create .ssh");
+
+    let vault_path = tmp.path().join("vault.vard");
+    let secret_store = Arc::new(InMemorySecretStore::new());
+    {
+        let mut session =
+            VaultSession::init_default(&vault_path, secret_store.clone(), 0.0).expect("init vault");
+        let data = session.data_mut().expect("unlocked");
+        data.groups.push(HostGroup {
+            id: GroupId(1),
+            name: "Production".to_owned(),
+            parent_id: None,
+        });
+        data.groups.push(HostGroup {
+            id: GroupId(2),
+            name: "AP-East".to_owned(),
+            parent_id: Some(GroupId(1)),
+        });
+        data.hosts.push(VaultHostEntry {
+            id: HostId(1),
+            alias: "prod-api-01".to_owned(),
+            label: Some("Prod API 01".to_owned()),
+            hostname: "10.20.0.1".to_owned(),
+            port: Some(22),
+            user: Some("ops".to_owned()),
+            environment: Environment::Prod,
+            group_id: Some(GroupId(2)),
+            tags: vec!["api".to_owned()],
+            jump_chain: None,
+            auth_mode: None,
+            identity_file: None,
+            password: None,
+            passphrase: None,
+            totp_secret: None,
+            forward_agent: None,
+            export_to_ssh_config: true,
+            strict_danger_guard: false,
+            auto_expect: false,
+            auto_tmux_session: None,
+        });
+        session.save().expect("save vault");
+    }
+
+    let cfg = VaultBootstrapConfig {
+        vault_path,
+        home_dir,
+        secret_store,
+        argon2_params: Argon2Params::fast_for_tests(),
+    };
+
+    let mut rt = Runtime::new(
+        DesktopApp::new_with_vault(cfg),
+        view,
+        (win_w, win_h),
+        Env::new(true, 1.0),
+    );
+    rt.on_key = Some(on_key);
+    rt.update(|app, _tx| {
+        app.step_tick_for_test(0.0);
+    });
+    rt.frame(0.0);
+    (tmp, rt)
+}
+
+fn assert_centered_with_margin(
+    rt: &Runtime<DesktopApp>,
+    key: &str,
+    win_w: f32,
+    win_h: f32,
+    min_margin: f32,
+) -> [f32; 4] {
+    let rect = rt
+        .presented(key)
+        .unwrap_or_else(|| panic!("expected modal `{key}` in presented tree"))
+        .0;
+    let [x, y, w, h] = rect;
+    assert!(
+        w > 0.0 && h > 0.0,
+        "modal `{key}` had non-positive size: {rect:?}"
+    );
+    assert!(
+        x >= min_margin - 0.5
+            && y >= min_margin - 0.5
+            && x + w <= win_w - min_margin + 0.5
+            && y + h <= win_h - min_margin + 0.5,
+        "modal `{key}` breached {min_margin}px safe margin: rect={rect:?}, window=({win_w}, {win_h})"
+    );
+    let center_x = x + w * 0.5;
+    let center_y = y + h * 0.5;
+    assert!(
+        (center_x - win_w * 0.5).abs() <= 2.0,
+        "modal `{key}` not horizontally centered: center_x={center_x}, win_w/2={}",
+        win_w * 0.5
+    );
+    assert!(
+        (center_y - win_h * 0.5).abs() <= 2.0,
+        "modal `{key}` not vertically centered: center_y={center_y}, win_h/2={}",
+        win_h * 0.5
+    );
+    rect
+}
+
+#[test]
+fn all_modals_center_with_safe_margin_and_fit_short_viewport_with_scrolling() {
+    for (win_w, win_h) in [(1120.0_f32, 700.0_f32), (1120.0_f32, 420.0_f32)] {
+        let (_tmp, mut rt) = build_seeded_runtime(win_w, win_h);
+        let mut t = 0.05;
+
+        // 1. Host Editor modal: centered, within 16px safe margin, scrollable body, footer pinned inside panel.
+        rt.update(|app, _tx| {
+            app.app_state
+                .push_input(TickInput::HostExplorer(HostExplorerAction::OpenNewHostEditor {
+                    group_id: None,
+                }));
+            app.step_tick_for_test(t);
+        });
+        rt.frame(t);
+        rt.settle_all();
+        t += 0.05;
+        rt.frame(t);
+        let panel = assert_centered_with_margin(&rt, HOST_EDITOR_PANEL_KEY, win_w, win_h, 16.0);
+        let actions = rt
+            .presented("host-editor-actions")
+            .expect("host-editor-actions pinned inside panel")
+            .0;
+        assert!(
+            actions[1] + actions[3] <= panel[1] + panel[3] + 0.5,
+            "host-editor footer overflowed panel at ({win_w}, {win_h}): actions={actions:?}, panel={panel:?}"
+        );
+        rt.update(|app, _tx| {
+            app.app_state
+                .push_input(TickInput::HostExplorer(HostExplorerAction::CloseHostEditor));
+            app.step_tick_for_test(t);
+        });
+        t += 0.05;
+        rt.frame(t);
+        rt.settle_all();
+
+        // 2. Group Editor modal: centered within 16px safe margin.
+        rt.update(|app, _tx| {
+            app.app_state.push_input(TickInput::HostExplorer(
+                HostExplorerAction::OpenNewGroupEditor { parent_id: None },
+            ));
+            app.step_tick_for_test(t);
+        });
+        t += 0.05;
+        rt.frame(t);
+        rt.settle_all();
+        t += 0.05;
+        rt.frame(t);
+        assert_centered_with_margin(&rt, HOST_GROUP_EDITOR_PANEL_KEY, win_w, win_h, 16.0);
+        rt.update(|app, _tx| {
+            app.app_state
+                .push_input(TickInput::HostExplorer(HostExplorerAction::CloseGroupEditor));
+            app.step_tick_for_test(t);
+        });
+        t += 0.05;
+        rt.frame(t);
+        rt.settle_all();
+
+        // 3. Quick Connect (Cmd/Ctrl+K): vertically & horizontally centered within 16px safe margin.
+        rt.update(|app, _tx| {
+            app.app_state
+                .push_input(TickInput::HostExplorer(HostExplorerAction::OpenQuickConnect));
+            app.step_tick_for_test(t);
+        });
+        t += 0.05;
+        rt.frame(t);
+        rt.settle_all();
+        t += 0.05;
+        rt.frame(t);
+        assert_centered_with_margin(&rt, QUICK_CONNECT_PANEL_KEY, win_w, win_h, 16.0);
+        rt.update(|app, _tx| {
+            app.app_state
+                .push_input(TickInput::HostExplorer(HostExplorerAction::CloseQuickConnect));
+            app.step_tick_for_test(t);
+        });
+        t += 0.05;
+        rt.frame(t);
+        rt.settle_all();
+
+        // 4. Settings modal: centered and shrinks cleanly inside short viewport with scrollable content.
+        rt.update(|app, _tx| {
+            app.app_state.shell_ui.settings_open = true;
+        });
+        t += 0.05;
+        rt.frame(t);
+        rt.settle_all();
+        t += 0.05;
+        rt.frame(t);
+        let settings_rect = assert_centered_with_margin(&rt, SETTINGS_MODAL_KEY, win_w, win_h, 16.0);
+        let settings_footer = rt
+            .presented("settings-modal-footer")
+            .expect("settings footer pinned")
+            .0;
+        assert!(
+            settings_footer[1] + settings_footer[3] <= settings_rect[1] + settings_rect[3] + 0.5,
+            "settings footer overflowed panel at ({win_w}, {win_h})"
+        );
+        rt.update(|app, _tx| {
+            app.app_state.shell_ui.settings_open = false;
+        });
+        t += 0.05;
+        rt.frame(t);
+        rt.settle_all();
+
+        // 5. SSH Config Diagnostics modal: centered within 16px safe margin.
+        rt.update(|app, _tx| {
+            app.app_state.shell_ui.ssh_diag_open = true;
+        });
+        t += 0.05;
+        rt.frame(t);
+        rt.settle_all();
+        t += 0.05;
+        rt.frame(t);
+        assert_centered_with_margin(&rt, SSH_DIAG_MODAL_KEY, win_w, win_h, 16.0);
+        rt.update(|app, _tx| {
+            app.app_state.shell_ui.ssh_diag_open = false;
+        });
+        t += 0.05;
+        rt.frame(t);
+        rt.settle_all();
+
+        // 6. Universal Secondary Delete Confirmation modal: centered within 16px safe margin.
+        rt.update(|app, _tx| {
+            app.app_state.shell_ui.delete_confirm = Some(DeleteConfirmState {
+                badge: "DELETE HOST".to_owned(),
+                env: Some(Environment::Prod),
+                host_name: Some("prod-api-01".to_owned()),
+                title: "确认删除主机 prod-api-01？".to_owned(),
+                desc: "将从 Vault 中永久删除此主机及其保存凭据。".to_owned(),
+                target_text: "ops@10.20.0.1:22".to_owned(),
+                target: PendingDeleteTarget::Host(HostId(1)),
+            });
+        });
+        t += 0.05;
+        rt.frame(t);
+        rt.settle_all();
+        t += 0.05;
+        rt.frame(t);
+        assert_centered_with_margin(&rt, CONFIRM_DELETE_MODAL_KEY, win_w, win_h, 16.0);
+        rt.update(|app, _tx| {
+            app.app_state.shell_ui.delete_confirm = None;
+        });
+        t += 0.05;
+        rt.frame(t);
+        rt.settle_all();
+
+        // 7. Auth Dialog (`rune_kit::Dialog`): centered within 16px safe margin & scrollable body.
+        let (tx_reply, _rx_reply) = oneshot::channel();
+        rt.update(|app, _tx| {
+            app.app_state.auth_dialog.enqueue(AuthChallenge {
+                id: ChallengeId(1),
+                host_id: HostId(1),
+                kind: AuthChallengeKind::HostKeyMismatch {
+                    expected: "SHA256:expected-key-fingerprint".to_owned(),
+                    actual: "SHA256:actual-different-fingerprint".to_owned(),
+                },
+                reply: tx_reply,
+            });
+        });
+        t += 0.05;
+        rt.frame(t);
+        rt.settle_all();
+        t += 0.05;
+        rt.frame(t);
+        assert_centered_with_margin(&rt, AUTH_DIALOG_PANEL_KEY, win_w, win_h, 16.0);
+    }
+}
+
+#[test]
+fn host_editor_group_combobox_searches_nested_paths_clears_to_none_and_escapes_scroll_clip() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    fs::create_dir_all(home_dir.join(".ssh")).expect("create .ssh");
+    let vault_path = tmp.path().join("vault.vard");
+    let secret_store = Arc::new(InMemorySecretStore::new());
+    {
+        let mut session =
+            VaultSession::init_default(&vault_path, secret_store.clone(), 0.0).expect("init vault");
+        let data = session.data_mut().expect("unlocked");
+        // Seed 6 groups (including nested child beyond the old 4-chip limit).
+        for i in 1..=5u64 {
+            data.groups.push(HostGroup {
+                id: GroupId(i),
+                name: format!("Region-{i:02}"),
+                parent_id: None,
+            });
+        }
+        data.groups.push(HostGroup {
+            id: GroupId(6),
+            name: "Tokyo-DB".to_owned(),
+            parent_id: Some(GroupId(5)),
+        });
+        session.save().expect("save vault");
+    }
+
+    let cfg = VaultBootstrapConfig {
+        vault_path,
+        home_dir,
+        secret_store,
+        argon2_params: Argon2Params::fast_for_tests(),
+    };
+
+    let win_w = 1120.0_f32;
+    let win_h = 700.0_f32;
+    let mut rt = Runtime::new(
+        DesktopApp::new_with_vault(cfg),
+        view,
+        (win_w, win_h),
+        Env::new(true, 1.0),
+    );
+    rt.on_key = Some(on_key);
+    let mut t = 0.0;
+    rt.update(|app, _tx| {
+        app.step_tick_for_test(t);
+        app.app_state
+            .push_input(TickInput::HostExplorer(HostExplorerAction::OpenNewHostEditor {
+                group_id: None,
+            }));
+        app.step_tick_for_test(t);
+    });
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+
+    // Default state: no group pre-selected, placeholder shown.
+    assert_eq!(rt.state.app_state.host_explorer.editor().group_id, None);
+    let initial_tree = format!("{:?}", rt.elements());
+    assert!(
+        initial_tree.contains("选择分组（可选）"),
+        "Host Editor group combobox must show optional placeholder when ungrouped"
+    );
+
+    // Open the Combobox trigger and verify its floating content renders above the modal unclipped.
+    let trigger_key = format!("{HOST_EDITOR_GROUP_COMBOBOX_KEY}-value-trigger");
+    let (tx, ty) = rt
+        .find(&trigger_key)
+        .expect("host editor group combobox trigger");
+    rt.pointer_move(tx, ty);
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+
+    assert!(
+        rt.state
+            .app_state
+            .host_explorer
+            .editor()
+            .group_combobox
+            .is_open(),
+        "clicking group combobox trigger must open searchable popup"
+    );
+    let content_key = format!("{HOST_EDITOR_GROUP_COMBOBOX_KEY}-content");
+    let popup_rect = rt
+        .presented(&content_key)
+        .expect("combobox popup must mount in top-level overlays")
+        .0;
+    let editor_rect = rt
+        .presented(HOST_EDITOR_PANEL_KEY)
+        .expect("host editor panel")
+        .0;
+    assert!(
+        popup_rect[2] > 100.0 && popup_rect[3] > 60.0,
+        "combobox popup must have visible non-clipped bounds: {popup_rect:?}"
+    );
+    // Combobox popup escapes the Host Editor scroll container & panel bounds cleanly.
+    assert!(
+        popup_rect[1] + popup_rect[3] <= win_h + 0.5 && popup_rect[0] >= editor_rect[0] - 0.5,
+        "combobox popup must stay inside window bounds: popup={popup_rect:?}, editor={editor_rect:?}"
+    );
+    let open_tree = format!("{:?}", rt.elements());
+    assert!(
+        open_tree.contains("无分组"),
+        "combobox dropdown must include top `无分组` clear option"
+    );
+    assert!(
+        open_tree.contains("Region-05 / Tokyo-DB"),
+        "combobox dropdown must list nested full path beyond the old 4-chip cap"
+    );
+
+    // Search for the nested 6th group via the combobox search input and press Enter to select it.
+    for ch in "tokyo".chars() {
+        rt.key(KeyEvent {
+            key: Key::Text(ch.to_string()),
+            mods: Mods::NONE,
+        });
+        t += 0.02;
+        rt.frame(t);
+    }
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::NONE,
+    });
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+
+    assert_eq!(
+        rt.state.app_state.host_explorer.editor().group_id,
+        Some(GroupId(6)),
+        "searching 'tokyo' + Enter must select nested GroupId(6)"
+    );
+    assert!(
+        !rt.state
+            .app_state
+            .host_explorer
+            .editor()
+            .group_combobox
+            .is_open(),
+        "selecting a group must close the combobox popover"
+    );
+
+    // Re-open the combobox and choose top `无分组` option to clear back to None.
+    let (tx2, ty2) = rt
+        .find(&trigger_key)
+        .expect("group combobox trigger for clear");
+    rt.pointer_move(tx2, ty2);
+    rt.pointer_down(tx2, ty2);
+    rt.pointer_up(tx2, ty2);
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+
+    let none_opt_key = format!("{HOST_EDITOR_GROUP_COMBOBOX_KEY}-option-group:none");
+    let (nx, ny) = rt
+        .find(&none_opt_key)
+        .expect("`无分组` option in combobox dropdown");
+    rt.pointer_move(nx, ny);
+    rt.pointer_down(nx, ny);
+    rt.pointer_up(nx, ny);
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+
+    assert_eq!(
+        rt.state.app_state.host_explorer.editor().group_id,
+        None,
+        "selecting `无分组` must clear group_id back to None"
+    );
+}
+
+#[test]
+fn scrim_click_outside_blocks_form_and_safety_modals_but_dismisses_browse_overlays() {
+    let win_w = 1120.0_f32;
+    let win_h = 700.0_f32;
+    let (_tmp, mut rt) = build_seeded_runtime(win_w, win_h);
+    let mut t = 0.05;
+
+    let click_scrim = |rt: &mut Runtime<DesktopApp>, t: &mut f64| {
+        rt.pointer_move(12.0, 12.0);
+        rt.pointer_down(12.0, 12.0);
+        rt.pointer_up(12.0, 12.0);
+        *t += 0.05;
+        rt.frame(*t);
+        rt.settle_all();
+        *t += 0.05;
+        rt.frame(*t);
+    };
+
+    // 1. Host Editor: scrim click must NOT close or lose typed alias; Esc closes cleanly.
+    rt.update(|app, _tx| {
+        app.app_state
+            .push_input(TickInput::HostExplorer(HostExplorerAction::OpenNewHostEditor {
+                group_id: None,
+            }));
+        app.step_tick_for_test(t);
+        app.app_state.host_explorer.editor_mut().push_text("prod-db");
+    });
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+
+    click_scrim(&mut rt, &mut t);
+    assert!(
+        rt.state.app_state.host_explorer.is_editor_open(),
+        "Host Editor must ignore clicks on backdrop scrim to prevent form data loss"
+    );
+    assert_eq!(rt.state.app_state.host_explorer.editor().alias, "prod-db");
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::NONE,
+    });
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    assert!(!rt.state.app_state.host_explorer.is_editor_open());
+
+    // 2. Group Editor: scrim click must NOT close or lose typed group name; Esc closes cleanly.
+    rt.update(|app, _tx| {
+        app.app_state.push_input(TickInput::HostExplorer(
+            HostExplorerAction::OpenNewGroupEditor { parent_id: None },
+        ));
+        app.step_tick_for_test(t);
+        app.app_state
+            .host_explorer
+            .group_editor_mut()
+            .push_text("Infra");
+    });
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+
+    click_scrim(&mut rt, &mut t);
+    assert!(
+        rt.state.app_state.host_explorer.is_group_editor_open(),
+        "Group Editor must ignore clicks on backdrop scrim"
+    );
+    assert_eq!(rt.state.app_state.host_explorer.group_editor().name, "Infra");
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::NONE,
+    });
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    assert!(!rt.state.app_state.host_explorer.is_group_editor_open());
+
+    // 3. Auth Dialog (both TOFU and Passphrase): scrim click must NOT dismiss; Esc rejects safely.
+    let (tx_tofu, _rx_tofu) = oneshot::channel();
+    rt.update(|app, _tx| {
+        app.app_state.auth_dialog.enqueue(AuthChallenge {
+            id: ChallengeId(10),
+            host_id: HostId(1),
+            kind: AuthChallengeKind::HostKeyTofu {
+                fingerprint: "SHA256:tofu-scrim-test".to_owned(),
+            },
+            reply: tx_tofu,
+        });
+    });
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+
+    click_scrim(&mut rt, &mut t);
+    assert!(
+        rt.state.app_state.auth_dialog.is_open(),
+        "Auth Dialog TOFU must ignore backdrop scrim clicks"
+    );
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::NONE,
+    });
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    assert!(!rt.state.app_state.auth_dialog.is_open());
+
+    let (tx_secret, _rx_secret) = oneshot::channel();
+    rt.update(|app, _tx| {
+        app.app_state.auth_dialog.enqueue(AuthChallenge {
+            id: ChallengeId(11),
+            host_id: HostId(1),
+            kind: AuthChallengeKind::Passphrase {
+                key_label: "~/.ssh/id_ed25519".to_owned(),
+            },
+            reply: tx_secret,
+        });
+        app.app_state.auth_dialog.handle_paste("my-pass");
+    });
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+
+    click_scrim(&mut rt, &mut t);
+    assert!(
+        rt.state.app_state.auth_dialog.is_open(),
+        "Auth Dialog Passphrase form must ignore backdrop scrim clicks"
+    );
+    assert_eq!(rt.state.app_state.auth_dialog.secret_len(), 7);
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::NONE,
+    });
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    assert!(!rt.state.app_state.auth_dialog.is_open());
+
+    // 4. Delete Confirmation Modal: scrim click must NOT dismiss; Esc cancels safely.
+    rt.update(|app, _tx| {
+        app.app_state.shell_ui.delete_confirm = Some(DeleteConfirmState {
+            badge: "DELETE HOST".to_owned(),
+            env: Some(Environment::Prod),
+            host_name: Some("prod-api-01".to_owned()),
+            title: "确认删除主机？".to_owned(),
+            desc: "操作不可撤销。".to_owned(),
+            target_text: "ops@10.20.0.1:22".to_owned(),
+            target: PendingDeleteTarget::Host(HostId(1)),
+        });
+    });
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+
+    click_scrim(&mut rt, &mut t);
+    assert!(
+        rt.state.app_state.shell_ui.delete_confirm.is_some(),
+        "Delete Confirmation must ignore backdrop scrim clicks"
+    );
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::NONE,
+    });
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    assert!(rt.state.app_state.shell_ui.delete_confirm.is_none());
+
+    // 5. Browse / lookup overlays (Quick Connect, Settings, SSH Diagnostics) MUST dismiss on scrim click.
+    rt.update(|app, _tx| {
+        app.app_state
+            .push_input(TickInput::HostExplorer(HostExplorerAction::OpenQuickConnect));
+        app.step_tick_for_test(t);
+    });
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+    assert!(rt.state.app_state.host_explorer.is_quick_connect_open());
+    click_scrim(&mut rt, &mut t);
+    assert!(
+        !rt.state.app_state.host_explorer.is_quick_connect_open(),
+        "Quick Connect should still dismiss on outside scrim click"
+    );
+
+    rt.update(|app, _tx| {
+        app.app_state.shell_ui.settings_open = true;
+    });
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+    click_scrim(&mut rt, &mut t);
+    assert!(
+        !rt.state.app_state.shell_ui.settings_open,
+        "Settings modal should still dismiss on outside scrim click"
+    );
+
+    rt.update(|app, _tx| {
+        app.app_state.shell_ui.ssh_diag_open = true;
+    });
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+    click_scrim(&mut rt, &mut t);
+    assert!(
+        !rt.state.app_state.shell_ui.ssh_diag_open,
+        "SSH Diagnostics modal should still dismiss on outside scrim click"
+    );
+}
+
+#[test]
+fn sliding_background_indicators_glide_across_all_segmented_tabs_and_settings_nav() {
+    let win_w = 1120.0_f32;
+    let win_h = 700.0_f32;
+    let (_tmp, mut rt) = build_seeded_runtime(win_w, win_h);
+    let mut t = 0.05;
+
+    let click_and_settle = |rt: &mut Runtime<DesktopApp>, key: &str, t: &mut f64| {
+        let (x, y) = rt
+            .find(key)
+            .unwrap_or_else(|| panic!("expected clickable control `{key}`"));
+        rt.pointer_move(x, y);
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+        *t += 0.05;
+        rt.frame(*t);
+        rt.settle_all();
+        *t += 0.05;
+        rt.frame(*t);
+    };
+
+    // 1. Host Editor: Auth Mode Tabs & Environment segmented sliding indicators.
+    rt.update(|app, _tx| {
+        app.app_state
+            .push_input(TickInput::HostExplorer(HostExplorerAction::OpenNewHostEditor {
+                group_id: None,
+            }));
+        app.step_tick_for_test(t);
+    });
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+
+    let auth_row_0 = rt
+        .presented(HOST_EDITOR_AUTH_ROW_KEY)
+        .expect("auth row at Password")
+        .0;
+    let auth_ind_0 = rt
+        .presented(HOST_EDITOR_AUTH_INDICATOR_KEY)
+        .expect("auth indicator at Password")
+        .0;
+    click_and_settle(&mut rt, HOST_EDITOR_AUTH_PRIVATE_KEY_BTN_KEY, &mut t);
+    let auth_ind_1 = rt
+        .presented(HOST_EDITOR_AUTH_INDICATOR_KEY)
+        .expect("auth indicator at PrivateKey")
+        .0;
+    click_and_settle(&mut rt, HOST_EDITOR_AUTH_PROMPT_BTN_KEY, &mut t);
+    let auth_ind_2 = rt
+        .presented(HOST_EDITOR_AUTH_INDICATOR_KEY)
+        .expect("auth indicator at Prompt")
+        .0;
+    click_and_settle(&mut rt, HOST_EDITOR_AUTH_AGENT_BTN_KEY, &mut t);
+    let auth_row_3 = rt
+        .presented(HOST_EDITOR_AUTH_ROW_KEY)
+        .expect("auth row at Agent")
+        .0;
+    let auth_ind_3 = rt
+        .presented(HOST_EDITOR_AUTH_INDICATOR_KEY)
+        .expect("auth indicator at Agent")
+        .0;
+    assert!(
+        auth_ind_0[0] < auth_ind_1[0]
+            && auth_ind_1[0] < auth_ind_2[0]
+            && auth_ind_2[0] < auth_ind_3[0],
+        "auth sliding indicator must advance monotonically across tabs: {auth_ind_0:?}, {auth_ind_1:?}, {auth_ind_2:?}, {auth_ind_3:?}"
+    );
+    let rel_y_0 = auth_ind_0[1] - auth_row_0[1];
+    let rel_y_3 = auth_ind_3[1] - auth_row_3[1];
+    assert!(
+        (rel_y_0 - rel_y_3).abs() <= 1.0,
+        "auth sliding indicator must keep consistent Y inside its track: rel_y_0={rel_y_0}, rel_y_3={rel_y_3}"
+    );
+
+    let env_ind_dev = rt
+        .presented(HOST_EDITOR_ENV_INDICATOR_KEY)
+        .expect("env indicator at DEV")
+        .0;
+    click_and_settle(&mut rt, "host-editor-env-STAGING", &mut t);
+    let env_ind_stg = rt
+        .presented(HOST_EDITOR_ENV_INDICATOR_KEY)
+        .expect("env indicator at STAGING")
+        .0;
+    click_and_settle(&mut rt, "host-editor-env-PROD", &mut t);
+    let env_ind_prod = rt
+        .presented(HOST_EDITOR_ENV_INDICATOR_KEY)
+        .expect("env indicator at PROD")
+        .0;
+    assert!(
+        env_ind_dev[0] < env_ind_stg[0] && env_ind_stg[0] < env_ind_prod[0],
+        "environment sliding indicator must glide across DEV -> STAGING -> PROD: {env_ind_dev:?}, {env_ind_stg:?}, {env_ind_prod:?}"
+    );
+
+    rt.update(|app, _tx| {
+        app.app_state
+            .push_input(TickInput::HostExplorer(HostExplorerAction::CloseHostEditor));
+        app.step_tick_for_test(t);
+    });
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+
+    // 2. Settings Modal: vertical left nav sliding indicator & horizontal theme sliding indicator.
+    rt.update(|app, _tx| {
+        app.app_state.shell_ui.settings_open = true;
+    });
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+
+    let nav_ind_0 = rt
+        .presented(SETTINGS_NAV_INDICATOR_KEY)
+        .expect("settings nav indicator at Appearance")
+        .0;
+    let theme_ind_0 = rt
+        .presented(SETTINGS_THEME_INDICATOR_KEY)
+        .expect("settings theme indicator at System")
+        .0;
+    click_and_settle(&mut rt, "vard-theme-dark", &mut t);
+    let theme_ind_1 = rt
+        .presented(SETTINGS_THEME_INDICATOR_KEY)
+        .expect("settings theme indicator at Dark")
+        .0;
+    click_and_settle(&mut rt, "vard-theme-light", &mut t);
+    let theme_ind_2 = rt
+        .presented(SETTINGS_THEME_INDICATOR_KEY)
+        .expect("settings theme indicator at Light")
+        .0;
+    assert!(
+        theme_ind_0[0] < theme_ind_1[0] && theme_ind_1[0] < theme_ind_2[0],
+        "settings theme sliding indicator must glide across System -> Dark -> Light: {theme_ind_0:?}, {theme_ind_1:?}, {theme_ind_2:?}"
+    );
+
+    click_and_settle(&mut rt, "settings-nav-plugins", &mut t);
+    let nav_ind_1 = rt
+        .presented(SETTINGS_NAV_INDICATOR_KEY)
+        .expect("settings nav indicator at Plugins")
+        .0;
+    click_and_settle(&mut rt, "settings-nav-binds", &mut t);
+    let nav_ind_2 = rt
+        .presented(SETTINGS_NAV_INDICATOR_KEY)
+        .expect("settings nav indicator at Binds")
+        .0;
+    assert!(
+        nav_ind_0[1] < nav_ind_1[1] && nav_ind_1[1] < nav_ind_2[1],
+        "settings left nav indicator must glide vertically across Appearance -> Plugins -> Binds: {nav_ind_0:?}, {nav_ind_1:?}, {nav_ind_2:?}"
+    );
+    assert!((nav_ind_0[0] - nav_ind_2[0]).abs() <= 1.0);
+
+    // 3. Vault Lock Screen: unlock-mode sliding indicator.
+    rt.update(|app, _tx| {
+        app.app_state.shell_ui.settings_open = false;
+        app.app_state
+            .push_input(TickInput::Command(AppCommand::LockVault));
+        app.step_tick_for_test(t);
+    });
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+
+    let vault_ind_0 = rt
+        .presented(VAULT_UNLOCK_MODE_INDICATOR_KEY)
+        .expect("vault unlock mode indicator at Keyring")
+        .0;
+    click_and_settle(&mut rt, VAULT_UNLOCK_TAB_PASSWORD_KEY, &mut t);
+    let vault_ind_1 = rt
+        .presented(VAULT_UNLOCK_MODE_INDICATOR_KEY)
+        .expect("vault unlock mode indicator at Master Password")
+        .0;
+    assert!(
+        vault_ind_0[0] < vault_ind_1[0],
+        "vault unlock mode indicator must glide from Keyring to Master Password: {vault_ind_0:?}, {vault_ind_1:?}"
+    );
+}

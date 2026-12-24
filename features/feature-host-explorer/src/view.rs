@@ -13,12 +13,13 @@ use app_kernel::{
 };
 use app_kit::{EnvironmentTokens, icons};
 use rune::{
-    Color, El, Key, KeyEvent, PointerPress, TextStyle, Transition, Tx, TxHandler, col, el, icon,
-    row, spacer, text,
+    Color, El, Key, KeyEvent, PointerPress, ScrollSpec, TextStyle, Transition, Tx, TxHandler, col,
+    el, icon, row, spacer, text,
 };
 use rune_kit::shell::Sidebar;
-use rune_kit::{PopupItem, PopupList, TextInput};
+use rune_kit::{Combobox, ComboboxOption, PopupItem, PopupList, TextInput};
 
+use crate::tree::build_group_paths;
 use crate::{
     ExplorerTreeRow, FilterPill, HostEditorField, HostExplorerAction, HostExplorerState,
     TreeSectionKind,
@@ -40,11 +41,15 @@ pub const QUICK_CONNECT_PILL_DEV_KEY: &str = "quick-connect-pill-dev";
 pub const QUICK_CONNECT_PILL_JUMP_KEY: &str = "quick-connect-pill-jump";
 pub const HOST_EDITOR_PANEL_KEY: &str = "host-editor-panel";
 pub const HOST_EDITOR_AUTH_ROW_KEY: &str = "host-editor-auth-row";
+pub const HOST_EDITOR_AUTH_INDICATOR_KEY: &str = "host-editor-auth-indicator";
 pub const HOST_EDITOR_AUTH_PASSWORD_BTN_KEY: &str = "host-editor-auth-password";
 pub const HOST_EDITOR_AUTH_PRIVATE_KEY_BTN_KEY: &str = "host-editor-auth-private-key";
 pub const HOST_EDITOR_AUTH_PROMPT_BTN_KEY: &str = "host-editor-auth-prompt";
 pub const HOST_EDITOR_AUTH_AGENT_BTN_KEY: &str = "host-editor-auth-agent";
+pub const HOST_EDITOR_ENV_ROW_KEY: &str = "host-editor-env-row";
+pub const HOST_EDITOR_ENV_INDICATOR_KEY: &str = "host-editor-env-indicator";
 pub const HOST_EDITOR_GROUP_ROW_KEY: &str = "host-editor-group-row";
+pub const HOST_EDITOR_GROUP_COMBOBOX_KEY: &str = "host-editor-group-combobox";
 pub const HOST_EDITOR_EXPORT_TOGGLE_KEY: &str = "host-editor-export-toggle";
 pub const HOST_GROUP_EDITOR_PANEL_KEY: &str = "host-group-editor-panel";
 
@@ -90,7 +95,6 @@ pub fn host_tree_row_key(row_item: &ExplorerTreeRow) -> String {
     match row_item {
         ExplorerTreeRow::Group { group_id, .. } => format!("host-tree-group-{}", group_id.0),
         ExplorerTreeRow::Section { kind, .. } => match kind {
-            TreeSectionKind::VaultUngrouped => "host-tree-section-vault".to_owned(),
             TreeSectionKind::SshConfigReadOnly => "host-tree-section-ssh-ro".to_owned(),
         },
         ExplorerTreeRow::Host { host, .. } => format!("host-tree-host-{}", host.host_id.0),
@@ -453,7 +457,11 @@ fn build_tree_row_el<S: 'static>(
             let name_owned = name.clone();
             let is_collapsed = *collapsed;
             let count = *host_count;
-            let glyph = if is_collapsed { "▸" } else { "▾" };
+            let (folder_icon, icon_state_key) = if is_collapsed {
+                (&icons::FOLDER, format!("host-tree-group-icon-{}-closed", gid.0))
+            } else {
+                (&icons::FOLDER_OPEN, format!("host-tree-group-icon-{}-open", gid.0))
+            };
             let indent = f32::from(*depth) * 10.0;
 
             let mut row_el = row()
@@ -465,7 +473,7 @@ fn build_tree_row_el<S: 'static>(
                 .pl(10.0 + indent)
                 .pr(10.0)
                 .pt(8.0)
-                .gap(5.0)
+                .gap(6.0)
                 .items_center()
                 .radius(5.0)
                 .hover_fill(tokens.hover_bg)
@@ -473,10 +481,11 @@ fn build_tree_row_el<S: 'static>(
                     dispatch_toggle(s, HostExplorerAction::ToggleGroup(gid), tx);
                 })
                 .child(
-                    text(glyph)
-                        .font(TextStyle::new(9.5, 500.0))
-                        .color(tokens.fg_muted)
-                        .w(10.0),
+                    el().key(icon_state_key)
+                        .size(14.0, 14.0)
+                        .items_center()
+                        .justify_center()
+                        .child(icon(folder_icon, 13.5).color(tokens.fg_muted)),
                 )
                 .child(
                     text(name.clone())
@@ -987,8 +996,10 @@ pub fn build_quick_connect_overlay<S: 'static>(
 
     let panel = col()
         .key(QUICK_CONNECT_PANEL_KEY)
-        .w(560.0)
+        .w_full()
         .max_w(560.0)
+        .shrink()
+        .min_h(0.0)
         .radius(12.0)
         .fill(tokens.elevated_bg)
         .border(1.0, tokens.border_strong)
@@ -998,7 +1009,7 @@ pub fn build_quick_connect_overlay<S: 'static>(
         .modal_tx(true, move |s: &mut S, tx: &mut Tx| {
             d_close(s, HostExplorerAction::CloseQuickConnect, tx);
         })
-        .child(list_el);
+        .child(list_el.shrink().min_h(0.0));
 
     let scrim = el()
         .key("quick-connect-scrim")
@@ -1015,9 +1026,10 @@ pub fn build_quick_connect_overlay<S: 'static>(
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        .pt(68.0)
+        .py(16.0)
         .px(16.0)
         .items_center()
+        .justify_center()
         .child(panel);
 
     overlays.push(scrim);
@@ -1154,28 +1166,42 @@ pub fn build_host_editor_overlay<S: 'static>(
         field_box_opts(label, key_suffix, field, placeholder, required, false)
     };
 
-    let auth_seg_btn = |mode: HostAuthMode, key: &'static str, label: &'static str| {
+    let auth_idx = match editor.auth_mode {
+        HostAuthMode::Password => 0usize,
+        HostAuthMode::PrivateKey => 1usize,
+        HostAuthMode::PasswordPrompt => 2usize,
+        HostAuthMode::Agent => 3usize,
+    };
+    let auth_indicator = el()
+        .key(HOST_EDITOR_AUTH_INDICATOR_KEY)
+        .h(22.0)
+        .radius(5.0)
+        .fill(tokens.active_bg)
+        .motion(tokens.kit.motion.control)
+        .a11y_hidden()
+        .grid_cell(auth_idx);
+
+    let auth_seg_btn = |idx: usize, mode: HostAuthMode, key: &'static str, label: &'static str| {
         let active = editor.auth_mode == mode;
         let d = Rc::clone(&dispatch);
         el().key(key)
-            .role("button")
+            .role("tab")
             .label(label)
+            .h(22.0)
             .px(10.0)
-            .py(4.0)
             .radius(5.0)
-            .fill(if active {
-                tokens.active_bg
-            } else {
-                Color::TRANSPARENT
-            })
+            .items_center()
+            .justify_center()
+            .fill(Color::TRANSPARENT)
             .hover_fill(if active {
-                tokens.active_bg
+                Color::TRANSPARENT
             } else {
                 tokens.hover_bg
             })
             .on_press(move |s: &mut S, tx: &mut Tx| {
                 d(s, HostExplorerAction::SetEditorAuthMode(mode), tx);
             })
+            .grid_cell(idx)
             .child(
                 text(label)
                     .font(TextStyle::new(11.0, if active { 600.0 } else { 400.0 }))
@@ -1183,12 +1209,14 @@ pub fn build_host_editor_overlay<S: 'static>(
                         tokens.terminal_fg
                     } else {
                         tokens.fg_muted
-                    }),
+                    })
+                    .single_line(),
             )
     };
 
     let auth_segmented = row()
         .key(HOST_EDITOR_AUTH_ROW_KEY)
+        .h(28.0)
         .px(2.0)
         .py(2.0)
         .gap(2.0)
@@ -1196,42 +1224,69 @@ pub fn build_host_editor_overlay<S: 'static>(
         .fill(tokens.chrome_bg)
         .border(1.0, tokens.border_hairline)
         .items_center()
+        .equal_columns(4)
+        .child(auth_indicator)
         .child(auth_seg_btn(
+            0,
             HostAuthMode::Password,
             HOST_EDITOR_AUTH_PASSWORD_BTN_KEY,
             "密码",
         ))
         .child(auth_seg_btn(
+            1,
             HostAuthMode::PrivateKey,
             HOST_EDITOR_AUTH_PRIVATE_KEY_BTN_KEY,
             "私钥",
         ))
         .child(auth_seg_btn(
+            2,
             HostAuthMode::PasswordPrompt,
             HOST_EDITOR_AUTH_PROMPT_BTN_KEY,
             "询问密码",
         ))
         .child(auth_seg_btn(
+            3,
             HostAuthMode::Agent,
             HOST_EDITOR_AUTH_AGENT_BTN_KEY,
             "SSH Agent",
         ));
 
-    let env_seg_btn = |env: Environment, label: &'static str| {
+    let env_idx = match editor.environment {
+        Environment::Dev => 0usize,
+        Environment::Staging => 1usize,
+        Environment::Prod => 2usize,
+    };
+    let env_indicator = el()
+        .key(HOST_EDITOR_ENV_INDICATOR_KEY)
+        .h(20.0)
+        .radius(4.0)
+        .fill(env_badge.bg)
+        .motion(tokens.kit.motion.control)
+        .a11y_hidden()
+        .grid_cell(env_idx);
+
+    let env_seg_btn = |idx: usize, env: Environment, label: &'static str| {
         let active = editor.environment == env;
         let d = Rc::clone(&dispatch);
         let b = EnvironmentTokens::badge_for(env, tokens.dark);
         el().key(format!("host-editor-env-{label}"))
-            .role("button")
+            .role("tab")
             .label(label)
+            .h(20.0)
             .px(8.0)
-            .py(3.0)
             .radius(4.0)
-            .fill(if active { b.bg } else { Color::TRANSPARENT })
-            .hover_fill(if active { b.bg } else { tokens.hover_bg })
+            .items_center()
+            .justify_center()
+            .fill(Color::TRANSPARENT)
+            .hover_fill(if active {
+                Color::TRANSPARENT
+            } else {
+                tokens.hover_bg
+            })
             .on_press(move |s: &mut S, tx: &mut Tx| {
                 d(s, HostExplorerAction::SetEditorEnvironment(env), tx);
             })
+            .grid_cell(idx)
             .child(
                 row()
                     .gap(5.0)
@@ -1240,12 +1295,15 @@ pub fn build_host_editor_overlay<S: 'static>(
                     .child(
                         text(label)
                             .font(TextStyle::new(10.5, 600.0).mono())
-                            .color(if active { b.fg } else { tokens.fg_muted }),
+                            .color(if active { b.fg } else { tokens.fg_muted })
+                            .single_line(),
                     ),
             )
     };
 
     let env_segmented = row()
+        .key(HOST_EDITOR_ENV_ROW_KEY)
+        .h(26.0)
         .px(2.0)
         .py(2.0)
         .gap(2.0)
@@ -1253,93 +1311,68 @@ pub fn build_host_editor_overlay<S: 'static>(
         .fill(tokens.chrome_bg)
         .border(1.0, tokens.border_hairline)
         .items_center()
-        .child(env_seg_btn(Environment::Dev, "DEV"))
-        .child(env_seg_btn(Environment::Staging, "STAGING"))
-        .child(env_seg_btn(Environment::Prod, "PROD"));
+        .equal_columns(3)
+        .child(env_indicator)
+        .child(env_seg_btn(0, Environment::Dev, "DEV"))
+        .child(env_seg_btn(1, Environment::Staging, "STAGING"))
+        .child(env_seg_btn(2, Environment::Prod, "PROD"));
 
-    let mut group_chips = row()
+    let group_paths = build_group_paths(explorer.groups());
+    let mut sorted_groups: Vec<(GroupId, String)> = explorer
+        .groups()
+        .iter()
+        .map(|g| {
+            let path = group_paths
+                .get(&g.id)
+                .cloned()
+                .unwrap_or_else(|| g.name.clone());
+            (g.id, path)
+        })
+        .collect();
+    sorted_groups.sort_by(|(id_a, path_a), (id_b, path_b)| {
+        path_a
+            .to_ascii_lowercase()
+            .cmp(&path_b.to_ascii_lowercase())
+            .then_with(|| id_a.cmp(id_b))
+    });
+
+    let mut group_options = Vec::with_capacity(sorted_groups.len() + 1);
+    group_options.push(ComboboxOption::new("group:none", "无分组"));
+    for (gid, path) in &sorted_groups {
+        group_options.push(ComboboxOption::new(format!("group:{}", gid.0), path.clone()));
+    }
+
+    let current_group_id = editor.group_id.map(|gid| format!("group:{}", gid.0));
+    let mut combobox_overlays = Vec::new();
+    let rm_group_cb = Rc::clone(&read_mut);
+    let d_group_cb = Rc::clone(&dispatch);
+    let group_combobox_el = Combobox::new(
+        HOST_EDITOR_GROUP_COMBOBOX_KEY,
+        &editor.group_combobox,
+        &group_options,
+        move |s: &mut S| &mut rm_group_cb(s).editor_mut().group_combobox,
+    )
+    .label("所属分组")
+    .placeholder("选择分组（可选）")
+    .search_placeholder("搜索分组...")
+    .empty_message("未找到匹配分组")
+    .fill()
+    .match_trigger_width()
+    .max_height(210.0)
+    .current(current_group_id.as_deref())
+    .on_choose(move |s: &mut S, option_id: &str, tx: &mut Tx| {
+        let next_gid = option_id
+            .strip_prefix("group:")
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .map(GroupId);
+        d_group_cb(s, HostExplorerAction::SetEditorGroup(next_gid), tx);
+    })
+    .build(&tokens.kit, &mut combobox_overlays);
+
+    let group_chips = el()
         .key(HOST_EDITOR_GROUP_ROW_KEY)
         .w_full()
-        .gap(5.0)
-        .items_center();
-
-    {
-        let active = editor.group_id.is_none();
-        let d = Rc::clone(&dispatch);
-        group_chips = group_chips.child(
-            el().key("host-editor-group-none")
-                .role("button")
-                .label("Group None")
-                .px(8.0)
-                .py(4.0)
-                .radius(5.0)
-                .fill(if active {
-                    tokens.active_bg
-                } else {
-                    tokens.surface_bg
-                })
-                .border(
-                    1.0,
-                    if active {
-                        tokens.border_strong
-                    } else {
-                        tokens.border_hairline
-                    },
-                )
-                .on_press(move |s: &mut S, tx: &mut Tx| {
-                    d(s, HostExplorerAction::SetEditorGroup(None), tx);
-                })
-                .child(
-                    text("未分组")
-                        .font(TextStyle::new(10.5, 500.0))
-                        .color(if active {
-                            tokens.terminal_fg
-                        } else {
-                            tokens.fg_muted
-                        }),
-                ),
-        );
-    }
-
-    for grp in explorer.groups().iter().take(4) {
-        let gid = grp.id;
-        let active = editor.group_id == Some(gid);
-        let d = Rc::clone(&dispatch);
-        group_chips = group_chips.child(
-            el().key(format!("host-editor-group-{}", gid.0))
-                .role("button")
-                .label(format!("Group {}", grp.name))
-                .px(8.0)
-                .py(4.0)
-                .radius(5.0)
-                .fill(if active {
-                    tokens.active_bg
-                } else {
-                    tokens.surface_bg
-                })
-                .border(
-                    1.0,
-                    if active {
-                        tokens.border_strong
-                    } else {
-                        tokens.border_hairline
-                    },
-                )
-                .on_press(move |s: &mut S, tx: &mut Tx| {
-                    d(s, HostExplorerAction::SetEditorGroup(Some(gid)), tx);
-                })
-                .child(
-                    text(grp.name.clone())
-                        .font(TextStyle::new(10.5, 500.0).mono())
-                        .color(if active {
-                            tokens.terminal_fg
-                        } else {
-                            tokens.fg_muted
-                        })
-                        .truncate(),
-                ),
-        );
-    }
+        .child(group_combobox_el);
 
     let d_export = Rc::clone(&dispatch);
     let export_card = row()
@@ -1419,12 +1452,14 @@ pub fn build_host_editor_overlay<S: 'static>(
 
     let mut card = col()
         .key(HOST_EDITOR_PANEL_KEY)
-        .w(600.0)
+        .w_full()
         .max_w(600.0)
+        .shrink()
+        .min_h(0.0)
         .radius(12.0)
         .fill(tokens.elevated_bg)
         .border(1.0, tokens.border_strong)
-        .clip_soft(0.0);
+        .clip_soft(12.0);
 
     // 3px top env accent stripe for Staging / Prod.
     if editor.environment != Environment::Dev {
@@ -1778,7 +1813,17 @@ pub fn build_host_editor_overlay<S: 'static>(
         );
     }
 
-    card = card.child(form_body).child(
+    let form_scroll = col()
+        .key("host-editor-form-scroll")
+        .w_full()
+        .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(form_body);
+
+    card = card.child(form_scroll).child(
         el().key("host-editor-div-footer")
             .w_full()
             .h(1.0)
@@ -1866,7 +1911,7 @@ pub fn build_host_editor_overlay<S: 'static>(
         .child(actions)
         .transition(Transition::scale(0.96))
         .motion(overlay_motion)
-        .modal_tx(true, move |s: &mut S, tx: &mut Tx| {
+        .modal_tx(false, move |s: &mut S, tx: &mut Tx| {
             d_scrim(s, HostExplorerAction::CloseHostEditor, tx);
         });
 
@@ -1885,13 +1930,15 @@ pub fn build_host_editor_overlay<S: 'static>(
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        .pt(32.0)
+        .py(16.0)
         .px(16.0)
         .items_center()
+        .justify_center()
         .child(card);
 
     overlays.push(scrim);
     overlays.push(layer_box);
+    overlays.extend(combobox_overlays);
 }
 
 fn build_group_editor_overlay_inner<S: 'static>(
@@ -1944,9 +1991,21 @@ fn build_group_editor_overlay_inner<S: 'static>(
 
     let d_cancel = Rc::clone(dispatch);
     let d_save = Rc::clone(dispatch);
+    let body_scroll = col()
+        .key("host-group-editor-body-scroll")
+        .w_full()
+        .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(body);
     let card = col()
         .key(HOST_GROUP_EDITOR_PANEL_KEY)
-        .w(420.0)
+        .w_full()
+        .max_w(420.0)
+        .shrink()
+        .min_h(0.0)
         .radius(12.0)
         .fill(tokens.elevated_bg)
         .border(1.0, tokens.border_strong)
@@ -1959,7 +2018,7 @@ fn build_group_editor_overlay_inner<S: 'static>(
             ),
         )
         .child(el().w_full().h(1.0).fill(tokens.border_hairline))
-        .child(body)
+        .child(body_scroll)
         .child(el().w_full().h(1.0).fill(tokens.border_hairline))
         .child(
             row()
@@ -2011,7 +2070,7 @@ fn build_group_editor_overlay_inner<S: 'static>(
     let card = card
         .transition(Transition::scale(0.96))
         .motion(overlay_motion)
-        .modal_tx(true, move |s: &mut S, tx: &mut Tx| {
+        .modal_tx(false, move |s: &mut S, tx: &mut Tx| {
             d_scrim(s, HostExplorerAction::CloseGroupEditor, tx);
         });
 
@@ -2030,9 +2089,10 @@ fn build_group_editor_overlay_inner<S: 'static>(
         .absolute(0.0, 0.0)
         .w_full()
         .h_full()
-        .pt(88.0)
+        .py(16.0)
         .px(16.0)
         .items_center()
+        .justify_center()
         .child(card);
 
     overlays.push(scrim);

@@ -5,6 +5,7 @@ use app_kernel::{
     Environment, GroupId, HostAuthMode, HostDraft, HostId, HostSource, HostSummary, RedactedString,
 };
 use rune::TextEdit;
+use rune_kit::ComboboxState;
 
 use crate::HostEditorField;
 
@@ -20,6 +21,7 @@ pub struct HostEditorState {
     pub user: String,
     pub environment: Environment,
     pub group_id: Option<GroupId>,
+    pub group_combobox: ComboboxState,
     pub jump_chain: String,
     pub tags: String,
     pub auth_mode: HostAuthMode,
@@ -58,6 +60,7 @@ impl HostEditorState {
             user: String::new(),
             environment: Environment::Dev,
             group_id,
+            group_combobox: ComboboxState::default(),
             jump_chain: String::new(),
             tags: String::new(),
             auth_mode: HostAuthMode::Password,
@@ -103,6 +106,7 @@ impl HostEditorState {
             user: host.user.clone().unwrap_or_default(),
             environment: host.environment,
             group_id: host.group_id,
+            group_combobox: ComboboxState::default(),
             jump_chain: host.jump_chain.join(", "),
             tags: host.tags.join(", "),
             auth_mode: host.auth_mode,
@@ -219,6 +223,7 @@ impl HostEditorState {
     pub fn close(&mut self) {
         self.open = false;
         self.validation_error = None;
+        self.group_combobox = ComboboxState::default();
         self.password.clear();
         self.passphrase.clear();
         self.password_edit.clear();

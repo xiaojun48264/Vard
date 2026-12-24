@@ -51,7 +51,10 @@ fn click_key(rt: &mut Runtime<DesktopApp>, key: &str, t: &mut f64) {
     // Run the subsequent frame tick so Phase 2 (`Derive`) projects mutations made during Phase 3 (`React`).
     if rt.state.app_state.needs_derive() {
         *t += 1.0 / 60.0;
-        rt.state.step_tick_for_test(*t);
+        let tick_t = *t;
+        rt.update(|app, _tx| {
+            app.step_tick_for_test(tick_t);
+        });
         rt.frame(*t);
     }
 }
@@ -102,7 +105,9 @@ fn headless_sidebar_virtual_rows_and_cmdk_popup_list_render_within_bounds_withou
                 } else {
                     Environment::Dev
                 },
-                group_id: if i <= 4 { Some(GroupId(2)) } else { None },
+                // Keep 2 ungrouped Vault hosts at top (so flat ungrouped hosts, nested groups, and
+                // virtualized overflow rows are all exercised cleanly).
+                group_id: if i <= 22 { Some(GroupId(2)) } else { None },
                 tags: vec!["fleet".to_owned()],
                 jump_chain: if i <= 2 {
                     Some(vec!["bastion-eu".to_owned()])
@@ -145,16 +150,48 @@ fn headless_sidebar_virtual_rows_and_cmdk_popup_list_render_within_bounds_withou
     rt.state.step_tick_for_test(t);
     rt.frame(t);
 
-    // 1. Sidebar virtual list and nested group rows render cleanly inside window bounds.
+    // 1. Sidebar virtual list renders ungrouped Vault Hosts flat above groups (no "Vault 主机"
+    //    section header) and shows closed/open folder state icons on user groups.
     assert_within_window(&rt, "vard-root", win_w, win_h);
     let sidebar_rect = assert_within_window(&rt, HOST_SIDEBAR_ROOT_KEY, win_w, win_h);
     assert!(
         sidebar_rect[2] >= 170.0 && sidebar_rect[2] <= 370.0,
         "sidebar width out of expected range: {sidebar_rect:?}"
     );
-    assert_within_window(&rt, "host-tree-group-1", win_w, win_h);
+    assert!(
+        rt.presented("host-tree-section-vault").is_none(),
+        "ungrouped Vault hosts must not render a synthetic Vault section header"
+    );
+    let ungrouped_rect = assert_within_window(&rt, "host-tree-host-23", win_w, win_h);
+    let group1_rect = assert_within_window(&rt, "host-tree-group-1", win_w, win_h);
+    assert!(
+        ungrouped_rect[1] < group1_rect[1],
+        "ungrouped Vault Host must appear above user groups: ungrouped={ungrouped_rect:?}, group1={group1_rect:?}"
+    );
+    assert_within_window(&rt, "host-tree-group-icon-1-open", win_w, win_h);
     assert_within_window(&rt, "host-tree-group-2", win_w, win_h);
-    assert_within_window(&rt, "host-tree-host-1", win_w, win_h);
+    assert_within_window(&rt, "host-tree-group-icon-2-open", win_w, win_h);
+    // Inside Group 2, hosts sort by label ("Dev Worker 05" precedes "Prod API 01").
+    assert_within_window(&rt, "host-tree-host-5", win_w, win_h);
+
+    // Toggle Group 1 collapsed -> switches from open folder icon to closed folder icon and hides child rows.
+    click_key(&mut rt, "host-tree-group-1", &mut t);
+    rt.settle_all();
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    assert_within_window(&rt, "host-tree-group-icon-1-closed", win_w, win_h);
+    assert!(rt.presented("host-tree-group-icon-1-open").is_none());
+    assert!(rt.presented("host-tree-group-2").is_none());
+    // With Group 1 collapsed, `~/.ssh/config (只读)` section is also visible cleanly below.
+    assert_within_window(&rt, "host-tree-section-ssh-ro", win_w, win_h);
+
+    // Toggle Group 1 expanded again -> switches back to open folder icon.
+    click_key(&mut rt, "host-tree-group-1", &mut t);
+    rt.settle_all();
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    assert_within_window(&rt, "host-tree-group-icon-1-open", win_w, win_h);
+    assert_within_window(&rt, "host-tree-group-2", win_w, win_h);
 
     // 2. Press Ctrl+K while terminal Pane is focused -> opens Cmd/Ctrl+K Quick Connect PopupList
     //    strictly within window bounds without overflow.
@@ -251,13 +288,15 @@ fn headless_sidebar_virtual_rows_and_cmdk_popup_list_render_within_bounds_withou
 
     // 7. AuthDialog resolves host label from `challenge.host_id` (NOT focused Pane's `local-dev`)!
     let (tx_reply, _rx_reply) = oneshot::channel();
-    rt.state.app_state.auth_dialog.enqueue(AuthChallenge {
-        id: ChallengeId(99),
-        host_id: HostId(2),
-        kind: AuthChallengeKind::HostKeyTofu {
-            fingerprint: "SHA256:test-bastion-fp".to_owned(),
-        },
-        reply: tx_reply,
+    rt.update(|app, _tx| {
+        app.app_state.auth_dialog.enqueue(AuthChallenge {
+            id: ChallengeId(99),
+            host_id: HostId(2),
+            kind: AuthChallengeKind::HostKeyTofu {
+                fingerprint: "SHA256:test-bastion-fp".to_owned(),
+            },
+            reply: tx_reply,
+        });
     });
     t += 1.0 / 60.0;
     rt.frame(t);

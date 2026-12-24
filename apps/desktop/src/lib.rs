@@ -49,8 +49,8 @@ use feature_snippets::SnippetsAction;
 use feature_terminal_surface::{HoverCardHandlers, HoverLinkAction, PaneHeaderActions};
 use rune::{
     App, AppSpec, Color, ColorScheme, Cx, El, Icon, Ime, Key, KeyEvent, Mods, PasteHandler, Phase,
-    PointerButton, TextStyle, Titlebar, Transition, Tx, TxHandler, Vec2, Waker, col, el, icon, row,
-    spacer, text,
+    PointerButton, ScrollSpec, TextStyle, Titlebar, Transition, Tx, TxHandler, Vec2, Waker, col,
+    el, icon, row, spacer, text,
 };
 use rune_kit::shell::{
     SplitView, TabItem, TabOrientation, TabReorder, TabStrip, TabTearOut, TearOutSpec,
@@ -82,6 +82,9 @@ pub const NEW_TAB_BUTTON_KEY: &str = "vard-new-tab-btn";
 pub const SPLIT_H_BUTTON_KEY: &str = "vard-split-h-btn";
 pub const SPLIT_V_BUTTON_KEY: &str = "vard-split-v-btn";
 pub const VAULT_LOCK_BUTTON_KEY: &str = "vard-vault-lock-btn";
+pub const VAULT_UNLOCK_MODE_INDICATOR_KEY: &str = "vault-unlock-mode-indicator";
+pub const VAULT_UNLOCK_TAB_KEYRING_KEY: &str = "vault-unlock-tab-keyring";
+pub const VAULT_UNLOCK_TAB_PASSWORD_KEY: &str = "vault-unlock-tab-password";
 pub const VARD_CONF_EXPORT_TOGGLE_KEY: &str = "vard-ssh-export-toggle-btn";
 pub const VARD_CONF_INCLUDE_BANNER_KEY: &str = "vard-ssh-include-guidance";
 pub const SFTP_TOGGLE_BUTTON_KEY: &str = "vard-sftp-toggle-btn";
@@ -2542,10 +2545,13 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                 app.app_state.shell_ui.settings_tab = tab;
             },
             move |app: &mut DesktopApp, mode: ThemeMode, tx: &mut Tx| {
+                let prev_dark = app.app_state.shell_ui.theme_mode.resolve(system_dark);
                 app.app_state.shell_ui.theme_mode = mode;
                 tx.set_color_scheme(mode.to_color_scheme());
                 app.step_tick(app.last_now, system_dark);
-                tx.instant();
+                if mode.resolve(system_dark) != prev_dark {
+                    tx.instant();
+                }
             },
             |app: &mut DesktopApp, _tx: &mut Tx| {
                 app.app_state.shell_ui.settings_open = false;
@@ -2995,32 +3001,47 @@ fn build_vault_lock_screen(
         }
     };
 
+    let mode_idx = usize::from(use_argon2);
+    let mode_indicator = el()
+        .key(VAULT_UNLOCK_MODE_INDICATOR_KEY)
+        .h(26.0)
+        .radius(5.0)
+        .fill(tokens.active_bg)
+        .motion(tokens.kit.motion.control)
+        .a11y_hidden()
+        .grid_cell(mode_idx);
+
     let mode_tabs = row()
+        .key("vault-unlock-mode-tabs")
         .w_full()
+        .h(34.0)
         .px(3.0)
         .py(3.0)
         .gap(3.0)
         .radius(8.0)
         .fill(tokens.surface_bg)
         .border(1.0, tokens.border_hairline)
+        .items_center()
+        .equal_columns(2)
+        .child(mode_indicator)
         .child(
-            el().role("button")
+            el().key(VAULT_UNLOCK_TAB_KEYRING_KEY)
+                .role("tab")
                 .label("系统钥匙串解锁")
-                .w(0.0)
-                .grow(1.0)
                 .h(26.0)
                 .radius(5.0)
                 .items_center()
                 .justify_center()
-                .fill(if !use_argon2 {
-                    tokens.active_bg
-                } else {
+                .fill(Color::TRANSPARENT)
+                .hover_fill(if !use_argon2 {
                     Color::TRANSPARENT
+                } else {
+                    tokens.hover_bg
                 })
-                .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+                .on_press(|app: &mut DesktopApp, _tx: &mut Tx| {
                     app.app_state.shell_ui.vault_unlock_argon2_tab = false;
-                    tx.instant();
                 })
+                .grid_cell(0)
                 .child(text("系统钥匙串").font(TextStyle::new(11.0, 500.0)).color(
                     if !use_argon2 {
                         tokens.terminal_fg
@@ -3030,23 +3051,23 @@ fn build_vault_lock_screen(
                 )),
         )
         .child(
-            el().role("button")
+            el().key(VAULT_UNLOCK_TAB_PASSWORD_KEY)
+                .role("tab")
                 .label("主密码")
-                .w(0.0)
-                .grow(1.0)
                 .h(26.0)
                 .radius(5.0)
                 .items_center()
                 .justify_center()
-                .fill(if use_argon2 {
-                    tokens.active_bg
-                } else {
+                .fill(Color::TRANSPARENT)
+                .hover_fill(if use_argon2 {
                     Color::TRANSPARENT
+                } else {
+                    tokens.hover_bg
                 })
-                .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+                .on_press(|app: &mut DesktopApp, _tx: &mut Tx| {
                     app.app_state.shell_ui.vault_unlock_argon2_tab = true;
-                    tx.instant();
                 })
+                .grid_cell(1)
                 .child(
                     text("主密码")
                         .font(TextStyle::new(11.0, 500.0))
@@ -3058,15 +3079,11 @@ fn build_vault_lock_screen(
                 ),
         );
 
-    let mut card = col()
-        .key("vault-lock-screen")
-        .w(420.0)
+    let mut card_content = col()
+        .w_full()
         .px(24.0)
         .py(22.0)
         .gap(14.0)
-        .radius(12.0)
-        .fill(tokens.elevated_bg)
-        .border(1.0, tokens.border_strong)
         .child(
             row()
                 .w_full()
@@ -3148,7 +3165,7 @@ fn build_vault_lock_screen(
         );
 
     if let Some(err) = &status.last_error {
-        card = card.child(
+        card_content = card_content.child(
             el().w_full()
                 .px(10.0)
                 .py(7.0)
@@ -3164,7 +3181,7 @@ fn build_vault_lock_screen(
         );
     }
 
-    card = card.child(
+    card_content = card_content.child(
         el().key("vault-unlock-submit-btn")
             .role("button")
             .label("解锁凭据库")
@@ -3192,6 +3209,28 @@ fn build_vault_lock_screen(
                     .color(tokens.btn_primary_fg),
             ),
     );
+
+    let card = col()
+        .key("vault-lock-screen")
+        .w_full()
+        .max_w(420.0)
+        .shrink()
+        .min_h(0.0)
+        .radius(12.0)
+        .fill(tokens.elevated_bg)
+        .border(1.0, tokens.border_strong)
+        .clip_soft(12.0)
+        .child(
+            col()
+                .key("vault-lock-screen-scroll")
+                .w_full()
+                .shrink()
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(card_content),
+        );
 
     let chrome = cx.chrome_insets();
     let titlebar = row()
@@ -3221,6 +3260,9 @@ fn build_vault_lock_screen(
             col()
                 .w_full()
                 .grow(1.0)
+                .min_h(0.0)
+                .py(16.0)
+                .px(16.0)
                 .items_center()
                 .justify_center()
                 .child(card),

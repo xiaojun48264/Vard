@@ -4,8 +4,8 @@
 use app_kernel::{Environment, GroupId, HostId, HostSummary, PaneId, TabId, VaultHost};
 use app_kit::{EnvironmentTokens, icons};
 use rune::{
-    Color, ColorScheme, El, TextEdit, TextStyle, Transition, Tx, Vec2, col, el, icon, row, spacer,
-    text,
+    Color, ColorScheme, El, ScrollSpec, TextEdit, TextStyle, Transition, Tx, Vec2, col, el, icon,
+    row, spacer, text,
 };
 use rune_kit::TextInput;
 
@@ -15,6 +15,8 @@ pub const LAUNCH_CANVAS_KEY: &str = "vard-launch-canvas";
 pub const VAULT_POPOVER_KEY: &str = "vard-vault-popover";
 pub const TRANSPORT_POPOVER_KEY: &str = "vard-transport-popover";
 pub const SETTINGS_MODAL_KEY: &str = "vard-settings-modal";
+pub const SETTINGS_NAV_INDICATOR_KEY: &str = "settings-nav-indicator";
+pub const SETTINGS_THEME_INDICATOR_KEY: &str = "settings-theme-indicator";
 pub const SSH_DIAG_MODAL_KEY: &str = "vard-ssh-diag-modal";
 pub const CONTEXT_MENU_KEY: &str = "vard-context-menu";
 pub const CONFIRM_DELETE_MODAL_KEY: &str = "vard-confirm-delete-modal";
@@ -550,13 +552,28 @@ pub fn build_connection_lifecycle_canvas(
             let jump_str = jump_label.as_deref().unwrap_or("direct");
             let card = col()
                 .key(CONN_LIFECYCLE_CARD_KEY)
-                .w(460.0)
-                .px(20.0)
-                .py(18.0)
-                .gap(14.0)
+                .w_full()
+                .max_w(460.0)
+                .shrink()
+                .min_h(0.0)
                 .radius(12.0)
                 .fill(tokens.chrome_bg)
                 .border(1.0, tokens.border_strong)
+                .clip_soft(12.0)
+                .child(
+                    col()
+                        .w_full()
+                        .shrink()
+                        .min_h(0.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(
+                            col()
+                                .w_full()
+                                .px(20.0)
+                                .py(18.0)
+                                .gap(14.0)
                 .child(
                     row()
                         .w_full()
@@ -656,15 +673,19 @@ pub fn build_connection_lifecycle_canvas(
                                     .color(tokens.fg_secondary),
                             ),
                     ),
+                ),
+                        ),
                 );
 
             Some(
                 col()
                     .w_full()
                     .grow(1.0)
+                    .min_h(0.0)
                     .items_center()
                     .justify_center()
-                    .px(24.0)
+                    .py(16.0)
+                    .px(16.0)
                     .fill(tokens.surface_bg)
                     .child(card),
             )
@@ -698,18 +719,29 @@ pub fn build_connection_lifecycle_canvas(
 
             let card = col()
                 .key(CONN_LIFECYCLE_CARD_KEY)
-                .w(490.0)
+                .w_full()
+                .max_w(490.0)
+                .shrink()
+                .min_h(0.0)
                 .radius(12.0)
                 .fill(tokens.chrome_bg)
                 .border(1.0, prod_b.dot.alpha(0.35))
-                .clip_soft(0.0)
+                .clip_soft(12.0)
                 .child(el().w_full().h(3.0).fill(prod_b.dot))
                 .child(
                     col()
                         .w_full()
-                        .px(20.0)
-                        .py(18.0)
-                        .gap(14.0)
+                        .shrink()
+                        .min_h(0.0)
+                        .scroll(ScrollSpec {
+                            stick_bottom: false,
+                        })
+                        .child(
+                            col()
+                                .w_full()
+                                .px(20.0)
+                                .py(18.0)
+                                .gap(14.0)
                         .child(
                             col()
                                 .w_full()
@@ -800,15 +832,18 @@ pub fn build_connection_lifecycle_canvas(
                                         ),
                                 ),
                         ),
+                        ),
                 );
 
             Some(
                 col()
                     .w_full()
                     .grow(1.0)
+                    .min_h(0.0)
                     .items_center()
                     .justify_center()
-                    .px(24.0)
+                    .py(16.0)
+                    .px(16.0)
                     .fill(tokens.surface_bg)
                     .child(card),
             )
@@ -1287,13 +1322,26 @@ pub fn build_ssh_diag_modal(
         diag_body = diag_body.child(warn_box);
     }
 
+    let diag_scroll = col()
+        .key("ssh-diag-body-scroll")
+        .w_full()
+        .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(diag_body);
+
     let card = col()
         .key(SSH_DIAG_MODAL_KEY)
-        .w(600.0)
+        .w_full()
+        .max_w(600.0)
+        .shrink()
+        .min_h(0.0)
         .radius(12.0)
         .fill(tokens.elevated_bg)
         .border(1.0, tokens.border_strong)
-        .clip_soft(0.0)
+        .clip_soft(12.0)
         .child(
             row()
                 .w_full()
@@ -1322,7 +1370,7 @@ pub fn build_ssh_diag_modal(
                 ),
         )
         .child(el().w_full().h(1.0).fill(tokens.border_hairline))
-        .child(diag_body)
+        .child(diag_scroll)
         .child(el().w_full().h(1.0).fill(tokens.border_hairline))
         .child(
             row()
@@ -1366,36 +1414,47 @@ pub fn build_settings_modal(
     on_close: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
     overlays: &mut Vec<El>,
 ) {
+    let nav_row_h = 32.0_f32;
+    let nav_gap = 4.0_f32;
+    let active_nav_idx = match active_tab {
+        SettingsTab::Appearance => 0usize,
+        SettingsTab::Plugins => 1usize,
+        SettingsTab::Binds => 2usize,
+    };
+    let nav_indicator = row()
+        .key(SETTINGS_NAV_INDICATOR_KEY)
+        .absolute(0.0, active_nav_idx as f32 * (nav_row_h + nav_gap))
+        .w_full()
+        .h(nav_row_h)
+        .px(10.0)
+        .items_center()
+        .radius(6.0)
+        .fill(tokens.active_bg)
+        .motion(tokens.kit.motion.control)
+        .a11y_hidden()
+        .child(el().size(4.0, 12.0).radius(2.0).fill(tokens.btn_primary_bg));
+
     let nav_item = |tab: SettingsTab, key: &'static str, label: &'static str| {
         let active = active_tab == tab;
         row()
             .key(key)
-            .role("button")
+            .role("tab")
             .label(label)
             .w_full()
-            .px(10.0)
-            .py(7.0)
-            .gap(8.0)
+            .h(nav_row_h)
+            .pl(22.0)
+            .pr(10.0)
             .radius(6.0)
             .items_center()
-            .fill(if active {
-                tokens.active_bg
-            } else {
-                Color::TRANSPARENT
-            })
+            .fill(Color::TRANSPARENT)
             .hover_fill(if active {
-                tokens.active_bg
+                Color::TRANSPARENT
             } else {
                 tokens.hover_bg
             })
             .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
                 on_select_tab(app, tab, tx);
             })
-            .child(el().size(4.0, 12.0).radius(2.0).fill(if active {
-                tokens.btn_primary_bg
-            } else {
-                Color::TRANSPARENT
-            }))
             .child(
                 text(label)
                     .font(TextStyle::new(12.0, if active { 600.0 } else { 400.0 }))
@@ -1407,14 +1466,35 @@ pub fn build_settings_modal(
             )
     };
 
+    let nav_list = col()
+        .key("settings-nav-list")
+        .w_full()
+        .gap(nav_gap)
+        .child(nav_indicator)
+        .child(nav_item(
+            SettingsTab::Appearance,
+            "settings-nav-appearance",
+            "外观",
+        ))
+        .child(nav_item(
+            SettingsTab::Plugins,
+            "settings-nav-plugins",
+            "插件与安全",
+        ))
+        .child(nav_item(SettingsTab::Binds, "settings-nav-binds", "快捷键"));
+
     let sidebar = col()
         .key("settings-sidebar")
         .w(168.0)
         .h_full()
+        .min_h(0.0)
         .px(10.0)
         .py(14.0)
         .gap(4.0)
         .fill(tokens.chrome_bg)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
         .child(
             row()
                 .gap(7.0)
@@ -1428,17 +1508,7 @@ pub fn build_settings_modal(
                         .color(tokens.terminal_fg),
                 ),
         )
-        .child(nav_item(
-            SettingsTab::Appearance,
-            "settings-nav-appearance",
-            "外观",
-        ))
-        .child(nav_item(
-            SettingsTab::Plugins,
-            "settings-nav-plugins",
-            "插件与安全",
-        ))
-        .child(nav_item(SettingsTab::Binds, "settings-nav-binds", "快捷键"))
+        .child(nav_list)
         .child(spacer())
         .child(
             text("Vard")
@@ -1447,27 +1517,40 @@ pub fn build_settings_modal(
                 .px(10.0),
         );
 
-    let theme_seg_btn = |mode: ThemeMode, key: &'static str, label: &'static str| {
+    let theme_idx = match theme_mode {
+        ThemeMode::System => 0usize,
+        ThemeMode::Dark => 1usize,
+        ThemeMode::Light => 2usize,
+    };
+    let theme_indicator = el()
+        .key(SETTINGS_THEME_INDICATOR_KEY)
+        .h(22.0)
+        .radius(5.0)
+        .fill(tokens.active_bg)
+        .motion(tokens.kit.motion.control)
+        .a11y_hidden()
+        .grid_cell(theme_idx);
+
+    let theme_seg_btn = |idx: usize, mode: ThemeMode, key: &'static str, label: &'static str| {
         let active = theme_mode == mode;
         el().key(key)
-            .role("button")
+            .role("tab")
             .label(label)
+            .h(22.0)
             .px(10.0)
-            .py(4.5)
             .radius(5.0)
-            .fill(if active {
-                tokens.active_bg
-            } else {
-                Color::TRANSPARENT
-            })
+            .items_center()
+            .justify_center()
+            .fill(Color::TRANSPARENT)
             .hover_fill(if active {
-                tokens.active_bg
+                Color::TRANSPARENT
             } else {
                 tokens.hover_bg
             })
             .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
                 on_select_theme(app, mode, tx);
             })
+            .grid_cell(idx)
             .child(
                 text(label)
                     .font(TextStyle::new(11.0, if active { 600.0 } else { 400.0 }))
@@ -1475,24 +1558,36 @@ pub fn build_settings_modal(
                         tokens.terminal_fg
                     } else {
                         tokens.fg_muted
-                    }),
+                    })
+                    .single_line(),
             )
     };
 
     let theme_segment = row()
+        .key("settings-theme-segment")
+        .h(28.0)
         .px(2.0)
         .py(2.0)
         .gap(2.0)
         .radius(6.0)
         .fill(tokens.chrome_bg)
         .border(1.0, tokens.border_hairline)
+        .items_center()
+        .equal_columns(3)
+        .child(theme_indicator)
         .child(theme_seg_btn(
+            0,
             ThemeMode::System,
             "vard-theme-system",
             "跟随系统",
         ))
-        .child(theme_seg_btn(ThemeMode::Dark, "vard-theme-dark", "深色"))
-        .child(theme_seg_btn(ThemeMode::Light, "vard-theme-light", "浅色"));
+        .child(theme_seg_btn(1, ThemeMode::Dark, "vard-theme-dark", "深色"))
+        .child(theme_seg_btn(
+            2,
+            ThemeMode::Light,
+            "vard-theme-light",
+            "浅色",
+        ));
 
     let sys_label = if system_dark { "深色" } else { "浅色" };
     let section_title = match active_tab {
@@ -1645,9 +1740,10 @@ pub fn build_settings_modal(
                 .grow(1.0)
                 .min_h(0.0)
                 .min_w(0.0)
-                .px(20.0)
-                .py(16.0)
-                .child(body),
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(col().w_full().min_w(0.0).px(20.0).py(16.0).child(body)),
         )
         .child(
             el().key("settings-div-bot")
@@ -1683,8 +1779,11 @@ pub fn build_settings_modal(
 
     let card = row()
         .key(SETTINGS_MODAL_KEY)
-        .w(660.0)
+        .w_full()
+        .max_w(660.0)
         .h(420.0)
+        .shrink()
+        .min_h(0.0)
         .radius(12.0)
         .fill(tokens.elevated_bg)
         .border(1.0, tokens.border_strong)
@@ -1937,18 +2036,20 @@ pub fn build_delete_confirm_overlay(
         );
     }
 
-    let card = col()
-        .key(CONFIRM_DELETE_MODAL_KEY)
-        .w(440.0)
-        .radius(12.0)
-        .fill(tokens.elevated_bg)
-        .border(1.0, tokens.border_strong)
-        .clip_soft(12.0)
+    let confirm_body = col()
+        .key("vard-confirm-delete-body-scroll")
+        .w_full()
+        .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
         .child(
             col()
                 .w_full()
                 .px(20.0)
-                .py(18.0)
+                .pt(18.0)
+                .pb(14.0)
                 .gap(14.0)
                 .child(
                     col()
@@ -1980,48 +2081,63 @@ pub fn build_delete_confirm_overlay(
                                 .color(tokens.err_fg)
                                 .wrap(),
                         ),
-                )
-                .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+                ),
+        );
+
+    let card = col()
+        .key(CONFIRM_DELETE_MODAL_KEY)
+        .w_full()
+        .max_w(440.0)
+        .shrink()
+        .min_h(0.0)
+        .radius(12.0)
+        .fill(tokens.elevated_bg)
+        .border(1.0, tokens.border_strong)
+        .clip_soft(12.0)
+        .child(confirm_body)
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(
+            row()
+                .w_full()
+                .px(20.0)
+                .py(12.0)
+                .gap(8.0)
+                .items_center()
+                .fill(tokens.chrome_bg)
+                .child(spacer())
                 .child(
-                    row()
-                        .w_full()
-                        .gap(8.0)
-                        .items_center()
-                        .child(spacer())
+                    el().key("vard-confirm-delete-cancel")
+                        .role("button")
+                        .label("取消删除")
+                        .px(13.0)
+                        .py(6.5)
+                        .radius(6.0)
+                        .fill(tokens.btn_primary_bg)
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_cancel(app, tx);
+                        })
                         .child(
-                            el().key("vard-confirm-delete-cancel")
-                                .role("button")
-                                .label("取消删除")
-                                .px(13.0)
-                                .py(6.5)
-                                .radius(6.0)
-                                .fill(tokens.btn_primary_bg)
-                                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
-                                    on_cancel(app, tx);
-                                })
-                                .child(
-                                    text("取消 (Esc)")
-                                        .font(TextStyle::new(11.5, 600.0))
-                                        .color(tokens.btn_primary_fg),
-                                ),
-                        )
+                            text("取消 (Esc)")
+                                .font(TextStyle::new(11.5, 600.0))
+                                .color(tokens.btn_primary_fg),
+                        ),
+                )
+                .child(
+                    el().key("vard-confirm-delete-ok")
+                        .role("button")
+                        .label("确认删除")
+                        .px(13.0)
+                        .py(6.5)
+                        .radius(6.0)
+                        .fill(Color::srgb(0xEF4444).alpha(0.18))
+                        .border(1.0, Color::srgb(0xEF4444).alpha(0.45))
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_confirm(app, tx);
+                        })
                         .child(
-                            el().key("vard-confirm-delete-ok")
-                                .role("button")
-                                .label("确认删除")
-                                .px(13.0)
-                                .py(6.5)
-                                .radius(6.0)
-                                .fill(Color::srgb(0xEF4444).alpha(0.18))
-                                .border(1.0, Color::srgb(0xEF4444).alpha(0.45))
-                                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
-                                    on_confirm(app, tx);
-                                })
-                                .child(
-                                    text("确认删除")
-                                        .font(TextStyle::new(11.5, 600.0))
-                                        .color(tokens.err_fg),
-                                ),
+                            text("确认删除")
+                                .font(TextStyle::new(11.5, 600.0))
+                                .color(tokens.err_fg),
                         ),
                 ),
         );
@@ -2085,6 +2201,7 @@ fn push_centered_modal_opts(
         .h_full()
         .items_center()
         .justify_center()
+        .py(16.0)
         .px(16.0)
         .child(modal_card);
 

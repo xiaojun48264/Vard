@@ -64,11 +64,18 @@ pub static SPLIT_HORIZONTAL: Icon = Icon {
     body: r#"<rect x="2" y="2.5" width="12" height="11" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="M8 2.5v11" fill="none" stroke="currentColor" stroke-width="1.35"/>"#,
 };
 
-/// Folder icon (SFTP topbar trigger & SFTP directory row).
+/// Folder icon (SFTP topbar trigger, SFTP directory row & collapsed Host group).
 pub static FOLDER: Icon = Icon {
     name: "vard-folder",
     view: 16.0,
     body: r#"<path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.2 1.5h4.8A1.5 1.5 0 0 1 14 6v6a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 12V4.5Z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>"#,
+};
+
+/// Open folder icon (expanded Host group in Host Explorer sidebar).
+pub static FOLDER_OPEN: Icon = Icon {
+    name: "vard-folder-open",
+    view: 16.0,
+    body: r#"<path d="M2 12V4.5A1.5 1.5 0 0 1 3.5 3h2.7l1.2 1.5h4.6A1.5 1.5 0 0 1 13.5 6v1.2" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/><path d="M2 12.2l1.2-4.1A1.2 1.2 0 0 1 4.35 7.2h9.1a.9.9 0 0 1 .86 1.16l-1.1 3.84A1.5 1.5 0 0 1 11.77 13.3H3.2A1.2 1.2 0 0 1 2 12.2Z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>"#,
 };
 
 /// Folder with plus icon (new group / mkdir).

@@ -726,20 +726,135 @@ fn group_management_creates_nested_groups_updates_quick_connect_paths_and_ungrou
         Some("Cloud / AP-East")
     );
 
-    // Deleting the child group marks vault_dirty and ungroups the host into "Vault Hosts" without deleting it.
+    // Deleting the child group marks vault_dirty and ungroups the host directly above remaining
+    // groups (NO synthetic "Vault 主机" section header) without deleting it.
     assert!(explorer.react_action(HostExplorerAction::DeleteGroup(child_id), &mut host));
     assert_eq!(host.vault_dirty_calls, 4);
     explorer.derive(&host);
-    assert!(explorer.tree_rows().iter().any(|row| matches!(
-        row,
+    assert!(
+        !explorer
+            .tree_rows()
+            .iter()
+            .any(|row| matches!(row, ExplorerTreeRow::Section { .. })),
+        "ungrouped Vault Hosts must NOT render a synthetic section header"
+    );
+    let host_idx = explorer
+        .tree_rows()
+        .iter()
+        .position(|row| {
+            matches!(
+                row,
+                ExplorerTreeRow::Host { host: h, depth: 0, .. } if h.alias == "ap-worker-1"
+            )
+        })
+        .expect("ungrouped Vault Host must appear at depth 0");
+    let group_idx = explorer
+        .tree_rows()
+        .iter()
+        .position(|row| matches!(row, ExplorerTreeRow::Group { .. }))
+        .expect("remaining parent group must still render");
+    assert!(
+        host_idx < group_idx,
+        "ungrouped Vault Hosts must render flat above user groups"
+    );
+}
+
+#[test]
+fn ungrouped_vault_hosts_render_above_groups_while_ssh_readonly_keeps_section() {
+    let mut host = FakeHostExplorerHost::new();
+    host.groups.push(HostGroupSummary {
+        id: GroupId(1),
+        name: "Production".to_owned(),
+        parent_id: None,
+    });
+    host.vault_hosts.push(HostSummary {
+        host_id: HostId(1),
+        alias: "grouped-prod".to_owned(),
+        label: "Grouped Prod".to_owned(),
+        hostname: "10.0.1.1".to_owned(),
+        port: 22,
+        user: Some("ops".to_owned()),
+        environment: Environment::Prod,
+        group_id: Some(GroupId(1)),
+        jump_chain: Vec::new(),
+        auth_mode: app_kernel::HostAuthMode::Agent,
+        has_saved_password: false,
+        identity_file: None,
+        export_to_ssh_config: true,
+        strict_danger_guard: false,
+        auto_expect: false,
+        auto_tmux_session: None,
+        tags: Vec::new(),
+        source: HostSource::Vault,
+    });
+    host.vault_hosts.push(HostSummary {
+        host_id: HostId(2),
+        alias: "solo-dev".to_owned(),
+        label: "Solo Dev".to_owned(),
+        hostname: "10.0.2.2".to_owned(),
+        port: 22,
+        user: Some("ops".to_owned()),
+        environment: Environment::Dev,
+        group_id: None,
+        jump_chain: Vec::new(),
+        auth_mode: app_kernel::HostAuthMode::Agent,
+        has_saved_password: false,
+        identity_file: None,
+        export_to_ssh_config: true,
+        strict_danger_guard: false,
+        auto_expect: false,
+        auto_tmux_session: None,
+        tags: Vec::new(),
+        source: HostSource::Vault,
+    });
+    host.ssh_readonly_hosts.push(HostSummary {
+        host_id: HostId(3),
+        alias: "legacy-ro".to_owned(),
+        label: "Legacy RO".to_owned(),
+        hostname: "10.0.3.3".to_owned(),
+        port: 22,
+        user: Some("ubuntu".to_owned()),
+        environment: Environment::Dev,
+        group_id: None,
+        jump_chain: Vec::new(),
+        auth_mode: app_kernel::HostAuthMode::Agent,
+        has_saved_password: false,
+        identity_file: None,
+        export_to_ssh_config: false,
+        strict_danger_guard: false,
+        auto_expect: false,
+        auto_tmux_session: None,
+        tags: Vec::new(),
+        source: HostSource::SshConfigReadOnly,
+    });
+
+    let mut explorer = HostExplorerState::new();
+    explorer.derive(&host);
+
+    let rows = explorer.tree_rows();
+    assert!(matches!(
+        &rows[0],
+        ExplorerTreeRow::Host { host: h, depth: 0, .. } if h.alias == "solo-dev"
+    ));
+    assert!(matches!(
+        &rows[1],
+        ExplorerTreeRow::Group { group_id: GroupId(1), .. }
+    ));
+    assert!(matches!(
+        &rows[2],
+        ExplorerTreeRow::Host { host: h, depth: 1, .. } if h.alias == "grouped-prod"
+    ));
+    assert!(matches!(
+        &rows[3],
         ExplorerTreeRow::Section {
-            kind: TreeSectionKind::VaultUngrouped,
+            kind: TreeSectionKind::SshConfigReadOnly,
             host_count: 1,
             ..
         }
-    )));
-    assert!(explorer.tree_rows().iter().any(
-        |row| matches!(row, ExplorerTreeRow::Host { host: h, .. } if h.alias == "ap-worker-1")
+    ));
+    assert!(matches!(
+        &rows[4],
+        ExplorerTreeRow::Host { host: h, depth: 0, .. } if h.alias == "legacy-ro"
     ));
 }
 
@@ -829,4 +944,38 @@ fn react_quick_connect_never_calls_derive_inside_react_phase() {
         calls_after_derive,
         "React phase must NEVER call derive(host) or query host.host_summaries()"
     );
+}
+
+#[test]
+fn host_editor_group_selection_defaults_to_none_and_supports_clearing() {
+    let mut host = FakeHostExplorerHost::new();
+    host.groups.push(HostGroupSummary {
+        id: GroupId(10),
+        name: "Prod".to_owned(),
+        parent_id: None,
+    });
+    host.groups.push(HostGroupSummary {
+        id: GroupId(11),
+        name: "HK".to_owned(),
+        parent_id: Some(GroupId(10)),
+    });
+
+    let mut explorer = HostExplorerState::new();
+    explorer.derive(&host);
+
+    assert!(explorer.react_action(
+        HostExplorerAction::OpenNewHostEditor { group_id: None },
+        &mut host,
+    ));
+    assert_eq!(explorer.editor().group_id, None);
+    assert!(!explorer.editor().group_combobox.is_open());
+
+    assert!(explorer.react_action(
+        HostExplorerAction::SetEditorGroup(Some(GroupId(11))),
+        &mut host,
+    ));
+    assert_eq!(explorer.editor().group_id, Some(GroupId(11)));
+
+    assert!(explorer.react_action(HostExplorerAction::SetEditorGroup(None), &mut host));
+    assert_eq!(explorer.editor().group_id, None);
 }

@@ -144,3 +144,19 @@ fn brand_icons_expose_style_a_vector_variants() {
     assert!(BRAND_APP_ICON.body.contains("#F4F4F5"));
     assert!(BRAND_APP_ICON.body.contains("#34D399"));
 }
+
+#[test]
+fn kit_dialog_metrics_unify_12px_rounding_and_surface_tokens_across_themes() {
+    for dark in [true, false] {
+        let tokens = EnvironmentTokens::for_environment(Environment::Dev, dark);
+        let dm = tokens
+            .kit
+            .metrics
+            .dialog
+            .expect("EnvironmentTokens must configure unified DialogMetrics");
+        assert_eq!(dm.radius, 12.0);
+        assert_eq!(dm.border_width, 1.0);
+        assert_eq!(dm.border_color, Some(tokens.border_strong));
+        assert_eq!(dm.fill, Some(tokens.elevated_bg));
+    }
+}

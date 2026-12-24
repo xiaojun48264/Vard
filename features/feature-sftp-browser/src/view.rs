@@ -1054,9 +1054,11 @@ pub fn build_sftp_diff_overlay<S: 'static>(
     };
     dialog
         .open(true)
+        .click_outside(false)
         .fit()
         .width(740.0)
         .body_padded(true)
+        .body_scrollable(true)
         .description(description)
         .child(body)
         .footer(footer)

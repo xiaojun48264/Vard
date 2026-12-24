@@ -373,6 +373,13 @@ impl EnvironmentTokens {
         kit.c.bg_contrast = btn_primary_bg;
         kit.c.text_contrast = btn_primary_fg;
         kit.c.scrim = Color::srgb(0x000000).alpha(if dark { 0.62 } else { 0.42 });
+        kit.metrics.dialog = Some(rune_kit::DialogMetrics {
+            radius: 12.0,
+            fill: Some(elevated_bg),
+            border_width: 1.0,
+            border_color: Some(border_strong),
+            ..rune_kit::DialogMetrics::kit(&kit)
+        });
 
         Self {
             environment,

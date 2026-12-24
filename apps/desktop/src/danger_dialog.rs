@@ -313,9 +313,11 @@ pub fn build_danger_dialog<S: 'static>(
 
     Dialog::alert(DANGER_DIALOG_KEY, dialog_title)
         .open(true)
+        .click_outside(false)
         .fit()
         .width(540.0)
         .body_padded(true)
+        .body_scrollable(true)
         .description(description)
         .child(
             col()

@@ -108,6 +108,15 @@ pub fn build_tree_rows(
         collapsed_groups
     };
 
+    // Ungrouped Vault Hosts render flat at root level directly above user groups (no default group header).
+    for h in ungrouped_vault {
+        rows.push(ExplorerTreeRow::Host {
+            selected: selected_host_id == Some(h.host_id),
+            host: h.clone(),
+            depth: 0,
+        });
+    }
+
     if let Some(roots) = child_groups.get(&None) {
         for root in roots {
             if filtering
@@ -126,25 +135,6 @@ pub fn build_tree_rows(
                 &mut visited_groups,
                 &mut rows,
             );
-        }
-    }
-
-    if !ungrouped_vault.is_empty() {
-        let collapsed = !filtering && collapsed_sections.contains(&TreeSectionKind::VaultUngrouped);
-        rows.push(ExplorerTreeRow::Section {
-            kind: TreeSectionKind::VaultUngrouped,
-            title: "Vault 主机".to_owned(),
-            collapsed,
-            host_count: ungrouped_vault.len(),
-        });
-        if !collapsed {
-            for h in ungrouped_vault {
-                rows.push(ExplorerTreeRow::Host {
-                    selected: selected_host_id == Some(h.host_id),
-                    host: h.clone(),
-                    depth: 0,
-                });
-            }
         }
     }
 

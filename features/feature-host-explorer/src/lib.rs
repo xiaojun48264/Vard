@@ -22,11 +22,12 @@ use vt_core::{TerminalKey, TerminalModifiers};
 pub use editor::{GroupEditorState, HostEditorState};
 pub use search::{compute_quick_connect_matches, fuzzy_score};
 pub use view::{
-    HOST_EDITOR_AUTH_AGENT_BTN_KEY, HOST_EDITOR_AUTH_PASSWORD_BTN_KEY,
-    HOST_EDITOR_AUTH_PRIVATE_KEY_BTN_KEY, HOST_EDITOR_AUTH_PROMPT_BTN_KEY,
-    HOST_EDITOR_AUTH_ROW_KEY, HOST_EDITOR_EXPORT_TOGGLE_KEY, HOST_EDITOR_GROUP_ROW_KEY,
-    HOST_EDITOR_PANEL_KEY, HOST_GROUP_EDITOR_PANEL_KEY, HOST_SIDEBAR_FILTER_INPUT_KEY,
-    HOST_SIDEBAR_NEW_GROUP_BTN_KEY, HOST_SIDEBAR_NEW_HOST_BTN_KEY,
+    HOST_EDITOR_AUTH_AGENT_BTN_KEY, HOST_EDITOR_AUTH_INDICATOR_KEY,
+    HOST_EDITOR_AUTH_PASSWORD_BTN_KEY, HOST_EDITOR_AUTH_PRIVATE_KEY_BTN_KEY,
+    HOST_EDITOR_AUTH_PROMPT_BTN_KEY, HOST_EDITOR_AUTH_ROW_KEY, HOST_EDITOR_ENV_INDICATOR_KEY,
+    HOST_EDITOR_ENV_ROW_KEY, HOST_EDITOR_EXPORT_TOGGLE_KEY, HOST_EDITOR_GROUP_COMBOBOX_KEY,
+    HOST_EDITOR_GROUP_ROW_KEY, HOST_EDITOR_PANEL_KEY, HOST_GROUP_EDITOR_PANEL_KEY,
+    HOST_SIDEBAR_FILTER_INPUT_KEY, HOST_SIDEBAR_NEW_GROUP_BTN_KEY, HOST_SIDEBAR_NEW_HOST_BTN_KEY,
     HOST_SIDEBAR_QUICK_CONNECT_BTN_KEY, HOST_SIDEBAR_ROOT_KEY, HOST_SIDEBAR_VARD_CONF_BTN_KEY,
     HostSidebarCallbacks, HostTreeContextTarget, QUICK_CONNECT_LIST_KEY, QUICK_CONNECT_OVERLAY_KEY,
     QUICK_CONNECT_PANEL_KEY, QUICK_CONNECT_PILL_DEV_KEY, QUICK_CONNECT_PILL_JUMP_KEY,
@@ -38,7 +39,6 @@ pub use view::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TreeSectionKind {
-    VaultUngrouped,
     SshConfigReadOnly,
 }
 
@@ -831,7 +831,11 @@ impl HostExplorerState {
     ) -> bool {
         match key {
             TerminalKey::Escape => {
-                self.editor.close();
+                if self.editor.group_combobox.is_open() {
+                    self.editor.group_combobox.close();
+                } else {
+                    self.editor.close();
+                }
                 true
             }
             TerminalKey::Tab => {
