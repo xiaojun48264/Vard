@@ -1898,7 +1898,16 @@ pub fn build_context_menu_overlay(
         })
         .fold(112.0_f32, f32::max)
         .clamp(112.0, 260.0);
-    let est_h = (menu.items.len() as f32 * 28.0 + 12.0).max(52.0);
+    let items_h: f32 = menu
+        .items
+        .iter()
+        .map(|item| match item {
+            ContextMenuEntry::Action { .. } => 30.0,
+            ContextMenuEntry::Divider => 7.0,
+        })
+        .sum();
+    let gaps_h = menu.items.len().saturating_sub(1) as f32 * app_kit::CONTEXT_MENU_ITEM_GAP;
+    let est_h = (items_h + gaps_h + 12.0).max(52.0);
     let left = menu.x.clamp(8.0, (window_size[0] - est_w - 8.0).max(8.0));
     let top = menu.y.clamp(8.0, (window_size[1] - est_h - 8.0).max(8.0));
 
@@ -1910,7 +1919,7 @@ pub fn build_context_menu_overlay(
         .max_w(260.0)
         .px(4.0)
         .py(4.0)
-        .gap(1.0)
+        .gap(app_kit::CONTEXT_MENU_ITEM_GAP)
         .radius(8.0)
         .fill(tokens.elevated_bg)
         .border(1.0, tokens.border_strong);
