@@ -7,7 +7,7 @@ use feature_host_explorer::{
     HOST_EDITOR_AUTH_PRIVATE_KEY_BTN_KEY, HOST_EDITOR_AUTH_PROMPT_BTN_KEY,
     HOST_EDITOR_AUTH_ROW_KEY, HOST_EDITOR_ENV_INDICATOR_KEY, HOST_EDITOR_GROUP_COMBOBOX_KEY,
     HOST_EDITOR_PANEL_KEY, HOST_GROUP_EDITOR_PANEL_KEY, HostExplorerAction,
-    QUICK_CONNECT_PANEL_KEY,
+    QUICK_CONNECT_LIST_KEY, QUICK_CONNECT_PANEL_KEY, quick_connect_item_id,
 };
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use ssh_core::{AuthChallenge, AuthChallengeKind};
@@ -16,7 +16,8 @@ use tokio::sync::oneshot;
 use vard_desktop::auth_dialog::AUTH_DIALOG_PANEL_KEY;
 use vard_desktop::tick::TickInput;
 use vard_desktop::ui_overlays::{
-    CONFIRM_DELETE_MODAL_KEY, DeleteConfirmState, PendingDeleteTarget, SETTINGS_MODAL_KEY,
+    CONFIRM_DELETE_MODAL_KEY, CONTEXT_MENU_KEY, ContextMenuAction, ContextMenuEntry,
+    ContextMenuState, DeleteConfirmState, PendingDeleteTarget, SETTINGS_MODAL_KEY,
     SETTINGS_NAV_INDICATOR_KEY, SETTINGS_THEME_INDICATOR_KEY, SSH_DIAG_MODAL_KEY,
 };
 use vard_desktop::vault_runtime::VaultBootstrapConfig;
@@ -883,5 +884,482 @@ fn sliding_background_indicators_glide_across_all_segmented_tabs_and_settings_na
     assert!(
         rt.presented(VAULT_UNLOCK_SUBMIT_BTN_KEY).is_some(),
         "Keyring lock screen must present one-click unlock action"
+    );
+}
+
+#[test]
+fn context_menu_items_have_consistent_vertical_spacing_and_clamp_to_window() {
+    let win_w = 1120.0_f32;
+    let win_h = 700.0_f32;
+    let (_tmp, mut rt) = build_seeded_runtime(win_w, win_h);
+    let mut t = 0.05;
+
+    // 1. Right-click a real sidebar Host row to open the Host context menu.
+    let [hx, hy, hw, hh] = rt
+        .presented("host-tree-host-1")
+        .expect("seeded host row in sidebar")
+        .0;
+    rt.pointer_move(hx + hw * 0.5, hy + hh * 0.5);
+    rt.secondary_down(hx + hw * 0.5, hy + hh * 0.5);
+    rt.secondary_up(hx + hw * 0.5, hy + hh * 0.5);
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+
+    let menu_rect = rt
+        .presented(CONTEXT_MENU_KEY)
+        .expect("right-clicking sidebar host must mount context menu")
+        .0;
+    assert!(
+        menu_rect[0] >= 0.0
+            && menu_rect[1] >= 0.0
+            && menu_rect[0] + menu_rect[2] <= win_w + 0.5
+            && menu_rect[1] + menu_rect[3] <= win_h + 0.5,
+        "context menu must stay within window bounds: {menu_rect:?}"
+    );
+
+    let mut consecutive_gaps = Vec::new();
+    let item_count = rt
+        .state
+        .app_state
+        .shell_ui
+        .context_menu
+        .as_ref()
+        .expect("context_menu populated")
+        .items
+        .len();
+    for idx in 0..item_count.saturating_sub(1) {
+        let k0 = format!("ctx-menu-item-{idx}");
+        let k1 = format!("ctx-menu-item-{}", idx + 1);
+        if let (Some((r0, _)), Some((r1, _))) = (rt.presented(&k0), rt.presented(&k1)) {
+            assert!(
+                r0[1] >= menu_rect[1] - 0.5
+                    && r1[1] + r1[3] <= menu_rect[1] + menu_rect[3] + 0.5,
+                "context menu items must stay inside menu container: r0={r0:?}, r1={r1:?}, menu={menu_rect:?}"
+            );
+            let gap = r1[1] - (r0[1] + r0[3]);
+            consecutive_gaps.push((idx, gap));
+        }
+    }
+    assert!(
+        !consecutive_gaps.is_empty(),
+        "expected at least 1 consecutive action item pair in Host context menu, got {consecutive_gaps:?}"
+    );
+    for (idx, gap) in &consecutive_gaps {
+        assert!(
+            (3.0..=5.0).contains(gap),
+            "context menu gap between item {idx} and {} must be ~3-4px (>= 3px), got {gap:.2}px",
+            idx + 1
+        );
+    }
+
+    // 2. Anchor a tall context menu at the bottom-right corner and verify it clamps cleanly inside
+    //    window bounds without clipping or overflowing the viewport, with spacing on every pair.
+    rt.update(|app, _tx| {
+        app.app_state.shell_ui.context_menu = Some(ContextMenuState {
+            x: win_w - 4.0,
+            y: win_h - 4.0,
+            items: (0..8)
+                .map(|i| ContextMenuEntry::Action {
+                    label: format!("操作项 {i}"),
+                    kbd: None,
+                    danger: false,
+                    disabled: false,
+                    action: ContextMenuAction::AddHostRoot,
+                })
+                .collect(),
+        });
+    });
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+
+    let clamped_rect = rt
+        .presented(CONTEXT_MENU_KEY)
+        .expect("bottom-right clamped context menu")
+        .0;
+    assert!(
+        clamped_rect[0] >= 0.0
+            && clamped_rect[1] >= 0.0
+            && clamped_rect[0] + clamped_rect[2] <= win_w + 0.5
+            && clamped_rect[1] + clamped_rect[3] <= win_h + 0.5,
+        "bottom-right context menu must clamp cleanly inside window bounds: {clamped_rect:?}"
+    );
+    for idx in 0..7 {
+        let r0 = rt
+            .presented(&format!("ctx-menu-item-{idx}"))
+            .expect("clamped menu item")
+            .0;
+        let r1 = rt
+            .presented(&format!("ctx-menu-item-{}", idx + 1))
+            .expect("next clamped menu item")
+            .0;
+        let gap = r1[1] - (r0[1] + r0[3]);
+        assert!(
+            (3.0..=5.0).contains(&gap),
+            "clamped menu gap between item {idx} and {} must be ~3-4px (>= 3px), got {gap:.2}px",
+            idx + 1
+        );
+        assert!(
+            r1[1] + r1[3] <= clamped_rect[1] + clamped_rect[3] + 0.5,
+            "clamped menu item {} must stay inside menu rect: r1={r1:?}, menu={clamped_rect:?}",
+            idx + 1
+        );
+    }
+}
+
+#[test]
+fn host_editor_combobox_options_have_vertical_spacing_and_preserve_scroll_and_bounds() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    fs::create_dir_all(home_dir.join(".ssh")).expect("create .ssh");
+    let vault_path = tmp.path().join("vault.vard");
+    let secret_store = Arc::new(InMemorySecretStore::new());
+    {
+        let mut session =
+            VaultSession::init_default(&vault_path, secret_store.clone(), 0.0).expect("init vault");
+        let data = session.data_mut().expect("unlocked");
+        for i in 1..=9_u64 {
+            data.groups.push(HostGroup {
+                id: GroupId(i),
+                name: format!("Region-{i:02}"),
+                parent_id: None,
+            });
+        }
+        data.groups.push(HostGroup {
+            id: GroupId(10),
+            name: "Tokyo-DB".to_owned(),
+            parent_id: Some(GroupId(9)),
+        });
+        session.save().expect("save vault");
+    }
+
+    let cfg = VaultBootstrapConfig {
+        vault_path,
+        home_dir,
+        secret_store,
+        argon2_params: Argon2Params::fast_for_tests(),
+    };
+
+    let win_w = 1120.0_f32;
+    let win_h = 700.0_f32;
+    let mut rt = Runtime::new(
+        DesktopApp::new_with_vault(cfg),
+        view,
+        (win_w, win_h),
+        Env::new(true, 1.0),
+    );
+    rt.on_key = Some(on_key);
+    let mut t = 0.0;
+    rt.update(|app, _tx| {
+        app.step_tick_for_test(t);
+        app.app_state
+            .push_input(TickInput::HostExplorer(HostExplorerAction::OpenNewHostEditor {
+                group_id: None,
+            }));
+        app.step_tick_for_test(t);
+    });
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+
+    let trigger_key = format!("{HOST_EDITOR_GROUP_COMBOBOX_KEY}-value-trigger");
+    let (tx, ty) = rt.find(&trigger_key).expect("group combobox trigger");
+    rt.pointer_move(tx, ty);
+    rt.pointer_down(tx, ty);
+    rt.pointer_up(tx, ty);
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+
+    let content_key = format!("{HOST_EDITOR_GROUP_COMBOBOX_KEY}-content");
+    let popup_rect = rt
+        .presented(&content_key)
+        .expect("combobox popup content")
+        .0;
+    assert!(
+        popup_rect[0] >= 0.0
+            && popup_rect[1] >= 0.0
+            && popup_rect[0] + popup_rect[2] <= win_w + 0.5
+            && popup_rect[1] + popup_rect[3] <= win_h + 0.5,
+        "combobox popup must stay inside window bounds: {popup_rect:?}"
+    );
+
+    let visible_ids = ["group:none", "group:1", "group:2", "group:3", "group:4"];
+    let mut pill_rects = Vec::new();
+    for id in visible_ids {
+        let outer_key = format!("{HOST_EDITOR_GROUP_COMBOBOX_KEY}-option-{id}");
+        let pill_key = format!("{HOST_EDITOR_GROUP_COMBOBOX_KEY}-pill-{id}");
+        let outer = rt
+            .presented(&outer_key)
+            .unwrap_or_else(|| panic!("expected combobox outer option row `{outer_key}`"))
+            .0;
+        let pill = rt
+            .presented(&pill_key)
+            .unwrap_or_else(|| panic!("expected spaced combobox option pill `{pill_key}`"))
+            .0;
+        assert!(
+            pill[2] > 80.0 && pill[3] >= 24.0,
+            "combobox option pill `{pill_key}` must have visible non-clipped bounds: {pill:?}"
+        );
+        assert!(
+            pill[1] >= outer[1] - 0.5 && pill[1] + pill[3] <= outer[1] + outer[3] + 0.5,
+            "combobox pill must fit inside its outer virtual row slot: pill={pill:?}, outer={outer:?}"
+        );
+        assert!(
+            pill[0] >= popup_rect[0] - 0.5
+                && pill[0] + pill[2] <= popup_rect[0] + popup_rect[2] + 0.5
+                && pill[1] >= popup_rect[1] - 0.5
+                && pill[1] + pill[3] <= popup_rect[1] + popup_rect[3] + 0.5,
+            "combobox pill `{pill_key}` must remain inside popup bounds: pill={pill:?}, popup={popup_rect:?}"
+        );
+        pill_rects.push((id, pill));
+    }
+
+    for pair in pill_rects.windows(2) {
+        let (id0, r0) = pair[0];
+        let (id1, r1) = pair[1];
+        let gap = r1[1] - (r0[1] + r0[3]);
+        assert!(
+            (3.0..=5.0).contains(&gap),
+            "combobox vertical spacing between `{id0}` and `{id1}` must be ~3-4px (>= 3px), got {gap:.2}px (r0={r0:?}, r1={r1:?})"
+        );
+    }
+
+    // Keyboard navigation through the scrollable virtualized list must reveal and select the
+    // 11th option (`group:10`, beyond max_height=210px) cleanly.
+    for _ in 0..10 {
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::NONE,
+        });
+        t += 0.02;
+        rt.frame(t);
+    }
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+
+    let last_pill_key = format!("{HOST_EDITOR_GROUP_COMBOBOX_KEY}-pill-group:10");
+    let last_pill = rt
+        .presented(&last_pill_key)
+        .expect("scrolling via ArrowDown must mount and reveal final combobox option pill")
+        .0;
+    assert!(
+        last_pill[1] >= popup_rect[1] - 0.5
+            && last_pill[1] + last_pill[3] <= popup_rect[1] + popup_rect[3] + 0.5,
+        "revealed final combobox option must lie inside popup viewport: pill={last_pill:?}, popup={popup_rect:?}"
+    );
+
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::NONE,
+    });
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+    assert_eq!(
+        rt.state.app_state.host_explorer.editor().group_id,
+        Some(GroupId(10)),
+        "pressing Enter after ArrowDown scroll must select GroupId(10)"
+    );
+}
+
+#[test]
+fn quick_connect_popup_list_items_have_vertical_spacing_and_preserve_scroll_and_bounds() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    fs::create_dir_all(home_dir.join(".ssh")).expect("create .ssh");
+    let vault_path = tmp.path().join("vault.vard");
+    let secret_store = Arc::new(InMemorySecretStore::new());
+    {
+        let mut session =
+            VaultSession::init_default(&vault_path, secret_store.clone(), 0.0).expect("init vault");
+        let data = session.data_mut().expect("unlocked");
+        data.groups.push(HostGroup {
+            id: GroupId(1),
+            name: "Cluster".to_owned(),
+            parent_id: None,
+        });
+        for i in 1..=12_u64 {
+            let env = match i % 3 {
+                0 => Environment::Prod,
+                1 => Environment::Dev,
+                _ => Environment::Staging,
+            };
+            data.hosts.push(VaultHostEntry {
+                id: HostId(i),
+                alias: format!("node-{i:02}"),
+                label: Some(format!("Node {i:02}")),
+                hostname: format!("10.30.0.{i}"),
+                port: Some(22),
+                user: Some("ops".to_owned()),
+                environment: env,
+                group_id: Some(GroupId(1)),
+                tags: vec![],
+                jump_chain: (i == 12).then(|| vec!["bastion.internal".to_owned()]),
+                auth_mode: None,
+                identity_file: None,
+                password: None,
+                passphrase: None,
+                totp_secret: None,
+                forward_agent: None,
+                export_to_ssh_config: false,
+                strict_danger_guard: false,
+                auto_expect: false,
+                auto_tmux_session: None,
+            });
+        }
+        session.save().expect("save vault");
+    }
+
+    let cfg = VaultBootstrapConfig {
+        vault_path,
+        home_dir,
+        secret_store,
+        argon2_params: Argon2Params::fast_for_tests(),
+    };
+
+    let win_w = 1120.0_f32;
+    let win_h = 700.0_f32;
+    let mut rt = Runtime::new(
+        DesktopApp::new_with_vault(cfg),
+        view,
+        (win_w, win_h),
+        Env::new(true, 1.0),
+    );
+    rt.on_key = Some(on_key);
+    let mut t = 0.0;
+    rt.update(|app, _tx| {
+        app.step_tick_for_test(t);
+    });
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+
+    // Open Quick Connect via Ctrl+K.
+    rt.key(KeyEvent {
+        key: Key::Text("k".to_owned()),
+        mods: Mods {
+            ctrl: true,
+            ..Mods::NONE
+        },
+    });
+    t += 0.05;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+
+    assert!(
+        rt.state.app_state.host_explorer.is_quick_connect_open(),
+        "Ctrl+K must open Quick Connect"
+    );
+    let panel_rect = rt
+        .presented(QUICK_CONNECT_PANEL_KEY)
+        .expect("quick connect panel rect")
+        .0;
+    assert!(
+        panel_rect[0] >= 0.0
+            && panel_rect[1] >= 0.0
+            && panel_rect[0] + panel_rect[2] <= win_w + 0.5
+            && panel_rect[1] + panel_rect[3] <= win_h + 0.5,
+        "Quick Connect panel must stay inside window bounds: {panel_rect:?}"
+    );
+
+    let match_ids: Vec<u64> = rt
+        .state
+        .app_state
+        .host_explorer
+        .quick_connect_matches()
+        .iter()
+        .map(|m| m.host.host_id.0)
+        .collect();
+    assert_eq!(match_ids.len(), 12, "all 12 seeded hosts must appear");
+
+    // Check first 6 visible items (6 * 36 = 216px < max_height=310px).
+    let mut pill_rects = Vec::new();
+    for &hid in &match_ids[..6] {
+        let item_id = quick_connect_item_id(HostId(hid));
+        let outer_key = format!("{QUICK_CONNECT_LIST_KEY}-option-{item_id}");
+        let pill_key = format!("{QUICK_CONNECT_LIST_KEY}-pill-{item_id}");
+        let outer = rt
+            .presented(&outer_key)
+            .unwrap_or_else(|| panic!("expected Quick Connect outer option row `{outer_key}`"))
+            .0;
+        let pill = rt
+            .presented(&pill_key)
+            .unwrap_or_else(|| panic!("expected spaced Quick Connect option pill `{pill_key}`"))
+            .0;
+        assert!(
+            pill[2] > 200.0 && pill[3] >= 28.0,
+            "Quick Connect option pill `{pill_key}` must have visible non-clipped bounds: {pill:?}"
+        );
+        assert!(
+            pill[1] >= outer[1] - 0.5 && pill[1] + pill[3] <= outer[1] + outer[3] + 0.5,
+            "Quick Connect pill must fit inside its outer virtual row slot: pill={pill:?}, outer={outer:?}"
+        );
+        assert!(
+            pill[0] >= panel_rect[0] - 0.5
+                && pill[0] + pill[2] <= panel_rect[0] + panel_rect[2] + 0.5
+                && pill[1] >= panel_rect[1] - 0.5
+                && pill[1] + pill[3] <= panel_rect[1] + panel_rect[3] + 0.5,
+            "Quick Connect pill `{pill_key}` must remain inside panel bounds: pill={pill:?}, panel={panel_rect:?}"
+        );
+        pill_rects.push((hid, pill));
+    }
+
+    for pair in pill_rects.windows(2) {
+        let (id0, r0) = pair[0];
+        let (id1, r1) = pair[1];
+        let gap = r1[1] - (r0[1] + r0[3]);
+        assert!(
+            (3.0..=5.0).contains(&gap),
+            "Quick Connect vertical spacing between host:{id0} and host:{id1} must be ~3-4px (>= 3px), got {gap:.2}px (r0={r0:?}, r1={r1:?})"
+        );
+    }
+
+    // Navigate down to the 12th item (beyond max_height=310px) and verify keyboard active-row
+    // reveal mounts it inside panel bounds without clipping or overflow.
+    for _ in 0..11 {
+        rt.key(KeyEvent {
+            key: Key::Down,
+            mods: Mods::NONE,
+        });
+        t += 0.02;
+        rt.state.step_tick_for_test(t);
+        rt.frame(t);
+    }
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+
+    assert_eq!(
+        rt.state.app_state.host_explorer.quick_connect_active_index(),
+        11,
+        "pressing Down 11 times must advance active index to final match"
+    );
+    let last_hid = *match_ids.last().expect("last match");
+    let last_item_id = quick_connect_item_id(HostId(last_hid));
+    let last_pill_key = format!("{QUICK_CONNECT_LIST_KEY}-pill-{last_item_id}");
+    let last_pill = rt
+        .presented(&last_pill_key)
+        .expect("scrolling via Down must mount and reveal final Quick Connect option pill")
+        .0;
+    assert!(
+        last_pill[1] >= panel_rect[1] - 0.5
+            && last_pill[1] + last_pill[3] <= panel_rect[1] + panel_rect[3] + 0.5,
+        "revealed final Quick Connect option pill must lie inside panel bounds: pill={last_pill:?}, panel={panel_rect:?}"
     );
 }

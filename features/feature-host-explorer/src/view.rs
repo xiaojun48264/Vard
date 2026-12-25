@@ -12,11 +12,15 @@ use std::rc::Rc;
 use app_kernel::{
     Environment, GroupId, HostAuthMode, HostId, HostSource, HostSummary, OpenHostTarget,
 };
-use app_kit::{EnvironmentTokens, icons};
+use app_kit::{
+    COMBOBOX_OPTION_SLOT_HEIGHT, EnvironmentTokens, QUICK_CONNECT_OPTION_PILL_HEIGHT,
+    QUICK_CONNECT_OPTION_SLOT_HEIGHT, icons,
+};
 use rune::{
     Color, El, FileDialogOptions, Key, KeyEvent, PointerPress, ScrollSpec, TextStyle, Transition,
     Tx, TxHandler, col, el, icon, row, spacer, text,
 };
+use rune_kit::headless::ComboboxFilter;
 use rune_kit::shell::Sidebar;
 use rune_kit::{Combobox, ComboboxOption, PopupItem, PopupList, TextInput};
 
@@ -883,10 +887,12 @@ pub fn build_quick_connect_overlay<S: 'static>(
         .child(pills_row)
         .child(el().w_full().h(1.0).fill(tokens.border_hairline));
 
+    let active_idx = explorer.quick_connect_active_index();
     let items: Vec<PopupItem> = explorer
         .quick_connect_matches()
         .iter()
-        .map(|m| {
+        .enumerate()
+        .map(|(idx, m)| {
             let badge = EnvironmentTokens::badge_for(m.host.environment, tokens.dark);
             let (src_label, src_bg, src_fg) = source_badge_style(m.host.source, tokens);
             let mut trailing = row()
@@ -921,13 +927,47 @@ pub fn build_quick_connect_overlay<S: 'static>(
                 Some(gp) => format!("{} · {gp}", format_endpoint_full(&m.host)),
                 None => format_endpoint_full(&m.host),
             };
-            PopupItem::new(quick_connect_item_id(m.host.host_id), &m.host.alias)
-                .description(desc)
-                .trailing(trailing)
+            let item_id = quick_connect_item_id(m.host.host_id);
+            let is_active = idx == active_idx;
+            let inner_pill = row()
+                .key(EnvironmentTokens::popup_option_pill_key(
+                    QUICK_CONNECT_LIST_KEY,
+                    &item_id,
+                ))
+                .w_full()
+                .min_w(0.0)
+                .h(QUICK_CONNECT_OPTION_PILL_HEIGHT)
+                .px(8.0)
+                .gap(8.0)
+                .items_center()
+                .radius(tokens.kit.radius.sm)
+                .fill(if is_active {
+                    tokens.hover_bg
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(tokens.hover_bg)
+                .child(
+                    text(m.host.alias.clone())
+                        .font(TextStyle::new(12.5, 500.0))
+                        .color(tokens.terminal_fg)
+                        .shrink()
+                        .truncate(),
+                )
+                .child(
+                    text(desc)
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(tokens.fg_muted)
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                )
+                .child(trailing);
+            PopupItem::new(item_id, &m.host.alias).label_with(inner_pill)
         })
         .collect();
 
-    let active_opt = (!items.is_empty()).then_some(explorer.quick_connect_active_index());
+    let active_opt = (!items.is_empty()).then_some(active_idx);
     let d_choose = Rc::clone(&dispatch);
 
     let footer = col()
@@ -977,10 +1017,11 @@ pub fn build_quick_connect_overlay<S: 'static>(
                 ),
         );
 
+    let qc_list_kit = tokens.spaced_popup_kit(QUICK_CONNECT_OPTION_SLOT_HEIGHT);
     let list_el = PopupList::<S>::new(QUICK_CONNECT_LIST_KEY, "")
         .label("快速连接主机")
         .max_height(310.0)
-        .padding(6.0)
+        .padding(4.0)
         .header(search_header)
         .footer(footer)
         .items(items)
@@ -998,7 +1039,7 @@ pub fn build_quick_connect_overlay<S: 'static>(
                 );
             }
         })
-        .build_list(&tokens.kit);
+        .build_list(&qc_list_kit);
 
     let d_close = Rc::clone(&dispatch);
     let overlay_motion = tokens.kit.motion.overlay;
@@ -1352,14 +1393,36 @@ pub fn build_host_editor_overlay<S: 'static>(
     }
 
     let current_group_id = editor.group_id.map(|gid| format!("group:{}", gid.0));
+    let filtered_groups =
+        ComboboxFilter::BuiltIn.apply(&group_options, &editor.group_combobox.search().text);
+    let active_group_option_id = editor
+        .group_combobox
+        .active_index(&group_options, &filtered_groups)
+        .map(|idx| group_options[idx].id.clone());
+
     let mut combobox_overlays = Vec::new();
-    let rm_group_cb = Rc::clone(&read_mut);
-    let d_group_cb = Rc::clone(&dispatch);
+    let rm_group_cb_trigger = Rc::clone(&read_mut);
     let group_combobox_el = Combobox::new(
         HOST_EDITOR_GROUP_COMBOBOX_KEY,
         &editor.group_combobox,
         &group_options,
-        move |s: &mut S| &mut rm_group_cb(s).editor_mut().group_combobox,
+        move |s: &mut S| &mut rm_group_cb_trigger(s).editor_mut().group_combobox,
+    )
+    .label("所属分组")
+    .placeholder("选择分组（可选）")
+    .fill()
+    .current(current_group_id.as_deref())
+    .build_trigger(&tokens.kit);
+
+    let combo_overlay_kit = tokens.spaced_popup_kit(COMBOBOX_OPTION_SLOT_HEIGHT);
+    let pill_tokens = tokens.clone();
+    let rm_group_cb_overlay = Rc::clone(&read_mut);
+    let d_group_cb = Rc::clone(&dispatch);
+    Combobox::new(
+        HOST_EDITOR_GROUP_COMBOBOX_KEY,
+        &editor.group_combobox,
+        &group_options,
+        move |s: &mut S| &mut rm_group_cb_overlay(s).editor_mut().group_combobox,
     )
     .label("所属分组")
     .placeholder("选择分组（可选）")
@@ -1368,7 +1431,18 @@ pub fn build_host_editor_overlay<S: 'static>(
     .fill()
     .match_trigger_width()
     .max_height(210.0)
+    .show_check(false)
     .current(current_group_id.as_deref())
+    .render_option(move |opt, chosen| {
+        let is_active = active_group_option_id.as_deref() == Some(opt.id.as_str());
+        pill_tokens.combobox_option_pill(
+            HOST_EDITOR_GROUP_COMBOBOX_KEY,
+            &opt.id,
+            &opt.label,
+            chosen,
+            is_active,
+        )
+    })
     .on_choose(move |s: &mut S, option_id: &str, tx: &mut Tx| {
         let next_gid = option_id
             .strip_prefix("group:")
@@ -1376,7 +1450,7 @@ pub fn build_host_editor_overlay<S: 'static>(
             .map(GroupId);
         d_group_cb(s, HostExplorerAction::SetEditorGroup(next_gid), tx);
     })
-    .build(&tokens.kit, &mut combobox_overlays);
+    .build_overlay(&combo_overlay_kit, &mut combobox_overlays);
 
     let group_chips = el()
         .key(HOST_EDITOR_GROUP_ROW_KEY)
