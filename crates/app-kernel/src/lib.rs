@@ -234,6 +234,7 @@ pub enum AppCommand {
     UnlockVaultWithPassword {
         password: RedactedString,
     },
+    UnlockVaultWithKeyring,
     InitializeVaultArgon2 {
         password: RedactedString,
     },
@@ -242,6 +243,9 @@ pub enum AppCommand {
         password: RedactedString,
     },
     SwitchVaultToKeyring,
+    SetVaultAutoLockTimeout {
+        timeout_secs: Option<u64>,
+    },
     ReloadSshConfig,
     ExportManagedSshConfig,
     SetManagedSshConfigExport {

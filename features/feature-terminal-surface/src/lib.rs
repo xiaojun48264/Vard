@@ -593,6 +593,10 @@ impl TerminalSurfaceState {
                 host.push_command(AppCommand::FocusNextPane { reverse: true });
                 true
             }
+            BindAction::LockVault => {
+                host.push_command(AppCommand::LockVault);
+                true
+            }
         }
     }
 

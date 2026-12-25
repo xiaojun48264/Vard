@@ -45,6 +45,7 @@ pub enum BindAction {
     SplitVertical,
     FocusNextPane,
     FocusPrevPane,
+    LockVault,
 }
 
 /// Compile-time shortcut binding entry.
@@ -149,6 +150,24 @@ pub const DEFAULT_BINDS: &[Bind] = &[
             mods: TerminalModifiers::CTRL,
         },
         action: BindAction::QuickConnect,
+        layer: BindLayer::WindowAccelerator,
+        takes_from_pane: true,
+    },
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Char('l'),
+            mods: CTRL_SHIFT,
+        },
+        action: BindAction::LockVault,
+        layer: BindLayer::WindowAccelerator,
+        takes_from_pane: true,
+    },
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Char('l'),
+            mods: SUPER_SHIFT,
+        },
+        action: BindAction::LockVault,
         layer: BindLayer::WindowAccelerator,
         takes_from_pane: true,
     },

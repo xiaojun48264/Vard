@@ -10,6 +10,7 @@ mod tree;
 mod view;
 
 use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use app_kernel::{
     AppCommand, AppEvent, Environment, GroupId, HostAuthMode, HostDraft, HostExplorerHost,
@@ -26,7 +27,9 @@ pub use view::{
     HOST_EDITOR_AUTH_PASSWORD_BTN_KEY, HOST_EDITOR_AUTH_PRIVATE_KEY_BTN_KEY,
     HOST_EDITOR_AUTH_PROMPT_BTN_KEY, HOST_EDITOR_AUTH_ROW_KEY, HOST_EDITOR_ENV_INDICATOR_KEY,
     HOST_EDITOR_ENV_ROW_KEY, HOST_EDITOR_EXPORT_TOGGLE_KEY, HOST_EDITOR_GROUP_COMBOBOX_KEY,
-    HOST_EDITOR_GROUP_ROW_KEY, HOST_EDITOR_PANEL_KEY, HOST_GROUP_EDITOR_PANEL_KEY,
+    HOST_EDITOR_GROUP_ROW_KEY, HOST_EDITOR_IDENTITY_FIELD_KEY, HOST_EDITOR_KEY_CLEAR_BTN_KEY,
+    HOST_EDITOR_KEY_PATH_DISPLAY_KEY, HOST_EDITOR_KEY_PICKER_BTN_KEY, HOST_EDITOR_PANEL_KEY,
+    HOST_GROUP_EDITOR_PANEL_KEY,
     HOST_SIDEBAR_FILTER_INPUT_KEY, HOST_SIDEBAR_NEW_GROUP_BTN_KEY, HOST_SIDEBAR_NEW_HOST_BTN_KEY,
     HOST_SIDEBAR_QUICK_CONNECT_BTN_KEY, HOST_SIDEBAR_ROOT_KEY, HOST_SIDEBAR_VARD_CONF_BTN_KEY,
     HostSidebarCallbacks, HostTreeContextTarget, QUICK_CONNECT_LIST_KEY, QUICK_CONNECT_OVERLAY_KEY,
@@ -89,7 +92,6 @@ pub enum HostEditorField {
     User,
     JumpChain,
     Tags,
-    IdentityFile,
     Password,
     Passphrase,
 }
@@ -121,6 +123,7 @@ pub enum HostExplorerAction {
     SetEditorEnvironment(Environment),
     SetEditorAuthMode(HostAuthMode),
     SetEditorGroup(Option<GroupId>),
+    SetEditorIdentityFile(Option<String>),
     ToggleEditorExportToSshConfig,
     SaveHostEditor,
     SaveHostDraft(Box<HostDraft>),
@@ -148,6 +151,7 @@ pub struct HostExplorerState {
     hosts: Vec<HostSummary>,
     groups: Vec<HostGroupSummary>,
     managed_export_enabled: bool,
+    default_ssh_key_dir: Option<PathBuf>,
     collapsed_groups: HashSet<GroupId>,
     collapsed_sections: HashSet<TreeSectionKind>,
     selected_host_id: Option<HostId>,
@@ -179,6 +183,7 @@ impl HostExplorerState {
             hosts: Vec::new(),
             groups: Vec::new(),
             managed_export_enabled: false,
+            default_ssh_key_dir: None,
             collapsed_groups: HashSet::new(),
             collapsed_sections: HashSet::new(),
             selected_host_id: None,
@@ -204,11 +209,13 @@ impl HostExplorerState {
         let latest_hosts = host.host_summaries();
         let latest_groups = host.group_summaries();
         let latest_export = host.vault_status().managed_export_enabled;
+        let latest_key_dir = host.default_ssh_key_dir();
         let filter_changed = self.sidebar_filter_edit.text != self.last_sidebar_filter;
 
         let source_changed = latest_hosts != self.hosts
             || latest_groups != self.groups
             || latest_export != self.managed_export_enabled
+            || latest_key_dir != self.default_ssh_key_dir
             || filter_changed;
 
         if !source_changed && !self.derive_dirty {
@@ -218,6 +225,7 @@ impl HostExplorerState {
         self.hosts = latest_hosts;
         self.groups = latest_groups;
         self.managed_export_enabled = latest_export;
+        self.default_ssh_key_dir = latest_key_dir;
         self.last_sidebar_filter = self.sidebar_filter_edit.text.clone();
         self.derive_dirty = false;
 
@@ -370,6 +378,10 @@ impl HostExplorerState {
         self.last_feedback.as_deref()
     }
 
+    pub fn default_ssh_key_dir(&self) -> Option<&Path> {
+        self.default_ssh_key_dir.as_deref()
+    }
+
     /// Phase 3 (`React`): handles all sidebar, Quick Connect, and Host Editor UI actions via
     /// `&mut dyn HostExplorerHost`.
     pub fn react_action(
@@ -498,6 +510,18 @@ impl HostExplorerState {
                     return false;
                 }
                 self.editor.group_id = group_id;
+                true
+            }
+            HostExplorerAction::SetEditorIdentityFile(path) => {
+                if !self.editor.open {
+                    return false;
+                }
+                let next = path.unwrap_or_default();
+                if self.editor.identity_file == next {
+                    return false;
+                }
+                self.editor.identity_file = next;
+                self.editor.validation_error = None;
                 true
             }
             HostExplorerAction::ToggleEditorExportToSshConfig => {

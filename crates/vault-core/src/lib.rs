@@ -19,8 +19,8 @@ pub use app_kernel::HostSource;
 pub use atomic_io::atomic_write_private;
 pub use crypto::{Argon2Params, UnlockMode, VaultEnvelope, VaultFile};
 pub use model::{
-    GroupId, HostGroup, SecretString, SnippetId, SnippetRecord, TunnelId, TunnelKind, TunnelRecord,
-    VaultData, VaultHostEntry, VaultSettings,
+    DEFAULT_ARGON2_AUTO_LOCK_TIMEOUT_SECS, GroupId, HostGroup, SecretString, SnippetId,
+    SnippetRecord, TunnelId, TunnelKind, TunnelRecord, VaultData, VaultHostEntry, VaultSettings,
 };
 pub use secret_store::{InMemorySecretStore, OsKeyringSecretStore, SecretStore, SecretStoreError};
 pub use ssh_config::{

@@ -6,6 +6,7 @@
 //! interaction routes through the caller's `HostExplorerAction` dispatcher or context callbacks.
 
 use std::borrow::Cow;
+use std::path::Path;
 use std::rc::Rc;
 
 use app_kernel::{
@@ -13,8 +14,8 @@ use app_kernel::{
 };
 use app_kit::{EnvironmentTokens, icons};
 use rune::{
-    Color, El, Key, KeyEvent, PointerPress, ScrollSpec, TextStyle, Transition, Tx, TxHandler, col,
-    el, icon, row, spacer, text,
+    Color, El, FileDialogOptions, Key, KeyEvent, PointerPress, ScrollSpec, TextStyle, Transition,
+    Tx, TxHandler, col, el, icon, row, spacer, text,
 };
 use rune_kit::shell::Sidebar;
 use rune_kit::{Combobox, ComboboxOption, PopupItem, PopupList, TextInput};
@@ -50,6 +51,10 @@ pub const HOST_EDITOR_ENV_ROW_KEY: &str = "host-editor-env-row";
 pub const HOST_EDITOR_ENV_INDICATOR_KEY: &str = "host-editor-env-indicator";
 pub const HOST_EDITOR_GROUP_ROW_KEY: &str = "host-editor-group-row";
 pub const HOST_EDITOR_GROUP_COMBOBOX_KEY: &str = "host-editor-group-combobox";
+pub const HOST_EDITOR_IDENTITY_FIELD_KEY: &str = "host-editor-field-IdentityFile";
+pub const HOST_EDITOR_KEY_PATH_DISPLAY_KEY: &str = "host-editor-key-path-display";
+pub const HOST_EDITOR_KEY_PICKER_BTN_KEY: &str = "host-editor-key-picker-btn";
+pub const HOST_EDITOR_KEY_CLEAR_BTN_KEY: &str = "host-editor-key-clear-btn";
 pub const HOST_EDITOR_EXPORT_TOGGLE_KEY: &str = "host-editor-export-toggle";
 pub const HOST_GROUP_EDITOR_PANEL_KEY: &str = "host-group-editor-panel";
 
@@ -1590,25 +1595,160 @@ pub fn build_host_editor_overlay<S: 'static>(
                     true,
                 ))
         }
-        HostAuthMode::PrivateKey => row()
-            .key("host-editor-auth-detail-key")
-            .w_full()
-            .gap(10.0)
-            .child(field_box(
-                "私钥路径",
-                "IdentityFile",
-                HostEditorField::IdentityFile,
-                "~/.ssh/id_ed25519",
-                false,
-            ))
-            .child(field_box_opts(
-                "私钥口令",
-                "Passphrase",
-                HostEditorField::Passphrase,
-                "无口令可留空",
-                false,
-                true,
-            )),
+        HostAuthMode::PrivateKey => {
+            let key_path = editor.identity_file.trim();
+            let has_key = !key_path.is_empty();
+            let default_dir = explorer.default_ssh_key_dir().map(Path::to_path_buf);
+
+            let open_key_picker = Rc::new({
+                let d_pick = Rc::clone(&dispatch);
+                move |tx: &mut Tx| {
+                    let options = FileDialogOptions {
+                        title: "选择 SSH 私钥文件".to_owned(),
+                        directory: default_dir.clone(),
+                        ..Default::default()
+                    }
+                    .add_to_recent(false);
+                    let d_ans = Rc::clone(&d_pick);
+                    tx.open_file::<S>(options, move |s: &mut S, result, tx| {
+                        if let Ok(Some(path)) = result {
+                            d_ans(
+                                s,
+                                HostExplorerAction::SetEditorIdentityFile(Some(
+                                    path.to_string_lossy().into_owned(),
+                                )),
+                                tx,
+                            );
+                        }
+                    });
+                }
+            });
+
+            let open_from_display = Rc::clone(&open_key_picker);
+            let path_display = row()
+                .key(HOST_EDITOR_KEY_PATH_DISPLAY_KEY)
+                .role("button")
+                .label("选择私钥文件")
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .h(30.0)
+                .px(8.0)
+                .gap(6.0)
+                .radius(6.0)
+                .items_center()
+                .fill(tokens.surface_bg)
+                .border(1.0, tokens.border_hairline)
+                .hover_fill(tokens.hover_bg)
+                .on_press(move |_s: &mut S, tx: &mut Tx| {
+                    open_from_display(tx);
+                })
+                .child(
+                    icon(&icons::FILE_KEY, 12.0).color(if has_key {
+                        tokens.fg_secondary
+                    } else {
+                        tokens.fg_muted
+                    }),
+                )
+                .child(
+                    text(if has_key {
+                        key_path.to_owned()
+                    } else {
+                        "未选择私钥文件".to_owned()
+                    })
+                    .font(TextStyle::new(11.5, 400.0).mono())
+                    .color(if has_key {
+                        tokens.terminal_fg
+                    } else {
+                        tokens.fg_muted
+                    })
+                    .truncate()
+                    .w(0.0)
+                    .grow(1.0)
+                    .min_w(0.0),
+                );
+
+            let open_from_btn = Rc::clone(&open_key_picker);
+            let pick_btn = el()
+                .key(HOST_EDITOR_KEY_PICKER_BTN_KEY)
+                .role("button")
+                .label("选择文件...")
+                .h(30.0)
+                .px(10.0)
+                .radius(6.0)
+                .items_center()
+                .justify_center()
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_strong)
+                .hover_fill(tokens.hover_bg)
+                .on_press(move |_s: &mut S, tx: &mut Tx| {
+                    open_from_btn(tx);
+                })
+                .child(
+                    text("选择文件...")
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(tokens.terminal_fg)
+                        .single_line(),
+                );
+
+            let mut picker_row = row()
+                .w_full()
+                .h(30.0)
+                .gap(6.0)
+                .items_center()
+                .child(path_display);
+
+            if has_key {
+                let d_clear = Rc::clone(&dispatch);
+                picker_row = picker_row.child(
+                    el().key(HOST_EDITOR_KEY_CLEAR_BTN_KEY)
+                        .role("button")
+                        .label("清除私钥路径")
+                        .size(28.0, 30.0)
+                        .radius(6.0)
+                        .items_center()
+                        .justify_center()
+                        .fill(tokens.surface_bg)
+                        .border(1.0, tokens.border_hairline)
+                        .hover_fill(tokens.hover_bg)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            d_clear(s, HostExplorerAction::SetEditorIdentityFile(None), tx);
+                        })
+                        .child(icon(&icons::CLOSE, 11.0).color(tokens.fg_muted)),
+                );
+            }
+
+            picker_row = picker_row.child(pick_btn);
+
+            let key_picker_col = col()
+                .key(HOST_EDITOR_IDENTITY_FIELD_KEY)
+                .w(0.0)
+                .grow(1.35)
+                .min_w(0.0)
+                .gap(4.0)
+                .child(
+                    row().gap(3.0).items_center().child(
+                        text("私钥路径")
+                            .font(TextStyle::new(11.0, 500.0))
+                            .color(tokens.fg_secondary),
+                    ),
+                )
+                .child(picker_row);
+
+            row()
+                .key("host-editor-auth-detail-key")
+                .w_full()
+                .gap(10.0)
+                .child(key_picker_col)
+                .child(field_box_opts(
+                    "私钥口令",
+                    "Passphrase",
+                    HostEditorField::Passphrase,
+                    "无口令可留空",
+                    false,
+                    true,
+                ))
+        }
         HostAuthMode::PasswordPrompt => row()
             .key("host-editor-auth-detail-prompt")
             .w_full()
@@ -1844,11 +1984,6 @@ pub fn build_host_editor_overlay<S: 'static>(
         .gap(8.0)
         .items_center()
         .fill(tokens.chrome_bg)
-        .child(
-            text("AES-256-GCM · Keyring DEK")
-                .font(TextStyle::new(10.5, 400.0).mono())
-                .color(tokens.fg_muted),
-        )
         .child(spacer());
 
     if let Some(host_id) = editor.editing_host_id {

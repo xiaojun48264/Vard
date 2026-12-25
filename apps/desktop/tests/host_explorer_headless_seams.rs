@@ -4,17 +4,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use app_kernel::{ChallengeId, Environment, GroupId, HostAuthMode, HostId, OpenHostTarget};
+use app_kernel::{
+    ChallengeId, Environment, GroupId, HostAuthMode, HostId, OpenHostTarget, VaultHost,
+};
 use feature_host_explorer::{
     HOST_EDITOR_AUTH_AGENT_BTN_KEY, HOST_EDITOR_AUTH_PASSWORD_BTN_KEY,
     HOST_EDITOR_AUTH_PRIVATE_KEY_BTN_KEY, HOST_EDITOR_AUTH_PROMPT_BTN_KEY,
     HOST_EDITOR_AUTH_ROW_KEY, HOST_EDITOR_EXPORT_TOGGLE_KEY, HOST_EDITOR_GROUP_ROW_KEY,
-    HOST_EDITOR_PANEL_KEY, HOST_GROUP_EDITOR_PANEL_KEY, HOST_SIDEBAR_NEW_GROUP_BTN_KEY,
-    HOST_SIDEBAR_NEW_HOST_BTN_KEY, HOST_SIDEBAR_ROOT_KEY, QUICK_CONNECT_LIST_KEY,
-    QUICK_CONNECT_PANEL_KEY, QUICK_CONNECT_PILL_JUMP_KEY, QUICK_CONNECT_PILL_PROD_KEY,
-    QUICK_CONNECT_QUERY_KEY, quick_connect_item_id,
+    HOST_EDITOR_IDENTITY_FIELD_KEY, HOST_EDITOR_KEY_CLEAR_BTN_KEY,
+    HOST_EDITOR_KEY_PATH_DISPLAY_KEY, HOST_EDITOR_KEY_PICKER_BTN_KEY, HOST_EDITOR_PANEL_KEY,
+    HOST_GROUP_EDITOR_PANEL_KEY, HOST_SIDEBAR_NEW_GROUP_BTN_KEY, HOST_SIDEBAR_NEW_HOST_BTN_KEY,
+    HOST_SIDEBAR_ROOT_KEY, HostExplorerAction, QUICK_CONNECT_LIST_KEY, QUICK_CONNECT_PANEL_KEY,
+    QUICK_CONNECT_PILL_JUMP_KEY, QUICK_CONNECT_PILL_PROD_KEY, QUICK_CONNECT_QUERY_KEY,
+    quick_connect_item_id,
 };
-use rune::{Env, Key, KeyEvent, Mods, Runtime};
+use rune::{Env, FileDialogKind, Key, KeyEvent, Mods, Runtime};
 use russh::keys::{Algorithm, PrivateKey};
 use russh::server::{Auth, ChannelOpenHandle, Msg, Session, start_stream};
 use russh::{Channel, ChannelId, Pty};
@@ -907,4 +911,302 @@ fn headless_quick_connect_defaults_to_new_tab_shift_enter_splits_and_footer_hint
 
     drop(rt);
     server.stop(&server_rt);
+}
+
+fn assert_no_encryption_footer_hint(rt: &Runtime<DesktopApp>, mode_label: &str) {
+    let has_hint = rt.elements().iter().any(|e| {
+        e.text
+            .as_deref()
+            .is_some_and(|s| s.contains("AES-256-GCM") || s.contains("Keyring DEK"))
+    });
+    assert!(
+        !has_hint,
+        "Host Editor footer must not render `AES-256-GCM · Keyring DEK` in {mode_label} mode"
+    );
+}
+
+#[test]
+fn headless_host_editor_private_key_picker_sets_clears_persists_and_cleans_footer() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    let ssh_dir = home_dir.join(".ssh");
+    fs::create_dir_all(&ssh_dir).expect("create .ssh");
+    fs::write(
+        ssh_dir.join("config"),
+        "Host legacy-ro\n  HostName 10.90.0.10\n  User ubuntu\n",
+    )
+    .expect("write ssh config");
+    let key_path = ssh_dir.join("id_ed25519");
+    fs::write(&key_path, "dummy-private-key").expect("write dummy key");
+    let key_path_str = key_path.to_string_lossy().into_owned();
+
+    let vault_path = tmp.path().join("vault.vard");
+    let secret_store = Arc::new(InMemorySecretStore::new());
+    let cfg = VaultBootstrapConfig {
+        vault_path,
+        home_dir: home_dir.clone(),
+        secret_store,
+        argon2_params: Argon2Params::fast_for_tests(),
+    };
+
+    let win_w = 1040.0;
+    let win_h = 680.0;
+    let mut rt = Runtime::new(
+        DesktopApp::new_with_vault(cfg),
+        view,
+        (win_w, win_h),
+        Env::new(true, 1.0),
+    );
+    rt.on_key = Some(on_key);
+
+    let mut t = 0.0;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+
+    // 1. Create mode: open Host Editor, verify footer has no encryption hint.
+    click_key(&mut rt, HOST_SIDEBAR_NEW_HOST_BTN_KEY, &mut t);
+    assert!(rt.state.app_state.host_explorer.is_editor_open());
+    assert_no_encryption_footer_hint(&rt, "create");
+
+    // 2. Switch to PrivateKey auth: read-only path display + picker button render, no clear button yet,
+    //    and no editable text input exists inside the IdentityFile field container.
+    click_key(&mut rt, HOST_EDITOR_AUTH_PRIVATE_KEY_BTN_KEY, &mut t);
+    assert_within_window(&rt, HOST_EDITOR_IDENTITY_FIELD_KEY, win_w, win_h);
+    assert_within_window(&rt, HOST_EDITOR_KEY_PATH_DISPLAY_KEY, win_w, win_h);
+    assert_within_window(&rt, HOST_EDITOR_KEY_PICKER_BTN_KEY, win_w, win_h);
+    assert!(
+        rt.presented(HOST_EDITOR_KEY_CLEAR_BTN_KEY).is_none(),
+        "clear button must be hidden when no private-key path is set"
+    );
+
+    let editable_input_role = rt
+        .elements()
+        .iter()
+        .find(|e| e.path.contains("host-editor-field-Alias") && e.key.as_deref() == Some("input"))
+        .map(|e| e.role)
+        .expect("Alias TextInput must render an inner `input` node");
+    let has_editable_key_input = rt.elements().iter().any(|e| {
+        e.path.contains(HOST_EDITOR_IDENTITY_FIELD_KEY)
+            && (e.key.as_deref() == Some("input") || e.role == editable_input_role)
+    });
+    assert!(
+        !has_editable_key_input,
+        "IdentityFile field must not render an editable TextInput"
+    );
+
+    // 3. Click picker button -> opens async Open file dialog defaulting to `~/.ssh` with no extension filters.
+    click_key(&mut rt, HOST_EDITOR_KEY_PICKER_BTN_KEY, &mut t);
+    {
+        let (kind, opts) = rt
+            .file_dialog()
+            .expect("clicking picker button must request Rune file dialog");
+        assert_eq!(kind, FileDialogKind::Open);
+        assert_eq!(opts.directory.as_deref(), Some(ssh_dir.as_path()));
+        assert!(
+            opts.filters.is_empty(),
+            "private-key picker must not restrict file extensions so extensionless keys are selectable"
+        );
+        assert!(
+            !opts.add_to_recent,
+            "private-key picker must not record SSH keys in OS recent files"
+        );
+    }
+
+    // Resolve dialog with extensionless OpenSSH key `id_ed25519`.
+    rt.resolve_file_dialog(Some(key_path.clone()))
+        .expect("resolve open file dialog");
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    if rt.state.app_state.needs_derive() {
+        t += 1.0 / 60.0;
+        rt.state.step_tick_for_test(t);
+        rt.frame(t);
+    }
+
+    assert!(rt.file_dialog().is_none());
+    assert_eq!(
+        rt.state.app_state.host_explorer.editor().identity_file,
+        key_path_str
+    );
+    assert_within_window(&rt, HOST_EDITOR_KEY_CLEAR_BTN_KEY, win_w, win_h);
+    assert!(
+        rt.elements().iter().any(|e| {
+            e.path.contains(HOST_EDITOR_KEY_PATH_DISPLAY_KEY)
+                && e.text.as_deref() == Some(key_path_str.as_str())
+        }),
+        "read-only key path display must show selected key path"
+    );
+    let expected_preview_flag = format!("-i {key_path_str}");
+    assert!(
+        rt.elements().iter().any(|e| {
+            e.path.contains("host-editor-preview")
+                && e.text
+                    .as_deref()
+                    .is_some_and(|s| s.contains(&expected_preview_flag))
+        }),
+        "live SSH command preview must include `-i <selected path>`"
+    );
+
+    // 4. Clicking the read-only path display also invokes the file dialog; cancelling preserves path.
+    click_key(&mut rt, HOST_EDITOR_KEY_PATH_DISPLAY_KEY, &mut t);
+    assert!(
+        rt.file_dialog().is_some(),
+        "clicking read-only path display must also open native file dialog"
+    );
+    rt.resolve_file_dialog(None).expect("cancel file dialog");
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    assert_eq!(
+        rt.state.app_state.host_explorer.editor().identity_file,
+        key_path_str,
+        "cancelling file dialog must preserve previously selected path"
+    );
+
+    // 5. Clicking clear button removes the selected path in create mode without reopening picker.
+    click_key(&mut rt, HOST_EDITOR_KEY_CLEAR_BTN_KEY, &mut t);
+    rt.settle_all();
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    assert!(
+        rt.file_dialog().is_none(),
+        "clicking clear button must not trigger file dialog"
+    );
+    assert_eq!(rt.state.app_state.host_explorer.editor().identity_file, "");
+    assert!(
+        rt.presented(HOST_EDITOR_KEY_CLEAR_BTN_KEY).is_none(),
+        "clear button must hide once key path is cleared"
+    );
+    assert!(
+        !rt.elements().iter().any(|e| {
+            e.path.contains("host-editor-preview")
+                && e.text.as_deref().is_some_and(|s| s.contains("-i "))
+        }),
+        "clearing key path must remove `-i` from live SSH command preview"
+    );
+
+    // 6. Pick key again via path display, fill alias & hostname, and save to Vault.
+    click_key(&mut rt, HOST_EDITOR_KEY_PATH_DISPLAY_KEY, &mut t);
+    rt.resolve_file_dialog(Some(key_path.clone()))
+        .expect("resolve open file dialog");
+    t += 1.0 / 60.0;
+    rt.frame(t);
+
+    rt.update(|app, _tx| {
+        let ed = app.app_state.host_explorer.editor_mut();
+        ed.alias_edit.replace_text("key-prod-01");
+        ed.hostname_edit.replace_text("10.20.30.40");
+        ed.sync_strings_from_edits();
+    });
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    click_key(&mut rt, "host-editor-save-btn", &mut t);
+    assert!(!rt.state.app_state.host_explorer.is_editor_open());
+
+    let saved = rt
+        .state
+        .host
+        .host_summaries()
+        .into_iter()
+        .find(|h| h.alias == "key-prod-01")
+        .expect("saved host must exist in Vault");
+    assert_eq!(saved.auth_mode, HostAuthMode::PrivateKey);
+    assert_eq!(saved.identity_file.as_deref(), Some(key_path_str.as_str()));
+
+    // 7. Edit mode: reopen saved host, verify footer has no encryption hint, clear path, and save.
+    let saved_id = saved.host_id;
+    t += 1.0 / 60.0;
+    rt.update(|app, _tx| {
+        app.app_state
+            .push_input(vard_desktop::tick::TickInput::HostExplorer(
+                HostExplorerAction::OpenEditHostEditor(saved_id),
+            ));
+        app.step_tick_for_test(t);
+    });
+    rt.frame(t);
+    assert!(rt.state.app_state.host_explorer.is_editor_open());
+    assert_no_encryption_footer_hint(&rt, "edit");
+    assert_within_window(&rt, HOST_EDITOR_KEY_CLEAR_BTN_KEY, win_w, win_h);
+
+    click_key(&mut rt, HOST_EDITOR_KEY_CLEAR_BTN_KEY, &mut t);
+    assert_eq!(rt.state.app_state.host_explorer.editor().identity_file, "");
+    click_key(&mut rt, "host-editor-save-btn", &mut t);
+    assert!(!rt.state.app_state.host_explorer.is_editor_open());
+
+    let updated = rt
+        .state
+        .host
+        .host_summaries()
+        .into_iter()
+        .find(|h| h.host_id == saved_id)
+        .expect("updated host must still exist in Vault");
+    assert_eq!(
+        updated.identity_file, None,
+        "clearing key path in edit mode and saving must clear identity_file in Vault"
+    );
+
+    // 8. Read-only `~/.ssh/config` override mode: verify footer has no encryption hint.
+    let ro_id = rt
+        .state
+        .host
+        .host_summaries()
+        .into_iter()
+        .find(|h| h.alias == "legacy-ro")
+        .expect("read-only ssh config host must be imported")
+        .host_id;
+    t += 1.0 / 60.0;
+    rt.update(|app, _tx| {
+        app.app_state
+            .push_input(vard_desktop::tick::TickInput::HostExplorer(
+                HostExplorerAction::OpenEditHostEditor(ro_id),
+            ));
+        app.step_tick_for_test(t);
+    });
+    rt.frame(t);
+    assert!(rt.state.app_state.host_explorer.is_editor_open());
+    assert_no_encryption_footer_hint(&rt, "read-only override");
+}
+
+#[test]
+fn headless_host_editor_key_picker_falls_back_to_home_dir_when_dot_ssh_missing() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home-no-ssh");
+    fs::create_dir_all(&home_dir).expect("create home dir without .ssh");
+
+    let vault_path = tmp.path().join("vault.vard");
+    let secret_store = Arc::new(InMemorySecretStore::new());
+    let cfg = VaultBootstrapConfig {
+        vault_path,
+        home_dir: home_dir.clone(),
+        secret_store,
+        argon2_params: Argon2Params::fast_for_tests(),
+    };
+
+    let win_w = 1040.0;
+    let win_h = 680.0;
+    let mut rt = Runtime::new(
+        DesktopApp::new_with_vault(cfg),
+        view,
+        (win_w, win_h),
+        Env::new(true, 1.0),
+    );
+    rt.on_key = Some(on_key);
+
+    let mut t = 0.0;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+
+    click_key(&mut rt, HOST_SIDEBAR_NEW_HOST_BTN_KEY, &mut t);
+    click_key(&mut rt, HOST_EDITOR_AUTH_PRIVATE_KEY_BTN_KEY, &mut t);
+    click_key(&mut rt, HOST_EDITOR_KEY_PICKER_BTN_KEY, &mut t);
+
+    let (kind, opts) = rt
+        .file_dialog()
+        .expect("clicking picker button must request Rune file dialog");
+    assert_eq!(kind, FileDialogKind::Open);
+    assert_eq!(
+        opts.directory.as_deref(),
+        Some(home_dir.as_path()),
+        "when ~/.ssh is absent, file dialog must fall back to user's home directory"
+    );
+    assert!(opts.filters.is_empty());
 }
