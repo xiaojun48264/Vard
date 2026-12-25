@@ -6,7 +6,7 @@ use std::rc::Rc;
 use app_kernel::{Environment, TunnelCardProjection, TunnelId, TunnelKind, TunnelStatus};
 use app_kit::EnvironmentTokens;
 use rune::{Color, El, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, el, row, spacer, text};
-use rune_kit::{Switch, TextInput};
+use rune_kit::TextInput;
 
 use crate::{PortForwardAction, PortForwardState, TunnelFormField, format_bytes_compact};
 
@@ -232,11 +232,10 @@ fn build_tunnel_card<S: 'static>(
         );
 
     let on_toggle = Rc::clone(&on_action);
-    let toggle_switch = Switch::new(is_on)
+    let toggle_switch = app_kit::square_switch(is_on, tokens)
         .key(tunnel_toggle_btn_key(tid))
         .label(if is_on { "停止隧道" } else { "启动隧道" })
         .hide_label()
-        .track_on_color(tokens.ok_fg)
         .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
             on_toggle(s, PortForwardAction::ToggleTunnel(tid), tx);
         })

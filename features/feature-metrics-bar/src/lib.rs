@@ -20,7 +20,7 @@ use app_kernel::{
 };
 use app_kit::{EnvironmentTokens, icons};
 use rune::{Align, Color, El, TextStyle, TxHandler, col, el, icon, row, spacer, text};
-use rune_kit::{BarChart, Cell, LineChart, SortDir, Switch, Table, TableColumn, TableState};
+use rune_kit::{BarChart, Cell, LineChart, SortDir, Table, TableColumn, TableState};
 
 /// Maximum number of rolling telemetry points retained for the CPU/Memory `LineChart`.
 pub const MAX_HISTORY_POINTS: usize = 60;
@@ -573,11 +573,10 @@ fn build_header_row(
         "开启指标采集"
     };
 
-    let toggle_btn = Switch::new(state.is_enabled())
+    let toggle_btn = app_kit::square_switch(state.is_enabled(), tokens)
         .key(METRICS_TOGGLE_BTN_KEY)
         .label(toggle_label)
         .hide_label()
-        .track_on_color(tokens.ok_fg)
         .build(&tokens.kit)
         .on_press(on_toggle);
 

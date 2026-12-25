@@ -11,7 +11,14 @@ pub mod icons;
 
 use app_kernel::Environment;
 use rune::Color;
-use rune_kit::{Kit, PaletteSeed};
+use rune_kit::{Kit, PaletteSeed, Switch};
+
+/// Builds a canonical Vard square (non-capsule) toggle switch with blue active track fill.
+pub fn square_switch(checked: bool, tokens: &EnvironmentTokens) -> Switch {
+    Switch::new(checked)
+        .web()
+        .track_on_color(tokens.switch_on_bg)
+}
 
 /// Canonical vertical spacing (in logical pixels) between adjacent rendered option pills across
 /// dropdown `Combobox` popovers, Quick Connect `PopupList` results, and right-click Context Menus.
@@ -108,7 +115,7 @@ pub struct EnvironmentTokens {
     pub btn_primary_bg: Color,
     /// Primary high-contrast CTA button ink (`#09090B` / `#FFFFFF`).
     pub btn_primary_fg: Color,
-    /// Semantic status colors (OK / emerald, error soft, warning soft, diff add).
+    /// Semantic status colors (OK / emerald, error soft, warning soft, diff add, switch on blue).
     pub ok_fg: Color,
     pub ok_bg: Color,
     pub err_fg: Color,
@@ -116,6 +123,7 @@ pub struct EnvironmentTokens {
     pub warn_fg: Color,
     pub warn_bg: Color,
     pub diff_add_fg: Color,
+    pub switch_on_bg: Color,
     /// Environment-scoped accents & isolation cues.
     pub accent_border: Color,
     pub badge_bg: Color,
@@ -394,6 +402,17 @@ impl EnvironmentTokens {
         kit.c.icon_faint = fg_muted;
         kit.c.bg_contrast = btn_primary_bg;
         kit.c.text_contrast = btn_primary_fg;
+        kit.c.knob = if dark {
+            Color::srgb(0xD4D4D8)
+        } else {
+            Color::srgb(0xFFFFFF)
+        };
+        kit.c.knob_on = Color::srgb(0xFFFFFF);
+        let switch_on_bg = if dark {
+            Color::srgb(0x3B82F6)
+        } else {
+            Color::srgb(0x2563EB)
+        };
         kit.c.scrim = Color::srgb(0x000000).alpha(if dark { 0.62 } else { 0.42 });
         kit.metrics.dialog = Some(rune_kit::DialogMetrics {
             radius: 12.0,
@@ -429,6 +448,7 @@ impl EnvironmentTokens {
             warn_fg,
             warn_bg,
             diff_add_fg,
+            switch_on_bg,
             accent_border,
             badge_bg: badge.bg,
             badge_fg: badge.fg,

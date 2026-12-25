@@ -23,8 +23,9 @@ use vard_desktop::ui_overlays::{
 };
 use vard_desktop::vault_runtime::VaultBootstrapConfig;
 use vard_desktop::{
-    DesktopApp, VARD_CONF_EXPORT_TOGGLE_KEY, VAULT_LOCK_SCREEN_KEY, VAULT_PASSWORD_BOX_KEY,
-    VAULT_TRIGGER_BUTTON_KEY, VAULT_UNLOCK_SUBMIT_BTN_KEY, on_key, tab_item_id, view,
+    DEFAULT_WINDOW_SIZE, DesktopApp, VARD_CONF_EXPORT_TOGGLE_KEY, VAULT_LOCK_SCREEN_KEY,
+    VAULT_PASSWORD_BOX_KEY, VAULT_TRIGGER_BUTTON_KEY, VAULT_UNLOCK_SUBMIT_BTN_KEY, on_key,
+    tab_item_id, view,
 };
 use vault_core::{Argon2Params, HostGroup, InMemorySecretStore, VaultHostEntry, VaultSession};
 
@@ -1367,7 +1368,24 @@ fn quick_connect_popup_list_items_have_vertical_spacing_and_preserve_scroll_and_
 
 #[test]
 fn appearance_theme_uses_icons_and_on_off_toggles_use_native_switches() {
-    let (_tmp, mut rt) = build_seeded_runtime(1280.0, 720.0);
+    // Default startup window width is narrowed for a balanced desktop aspect ratio.
+    let (def_w, def_h) = DEFAULT_WINDOW_SIZE;
+    let aspect = def_w / def_h;
+    assert!(
+        def_w < 1200.0 && (1.45..=1.65).contains(&aspect),
+        "default startup window ({def_w}x{def_h}, aspect={aspect:.2}) must be narrower with balanced proportions"
+    );
+    // Switch active fill must use blue (not green) across dark & light modes.
+    for dark in [true, false] {
+        let tok = app_kit::EnvironmentTokens::for_environment(Environment::Dev, dark);
+        assert!(
+            tok.switch_on_bg.b > tok.switch_on_bg.g && tok.switch_on_bg.b > tok.switch_on_bg.r,
+            "switch_on_bg must be blue in dark={dark}, got {:?}",
+            tok.switch_on_bg
+        );
+    }
+
+    let (_tmp, mut rt) = build_seeded_runtime(def_w, def_h);
     let mut t = 0.0;
 
     // 1. Settings -> Appearance: theme switcher uses icons (with accessible labels) and sync toggle is a Switch.
@@ -1390,6 +1408,14 @@ fn appearance_theme_uses_icons_and_on_off_toggles_use_native_switches() {
     assert!(
         tree.contains("switch") && tree.contains(SETTINGS_SYNC_RIGHT_DRAWER_TOGGLE_KEY),
         "right-drawer sync toggle must render as a native rune-kit Switch; tree:\n{tree}"
+    );
+    let sw_rect = rt
+        .presented(SETTINGS_SYNC_RIGHT_DRAWER_TOGGLE_KEY)
+        .expect("presented square switch")
+        .0;
+    assert!(
+        sw_rect[2] <= 26.0 && sw_rect[3] <= 18.0,
+        "square Switch::web() must render at compact 24x16 non-capsule dimensions, got {sw_rect:?}"
     );
 
     // Clicking Dark and Light theme icons switches theme_mode cleanly.

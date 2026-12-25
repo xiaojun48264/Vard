@@ -17,7 +17,7 @@ use rune::{
     spacer, text,
 };
 use rune_kit::diff::{DiffMode, DiffView};
-use rune_kit::{Button, ButtonVariant, Cell, Dialog, Switch, Table, TableColumn, TextInput};
+use rune_kit::{Button, ButtonVariant, Cell, Dialog, Table, TableColumn, TextInput};
 
 use crate::{SftpBrowserState, SftpEditSessionUi, SftpNamePromptKind};
 
@@ -208,7 +208,7 @@ pub fn build_sftp_panel_with_context<S: 'static>(
     }
 
     let on_cmd_follow = Rc::clone(&on_command);
-    let follow_switch = Switch::new(follow_cwd)
+    let follow_switch = app_kit::square_switch(follow_cwd, tokens)
         .key(SFTP_FOLLOW_CWD_BTN_KEY)
         .label(if follow_cwd {
             "关闭终端目录跟随 (OSC 7)"
@@ -216,7 +216,6 @@ pub fn build_sftp_panel_with_context<S: 'static>(
             "开启终端目录跟随 (OSC 7)"
         })
         .hide_label()
-        .track_on_color(tokens.ok_fg)
         .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
             on_cmd_follow(s, AppCommand::SftpSetFollowCwd(!follow_cwd), tx);
         })

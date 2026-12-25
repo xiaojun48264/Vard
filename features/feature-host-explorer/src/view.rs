@@ -22,7 +22,7 @@ use rune::{
 };
 use rune_kit::headless::ComboboxFilter;
 use rune_kit::shell::Sidebar;
-use rune_kit::{Combobox, ComboboxOption, PopupItem, PopupList, Switch, TextInput};
+use rune_kit::{Combobox, ComboboxOption, PopupItem, PopupList, TextInput};
 
 use crate::tree::build_group_paths;
 use crate::{
@@ -1458,11 +1458,10 @@ pub fn build_host_editor_overlay<S: 'static>(
         .child(group_combobox_el);
 
     let d_export = Rc::clone(&dispatch);
-    let export_switch = Switch::new(editor.export_to_ssh_config)
+    let export_switch = app_kit::square_switch(editor.export_to_ssh_config, tokens)
         .key(HOST_EDITOR_EXPORT_TOGGLE_KEY)
         .label("导出 vard.conf")
         .hide_label()
-        .track_on_color(tokens.ok_fg)
         .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
             d_export(s, HostExplorerAction::ToggleEditorExportToSshConfig, tx);
         })

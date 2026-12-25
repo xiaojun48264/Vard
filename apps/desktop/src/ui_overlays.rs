@@ -9,7 +9,7 @@ use rune::{
     Color, ColorScheme, El, ScrollSpec, TextEdit, TextStyle, Transition, Tx, Vec2, col, el, icon,
     row, spacer, text,
 };
-use rune_kit::{Switch, TextInput};
+use rune_kit::TextInput;
 
 use crate::DesktopApp;
 
@@ -1041,11 +1041,10 @@ pub fn build_vault_popover(
                         ),
                 )
                 .child(
-                    Switch::new(export_enabled)
+                    app_kit::square_switch(export_enabled, tokens)
                         .key(crate::VARD_CONF_EXPORT_TOGGLE_KEY)
                         .label("切换托管 vard.conf 导出")
                         .hide_label()
-                        .track_on_color(tokens.ok_fg)
                         .on_toggle_tx(move |app: &mut DesktopApp, tx: &mut Tx| {
                             on_toggle_export(app, tx);
                         })
@@ -1819,11 +1818,10 @@ pub fn build_settings_modal(
                             ),
                     )
                     .child(
-                        Switch::new(sync_right_drawer_across_tabs)
+                        app_kit::square_switch(sync_right_drawer_across_tabs, tokens)
                             .key(SETTINGS_SYNC_RIGHT_DRAWER_TOGGLE_KEY)
                             .label("右侧面板跨标签同步")
                             .hide_label()
-                            .track_on_color(tokens.ok_fg)
                             .on_toggle_tx(move |app: &mut DesktopApp, tx: &mut Tx| {
                                 on_toggle_sync_right_drawer(
                                     app,

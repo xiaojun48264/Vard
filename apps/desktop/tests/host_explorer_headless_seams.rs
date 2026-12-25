@@ -330,14 +330,17 @@ fn headless_sidebar_virtual_rows_and_cmdk_popup_list_render_within_bounds_withou
     t += 1.0 / 60.0;
     rt.frame(t);
 
-    // 8. Open top-right Vault popover, click `vard.conf` opt-in toggle -> enables export and
-    //    renders `Include config.d/vard.conf` guidance banner without modifying `~/.ssh/config`!
+    // 8. Open top-right Vault popover, click `vard.conf` opt-in toggle -> enables export
+    //    without rendering a top guidance banner and without modifying `~/.ssh/config`.
     assert_within_window(&rt, VAULT_TRIGGER_BUTTON_KEY, win_w, win_h);
     click_key(&mut rt, VAULT_TRIGGER_BUTTON_KEY, &mut t);
     assert_within_window(&rt, VARD_CONF_EXPORT_TOGGLE_KEY, win_w, win_h);
     click_key(&mut rt, VARD_CONF_EXPORT_TOGGLE_KEY, &mut t);
     assert!(rt.state.app_state.vault_status.managed_export_enabled);
-    assert_within_window(&rt, VARD_CONF_INCLUDE_BANNER_KEY, win_w, win_h);
+    assert!(
+        rt.presented(VARD_CONF_INCLUDE_BANNER_KEY).is_none(),
+        "enabling vard.conf export must NOT render a top guidance banner"
+    );
 
     // 9. Click `Lock Vault` inside Vault popover -> locks Vault and shows vault-lock-screen cleanly.
     assert_within_window(&rt, VAULT_LOCK_BUTTON_KEY, win_w, win_h);

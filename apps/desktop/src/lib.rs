@@ -67,7 +67,8 @@ use crate::ui_overlays::{
 use crate::vault_runtime::VaultBootstrapConfig;
 
 const INITIAL_PANE_ID: PaneId = PaneId(1);
-const WINDOW_SIZE: (f32, f32) = (1360.0, 752.0);
+pub const DEFAULT_WINDOW_SIZE: (f32, f32) = (1140.0, 740.0);
+const WINDOW_SIZE: (f32, f32) = DEFAULT_WINDOW_SIZE;
 const VARD_APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/brand/icon-256.png");
 pub const STATUS_BANNER_KEY: &str = "pane-status-banner";
 pub const AUTO_EXPECT_NOTICE_KEY: &str = "vard-auto-expect-notice";
@@ -2491,9 +2492,6 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     if let Some(ae_banner) = build_auto_expect_notice_banner(&app.app_state, tokens) {
         base = base.child(ae_banner);
     }
-    if let Some(include_banner) = build_managed_include_guidance_banner(&app.app_state, tokens) {
-        base = base.child(include_banner);
-    }
 
     let workspace_body = el()
         .key("vard-workspace-body")
@@ -3094,37 +3092,6 @@ fn build_auto_expect_notice_banner(state: &AppState, tokens: &EnvironmentTokens)
                     .child(dismiss_btn),
             )
             .child(el().w_full().h(1.0).fill(border)),
-    )
-}
-
-fn build_managed_include_guidance_banner(
-    state: &AppState,
-    tokens: &EnvironmentTokens,
-) -> Option<El> {
-    if !state.vault_status.managed_export_enabled || state.vault_status.managed_include_configured {
-        return None;
-    }
-    Some(
-        col()
-            .w_full()
-            .child(
-                row()
-                    .key(VARD_CONF_INCLUDE_BANNER_KEY)
-                    .w_full()
-                    .h(26.0)
-                    .px(12.0)
-                    .fill(tokens.chrome_bg)
-                    .items_center()
-                    .child(
-                        text(
-                            "托管导出将写入 ~/.ssh/config.d/vard.conf。请在 ~/.ssh/config 中手动添加 `Include config.d/vard.conf`（Vard 永不修改 ~/.ssh/config）。",
-                        )
-                        .font(TextStyle::new(10.5, 400.0).mono())
-                        .color(tokens.fg_secondary)
-                        .truncate(),
-                    ),
-            )
-            .child(el().w_full().h(1.0).fill(tokens.border_hairline)),
     )
 }
 
