@@ -551,14 +551,14 @@ impl HostExplorerState {
                     if self.editor.editing_host_id == Some(host_id) {
                         self.editor.close();
                     }
-                    self.last_feedback = Some("Host removed from Vault".to_owned());
+                    self.last_feedback = Some("主机已从凭据库移除".to_owned());
                     self.derive_dirty = true;
                     host.emit_event(AppEvent::HostDeleted { host_id });
                     true
                 }
                 Ok(false) => {
                     self.last_feedback =
-                        Some("Read-only ~/.ssh/config entry cannot be deleted".to_owned());
+                        Some("只读的 ~/.ssh/config 条目不可删除".to_owned());
                     true
                 }
                 Err(err) => {
@@ -573,7 +573,7 @@ impl HostExplorerState {
                 match host.create_group(name, parent_id) {
                     Ok(_) => {
                         host.mark_vault_dirty();
-                        self.last_feedback = Some("Group created in Vault".to_owned());
+                        self.last_feedback = Some("分组已创建".to_owned());
                         self.derive_dirty = true;
                         true
                     }
@@ -590,7 +590,7 @@ impl HostExplorerState {
                     if self.editor.group_id == Some(group_id) {
                         self.editor.group_id = None;
                     }
-                    self.last_feedback = Some("Group removed from Vault".to_owned());
+                    self.last_feedback = Some("分组已删除".to_owned());
                     self.derive_dirty = true;
                     true
                 }
@@ -643,7 +643,7 @@ impl HostExplorerState {
     fn save_group_editor(&mut self, host: &mut dyn HostExplorerHost) -> bool {
         let name = self.group_editor.name.trim().to_owned();
         if name.is_empty() {
-            self.group_editor.validation_error = Some("Group name is required".to_owned());
+            self.group_editor.validation_error = Some("请输入分组名称".to_owned());
             return true;
         }
         let parent_id = self.group_editor.parent_id;
@@ -674,7 +674,7 @@ impl HostExplorerState {
                 }
                 self.selected_host_id = Some(host_id);
                 self.editor.close();
-                self.last_feedback = Some("Host saved to encrypted Vault".to_owned());
+                self.last_feedback = Some("主机已保存至加密凭据库".to_owned());
                 self.derive_dirty = true;
                 host.emit_event(AppEvent::HostSaved { host_id });
                 true

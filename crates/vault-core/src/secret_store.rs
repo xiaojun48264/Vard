@@ -12,11 +12,11 @@ use zeroize::Zeroizing;
 /// Errors raised by a `SecretStore` backend.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum SecretStoreError {
-    #[error("OS keyring is unavailable: {0}")]
+    #[error("系统钥匙串不可用：{0}")]
     Unavailable(String),
-    #[error("secret not found for service `{service}` account `{account}`")]
+    #[error("系统钥匙串中未找到对应密钥（{service} / {account}）")]
     NotFound { service: String, account: String },
-    #[error("secret store backend error: {0}")]
+    #[error("系统钥匙串后端错误：{0}")]
     Backend(String),
 }
 

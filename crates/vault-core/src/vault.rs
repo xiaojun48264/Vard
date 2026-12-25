@@ -22,23 +22,23 @@ pub const DEFAULT_KEYRING_ACCOUNT: &str = "default-vault-kek";
 
 #[derive(Debug, Error)]
 pub enum VaultError {
-    #[error("vault is currently locked")]
+    #[error("凭据库当前已锁定")]
     Locked,
-    #[error("invalid master password or corrupted key envelope")]
+    #[error("主密码错误或密钥信封已损坏")]
     InvalidPassword,
-    #[error("OS keyring is unavailable and Argon2id fallback is required: {0}")]
+    #[error("系统钥匙串不可用，需要使用主密码降级解锁：{0}")]
     KeyringUnavailable(String),
-    #[error("secret store error: {0}")]
+    #[error("系统钥匙串错误：{0}")]
     SecretStore(#[from] SecretStoreError),
-    #[error("cryptographic error: {0}")]
+    #[error("加解密处理失败：{0}")]
     Crypto(String),
-    #[error("vault serialization error: {0}")]
+    #[error("凭据库数据格式错误：{0}")]
     Serialization(String),
-    #[error("vault I/O error: {0}")]
+    #[error("凭据库文件读写失败：{0}")]
     Io(#[from] std::io::Error),
-    #[error("unsupported vault version: {0}")]
+    #[error("不支持的凭据库版本：{0}")]
     UnsupportedVersion(u32),
-    #[error("vault password must not be empty")]
+    #[error("主密码不能为空")]
     EmptyPassword,
 }
 

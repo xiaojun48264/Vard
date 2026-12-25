@@ -281,6 +281,11 @@ pub trait TickHost:
         false
     }
 
+    /// Returns `true` while an asynchronous Vault unlock / initialization is executing off the UI thread.
+    fn vault_unlock_in_flight(&self) -> bool {
+        false
+    }
+
     /// Dispatches an SFTP I/O `AppCommand` non-blockingly off the UI thread during `React`.
     fn handle_sftp_command(&mut self, _cmd: AppCommand) -> bool {
         false
@@ -376,6 +381,7 @@ pub struct AppState {
     pub host_transport_states: BTreeMap<HostId, TransportSessionState>,
     pub host_transport_errors: BTreeMap<HostId, String>,
     pub vault_status: VaultStatusProjection,
+    pub vault_unlock_in_flight: bool,
     pub vault_password_input: RedactedString,
     pub vault_password_edit: rune::TextEdit,
     pub metrics_bar: MetricsBarState,
@@ -451,6 +457,7 @@ impl AppState {
                 sync_right_drawer_across_tabs: false,
                 last_error: None,
             },
+            vault_unlock_in_flight: false,
             vault_password_input: RedactedString::default(),
             vault_password_edit: rune::TextEdit::default(),
             metrics_bar: MetricsBarState::new(),
@@ -723,6 +730,11 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         state.vault_status = latest_vault;
         changed = true;
     }
+    let unlock_in_flight = host.vault_unlock_in_flight();
+    if state.vault_unlock_in_flight != unlock_in_flight {
+        state.vault_unlock_in_flight = unlock_in_flight;
+        changed = true;
+    }
     if state.shell_ui.vault_security.in_flight && !host.vault_envelope_switch_in_flight() {
         state.shell_ui.vault_security.in_flight = false;
         let completed = state.shell_ui.vault_security.pending_op.take();
@@ -867,6 +879,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     true
                 } else if state.shell_ui.context_menu.is_some() && key == TerminalKey::Escape {
                     state.shell_ui.context_menu = None;
+                    state.shell_ui.context_menu_tab = None;
                     true
                 } else if state.shell_ui.settings_open || state.shell_ui.ssh_diag_open {
                     if key == TerminalKey::Escape {
@@ -1666,6 +1679,7 @@ fn append_vault_password_text(state: &mut AppState, text_input: &str) -> bool {
 }
 
 fn reset_ui_on_vault_lock(state: &mut AppState) {
+    state.vault_unlock_in_flight = false;
     state.vault_password_input.clear();
     state.vault_password_edit.replace_text("");
     state.vault_dirty_since = None;
@@ -1676,6 +1690,9 @@ fn reset_ui_on_vault_lock(state: &mut AppState) {
 /// Extracts the appropriate Vault unlock/initialization command for the current lock state,
 /// clearing both lock-screen password buffers immediately.
 pub fn take_vault_unlock_command(state: &mut AppState) -> Option<AppCommand> {
+    if state.vault_unlock_in_flight {
+        return None;
+    }
     let take_password = |state: &mut AppState| -> RedactedString {
         let raw = if !state.vault_password_edit.text.is_empty() {
             state.vault_password_edit.text.clone()
@@ -1715,6 +1732,9 @@ fn react_vault_lock_key(
     key: &TerminalKey,
     mods: TerminalModifiers,
 ) -> bool {
+    if state.vault_unlock_in_flight {
+        return true;
+    }
     if mods.ctrl || mods.alt || mods.super_key {
         return false;
     }
@@ -2291,6 +2311,7 @@ fn route_command(
             }
             let handled = host.handle_vault_command(cmd, now_secs);
             state.vault_status = host.vault_status();
+            state.vault_unlock_in_flight = host.vault_unlock_in_flight();
             if let Some(op) = pending_switch_op {
                 if host.vault_envelope_switch_in_flight() {
                     if handled {

@@ -762,11 +762,11 @@ impl SnippetsState {
 
     fn save_draft(&mut self, draft: SnippetDraft, host: &mut dyn SnippetsHost) -> bool {
         if draft.name.trim().is_empty() {
-            self.editor_error = Some("Snippet name cannot be empty".to_owned());
+            self.editor_error = Some("片段名称不能为空".to_owned());
             return true;
         }
         if draft.body.trim().is_empty() {
-            self.editor_error = Some("Snippet command body cannot be empty".to_owned());
+            self.editor_error = Some("片段命令内容不能为空".to_owned());
             return true;
         }
         match host.upsert_snippet(draft) {

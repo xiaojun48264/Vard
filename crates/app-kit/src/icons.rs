@@ -210,3 +210,24 @@ pub static SPINNER: Icon = Icon {
     view: 16.0,
     body: r#"<circle cx="8" cy="8" r="5.5" fill="none" stroke="currentColor" stroke-opacity="0.25" stroke-width="1.6"/><path d="M8 2.5a5.5 5.5 0 0 1 5.5 5.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>"#,
 };
+
+/// System appearance theme icon (monitor).
+pub static THEME_SYSTEM: Icon = Icon {
+    name: "vard-theme-system",
+    view: 16.0,
+    body: r#"<rect x="2" y="2.75" width="12" height="8.25" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="M5.5 13.5h5M8 11v2.5" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
+};
+
+/// Dark appearance theme icon (crescent moon).
+pub static THEME_DARK: Icon = Icon {
+    name: "vard-theme-dark",
+    view: 16.0,
+    body: r#"<path d="M12.7 9.6A5 5 0 0 1 6.4 3.3a5.1 5.1 0 1 0 6.3 6.3Z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Light appearance theme icon (sun).
+pub static THEME_LIGHT: Icon = Icon {
+    name: "vard-theme-light",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="2.8" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="M8 2v1.4M8 12.6V14M2 8h1.4M12.6 8H14M3.76 3.76l1 1M11.24 11.24l1 1M12.24 3.76l-1 1M4.76 11.24l-1 1" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
+};

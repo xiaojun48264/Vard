@@ -135,10 +135,10 @@ impl TunnelSpec {
     /// Validates required endpoints for `-L`, `-R`, and `-D`.
     pub fn validate(&self) -> Result<(), String> {
         if self.name.trim().is_empty() {
-            return Err("Tunnel name cannot be empty".to_owned());
+            return Err("隧道名称不能为空".to_owned());
         }
         if self.bind_addr.trim().is_empty() {
-            return Err("Bind address cannot be empty".to_owned());
+            return Err("监听地址不能为空".to_owned());
         }
         if self.kind.requires_target() {
             let host = self
@@ -147,15 +147,12 @@ impl TunnelSpec {
                 .map(str::trim)
                 .unwrap_or_default();
             if host.is_empty() {
-                return Err(format!(
-                    "Target host is required for {} tunnel",
-                    self.kind.flag()
-                ));
+                return Err(format!("{} 隧道必须填写目标主机", self.kind.flag()));
             }
             let port = self.target_port.unwrap_or(0);
             if port == 0 {
                 return Err(format!(
-                    "Target port (1-65535) is required for {} tunnel",
+                    "{} 隧道必须填写 1-65535 之间的目标端口",
                     self.kind.flag()
                 ));
             }

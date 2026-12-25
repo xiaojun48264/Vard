@@ -17,7 +17,7 @@ use rune::{
     spacer, text,
 };
 use rune_kit::diff::{DiffMode, DiffView};
-use rune_kit::{Button, ButtonVariant, Cell, Dialog, Table, TableColumn, TextInput};
+use rune_kit::{Button, ButtonVariant, Cell, Dialog, Switch, Table, TableColumn, TextInput};
 
 use crate::{SftpBrowserState, SftpEditSessionUi, SftpNamePromptKind};
 
@@ -208,38 +208,37 @@ pub fn build_sftp_panel_with_context<S: 'static>(
     }
 
     let on_cmd_follow = Rc::clone(&on_command);
-    let follow_btn = el()
+    let follow_switch = Switch::new(follow_cwd)
         .key(SFTP_FOLLOW_CWD_BTN_KEY)
-        .role("button")
         .label(if follow_cwd {
-            "Follow CWD: ON"
+            "关闭终端目录跟随 (OSC 7)"
         } else {
-            "Follow CWD: OFF"
+            "开启终端目录跟随 (OSC 7)"
         })
-        .h(26.0)
-        .px(8.0)
-        .radius(6.0)
-        .items_center()
-        .justify_center()
-        .fill(if follow_cwd {
-            tokens.active_bg
-        } else {
-            Color::TRANSPARENT
-        })
-        .border(1.0, tokens.border_hairline)
-        .hover_fill(tokens.hover_bg)
-        .on_press(move |s: &mut S, tx: &mut Tx| {
+        .hide_label()
+        .track_on_color(tokens.ok_fg)
+        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
             on_cmd_follow(s, AppCommand::SftpSetFollowCwd(!follow_cwd), tx);
         })
+        .build(&tokens.kit);
+    let follow_btn = row()
+        .h(26.0)
+        .px(7.0)
+        .gap(5.0)
+        .radius(6.0)
+        .items_center()
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
         .child(
-            text(if follow_cwd { "OSC 7 开" } else { "OSC 7 关" })
+            text("OSC 7")
                 .font(TextStyle::new(10.0, 500.0).mono())
                 .color(if follow_cwd {
                     tokens.terminal_fg
                 } else {
                     tokens.fg_muted
                 }),
-        );
+        )
+        .child(follow_switch);
 
     let path_header = row()
         .w_full()

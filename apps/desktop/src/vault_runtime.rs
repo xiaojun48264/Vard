@@ -332,21 +332,21 @@ impl PersistWorker {
 
     fn try_submit(&self, job: PersistJob) -> Result<(), String> {
         let Some(tx) = self.tx_jobs.as_ref() else {
-            return Err("persist worker stopped".to_owned());
+            return Err("后台持久化线程已停止".to_owned());
         };
         tx.try_send(job).map_err(|err| match err {
-            TrySendError::Full(_) => "persist queue full".to_owned(),
-            TrySendError::Disconnected(_) => "persist worker stopped".to_owned(),
+            TrySendError::Full(_) => "持久化任务队列已满，请稍后重试".to_owned(),
+            TrySendError::Disconnected(_) => "后台持久化线程已停止".to_owned(),
         })
     }
 
     fn try_submit_returning(&self, job: PersistJob) -> Result<(), Box<(PersistJob, String)>> {
         let Some(tx) = self.tx_jobs.as_ref() else {
-            return Err(Box::new((job, "persist worker stopped".to_owned())));
+            return Err(Box::new((job, "后台持久化线程已停止".to_owned())));
         };
         tx.try_send(job).map_err(|err| match err {
-            TrySendError::Full(j) => Box::new((j, "persist queue full".to_owned())),
-            TrySendError::Disconnected(j) => Box::new((j, "persist worker stopped".to_owned())),
+            TrySendError::Full(j) => Box::new((j, "持久化任务队列已满，请稍后重试".to_owned())),
+            TrySendError::Disconnected(j) => Box::new((j, "后台持久化线程已停止".to_owned())),
         })
     }
 }
@@ -529,6 +529,11 @@ impl VaultRuntime {
         self.envelope_switch_in_flight
     }
 
+    /// Returns `true` while an off-thread Vault unlock / Argon2id initialization is running.
+    pub fn is_unlock_in_flight(&self) -> bool {
+        self.unlock_in_flight
+    }
+
     fn current_data(&self) -> Option<&VaultData> {
         if self.ephemeral {
             Some(&self.ephemeral_data)
@@ -543,7 +548,7 @@ impl VaultRuntime {
         } else {
             self.session
                 .as_mut()
-                .ok_or_else(|| "vault is not initialized".to_owned())?
+                .ok_or_else(|| "凭据库尚未初始化".to_owned())?
                 .data_mut()
                 .map_err(|err| err.to_string())
         }
@@ -624,7 +629,7 @@ impl VaultRuntime {
     pub fn upsert_host(&mut self, draft: HostDraft) -> Result<HostId, String> {
         let alias = draft.alias.trim().to_owned();
         if alias.is_empty() {
-            return Err("Host alias cannot be empty".to_owned());
+            return Err("主机别名不能为空".to_owned());
         }
         let data = self.current_data_mut()?;
 
@@ -642,7 +647,7 @@ impl VaultRuntime {
                 .enumerate()
                 .any(|(other_idx, h)| other_idx != idx && h.alias == alias)
             {
-                return Err(format!("Host alias `{alias}` already exists in Vault"));
+                return Err(format!("主机别名「{alias}」已存在于凭据库中"));
             }
             let auto_tmux_session = draft
                 .auto_tmux_session
@@ -751,7 +756,7 @@ impl VaultRuntime {
     ) -> Result<GroupId, String> {
         let trimmed = name.trim().to_owned();
         if trimmed.is_empty() {
-            return Err("Group name cannot be empty".to_owned());
+            return Err("分组名称不能为空".to_owned());
         }
         let data = self.current_data_mut()?;
         let next_id = data
@@ -860,10 +865,10 @@ impl VaultRuntime {
     pub fn upsert_snippet(&mut self, draft: SnippetDraft) -> Result<SnippetId, String> {
         let name = draft.name.trim().to_owned();
         if name.is_empty() {
-            return Err("Snippet name cannot be empty".to_owned());
+            return Err("片段名称不能为空".to_owned());
         }
         if draft.body.trim().is_empty() {
-            return Err("Snippet command body cannot be empty".to_owned());
+            return Err("片段命令内容不能为空".to_owned());
         }
         let data = self.current_data_mut()?;
 
@@ -1366,8 +1371,19 @@ impl VaultRuntime {
                 if self.unlock_in_flight {
                     return false;
                 }
+                if self.lock_state
+                    == (VaultLockState::Locked {
+                        mode: VaultUnlockMode::Argon2id,
+                    })
+                    && password.is_empty()
+                {
+                    let reason = VaultError::EmptyPassword.to_string();
+                    self.last_error = Some(reason.clone());
+                    out_events.push(AppEvent::VaultUnlockFailed { reason });
+                    return true;
+                }
                 let Some(session) = self.session.take() else {
-                    let reason = "no initialized vault available to unlock".to_owned();
+                    let reason = "没有可解锁的已初始化凭据库".to_owned();
                     self.last_error = Some(reason.clone());
                     out_events.push(AppEvent::VaultUnlockFailed { reason });
                     return true;
@@ -1405,7 +1421,7 @@ impl VaultRuntime {
                     return true;
                 }
                 let Some(session) = self.session.take() else {
-                    let reason = "no initialized vault available to unlock".to_owned();
+                    let reason = "没有可解锁的已初始化凭据库".to_owned();
                     self.last_error = Some(reason.clone());
                     out_events.push(AppEvent::VaultUnlockFailed { reason });
                     return true;
@@ -1430,6 +1446,12 @@ impl VaultRuntime {
             AppCommand::InitializeVaultArgon2 { password } => {
                 if self.unlock_in_flight {
                     return false;
+                }
+                if password.is_empty() {
+                    let reason = VaultError::EmptyPassword.to_string();
+                    self.last_error = Some(reason.clone());
+                    out_events.push(AppEvent::VaultUnlockFailed { reason });
+                    return true;
                 }
                 self.unlock_in_flight = true;
                 self.last_error = None;
@@ -1610,7 +1632,7 @@ impl VaultRuntime {
             }
             AppCommand::ExportEncryptedBackup { path, password } => {
                 let Some(data) = self.current_data().cloned() else {
-                    let reason = "vault must be unlocked to export an encrypted backup".to_owned();
+                    let reason = "请先解锁凭据库再导出加密备份".to_owned();
                     self.last_error = Some(reason.clone());
                     out_events.push(AppEvent::VaultBackupFailed { reason });
                     return true;
@@ -1629,7 +1651,7 @@ impl VaultRuntime {
             }
             AppCommand::ImportEncryptedBackup { path, password } => {
                 if !self.lock_state.is_unlocked() {
-                    let reason = "vault must be unlocked to import an encrypted backup".to_owned();
+                    let reason = "请先解锁凭据库再导入加密备份".to_owned();
                     self.last_error = Some(reason.clone());
                     out_events.push(AppEvent::VaultBackupFailed { reason });
                     return true;

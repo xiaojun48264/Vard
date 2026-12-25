@@ -6,7 +6,7 @@ use std::rc::Rc;
 use app_kernel::{Environment, TunnelCardProjection, TunnelId, TunnelKind, TunnelStatus};
 use app_kit::EnvironmentTokens;
 use rune::{Color, El, Key, KeyEvent, ScrollSpec, TextStyle, Tx, col, el, row, spacer, text};
-use rune_kit::TextInput;
+use rune_kit::{Switch, TextInput};
 
 use crate::{PortForwardAction, PortForwardState, TunnelFormField, format_bytes_compact};
 
@@ -231,33 +231,16 @@ fn build_tunnel_card<S: 'static>(
                 .single_line(),
         );
 
-    // Real pill toggle switch matching `ref_04b_drawer_tunnels_dark.png`.
     let on_toggle = Rc::clone(&on_action);
-    let knob = el()
-        .size(12.0, 12.0)
-        .radius(6.0)
-        .fill(Color::srgb(0xFFFFFF));
-    let mut toggle_switch = row()
+    let toggle_switch = Switch::new(is_on)
         .key(tunnel_toggle_btn_key(tid))
-        .role("button")
-        .label(if is_on { "Stop Tunnel" } else { "Start Tunnel" })
-        .size(32.0, 16.0)
-        .px(2.0)
-        .items_center()
-        .radius(8.0)
-        .fill(if is_on {
-            tokens.ok_fg
-        } else {
-            tokens.active_bg
-        })
-        .on_press(move |s: &mut S, tx: &mut Tx| {
+        .label(if is_on { "停止隧道" } else { "启动隧道" })
+        .hide_label()
+        .track_on_color(tokens.ok_fg)
+        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
             on_toggle(s, PortForwardAction::ToggleTunnel(tid), tx);
-        });
-    if is_on {
-        toggle_switch = toggle_switch.child(spacer()).child(knob);
-    } else {
-        toggle_switch = toggle_switch.child(knob).child(spacer());
-    }
+        })
+        .build(&tokens.kit);
 
     let on_edit = Rc::clone(&on_action);
     let edit_btn = el()

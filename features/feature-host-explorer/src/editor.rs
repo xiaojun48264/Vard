@@ -290,12 +290,12 @@ impl HostEditorState {
     pub fn to_draft(&self) -> Result<HostDraft, String> {
         let alias = self.alias.trim().to_owned();
         if alias.is_empty() {
-            return Err("Host alias is required".to_owned());
+            return Err("请输入主机别名".to_owned());
         }
 
         let hostname = self.hostname.trim().to_owned();
         if hostname.is_empty() && self.editing_source != Some(HostSource::SshConfigReadOnly) {
-            return Err("Hostname or IP is required".to_owned());
+            return Err("请输入主机地址或 IP".to_owned());
         }
 
         let port = if self.port.trim().is_empty() {
@@ -305,9 +305,9 @@ impl HostEditorState {
                 .port
                 .trim()
                 .parse::<u16>()
-                .map_err(|_| "Port must be a valid number between 1 and 65535".to_owned())?;
+                .map_err(|_| "端口必须是 1 到 65535 之间的有效数字".to_owned())?;
             if parsed == 0 {
-                return Err("Port must be greater than 0".to_owned());
+                return Err("端口号必须大于 0".to_owned());
             }
             Some(parsed)
         };

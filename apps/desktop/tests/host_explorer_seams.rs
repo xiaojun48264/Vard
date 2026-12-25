@@ -605,7 +605,10 @@ fn inline_proxyjump_hops_use_deterministic_endpoint_host_ids_and_upsert_rejects_
             auto_tmux_session: None,
         })
         .expect_err("renaming to an existing Vault alias must be rejected");
-    assert!(dup_err.contains("already exists"));
+    assert!(
+        dup_err.contains("已存在"),
+        "expected Chinese duplicate alias error, got: {dup_err}"
+    );
 }
 
 #[test]

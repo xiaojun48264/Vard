@@ -20,7 +20,7 @@ use app_kernel::{
 };
 use app_kit::{EnvironmentTokens, icons};
 use rune::{Align, Color, El, TextStyle, TxHandler, col, el, icon, row, spacer, text};
-use rune_kit::{BarChart, Cell, LineChart, SortDir, Table, TableColumn, TableState};
+use rune_kit::{BarChart, Cell, LineChart, SortDir, Switch, Table, TableColumn, TableState};
 
 /// Maximum number of rolling telemetry points retained for the CPU/Memory `LineChart`.
 pub const MAX_HISTORY_POINTS: usize = 60;
@@ -572,28 +572,14 @@ fn build_header_row(
     } else {
         "开启指标采集"
     };
-    let toggle_text = if state.is_enabled() {
-        "关闭采集"
-    } else {
-        "开启采集"
-    };
 
-    let toggle_btn = el()
+    let toggle_btn = Switch::new(state.is_enabled())
         .key(METRICS_TOGGLE_BTN_KEY)
-        .role("button")
         .label(toggle_label)
-        .px(8.0)
-        .py(3.0)
-        .radius(4.0)
-        .fill(tokens.hover_bg)
-        .border(1.0, tokens.border_hairline)
-        .on_press(on_toggle)
-        .child(
-            text(toggle_text)
-                .font(TextStyle::new(10.5, 500.0))
-                .color(tokens.fg_secondary)
-                .single_line(),
-        );
+        .hide_label()
+        .track_on_color(tokens.ok_fg)
+        .build(&tokens.kit)
+        .on_press(on_toggle);
 
     let mut header = row()
         .key(METRICS_HEADER_KEY)

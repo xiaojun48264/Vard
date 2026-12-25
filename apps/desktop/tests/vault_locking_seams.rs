@@ -18,9 +18,11 @@ use vard_desktop::{
     AppState, DesktopApp, DesktopHost, SETTINGS_TRIGGER_BUTTON_KEY, VAULT_LOCK_BUTTON_KEY,
     VAULT_LOCK_ERROR_KEY, VAULT_LOCK_SCREEN_KEY, VAULT_LOCK_SETTINGS_HINT_KEY,
     VAULT_PASSWORD_BOX_KEY, VAULT_POPOVER_MODE_BADGE_KEY, VAULT_TRIGGER_BUTTON_KEY,
-    VAULT_UNLOCK_SUBMIT_BTN_KEY, on_key, view,
+    VAULT_UNLOCK_SPINNER_KEY, VAULT_UNLOCK_SUBMIT_BTN_KEY, on_key, view,
 };
-use vault_core::{Argon2Params, InMemorySecretStore, VaultSession};
+use vault_core::{
+    Argon2Params, InMemorySecretStore, SecretStore, SecretStoreError, VaultSession, Zeroizing,
+};
 
 fn make_vault_config(
     dir: &TempDir,
@@ -932,5 +934,203 @@ fn idle_auto_lock_closes_open_popovers_and_context_menu_so_they_do_not_reappear_
     assert!(
         rt.state.app_state.shell_ui.context_menu.is_none(),
         "context menu must NOT reappear after unlocking from idle auto-lock"
+    );
+}
+
+type UnlockGate = std::sync::Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>;
+
+struct BlockingGetSecretStore {
+    inner: InMemorySecretStore,
+    gate: std::sync::Mutex<Option<UnlockGate>>,
+    entered: UnlockGate,
+}
+
+impl BlockingGetSecretStore {
+    fn new() -> Self {
+        Self {
+            inner: InMemorySecretStore::new(),
+            gate: std::sync::Mutex::new(None),
+            entered: std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
+        }
+    }
+
+    fn arm_gate(&self) -> UnlockGate {
+        let g = std::sync::Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        *self.entered.0.lock().unwrap() = false;
+        *self.gate.lock().unwrap() = Some(std::sync::Arc::clone(&g));
+        g
+    }
+
+    fn wait_until_entered(&self) {
+        let (lock, cv) = &*self.entered;
+        let mut guard = lock.lock().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !*guard {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                panic!("timed out waiting for off-thread Keyring unlock to start");
+            }
+            let (next, _) = cv.wait_timeout(guard, rem).unwrap();
+            guard = next;
+        }
+    }
+}
+
+impl SecretStore for BlockingGetSecretStore {
+    fn get_secret(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<Zeroizing<Vec<u8>>, SecretStoreError> {
+        let gate_opt = self.gate.lock().unwrap().take();
+        if let Some(gate) = gate_opt {
+            {
+                let (lock, cv) = &*self.entered;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            let (lock, cv) = &*gate;
+            let mut released = lock.lock().unwrap();
+            while !*released {
+                released = cv.wait(released).unwrap();
+            }
+        }
+        self.inner.get_secret(service, account)
+    }
+
+    fn set_secret(
+        &self,
+        service: &str,
+        account: &str,
+        secret: &[u8],
+    ) -> Result<(), SecretStoreError> {
+        self.inner.set_secret(service, account, secret)
+    }
+
+    fn delete_secret(&self, service: &str, account: &str) -> Result<(), SecretStoreError> {
+        self.inner.delete_secret(service, account)
+    }
+}
+
+#[test]
+fn vault_unlock_shows_spinner_loading_state_while_in_flight_and_chinese_validation_errors() {
+    // Part 1: Deterministic in-flight loading state (Spinner + loading label + disabled button).
+    let dir = TempDir::new().expect("tempdir");
+    let home_dir = dir.path().join("home");
+    std::fs::create_dir_all(home_dir.join(".ssh")).expect("create .ssh");
+    let store = Arc::new(BlockingGetSecretStore::new());
+    let config = VaultBootstrapConfig {
+        vault_path: dir.path().join("vault.vard"),
+        home_dir: home_dir.clone(),
+        secret_store: store.clone(),
+        argon2_params: Argon2Params::fast_for_tests(),
+    };
+
+    let mut rt = Runtime::new(
+        DesktopApp::new_with_vault(config),
+        view,
+        (1280.0, 720.0),
+        Env::new(true, 1.0),
+    );
+    rt.on_key = Some(on_key);
+    let mut t = 0.0;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+
+    // Lock the Keyring vault.
+    rt.update(|app, _| {
+        app.app_state.push_input(TickInput::Command(AppCommand::LockVault));
+        app.step_tick_for_test(t);
+    });
+    t += 0.05;
+    rt.frame(t);
+
+    // Arm gate so the off-thread unlock pauses while in-flight.
+    let gate = store.arm_gate();
+    click_key(&mut rt, VAULT_UNLOCK_SUBMIT_BTN_KEY, &mut t);
+    store.wait_until_entered();
+
+    assert!(
+        rt.state.app_state.vault_unlock_in_flight,
+        "vault_unlock_in_flight must be true while background unlock is executing"
+    );
+    assert!(
+        rt.presented(VAULT_UNLOCK_SPINNER_KEY).is_some(),
+        "unlock button must mount GPU Spinner while unlock is in-flight"
+    );
+    let dump = format!("{:?}", rt.elements());
+    assert!(
+        dump.contains("正在通过系统钥匙串解锁..."),
+        "unlock button must show Chinese loading text while in-flight; tree:\n{dump}"
+    );
+
+    // Release gate -> unlock completes, Spinner disappears, workspace restores.
+    {
+        let (lock, cv) = &*gate;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    assert!(wait_until_runtime(&mut rt, &mut t, |app| {
+        app.app_state.vault_status.lock_state.is_unlocked()
+            && !app.app_state.vault_unlock_in_flight
+    }));
+    assert!(
+        rt.presented(VAULT_UNLOCK_SPINNER_KEY).is_none(),
+        "Spinner must disappear after unlock completes"
+    );
+
+    // Part 2: Argon2id validation errors are localized in Chinese (empty & wrong password).
+    let dir2 = TempDir::new().expect("tempdir2");
+    let store2 = Arc::new(InMemorySecretStore::new());
+    let cfg2 = make_vault_config(&dir2, store2.clone());
+    let _ = VaultSession::init_argon2id(
+        &cfg2.vault_path,
+        store2,
+        "correct-secret-123",
+        Argon2Params::fast_for_tests(),
+        0.0,
+    )
+    .expect("init argon2");
+
+    let mut rt2 = Runtime::new(
+        DesktopApp::new_with_vault(cfg2),
+        view,
+        (1280.0, 720.0),
+        Env::new(true, 1.0),
+    );
+    rt2.on_key = Some(on_key);
+    let mut t2 = 0.0;
+    rt2.state.step_tick_for_test(t2);
+    rt2.frame(t2);
+
+    // Empty password -> immediate Chinese validation error.
+    click_key(&mut rt2, VAULT_UNLOCK_SUBMIT_BTN_KEY, &mut t2);
+    let empty_dump = format!("{:?}", rt2.elements());
+    assert!(
+        empty_dump.contains("主密码不能为空"),
+        "empty password error must be in Chinese; got:\n{empty_dump}"
+    );
+
+    // Wrong password -> Chinese error from VaultError::InvalidPassword.
+    rt2.update(|app, _| {
+        app.app_state.vault_password_edit.replace_text("wrong-pw");
+        app.app_state.vault_password_input = RedactedString::new("wrong-pw");
+    });
+    t2 += 0.05;
+    rt2.frame(t2);
+    click_key(&mut rt2, VAULT_UNLOCK_SUBMIT_BTN_KEY, &mut t2);
+    assert!(wait_until_runtime(&mut rt2, &mut t2, |app| {
+        !app.app_state.vault_unlock_in_flight
+            && app
+                .app_state
+                .vault_status
+                .last_error
+                .as_deref()
+                .is_some_and(|e| e.contains("主密码错误"))
+    }));
+    let err_dump = format!("{:?}", rt2.elements());
+    assert!(
+        err_dump.contains("主密码错误"),
+        "wrong password error must be in Chinese; got:\n{err_dump}"
     );
 }

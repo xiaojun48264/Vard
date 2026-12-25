@@ -22,7 +22,7 @@ use rune::{
 };
 use rune_kit::headless::ComboboxFilter;
 use rune_kit::shell::Sidebar;
-use rune_kit::{Combobox, ComboboxOption, PopupItem, PopupList, TextInput};
+use rune_kit::{Combobox, ComboboxOption, PopupItem, PopupList, Switch, TextInput};
 
 use crate::tree::build_group_paths;
 use crate::{
@@ -1458,13 +1458,20 @@ pub fn build_host_editor_overlay<S: 'static>(
         .child(group_combobox_el);
 
     let d_export = Rc::clone(&dispatch);
-    let export_card = row()
+    let export_switch = Switch::new(editor.export_to_ssh_config)
         .key(HOST_EDITOR_EXPORT_TOGGLE_KEY)
-        .role("button")
-        .label("Toggle Export to vard.conf")
+        .label("导出 vard.conf")
+        .hide_label()
+        .track_on_color(tokens.ok_fg)
+        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+            d_export(s, HostExplorerAction::ToggleEditorExportToSshConfig, tx);
+        })
+        .build(&tokens.kit);
+    let export_card = row()
         .w_full()
         .px(10.0)
         .py(8.0)
+        .gap(10.0)
         .radius(7.0)
         .fill(tokens.surface_bg)
         .border(
@@ -1476,9 +1483,6 @@ pub fn build_host_editor_overlay<S: 'static>(
             },
         )
         .items_center()
-        .on_press(move |s: &mut S, tx: &mut Tx| {
-            d_export(s, HostExplorerAction::ToggleEditorExportToSshConfig, tx);
-        })
         .child(
             col()
                 .grow(1.0)
@@ -1494,29 +1498,7 @@ pub fn build_host_editor_overlay<S: 'static>(
                         .color(tokens.fg_muted),
                 ),
         )
-        .child(
-            el().px(7.0)
-                .py(2.5)
-                .radius(4.0)
-                .fill(if editor.export_to_ssh_config {
-                    tokens.ok_bg
-                } else {
-                    tokens.chrome_bg
-                })
-                .child(
-                    text(if editor.export_to_ssh_config {
-                        "已开启"
-                    } else {
-                        "已关闭"
-                    })
-                    .font(TextStyle::new(10.0, 600.0))
-                    .color(if editor.export_to_ssh_config {
-                        tokens.ok_fg
-                    } else {
-                        tokens.fg_muted
-                    }),
-                ),
-        );
+        .child(export_switch);
 
     let d_close_x = Rc::clone(&dispatch);
     let close_x = el()

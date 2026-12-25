@@ -49,13 +49,13 @@ use feature_snippets::SnippetsAction;
 use feature_terminal_surface::{HoverCardHandlers, HoverLinkAction, PaneHeaderActions};
 use rune::{
     App, AppSpec, Color, ColorScheme, Cx, El, Icon, Ime, Key, KeyEvent, Mods, PasteHandler, Phase,
-    PointerButton, ScrollSpec, TextStyle, Titlebar, Transition, Tx, TxHandler, Vec2, Waker, col,
-    el, icon, row, spacer, text,
+    PointerButton, PointerPress, ScrollSpec, TextStyle, Titlebar, Transition, Tx, TxHandler, Vec2,
+    Waker, col, el, icon, row, spacer, text,
 };
 use rune_kit::shell::{
     SplitView, TabItem, TabOrientation, TabReorder, TabStrip, TabTearOut, TearOutSpec,
 };
-use rune_kit::{SplitAxis as KitSplitAxis, SplitPane, TextInput};
+use rune_kit::{Spinner, SplitAxis as KitSplitAxis, SplitPane, TextInput};
 use ssh_core::TransportSessionState;
 use vt_core::{MouseButton, TerminalKey, TerminalModifiers};
 
@@ -85,6 +85,7 @@ pub const VAULT_LOCK_BUTTON_KEY: &str = "vard-vault-lock-btn";
 pub const VAULT_LOCK_SCREEN_KEY: &str = "vault-lock-screen";
 pub const VAULT_PASSWORD_BOX_KEY: &str = "vault-password-box";
 pub const VAULT_UNLOCK_SUBMIT_BTN_KEY: &str = "vault-unlock-submit-btn";
+pub const VAULT_UNLOCK_SPINNER_KEY: &str = "vault-unlock-spinner";
 pub const VAULT_LOCK_ERROR_KEY: &str = "vault-lock-error";
 pub const VAULT_LOCK_SETTINGS_HINT_KEY: &str = "vault-lock-settings-hint";
 pub const VAULT_POPOVER_MODE_BADGE_KEY: &str = "vault-popover-mode-badge";
@@ -389,12 +390,47 @@ impl DesktopApp {
 
     fn execute_context_menu_action(&mut self, action: ContextMenuAction, tx: &mut Tx) {
         self.app_state.shell_ui.context_menu = None;
+        self.app_state.shell_ui.context_menu_tab = None;
         match action {
-            ContextMenuAction::DuplicateTabMux(_) => {
-                self.dispatch_input(
-                    TickInput::Command(AppCommand::CreateTab { title: None }),
-                    tx,
-                );
+            ContextMenuAction::DuplicateTabMux(tab_id) => {
+                let target_host_id = self
+                    .app_state
+                    .workspace_layout
+                    .tab(tab_id)
+                    .and_then(|t| self.host.summary_for_pane(t.focused_pane_id))
+                    .map(|s| s.host_id);
+                if !self.host.allows_loopback_tabs()
+                    && let Some(host_id) = target_host_id
+                {
+                    self.app_state.shell_ui.launch_mode = false;
+                    self.app_state.shell_ui.zoomed_pane = None;
+                    self.dispatch_input(
+                        TickInput::Command(AppCommand::OpenHostPane {
+                            host_id,
+                            target: OpenHostTarget::NewTab,
+                        }),
+                        tx,
+                    );
+                } else {
+                    self.dispatch_input(
+                        TickInput::Command(AppCommand::CreateTab { title: None }),
+                        tx,
+                    );
+                }
+            }
+            ContextMenuAction::ReconnectTabHost(tab_id) => {
+                if let Some(host_id) = self
+                    .app_state
+                    .workspace_layout
+                    .tab(tab_id)
+                    .and_then(|t| self.host.summary_for_pane(t.focused_pane_id))
+                    .map(|s| s.host_id)
+                {
+                    self.dispatch_input(
+                        TickInput::Command(AppCommand::ReconnectHost { host_id }),
+                        tx,
+                    );
+                }
             }
             ContextMenuAction::TearOffTab(tab_id) => {
                 self.dispatch_input(
@@ -412,6 +448,28 @@ impl DesktopApp {
                     .tabs
                     .iter()
                     .filter(|t| t.id != keep_id)
+                    .map(|t| t.id)
+                    .collect();
+                for tid in to_close {
+                    self.dispatch_input(TickInput::Command(AppCommand::CloseTab(tid)), tx);
+                }
+            }
+            ContextMenuAction::CloseTabsToRight(anchor_id) => {
+                let tabs = &self.app_state.workspace_layout.tabs;
+                if let Some(idx) = tabs.iter().position(|t| t.id == anchor_id) {
+                    let to_close: Vec<TabId> =
+                        tabs.iter().skip(idx + 1).map(|t| t.id).collect();
+                    for tid in to_close {
+                        self.dispatch_input(TickInput::Command(AppCommand::CloseTab(tid)), tx);
+                    }
+                }
+            }
+            ContextMenuAction::CloseAllTabs => {
+                let to_close: Vec<TabId> = self
+                    .app_state
+                    .workspace_layout
+                    .tabs
+                    .iter()
                     .map(|t| t.id)
                     .collect();
                 for tid in to_close {
@@ -754,10 +812,15 @@ fn build_workspace_tab_bar(
     let can_close = layout.tabs.len() > 1 || !app.host.allows_loopback_tabs();
     let active_id = tab_item_id(layout.active_tab_id);
 
+    let tab_count = layout.tabs.len();
+    let allows_loopback = app.host.allows_loopback_tabs();
+    let ctx_menu_tab = app.app_state.shell_ui.context_menu_tab;
     let tab_items: Vec<TabItem<'_, DesktopApp>> = layout
         .tabs
         .iter()
-        .map(|tab| {
+        .enumerate()
+        .map(|(tab_idx, tab)| {
+            let tab_id = tab.id;
             let pane_count = tab.pane_ids().len();
             let env = tab_environment_for(app, tab);
             let dot_color = EnvironmentTokens::badge_for(env, tokens.dark).dot;
@@ -767,9 +830,79 @@ fn build_workspace_tab_bar(
             } else {
                 tab.title.clone()
             };
-            TabItem::new(tab_item_id(tab.id), label)
+            let has_host = app.host.summary_for_pane(tab.focused_pane_id).is_some();
+            let has_right_tabs = tab_idx + 1 < tab_count;
+            let has_other_tabs = tab_count > 1;
+            let can_close_all = !allows_loopback || tab_count > 1;
+            TabItem::new(tab_item_id(tab_id), label)
                 .avatar(dot)
                 .closable(can_close)
+                .marked(ctx_menu_tab == Some(tab_id))
+                .decorate(move |tab_el, _density| {
+                    tab_el.on_secondary_press(
+                        move |app: &mut DesktopApp, p: PointerPress, tx: &mut Tx| {
+                            app.app_state.shell_ui.close_all_popovers();
+                            app.app_state.shell_ui.context_menu_tab = Some(tab_id);
+                            app.app_state.shell_ui.context_menu = Some(ContextMenuState {
+                                x: p.x,
+                                y: p.y,
+                                items: vec![
+                                    ContextMenuEntry::Action {
+                                        label: "复制标签（复用会话）".to_owned(),
+                                        kbd: None,
+                                        danger: false,
+                                        disabled: !has_host && !allows_loopback,
+                                        action: ContextMenuAction::DuplicateTabMux(tab_id),
+                                    },
+                                    ContextMenuEntry::Action {
+                                        label: "重新连接".to_owned(),
+                                        kbd: None,
+                                        danger: false,
+                                        disabled: !has_host,
+                                        action: ContextMenuAction::ReconnectTabHost(tab_id),
+                                    },
+                                    ContextMenuEntry::Action {
+                                        label: "拆分为独立窗口".to_owned(),
+                                        kbd: None,
+                                        danger: false,
+                                        disabled: !has_other_tabs,
+                                        action: ContextMenuAction::TearOffTab(tab_id),
+                                    },
+                                    ContextMenuEntry::Divider,
+                                    ContextMenuEntry::Action {
+                                        label: "关闭当前标签".to_owned(),
+                                        kbd: None,
+                                        danger: false,
+                                        disabled: !can_close,
+                                        action: ContextMenuAction::CloseTab(tab_id),
+                                    },
+                                    ContextMenuEntry::Action {
+                                        label: "关闭其他标签".to_owned(),
+                                        kbd: None,
+                                        danger: false,
+                                        disabled: !has_other_tabs,
+                                        action: ContextMenuAction::CloseOtherTabs(tab_id),
+                                    },
+                                    ContextMenuEntry::Action {
+                                        label: "关闭右侧标签".to_owned(),
+                                        kbd: None,
+                                        danger: false,
+                                        disabled: !has_right_tabs,
+                                        action: ContextMenuAction::CloseTabsToRight(tab_id),
+                                    },
+                                    ContextMenuEntry::Action {
+                                        label: "关闭所有标签".to_owned(),
+                                        kbd: None,
+                                        danger: true,
+                                        disabled: !can_close_all,
+                                        action: ContextMenuAction::CloseAllTabs,
+                                    },
+                                ],
+                            });
+                            tx.instant();
+                        },
+                    )
+                })
         })
         .collect();
 
@@ -2659,6 +2792,7 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             },
             |app: &mut DesktopApp, _tx: &mut Tx| {
                 app.app_state.shell_ui.context_menu = None;
+                app.app_state.shell_ui.context_menu_tab = None;
             },
             &mut overlays,
         );
@@ -3053,7 +3187,11 @@ fn disable_settings_master_password(app: &mut DesktopApp, tx: &mut Tx) {
 }
 
 fn submit_vault_unlock(app: &mut DesktopApp, tx: &mut Tx) {
+    if app.app_state.vault_unlock_in_flight {
+        return;
+    }
     if let Some(cmd) = tick::take_vault_unlock_command(&mut app.app_state) {
+        tx.instant();
         app.dispatch_input(TickInput::Command(cmd), tx);
     }
 }
@@ -3196,16 +3334,54 @@ fn build_vault_lock_screen(
         );
     }
 
-    card_content = card_content.child(
-        el().key(VAULT_UNLOCK_SUBMIT_BTN_KEY)
-            .role("button")
-            .label(submit_a11y_label)
-            .w_full()
-            .h(34.0)
-            .radius(7.0)
-            .items_center()
-            .justify_center()
-            .fill(tokens.btn_primary_bg)
+    let unlocking = app.app_state.vault_unlock_in_flight;
+    let loading_text = if is_keyring_mode {
+        "正在通过系统钥匙串解锁..."
+    } else if is_fallback {
+        "正在初始化凭据库..."
+    } else {
+        "正在验证主密码..."
+    };
+
+    let mut unlock_btn = el()
+        .key(VAULT_UNLOCK_SUBMIT_BTN_KEY)
+        .role("button")
+        .label(if unlocking {
+            loading_text
+        } else {
+            submit_a11y_label
+        })
+        .disabled(unlocking)
+        .w_full()
+        .h(34.0)
+        .radius(7.0)
+        .items_center()
+        .justify_center()
+        .fill(tokens.btn_primary_bg)
+        .opacity(if unlocking { 0.78 } else { 1.0 });
+
+    if unlocking {
+        unlock_btn = unlock_btn.child(
+            row()
+                .gap(8.0)
+                .items_center()
+                .justify_center()
+                .child(
+                    el().key(VAULT_UNLOCK_SPINNER_KEY).child(
+                        Spinner::new()
+                            .size(13.0)
+                            .color(tokens.btn_primary_fg)
+                            .build(&tokens.kit),
+                    ),
+                )
+                .child(
+                    text(loading_text)
+                        .font(TextStyle::new(12.0, 600.0))
+                        .color(tokens.btn_primary_fg),
+                ),
+        );
+    } else {
+        unlock_btn = unlock_btn
             .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
                 submit_vault_unlock(app, tx);
             })
@@ -3213,8 +3389,10 @@ fn build_vault_lock_screen(
                 text(submit_text)
                     .font(TextStyle::new(12.0, 600.0))
                     .color(tokens.btn_primary_fg),
-            ),
-    );
+            );
+    }
+
+    card_content = card_content.child(unlock_btn);
 
     if is_keyring_mode {
         card_content = card_content.child(

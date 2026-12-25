@@ -5,9 +5,9 @@ use app_kernel::{AppCommand, ChallengeId, Environment, GroupId, HostId};
 use feature_host_explorer::{
     HOST_EDITOR_AUTH_AGENT_BTN_KEY, HOST_EDITOR_AUTH_INDICATOR_KEY,
     HOST_EDITOR_AUTH_PRIVATE_KEY_BTN_KEY, HOST_EDITOR_AUTH_PROMPT_BTN_KEY,
-    HOST_EDITOR_AUTH_ROW_KEY, HOST_EDITOR_ENV_INDICATOR_KEY, HOST_EDITOR_GROUP_COMBOBOX_KEY,
-    HOST_EDITOR_PANEL_KEY, HOST_GROUP_EDITOR_PANEL_KEY, HostExplorerAction,
-    QUICK_CONNECT_LIST_KEY, QUICK_CONNECT_PANEL_KEY, quick_connect_item_id,
+    HOST_EDITOR_AUTH_ROW_KEY, HOST_EDITOR_ENV_INDICATOR_KEY, HOST_EDITOR_EXPORT_TOGGLE_KEY,
+    HOST_EDITOR_GROUP_COMBOBOX_KEY, HOST_EDITOR_PANEL_KEY, HOST_GROUP_EDITOR_PANEL_KEY,
+    HostExplorerAction, QUICK_CONNECT_LIST_KEY, QUICK_CONNECT_PANEL_KEY, quick_connect_item_id,
 };
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use ssh_core::{AuthChallenge, AuthChallengeKind};
@@ -18,12 +18,13 @@ use vard_desktop::tick::TickInput;
 use vard_desktop::ui_overlays::{
     CONFIRM_DELETE_MODAL_KEY, CONTEXT_MENU_KEY, ContextMenuAction, ContextMenuEntry,
     ContextMenuState, DeleteConfirmState, PendingDeleteTarget, SETTINGS_MODAL_KEY,
-    SETTINGS_NAV_INDICATOR_KEY, SETTINGS_THEME_INDICATOR_KEY, SSH_DIAG_MODAL_KEY,
+    SETTINGS_NAV_INDICATOR_KEY, SETTINGS_SYNC_RIGHT_DRAWER_TOGGLE_KEY,
+    SETTINGS_THEME_INDICATOR_KEY, SSH_DIAG_MODAL_KEY, ThemeMode,
 };
 use vard_desktop::vault_runtime::VaultBootstrapConfig;
 use vard_desktop::{
-    DesktopApp, VAULT_LOCK_SCREEN_KEY, VAULT_PASSWORD_BOX_KEY, VAULT_UNLOCK_SUBMIT_BTN_KEY,
-    on_key, view,
+    DesktopApp, VARD_CONF_EXPORT_TOGGLE_KEY, VAULT_LOCK_SCREEN_KEY, VAULT_PASSWORD_BOX_KEY,
+    VAULT_TRIGGER_BUTTON_KEY, VAULT_UNLOCK_SUBMIT_BTN_KEY, on_key, tab_item_id, view,
 };
 use vault_core::{Argon2Params, HostGroup, InMemorySecretStore, VaultHostEntry, VaultSession};
 
@@ -1362,4 +1363,231 @@ fn quick_connect_popup_list_items_have_vertical_spacing_and_preserve_scroll_and_
             && last_pill[1] + last_pill[3] <= panel_rect[1] + panel_rect[3] + 0.5,
         "revealed final Quick Connect option pill must lie inside panel bounds: pill={last_pill:?}, panel={panel_rect:?}"
     );
+}
+
+#[test]
+fn appearance_theme_uses_icons_and_on_off_toggles_use_native_switches() {
+    let (_tmp, mut rt) = build_seeded_runtime(1280.0, 720.0);
+    let mut t = 0.0;
+
+    // 1. Settings -> Appearance: theme switcher uses icons (with accessible labels) and sync toggle is a Switch.
+    rt.update(|app, _| {
+        app.app_state.shell_ui.settings_open = true;
+    });
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+
+    assert!(
+        rt.presented("vard-theme-system").is_some()
+            && rt.presented("vard-theme-dark").is_some()
+            && rt.presented("vard-theme-light").is_some(),
+        "icon theme segmented buttons must all mount"
+    );
+    let tree = format!("{:?}", rt.elements());
+    assert!(
+        tree.contains("switch") && tree.contains(SETTINGS_SYNC_RIGHT_DRAWER_TOGGLE_KEY),
+        "right-drawer sync toggle must render as a native rune-kit Switch; tree:\n{tree}"
+    );
+
+    // Clicking Dark and Light theme icons switches theme_mode cleanly.
+    let (dx, dy) = rt.find("vard-theme-dark").expect("dark theme icon button");
+    rt.pointer_move(dx, dy);
+    rt.pointer_down(dx, dy);
+    rt.pointer_up(dx, dy);
+    t += 0.05;
+    rt.frame(t);
+    assert_eq!(rt.state.app_state.shell_ui.theme_mode, ThemeMode::Dark);
+
+    let (lx, ly) = rt.find("vard-theme-light").expect("light theme icon button");
+    rt.pointer_move(lx, ly);
+    rt.pointer_down(lx, ly);
+    rt.pointer_up(lx, ly);
+    t += 0.05;
+    rt.frame(t);
+    assert_eq!(rt.state.app_state.shell_ui.theme_mode, ThemeMode::Light);
+
+    // Clicking the native sync Switch toggles persisted setting cleanly.
+    assert!(!rt.state.app_state.vault_status.sync_right_drawer_across_tabs);
+    let (sx, sy) = rt
+        .find(SETTINGS_SYNC_RIGHT_DRAWER_TOGGLE_KEY)
+        .expect("sync right drawer switch");
+    rt.pointer_move(sx, sy);
+    rt.pointer_down(sx, sy);
+    rt.pointer_up(sx, sy);
+    t += 0.05;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+    assert!(
+        rt.state.app_state.vault_status.sync_right_drawer_across_tabs,
+        "clicking native Switch must enable right-drawer sync"
+    );
+
+    // 2. Vault Popover: vard.conf export toggle is a Switch.
+    rt.update(|app, _| {
+        app.app_state.shell_ui.close_settings();
+    });
+    t += 0.05;
+    rt.frame(t);
+    let (vx, vy) = rt
+        .find(VAULT_TRIGGER_BUTTON_KEY)
+        .expect("vault popover button");
+    rt.pointer_move(vx, vy);
+    rt.pointer_down(vx, vy);
+    rt.pointer_up(vx, vy);
+    t += 0.05;
+    rt.frame(t);
+    assert!(
+        rt.presented(VARD_CONF_EXPORT_TOGGLE_KEY).is_some(),
+        "Vault popover vard.conf Switch must mount"
+    );
+
+    // 3. Host Editor: vard.conf export toggle is a Switch and toggles cleanly.
+    rt.update(|app, _| {
+        app.app_state.shell_ui.close_all_popovers();
+        app.app_state.push_input(TickInput::HostExplorer(
+            HostExplorerAction::OpenNewHostEditor { group_id: None },
+        ));
+        app.step_tick_for_test(t);
+    });
+    t += 0.05;
+    rt.frame(t);
+    assert!(rt.state.app_state.host_explorer.editor().export_to_ssh_config);
+    let (ex, ey) = rt
+        .find(HOST_EDITOR_EXPORT_TOGGLE_KEY)
+        .expect("host editor vard.conf Switch");
+    rt.pointer_move(ex, ey);
+    rt.pointer_down(ex, ey);
+    rt.pointer_up(ex, ey);
+    t += 0.05;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+    assert!(
+        !rt.state.app_state.host_explorer.editor().export_to_ssh_config,
+        "clicking Host Editor vard.conf Switch must flip export_to_ssh_config"
+    );
+}
+
+#[test]
+fn tab_strip_right_click_context_menu_supports_duplicate_and_close_actions() {
+    let (_tmp, mut rt) = build_seeded_runtime(1280.0, 720.0);
+    let mut t = 0.0;
+
+    // Create 3 more tabs (total 4 tabs: Tab 1, Tab 2, Tab 3, Tab 4).
+    for title in ["Tab 2", "Tab 3", "Tab 4"] {
+        rt.update(|app, _| {
+            app.app_state.push_input(TickInput::Command(AppCommand::CreateTab {
+                title: Some(title.to_owned()),
+            }));
+            app.step_tick_for_test(t);
+        });
+        t += 0.05;
+        rt.frame(t);
+    }
+    assert_eq!(rt.state.app_state.workspace_layout.tabs.len(), 4);
+    let tab2_id = rt.state.app_state.workspace_layout.tabs[1].id;
+    let tab2_key = format!("t-{}", tab_item_id(tab2_id));
+
+    // Right-click Tab 2 to open the Tab context menu.
+    let tab2_rect = rt
+        .presented(&tab2_key)
+        .unwrap_or_else(|| panic!("expected tab element `{tab2_key}`"))
+        .0;
+    let rx = tab2_rect[0] + tab2_rect[2] * 0.5;
+    let ry = tab2_rect[1] + tab2_rect[3] * 0.5;
+    rt.pointer_move(rx, ry);
+    rt.secondary_down(rx, ry);
+    rt.secondary_up(rx, ry);
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+
+    assert!(
+        rt.presented(CONTEXT_MENU_KEY).is_some(),
+        "right-clicking a tab must open the tab context menu"
+    );
+    let snap = format!("{:?}", rt.elements());
+    for expected in [
+        "复制标签（复用会话）",
+        "重新连接",
+        "拆分为独立窗口",
+        "关闭当前标签",
+        "关闭其他标签",
+        "关闭右侧标签",
+        "关闭所有标签",
+    ] {
+        assert!(
+            snap.contains(expected),
+            "tab context menu must include `{expected}`; snapshot:\n{snap}"
+        );
+    }
+
+    // Click "关闭右侧标签" (index 6 after divider at index 3 -> ctx-menu-item-6).
+    let (crx, cry) = rt
+        .find("ctx-menu-item-6")
+        .expect("关闭右侧标签 menu item");
+    rt.pointer_move(crx, cry);
+    rt.pointer_down(crx, cry);
+    rt.pointer_up(crx, cry);
+    t += 0.05;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+    assert_eq!(
+        rt.state.app_state.workspace_layout.tabs.len(),
+        2,
+        "关闭右侧标签 on Tab 2 must close Tab 3 and Tab 4"
+    );
+
+    // Right-click Tab 2 again and click "复制标签（复用会话）" (ctx-menu-item-0).
+    let tab2_rect = rt.presented(&tab2_key).expect("tab 2 after close right").0;
+    let rx = tab2_rect[0] + tab2_rect[2] * 0.5;
+    let ry = tab2_rect[1] + tab2_rect[3] * 0.5;
+    rt.pointer_move(rx, ry);
+    rt.secondary_down(rx, ry);
+    rt.secondary_up(rx, ry);
+    t += 0.05;
+    rt.frame(t);
+    let (dx, dy) = rt
+        .find("ctx-menu-item-0")
+        .expect("复制标签（复用会话） menu item");
+    rt.pointer_move(dx, dy);
+    rt.pointer_down(dx, dy);
+    rt.pointer_up(dx, dy);
+    t += 0.05;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+    assert_eq!(
+        rt.state.app_state.workspace_layout.tabs.len(),
+        3,
+        "复制标签 must open a new tab"
+    );
+
+    // Right-click Tab 2 and click "关闭其他标签" (ctx-menu-item-5).
+    let tab2_rect = rt.presented(&tab2_key).expect("tab 2 after duplicate").0;
+    let rx = tab2_rect[0] + tab2_rect[2] * 0.5;
+    let ry = tab2_rect[1] + tab2_rect[3] * 0.5;
+    rt.pointer_move(rx, ry);
+    rt.secondary_down(rx, ry);
+    rt.secondary_up(rx, ry);
+    t += 0.05;
+    rt.frame(t);
+    let (ox, oy) = rt
+        .find("ctx-menu-item-5")
+        .expect("关闭其他标签 menu item");
+    rt.pointer_move(ox, oy);
+    rt.pointer_down(ox, oy);
+    rt.pointer_up(ox, oy);
+    t += 0.05;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+    assert_eq!(
+        rt.state.app_state.workspace_layout.tabs.len(),
+        1,
+        "关闭其他标签 must leave only Tab 2"
+    );
+    assert_eq!(rt.state.app_state.workspace_layout.tabs[0].id, tab2_id);
 }

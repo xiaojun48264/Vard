@@ -212,13 +212,13 @@ impl TunnelFormState {
         let host_id = self
             .host_id
             .or(fallback_host_id)
-            .ok_or_else(|| "Select or focus a Host before creating a Tunnel".to_owned())?;
+            .ok_or_else(|| "请先选择或聚焦一台主机后再创建隧道".to_owned())?;
 
         let bind_port = self
             .bind_port
             .trim()
             .parse::<u16>()
-            .map_err(|_| "Bind port must be a valid number (0-65535)".to_owned())?;
+            .map_err(|_| "监听端口必须是 0 到 65535 之间的有效数字".to_owned())?;
 
         let (target_host, target_port) = if self.kind.requires_target() {
             let port = self
@@ -227,7 +227,7 @@ impl TunnelFormState {
                 .parse::<u16>()
                 .ok()
                 .filter(|p| *p > 0)
-                .ok_or_else(|| "Target port must be between 1 and 65535".to_owned())?;
+                .ok_or_else(|| "目标端口必须在 1 到 65535 之间".to_owned())?;
             (Some(self.target_host.trim().to_owned()), Some(port))
         } else {
             (None, None)

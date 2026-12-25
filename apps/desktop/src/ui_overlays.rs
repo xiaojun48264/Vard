@@ -9,7 +9,7 @@ use rune::{
     Color, ColorScheme, El, ScrollSpec, TextEdit, TextStyle, Transition, Tx, Vec2, col, el, icon,
     row, spacer, text,
 };
-use rune_kit::TextInput;
+use rune_kit::{Switch, TextInput};
 
 use crate::DesktopApp;
 
@@ -183,8 +183,11 @@ pub enum ContextMenuEntry {
 #[derive(Clone, Debug)]
 pub enum ContextMenuAction {
     DuplicateTabMux(TabId),
+    ReconnectTabHost(TabId),
     TearOffTab(TabId),
     CloseOtherTabs(TabId),
+    CloseTabsToRight(TabId),
+    CloseAllTabs,
     CloseTab(TabId),
     ConnectHost {
         host_id: HostId,
@@ -287,6 +290,7 @@ pub struct DesktopShellUi {
     pub launch_input_edit: TextEdit,
     pub zoomed_pane: Option<PaneId>,
     pub context_menu: Option<ContextMenuState>,
+    pub context_menu_tab: Option<TabId>,
     pub delete_confirm: Option<DeleteConfirmState>,
     pub connection_stage: Option<ConnectionUiStage>,
     pub term_font_size: f32,
@@ -306,6 +310,7 @@ impl DesktopShellUi {
         self.transport_popover_open = false;
         self.vault_popover_open = false;
         self.context_menu = None;
+        self.context_menu_tab = None;
     }
 
     pub fn close_settings(&mut self) {
@@ -318,6 +323,7 @@ impl DesktopShellUi {
             return true;
         }
         if self.context_menu.take().is_some() {
+            self.context_menu_tab = None;
             return true;
         }
         if self.settings_open {
@@ -1011,19 +1017,14 @@ pub fn build_vault_popover(
         .child(el().w_full().h(1.0).fill(tokens.border_hairline))
         .child(
             row()
-                .key(crate::VARD_CONF_EXPORT_TOGGLE_KEY)
-                .role("button")
-                .label("切换托管 vard.conf 导出")
                 .w_full()
                 .px(8.0)
                 .py(6.0)
+                .gap(8.0)
                 .radius(6.0)
                 .items_center()
                 .fill(tokens.surface_bg)
                 .border(1.0, tokens.border_hairline)
-                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
-                    on_toggle_export(app, tx);
-                })
                 .child(
                     col()
                         .grow(1.0)
@@ -1040,23 +1041,15 @@ pub fn build_vault_popover(
                         ),
                 )
                 .child(
-                    el().px(6.0)
-                        .py(2.0)
-                        .radius(4.0)
-                        .fill(if export_enabled {
-                            tokens.ok_bg
-                        } else {
-                            tokens.chrome_bg
+                    Switch::new(export_enabled)
+                        .key(crate::VARD_CONF_EXPORT_TOGGLE_KEY)
+                        .label("切换托管 vard.conf 导出")
+                        .hide_label()
+                        .track_on_color(tokens.ok_fg)
+                        .on_toggle_tx(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_toggle_export(app, tx);
                         })
-                        .child(
-                            text(if export_enabled { "开启" } else { "关闭" })
-                                .font(TextStyle::new(10.0, 600.0).mono())
-                                .color(if export_enabled {
-                                    tokens.ok_fg
-                                } else {
-                                    tokens.fg_muted
-                                }),
-                        ),
+                        .build(&tokens.kit),
                 ),
         )
         .child(
@@ -1678,13 +1671,18 @@ pub fn build_settings_modal(
         .a11y_hidden()
         .grid_cell(theme_idx);
 
-    let theme_seg_btn = |idx: usize, mode: ThemeMode, key: &'static str, label: &'static str| {
+    let theme_seg_btn = |idx: usize,
+                         mode: ThemeMode,
+                         key: &'static str,
+                         label: &'static str,
+                         ic: &'static rune::Icon| {
         let active = theme_mode == mode;
         el().key(key)
             .role("tab")
             .label(label)
+            .help(label)
             .h(22.0)
-            .px(10.0)
+            .w(30.0)
             .radius(5.0)
             .items_center()
             .justify_center()
@@ -1698,16 +1696,11 @@ pub fn build_settings_modal(
                 on_select_theme(app, mode, tx);
             })
             .grid_cell(idx)
-            .child(
-                text(label)
-                    .font(TextStyle::new(11.0, if active { 600.0 } else { 400.0 }))
-                    .color(if active {
-                        tokens.terminal_fg
-                    } else {
-                        tokens.fg_muted
-                    })
-                    .single_line(),
-            )
+            .child(icon(ic, 13.5).color(if active {
+                tokens.terminal_fg
+            } else {
+                tokens.fg_muted
+            }))
     };
 
     let theme_segment = row()
@@ -1727,16 +1720,29 @@ pub fn build_settings_modal(
             ThemeMode::System,
             "vard-theme-system",
             "跟随系统",
+            &icons::THEME_SYSTEM,
         ))
-        .child(theme_seg_btn(1, ThemeMode::Dark, "vard-theme-dark", "深色"))
+        .child(theme_seg_btn(
+            1,
+            ThemeMode::Dark,
+            "vard-theme-dark",
+            "深色",
+            &icons::THEME_DARK,
+        ))
         .child(theme_seg_btn(
             2,
             ThemeMode::Light,
             "vard-theme-light",
             "浅色",
+            &icons::THEME_LIGHT,
         ));
 
     let sys_label = if system_dark { "深色" } else { "浅色" };
+    let theme_desc = match theme_mode {
+        ThemeMode::System => format!("跟随系统（当前：{sys_label}）"),
+        ThemeMode::Dark => "深色模式".to_owned(),
+        ThemeMode::Light => "浅色模式".to_owned(),
+    };
     let section_title = match active_tab {
         SettingsTab::Appearance => "外观",
         SettingsTab::Plugins => "插件与安全",
@@ -1773,7 +1779,7 @@ pub fn build_settings_modal(
                                     .color(tokens.terminal_fg),
                             )
                             .child(
-                                text(format!("当前：{sys_label}"))
+                                text(theme_desc)
                                     .font(TextStyle::new(11.0, 400.0).lh(16.0))
                                     .color(tokens.fg_muted)
                                     .w_full()
@@ -1813,53 +1819,19 @@ pub fn build_settings_modal(
                             ),
                     )
                     .child(
-                        row()
+                        Switch::new(sync_right_drawer_across_tabs)
                             .key(SETTINGS_SYNC_RIGHT_DRAWER_TOGGLE_KEY)
-                            .role("switch")
                             .label("右侧面板跨标签同步")
-                            .h(28.0)
-                            .px(10.0)
-                            .gap(6.0)
-                            .radius(6.0)
-                            .items_center()
-                            .justify_center()
-                            .fill(if sync_right_drawer_across_tabs {
-                                tokens.ok_bg
-                            } else {
-                                tokens.chrome_bg
-                            })
-                            .border(1.0, tokens.border_hairline)
-                            .hover_fill(tokens.hover_bg)
-                            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            .hide_label()
+                            .track_on_color(tokens.ok_fg)
+                            .on_toggle_tx(move |app: &mut DesktopApp, tx: &mut Tx| {
                                 on_toggle_sync_right_drawer(
                                     app,
                                     !sync_right_drawer_across_tabs,
                                     tx,
                                 );
                             })
-                            .child(
-                                el().size(6.0, 6.0).radius(3.0).fill(
-                                    if sync_right_drawer_across_tabs {
-                                        tokens.ok_fg
-                                    } else {
-                                        tokens.fg_muted
-                                    },
-                                ),
-                            )
-                            .child(
-                                text(if sync_right_drawer_across_tabs {
-                                    "开启"
-                                } else {
-                                    "关闭"
-                                })
-                                .font(TextStyle::new(11.0, 600.0))
-                                .color(if sync_right_drawer_across_tabs {
-                                    tokens.ok_fg
-                                } else {
-                                    tokens.fg_muted
-                                })
-                                .single_line(),
-                            ),
+                            .build(&tokens.kit),
                     ),
             ),
         SettingsTab::Plugins => col()
