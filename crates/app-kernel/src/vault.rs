@@ -128,6 +128,7 @@ pub struct VaultStatusProjection {
     pub managed_export_enabled: bool,
     pub managed_include_configured: bool,
     pub auto_lock_timeout_secs: Option<u64>,
+    pub sync_right_drawer_across_tabs: bool,
     pub last_error: Option<String>,
 }
 

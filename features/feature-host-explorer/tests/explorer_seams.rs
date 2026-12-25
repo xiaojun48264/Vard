@@ -94,6 +94,7 @@ impl VaultHost for FakeHostExplorerHost {
             managed_export_enabled: self.managed_export_enabled,
             managed_include_configured: true,
             auto_lock_timeout_secs: None,
+            sync_right_drawer_across_tabs: false,
             last_error: None,
         }
     }

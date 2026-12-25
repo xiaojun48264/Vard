@@ -157,6 +157,10 @@ pub struct VaultSettings {
     /// Whether managed export to `~/.ssh/config.d/vard.conf` is enabled.
     #[serde(default)]
     pub managed_ssh_config_export_enabled: bool,
+    /// Whether the unified right tool drawer (`SFTP` / `Tunnels` / `Snippets`) stays synchronized
+    /// across all workspace **Tabs** instead of being tracked independently per **Tab**.
+    #[serde(default)]
+    pub sync_right_drawer_across_tabs: bool,
 }
 
 /// Full decrypted **Vault** payload persisted inside the AES-256-GCM ciphertext.

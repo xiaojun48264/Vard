@@ -134,6 +134,7 @@ impl VaultHost for FakeMetricsTickHost {
             managed_export_enabled: false,
             managed_include_configured: false,
             auto_lock_timeout_secs: None,
+            sync_right_drawer_across_tabs: false,
             last_error: None,
         }
     }

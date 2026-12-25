@@ -443,6 +443,7 @@ impl AppState {
                 managed_export_enabled: false,
                 managed_include_configured: false,
                 auto_lock_timeout_secs: None,
+                sync_right_drawer_across_tabs: false,
                 last_error: None,
             },
             vault_password_input: RedactedString::default(),
@@ -777,13 +778,22 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         || state.port_forward.is_panel_open()
         || state.snippets.panel_open();
     if state.shell_ui.right_drawer_tab.is_none() && any_drawer_open {
-        state.shell_ui.right_drawer_tab = if state.sftp.panel_open() {
+        let inferred = if state.sftp.panel_open() {
             Some(RightDrawerTab::Sftp)
         } else if state.port_forward.is_panel_open() {
             Some(RightDrawerTab::Tunnels)
         } else {
             Some(RightDrawerTab::Snippets)
         };
+        state.shell_ui.right_drawer_tab = inferred;
+        if !state.vault_status.sync_right_drawer_across_tabs
+            && !state.workspace_layout.tabs.is_empty()
+        {
+            state
+                .shell_ui
+                .per_tab_right_drawer
+                .insert(state.active_tab_id, inferred);
+        }
     }
     if state.sftp_inspector.is_open() != any_drawer_open {
         state.sftp_inspector.set_open(any_drawer_open);
@@ -1730,6 +1740,7 @@ fn route_command(
     match cmd {
         AppCommand::FocusPane(pane_id) => {
             let prev_focused = state.focused_pane_id;
+            let prev_active_tab = state.active_tab_id;
             let prev_visible = state.workspace_layout.visible_pane_ids();
             host.set_focused_pane(pane_id);
             sync_layout_projection(state, host);
@@ -1753,6 +1764,9 @@ fn route_command(
                 host.mark_layout_dirty();
             }
             sync_focus_flags(state, Some(pane_id));
+            if prev_active_tab != state.active_tab_id {
+                sync_right_drawer_for_active_tab(state, host);
+            }
             true
         }
         AppCommand::CreateTab { title } => {
@@ -1766,6 +1780,7 @@ fn route_command(
             apply_visibility_diff(state, host, &out.visibility);
             sync_layout_projection(state, host);
             sync_focus_flags(state, Some(out.pane_id));
+            init_new_tab_right_drawer(state, host, out.tab_id);
             host.mark_layout_dirty();
             TerminalHost::emit_event(
                 host,
@@ -1784,6 +1799,7 @@ fn route_command(
             sync_layout_projection(state, host);
             let focused = host.focused_pane();
             sync_focus_flags(state, focused);
+            sync_right_drawer_for_active_tab(state, host);
             host.mark_layout_dirty();
             if let Some(focused_pane_id) = focused {
                 TerminalHost::emit_event(
@@ -1800,6 +1816,7 @@ fn route_command(
             let Some(out) = host.close_tab(tab_id) else {
                 return false;
             };
+            state.shell_ui.per_tab_right_drawer.remove(&tab_id);
             for closed_pid in &out.closed_pane_ids {
                 state.terminals.remove(closed_pid);
                 cleanup_closed_pane_plugin_state(state, *closed_pid);
@@ -1815,6 +1832,7 @@ fn route_command(
                 state.transport_state = TransportSessionState::Disconnected;
                 state.last_transport_error = None;
             }
+            sync_right_drawer_for_active_tab(state, host);
             host.mark_layout_dirty();
             TerminalHost::emit_event(host, AppEvent::TabClosed { tab_id });
             true
@@ -1853,6 +1871,7 @@ fn route_command(
                 state.transport_state = TransportSessionState::Disconnected;
                 state.last_transport_error = None;
             }
+            sync_right_drawer_for_active_tab(state, host);
             host.mark_layout_dirty();
             TerminalHost::emit_event(
                 host,
@@ -1870,6 +1889,7 @@ fn route_command(
             apply_visibility_diff(state, host, &out.visibility);
             sync_layout_projection(state, host);
             sync_focus_flags(state, Some(out.focused_pane_id));
+            sync_right_drawer_for_active_tab(state, host);
             host.mark_layout_dirty();
             TerminalHost::emit_event(host, AppEvent::TabReattached { window_id, tab_id });
             true
@@ -1923,6 +1943,8 @@ fn route_command(
                 },
             );
             if let Some(closed_tab) = out.closed_tab_id {
+                state.shell_ui.per_tab_right_drawer.remove(&closed_tab);
+                sync_right_drawer_for_active_tab(state, host);
                 TerminalHost::emit_event(host, AppEvent::TabClosed { tab_id: closed_tab });
             }
             true
@@ -2101,6 +2123,7 @@ fn route_command(
             }
             sync_focus_flags(state, Some(target_pane));
             if state.active_tab_id != prev_tab_id {
+                sync_right_drawer_for_active_tab(state, host);
                 TerminalHost::emit_event(
                     host,
                     AppEvent::TabSwitched {
@@ -2130,6 +2153,7 @@ fn route_command(
                         .entry(out.host_id)
                         .or_insert(TransportSessionState::Connecting);
                     if out.created_tab {
+                        init_new_tab_right_drawer(state, host, out.tab_id);
                         TerminalHost::emit_event(
                             host,
                             AppEvent::TabCreated {
@@ -2180,8 +2204,10 @@ fn route_command(
         | AppCommand::ReloadSshConfig
         | AppCommand::ExportManagedSshConfig
         | AppCommand::SetManagedSshConfigExport { .. }
+        | AppCommand::SetSyncRightDrawerAcrossTabs { .. }
         | AppCommand::ExportEncryptedBackup { .. }
         | AppCommand::ImportEncryptedBackup { .. }) => {
+            let was_synced = state.vault_status.sync_right_drawer_across_tabs;
             if matches!(cmd, AppCommand::LockVault) {
                 state.vault_password_input.clear();
                 state.vault_password_edit.replace_text("");
@@ -2190,30 +2216,23 @@ fn route_command(
             }
             let handled = host.handle_vault_command(cmd, now_secs);
             state.vault_status = host.vault_status();
+            let now_synced = state.vault_status.sync_right_drawer_across_tabs;
+            if was_synced && !now_synced {
+                let current = state.shell_ui.right_drawer_tab;
+                for tab in &state.workspace_layout.tabs {
+                    state.shell_ui.per_tab_right_drawer.insert(tab.id, current);
+                }
+            }
             handled
         }
         AppCommand::SftpTogglePanel => {
-            if state.shell_ui.right_drawer_tab == Some(RightDrawerTab::Sftp) {
-                state.shell_ui.right_drawer_tab = None;
-                if state.sftp.panel_open() {
-                    state.sftp.react_toggle_panel(host);
-                }
-                state.sftp_inspector.set_open(false);
-                true
+            let next = if state.shell_ui.right_drawer_tab == Some(RightDrawerTab::Sftp) {
+                None
             } else {
-                if state.port_forward.is_panel_open() {
-                    state.port_forward.toggle_panel();
-                }
-                if state.snippets.panel_open() {
-                    state.snippets.toggle_panel();
-                }
-                if !state.sftp.panel_open() {
-                    state.sftp.react_toggle_panel(host);
-                }
-                state.shell_ui.right_drawer_tab = Some(RightDrawerTab::Sftp);
-                state.sftp_inspector.set_open(true);
-                true
-            }
+                Some(RightDrawerTab::Sftp)
+            };
+            set_active_right_drawer_tab(state, host, next);
+            true
         }
         AppCommand::SftpSetFollowCwd(enabled) => state.sftp.react_set_follow_cwd(enabled, host),
         cmd @ (AppCommand::SftpNavigate { .. }
@@ -2279,27 +2298,13 @@ fn route_command(
             true
         }
         AppCommand::TunnelTogglePanel => {
-            if state.shell_ui.right_drawer_tab == Some(RightDrawerTab::Tunnels) {
-                state.shell_ui.right_drawer_tab = None;
-                if state.port_forward.is_panel_open() {
-                    state.port_forward.toggle_panel();
-                }
-                state.sftp_inspector.set_open(false);
-                true
+            let next = if state.shell_ui.right_drawer_tab == Some(RightDrawerTab::Tunnels) {
+                None
             } else {
-                if state.sftp.panel_open() {
-                    state.sftp.react_toggle_panel(host);
-                }
-                if state.snippets.panel_open() {
-                    state.snippets.toggle_panel();
-                }
-                if !state.port_forward.is_panel_open() {
-                    state.port_forward.toggle_panel();
-                }
-                state.shell_ui.right_drawer_tab = Some(RightDrawerTab::Tunnels);
-                state.sftp_inspector.set_open(true);
-                true
-            }
+                Some(RightDrawerTab::Tunnels)
+            };
+            set_active_right_drawer_tab(state, host, next);
+            true
         }
         AppCommand::TunnelSave { draft } => state
             .port_forward
@@ -2342,27 +2347,17 @@ fn route_command(
         }
         AppCommand::DismissAutoExpectNotice => state.auto_expect_notice.take().is_some(),
         AppCommand::ToggleSnippetsPanel => {
-            if state.shell_ui.right_drawer_tab == Some(RightDrawerTab::Snippets) {
-                state.shell_ui.right_drawer_tab = None;
-                if state.snippets.panel_open() {
-                    state.snippets.toggle_panel();
-                }
-                state.sftp_inspector.set_open(false);
-                true
+            let next = if state.shell_ui.right_drawer_tab == Some(RightDrawerTab::Snippets) {
+                None
             } else {
-                if state.sftp.panel_open() {
-                    state.sftp.react_toggle_panel(host);
-                }
-                if state.port_forward.is_panel_open() {
-                    state.port_forward.toggle_panel();
-                }
-                if !state.snippets.panel_open() {
-                    state.snippets.toggle_panel();
-                }
-                state.shell_ui.right_drawer_tab = Some(RightDrawerTab::Snippets);
-                state.sftp_inspector.set_open(true);
-                true
-            }
+                Some(RightDrawerTab::Snippets)
+            };
+            set_active_right_drawer_tab(state, host, next);
+            true
+        }
+        AppCommand::CloseRightDrawer => {
+            set_active_right_drawer_tab(state, host, None);
+            true
         }
         AppCommand::ReconnectHost { host_id } => {
             state.manual_reconnect_count = state.manual_reconnect_count.saturating_add(1);
@@ -2371,6 +2366,68 @@ fn route_command(
             true
         }
     }
+}
+
+fn apply_right_drawer_tab(
+    state: &mut AppState,
+    host: &mut dyn TickHost,
+    target: Option<RightDrawerTab>,
+) {
+    let want_sftp = target == Some(RightDrawerTab::Sftp);
+    let want_tunnels = target == Some(RightDrawerTab::Tunnels);
+    let want_snippets = target == Some(RightDrawerTab::Snippets);
+
+    if state.sftp.panel_open() != want_sftp {
+        state.sftp.react_toggle_panel(host);
+    }
+    if state.port_forward.is_panel_open() != want_tunnels {
+        state.port_forward.toggle_panel();
+    }
+    if state.snippets.panel_open() != want_snippets {
+        state.snippets.toggle_panel();
+    }
+    state.shell_ui.right_drawer_tab = target;
+    state.sftp_inspector.set_open(target.is_some());
+}
+
+fn set_active_right_drawer_tab(
+    state: &mut AppState,
+    host: &mut dyn TickHost,
+    target: Option<RightDrawerTab>,
+) {
+    apply_right_drawer_tab(state, host, target);
+    if !state.vault_status.sync_right_drawer_across_tabs && !state.workspace_layout.tabs.is_empty()
+    {
+        state
+            .shell_ui
+            .per_tab_right_drawer
+            .insert(state.active_tab_id, target);
+    }
+}
+
+fn init_new_tab_right_drawer(state: &mut AppState, host: &mut dyn TickHost, tab_id: TabId) {
+    if state.vault_status.sync_right_drawer_across_tabs {
+        return;
+    }
+    state.shell_ui.per_tab_right_drawer.insert(tab_id, None);
+    apply_right_drawer_tab(state, host, None);
+}
+
+fn sync_right_drawer_for_active_tab(state: &mut AppState, host: &mut dyn TickHost) {
+    if state.vault_status.sync_right_drawer_across_tabs {
+        return;
+    }
+    let target = if state.workspace_layout.tabs.is_empty() {
+        None
+    } else {
+        state
+            .shell_ui
+            .per_tab_right_drawer
+            .get(&state.active_tab_id)
+            .copied()
+            .flatten()
+    };
+    apply_right_drawer_tab(state, host, target);
 }
 
 fn process_pane_output_line_auto_expect(

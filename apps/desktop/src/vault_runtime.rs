@@ -545,7 +545,13 @@ impl VaultRuntime {
     }
 
     pub fn status(&self) -> VaultStatusProjection {
-        let (snippet_count, tunnel_count, managed_export_enabled, auto_lock_timeout_secs) = self
+        let (
+            snippet_count,
+            tunnel_count,
+            managed_export_enabled,
+            auto_lock_timeout_secs,
+            sync_right_drawer_across_tabs,
+        ) = self
             .current_data()
             .map(|d| {
                 (
@@ -553,9 +559,10 @@ impl VaultRuntime {
                     d.tunnels.len(),
                     d.settings.managed_ssh_config_export_enabled,
                     d.settings.auto_lock_timeout_secs,
+                    d.settings.sync_right_drawer_across_tabs,
                 )
             })
-            .unwrap_or((0, 0, false, None));
+            .unwrap_or((0, 0, false, None, false));
         let merged_count = self.merged_hosts().len();
 
         VaultStatusProjection {
@@ -572,6 +579,7 @@ impl VaultRuntime {
             managed_export_enabled,
             managed_include_configured: self.ssh_import.include_configured,
             auto_lock_timeout_secs,
+            sync_right_drawer_across_tabs,
             last_error: self.last_error.clone(),
         }
     }
@@ -1556,6 +1564,19 @@ impl VaultRuntime {
                         if enabled {
                             self.mark_vard_ssh_config_dirty();
                         }
+                        self.last_error = None;
+                    }
+                    Err(reason) => {
+                        self.last_error = Some(reason);
+                    }
+                }
+                true
+            }
+            AppCommand::SetSyncRightDrawerAcrossTabs { enabled } => {
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        data.settings.sync_right_drawer_across_tabs = enabled;
+                        self.mark_vault_dirty();
                         self.last_error = None;
                     }
                     Err(reason) => {
