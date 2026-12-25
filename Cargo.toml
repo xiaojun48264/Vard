@@ -38,7 +38,7 @@ feature-snippets = { path = "features/feature-snippets" }
 feature-terminal-surface = { path = "features/feature-terminal-surface" }
 feature-metrics-bar = { path = "features/feature-metrics-bar" }
 
-rune = { git = "https://github.com/anomalyco/rune", rev = "3ed4d2b45efce6b40c8e495059f2f972b6cf31e1", features = ["native-file-dialog"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "3ed4d2b45efce6b40c8e495059f2f972b6cf31e1", features = ["native-file-dialog", "tooling"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "3ed4d2b45efce6b40c8e495059f2f972b6cf31e1", default-features = false, features = ["shell-layout", "chart", "table"] }
 rune-psychoscript = { git = "https://github.com/anomalyco/rune", rev = "3ed4d2b45efce6b40c8e495059f2f972b6cf31e1", default-features = false, features = ["runtime", "compiler"] }
 
@@ -59,9 +59,14 @@ await_holding_lock = "deny"
 dbg_macro = "deny"
 
 # Dev profile: keep business crates at opt-level = 0 for fast incremental builds,
-# while optimizing vt-core and glyph/rendering hot-path dependencies.
+# keep line tables for workspace backtraces while stripping external dep debuginfo
+# so PDBs stay compact, and optimize vt-core and glyph/rendering hot paths.
 [profile.dev]
 opt-level = 0
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
 
 [profile.dev.package.vt-core]
 opt-level = 3
@@ -77,6 +82,11 @@ opt-level = 3
 
 [profile.dev.package.rune-image]
 opt-level = 3
+
+# Full workspace debuginfo profile for on-demand step debugging (CodeLLDB / VS).
+[profile.dev-full]
+inherits = "dev"
+debug = 2
 
 [profile.release]
 lto = "fat"

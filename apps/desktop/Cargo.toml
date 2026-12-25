@@ -21,7 +21,7 @@ feature-snippets.workspace = true
 feature-terminal-surface.workspace = true
 parking_lot.workspace = true
 plugin-runtime.workspace = true
-rune = { workspace = true, features = ["tooling"] }
+rune.workspace = true
 rune-kit.workspace = true
 sftp-core.workspace = true
 ssh-core.workspace = true

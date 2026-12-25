@@ -134,7 +134,16 @@ Invoke-Step "6/7 cargo build --profile release-quick -p vard-desktop -p vard-des
 
 # 7. Thin-Shell Headless --snap / --tree / --script Acceptance Run
 Invoke-Step "7/7 Thin-Shell (release-quick) Headless Acceptance Suite" {
-    $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $RepoRoot "target" }
+    $targetDir = if ($env:CARGO_TARGET_DIR) {
+        $env:CARGO_TARGET_DIR
+    } else {
+        $metaJson = & cargo metadata --format-version 1 --no-deps
+        if ($LASTEXITCODE -eq 0 -and $metaJson) {
+            ($metaJson | ConvertFrom-Json).target_directory
+        } else {
+            Join-Path $RepoRoot "target"
+        }
+    }
     $profileDir = Join-Path $targetDir "release-quick"
     $thinExe = Join-Path $profileDir "vard-desktop-thin.exe"
     $desktopDll = Join-Path $profileDir "vard_desktop.dll"
@@ -152,7 +161,7 @@ Invoke-Step "7/7 Thin-Shell (release-quick) Headless Acceptance Suite" {
     Write-Host "  Registered scenes:"
     $scenesOut | ForEach-Object { Write-Host "    $_" }
 
-    $snapDir = Join-Path $RepoRoot "target\headless-snaps\thin-release-quick"
+    $snapDir = Join-Path $targetDir "headless-snaps\thin-release-quick"
     New-Item -ItemType Directory -Force -Path $snapDir | Out-Null
 
     $cases = @(

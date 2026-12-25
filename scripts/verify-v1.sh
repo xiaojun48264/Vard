@@ -103,7 +103,12 @@ step "6/7 cargo build --profile release-quick -p vard-desktop -p vard-desktop-th
 cargo build --profile release-quick -p vard-desktop -p vard-desktop-thin
 
 step "7/7 Thin-Shell (release-quick) Headless Acceptance Suite"
-TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+if [[ -n "${CARGO_TARGET_DIR:-}" ]]; then
+  TARGET_DIR="$CARGO_TARGET_DIR"
+else
+  TARGET_DIR="$(cargo metadata --format-version 1 --no-deps 2>/dev/null | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
+  TARGET_DIR="${TARGET_DIR:-$REPO_ROOT/target}"
+fi
 PROFILE_DIR="$TARGET_DIR/release-quick"
 THIN_BIN="$PROFILE_DIR/vard-desktop-thin"
 if [[ -f "$PROFILE_DIR/vard-desktop-thin.exe" ]]; then
@@ -115,7 +120,7 @@ if [[ ! -x "$THIN_BIN" && ! -f "$THIN_BIN" ]]; then
 fi
 
 "$THIN_BIN" --list-scenes
-SNAP_DIR="$REPO_ROOT/target/headless-snaps/thin-release-quick"
+SNAP_DIR="$TARGET_DIR/headless-snaps/thin-release-quick"
 mkdir -p "$SNAP_DIR"
 
 CASES=(

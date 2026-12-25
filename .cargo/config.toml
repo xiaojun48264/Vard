@@ -1,0 +1,9 @@
+# Local Windows build acceleration configuration:
+# - Offloads Cargo build artifacts from the SATA HDD onto the external NVMe SSD (H:).
+# - Uses the bundled multi-threaded LLVM linker (`rust-lld`) on Windows MSVC.
+
+[build]
+target-dir = "H:/cargo-target/Vard"
+
+[target.x86_64-pc-windows-msvc]
+linker = "rust-lld"

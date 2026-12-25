@@ -495,11 +495,9 @@ fn double_click_key(rt: &mut Runtime<DesktopApp>, key: &str, t: &mut f64) {
     rt.pointer_move(x, y);
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
-    *t += 1.0 / 60.0;
-    rt.frame(1.0 / 60.0);
-
     *t += 0.05;
     rt.frame(0.05);
+
     rt.pointer_down(x, y);
     rt.pointer_up(x, y);
     *t += 1.0 / 60.0;
