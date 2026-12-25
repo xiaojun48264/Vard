@@ -59,7 +59,7 @@ use rune_kit::{SplitAxis as KitSplitAxis, SplitPane, TextInput};
 use ssh_core::TransportSessionState;
 use vt_core::{MouseButton, TerminalKey, TerminalModifiers};
 
-use crate::tick::{FrameCtx, TickInput, run_tick};
+use crate::tick::{FrameCtx, TickHost, TickInput, run_tick};
 use crate::ui_overlays::{
     ContextMenuAction, ContextMenuEntry, ContextMenuState, DeleteConfirmState, PendingDeleteTarget,
     RightDrawerTab, SettingsTab, ThemeMode,
@@ -2457,6 +2457,12 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                     tx,
                 );
             },
+            |app: &mut DesktopApp, _tx: &mut Tx| {
+                app.app_state.shell_ui.vault_popover_open = false;
+                app.app_state.shell_ui.vault_security.clear_form();
+                app.app_state.shell_ui.settings_tab = SettingsTab::VaultSecurity;
+                app.app_state.shell_ui.settings_open = true;
+            },
             |app: &mut DesktopApp, tx: &mut Tx| {
                 app.app_state.shell_ui.vault_popover_open = false;
                 app.dispatch_input(TickInput::Command(AppCommand::LockVault), tx);
@@ -2561,9 +2567,13 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             app.app_state.shell_ui.settings_tab,
             app.app_state.shell_ui.theme_mode,
             system_dark,
-            app.app_state.vault_status.sync_right_drawer_across_tabs,
+            &app.app_state.vault_status,
+            &app.app_state.shell_ui.vault_security,
             tokens,
             |app: &mut DesktopApp, tab: SettingsTab, _tx: &mut Tx| {
+                if app.app_state.shell_ui.settings_tab != tab {
+                    app.app_state.shell_ui.vault_security.clear_form();
+                }
                 app.app_state.shell_ui.settings_tab = tab;
             },
             move |app: &mut DesktopApp, mode: ThemeMode, tx: &mut Tx| {
@@ -2581,8 +2591,16 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                     tx,
                 );
             },
+            submit_settings_master_password,
+            disable_settings_master_password,
+            |app: &mut DesktopApp, timeout_secs: Option<u64>, tx: &mut Tx| {
+                app.dispatch_input(
+                    TickInput::Command(AppCommand::SetVaultAutoLockTimeout { timeout_secs }),
+                    tx,
+                );
+            },
             |app: &mut DesktopApp, _tx: &mut Tx| {
-                app.app_state.shell_ui.settings_open = false;
+                app.app_state.shell_ui.close_settings();
             },
             &mut overlays,
         );
@@ -3004,6 +3022,65 @@ fn translate_pointer_button(button: PointerButton) -> Option<MouseButton> {
         PointerButton::Middle => Some(MouseButton::Middle),
         PointerButton::Secondary => Some(MouseButton::Right),
         _ => None,
+    }
+}
+
+fn submit_settings_master_password(app: &mut DesktopApp, tx: &mut Tx) {
+    if app.app_state.shell_ui.vault_security.in_flight {
+        return;
+    }
+    let new_pw = app
+        .app_state
+        .shell_ui
+        .vault_security
+        .new_password_edit
+        .text
+        .clone();
+    let confirm_pw = app
+        .app_state
+        .shell_ui
+        .vault_security
+        .confirm_password_edit
+        .text
+        .clone();
+    if let Err(msg) = ui_overlays::validate_master_password(&new_pw, &confirm_pw) {
+        app.app_state.shell_ui.vault_security.validation_error = Some(msg.to_owned());
+        app.app_state.shell_ui.vault_security.status_notice = None;
+        return;
+    }
+    let op = match app.app_state.vault_status.lock_state {
+        VaultLockState::Unlocked {
+            mode: app_kernel::VaultUnlockMode::Argon2id,
+        } => ui_overlays::VaultSecurityPendingOp::ChangePassword,
+        _ => ui_overlays::VaultSecurityPendingOp::EnablePassword,
+    };
+    app.app_state.shell_ui.vault_security.clear_form();
+    app.app_state.shell_ui.vault_security.pending_op = Some(op);
+    app.app_state.shell_ui.vault_security.in_flight = true;
+    app.dispatch_input(
+        TickInput::Command(AppCommand::SwitchVaultToArgon2 {
+            password: app_kernel::RedactedString::new(new_pw),
+        }),
+        tx,
+    );
+    if !app.host.vault_envelope_switch_in_flight() {
+        app.app_state.shell_ui.vault_security.in_flight = false;
+        app.app_state.shell_ui.vault_security.pending_op = None;
+    }
+}
+
+fn disable_settings_master_password(app: &mut DesktopApp, tx: &mut Tx) {
+    if app.app_state.shell_ui.vault_security.in_flight {
+        return;
+    }
+    app.app_state.shell_ui.vault_security.clear_form();
+    app.app_state.shell_ui.vault_security.pending_op =
+        Some(ui_overlays::VaultSecurityPendingOp::DisablePassword);
+    app.app_state.shell_ui.vault_security.in_flight = true;
+    app.dispatch_input(TickInput::Command(AppCommand::SwitchVaultToKeyring), tx);
+    if !app.host.vault_envelope_switch_in_flight() {
+        app.app_state.shell_ui.vault_security.in_flight = false;
+        app.app_state.shell_ui.vault_security.pending_op = None;
     }
 }
 

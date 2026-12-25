@@ -15,10 +15,42 @@ use crate::DesktopApp;
 
 pub const LAUNCH_CANVAS_KEY: &str = "vard-launch-canvas";
 pub const VAULT_POPOVER_KEY: &str = "vard-vault-popover";
+pub const VAULT_POPOVER_SECURITY_SETTINGS_BTN_KEY: &str = "vard-vault-security-settings-btn";
 pub const TRANSPORT_POPOVER_KEY: &str = "vard-transport-popover";
 pub const SETTINGS_MODAL_KEY: &str = "vard-settings-modal";
 pub const SETTINGS_NAV_INDICATOR_KEY: &str = "settings-nav-indicator";
+pub const SETTINGS_NAV_VAULT_KEY: &str = "settings-nav-vault";
+pub const SETTINGS_VAULT_MODE_BADGE_KEY: &str = "settings-vault-mode-badge";
+pub const SETTINGS_VAULT_NEW_PASSWORD_KEY: &str = "settings-vault-new-password";
+pub const SETTINGS_VAULT_CONFIRM_PASSWORD_KEY: &str = "settings-vault-confirm-password";
+pub const SETTINGS_VAULT_ERROR_KEY: &str = "settings-vault-error";
+pub const SETTINGS_VAULT_NOTICE_KEY: &str = "settings-vault-notice";
+pub const SETTINGS_VAULT_PASSWORD_SUBMIT_BTN_KEY: &str = "settings-vault-password-submit-btn";
+pub const SETTINGS_VAULT_DISABLE_PASSWORD_BTN_KEY: &str = "settings-vault-disable-password-btn";
+pub const SETTINGS_AUTOLOCK_SEGMENT_KEY: &str = "settings-autolock-segment";
+pub const SETTINGS_AUTOLOCK_OFF_BTN_KEY: &str = "settings-autolock-off";
+pub const SETTINGS_AUTOLOCK_5M_BTN_KEY: &str = "settings-autolock-5m";
+pub const SETTINGS_AUTOLOCK_15M_BTN_KEY: &str = "settings-autolock-15m";
+pub const SETTINGS_AUTOLOCK_30M_BTN_KEY: &str = "settings-autolock-30m";
+pub const SETTINGS_AUTOLOCK_60M_BTN_KEY: &str = "settings-autolock-60m";
 pub const SETTINGS_THEME_INDICATOR_KEY: &str = "settings-theme-indicator";
+
+/// Minimum required character length for a Vault master password.
+pub const MIN_MASTER_PASSWORD_CHARS: usize = 6;
+
+/// Validates a new master password and confirmation pair for Settings → Vault & Security.
+pub fn validate_master_password(
+    new_password: &str,
+    confirm_password: &str,
+) -> Result<(), &'static str> {
+    if new_password.chars().count() < MIN_MASTER_PASSWORD_CHARS {
+        return Err("主密码长度至少为 6 个字符。");
+    }
+    if new_password != confirm_password {
+        return Err("两次输入的主密码不一致。");
+    }
+    Ok(())
+}
 pub const SETTINGS_SYNC_RIGHT_DRAWER_TOGGLE_KEY: &str = "settings-sync-right-drawer-toggle";
 pub const SSH_DIAG_MODAL_KEY: &str = "vard-ssh-diag-modal";
 pub const CONTEXT_MENU_KEY: &str = "vard-context-menu";
@@ -62,13 +94,50 @@ impl ThemeMode {
     }
 }
 
-/// Active tab inside the 3-tab Settings modal.
+/// Active tab inside the 4-tab Settings modal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SettingsTab {
     #[default]
     Appearance,
     Plugins,
     Binds,
+    VaultSecurity,
+}
+
+/// Active off-thread envelope switch initiated from Settings → Vault & Security.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VaultSecurityPendingOp {
+    EnablePassword,
+    ChangePassword,
+    DisablePassword,
+}
+
+/// Transient form state for Settings → Vault & Security (sensitive fields are always cleared on
+/// submission, completion, tab switch, Settings close, and Vault lock).
+#[derive(Debug, Default)]
+pub struct VaultSecurityFormState {
+    pub new_password_edit: TextEdit,
+    pub confirm_password_edit: TextEdit,
+    pub validation_error: Option<String>,
+    pub status_notice: Option<String>,
+    pub pending_op: Option<VaultSecurityPendingOp>,
+    pub in_flight: bool,
+}
+
+impl VaultSecurityFormState {
+    /// Clears sensitive password inputs and transient inline validation/status messages.
+    pub fn clear_sensitive_inputs(&mut self) {
+        self.new_password_edit.replace_text("");
+        self.confirm_password_edit.replace_text("");
+    }
+
+    /// Resets transient form inputs and inline feedback while preserving `in_flight` / `pending_op`
+    /// if an off-thread envelope switch is still running.
+    pub fn clear_form(&mut self) {
+        self.clear_sensitive_inputs();
+        self.validation_error = None;
+        self.status_notice = None;
+    }
 }
 
 /// Explicit connection lifecycle presentation mode (drives Connecting / Failed / ConnectedFresh UI).
@@ -204,6 +273,7 @@ pub struct DesktopShellUi {
     pub vault_popover_open: bool,
     pub settings_open: bool,
     pub settings_tab: SettingsTab,
+    pub vault_security: VaultSecurityFormState,
     pub ssh_diag_open: bool,
     pub launch_mode: bool,
     pub launch_input: String,
@@ -231,6 +301,11 @@ impl DesktopShellUi {
         self.context_menu = None;
     }
 
+    pub fn close_settings(&mut self) {
+        self.settings_open = false;
+        self.vault_security.clear_form();
+    }
+
     pub fn close_topmost_overlay(&mut self) -> bool {
         if self.delete_confirm.take().is_some() {
             return true;
@@ -239,7 +314,7 @@ impl DesktopShellUi {
             return true;
         }
         if self.settings_open {
-            self.settings_open = false;
+            self.close_settings();
             return true;
         }
         if self.ssh_diag_open {
@@ -877,10 +952,12 @@ fn step_row(left: &str, right: &str, left_color: Color, right_color: Color) -> E
 }
 
 /// Builds the floating Vault Popover (anchored top-right beneath the Vault lock icon).
+#[allow(clippy::too_many_arguments)]
 pub fn build_vault_popover(
     vault_status: &app_kernel::VaultStatusProjection,
     tokens: &EnvironmentTokens,
     on_toggle_export: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    on_open_security_settings: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
     on_lock: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
     on_open_diag: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
     on_close: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
@@ -980,6 +1057,41 @@ pub fn build_vault_popover(
                                 }),
                         ),
                 ),
+        )
+        .child(
+            row()
+                .key(VAULT_POPOVER_SECURITY_SETTINGS_BTN_KEY)
+                .role("button")
+                .label("安全设置")
+                .w_full()
+                .px(8.0)
+                .py(7.0)
+                .gap(8.0)
+                .radius(6.0)
+                .items_center()
+                .fill(tokens.surface_bg)
+                .border(1.0, tokens.border_hairline)
+                .hover_fill(tokens.hover_bg)
+                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    on_open_security_settings(app, tx);
+                })
+                .child(icon(&icons::SHIELD, 12.0).color(tokens.fg_secondary))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .gap(1.0)
+                        .child(
+                            text("安全设置...")
+                                .font(TextStyle::new(11.5, 500.0))
+                                .color(tokens.terminal_fg),
+                        )
+                        .child(
+                            text("保护模式与自动锁定")
+                                .font(TextStyle::new(10.0, 400.0))
+                                .color(tokens.fg_muted),
+                        ),
+                )
+                .child(icon(&icons::SETTINGS, 12.0).color(tokens.fg_muted)),
         )
         .child(
             row()
@@ -1423,26 +1535,32 @@ pub fn build_ssh_diag_modal(
 }
 
 /// Builds the Settings Modal with a left navigation sidebar and right content panel
-/// (外观 / 插件与安全 / 快捷键).
+/// (外观 / 插件与安全 / 快捷键 / Vault 与安全).
 #[allow(clippy::too_many_arguments)]
 pub fn build_settings_modal(
     active_tab: SettingsTab,
     theme_mode: ThemeMode,
     system_dark: bool,
-    sync_right_drawer_across_tabs: bool,
+    vault_status: &app_kernel::VaultStatusProjection,
+    vault_security: &VaultSecurityFormState,
     tokens: &EnvironmentTokens,
     on_select_tab: impl Fn(&mut DesktopApp, SettingsTab, &mut Tx) + Copy + 'static,
     on_select_theme: impl Fn(&mut DesktopApp, ThemeMode, &mut Tx) + Copy + 'static,
     on_toggle_sync_right_drawer: impl Fn(&mut DesktopApp, bool, &mut Tx) + Copy + 'static,
+    on_submit_master_password: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    on_disable_master_password: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    on_select_auto_lock_timeout: impl Fn(&mut DesktopApp, Option<u64>, &mut Tx) + Copy + 'static,
     on_close: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
     overlays: &mut Vec<El>,
 ) {
+    let sync_right_drawer_across_tabs = vault_status.sync_right_drawer_across_tabs;
     let nav_row_h = 32.0_f32;
     let nav_gap = 4.0_f32;
     let active_nav_idx = match active_tab {
         SettingsTab::Appearance => 0usize,
         SettingsTab::Plugins => 1usize,
         SettingsTab::Binds => 2usize,
+        SettingsTab::VaultSecurity => 3usize,
     };
     let nav_indicator = row()
         .key(SETTINGS_NAV_INDICATOR_KEY)
@@ -1504,7 +1622,12 @@ pub fn build_settings_modal(
             "settings-nav-plugins",
             "插件与安全",
         ))
-        .child(nav_item(SettingsTab::Binds, "settings-nav-binds", "快捷键"));
+        .child(nav_item(SettingsTab::Binds, "settings-nav-binds", "快捷键"))
+        .child(nav_item(
+            SettingsTab::VaultSecurity,
+            SETTINGS_NAV_VAULT_KEY,
+            "Vault 与安全",
+        ));
 
     let sidebar = col()
         .key("settings-sidebar")
@@ -1617,6 +1740,7 @@ pub fn build_settings_modal(
         SettingsTab::Appearance => "外观",
         SettingsTab::Plugins => "插件与安全",
         SettingsTab::Binds => "快捷键",
+        SettingsTab::VaultSecurity => "Vault 与安全",
     };
 
     let body = match active_tab {
@@ -1797,6 +1921,403 @@ pub fn build_settings_modal(
                         tokens,
                     )),
             ),
+        SettingsTab::VaultSecurity => {
+            let unlock_mode = match vault_status.lock_state {
+                app_kernel::VaultLockState::Unlocked { mode }
+                | app_kernel::VaultLockState::Locked { mode } => mode,
+                app_kernel::VaultLockState::KeyringUnavailableFallbackRequired { .. } => {
+                    app_kernel::VaultUnlockMode::Argon2id
+                }
+            };
+            let (mode_label, mode_desc, mode_bg, mode_fg) = match unlock_mode {
+                app_kernel::VaultUnlockMode::Keyring => (
+                    "系统钥匙串",
+                    "主密钥 (DEK) 由操作系统钥匙串自动保护，可按需启用主密码保护。",
+                    tokens.ok_bg,
+                    tokens.ok_fg,
+                ),
+                app_kernel::VaultUnlockMode::Argon2id => (
+                    "主密码保护 (Argon2id)",
+                    "主密钥 (DEK) 由 Argon2id 派生的密钥加密保护，仅重写信封头，无需重加密记录。",
+                    tokens.warn_bg,
+                    tokens.warn_fg,
+                ),
+            };
+            let is_argon2 = unlock_mode == app_kernel::VaultUnlockMode::Argon2id;
+            let (pw_title, pw_subtitle, submit_label) = if is_argon2 {
+                (
+                    "更改主密码",
+                    "Vault 已解锁，可直接设置新主密码（至少 6 位），无需重新输入旧密码。",
+                    if vault_security.in_flight {
+                        "处理中..."
+                    } else {
+                        "更新主密码"
+                    },
+                )
+            } else {
+                (
+                    "启用主密码保护",
+                    "设置主密码（至少 6 位）后，将仅重写信封头并默认开启 15 分钟空闲自动锁定。",
+                    if vault_security.in_flight {
+                        "处理中..."
+                    } else {
+                        "启用主密码"
+                    },
+                )
+            };
+
+            let error_text = vault_security
+                .validation_error
+                .as_deref()
+                .or(vault_status.last_error.as_deref());
+
+            let mut password_card = col()
+                .w_full()
+                .min_w(0.0)
+                .px(14.0)
+                .py(11.0)
+                .gap(8.0)
+                .radius(8.0)
+                .fill(tokens.surface_bg)
+                .border(1.0, tokens.border_hairline)
+                .child(
+                    col()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(pw_title)
+                                .font(TextStyle::new(12.0, 500.0))
+                                .color(tokens.terminal_fg),
+                        )
+                        .child(
+                            text(pw_subtitle)
+                                .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                                .color(tokens.fg_muted)
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    row()
+                        .key(SETTINGS_VAULT_NEW_PASSWORD_KEY)
+                        .w_full()
+                        .h(30.0)
+                        .px(10.0)
+                        .gap(8.0)
+                        .items_center()
+                        .radius(6.0)
+                        .fill(tokens.chrome_bg)
+                        .border(1.0, tokens.border_strong)
+                        .child(icon(&icons::LOCK, 12.0).color(tokens.fg_muted))
+                        .child(
+                            el().w(0.0).grow(1.0).min_w(0.0).child(
+                                TextInput::new(&vault_security.new_password_edit)
+                                    .label("新主密码")
+                                    .placeholder("输入新主密码（至少 6 位）")
+                                    .secure()
+                                    .plain()
+                                    .width(None)
+                                    .height(24.0)
+                                    .text_style(TextStyle::new(12.0, 400.0).mono().lh(18.0))
+                                    .on_edit(|app: &mut DesktopApp| {
+                                        &mut app.app_state.shell_ui.vault_security.new_password_edit
+                                    })
+                                    .on_change(|app: &mut DesktopApp, _tx: &mut Tx| {
+                                        app.app_state.shell_ui.vault_security.validation_error =
+                                            None;
+                                        app.app_state.shell_ui.vault_security.status_notice = None;
+                                    })
+                                    .build(&tokens.kit),
+                            ),
+                        ),
+                )
+                .child(
+                    row()
+                        .key(SETTINGS_VAULT_CONFIRM_PASSWORD_KEY)
+                        .w_full()
+                        .h(30.0)
+                        .px(10.0)
+                        .gap(8.0)
+                        .items_center()
+                        .radius(6.0)
+                        .fill(tokens.chrome_bg)
+                        .border(1.0, tokens.border_strong)
+                        .child(icon(&icons::LOCK, 12.0).color(tokens.fg_muted))
+                        .child(
+                            el().w(0.0).grow(1.0).min_w(0.0).child(
+                                TextInput::new(&vault_security.confirm_password_edit)
+                                    .label("确认新主密码")
+                                    .placeholder("再次输入新主密码以确认")
+                                    .secure()
+                                    .plain()
+                                    .width(None)
+                                    .height(24.0)
+                                    .text_style(TextStyle::new(12.0, 400.0).mono().lh(18.0))
+                                    .on_edit(|app: &mut DesktopApp| {
+                                        &mut app
+                                            .app_state
+                                            .shell_ui
+                                            .vault_security
+                                            .confirm_password_edit
+                                    })
+                                    .on_change(|app: &mut DesktopApp, _tx: &mut Tx| {
+                                        app.app_state.shell_ui.vault_security.validation_error =
+                                            None;
+                                        app.app_state.shell_ui.vault_security.status_notice = None;
+                                    })
+                                    .on_submit(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                        on_submit_master_password(app, tx);
+                                    })
+                                    .build(&tokens.kit),
+                            ),
+                        ),
+                );
+
+            if let Some(err) = error_text {
+                password_card = password_card.child(
+                    el().key(SETTINGS_VAULT_ERROR_KEY)
+                        .w_full()
+                        .px(10.0)
+                        .py(6.0)
+                        .radius(6.0)
+                        .fill(tokens.err_bg)
+                        .child(
+                            text(err)
+                                .font(TextStyle::new(11.0, 500.0).lh(15.0))
+                                .color(tokens.err_fg)
+                                .w_full()
+                                .wrap(),
+                        ),
+                );
+            } else if let Some(notice) = vault_security.status_notice.as_deref() {
+                password_card = password_card.child(
+                    el().key(SETTINGS_VAULT_NOTICE_KEY)
+                        .w_full()
+                        .px(10.0)
+                        .py(6.0)
+                        .radius(6.0)
+                        .fill(tokens.ok_bg)
+                        .child(
+                            text(notice)
+                                .font(TextStyle::new(11.0, 500.0).lh(15.0))
+                                .color(tokens.ok_fg)
+                                .w_full()
+                                .wrap(),
+                        ),
+                );
+            }
+
+            let in_flight = vault_security.in_flight;
+            let submit_btn = el()
+                .key(SETTINGS_VAULT_PASSWORD_SUBMIT_BTN_KEY)
+                .role("button")
+                .label(submit_label)
+                .h(28.0)
+                .px(12.0)
+                .radius(6.0)
+                .items_center()
+                .justify_center()
+                .fill(tokens.btn_primary_bg)
+                .opacity(if in_flight { 0.6 } else { 1.0 })
+                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    if !app.app_state.shell_ui.vault_security.in_flight {
+                        on_submit_master_password(app, tx);
+                    }
+                })
+                .child(
+                    text(submit_label)
+                        .font(TextStyle::new(11.5, 600.0))
+                        .color(tokens.btn_primary_fg)
+                        .single_line(),
+                );
+
+            let mut actions_row = row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(submit_btn);
+
+            if is_argon2 {
+                let disable_btn = el()
+                    .key(SETTINGS_VAULT_DISABLE_PASSWORD_BTN_KEY)
+                    .role("button")
+                    .label("停用主密码并切换回系统钥匙串")
+                    .h(28.0)
+                    .px(10.0)
+                    .radius(6.0)
+                    .items_center()
+                    .justify_center()
+                    .fill(tokens.chrome_bg)
+                    .border(1.0, tokens.border_strong)
+                    .hover_fill(tokens.hover_bg)
+                    .opacity(if in_flight { 0.6 } else { 1.0 })
+                    .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                        if !app.app_state.shell_ui.vault_security.in_flight {
+                            on_disable_master_password(app, tx);
+                        }
+                    })
+                    .child(
+                        text("停用主密码（切换回系统钥匙串）")
+                            .font(TextStyle::new(11.0, 500.0))
+                            .color(tokens.fg_secondary)
+                            .single_line(),
+                    );
+                actions_row = actions_row.child(disable_btn);
+            }
+
+            password_card = password_card.child(actions_row);
+
+            let current_timeout = vault_status.auto_lock_timeout_secs.filter(|&s| s > 0);
+            let timeout_options: [(usize, Option<u64>, &'static str, &'static str); 5] = [
+                (0, None, SETTINGS_AUTOLOCK_OFF_BTN_KEY, "关闭"),
+                (1, Some(300), SETTINGS_AUTOLOCK_5M_BTN_KEY, "5 分钟"),
+                (2, Some(900), SETTINGS_AUTOLOCK_15M_BTN_KEY, "15 分钟"),
+                (3, Some(1800), SETTINGS_AUTOLOCK_30M_BTN_KEY, "30 分钟"),
+                (4, Some(3600), SETTINGS_AUTOLOCK_60M_BTN_KEY, "60 分钟"),
+            ];
+            let matched_preset = timeout_options.iter().any(|(_, v, _, _)| *v == current_timeout);
+            let timeout_desc = match current_timeout {
+                None => "无操作时不自动锁定 Vault（支持系统钥匙串与主密码模式）。".to_owned(),
+                Some(secs) if matched_preset => format!(
+                    "连续空闲 {} 分钟后自动锁定 Vault（已连接会话在后台保持不断开）。",
+                    secs / 60
+                ),
+                Some(secs) => format!("当前自定义空闲锁定阈值：{secs} 秒。"),
+            };
+
+            let mut auto_lock_segment = row()
+                .key(SETTINGS_AUTOLOCK_SEGMENT_KEY)
+                .w_full()
+                .h(28.0)
+                .px(2.0)
+                .py(2.0)
+                .gap(2.0)
+                .radius(6.0)
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_hairline)
+                .items_center()
+                .equal_columns(5);
+
+            for (idx, value, key, label) in timeout_options {
+                let active = current_timeout == value;
+                auto_lock_segment = auto_lock_segment.child(
+                    el().key(key)
+                        .role("radio")
+                        .label(format!("空闲自动锁定：{label}"))
+                        .h(22.0)
+                        .px(6.0)
+                        .radius(5.0)
+                        .items_center()
+                        .justify_center()
+                        .fill(if active {
+                            tokens.active_bg
+                        } else {
+                            Color::TRANSPARENT
+                        })
+                        .hover_fill(if active {
+                            tokens.active_bg
+                        } else {
+                            tokens.hover_bg
+                        })
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_select_auto_lock_timeout(app, value, tx);
+                        })
+                        .grid_cell(idx)
+                        .child(
+                            text(label)
+                                .font(TextStyle::new(11.0, if active { 600.0 } else { 400.0 }))
+                                .color(if active {
+                                    tokens.terminal_fg
+                                } else {
+                                    tokens.fg_muted
+                                })
+                                .single_line(),
+                        ),
+                );
+            }
+
+            let auto_lock_card = col()
+                .w_full()
+                .min_w(0.0)
+                .px(14.0)
+                .py(11.0)
+                .gap(8.0)
+                .radius(8.0)
+                .fill(tokens.surface_bg)
+                .border(1.0, tokens.border_hairline)
+                .child(
+                    col()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("空闲自动锁定")
+                                .font(TextStyle::new(12.0, 500.0))
+                                .color(tokens.terminal_fg),
+                        )
+                        .child(
+                            text(timeout_desc)
+                                .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                                .color(tokens.fg_muted)
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(auto_lock_segment);
+
+            col()
+                .key("settings-tab-body-vault")
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .px(14.0)
+                        .py(11.0)
+                        .gap(12.0)
+                        .radius(8.0)
+                        .items_center()
+                        .fill(tokens.surface_bg)
+                        .border(1.0, tokens.border_hairline)
+                        .child(
+                            col()
+                                .w(0.0)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(3.0)
+                                .child(
+                                    text("当前保护模式")
+                                        .font(TextStyle::new(12.0, 500.0))
+                                        .color(tokens.terminal_fg),
+                                )
+                                .child(
+                                    text(mode_desc)
+                                        .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                                        .color(tokens.fg_muted)
+                                        .w_full()
+                                        .wrap(),
+                                ),
+                        )
+                        .child(
+                            el().key(SETTINGS_VAULT_MODE_BADGE_KEY)
+                                .px(8.0)
+                                .py(3.0)
+                                .radius(5.0)
+                                .fill(mode_bg)
+                                .child(
+                                    text(mode_label)
+                                        .font(TextStyle::new(10.5, 600.0))
+                                        .color(mode_fg)
+                                        .single_line(),
+                                ),
+                        ),
+                )
+                .child(auto_lock_card)
+                .child(password_card)
+        }
     };
 
     let content_pane = col()
@@ -1886,7 +2407,7 @@ pub fn build_settings_modal(
         .key(SETTINGS_MODAL_KEY)
         .w_full()
         .max_w(660.0)
-        .h(420.0)
+        .h(480.0)
         .shrink()
         .min_h(0.0)
         .radius(12.0)

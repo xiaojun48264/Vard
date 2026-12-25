@@ -1346,6 +1346,10 @@ impl TickHost for DesktopHost {
         self.vault.handle_command(cmd, now_secs, &mut self.events)
     }
 
+    fn vault_envelope_switch_in_flight(&self) -> bool {
+        self.vault.is_envelope_switch_in_flight()
+    }
+
     fn handle_sftp_command(&mut self, cmd: AppCommand) -> bool {
         self.sftp.handle_command(cmd)
     }
