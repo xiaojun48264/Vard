@@ -572,6 +572,7 @@ fn build_tree_row_el<S: 'static>(
         } => {
             let host_id = host.host_id;
             let host_clone = host.clone();
+            let dispatch_select = Rc::clone(dispatch);
             let dispatch_open = Rc::clone(dispatch);
             let ctx_cb = on_context_menu.clone();
             let badge = EnvironmentTokens::badge_for(host.environment, tokens.dark);
@@ -630,11 +631,14 @@ fn build_tree_row_el<S: 'static>(
                     tokens.hover_bg
                 })
                 .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch_select(s, HostExplorerAction::SelectHost(host_id), tx);
+                })
+                .on_double_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch_open(
                         s,
                         HostExplorerAction::ActivateHost {
                             host_id,
-                            target: OpenHostTarget::CurrentTabSplit,
+                            target: OpenHostTarget::NewTab,
                         },
                         tx,
                     );
@@ -837,10 +841,10 @@ pub fn build_quick_connect_overlay<S: 'static>(
                         .map(|m| m.host.host_id)
                 };
                 if let Some(host_id) = chosen {
-                    let target = if ev.mods.shift || ev.mods.logo {
-                        OpenHostTarget::NewTab
-                    } else {
+                    let target = if ev.mods.shift {
                         OpenHostTarget::CurrentTabSplit
+                    } else {
+                        OpenHostTarget::NewTab
                     };
                     d_qc_key(
                         s,
@@ -950,7 +954,7 @@ pub fn build_quick_connect_overlay<S: 'static>(
                         .items_center()
                         .child(kbd_chip("↵", tokens))
                         .child(
-                            text("连接")
+                            text("新标签打开")
                                 .font(TextStyle::new(11.0, 400.0))
                                 .color(tokens.fg_muted),
                         ),
@@ -983,7 +987,7 @@ pub fn build_quick_connect_overlay<S: 'static>(
                     s,
                     HostExplorerAction::ChooseQuickConnectHost {
                         host_id,
-                        target: OpenHostTarget::CurrentTabSplit,
+                        target: OpenHostTarget::NewTab,
                     },
                     tx,
                 );

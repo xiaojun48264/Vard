@@ -393,11 +393,11 @@ impl HostExplorerState {
                 true
             }
             HostExplorerAction::SelectHost(host_id) => {
-                if self.selected_host_id == Some(host_id) {
-                    return false;
+                if self.selected_host_id != Some(host_id) {
+                    self.selected_host_id = Some(host_id);
+                    self.derive_dirty = true;
                 }
-                self.selected_host_id = Some(host_id);
-                self.derive_dirty = true;
+                host.push_command(AppCommand::FocusHostPane { host_id });
                 true
             }
             HostExplorerAction::ActivateHost { host_id, target } => {
@@ -783,10 +783,10 @@ impl HostExplorerState {
                 // never invoke `derive(host)` inside Phase 3 (`React`).
                 if let Some(selected) = self.quick_connect_matches.get(self.quick_connect_active) {
                     let host_id = selected.host.host_id;
-                    let target = if mods.shift || mods.super_key {
-                        OpenHostTarget::NewTab
-                    } else {
+                    let target = if mods.shift {
                         OpenHostTarget::CurrentTabSplit
+                    } else {
+                        OpenHostTarget::NewTab
                     };
                     self.selected_host_id = Some(host_id);
                     self.quick_connect_open = false;

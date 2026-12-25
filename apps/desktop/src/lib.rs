@@ -1269,6 +1269,7 @@ fn build_workspace_tab_bar(
     let _ = &mut top_row;
 
     col()
+        .key("vard-tab-bar-shell")
         .w_full()
         .child(top_row)
         .child(el().w_full().h(1.0).fill(tokens.border_hairline))
@@ -2023,6 +2024,7 @@ fn build_bottom_status_footer(app: &DesktopApp, tokens: &EnvironmentTokens) -> E
         );
 
     col()
+        .key("vard-bottom-footer-shell")
         .w_full()
         .child(el().w_full().h(1.0).fill(tokens.border_hairline))
         .child(
@@ -2296,7 +2298,39 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
 
     let unified_drawer = build_unified_right_drawer(app, tokens);
 
-    let shell_main = SplitView::new(active_content)
+    // Mount the Staging / Prod 25px caution strip inside the main terminal column (immediately
+    // below the workspace top bar) rather than above `SplitView`, so switching between Dev and
+    // Prod Tabs never shifts the Host Explorer sidebar vertically mid-click or mid-double-click.
+    let main_pane = if let Some(env_warning_bar) = build_environment_warning_bar(app, tokens) {
+        col()
+            .key("vard-main-pane-column")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .child(env_warning_bar)
+            .child(
+                el().key("vard-active-content-slot")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .child(active_content),
+            )
+    } else {
+        col()
+            .key("vard-main-pane-column")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .child(
+                el().key("vard-active-content-slot")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .child(active_content),
+            )
+    };
+
+    let shell_main = SplitView::new(main_pane)
         .sidebar(
             &app.app_state.host_explorer.sidebar_pane,
             |app: &mut DesktopApp| &mut app.app_state.host_explorer.sidebar_pane,
@@ -2332,11 +2366,6 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
 
     // 36px flush workspace top bar.
     base = base.child(tab_bar);
-
-    // 25px flush caution strip immediately below top bar for Staging / Prod.
-    if let Some(env_warning_bar) = build_environment_warning_bar(app, tokens) {
-        base = base.child(env_warning_bar);
-    }
 
     let focused_host_id = app
         .app_state
