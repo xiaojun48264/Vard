@@ -232,3 +232,57 @@ fn layered_routing_enforces_window_accelerator_before_plugins_after_plugins_glob
         KeyRouteOutcome::Unhandled
     );
 }
+
+#[test]
+fn ctrl_shift_l_and_cmd_shift_l_bind_to_lock_vault_while_bare_ctrl_l_passes_to_pty() {
+    let ctrl_shift = TerminalModifiers {
+        ctrl: true,
+        shift: true,
+        ..TerminalModifiers::NONE
+    };
+    let super_shift = TerminalModifiers {
+        super_key: true,
+        shift: true,
+        ..TerminalModifiers::NONE
+    };
+
+    for ch in ["l", "L"] {
+        for mods in [ctrl_shift, super_shift] {
+            assert_eq!(
+                route_key_layered(
+                    DEFAULT_BINDS,
+                    &TerminalKey::Text(ch.into()),
+                    mods,
+                    true,
+                    |_, _| false,
+                ),
+                KeyRouteOutcome::Bound {
+                    layer: BindLayer::WindowAccelerator,
+                    action: BindAction::LockVault,
+                },
+                "Ctrl/Cmd+Shift+{ch} must lock Vault even while terminal Pane has focus"
+            );
+            assert_eq!(
+                resolve_bind(&TerminalKey::Text(ch.into()), mods, false),
+                Some(BindAction::LockVault),
+                "Ctrl/Cmd+Shift+{ch} must also resolve when no terminal Pane has focus"
+            );
+        }
+    }
+
+    // Red Line #5: bare Ctrl+L must continue passing losslessly to the focused terminal PTY.
+    assert_eq!(
+        route_key_layered(
+            DEFAULT_BINDS,
+            &TerminalKey::Text("l".into()),
+            TerminalModifiers::CTRL,
+            true,
+            |_, _| false,
+        ),
+        KeyRouteOutcome::PassToTerminal
+    );
+    assert_eq!(
+        resolve_bind(&TerminalKey::Text("l".into()), TerminalModifiers::CTRL, true),
+        None
+    );
+}

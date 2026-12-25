@@ -94,6 +94,7 @@ impl VaultHost for FakeSnippetsHost {
             ssh_config_diagnostics: Vec::new(),
             managed_export_enabled: false,
             managed_include_configured: false,
+            auto_lock_timeout_secs: None,
             last_error: None,
         }
     }

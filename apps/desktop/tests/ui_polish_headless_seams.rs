@@ -21,7 +21,8 @@ use vard_desktop::ui_overlays::{
 };
 use vard_desktop::vault_runtime::VaultBootstrapConfig;
 use vard_desktop::{
-    DesktopApp, VAULT_UNLOCK_MODE_INDICATOR_KEY, VAULT_UNLOCK_TAB_PASSWORD_KEY, on_key, view,
+    DesktopApp, VAULT_LOCK_SCREEN_KEY, VAULT_PASSWORD_BOX_KEY, VAULT_UNLOCK_SUBMIT_BTN_KEY,
+    on_key, view,
 };
 use vault_core::{Argon2Params, HostGroup, InMemorySecretStore, VaultHostEntry, VaultSession};
 
@@ -858,7 +859,7 @@ fn sliding_background_indicators_glide_across_all_segmented_tabs_and_settings_na
     );
     assert!((nav_ind_0[0] - nav_ind_2[0]).abs() <= 1.0);
 
-    // 3. Vault Lock Screen: unlock-mode sliding indicator.
+    // 3. Vault Lock Screen: mode-aware Keyring lock screen (no obsolete 2-tab switcher or password box).
     rt.update(|app, _tx| {
         app.app_state.shell_ui.settings_open = false;
         app.app_state
@@ -871,17 +872,16 @@ fn sliding_background_indicators_glide_across_all_segmented_tabs_and_settings_na
     t += 0.05;
     rt.frame(t);
 
-    let vault_ind_0 = rt
-        .presented(VAULT_UNLOCK_MODE_INDICATOR_KEY)
-        .expect("vault unlock mode indicator at Keyring")
-        .0;
-    click_and_settle(&mut rt, VAULT_UNLOCK_TAB_PASSWORD_KEY, &mut t);
-    let vault_ind_1 = rt
-        .presented(VAULT_UNLOCK_MODE_INDICATOR_KEY)
-        .expect("vault unlock mode indicator at Master Password")
-        .0;
     assert!(
-        vault_ind_0[0] < vault_ind_1[0],
-        "vault unlock mode indicator must glide from Keyring to Master Password: {vault_ind_0:?}, {vault_ind_1:?}"
+        rt.presented(VAULT_LOCK_SCREEN_KEY).is_some(),
+        "Keyring lock screen must render cleanly after LockVault"
+    );
+    assert!(
+        rt.presented(VAULT_PASSWORD_BOX_KEY).is_none(),
+        "Keyring lock screen must omit irrelevant password input field"
+    );
+    assert!(
+        rt.presented(VAULT_UNLOCK_SUBMIT_BTN_KEY).is_some(),
+        "Keyring lock screen must present one-click unlock action"
     );
 }
