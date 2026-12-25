@@ -82,9 +82,12 @@ pub const NEW_TAB_BUTTON_KEY: &str = "vard-new-tab-btn";
 pub const SPLIT_H_BUTTON_KEY: &str = "vard-split-h-btn";
 pub const SPLIT_V_BUTTON_KEY: &str = "vard-split-v-btn";
 pub const VAULT_LOCK_BUTTON_KEY: &str = "vard-vault-lock-btn";
-pub const VAULT_UNLOCK_MODE_INDICATOR_KEY: &str = "vault-unlock-mode-indicator";
-pub const VAULT_UNLOCK_TAB_KEYRING_KEY: &str = "vault-unlock-tab-keyring";
-pub const VAULT_UNLOCK_TAB_PASSWORD_KEY: &str = "vault-unlock-tab-password";
+pub const VAULT_LOCK_SCREEN_KEY: &str = "vault-lock-screen";
+pub const VAULT_PASSWORD_BOX_KEY: &str = "vault-password-box";
+pub const VAULT_UNLOCK_SUBMIT_BTN_KEY: &str = "vault-unlock-submit-btn";
+pub const VAULT_LOCK_ERROR_KEY: &str = "vault-lock-error";
+pub const VAULT_LOCK_SETTINGS_HINT_KEY: &str = "vault-lock-settings-hint";
+pub const VAULT_POPOVER_MODE_BADGE_KEY: &str = "vault-popover-mode-badge";
 pub const VARD_CONF_EXPORT_TOGGLE_KEY: &str = "vard-ssh-export-toggle-btn";
 pub const VARD_CONF_INCLUDE_BANNER_KEY: &str = "vard-ssh-include-guidance";
 pub const SFTP_TOGGLE_BUTTON_KEY: &str = "vard-sftp-toggle-btn";
@@ -1269,6 +1272,7 @@ fn build_workspace_tab_bar(
     let _ = &mut top_row;
 
     col()
+        .key("vard-tab-bar-shell")
         .w_full()
         .child(top_row)
         .child(el().w_full().h(1.0).fill(tokens.border_hairline))
@@ -2023,6 +2027,7 @@ fn build_bottom_status_footer(app: &DesktopApp, tokens: &EnvironmentTokens) -> E
         );
 
     col()
+        .key("vard-bottom-footer-shell")
         .w_full()
         .child(el().w_full().h(1.0).fill(tokens.border_hairline))
         .child(
@@ -2296,7 +2301,39 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
 
     let unified_drawer = build_unified_right_drawer(app, tokens);
 
-    let shell_main = SplitView::new(active_content)
+    // Mount the Staging / Prod 25px caution strip inside the main terminal column (immediately
+    // below the workspace top bar) rather than above `SplitView`, so switching between Dev and
+    // Prod Tabs never shifts the Host Explorer sidebar vertically mid-click or mid-double-click.
+    let main_pane = if let Some(env_warning_bar) = build_environment_warning_bar(app, tokens) {
+        col()
+            .key("vard-main-pane-column")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .child(env_warning_bar)
+            .child(
+                el().key("vard-active-content-slot")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .child(active_content),
+            )
+    } else {
+        col()
+            .key("vard-main-pane-column")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .child(
+                el().key("vard-active-content-slot")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .child(active_content),
+            )
+    };
+
+    let shell_main = SplitView::new(main_pane)
         .sidebar(
             &app.app_state.host_explorer.sidebar_pane,
             |app: &mut DesktopApp| &mut app.app_state.host_explorer.sidebar_pane,
@@ -2332,11 +2369,6 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
 
     // 36px flush workspace top bar.
     base = base.child(tab_bar);
-
-    // 25px flush caution strip immediately below top bar for Staging / Prod.
-    if let Some(env_warning_bar) = build_environment_warning_bar(app, tokens) {
-        base = base.child(env_warning_bar);
-    }
 
     let focused_host_id = app
         .app_state
@@ -2427,7 +2459,7 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     // Overlay layer 3: Vault Popover (anchored top-right beneath Vault icon).
     if app.app_state.shell_ui.vault_popover_open {
         ui_overlays::build_vault_popover(
-            app.app_state.vault_status.managed_export_enabled,
+            &app.app_state.vault_status,
             tokens,
             |app: &mut DesktopApp, tx: &mut Tx| {
                 let next = !app.app_state.vault_status.managed_export_enabled;
@@ -2979,105 +3011,89 @@ fn translate_pointer_button(button: PointerButton) -> Option<MouseButton> {
     }
 }
 
+fn submit_vault_unlock(app: &mut DesktopApp, tx: &mut Tx) {
+    match app.app_state.vault_status.lock_state {
+        VaultLockState::Locked {
+            mode: app_kernel::VaultUnlockMode::Keyring,
+        } => {
+            app.app_state.vault_password_input.clear();
+            app.app_state.vault_password_edit.replace_text("");
+            app.dispatch_input(TickInput::Command(AppCommand::UnlockVaultWithKeyring), tx);
+        }
+        VaultLockState::Locked {
+            mode: app_kernel::VaultUnlockMode::Argon2id,
+        } => {
+            let password = take_vault_password_submission(&mut app.app_state);
+            app.dispatch_input(
+                TickInput::Command(AppCommand::UnlockVaultWithPassword { password }),
+                tx,
+            );
+        }
+        VaultLockState::KeyringUnavailableFallbackRequired { .. } => {
+            let password = take_vault_password_submission(&mut app.app_state);
+            app.dispatch_input(
+                TickInput::Command(AppCommand::InitializeVaultArgon2 { password }),
+                tx,
+            );
+        }
+        VaultLockState::Unlocked { .. } => {}
+    }
+}
+
+fn take_vault_password_submission(state: &mut AppState) -> app_kernel::RedactedString {
+    let raw = if !state.vault_password_edit.text.is_empty() {
+        state.vault_password_edit.text.clone()
+    } else {
+        state.vault_password_input.expose().to_owned()
+    };
+    let password = app_kernel::RedactedString::new(raw);
+    state.vault_password_input.clear();
+    state.vault_password_edit.replace_text("");
+    password
+}
+
 fn build_vault_lock_screen(
     app: &DesktopApp,
     cx: &mut Cx<DesktopApp>,
     tokens: &EnvironmentTokens,
 ) -> El {
     let status = &app.app_state.vault_status;
-    let argon2_fallback = matches!(
+    let is_keyring_mode = matches!(
+        status.lock_state,
+        VaultLockState::Locked {
+            mode: app_kernel::VaultUnlockMode::Keyring
+        }
+    );
+    let is_fallback = matches!(
         status.lock_state,
         VaultLockState::KeyringUnavailableFallbackRequired { .. }
     );
-    let use_argon2 = argon2_fallback || app.app_state.shell_ui.vault_unlock_argon2_tab;
 
-    let (title, subtitle) = match &status.lock_state {
+    let (title, subtitle, submit_a11y_label, submit_text) = match &status.lock_state {
         VaultLockState::KeyringUnavailableFallbackRequired { reason } => (
             "系统钥匙串不可用",
-            format!("请使用主密码解锁（{reason}）。"),
+            format!("请设置主密码以初始化并解锁 Vault（{reason}）。"),
+            "设置主密码并解锁凭据库",
+            "设置主密码并解锁",
         ),
-        VaultLockState::Locked { .. } | VaultLockState::Unlocked { .. } => {
-            ("Vault 已锁定", "输入密码以解锁主机与凭据。".to_owned())
+        VaultLockState::Locked {
+            mode: app_kernel::VaultUnlockMode::Keyring,
+        } => (
+            "Vault 已锁定",
+            "使用系统钥匙串快速解锁主机与凭据。".to_owned(),
+            "通过系统钥匙串解锁",
+            "通过系统钥匙串解锁",
+        ),
+        VaultLockState::Locked {
+            mode: app_kernel::VaultUnlockMode::Argon2id,
         }
+        | VaultLockState::Unlocked { .. } => (
+            "Vault 已锁定",
+            "输入主密码以解锁主机与凭据。".to_owned(),
+            "解锁凭据库",
+            "解锁 Vault",
+        ),
     };
-
-    let mode_idx = usize::from(use_argon2);
-    let mode_indicator = el()
-        .key(VAULT_UNLOCK_MODE_INDICATOR_KEY)
-        .h(26.0)
-        .radius(5.0)
-        .fill(tokens.active_bg)
-        .motion(tokens.kit.motion.control)
-        .a11y_hidden()
-        .grid_cell(mode_idx);
-
-    let mode_tabs = row()
-        .key("vault-unlock-mode-tabs")
-        .w_full()
-        .h(34.0)
-        .px(3.0)
-        .py(3.0)
-        .gap(3.0)
-        .radius(8.0)
-        .fill(tokens.surface_bg)
-        .border(1.0, tokens.border_hairline)
-        .items_center()
-        .equal_columns(2)
-        .child(mode_indicator)
-        .child(
-            el().key(VAULT_UNLOCK_TAB_KEYRING_KEY)
-                .role("tab")
-                .label("系统钥匙串解锁")
-                .h(26.0)
-                .radius(5.0)
-                .items_center()
-                .justify_center()
-                .fill(Color::TRANSPARENT)
-                .hover_fill(if !use_argon2 {
-                    Color::TRANSPARENT
-                } else {
-                    tokens.hover_bg
-                })
-                .on_press(|app: &mut DesktopApp, _tx: &mut Tx| {
-                    app.app_state.shell_ui.vault_unlock_argon2_tab = false;
-                })
-                .grid_cell(0)
-                .child(text("系统钥匙串").font(TextStyle::new(11.0, 500.0)).color(
-                    if !use_argon2 {
-                        tokens.terminal_fg
-                    } else {
-                        tokens.fg_muted
-                    },
-                )),
-        )
-        .child(
-            el().key(VAULT_UNLOCK_TAB_PASSWORD_KEY)
-                .role("tab")
-                .label("主密码")
-                .h(26.0)
-                .radius(5.0)
-                .items_center()
-                .justify_center()
-                .fill(Color::TRANSPARENT)
-                .hover_fill(if use_argon2 {
-                    Color::TRANSPARENT
-                } else {
-                    tokens.hover_bg
-                })
-                .on_press(|app: &mut DesktopApp, _tx: &mut Tx| {
-                    app.app_state.shell_ui.vault_unlock_argon2_tab = true;
-                })
-                .grid_cell(1)
-                .child(
-                    text("主密码")
-                        .font(TextStyle::new(11.0, 500.0))
-                        .color(if use_argon2 {
-                            tokens.terminal_fg
-                        } else {
-                            tokens.fg_muted
-                        }),
-                ),
-        );
 
     let mut card_content = col()
         .w_full()
@@ -3111,11 +3127,17 @@ fn build_vault_lock_screen(
                 .font(TextStyle::new(12.0, 400.0).lh(17.0))
                 .color(tokens.fg_secondary)
                 .wrap(),
-        )
-        .child(mode_tabs)
-        .child(
+        );
+
+    if !is_keyring_mode {
+        let placeholder = if is_fallback {
+            "设置新主密码..."
+        } else {
+            "输入主密码..."
+        };
+        card_content = card_content.child(
             row()
-                .key("vault-password-box")
+                .key(VAULT_PASSWORD_BOX_KEY)
                 .w_full()
                 .h(36.0)
                 .px(12.0)
@@ -3129,7 +3151,7 @@ fn build_vault_lock_screen(
                     el().w(0.0).grow(1.0).min_w(0.0).child(
                         TextInput::new(&app.app_state.vault_password_edit)
                             .label("主密码")
-                            .placeholder("输入主密码...")
+                            .placeholder(placeholder)
                             .secure()
                             .plain()
                             .width(None)
@@ -3143,26 +3165,13 @@ fn build_vault_lock_screen(
                                     );
                             })
                             .on_submit(|app: &mut DesktopApp, tx: &mut Tx| {
-                                let password = app_kernel::RedactedString::new(
-                                    app.app_state.vault_password_edit.text.clone(),
-                                );
-                                app.app_state.vault_password_input.clear();
-                                app.app_state.vault_password_edit.replace_text("");
-                                let cmd = match app.app_state.vault_status.lock_state {
-                                    VaultLockState::KeyringUnavailableFallbackRequired {
-                                        ..
-                                    } => AppCommand::InitializeVaultArgon2 { password },
-                                    VaultLockState::Locked { .. }
-                                    | VaultLockState::Unlocked { .. } => {
-                                        AppCommand::UnlockVaultWithPassword { password }
-                                    }
-                                };
-                                app.dispatch_input(TickInput::Command(cmd), tx);
+                                submit_vault_unlock(app, tx);
                             })
                             .build(&tokens.kit),
                     ),
                 ),
         );
+    }
 
     if let Some(err) = &status.last_error {
         card_content = card_content.child(
@@ -3173,7 +3182,7 @@ fn build_vault_lock_screen(
                 .fill(tokens.err_bg)
                 .child(
                     text(err.clone())
-                        .key("vault-lock-error")
+                        .key(VAULT_LOCK_ERROR_KEY)
                         .font(TextStyle::new(11.5, 500.0))
                         .color(tokens.err_fg)
                         .wrap(),
@@ -3182,9 +3191,9 @@ fn build_vault_lock_screen(
     }
 
     card_content = card_content.child(
-        el().key("vault-unlock-submit-btn")
+        el().key(VAULT_UNLOCK_SUBMIT_BTN_KEY)
             .role("button")
-            .label("解锁凭据库")
+            .label(submit_a11y_label)
             .w_full()
             .h(34.0)
             .radius(7.0)
@@ -3192,26 +3201,27 @@ fn build_vault_lock_screen(
             .justify_center()
             .fill(tokens.btn_primary_bg)
             .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
-                let password = std::mem::take(&mut app.app_state.vault_password_input);
-                let cmd = match app.app_state.vault_status.lock_state {
-                    VaultLockState::KeyringUnavailableFallbackRequired { .. } => {
-                        AppCommand::InitializeVaultArgon2 { password }
-                    }
-                    VaultLockState::Locked { .. } | VaultLockState::Unlocked { .. } => {
-                        AppCommand::UnlockVaultWithPassword { password }
-                    }
-                };
-                app.dispatch_input(TickInput::Command(cmd), tx);
+                submit_vault_unlock(app, tx);
             })
             .child(
-                text("解锁 Vault")
+                text(submit_text)
                     .font(TextStyle::new(12.0, 600.0))
                     .color(tokens.btn_primary_fg),
             ),
     );
 
+    if is_keyring_mode {
+        card_content = card_content.child(
+            text("如需主密码保护，可在「设置 → Vault 与安全」中启用。")
+                .key(VAULT_LOCK_SETTINGS_HINT_KEY)
+                .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                .color(tokens.fg_muted)
+                .wrap(),
+        );
+    }
+
     let card = col()
-        .key("vault-lock-screen")
+        .key(VAULT_LOCK_SCREEN_KEY)
         .w_full()
         .max_w(420.0)
         .shrink()

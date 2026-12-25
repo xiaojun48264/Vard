@@ -42,7 +42,6 @@ pub struct HostEditorState {
     pub user_edit: TextEdit,
     pub jump_chain_edit: TextEdit,
     pub tags_edit: TextEdit,
-    pub identity_file_edit: TextEdit,
     pub password_edit: TextEdit,
     pub passphrase_edit: TextEdit,
 }
@@ -81,7 +80,6 @@ impl HostEditorState {
             user_edit: TextEdit::default(),
             jump_chain_edit: TextEdit::default(),
             tags_edit: TextEdit::default(),
-            identity_file_edit: TextEdit::default(),
             password_edit: TextEdit::default(),
             passphrase_edit: TextEdit::default(),
         };
@@ -127,7 +125,6 @@ impl HostEditorState {
             user_edit: TextEdit::default(),
             jump_chain_edit: TextEdit::default(),
             tags_edit: TextEdit::default(),
-            identity_file_edit: TextEdit::default(),
             password_edit: TextEdit::default(),
             passphrase_edit: TextEdit::default(),
         };
@@ -156,9 +153,6 @@ impl HostEditorState {
         if self.tags_edit.text != self.tags {
             self.tags_edit.replace_text(&self.tags);
         }
-        if self.identity_file_edit.text != self.identity_file {
-            self.identity_file_edit.replace_text(&self.identity_file);
-        }
         if self.password_edit.text != self.password {
             self.password_edit.replace_text(&self.password);
         }
@@ -184,7 +178,6 @@ impl HostEditorState {
         self.user = self.user_edit.text.clone();
         self.jump_chain = self.jump_chain_edit.text.clone();
         self.tags = self.tags_edit.text.clone();
-        self.identity_file = self.identity_file_edit.text.clone();
         self.password = self.password_edit.text.clone();
         self.passphrase = self.passphrase_edit.text.clone();
         self.validation_error = None;
@@ -199,7 +192,6 @@ impl HostEditorState {
             HostEditorField::User => &self.user_edit,
             HostEditorField::JumpChain => &self.jump_chain_edit,
             HostEditorField::Tags => &self.tags_edit,
-            HostEditorField::IdentityFile => &self.identity_file_edit,
             HostEditorField::Password => &self.password_edit,
             HostEditorField::Passphrase => &self.passphrase_edit,
         }
@@ -214,7 +206,6 @@ impl HostEditorState {
             HostEditorField::User => &mut self.user_edit,
             HostEditorField::JumpChain => &mut self.jump_chain_edit,
             HostEditorField::Tags => &mut self.tags_edit,
-            HostEditorField::IdentityFile => &mut self.identity_file_edit,
             HostEditorField::Password => &mut self.password_edit,
             HostEditorField::Passphrase => &mut self.passphrase_edit,
         }
@@ -239,7 +230,6 @@ impl HostEditorState {
             HostEditorField::User => &mut self.user,
             HostEditorField::JumpChain => &mut self.jump_chain,
             HostEditorField::Tags => &mut self.tags,
-            HostEditorField::IdentityFile => &mut self.identity_file,
             HostEditorField::Password => &mut self.password,
             HostEditorField::Passphrase => &mut self.passphrase,
         }
@@ -276,7 +266,7 @@ impl HostEditorState {
     }
 
     pub fn step_field(&mut self, reverse: bool) {
-        const ORDER: [HostEditorField; 8] = [
+        const ORDER: [HostEditorField; 7] = [
             HostEditorField::Alias,
             HostEditorField::Label,
             HostEditorField::Hostname,
@@ -284,7 +274,6 @@ impl HostEditorState {
             HostEditorField::User,
             HostEditorField::JumpChain,
             HostEditorField::Tags,
-            HostEditorField::IdentityFile,
         ];
         let idx = ORDER
             .iter()

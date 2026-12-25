@@ -61,6 +61,7 @@ impl FakeVaultTickHost {
                 ssh_config_diagnostics: Vec::new(),
                 managed_export_enabled: true,
                 managed_include_configured: false,
+                auto_lock_timeout_secs: None,
                 last_error: None,
             },
             auto_lock_at: None,

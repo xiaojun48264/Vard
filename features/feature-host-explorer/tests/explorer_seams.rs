@@ -1,8 +1,9 @@
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use app_kernel::{
-    AppCommand, AppEvent, Environment, GroupId, HostDraft, HostExplorerHost, HostGroupSummary,
-    HostId, HostSource, HostSummary, OpenHostTarget, VaultHost, VaultLockState,
+    AppCommand, AppEvent, Environment, GroupId, HostAuthMode, HostDraft, HostExplorerHost,
+    HostGroupSummary, HostId, HostSource, HostSummary, OpenHostTarget, VaultHost, VaultLockState,
     VaultStatusProjection, VaultUnlockMode,
 };
 use feature_host_explorer::{
@@ -17,6 +18,7 @@ struct FakeHostExplorerHost {
     next_host_id: u64,
     next_group_id: u64,
     managed_export_enabled: bool,
+    default_ssh_key_dir: Option<PathBuf>,
     vault_dirty_calls: usize,
     vard_ssh_config_dirty_calls: usize,
     host_summaries_calls: std::cell::Cell<usize>,
@@ -33,6 +35,7 @@ impl FakeHostExplorerHost {
             next_host_id: 100,
             next_group_id: 10,
             managed_export_enabled: true,
+            default_ssh_key_dir: None,
             vault_dirty_calls: 0,
             vard_ssh_config_dirty_calls: 0,
             host_summaries_calls: std::cell::Cell::new(0),
@@ -90,6 +93,7 @@ impl VaultHost for FakeHostExplorerHost {
             ssh_config_diagnostics: Vec::new(),
             managed_export_enabled: self.managed_export_enabled,
             managed_include_configured: true,
+            auto_lock_timeout_secs: None,
             last_error: None,
         }
     }
@@ -102,6 +106,10 @@ impl VaultHost for FakeHostExplorerHost {
 
     fn group_summaries(&self) -> Vec<HostGroupSummary> {
         self.groups.clone()
+    }
+
+    fn default_ssh_key_dir(&self) -> Option<PathBuf> {
+        self.default_ssh_key_dir.clone()
     }
 
     fn upsert_host(&mut self, draft: HostDraft) -> Result<HostId, String> {
@@ -568,19 +576,19 @@ fn quick_connect_fuzzy_matches_and_filters_by_prod_and_jump_pills_and_emits_open
     assert_eq!(explorer.quick_connect_matches().len(), 1);
     assert_eq!(explorer.quick_connect_matches()[0].host.host_id, HostId(10));
 
-    // 4. Pressing Enter emits `AppCommand::OpenHostPane` (CurrentTabSplit) and closes Quick Connect.
+    // 4. Pressing Enter emits `AppCommand::OpenHostPane` (NewTab) and closes Quick Connect.
     assert!(explorer.react_key(&TerminalKey::Enter, TerminalModifiers::NONE, &mut host));
     assert!(!explorer.is_quick_connect_open());
     assert_eq!(
         host.commands,
         vec![AppCommand::OpenHostPane {
             host_id: HostId(10),
-            target: OpenHostTarget::CurrentTabSplit,
+            target: OpenHostTarget::NewTab,
         }]
     );
     host.commands.clear();
 
-    // 5. Re-open, navigate down with ArrowDown, press Shift+Enter -> OpenHostTarget::NewTab.
+    // 5. Re-open, navigate down with ArrowDown, press Shift+Enter -> OpenHostTarget::CurrentTabSplit.
     explorer.open_quick_connect();
     explorer.derive(&host);
     assert!(explorer.react_key(&TerminalKey::Down, TerminalModifiers::NONE, &mut host));
@@ -592,7 +600,7 @@ fn quick_connect_fuzzy_matches_and_filters_by_prod_and_jump_pills_and_emits_open
         host.commands,
         vec![AppCommand::OpenHostPane {
             host_id: second_host_id,
-            target: OpenHostTarget::NewTab,
+            target: OpenHostTarget::CurrentTabSplit,
         }]
     );
 }
@@ -978,4 +986,142 @@ fn host_editor_group_selection_defaults_to_none_and_supports_clearing() {
 
     assert!(explorer.react_action(HostExplorerAction::SetEditorGroup(None), &mut host));
     assert_eq!(explorer.editor().group_id, None);
+}
+
+#[test]
+fn sidebar_select_host_highlights_and_emits_focus_command_without_opening_connection() {
+    let mut host = FakeHostExplorerHost::new();
+    host.vault_hosts.push(HostSummary {
+        host_id: HostId(42),
+        alias: "prod-db-01".to_owned(),
+        label: "Prod DB 01".to_owned(),
+        hostname: "10.0.1.42".to_owned(),
+        port: 22,
+        user: Some("ops".to_owned()),
+        environment: Environment::Prod,
+        group_id: None,
+        jump_chain: Vec::new(),
+        auth_mode: app_kernel::HostAuthMode::Agent,
+        has_saved_password: false,
+        identity_file: None,
+        export_to_ssh_config: true,
+        strict_danger_guard: false,
+        auto_expect: false,
+        auto_tmux_session: None,
+        tags: Vec::new(),
+        source: HostSource::Vault,
+    });
+
+    let mut explorer = HostExplorerState::new();
+    explorer.derive(&host);
+    assert_eq!(explorer.selected_host_id(), None);
+
+    // First single-click selects the Host and requests focusing any already-open Pane/Tab
+    // without dialing a new connection (`OpenHostPane`).
+    assert!(explorer.react_action(HostExplorerAction::SelectHost(HostId(42)), &mut host));
+    assert_eq!(explorer.selected_host_id(), Some(HostId(42)));
+    assert_eq!(
+        host.commands,
+        vec![AppCommand::FocusHostPane {
+            host_id: HostId(42),
+        }]
+    );
+    host.commands.clear();
+
+    // Repeated single-click on the already-selected Host MUST still emit `FocusHostPane`
+    // so the workspace cycles across multiple open Tabs/Panes for that Host.
+    assert!(explorer.react_action(HostExplorerAction::SelectHost(HostId(42)), &mut host));
+    assert_eq!(explorer.selected_host_id(), Some(HostId(42)));
+    assert_eq!(
+        host.commands,
+        vec![AppCommand::FocusHostPane {
+            host_id: HostId(42),
+        }]
+    );
+    host.commands.clear();
+
+    // Double-click activation emits `OpenHostPane` targeting a brand-new Tab.
+    assert!(explorer.react_action(
+        HostExplorerAction::ActivateHost {
+            host_id: HostId(42),
+            target: OpenHostTarget::NewTab,
+        },
+        &mut host,
+    ));
+    assert_eq!(
+        host.commands,
+        vec![AppCommand::OpenHostPane {
+            host_id: HostId(42),
+            target: OpenHostTarget::NewTab,
+        }]
+    );
+    assert_eq!(OpenHostTarget::default(), OpenHostTarget::NewTab);
+}
+
+#[test]
+fn host_editor_identity_file_action_sets_clears_and_persists_without_clobbering_on_edit_sync() {
+    let mut host = FakeHostExplorerHost::new();
+    host.default_ssh_key_dir = Some(PathBuf::from("/tmp/vard-home/.ssh"));
+
+    let mut explorer = HostExplorerState::new();
+    explorer.derive(&host);
+    assert_eq!(
+        explorer.default_ssh_key_dir(),
+        Some(Path::new("/tmp/vard-home/.ssh"))
+    );
+
+    // Create mode: pick private-key auth, pick a key file, edit another text field, then save.
+    assert!(explorer.react_action(
+        HostExplorerAction::OpenNewHostEditor { group_id: None },
+        &mut host,
+    ));
+    assert!(explorer.react_action(
+        HostExplorerAction::SetEditorAuthMode(HostAuthMode::PrivateKey),
+        &mut host,
+    ));
+    assert!(explorer.react_action(
+        HostExplorerAction::SetEditorIdentityFile(Some("/tmp/vard-home/.ssh/id_ed25519".to_owned())),
+        &mut host,
+    ));
+    assert_eq!(
+        explorer.editor().identity_file,
+        "/tmp/vard-home/.ssh/id_ed25519"
+    );
+
+    // Syncing text edits for other fields must never overwrite the picked identity_file path.
+    explorer.editor_mut().alias_edit.replace_text("key-box");
+    explorer.editor_mut().hostname_edit.replace_text("10.0.8.8");
+    assert!(explorer.react_action(HostExplorerAction::SyncEditorFromEdits, &mut host));
+    assert_eq!(
+        explorer.editor().identity_file,
+        "/tmp/vard-home/.ssh/id_ed25519"
+    );
+
+    // Clear in create mode, then re-select and save.
+    assert!(explorer.react_action(HostExplorerAction::SetEditorIdentityFile(None), &mut host));
+    assert_eq!(explorer.editor().identity_file, "");
+    assert!(!explorer.react_action(HostExplorerAction::SetEditorIdentityFile(None), &mut host));
+    assert!(explorer.react_action(
+        HostExplorerAction::SetEditorIdentityFile(Some("/tmp/vard-home/.ssh/id_ed25519".to_owned())),
+        &mut host,
+    ));
+    assert!(explorer.react_action(HostExplorerAction::SaveHostEditor, &mut host));
+    assert_eq!(host.vault_hosts.len(), 1);
+    let saved_id = host.vault_hosts[0].host_id;
+    assert_eq!(
+        host.vault_hosts[0].identity_file.as_deref(),
+        Some("/tmp/vard-home/.ssh/id_ed25519")
+    );
+
+    // Edit mode: open saved host, clear identity_file, save -> persists None.
+    explorer.derive(&host);
+    assert!(explorer.react_action(HostExplorerAction::OpenEditHostEditor(saved_id), &mut host));
+    assert_eq!(
+        explorer.editor().identity_file,
+        "/tmp/vard-home/.ssh/id_ed25519"
+    );
+    assert!(explorer.react_action(HostExplorerAction::SetEditorIdentityFile(None), &mut host));
+    assert_eq!(explorer.editor().identity_file, "");
+    assert!(explorer.react_action(HostExplorerAction::SaveHostEditor, &mut host));
+    assert_eq!(host.vault_hosts[0].identity_file, None);
 }
