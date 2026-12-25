@@ -150,7 +150,10 @@ enum PersistOutcome {
     SwitchToKeyringCompleted {
         result: Result<VaultEnvelope, VaultError>,
     },
-    SshConfigReloaded(SshConfigImportResult),
+    SshConfigReloaded {
+        imported: SshConfigImportResult,
+        default_ssh_key_dir: Option<PathBuf>,
+    },
     BackupExported {
         path: String,
     },
@@ -255,7 +258,12 @@ impl PersistWorker {
                             PersistOutcome::SwitchToKeyringCompleted { result }
                         }
                         PersistJob::ReloadSshConfig { home_dir } => {
-                            PersistOutcome::SshConfigReloaded(import_ssh_config_readonly(&home_dir))
+                            let default_ssh_key_dir = resolve_ssh_key_dir(&home_dir);
+                            let imported = import_ssh_config_readonly(&home_dir);
+                            PersistOutcome::SshConfigReloaded {
+                                imported,
+                                default_ssh_key_dir,
+                            }
                         }
                         PersistJob::ExportEncryptedBackup {
                             path,
@@ -350,6 +358,7 @@ pub struct VaultRuntime {
     session: Option<VaultSession>,
     lock_state: VaultLockState,
     ssh_import: SshConfigImportResult,
+    default_ssh_key_dir: Option<PathBuf>,
     last_error: Option<String>,
     vault_dirty: bool,
     vault_persist_pending: bool,
@@ -366,6 +375,7 @@ impl VaultRuntime {
     /// touching real OS Keyring or `~/.ssh/config`.
     pub fn new_ephemeral(waker_slot: Arc<Mutex<Option<Waker>>>) -> Self {
         let config = VaultBootstrapConfig::ephemeral_in_memory();
+        let default_ssh_key_dir = resolve_ssh_key_dir(&config.home_dir);
         Self {
             config,
             ephemeral: true,
@@ -375,6 +385,7 @@ impl VaultRuntime {
                 mode: VaultUnlockMode::Keyring,
             },
             ssh_import: SshConfigImportResult::default(),
+            default_ssh_key_dir,
             last_error: None,
             vault_dirty: false,
             vault_persist_pending: false,
@@ -395,6 +406,7 @@ impl VaultRuntime {
         waker_slot: Arc<Mutex<Option<Waker>>>,
         now_secs: f64,
     ) -> Self {
+        let default_ssh_key_dir = resolve_ssh_key_dir(&config.home_dir);
         let ssh_import = import_ssh_config_readonly(&config.home_dir);
         let mut pending_events = Vec::new();
         let mut last_error = None;
@@ -474,6 +486,7 @@ impl VaultRuntime {
             session,
             lock_state,
             ssh_import,
+            default_ssh_key_dir,
             last_error,
             vault_dirty: false,
             vault_persist_pending: false,
@@ -488,6 +501,10 @@ impl VaultRuntime {
 
     pub fn home_dir(&self) -> &Path {
         &self.config.home_dir
+    }
+
+    pub fn default_ssh_key_dir(&self) -> Option<PathBuf> {
+        self.default_ssh_key_dir.clone()
     }
 
     fn current_data(&self) -> Option<&VaultData> {
@@ -1198,9 +1215,13 @@ impl VaultRuntime {
                         }
                     }
                 }
-                PersistOutcome::SshConfigReloaded(imported) => {
+                PersistOutcome::SshConfigReloaded {
+                    imported,
+                    default_ssh_key_dir,
+                } => {
                     let host_count = imported.hosts.len();
                     self.ssh_import = imported;
+                    self.default_ssh_key_dir = default_ssh_key_dir;
                     out_events.push(AppEvent::SshConfigReloaded { host_count });
                 }
                 PersistOutcome::BackupExported { path } => {
@@ -1640,6 +1661,17 @@ fn default_os_username() -> String {
     std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
         .unwrap_or_else(|_| "root".to_owned())
+}
+
+/// Resolves the default directory for SSH private-key file pickers (`~/.ssh` when present,
+/// falling back to `home_dir`). Called off the Rune UI thread during bootstrap or reload.
+fn resolve_ssh_key_dir(home_dir: &Path) -> Option<PathBuf> {
+    let ssh_dir = home_dir.join(".ssh");
+    if ssh_dir.is_dir() {
+        Some(ssh_dir)
+    } else {
+        Some(home_dir.to_path_buf())
+    }
 }
 
 fn expand_tilde(path: &str, home_dir: &Path) -> PathBuf {
