@@ -151,6 +151,10 @@ pub struct VaultSettings {
     /// Whether managed export to `~/.ssh/config.d/vard.conf` is enabled.
     #[serde(default)]
     pub managed_ssh_config_export_enabled: bool,
+    /// Whether the unified right tool drawer (`SFTP` / `Tunnels` / `Snippets`) stays synchronized
+    /// across all workspace **Tabs** instead of being tracked independently per **Tab**.
+    #[serde(default)]
+    pub sync_right_drawer_across_tabs: bool,
 }
 
 impl Default for VaultSettings {
@@ -158,6 +162,7 @@ impl Default for VaultSettings {
         Self {
             auto_lock_timeout_secs: Some(900),
             managed_ssh_config_export_enabled: false,
+            sync_right_drawer_across_tabs: false,
         }
     }
 }

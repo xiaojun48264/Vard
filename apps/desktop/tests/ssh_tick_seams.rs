@@ -112,6 +112,7 @@ impl VaultHost for FakeSshHost {
             ssh_config_diagnostics: Vec::new(),
             managed_export_enabled: false,
             managed_include_configured: false,
+            sync_right_drawer_across_tabs: false,
             last_error: None,
         }
     }
@@ -669,6 +670,7 @@ impl VaultHost for MultiPaneFakeSshHost {
             ssh_config_diagnostics: Vec::new(),
             managed_export_enabled: false,
             managed_include_configured: false,
+            sync_right_drawer_across_tabs: false,
             last_error: None,
         }
     }

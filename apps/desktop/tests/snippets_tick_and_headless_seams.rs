@@ -152,6 +152,7 @@ impl VaultHost for FakeSnippetsTickHost {
             ssh_config_diagnostics: Vec::new(),
             managed_export_enabled: false,
             managed_include_configured: false,
+            sync_right_drawer_across_tabs: false,
             last_error: None,
         }
     }

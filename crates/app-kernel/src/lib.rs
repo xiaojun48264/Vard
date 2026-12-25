@@ -244,6 +244,9 @@ pub enum AppCommand {
     SetManagedSshConfigExport {
         enabled: bool,
     },
+    SetSyncRightDrawerAcrossTabs {
+        enabled: bool,
+    },
     ExportEncryptedBackup {
         path: String,
         password: RedactedString,
@@ -360,6 +363,8 @@ pub enum AppCommand {
     /// Dismisses the active `auto-expect` visual trigger banner/toast in the UI.
     DismissAutoExpectNotice,
     ToggleSnippetsPanel,
+    /// Closes whichever sub-panel is currently open in the unified right tool drawer.
+    CloseRightDrawer,
     /// Manually wakes any active reconnect backoff sleep (or initiates immediate reconnect) for
     /// `host_id` without blocking the Rune GPU UI thread.
     ReconnectHost {

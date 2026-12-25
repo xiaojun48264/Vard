@@ -126,6 +126,7 @@ pub struct VaultStatusProjection {
     pub ssh_config_diagnostics: Vec<String>,
     pub managed_export_enabled: bool,
     pub managed_include_configured: bool,
+    pub sync_right_drawer_across_tabs: bool,
     pub last_error: Option<String>,
 }
 

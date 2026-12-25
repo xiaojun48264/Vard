@@ -381,18 +381,7 @@ impl DesktopApp {
     }
 
     fn close_right_drawer(&mut self, tx: &mut Tx) {
-        self.app_state.shell_ui.right_drawer_tab = None;
-        if self.app_state.sftp.panel_open() {
-            self.dispatch_input(TickInput::Command(AppCommand::SftpTogglePanel), tx);
-        }
-        if self.app_state.port_forward.is_panel_open() {
-            self.dispatch_input(TickInput::Command(AppCommand::TunnelTogglePanel), tx);
-        }
-        if self.app_state.snippets.panel_open() {
-            self.dispatch_input(TickInput::Command(AppCommand::ToggleSnippetsPanel), tx);
-        }
-        self.app_state.sftp_inspector.set_open(false);
-        let _ = tx;
+        self.dispatch_input(TickInput::Command(AppCommand::CloseRightDrawer), tx);
     }
 
     fn execute_context_menu_action(&mut self, action: ContextMenuAction, tx: &mut Tx) {
@@ -2540,6 +2529,7 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             app.app_state.shell_ui.settings_tab,
             app.app_state.shell_ui.theme_mode,
             system_dark,
+            app.app_state.vault_status.sync_right_drawer_across_tabs,
             tokens,
             |app: &mut DesktopApp, tab: SettingsTab, _tx: &mut Tx| {
                 app.app_state.shell_ui.settings_tab = tab;
@@ -2552,6 +2542,12 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                 if mode.resolve(system_dark) != prev_dark {
                     tx.instant();
                 }
+            },
+            |app: &mut DesktopApp, enabled: bool, tx: &mut Tx| {
+                app.dispatch_input(
+                    TickInput::Command(AppCommand::SetSyncRightDrawerAcrossTabs { enabled }),
+                    tx,
+                );
             },
             |app: &mut DesktopApp, _tx: &mut Tx| {
                 app.app_state.shell_ui.settings_open = false;

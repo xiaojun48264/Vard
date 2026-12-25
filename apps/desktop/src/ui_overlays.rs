@@ -1,6 +1,8 @@
 //! Desktop shell overlays, popovers, Launch canvas, Connection Lifecycle views, pointer-anchored
 //! Context Menu, and Universal Secondary Delete Confirmation modal matching `vard_design_final.html`.
 
+use std::collections::HashMap;
+
 use app_kernel::{Environment, GroupId, HostId, HostSummary, PaneId, TabId, VaultHost};
 use app_kit::{EnvironmentTokens, icons};
 use rune::{
@@ -17,6 +19,7 @@ pub const TRANSPORT_POPOVER_KEY: &str = "vard-transport-popover";
 pub const SETTINGS_MODAL_KEY: &str = "vard-settings-modal";
 pub const SETTINGS_NAV_INDICATOR_KEY: &str = "settings-nav-indicator";
 pub const SETTINGS_THEME_INDICATOR_KEY: &str = "settings-theme-indicator";
+pub const SETTINGS_SYNC_RIGHT_DRAWER_TOGGLE_KEY: &str = "settings-sync-right-drawer-toggle";
 pub const SSH_DIAG_MODAL_KEY: &str = "vard-ssh-diag-modal";
 pub const CONTEXT_MENU_KEY: &str = "vard-context-menu";
 pub const CONFIRM_DELETE_MODAL_KEY: &str = "vard-confirm-delete-modal";
@@ -194,6 +197,8 @@ pub struct DeleteConfirmState {
 #[derive(Debug, Default)]
 pub struct DesktopShellUi {
     pub right_drawer_tab: Option<RightDrawerTab>,
+    /// Per-**Tab** remembered right tool drawer sub-panel (`None` / absent = collapsed).
+    pub per_tab_right_drawer: HashMap<TabId, Option<RightDrawerTab>>,
     pub metrics_popover_open: bool,
     pub transport_popover_open: bool,
     pub vault_popover_open: bool,
@@ -1408,9 +1413,11 @@ pub fn build_settings_modal(
     active_tab: SettingsTab,
     theme_mode: ThemeMode,
     system_dark: bool,
+    sync_right_drawer_across_tabs: bool,
     tokens: &EnvironmentTokens,
     on_select_tab: impl Fn(&mut DesktopApp, SettingsTab, &mut Tx) + Copy + 'static,
     on_select_theme: impl Fn(&mut DesktopApp, ThemeMode, &mut Tx) + Copy + 'static,
+    on_toggle_sync_right_drawer: impl Fn(&mut DesktopApp, bool, &mut Tx) + Copy + 'static,
     on_close: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
     overlays: &mut Vec<El>,
 ) {
@@ -1633,6 +1640,86 @@ pub fn build_settings_modal(
                             ),
                     )
                     .child(theme_segment),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .px(14.0)
+                    .py(12.0)
+                    .gap(12.0)
+                    .radius(8.0)
+                    .items_center()
+                    .fill(tokens.surface_bg)
+                    .border(1.0, tokens.border_hairline)
+                    .child(
+                        col()
+                            .w(0.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(3.0)
+                            .child(
+                                text("右侧面板跨标签同步")
+                                    .font(TextStyle::new(12.0, 500.0))
+                                    .color(tokens.terminal_fg),
+                            )
+                            .child(
+                                text("开启后，SFTP / 隧道 / 片段抽屉在切换标签时保持全局同步；关闭时各标签独立记忆。")
+                                    .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                                    .color(tokens.fg_muted)
+                                    .w_full()
+                                    .wrap(),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .key(SETTINGS_SYNC_RIGHT_DRAWER_TOGGLE_KEY)
+                            .role("switch")
+                            .label("右侧面板跨标签同步")
+                            .h(28.0)
+                            .px(10.0)
+                            .gap(6.0)
+                            .radius(6.0)
+                            .items_center()
+                            .justify_center()
+                            .fill(if sync_right_drawer_across_tabs {
+                                tokens.ok_bg
+                            } else {
+                                tokens.chrome_bg
+                            })
+                            .border(1.0, tokens.border_hairline)
+                            .hover_fill(tokens.hover_bg)
+                            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                on_toggle_sync_right_drawer(
+                                    app,
+                                    !sync_right_drawer_across_tabs,
+                                    tx,
+                                );
+                            })
+                            .child(
+                                el().size(6.0, 6.0).radius(3.0).fill(
+                                    if sync_right_drawer_across_tabs {
+                                        tokens.ok_fg
+                                    } else {
+                                        tokens.fg_muted
+                                    },
+                                ),
+                            )
+                            .child(
+                                text(if sync_right_drawer_across_tabs {
+                                    "开启"
+                                } else {
+                                    "关闭"
+                                })
+                                .font(TextStyle::new(11.0, 600.0))
+                                .color(if sync_right_drawer_across_tabs {
+                                    tokens.ok_fg
+                                } else {
+                                    tokens.fg_muted
+                                })
+                                .single_line(),
+                            ),
+                    ),
             ),
         SettingsTab::Plugins => col()
             .key("settings-tab-body-plugins")
