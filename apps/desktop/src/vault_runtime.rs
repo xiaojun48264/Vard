@@ -26,11 +26,11 @@ use ssh_core::{
     TotpSecret,
 };
 use vault_core::{
-    Argon2Params, EnvelopeSwitchContext, HostGroup, InMemorySecretStore, MergedHost,
-    OsKeyringSecretStore, SecretStore, SecretString, SnippetRecord, SshConfigImportResult,
-    UnlockMode, VaultData, VaultEnvelope, VaultError, VaultHostEntry, VaultSession,
-    atomic_write_private, export_managed_ssh_config_atomic, import_ssh_config_readonly,
-    merge_vault_and_ssh_hosts,
+    Argon2Params, DEFAULT_ARGON2_AUTO_LOCK_TIMEOUT_SECS, EnvelopeSwitchContext, HostGroup,
+    InMemorySecretStore, MergedHost, OsKeyringSecretStore, SecretStore, SecretString,
+    SnippetRecord, SshConfigImportResult, UnlockMode, VaultData, VaultEnvelope, VaultError,
+    VaultHostEntry, VaultSession, atomic_write_private, export_managed_ssh_config_atomic,
+    import_ssh_config_readonly, merge_vault_and_ssh_hosts,
 };
 
 use crate::ssh_launch::SshLaunchConfig;
@@ -100,6 +100,10 @@ enum PersistJob {
         password: RedactedString,
         now_secs: f64,
     },
+    UnlockWithKeyring {
+        session: Box<VaultSession>,
+        now_secs: f64,
+    },
     InitializeArgon2 {
         vault_path: PathBuf,
         secret_store: Arc<dyn SecretStore>,
@@ -150,7 +154,10 @@ enum PersistOutcome {
     SwitchToKeyringCompleted {
         result: Result<VaultEnvelope, VaultError>,
     },
-    SshConfigReloaded(SshConfigImportResult),
+    SshConfigReloaded {
+        imported: SshConfigImportResult,
+        default_ssh_key_dir: Option<PathBuf>,
+    },
     BackupExported {
         path: String,
     },
@@ -222,6 +229,16 @@ impl PersistWorker {
                                 .map_err(|err| err.to_string());
                             PersistOutcome::UnlockCompleted { session, result }
                         }
+                        PersistJob::UnlockWithKeyring {
+                            mut session,
+                            now_secs,
+                        } => {
+                            let result = session
+                                .unlock_via_keyring(now_secs)
+                                .map(|()| map_unlock_mode(session.mode()))
+                                .map_err(|err| err.to_string());
+                            PersistOutcome::UnlockCompleted { session, result }
+                        }
                         PersistJob::InitializeArgon2 {
                             vault_path,
                             secret_store,
@@ -255,7 +272,12 @@ impl PersistWorker {
                             PersistOutcome::SwitchToKeyringCompleted { result }
                         }
                         PersistJob::ReloadSshConfig { home_dir } => {
-                            PersistOutcome::SshConfigReloaded(import_ssh_config_readonly(&home_dir))
+                            let default_ssh_key_dir = resolve_ssh_key_dir(&home_dir);
+                            let imported = import_ssh_config_readonly(&home_dir);
+                            PersistOutcome::SshConfigReloaded {
+                                imported,
+                                default_ssh_key_dir,
+                            }
                         }
                         PersistJob::ExportEncryptedBackup {
                             path,
@@ -350,12 +372,14 @@ pub struct VaultRuntime {
     session: Option<VaultSession>,
     lock_state: VaultLockState,
     ssh_import: SshConfigImportResult,
+    default_ssh_key_dir: Option<PathBuf>,
     last_error: Option<String>,
     vault_dirty: bool,
     vault_persist_pending: bool,
     vard_ssh_config_dirty: bool,
     unlock_in_flight: bool,
     envelope_switch_in_flight: bool,
+    auto_lock_defaulted_for_switch: bool,
     jump_hop_labels: Mutex<HashMap<HostId, String>>,
     pending_events: Vec<AppEvent>,
     persist_worker: PersistWorker,
@@ -366,6 +390,7 @@ impl VaultRuntime {
     /// touching real OS Keyring or `~/.ssh/config`.
     pub fn new_ephemeral(waker_slot: Arc<Mutex<Option<Waker>>>) -> Self {
         let config = VaultBootstrapConfig::ephemeral_in_memory();
+        let default_ssh_key_dir = resolve_ssh_key_dir(&config.home_dir);
         Self {
             config,
             ephemeral: true,
@@ -375,12 +400,14 @@ impl VaultRuntime {
                 mode: VaultUnlockMode::Keyring,
             },
             ssh_import: SshConfigImportResult::default(),
+            default_ssh_key_dir,
             last_error: None,
             vault_dirty: false,
             vault_persist_pending: false,
             vard_ssh_config_dirty: false,
             unlock_in_flight: false,
             envelope_switch_in_flight: false,
+            auto_lock_defaulted_for_switch: false,
             jump_hop_labels: Mutex::new(HashMap::new()),
             pending_events: Vec::new(),
             persist_worker: PersistWorker::spawn(waker_slot),
@@ -395,6 +422,7 @@ impl VaultRuntime {
         waker_slot: Arc<Mutex<Option<Waker>>>,
         now_secs: f64,
     ) -> Self {
+        let default_ssh_key_dir = resolve_ssh_key_dir(&config.home_dir);
         let ssh_import = import_ssh_config_readonly(&config.home_dir);
         let mut pending_events = Vec::new();
         let mut last_error = None;
@@ -474,12 +502,14 @@ impl VaultRuntime {
             session,
             lock_state,
             ssh_import,
+            default_ssh_key_dir,
             last_error,
             vault_dirty: false,
             vault_persist_pending: false,
             vard_ssh_config_dirty: false,
             unlock_in_flight: false,
             envelope_switch_in_flight: false,
+            auto_lock_defaulted_for_switch: false,
             jump_hop_labels: Mutex::new(HashMap::new()),
             pending_events,
             persist_worker: PersistWorker::spawn(waker_slot),
@@ -488,6 +518,10 @@ impl VaultRuntime {
 
     pub fn home_dir(&self) -> &Path {
         &self.config.home_dir
+    }
+
+    pub fn default_ssh_key_dir(&self) -> Option<PathBuf> {
+        self.default_ssh_key_dir.clone()
     }
 
     fn current_data(&self) -> Option<&VaultData> {
@@ -511,17 +545,24 @@ impl VaultRuntime {
     }
 
     pub fn status(&self) -> VaultStatusProjection {
-        let (snippet_count, tunnel_count, managed_export_enabled, sync_right_drawer_across_tabs) =
-            self.current_data()
-                .map(|d| {
-                    (
-                        d.snippets.len(),
-                        d.tunnels.len(),
-                        d.settings.managed_ssh_config_export_enabled,
-                        d.settings.sync_right_drawer_across_tabs,
-                    )
-                })
-                .unwrap_or((0, 0, false, false));
+        let (
+            snippet_count,
+            tunnel_count,
+            managed_export_enabled,
+            auto_lock_timeout_secs,
+            sync_right_drawer_across_tabs,
+        ) = self
+            .current_data()
+            .map(|d| {
+                (
+                    d.snippets.len(),
+                    d.tunnels.len(),
+                    d.settings.managed_ssh_config_export_enabled,
+                    d.settings.auto_lock_timeout_secs,
+                    d.settings.sync_right_drawer_across_tabs,
+                )
+            })
+            .unwrap_or((0, 0, false, None, false));
         let merged_count = self.merged_hosts().len();
 
         VaultStatusProjection {
@@ -537,6 +578,7 @@ impl VaultRuntime {
                 .collect(),
             managed_export_enabled,
             managed_include_configured: self.ssh_import.include_configured,
+            auto_lock_timeout_secs,
             sync_right_drawer_across_tabs,
             last_error: self.last_error.clone(),
         }
@@ -1158,6 +1200,8 @@ impl VaultRuntime {
                 }
                 PersistOutcome::SwitchToArgon2Completed { result } => {
                     self.envelope_switch_in_flight = false;
+                    let defaulted_auto_lock =
+                        std::mem::take(&mut self.auto_lock_defaulted_for_switch);
                     match result {
                         Ok(new_envelope) => {
                             if let Some(session) = self.session.as_mut() {
@@ -1172,6 +1216,12 @@ impl VaultRuntime {
                             }
                         }
                         Err(reason) => {
+                            if defaulted_auto_lock
+                                && let Some(session) = self.session.as_mut()
+                                && let Ok(data) = session.data_mut()
+                            {
+                                data.settings.auto_lock_timeout_secs = None;
+                            }
                             self.last_error = Some(reason);
                         }
                     }
@@ -1200,9 +1250,13 @@ impl VaultRuntime {
                         }
                     }
                 }
-                PersistOutcome::SshConfigReloaded(imported) => {
+                PersistOutcome::SshConfigReloaded {
+                    imported,
+                    default_ssh_key_dir,
+                } => {
                     let host_count = imported.hosts.len();
                     self.ssh_import = imported;
+                    self.default_ssh_key_dir = default_ssh_key_dir;
                     out_events.push(AppEvent::SshConfigReloaded { host_count });
                 }
                 PersistOutcome::BackupExported { path } => {
@@ -1302,6 +1356,43 @@ impl VaultRuntime {
                 }
                 true
             }
+            AppCommand::UnlockVaultWithKeyring => {
+                if self.unlock_in_flight || self.lock_state.is_unlocked() {
+                    return false;
+                }
+                if self.ephemeral {
+                    self.lock_state = VaultLockState::Unlocked {
+                        mode: VaultUnlockMode::Keyring,
+                    };
+                    self.last_error = None;
+                    out_events.push(AppEvent::VaultUnlocked {
+                        mode: VaultUnlockMode::Keyring,
+                    });
+                    return true;
+                }
+                let Some(session) = self.session.take() else {
+                    let reason = "no initialized vault available to unlock".to_owned();
+                    self.last_error = Some(reason.clone());
+                    out_events.push(AppEvent::VaultUnlockFailed { reason });
+                    return true;
+                };
+                self.unlock_in_flight = true;
+                self.last_error = None;
+                let job = PersistJob::UnlockWithKeyring {
+                    session: Box::new(session),
+                    now_secs,
+                };
+                if let Err(err) = self.persist_worker.try_submit_returning(job) {
+                    let (job, reason) = *err;
+                    if let PersistJob::UnlockWithKeyring { session, .. } = job {
+                        self.session = Some(*session);
+                    }
+                    self.unlock_in_flight = false;
+                    self.last_error = Some(reason.clone());
+                    out_events.push(AppEvent::VaultUnlockFailed { reason });
+                }
+                true
+            }
             AppCommand::InitializeVaultArgon2 { password } => {
                 if self.unlock_in_flight {
                     return false;
@@ -1329,6 +1420,14 @@ impl VaultRuntime {
                     self.lock_state = VaultLockState::Locked {
                         mode: map_unlock_mode(session.mode()),
                     };
+                } else if self.ephemeral {
+                    let mode = match self.lock_state {
+                        VaultLockState::Unlocked { mode } | VaultLockState::Locked { mode } => mode,
+                        VaultLockState::KeyringUnavailableFallbackRequired { .. } => {
+                            VaultUnlockMode::Argon2id
+                        }
+                    };
+                    self.lock_state = VaultLockState::Locked { mode };
                 } else {
                     self.lock_state = VaultLockState::Locked {
                         mode: VaultUnlockMode::Argon2id,
@@ -1342,12 +1441,33 @@ impl VaultRuntime {
                 if self.envelope_switch_in_flight {
                     return false;
                 }
+                if password.is_empty() {
+                    self.last_error = Some(VaultError::EmptyPassword.to_string());
+                    return true;
+                }
                 let Some(session) = self.session.as_mut() else {
                     return false;
                 };
+                let should_default_auto_lock = session.mode() == UnlockMode::Keyring
+                    && session
+                        .data()
+                        .ok()
+                        .is_some_and(|d| d.settings.auto_lock_timeout_secs.is_none());
+                if should_default_auto_lock
+                    && let Ok(data) = session.data_mut()
+                {
+                    data.settings.auto_lock_timeout_secs =
+                        Some(DEFAULT_ARGON2_AUTO_LOCK_TIMEOUT_SECS);
+                }
+                session.record_activity(now_secs);
                 let ctx = match session.prepare_envelope_switch() {
                     Ok(ctx) => ctx,
                     Err(err) => {
+                        if should_default_auto_lock
+                            && let Ok(data) = session.data_mut()
+                        {
+                            data.settings.auto_lock_timeout_secs = None;
+                        }
                         self.last_error = Some(err.to_string());
                         return true;
                     }
@@ -1356,6 +1476,7 @@ impl VaultRuntime {
                 self.vault_dirty = false;
                 self.vault_persist_pending = false;
                 self.envelope_switch_in_flight = true;
+                self.auto_lock_defaulted_for_switch = should_default_auto_lock;
                 self.last_error = None;
                 let job = PersistJob::SwitchToArgon2 {
                     ctx,
@@ -1364,7 +1485,32 @@ impl VaultRuntime {
                 };
                 if let Err(reason) = self.persist_worker.try_submit(job) {
                     self.envelope_switch_in_flight = false;
+                    if self.auto_lock_defaulted_for_switch {
+                        self.auto_lock_defaulted_for_switch = false;
+                        if let Some(session) = self.session.as_mut()
+                            && let Ok(data) = session.data_mut()
+                        {
+                            data.settings.auto_lock_timeout_secs = None;
+                        }
+                    }
                     self.last_error = Some(reason);
+                }
+                true
+            }
+            AppCommand::SetVaultAutoLockTimeout { timeout_secs } => {
+                let normalized = timeout_secs.filter(|&secs| secs > 0);
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        data.settings.auto_lock_timeout_secs = normalized;
+                        if let Some(session) = self.session.as_mut() {
+                            session.record_activity(now_secs);
+                        }
+                        self.mark_vault_dirty();
+                        self.last_error = None;
+                    }
+                    Err(reason) => {
+                        self.last_error = Some(reason);
+                    }
                 }
                 true
             }
@@ -1655,6 +1801,17 @@ fn default_os_username() -> String {
     std::env::var("USER")
         .or_else(|_| std::env::var("USERNAME"))
         .unwrap_or_else(|_| "root".to_owned())
+}
+
+/// Resolves the default directory for SSH private-key file pickers (`~/.ssh` when present,
+/// falling back to `home_dir`). Called off the Rune UI thread during bootstrap or reload.
+fn resolve_ssh_key_dir(home_dir: &Path) -> Option<PathBuf> {
+    let ssh_dir = home_dir.join(".ssh");
+    if ssh_dir.is_dir() {
+        Some(ssh_dir)
+    } else {
+        Some(home_dir.to_path_buf())
+    }
 }
 
 fn expand_tilde(path: &str, home_dir: &Path) -> PathBuf {

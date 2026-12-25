@@ -6,16 +6,21 @@
 //! interaction routes through the caller's `HostExplorerAction` dispatcher or context callbacks.
 
 use std::borrow::Cow;
+use std::path::Path;
 use std::rc::Rc;
 
 use app_kernel::{
     Environment, GroupId, HostAuthMode, HostId, HostSource, HostSummary, OpenHostTarget,
 };
-use app_kit::{EnvironmentTokens, icons};
-use rune::{
-    Color, El, Key, KeyEvent, PointerPress, ScrollSpec, TextStyle, Transition, Tx, TxHandler, col,
-    el, icon, row, spacer, text,
+use app_kit::{
+    COMBOBOX_OPTION_SLOT_HEIGHT, EnvironmentTokens, QUICK_CONNECT_OPTION_PILL_HEIGHT,
+    QUICK_CONNECT_OPTION_SLOT_HEIGHT, icons,
 };
+use rune::{
+    Color, El, FileDialogOptions, Key, KeyEvent, PointerPress, ScrollSpec, TextStyle, Transition,
+    Tx, TxHandler, col, el, icon, row, spacer, text,
+};
+use rune_kit::headless::ComboboxFilter;
 use rune_kit::shell::Sidebar;
 use rune_kit::{Combobox, ComboboxOption, PopupItem, PopupList, TextInput};
 
@@ -50,6 +55,10 @@ pub const HOST_EDITOR_ENV_ROW_KEY: &str = "host-editor-env-row";
 pub const HOST_EDITOR_ENV_INDICATOR_KEY: &str = "host-editor-env-indicator";
 pub const HOST_EDITOR_GROUP_ROW_KEY: &str = "host-editor-group-row";
 pub const HOST_EDITOR_GROUP_COMBOBOX_KEY: &str = "host-editor-group-combobox";
+pub const HOST_EDITOR_IDENTITY_FIELD_KEY: &str = "host-editor-field-IdentityFile";
+pub const HOST_EDITOR_KEY_PATH_DISPLAY_KEY: &str = "host-editor-key-path-display";
+pub const HOST_EDITOR_KEY_PICKER_BTN_KEY: &str = "host-editor-key-picker-btn";
+pub const HOST_EDITOR_KEY_CLEAR_BTN_KEY: &str = "host-editor-key-clear-btn";
 pub const HOST_EDITOR_EXPORT_TOGGLE_KEY: &str = "host-editor-export-toggle";
 pub const HOST_GROUP_EDITOR_PANEL_KEY: &str = "host-group-editor-panel";
 
@@ -572,6 +581,7 @@ fn build_tree_row_el<S: 'static>(
         } => {
             let host_id = host.host_id;
             let host_clone = host.clone();
+            let dispatch_select = Rc::clone(dispatch);
             let dispatch_open = Rc::clone(dispatch);
             let ctx_cb = on_context_menu.clone();
             let badge = EnvironmentTokens::badge_for(host.environment, tokens.dark);
@@ -630,11 +640,14 @@ fn build_tree_row_el<S: 'static>(
                     tokens.hover_bg
                 })
                 .on_press(move |s: &mut S, tx: &mut Tx| {
+                    dispatch_select(s, HostExplorerAction::SelectHost(host_id), tx);
+                })
+                .on_double_press(move |s: &mut S, tx: &mut Tx| {
                     dispatch_open(
                         s,
                         HostExplorerAction::ActivateHost {
                             host_id,
-                            target: OpenHostTarget::CurrentTabSplit,
+                            target: OpenHostTarget::NewTab,
                         },
                         tx,
                     );
@@ -837,10 +850,10 @@ pub fn build_quick_connect_overlay<S: 'static>(
                         .map(|m| m.host.host_id)
                 };
                 if let Some(host_id) = chosen {
-                    let target = if ev.mods.shift || ev.mods.logo {
-                        OpenHostTarget::NewTab
-                    } else {
+                    let target = if ev.mods.shift {
                         OpenHostTarget::CurrentTabSplit
+                    } else {
+                        OpenHostTarget::NewTab
                     };
                     d_qc_key(
                         s,
@@ -874,10 +887,12 @@ pub fn build_quick_connect_overlay<S: 'static>(
         .child(pills_row)
         .child(el().w_full().h(1.0).fill(tokens.border_hairline));
 
+    let active_idx = explorer.quick_connect_active_index();
     let items: Vec<PopupItem> = explorer
         .quick_connect_matches()
         .iter()
-        .map(|m| {
+        .enumerate()
+        .map(|(idx, m)| {
             let badge = EnvironmentTokens::badge_for(m.host.environment, tokens.dark);
             let (src_label, src_bg, src_fg) = source_badge_style(m.host.source, tokens);
             let mut trailing = row()
@@ -912,13 +927,47 @@ pub fn build_quick_connect_overlay<S: 'static>(
                 Some(gp) => format!("{} · {gp}", format_endpoint_full(&m.host)),
                 None => format_endpoint_full(&m.host),
             };
-            PopupItem::new(quick_connect_item_id(m.host.host_id), &m.host.alias)
-                .description(desc)
-                .trailing(trailing)
+            let item_id = quick_connect_item_id(m.host.host_id);
+            let is_active = idx == active_idx;
+            let inner_pill = row()
+                .key(EnvironmentTokens::popup_option_pill_key(
+                    QUICK_CONNECT_LIST_KEY,
+                    &item_id,
+                ))
+                .w_full()
+                .min_w(0.0)
+                .h(QUICK_CONNECT_OPTION_PILL_HEIGHT)
+                .px(8.0)
+                .gap(8.0)
+                .items_center()
+                .radius(tokens.kit.radius.sm)
+                .fill(if is_active {
+                    tokens.hover_bg
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(tokens.hover_bg)
+                .child(
+                    text(m.host.alias.clone())
+                        .font(TextStyle::new(12.5, 500.0))
+                        .color(tokens.terminal_fg)
+                        .shrink()
+                        .truncate(),
+                )
+                .child(
+                    text(desc)
+                        .font(TextStyle::new(11.5, 400.0))
+                        .color(tokens.fg_muted)
+                        .grow(1.0)
+                        .shrink()
+                        .truncate(),
+                )
+                .child(trailing);
+            PopupItem::new(item_id, &m.host.alias).label_with(inner_pill)
         })
         .collect();
 
-    let active_opt = (!items.is_empty()).then_some(explorer.quick_connect_active_index());
+    let active_opt = (!items.is_empty()).then_some(active_idx);
     let d_choose = Rc::clone(&dispatch);
 
     let footer = col()
@@ -950,7 +999,7 @@ pub fn build_quick_connect_overlay<S: 'static>(
                         .items_center()
                         .child(kbd_chip("↵", tokens))
                         .child(
-                            text("连接")
+                            text("新标签打开")
                                 .font(TextStyle::new(11.0, 400.0))
                                 .color(tokens.fg_muted),
                         ),
@@ -968,10 +1017,11 @@ pub fn build_quick_connect_overlay<S: 'static>(
                 ),
         );
 
+    let qc_list_kit = tokens.spaced_popup_kit(QUICK_CONNECT_OPTION_SLOT_HEIGHT);
     let list_el = PopupList::<S>::new(QUICK_CONNECT_LIST_KEY, "")
         .label("快速连接主机")
         .max_height(310.0)
-        .padding(6.0)
+        .padding(4.0)
         .header(search_header)
         .footer(footer)
         .items(items)
@@ -983,13 +1033,13 @@ pub fn build_quick_connect_overlay<S: 'static>(
                     s,
                     HostExplorerAction::ChooseQuickConnectHost {
                         host_id,
-                        target: OpenHostTarget::CurrentTabSplit,
+                        target: OpenHostTarget::NewTab,
                     },
                     tx,
                 );
             }
         })
-        .build_list(&tokens.kit);
+        .build_list(&qc_list_kit);
 
     let d_close = Rc::clone(&dispatch);
     let overlay_motion = tokens.kit.motion.overlay;
@@ -1343,14 +1393,36 @@ pub fn build_host_editor_overlay<S: 'static>(
     }
 
     let current_group_id = editor.group_id.map(|gid| format!("group:{}", gid.0));
+    let filtered_groups =
+        ComboboxFilter::BuiltIn.apply(&group_options, &editor.group_combobox.search().text);
+    let active_group_option_id = editor
+        .group_combobox
+        .active_index(&group_options, &filtered_groups)
+        .map(|idx| group_options[idx].id.clone());
+
     let mut combobox_overlays = Vec::new();
-    let rm_group_cb = Rc::clone(&read_mut);
-    let d_group_cb = Rc::clone(&dispatch);
+    let rm_group_cb_trigger = Rc::clone(&read_mut);
     let group_combobox_el = Combobox::new(
         HOST_EDITOR_GROUP_COMBOBOX_KEY,
         &editor.group_combobox,
         &group_options,
-        move |s: &mut S| &mut rm_group_cb(s).editor_mut().group_combobox,
+        move |s: &mut S| &mut rm_group_cb_trigger(s).editor_mut().group_combobox,
+    )
+    .label("所属分组")
+    .placeholder("选择分组（可选）")
+    .fill()
+    .current(current_group_id.as_deref())
+    .build_trigger(&tokens.kit);
+
+    let combo_overlay_kit = tokens.spaced_popup_kit(COMBOBOX_OPTION_SLOT_HEIGHT);
+    let pill_tokens = tokens.clone();
+    let rm_group_cb_overlay = Rc::clone(&read_mut);
+    let d_group_cb = Rc::clone(&dispatch);
+    Combobox::new(
+        HOST_EDITOR_GROUP_COMBOBOX_KEY,
+        &editor.group_combobox,
+        &group_options,
+        move |s: &mut S| &mut rm_group_cb_overlay(s).editor_mut().group_combobox,
     )
     .label("所属分组")
     .placeholder("选择分组（可选）")
@@ -1359,7 +1431,18 @@ pub fn build_host_editor_overlay<S: 'static>(
     .fill()
     .match_trigger_width()
     .max_height(210.0)
+    .show_check(false)
     .current(current_group_id.as_deref())
+    .render_option(move |opt, chosen| {
+        let is_active = active_group_option_id.as_deref() == Some(opt.id.as_str());
+        pill_tokens.combobox_option_pill(
+            HOST_EDITOR_GROUP_COMBOBOX_KEY,
+            &opt.id,
+            &opt.label,
+            chosen,
+            is_active,
+        )
+    })
     .on_choose(move |s: &mut S, option_id: &str, tx: &mut Tx| {
         let next_gid = option_id
             .strip_prefix("group:")
@@ -1367,7 +1450,7 @@ pub fn build_host_editor_overlay<S: 'static>(
             .map(GroupId);
         d_group_cb(s, HostExplorerAction::SetEditorGroup(next_gid), tx);
     })
-    .build(&tokens.kit, &mut combobox_overlays);
+    .build_overlay(&combo_overlay_kit, &mut combobox_overlays);
 
     let group_chips = el()
         .key(HOST_EDITOR_GROUP_ROW_KEY)
@@ -1586,25 +1669,160 @@ pub fn build_host_editor_overlay<S: 'static>(
                     true,
                 ))
         }
-        HostAuthMode::PrivateKey => row()
-            .key("host-editor-auth-detail-key")
-            .w_full()
-            .gap(10.0)
-            .child(field_box(
-                "私钥路径",
-                "IdentityFile",
-                HostEditorField::IdentityFile,
-                "~/.ssh/id_ed25519",
-                false,
-            ))
-            .child(field_box_opts(
-                "私钥口令",
-                "Passphrase",
-                HostEditorField::Passphrase,
-                "无口令可留空",
-                false,
-                true,
-            )),
+        HostAuthMode::PrivateKey => {
+            let key_path = editor.identity_file.trim();
+            let has_key = !key_path.is_empty();
+            let default_dir = explorer.default_ssh_key_dir().map(Path::to_path_buf);
+
+            let open_key_picker = Rc::new({
+                let d_pick = Rc::clone(&dispatch);
+                move |tx: &mut Tx| {
+                    let options = FileDialogOptions {
+                        title: "选择 SSH 私钥文件".to_owned(),
+                        directory: default_dir.clone(),
+                        ..Default::default()
+                    }
+                    .add_to_recent(false);
+                    let d_ans = Rc::clone(&d_pick);
+                    tx.open_file::<S>(options, move |s: &mut S, result, tx| {
+                        if let Ok(Some(path)) = result {
+                            d_ans(
+                                s,
+                                HostExplorerAction::SetEditorIdentityFile(Some(
+                                    path.to_string_lossy().into_owned(),
+                                )),
+                                tx,
+                            );
+                        }
+                    });
+                }
+            });
+
+            let open_from_display = Rc::clone(&open_key_picker);
+            let path_display = row()
+                .key(HOST_EDITOR_KEY_PATH_DISPLAY_KEY)
+                .role("button")
+                .label("选择私钥文件")
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .h(30.0)
+                .px(8.0)
+                .gap(6.0)
+                .radius(6.0)
+                .items_center()
+                .fill(tokens.surface_bg)
+                .border(1.0, tokens.border_hairline)
+                .hover_fill(tokens.hover_bg)
+                .on_press(move |_s: &mut S, tx: &mut Tx| {
+                    open_from_display(tx);
+                })
+                .child(
+                    icon(&icons::FILE_KEY, 12.0).color(if has_key {
+                        tokens.fg_secondary
+                    } else {
+                        tokens.fg_muted
+                    }),
+                )
+                .child(
+                    text(if has_key {
+                        key_path.to_owned()
+                    } else {
+                        "未选择私钥文件".to_owned()
+                    })
+                    .font(TextStyle::new(11.5, 400.0).mono())
+                    .color(if has_key {
+                        tokens.terminal_fg
+                    } else {
+                        tokens.fg_muted
+                    })
+                    .truncate()
+                    .w(0.0)
+                    .grow(1.0)
+                    .min_w(0.0),
+                );
+
+            let open_from_btn = Rc::clone(&open_key_picker);
+            let pick_btn = el()
+                .key(HOST_EDITOR_KEY_PICKER_BTN_KEY)
+                .role("button")
+                .label("选择文件...")
+                .h(30.0)
+                .px(10.0)
+                .radius(6.0)
+                .items_center()
+                .justify_center()
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_strong)
+                .hover_fill(tokens.hover_bg)
+                .on_press(move |_s: &mut S, tx: &mut Tx| {
+                    open_from_btn(tx);
+                })
+                .child(
+                    text("选择文件...")
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(tokens.terminal_fg)
+                        .single_line(),
+                );
+
+            let mut picker_row = row()
+                .w_full()
+                .h(30.0)
+                .gap(6.0)
+                .items_center()
+                .child(path_display);
+
+            if has_key {
+                let d_clear = Rc::clone(&dispatch);
+                picker_row = picker_row.child(
+                    el().key(HOST_EDITOR_KEY_CLEAR_BTN_KEY)
+                        .role("button")
+                        .label("清除私钥路径")
+                        .size(28.0, 30.0)
+                        .radius(6.0)
+                        .items_center()
+                        .justify_center()
+                        .fill(tokens.surface_bg)
+                        .border(1.0, tokens.border_hairline)
+                        .hover_fill(tokens.hover_bg)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            d_clear(s, HostExplorerAction::SetEditorIdentityFile(None), tx);
+                        })
+                        .child(icon(&icons::CLOSE, 11.0).color(tokens.fg_muted)),
+                );
+            }
+
+            picker_row = picker_row.child(pick_btn);
+
+            let key_picker_col = col()
+                .key(HOST_EDITOR_IDENTITY_FIELD_KEY)
+                .w(0.0)
+                .grow(1.35)
+                .min_w(0.0)
+                .gap(4.0)
+                .child(
+                    row().gap(3.0).items_center().child(
+                        text("私钥路径")
+                            .font(TextStyle::new(11.0, 500.0))
+                            .color(tokens.fg_secondary),
+                    ),
+                )
+                .child(picker_row);
+
+            row()
+                .key("host-editor-auth-detail-key")
+                .w_full()
+                .gap(10.0)
+                .child(key_picker_col)
+                .child(field_box_opts(
+                    "私钥口令",
+                    "Passphrase",
+                    HostEditorField::Passphrase,
+                    "无口令可留空",
+                    false,
+                    true,
+                ))
+        }
         HostAuthMode::PasswordPrompt => row()
             .key("host-editor-auth-detail-prompt")
             .w_full()
@@ -1840,11 +2058,6 @@ pub fn build_host_editor_overlay<S: 'static>(
         .gap(8.0)
         .items_center()
         .fill(tokens.chrome_bg)
-        .child(
-            text("AES-256-GCM · Keyring DEK")
-                .font(TextStyle::new(10.5, 400.0).mono())
-                .color(tokens.fg_muted),
-        )
         .child(spacer());
 
     if let Some(host_id) = editor.editing_host_id {

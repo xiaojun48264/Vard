@@ -606,3 +606,74 @@ fn vault_settings_sync_right_drawer_defaults_false_deserializes_legacy_and_round
         "sync_right_drawer_across_tabs must persist across encrypted Vault reopen"
     );
 }
+
+#[test]
+fn keyring_vault_defaults_auto_lock_off_and_honors_explicit_auto_lock_and_keyring_unlock() {
+    assert_eq!(
+        vault_core::VaultSettings::default().auto_lock_timeout_secs,
+        None,
+        "VaultSettings default auto_lock_timeout_secs must be None (Off) for Keyring mode"
+    );
+
+    let legacy_settings: vault_core::VaultSettings =
+        serde_json::from_str("{}").expect("empty VaultSettings JSON must deserialize");
+    assert_eq!(legacy_settings.auto_lock_timeout_secs, None);
+    assert!(!legacy_settings.managed_ssh_config_export_enabled);
+
+    let dir = TempDir::new().expect("tempdir");
+    let keyring_path = dir.path().join("keyring-vault.vard");
+    let store = Arc::new(InMemorySecretStore::new());
+
+    let mut session =
+        VaultSession::init_default(&keyring_path, store.clone(), 100.0).expect("init keyring");
+    assert_eq!(
+        session.data().unwrap().settings.auto_lock_timeout_secs,
+        None,
+        "new Keyring Vault must default to auto-lock Off"
+    );
+    assert!(
+        !session.should_auto_lock(10_000.0),
+        "Keyring Vault with auto-lock Off must never auto-lock"
+    );
+
+    // Explicitly enable idle auto-lock in Keyring mode.
+    session.data_mut().unwrap().settings.auto_lock_timeout_secs = Some(45);
+    session.data_mut().unwrap().hosts.push(sample_host());
+    session.save().expect("save");
+
+    assert!(!session.should_auto_lock(144.0));
+    session.record_activity(120.0);
+    assert!(!session.should_auto_lock(164.0));
+    assert!(
+        session.should_auto_lock(165.0),
+        "Keyring Vault with explicit auto_lock_timeout_secs must trigger should_auto_lock"
+    );
+    assert!(session.check_auto_lock(165.0));
+    assert!(!session.is_unlocked());
+    assert!(!session.has_active_dek());
+
+    // Unlock explicitly via OS Keyring restores data and refreshes activity timestamp.
+    session
+        .unlock_via_keyring(200.0)
+        .expect("unlock_via_keyring must restore locked Keyring session");
+    assert!(session.is_unlocked());
+    assert!(session.has_active_dek());
+    assert_eq!(session.data().unwrap().hosts[0].alias, "prod-web-01");
+    assert!(!session.should_auto_lock(244.0));
+
+    // Direct Argon2id initialization defaults to 15 minutes (900s).
+    let argon2_path = dir.path().join("argon2-vault.vard");
+    let argon2_session = VaultSession::init_argon2id(
+        &argon2_path,
+        store,
+        "master-secret-pw",
+        Argon2Params::fast_for_tests(),
+        0.0,
+    )
+    .expect("init argon2id");
+    assert_eq!(
+        argon2_session.data().unwrap().settings.auto_lock_timeout_secs,
+        Some(900),
+        "new Argon2id Vault must default auto_lock_timeout_secs to 900s (15 min)"
+    );
+}

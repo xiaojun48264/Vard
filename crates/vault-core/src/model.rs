@@ -144,9 +144,15 @@ pub struct TunnelRecord {
     pub auto_start: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// Default idle auto-lock timeout (15 minutes) applied automatically when initializing an
+/// `Argon2id` master-password **Vault** or switching from OS Keyring to `Argon2id` if unset.
+pub const DEFAULT_ARGON2_AUTO_LOCK_TIMEOUT_SECS: u64 = 900;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultSettings {
-    /// Optional auto-lock idle timeout in seconds (typically used in Argon2id master-password mode).
+    /// Optional idle auto-lock timeout in seconds (applies to both OS Keyring and Argon2id modes;
+    /// `None` disables idle auto-lock).
+    #[serde(default)]
     pub auto_lock_timeout_secs: Option<u64>,
     /// Whether managed export to `~/.ssh/config.d/vard.conf` is enabled.
     #[serde(default)]
@@ -155,16 +161,6 @@ pub struct VaultSettings {
     /// across all workspace **Tabs** instead of being tracked independently per **Tab**.
     #[serde(default)]
     pub sync_right_drawer_across_tabs: bool,
-}
-
-impl Default for VaultSettings {
-    fn default() -> Self {
-        Self {
-            auto_lock_timeout_secs: Some(900),
-            managed_ssh_config_export_enabled: false,
-            sync_right_drawer_across_tabs: false,
-        }
-    }
 }
 
 /// Full decrypted **Vault** payload persisted inside the AES-256-GCM ciphertext.

@@ -6,11 +6,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use app_kernel::{
-    AppCommand, AppEvent, CommandBatchSource, DEFAULT_BINDS, Environment, HostExplorerHost, HostId,
-    KeyRouteOutcome, MetricsHost, OpenHostTarget, PaneId, PersistTarget, PtySendResult,
-    RedactedString, SftpHost, SftpTargetContext, SnippetsHost, SplitAxis, SplitId, TabId,
-    TerminalHost, TunnelHost, VaultHost, VaultLockState, VaultStatusProjection, VaultUnlockMode,
-    WorkspaceHost, WorkspaceLayout, WorkspaceVisibilityDiff, route_key_layered,
+    AppCommand, AppEvent, BindAction, CommandBatchSource, DEFAULT_BINDS, Environment,
+    HostExplorerHost, HostId, KeyRouteOutcome, MetricsHost, OpenHostTarget, PaneId, PersistTarget,
+    PtySendResult, RedactedString, SftpHost, SftpTargetContext, SnippetsHost, SplitAxis, SplitId,
+    TabId, TerminalHost, TunnelHost, VaultHost, VaultLockState, VaultStatusProjection,
+    VaultUnlockMode, WorkspaceHost, WorkspaceLayout, WorkspaceVisibilityDiff, resolve_bind,
+    route_key_layered,
 };
 use app_kit::EnvironmentTokens;
 use bytes::Bytes;
@@ -441,6 +442,7 @@ impl AppState {
                 ssh_config_diagnostics: Vec::new(),
                 managed_export_enabled: false,
                 managed_include_configured: false,
+                auto_lock_timeout_secs: None,
                 sync_right_drawer_across_tabs: false,
                 last_error: None,
             },
@@ -956,7 +958,14 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             }
             TickInput::Paste(text) => {
                 if !vault_unlocked {
-                    changed |= append_vault_password_text(state, &text);
+                    if !matches!(
+                        state.vault_status.lock_state,
+                        VaultLockState::Locked {
+                            mode: VaultUnlockMode::Keyring
+                        }
+                    ) {
+                        changed |= append_vault_password_text(state, &text);
+                    }
                 } else if state.danger_dialog.is_open() {
                     // Trap paste while Danger Guard modal is open so nothing leaks to PTY.
                     host.record_vault_activity(frame.now_secs);
@@ -995,7 +1004,14 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             }
             TickInput::ImeCommit(text) => {
                 if !vault_unlocked {
-                    changed |= append_vault_password_text(state, &text);
+                    if !matches!(
+                        state.vault_status.lock_state,
+                        VaultLockState::Locked {
+                            mode: VaultUnlockMode::Keyring
+                        }
+                    ) {
+                        changed |= append_vault_password_text(state, &text);
+                    }
                 } else if state.danger_dialog.is_open() {
                     // Trap IME commits while Danger Guard modal is open so nothing leaks to PTY.
                     host.record_vault_activity(frame.now_secs);
@@ -1613,6 +1629,20 @@ fn react_vault_lock_key(
     if mods.ctrl || mods.alt || mods.super_key {
         return false;
     }
+    if matches!(
+        state.vault_status.lock_state,
+        VaultLockState::Locked {
+            mode: VaultUnlockMode::Keyring
+        }
+    ) {
+        if *key == TerminalKey::Enter {
+            state.vault_password_input.clear();
+            state.vault_password_edit.replace_text("");
+            TerminalHost::push_command(host, AppCommand::UnlockVaultWithKeyring);
+            return true;
+        }
+        return false;
+    }
     match key {
         TerminalKey::Text(text) => append_vault_password_text(state, text),
         TerminalKey::Backspace => {
@@ -1625,13 +1655,20 @@ fn react_vault_lock_key(
             popped
         }
         TerminalKey::Escape => {
-            let had_input = !state.vault_password_input.is_empty();
+            let had_input =
+                !state.vault_password_input.is_empty() || !state.vault_password_edit.text.is_empty();
             state.vault_password_input.clear();
             state.vault_password_edit.replace_text("");
             had_input
         }
         TerminalKey::Enter => {
-            let password = std::mem::take(&mut state.vault_password_input);
+            let raw = if !state.vault_password_edit.text.is_empty() {
+                state.vault_password_edit.text.clone()
+            } else {
+                state.vault_password_input.expose().to_owned()
+            };
+            let password = RedactedString::new(raw);
+            state.vault_password_input.clear();
             state.vault_password_edit.replace_text("");
             let cmd = match state.vault_status.lock_state {
                 VaultLockState::KeyringUnavailableFallbackRequired { .. } => {
@@ -2021,6 +2058,82 @@ fn route_command(
             TerminalHost::emit_event(host, AppEvent::QuickConnectRequested);
             true
         }
+        AppCommand::FocusHostPane { host_id } => {
+            let matching_panes: Vec<PaneId> = state
+                .workspace_layout
+                .tabs
+                .iter()
+                .flat_map(|tab| tab.pane_ids())
+                .filter(|pane_id| {
+                    host.pane_summary(*pane_id)
+                        .is_some_and(|summary| summary.host_id == host_id)
+                })
+                .collect();
+            if matching_panes.is_empty() {
+                return false;
+            }
+
+            let was_launch_mode = state.shell_ui.launch_mode;
+            let target_pane = if was_launch_mode {
+                matching_panes[0]
+            } else if let Some(pos) = state
+                .focused_pane_id
+                .and_then(|focused| matching_panes.iter().position(|&pid| pid == focused))
+            {
+                matching_panes[(pos + 1) % matching_panes.len()]
+            } else {
+                matching_panes[0]
+            };
+
+            let prev_tab_id = state.active_tab_id;
+            let prev_focused = state.focused_pane_id;
+            let prev_visible = state.workspace_layout.visible_pane_ids();
+
+            if !was_launch_mode
+                && prev_focused == Some(target_pane)
+                && state.workspace_layout.tab_for_pane(target_pane) == Some(prev_tab_id)
+            {
+                return false;
+            }
+
+            state.shell_ui.launch_mode = false;
+            if prev_focused != Some(target_pane) {
+                state.shell_ui.zoomed_pane = None;
+            }
+            host.set_focused_pane(target_pane);
+            sync_layout_projection(state, host);
+            let next_visible = state.workspace_layout.visible_pane_ids();
+            if prev_visible != next_visible {
+                let next_set: HashSet<PaneId> = next_visible.iter().copied().collect();
+                let prev_set: HashSet<PaneId> = prev_visible.iter().copied().collect();
+                let diff = WorkspaceVisibilityDiff {
+                    hidden: prev_visible
+                        .into_iter()
+                        .filter(|p| !next_set.contains(p))
+                        .collect(),
+                    shown: next_visible
+                        .into_iter()
+                        .filter(|p| !prev_set.contains(p))
+                        .collect(),
+                };
+                apply_visibility_diff(state, host, &diff);
+                host.mark_layout_dirty();
+            } else if prev_focused != Some(target_pane) {
+                host.mark_layout_dirty();
+            }
+            sync_focus_flags(state, Some(target_pane));
+            if state.active_tab_id != prev_tab_id {
+                sync_right_drawer_for_active_tab(state, host);
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::TabSwitched {
+                        tab_id: state.active_tab_id,
+                        focused_pane_id: target_pane,
+                    },
+                );
+            }
+            true
+        }
         AppCommand::OpenHostPane { host_id, target } => {
             match host.open_host_pane(host_id, target) {
                 Ok(out) => {
@@ -2082,10 +2195,12 @@ fn route_command(
             }
         }
         cmd @ (AppCommand::UnlockVaultWithPassword { .. }
+        | AppCommand::UnlockVaultWithKeyring
         | AppCommand::InitializeVaultArgon2 { .. }
         | AppCommand::LockVault
         | AppCommand::SwitchVaultToArgon2 { .. }
         | AppCommand::SwitchVaultToKeyring
+        | AppCommand::SetVaultAutoLockTimeout { .. }
         | AppCommand::ReloadSshConfig
         | AppCommand::ExportManagedSshConfig
         | AppCommand::SetManagedSshConfigExport { .. }
@@ -2097,6 +2212,7 @@ fn route_command(
                 state.vault_password_input.clear();
                 state.vault_password_edit.replace_text("");
                 state.vault_dirty_since = None;
+                state.shell_ui.close_all_popovers();
             }
             let handled = host.handle_vault_command(cmd, now_secs);
             state.vault_status = host.vault_status();
@@ -2421,7 +2537,19 @@ fn react_focused_terminal_key(
 ) -> bool {
     let (pane_id, is_focused) = match state.focused_terminal() {
         Some(surface) => (surface.pane_id(), surface.focused()),
-        None => return false,
+        None => {
+            return match resolve_bind(key, mods, false) {
+                Some(BindAction::QuickConnect) => {
+                    TerminalHost::push_command(host, AppCommand::RequestQuickConnect);
+                    true
+                }
+                Some(BindAction::LockVault) => {
+                    TerminalHost::push_command(host, AppCommand::LockVault);
+                    true
+                }
+                _ => false,
+            };
+        }
     };
     let passes_to_terminal = is_focused
         && route_key_layered(DEFAULT_BINDS, key, mods, true, |_, _| false)

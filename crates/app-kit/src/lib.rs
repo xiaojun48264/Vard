@@ -13,6 +13,28 @@ use app_kernel::Environment;
 use rune::Color;
 use rune_kit::{Kit, PaletteSeed};
 
+/// Canonical vertical spacing (in logical pixels) between adjacent rendered option pills across
+/// dropdown `Combobox` popovers, Quick Connect `PopupList` results, and right-click Context Menus.
+pub const POPUP_OPTION_VERTICAL_GAP: f32 = 4.0;
+
+/// Canonical vertical spacing (in logical pixels) between consecutive entries in pointer-anchored
+/// right-click Context Menus.
+pub const CONTEXT_MENU_ITEM_GAP: f32 = POPUP_OPTION_VERTICAL_GAP;
+
+/// Rendered pill height (in logical pixels) for a single `Combobox` dropdown option.
+pub const COMBOBOX_OPTION_PILL_HEIGHT: f32 = 28.0;
+
+/// Virtualized row slot height (pill height + vertical gap) for `Combobox` dropdown popovers.
+pub const COMBOBOX_OPTION_SLOT_HEIGHT: f32 =
+    COMBOBOX_OPTION_PILL_HEIGHT + POPUP_OPTION_VERTICAL_GAP;
+
+/// Rendered pill height (in logical pixels) for a single Quick Connect `PopupList` option.
+pub const QUICK_CONNECT_OPTION_PILL_HEIGHT: f32 = 32.0;
+
+/// Virtualized row slot height (pill height + vertical gap) for Quick Connect `PopupList` results.
+pub const QUICK_CONNECT_OPTION_SLOT_HEIGHT: f32 =
+    QUICK_CONNECT_OPTION_PILL_HEIGHT + POPUP_OPTION_VERTICAL_GAP;
+
 /// Canonical badge tokens for a single **Host** / **Pane** `Environment`.
 ///
 /// Shared across `feature-terminal-surface` (per-Pane header badges), `feature-host-explorer`
@@ -439,6 +461,72 @@ impl EnvironmentTokens {
     /// Returns `true` strictly when the focused **Pane** targets a `Prod` **Environment**.
     pub fn is_prod(&self) -> bool {
         self.environment == Environment::Prod
+    }
+
+    /// Returns the element key convention for the visible inner option pill rendered inside a
+    /// spaced `Combobox` or `PopupList` virtualized row.
+    ///
+    /// Uses the `-pill-` infix (distinct from `rune-kit`'s `{list_key}-option-{id}` row keys) so
+    /// prefix queries for `{list_key}-option-` continue to match outer option rows 1:1.
+    pub fn popup_option_pill_key(list_key: &str, option_id: &str) -> String {
+        format!("{list_key}-pill-{option_id}")
+    }
+
+    /// Clones this token set's `rune_kit::Kit` for a spaced popup list or `Combobox` popover:
+    /// sets the uniform virtualized row slot height to `slot_height` and suppresses the outer
+    /// full-bleed row hover fill so the transparent vertical gap between inner option pills stays
+    /// crisp and un-painted.
+    pub fn spaced_popup_kit(&self, slot_height: f32) -> Kit {
+        let mut kit = self.kit.clone();
+        kit.c.hover = Color::TRANSPARENT;
+        kit.metrics.popup_row = Some(rune_kit::PopupRowMetrics {
+            height: slot_height,
+            ..rune_kit::PopupRowMetrics::kit(&kit)
+        });
+        kit
+    }
+
+    /// Builds a reusable spaced option pill for `Combobox` dropdown popovers (paired with
+    /// [`Self::spaced_popup_kit`] using [`COMBOBOX_OPTION_SLOT_HEIGHT`] and `.show_check(false)`).
+    pub fn combobox_option_pill(
+        &self,
+        list_key: &str,
+        option_id: &str,
+        label: &str,
+        chosen: bool,
+        active: bool,
+    ) -> rune::El {
+        rune::row()
+            .key(Self::popup_option_pill_key(list_key, option_id))
+            .w_full()
+            .min_w(0.0)
+            .h(COMBOBOX_OPTION_PILL_HEIGHT)
+            .px(8.0)
+            .gap(6.0)
+            .items_center()
+            .radius(self.kit.radius.sm)
+            .fill(if active {
+                self.hover_bg
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover_fill(self.hover_bg)
+            .child(
+                rune::text(label)
+                    .font(rune::TextStyle::new(
+                        12.0,
+                        if chosen { 500.0 } else { 400.0 },
+                    ))
+                    .color(self.terminal_fg)
+                    .grow(1.0)
+                    .shrink()
+                    .truncate(),
+            )
+            .child(
+                rune::icon(self.kit.glyph.check_small, self.kit.text_size(14.0))
+                    .color(self.kit.c.icon_base)
+                    .opacity(if chosen { 1.0 } else { 0.0 }),
+            )
     }
 
     /// Builds a `rune-kit` semantic theme override snapshot for the focused **Pane**'s

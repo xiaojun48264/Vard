@@ -212,7 +212,6 @@ pub struct DesktopShellUi {
     pub context_menu: Option<ContextMenuState>,
     pub delete_confirm: Option<DeleteConfirmState>,
     pub connection_stage: Option<ConnectionUiStage>,
-    pub vault_unlock_argon2_tab: bool,
     pub term_font_size: f32,
     pub theme_mode: ThemeMode,
 }
@@ -879,7 +878,7 @@ fn step_row(left: &str, right: &str, left_color: Color, right_color: Color) -> E
 
 /// Builds the floating Vault Popover (anchored top-right beneath the Vault lock icon).
 pub fn build_vault_popover(
-    export_enabled: bool,
+    vault_status: &app_kernel::VaultStatusProjection,
     tokens: &EnvironmentTokens,
     on_toggle_export: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
     on_lock: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
@@ -887,6 +886,18 @@ pub fn build_vault_popover(
     on_close: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
     overlays: &mut Vec<El>,
 ) {
+    let unlock_mode = match vault_status.lock_state {
+        app_kernel::VaultLockState::Unlocked { mode }
+        | app_kernel::VaultLockState::Locked { mode } => mode,
+        app_kernel::VaultLockState::KeyringUnavailableFallbackRequired { .. } => {
+            app_kernel::VaultUnlockMode::Argon2id
+        }
+    };
+    let export_enabled = vault_status.managed_export_enabled;
+    let (mode_label, mode_bg, mode_fg) = match unlock_mode {
+        app_kernel::VaultUnlockMode::Keyring => ("钥匙串", tokens.ok_bg, tokens.ok_fg),
+        app_kernel::VaultUnlockMode::Argon2id => ("主密码", tokens.warn_bg, tokens.warn_fg),
+    };
     let card = col()
         .key(VAULT_POPOVER_KEY)
         .w(268.0)
@@ -907,11 +918,16 @@ pub fn build_vault_popover(
                 )
                 .child(spacer())
                 .child(
-                    el().px(6.0).py(2.0).radius(4.0).fill(tokens.ok_bg).child(
-                        text("钥匙串")
-                            .font(TextStyle::new(10.0, 600.0).mono())
-                            .color(tokens.ok_fg),
-                    ),
+                    el().key(crate::VAULT_POPOVER_MODE_BADGE_KEY)
+                        .px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(mode_bg)
+                        .child(
+                            text(mode_label)
+                                .font(TextStyle::new(10.0, 600.0).mono())
+                                .color(mode_fg),
+                        ),
                 ),
         )
         .child(el().w_full().h(1.0).fill(tokens.border_hairline))
@@ -1773,8 +1789,10 @@ pub fn build_settings_modal(
                     .child(el().w_full().h(1.0).fill(tokens.border_hairline))
                     .child(bind_row("左右 / 上下分屏", "Ctrl + Shift + D / E", tokens))
                     .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+                    .child(bind_row("锁定 Vault", "Ctrl / ⌘ + Shift + L", tokens))
+                    .child(el().w_full().h(1.0).fill(tokens.border_hairline))
                     .child(bind_row(
-                        "Ctrl+C / Ctrl+R / Ctrl+Z / Vim",
+                        "Ctrl+C / Ctrl+R / Ctrl+L / Vim",
                         "100% 透传 PTY",
                         tokens,
                     )),
@@ -1985,7 +2003,16 @@ pub fn build_context_menu_overlay(
         })
         .fold(112.0_f32, f32::max)
         .clamp(112.0, 260.0);
-    let est_h = (menu.items.len() as f32 * 28.0 + 12.0).max(52.0);
+    let items_h: f32 = menu
+        .items
+        .iter()
+        .map(|item| match item {
+            ContextMenuEntry::Action { .. } => 30.0,
+            ContextMenuEntry::Divider => 7.0,
+        })
+        .sum();
+    let gaps_h = menu.items.len().saturating_sub(1) as f32 * app_kit::CONTEXT_MENU_ITEM_GAP;
+    let est_h = (items_h + gaps_h + 12.0).max(52.0);
     let left = menu.x.clamp(8.0, (window_size[0] - est_w - 8.0).max(8.0));
     let top = menu.y.clamp(8.0, (window_size[1] - est_h - 8.0).max(8.0));
 
@@ -1997,7 +2024,7 @@ pub fn build_context_menu_overlay(
         .max_w(260.0)
         .px(4.0)
         .py(4.0)
-        .gap(1.0)
+        .gap(app_kit::CONTEXT_MENU_ITEM_GAP)
         .radius(8.0)
         .fill(tokens.elevated_bg)
         .border(1.0, tokens.border_strong);

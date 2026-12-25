@@ -370,9 +370,11 @@ fn cmdk_connecting_same_host_twice_opens_two_workspace_panes_with_single_ssh_aut
         "second pooled pane must transition title out of connecting..."
     );
 
-    // Verify workspace has 2 new SSH Panes (plus initial loopback pane = 3 total in active Tab),
-    // backed by strictly ONE Transport Session and ONE SSH authentication!
-    assert_eq!(state.workspace_layout.visible_pane_ids().len(), 3);
+    // Verify workspace has 2 new SSH Tabs (plus initial loopback Tab = 3 Tabs / 3 total Panes,
+    // with 1 visible Pane in the active Tab), backed by strictly ONE Transport Session and ONE SSH auth!
+    assert_eq!(state.workspace_layout.tabs.len(), 3);
+    assert_eq!(state.workspace_layout.all_pane_ids().len(), 3);
+    assert_eq!(state.workspace_layout.visible_pane_ids().len(), 1);
     assert_eq!(host.active_pooled_transport_count(), 1);
     assert_eq!(
         metrics.new_client_count.load(Ordering::SeqCst),

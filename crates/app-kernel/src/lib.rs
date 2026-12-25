@@ -133,9 +133,9 @@ pub enum PtySendResult {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum OpenHostTarget {
     /// Split the currently focused **Pane** in the active **Tab**.
-    #[default]
     CurrentTabSplit,
     /// Open in a brand-new **Tab** in the tab strip.
+    #[default]
     NewTab,
 }
 
@@ -193,6 +193,9 @@ pub enum AppCommand {
         url: String,
     },
     RequestQuickConnect,
+    FocusHostPane {
+        host_id: HostId,
+    },
     OpenHostPane {
         host_id: HostId,
         target: OpenHostTarget,
@@ -231,6 +234,7 @@ pub enum AppCommand {
     UnlockVaultWithPassword {
         password: RedactedString,
     },
+    UnlockVaultWithKeyring,
     InitializeVaultArgon2 {
         password: RedactedString,
     },
@@ -239,6 +243,9 @@ pub enum AppCommand {
         password: RedactedString,
     },
     SwitchVaultToKeyring,
+    SetVaultAutoLockTimeout {
+        timeout_secs: Option<u64>,
+    },
     ReloadSshConfig,
     ExportManagedSshConfig,
     SetManagedSshConfigExport {
