@@ -2036,6 +2036,81 @@ fn route_command(
             TerminalHost::emit_event(host, AppEvent::QuickConnectRequested);
             true
         }
+        AppCommand::FocusHostPane { host_id } => {
+            let matching_panes: Vec<PaneId> = state
+                .workspace_layout
+                .tabs
+                .iter()
+                .flat_map(|tab| tab.pane_ids())
+                .filter(|pane_id| {
+                    host.pane_summary(*pane_id)
+                        .is_some_and(|summary| summary.host_id == host_id)
+                })
+                .collect();
+            if matching_panes.is_empty() {
+                return false;
+            }
+
+            let was_launch_mode = state.shell_ui.launch_mode;
+            let target_pane = if was_launch_mode {
+                matching_panes[0]
+            } else if let Some(pos) = state
+                .focused_pane_id
+                .and_then(|focused| matching_panes.iter().position(|&pid| pid == focused))
+            {
+                matching_panes[(pos + 1) % matching_panes.len()]
+            } else {
+                matching_panes[0]
+            };
+
+            let prev_tab_id = state.active_tab_id;
+            let prev_focused = state.focused_pane_id;
+            let prev_visible = state.workspace_layout.visible_pane_ids();
+
+            if !was_launch_mode
+                && prev_focused == Some(target_pane)
+                && state.workspace_layout.tab_for_pane(target_pane) == Some(prev_tab_id)
+            {
+                return false;
+            }
+
+            state.shell_ui.launch_mode = false;
+            if prev_focused != Some(target_pane) {
+                state.shell_ui.zoomed_pane = None;
+            }
+            host.set_focused_pane(target_pane);
+            sync_layout_projection(state, host);
+            let next_visible = state.workspace_layout.visible_pane_ids();
+            if prev_visible != next_visible {
+                let next_set: HashSet<PaneId> = next_visible.iter().copied().collect();
+                let prev_set: HashSet<PaneId> = prev_visible.iter().copied().collect();
+                let diff = WorkspaceVisibilityDiff {
+                    hidden: prev_visible
+                        .into_iter()
+                        .filter(|p| !next_set.contains(p))
+                        .collect(),
+                    shown: next_visible
+                        .into_iter()
+                        .filter(|p| !prev_set.contains(p))
+                        .collect(),
+                };
+                apply_visibility_diff(state, host, &diff);
+                host.mark_layout_dirty();
+            } else if prev_focused != Some(target_pane) {
+                host.mark_layout_dirty();
+            }
+            sync_focus_flags(state, Some(target_pane));
+            if state.active_tab_id != prev_tab_id {
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::TabSwitched {
+                        tab_id: state.active_tab_id,
+                        focused_pane_id: target_pane,
+                    },
+                );
+            }
+            true
+        }
         AppCommand::OpenHostPane { host_id, target } => {
             match host.open_host_pane(host_id, target) {
                 Ok(out) => {
@@ -2406,11 +2481,17 @@ fn react_focused_terminal_key(
     let (pane_id, is_focused) = match state.focused_terminal() {
         Some(surface) => (surface.pane_id(), surface.focused()),
         None => {
-            if resolve_bind(key, mods, false) == Some(BindAction::LockVault) {
-                TerminalHost::push_command(host, AppCommand::LockVault);
-                return true;
-            }
-            return false;
+            return match resolve_bind(key, mods, false) {
+                Some(BindAction::QuickConnect) => {
+                    TerminalHost::push_command(host, AppCommand::RequestQuickConnect);
+                    true
+                }
+                Some(BindAction::LockVault) => {
+                    TerminalHost::push_command(host, AppCommand::LockVault);
+                    true
+                }
+                _ => false,
+            };
         }
     };
     let passes_to_terminal = is_focused

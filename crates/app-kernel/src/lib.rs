@@ -133,9 +133,9 @@ pub enum PtySendResult {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum OpenHostTarget {
     /// Split the currently focused **Pane** in the active **Tab**.
-    #[default]
     CurrentTabSplit,
     /// Open in a brand-new **Tab** in the tab strip.
+    #[default]
     NewTab,
 }
 
@@ -193,6 +193,9 @@ pub enum AppCommand {
         url: String,
     },
     RequestQuickConnect,
+    FocusHostPane {
+        host_id: HostId,
+    },
     OpenHostPane {
         host_id: HostId,
         target: OpenHostTarget,

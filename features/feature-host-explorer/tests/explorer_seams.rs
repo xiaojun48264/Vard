@@ -576,19 +576,19 @@ fn quick_connect_fuzzy_matches_and_filters_by_prod_and_jump_pills_and_emits_open
     assert_eq!(explorer.quick_connect_matches().len(), 1);
     assert_eq!(explorer.quick_connect_matches()[0].host.host_id, HostId(10));
 
-    // 4. Pressing Enter emits `AppCommand::OpenHostPane` (CurrentTabSplit) and closes Quick Connect.
+    // 4. Pressing Enter emits `AppCommand::OpenHostPane` (NewTab) and closes Quick Connect.
     assert!(explorer.react_key(&TerminalKey::Enter, TerminalModifiers::NONE, &mut host));
     assert!(!explorer.is_quick_connect_open());
     assert_eq!(
         host.commands,
         vec![AppCommand::OpenHostPane {
             host_id: HostId(10),
-            target: OpenHostTarget::CurrentTabSplit,
+            target: OpenHostTarget::NewTab,
         }]
     );
     host.commands.clear();
 
-    // 5. Re-open, navigate down with ArrowDown, press Shift+Enter -> OpenHostTarget::NewTab.
+    // 5. Re-open, navigate down with ArrowDown, press Shift+Enter -> OpenHostTarget::CurrentTabSplit.
     explorer.open_quick_connect();
     explorer.derive(&host);
     assert!(explorer.react_key(&TerminalKey::Down, TerminalModifiers::NONE, &mut host));
@@ -600,7 +600,7 @@ fn quick_connect_fuzzy_matches_and_filters_by_prod_and_jump_pills_and_emits_open
         host.commands,
         vec![AppCommand::OpenHostPane {
             host_id: second_host_id,
-            target: OpenHostTarget::NewTab,
+            target: OpenHostTarget::CurrentTabSplit,
         }]
     );
 }
@@ -986,6 +986,76 @@ fn host_editor_group_selection_defaults_to_none_and_supports_clearing() {
 
     assert!(explorer.react_action(HostExplorerAction::SetEditorGroup(None), &mut host));
     assert_eq!(explorer.editor().group_id, None);
+}
+
+#[test]
+fn sidebar_select_host_highlights_and_emits_focus_command_without_opening_connection() {
+    let mut host = FakeHostExplorerHost::new();
+    host.vault_hosts.push(HostSummary {
+        host_id: HostId(42),
+        alias: "prod-db-01".to_owned(),
+        label: "Prod DB 01".to_owned(),
+        hostname: "10.0.1.42".to_owned(),
+        port: 22,
+        user: Some("ops".to_owned()),
+        environment: Environment::Prod,
+        group_id: None,
+        jump_chain: Vec::new(),
+        auth_mode: app_kernel::HostAuthMode::Agent,
+        has_saved_password: false,
+        identity_file: None,
+        export_to_ssh_config: true,
+        strict_danger_guard: false,
+        auto_expect: false,
+        auto_tmux_session: None,
+        tags: Vec::new(),
+        source: HostSource::Vault,
+    });
+
+    let mut explorer = HostExplorerState::new();
+    explorer.derive(&host);
+    assert_eq!(explorer.selected_host_id(), None);
+
+    // First single-click selects the Host and requests focusing any already-open Pane/Tab
+    // without dialing a new connection (`OpenHostPane`).
+    assert!(explorer.react_action(HostExplorerAction::SelectHost(HostId(42)), &mut host));
+    assert_eq!(explorer.selected_host_id(), Some(HostId(42)));
+    assert_eq!(
+        host.commands,
+        vec![AppCommand::FocusHostPane {
+            host_id: HostId(42),
+        }]
+    );
+    host.commands.clear();
+
+    // Repeated single-click on the already-selected Host MUST still emit `FocusHostPane`
+    // so the workspace cycles across multiple open Tabs/Panes for that Host.
+    assert!(explorer.react_action(HostExplorerAction::SelectHost(HostId(42)), &mut host));
+    assert_eq!(explorer.selected_host_id(), Some(HostId(42)));
+    assert_eq!(
+        host.commands,
+        vec![AppCommand::FocusHostPane {
+            host_id: HostId(42),
+        }]
+    );
+    host.commands.clear();
+
+    // Double-click activation emits `OpenHostPane` targeting a brand-new Tab.
+    assert!(explorer.react_action(
+        HostExplorerAction::ActivateHost {
+            host_id: HostId(42),
+            target: OpenHostTarget::NewTab,
+        },
+        &mut host,
+    ));
+    assert_eq!(
+        host.commands,
+        vec![AppCommand::OpenHostPane {
+            host_id: HostId(42),
+            target: OpenHostTarget::NewTab,
+        }]
+    );
+    assert_eq!(OpenHostTarget::default(), OpenHostTarget::NewTab);
 }
 
 #[test]
