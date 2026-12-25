@@ -276,6 +276,11 @@ pub trait TickHost:
         false
     }
 
+    /// Returns `true` while an asynchronous Vault DEK envelope switch is executing off the UI thread.
+    fn vault_envelope_switch_in_flight(&self) -> bool {
+        false
+    }
+
     /// Dispatches an SFTP I/O `AppCommand` non-blockingly off the UI thread during `React`.
     fn handle_sftp_command(&mut self, _cmd: AppCommand) -> bool {
         false
@@ -710,8 +715,33 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
     if state.vault_status != latest_vault {
         if !latest_vault.lock_state.is_unlocked() {
             state.vault_dirty_since = None;
+            state.shell_ui.vault_security.clear_form();
+            state.shell_ui.vault_security.in_flight = false;
+            state.shell_ui.vault_security.pending_op = None;
         }
         state.vault_status = latest_vault;
+        changed = true;
+    }
+    if state.shell_ui.vault_security.in_flight && !host.vault_envelope_switch_in_flight() {
+        state.shell_ui.vault_security.in_flight = false;
+        let completed = state.shell_ui.vault_security.pending_op.take();
+        state.shell_ui.vault_security.clear_sensitive_inputs();
+        if state.vault_status.last_error.is_none() {
+            state.shell_ui.vault_security.status_notice = completed.map(|op| {
+                match op {
+                    crate::ui_overlays::VaultSecurityPendingOp::EnablePassword => {
+                        "已启用主密码保护"
+                    }
+                    crate::ui_overlays::VaultSecurityPendingOp::ChangePassword => "主密码已更新",
+                    crate::ui_overlays::VaultSecurityPendingOp::DisablePassword => {
+                        "已停用主密码并切换回系统钥匙串"
+                    }
+                }
+                .to_owned()
+            });
+        } else {
+            state.shell_ui.vault_security.status_notice = None;
+        }
         changed = true;
     }
 
@@ -837,7 +867,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     true
                 } else if state.shell_ui.settings_open || state.shell_ui.ssh_diag_open {
                     if key == TerminalKey::Escape {
-                        state.shell_ui.settings_open = false;
+                        state.shell_ui.close_settings();
                         state.shell_ui.ssh_diag_open = false;
                     }
                     true
@@ -966,6 +996,12 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     ) {
                         changed |= append_vault_password_text(state, &text);
                     }
+                } else if state.shell_ui.settings_open
+                    || state.shell_ui.ssh_diag_open
+                    || state.shell_ui.delete_confirm.is_some()
+                {
+                    // Trap paste while shell modals are open so sensitive text never leaks to PTY.
+                    host.record_vault_activity(frame.now_secs);
                 } else if state.danger_dialog.is_open() {
                     // Trap paste while Danger Guard modal is open so nothing leaks to PTY.
                     host.record_vault_activity(frame.now_secs);
@@ -1012,6 +1048,12 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     ) {
                         changed |= append_vault_password_text(state, &text);
                     }
+                } else if state.shell_ui.settings_open
+                    || state.shell_ui.ssh_diag_open
+                    || state.shell_ui.delete_confirm.is_some()
+                {
+                    // Trap paste while shell modals are open so sensitive text never leaks to PTY.
+                    host.record_vault_activity(frame.now_secs);
                 } else if state.danger_dialog.is_open() {
                     // Trap IME commits while Danger Guard modal is open so nothing leaks to PTY.
                     host.record_vault_activity(frame.now_secs);
@@ -2212,6 +2254,9 @@ fn route_command(
                 state.vault_password_input.clear();
                 state.vault_password_edit.replace_text("");
                 state.vault_dirty_since = None;
+                state.shell_ui.vault_security.clear_form();
+                state.shell_ui.vault_security.in_flight = false;
+                state.shell_ui.vault_security.pending_op = None;
                 state.shell_ui.close_all_popovers();
             }
             let handled = host.handle_vault_command(cmd, now_secs);

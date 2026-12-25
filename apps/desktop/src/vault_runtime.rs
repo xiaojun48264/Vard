@@ -524,6 +524,11 @@ impl VaultRuntime {
         self.default_ssh_key_dir.clone()
     }
 
+    /// Returns `true` while an off-thread DEK envelope switch (`Argon2id` ↔ `Keyring`) is running.
+    pub fn is_envelope_switch_in_flight(&self) -> bool {
+        self.envelope_switch_in_flight
+    }
+
     fn current_data(&self) -> Option<&VaultData> {
         if self.ephemeral {
             Some(&self.ephemeral_data)

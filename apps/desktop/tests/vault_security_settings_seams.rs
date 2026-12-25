@@ -1,0 +1,984 @@
+//! Behavioral seam tests for Issue #32: Settings -> Vault & Security tab, top-bar Vault popover
+//! jump, master password enable/change/disable with validation & sensitive input clearing, and
+//! idle auto-lock timeout controls for both Keyring and Argon2id modes.
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use app_kernel::{
+    AppCommand, Environment, HostAuthMode, HostDraft, VaultHost, VaultLockState, VaultUnlockMode,
+};
+use rune::{Env, Key, KeyEvent, Mods, Runtime};
+use tempfile::TempDir;
+use vard_desktop::tick::TickInput;
+use vard_desktop::ui_overlays::{
+    SETTINGS_AUTOLOCK_5M_BTN_KEY, SETTINGS_AUTOLOCK_15M_BTN_KEY, SETTINGS_AUTOLOCK_30M_BTN_KEY,
+    SETTINGS_AUTOLOCK_60M_BTN_KEY, SETTINGS_AUTOLOCK_OFF_BTN_KEY, SETTINGS_MODAL_KEY,
+    SETTINGS_NAV_INDICATOR_KEY, SETTINGS_NAV_VAULT_KEY, SETTINGS_VAULT_CONFIRM_PASSWORD_KEY,
+    SETTINGS_VAULT_DISABLE_PASSWORD_BTN_KEY, SETTINGS_VAULT_ERROR_KEY,
+    SETTINGS_VAULT_MODE_BADGE_KEY, SETTINGS_VAULT_NEW_PASSWORD_KEY, SETTINGS_VAULT_NOTICE_KEY,
+    SETTINGS_VAULT_PASSWORD_SUBMIT_BTN_KEY, SettingsTab, VAULT_POPOVER_KEY,
+    VAULT_POPOVER_SECURITY_SETTINGS_BTN_KEY,
+};
+use vard_desktop::vault_runtime::VaultBootstrapConfig;
+use vard_desktop::{
+    DesktopApp, SETTINGS_TRIGGER_BUTTON_KEY, VAULT_LOCK_BUTTON_KEY, VAULT_LOCK_SCREEN_KEY,
+    VAULT_PASSWORD_BOX_KEY, VAULT_POPOVER_MODE_BADGE_KEY, VAULT_TRIGGER_BUTTON_KEY,
+    VAULT_UNLOCK_SUBMIT_BTN_KEY, on_key, view,
+};
+use vault_core::{Argon2Params, InMemorySecretStore, VaultSession};
+
+fn make_vault_config(
+    dir: &TempDir,
+    store: Arc<InMemorySecretStore>,
+) -> VaultBootstrapConfig {
+    let home_dir = dir.path().join("home");
+    std::fs::create_dir_all(home_dir.join(".ssh")).expect("create .ssh");
+    VaultBootstrapConfig {
+        vault_path: dir.path().join("vault.vard"),
+        home_dir,
+        secret_store: store,
+        argon2_params: Argon2Params::fast_for_tests(),
+    }
+}
+
+fn click_key(rt: &mut Runtime<DesktopApp>, key: &str, t: &mut f64) {
+    let rect = rt
+        .presented(key)
+        .unwrap_or_else(|| {
+            let els = rt.elements();
+            let keys: Vec<_> = els.iter().filter_map(|e| e.key.as_deref()).collect();
+            panic!("expected key `{key}` to be presented; available keys={keys:?}")
+        })
+        .0;
+    let cx = rect[0] + rect[2] * 0.5;
+    let cy = rect[1] + rect[3] * 0.5;
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    *t += 0.05;
+    rt.frame(*t);
+    rt.settle_all();
+    *t += 0.05;
+    rt.frame(*t);
+}
+
+#[allow(dead_code)]
+fn wait_until_runtime(
+    rt: &mut Runtime<DesktopApp>,
+    t: &mut f64,
+    mut pred: impl FnMut(&DesktopApp) -> bool,
+) -> bool {
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if pred(&rt.state) {
+            rt.settle_all();
+            *t += 0.02;
+            rt.frame(*t);
+            return true;
+        }
+        *t += 0.02;
+        rt.update(|app, _| {
+            app.step_tick_for_test(*t);
+        });
+        rt.frame(*t);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    pred(&rt.state)
+}
+
+fn tree_contains_text(rt: &Runtime<DesktopApp>, needle: &str) -> bool {
+    format!("{:?}", rt.elements()).contains(needle)
+}
+
+#[test]
+fn settings_four_tabs_align_nav_indicator_and_vault_popover_jumps_directly_to_vault_security() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = Arc::new(InMemorySecretStore::new());
+    let config = make_vault_config(&dir, store);
+
+    let win_w = 1280.0;
+    let win_h = 720.0;
+    let mut rt = Runtime::new(
+        DesktopApp::new_with_vault(config),
+        view,
+        (win_w, win_h),
+        Env::new(true, 1.0),
+    );
+    rt.on_key = Some(on_key);
+
+    let mut t = 0.0;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+
+    assert_eq!(
+        rt.state.app_state.vault_status.lock_state,
+        VaultLockState::Unlocked {
+            mode: VaultUnlockMode::Keyring
+        }
+    );
+
+    // 1. Open Settings via gear trigger and verify sliding nav indicator aligns across all 4 tabs.
+    click_key(&mut rt, SETTINGS_TRIGGER_BUTTON_KEY, &mut t);
+    assert!(rt.presented(SETTINGS_MODAL_KEY).is_some());
+
+    let nav_0 = rt
+        .presented(SETTINGS_NAV_INDICATOR_KEY)
+        .expect("nav indicator at Appearance")
+        .0;
+    click_key(&mut rt, "settings-nav-plugins", &mut t);
+    let nav_1 = rt
+        .presented(SETTINGS_NAV_INDICATOR_KEY)
+        .expect("nav indicator at Plugins")
+        .0;
+    click_key(&mut rt, "settings-nav-binds", &mut t);
+    let nav_2 = rt
+        .presented(SETTINGS_NAV_INDICATOR_KEY)
+        .expect("nav indicator at Binds")
+        .0;
+    click_key(&mut rt, SETTINGS_NAV_VAULT_KEY, &mut t);
+    let nav_3 = rt
+        .presented(SETTINGS_NAV_INDICATOR_KEY)
+        .expect("nav indicator at Vault & Security")
+        .0;
+
+    assert!(
+        nav_0[1] < nav_1[1] && nav_1[1] < nav_2[1] && nav_2[1] < nav_3[1],
+        "GPU sliding nav indicator must advance monotonically across all 4 tabs: {nav_0:?}, {nav_1:?}, {nav_2:?}, {nav_3:?}"
+    );
+    assert!((nav_0[0] - nav_3[0]).abs() <= 1.0);
+    let step_01 = nav_1[1] - nav_0[1];
+    let step_23 = nav_3[1] - nav_2[1];
+    assert!(
+        (step_01 - step_23).abs() <= 1.0,
+        "4th tab indicator stride must match earlier tabs: step_01={step_01}, step_23={step_23}"
+    );
+    assert_eq!(
+        rt.state.app_state.shell_ui.settings_tab,
+        SettingsTab::VaultSecurity
+    );
+
+    // Close Settings, reset active tab back to Appearance, then jump via Vault popover shortcut.
+    rt.update(|app, _| {
+        app.app_state.shell_ui.settings_open = false;
+        app.app_state.shell_ui.settings_tab = SettingsTab::Appearance;
+    });
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+
+    // 2. Open top-bar Vault popover and click "安全设置..." shortcut.
+    click_key(&mut rt, VAULT_TRIGGER_BUTTON_KEY, &mut t);
+    assert!(rt.presented(VAULT_POPOVER_KEY).is_some());
+    assert!(
+        rt.presented(VAULT_POPOVER_SECURITY_SETTINGS_BTN_KEY)
+            .is_some(),
+        "Vault popover must expose `安全设置...` shortcut button"
+    );
+    assert!(
+        tree_contains_text(&rt, "安全设置"),
+        "Vault popover shortcut button must display `安全设置`"
+    );
+
+    click_key(&mut rt, VAULT_POPOVER_SECURITY_SETTINGS_BTN_KEY, &mut t);
+    assert!(
+        rt.presented(VAULT_POPOVER_KEY).is_none(),
+        "clicking `安全设置...` must close Vault popover"
+    );
+    assert!(
+        rt.presented(SETTINGS_MODAL_KEY).is_some(),
+        "clicking `安全设置...` must open Settings modal"
+    );
+    assert_eq!(
+        rt.state.app_state.shell_ui.settings_tab,
+        SettingsTab::VaultSecurity,
+        "clicking `安全设置...` must open directly to Vault & Security tab"
+    );
+    assert!(
+        rt.presented(SETTINGS_VAULT_MODE_BADGE_KEY).is_some(),
+        "Vault & Security tab must present current protection mode badge"
+    );
+    assert!(
+        tree_contains_text(&rt, "系统钥匙串"),
+        "Keyring Vault must display OS Keyring protection status"
+    );
+}
+
+#[test]
+fn enable_master_password_validates_inputs_switches_to_argon2_defaults_auto_lock_and_updates_popover_and_lock_screen()
+{
+    let dir = TempDir::new().expect("tempdir");
+    let store = Arc::new(InMemorySecretStore::new());
+    let config = make_vault_config(&dir, store);
+
+    let mut rt = Runtime::new(
+        DesktopApp::new_with_vault(config),
+        view,
+        (1280.0, 720.0),
+        Env::new(true, 1.0),
+    );
+    rt.on_key = Some(on_key);
+    let mut t = 0.0;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+
+    // Seed a Host record so we verify payload data remains intact after enabling master password.
+    rt.state
+        .host
+        .upsert_host(HostDraft {
+            host_id: None,
+            alias: "prod-db-01".to_owned(),
+            label: Some("Prod DB".to_owned()),
+            hostname: "10.10.0.5".to_owned(),
+            port: Some(22),
+            user: Some("ops".to_owned()),
+            environment: Environment::Prod,
+            group_id: None,
+            tags: vec![],
+            jump_chain: None,
+            auth_mode: HostAuthMode::Agent,
+            identity_file: None,
+            password: None,
+            passphrase: None,
+            export_to_ssh_config: false,
+            strict_danger_guard: false,
+            auto_expect: false,
+            auto_tmux_session: None,
+        })
+        .expect("seed host");
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+
+    assert_eq!(rt.state.app_state.vault_status.auto_lock_timeout_secs, None);
+
+    // Open Settings -> Vault & Security via Vault popover shortcut.
+    click_key(&mut rt, VAULT_TRIGGER_BUTTON_KEY, &mut t);
+    click_key(&mut rt, VAULT_POPOVER_SECURITY_SETTINGS_BTN_KEY, &mut t);
+    assert!(rt.presented(SETTINGS_VAULT_NEW_PASSWORD_KEY).is_some());
+    assert!(rt.presented(SETTINGS_VAULT_CONFIRM_PASSWORD_KEY).is_some());
+    assert!(rt.presented(SETTINGS_VAULT_PASSWORD_SUBMIT_BTN_KEY).is_some());
+
+    // 1. Short password (< 6 chars) must show inline validation error and NOT switch mode.
+    rt.update(|app, _| {
+        app.app_state
+            .shell_ui
+            .vault_security
+            .new_password_edit
+            .replace_text("12345");
+        app.app_state
+            .shell_ui
+            .vault_security
+            .confirm_password_edit
+            .replace_text("12345");
+    });
+    t += 0.05;
+    rt.frame(t);
+    click_key(&mut rt, SETTINGS_VAULT_PASSWORD_SUBMIT_BTN_KEY, &mut t);
+    assert!(
+        rt.presented(SETTINGS_VAULT_ERROR_KEY).is_some(),
+        "short password (< 6 chars) must render inline validation error"
+    );
+    assert_eq!(
+        rt.state.app_state.vault_status.lock_state,
+        VaultLockState::Unlocked {
+            mode: VaultUnlockMode::Keyring
+        }
+    );
+
+    // 2. Mismatched confirmation must show inline validation error and NOT switch mode.
+    rt.update(|app, _| {
+        app.app_state
+            .shell_ui
+            .vault_security
+            .new_password_edit
+            .replace_text("Secret-Pass-1!");
+        app.app_state
+            .shell_ui
+            .vault_security
+            .confirm_password_edit
+            .replace_text("Secret-Pass-2!");
+    });
+    t += 0.05;
+    rt.frame(t);
+    click_key(&mut rt, SETTINGS_VAULT_PASSWORD_SUBMIT_BTN_KEY, &mut t);
+    assert!(
+        rt.presented(SETTINGS_VAULT_ERROR_KEY).is_some(),
+        "mismatched confirmation must render inline validation error"
+    );
+    assert_eq!(
+        rt.state.app_state.vault_status.lock_state,
+        VaultLockState::Unlocked {
+            mode: VaultUnlockMode::Keyring
+        }
+    );
+
+    // 3. Valid matching password (>= 6 chars) switches to Argon2id off the UI thread, clears
+    //    sensitive inputs immediately, and defaults auto-lock timeout to 15 min (900s).
+    rt.update(|app, _| {
+        app.app_state
+            .shell_ui
+            .vault_security
+            .new_password_edit
+            .replace_text("Master-Pass-99!");
+        app.app_state
+            .shell_ui
+            .vault_security
+            .confirm_password_edit
+            .replace_text("Master-Pass-99!");
+    });
+    t += 0.05;
+    rt.frame(t);
+    click_key(&mut rt, SETTINGS_VAULT_PASSWORD_SUBMIT_BTN_KEY, &mut t);
+
+    assert!(
+        rt.state
+            .app_state
+            .shell_ui
+            .vault_security
+            .new_password_edit
+            .text
+            .is_empty(),
+        "new password input must clear immediately on valid submit"
+    );
+    assert!(
+        rt.state
+            .app_state
+            .shell_ui
+            .vault_security
+            .confirm_password_edit
+            .text
+            .is_empty(),
+        "confirm password input must clear immediately on valid submit"
+    );
+
+    assert!(
+        wait_until_runtime(&mut rt, &mut t, |app| {
+            app.app_state.vault_status.lock_state
+                == VaultLockState::Unlocked {
+                    mode: VaultUnlockMode::Argon2id,
+                }
+                && !app.app_state.shell_ui.vault_security.in_flight
+        }),
+        "Vault must finish off-thread switch to Argon2id"
+    );
+    assert_eq!(
+        rt.state.app_state.vault_status.auto_lock_timeout_secs,
+        Some(900),
+        "enabling master password from Keyring with unset timeout must default to 15 min (900s)"
+    );
+    assert!(
+        rt.presented(SETTINGS_VAULT_NOTICE_KEY).is_some(),
+        "completed switch must present status confirmation notice"
+    );
+    assert!(
+        tree_contains_text(&rt, "主密码保护 (Argon2id)"),
+        "Settings mode badge must update to Argon2id"
+    );
+
+    // Close Settings, open top-bar Vault popover, verify badge updated to "主密码".
+    rt.update(|app, _| {
+        app.app_state.shell_ui.close_settings();
+    });
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+
+    click_key(&mut rt, VAULT_TRIGGER_BUTTON_KEY, &mut t);
+    assert!(rt.presented(VAULT_POPOVER_MODE_BADGE_KEY).is_some());
+    assert!(
+        tree_contains_text(&rt, "主密码"),
+        "Vault popover badge must update to `主密码` after enabling master password"
+    );
+
+    // Lock Vault -> Argon2id lock screen must appear and unlock with the new master password.
+    click_key(&mut rt, VAULT_LOCK_BUTTON_KEY, &mut t);
+    assert_eq!(
+        rt.state.app_state.vault_status.lock_state,
+        VaultLockState::Locked {
+            mode: VaultUnlockMode::Argon2id
+        }
+    );
+    assert!(rt.presented(VAULT_LOCK_SCREEN_KEY).is_some());
+    assert!(rt.presented(VAULT_PASSWORD_BOX_KEY).is_some());
+
+    rt.update(|app, _| {
+        app.app_state
+            .vault_password_edit
+            .replace_text("Master-Pass-99!");
+    });
+    t += 0.05;
+    rt.frame(t);
+    click_key(&mut rt, VAULT_UNLOCK_SUBMIT_BTN_KEY, &mut t);
+    assert!(
+        wait_until_runtime(&mut rt, &mut t, |app| {
+            app.app_state.vault_status.lock_state
+                == VaultLockState::Unlocked {
+                    mode: VaultUnlockMode::Argon2id,
+                }
+        }),
+        "newly enabled master password must unlock the Vault"
+    );
+    assert_eq!(rt.state.app_state.vault_status.host_count, 1);
+    let _ = TickInput::Command(AppCommand::LockVault);
+}
+
+#[test]
+fn change_and_disable_master_password_work_directly_while_unlocked_and_clear_sensitive_inputs() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = Arc::new(InMemorySecretStore::new());
+    let config = make_vault_config(&dir, store.clone());
+
+    {
+        let mut seed = VaultSession::init_argon2id(
+            &config.vault_path,
+            store,
+            "Initial-Pass-11!",
+            Argon2Params::fast_for_tests(),
+            0.0,
+        )
+        .expect("init argon2");
+        seed.save().expect("save");
+    }
+
+    let mut rt = Runtime::new(
+        DesktopApp::new_with_vault(config),
+        view,
+        (1280.0, 720.0),
+        Env::new(true, 1.0),
+    );
+    rt.on_key = Some(on_key);
+    let mut t = 0.0;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+
+    // Unlock seeded Argon2id Vault.
+    rt.update(|app, _| {
+        app.app_state
+            .vault_password_edit
+            .replace_text("Initial-Pass-11!");
+    });
+    t += 0.05;
+    rt.frame(t);
+    click_key(&mut rt, VAULT_UNLOCK_SUBMIT_BTN_KEY, &mut t);
+    assert!(wait_until_runtime(&mut rt, &mut t, |app| {
+        app.app_state.vault_status.lock_state
+            == VaultLockState::Unlocked {
+                mode: VaultUnlockMode::Argon2id,
+            }
+    }));
+
+    // Open Settings -> Vault & Security.
+    click_key(&mut rt, VAULT_TRIGGER_BUTTON_KEY, &mut t);
+    click_key(&mut rt, VAULT_POPOVER_SECURITY_SETTINGS_BTN_KEY, &mut t);
+    assert!(
+        rt.presented(SETTINGS_VAULT_DISABLE_PASSWORD_BTN_KEY)
+            .is_some(),
+        "Argon2id mode must expose Disable Master Password / Switch to Keyring button"
+    );
+
+    // 1. Sensitive inputs must clear when switching away to another Settings tab.
+    rt.update(|app, _| {
+        app.app_state
+            .shell_ui
+            .vault_security
+            .new_password_edit
+            .replace_text("draft-secret-1");
+        app.app_state
+            .shell_ui
+            .vault_security
+            .confirm_password_edit
+            .replace_text("draft-secret-1");
+    });
+    t += 0.05;
+    rt.frame(t);
+    click_key(&mut rt, "settings-nav-appearance", &mut t);
+    assert!(
+        rt.state
+            .app_state
+            .shell_ui
+            .vault_security
+            .new_password_edit
+            .text
+            .is_empty(),
+        "switching Settings tab must clear new_password_edit"
+    );
+    assert!(
+        rt.state
+            .app_state
+            .shell_ui
+            .vault_security
+            .confirm_password_edit
+            .text
+            .is_empty(),
+        "switching Settings tab must clear confirm_password_edit"
+    );
+
+    // 2. Sensitive inputs must clear when closing Settings via Escape.
+    click_key(&mut rt, SETTINGS_NAV_VAULT_KEY, &mut t);
+    rt.update(|app, _| {
+        app.app_state
+            .shell_ui
+            .vault_security
+            .new_password_edit
+            .replace_text("draft-secret-2");
+        app.app_state
+            .shell_ui
+            .vault_security
+            .confirm_password_edit
+            .replace_text("draft-secret-2");
+    });
+    t += 0.05;
+    rt.frame(t);
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::NONE,
+    });
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+    assert!(
+        !rt.state.app_state.shell_ui.settings_open,
+        "Escape must close Settings modal"
+    );
+    assert!(
+        rt.state
+            .app_state
+            .shell_ui
+            .vault_security
+            .new_password_edit
+            .text
+            .is_empty(),
+        "closing Settings via Escape must clear new_password_edit"
+    );
+    assert!(
+        rt.state
+            .app_state
+            .shell_ui
+            .vault_security
+            .confirm_password_edit
+            .text
+            .is_empty(),
+        "closing Settings via Escape must clear confirm_password_edit"
+    );
+
+    // 3. Change Master Password directly without old-password re-entry.
+    click_key(&mut rt, VAULT_TRIGGER_BUTTON_KEY, &mut t);
+    click_key(&mut rt, VAULT_POPOVER_SECURITY_SETTINGS_BTN_KEY, &mut t);
+    rt.update(|app, _| {
+        app.app_state
+            .shell_ui
+            .vault_security
+            .new_password_edit
+            .replace_text("Rotated-Pass-77!");
+        app.app_state
+            .shell_ui
+            .vault_security
+            .confirm_password_edit
+            .replace_text("Rotated-Pass-77!");
+    });
+    t += 0.05;
+    rt.frame(t);
+    click_key(&mut rt, SETTINGS_VAULT_PASSWORD_SUBMIT_BTN_KEY, &mut t);
+    assert!(
+        rt.state
+            .app_state
+            .shell_ui
+            .vault_security
+            .new_password_edit
+            .text
+            .is_empty()
+    );
+    assert!(
+        rt.state
+            .app_state
+            .shell_ui
+            .vault_security
+            .confirm_password_edit
+            .text
+            .is_empty()
+    );
+    assert!(
+        wait_until_runtime(&mut rt, &mut t, |app| {
+            !app.app_state.shell_ui.vault_security.in_flight
+                && app.app_state.shell_ui.vault_security.status_notice.is_some()
+        }),
+        "off-thread master password rotation must complete cleanly"
+    );
+
+    // Lock Vault -> old password fails, rotated password unlocks.
+    rt.update(|app, _| {
+        app.app_state.shell_ui.close_settings();
+        app.app_state
+            .push_input(TickInput::Command(AppCommand::LockVault));
+        app.step_tick_for_test(t);
+    });
+    t += 0.05;
+    rt.frame(t);
+
+    rt.update(|app, _| {
+        app.app_state
+            .vault_password_edit
+            .replace_text("Initial-Pass-11!");
+    });
+    t += 0.05;
+    rt.frame(t);
+    click_key(&mut rt, VAULT_UNLOCK_SUBMIT_BTN_KEY, &mut t);
+    assert!(wait_until_runtime(&mut rt, &mut t, |app| {
+        app.app_state.vault_status.last_error.is_some()
+    }));
+    assert!(!rt.state.app_state.vault_status.lock_state.is_unlocked());
+
+    rt.update(|app, _| {
+        app.app_state
+            .vault_password_edit
+            .replace_text("Rotated-Pass-77!");
+    });
+    t += 0.05;
+    rt.frame(t);
+    click_key(&mut rt, VAULT_UNLOCK_SUBMIT_BTN_KEY, &mut t);
+    assert!(
+        wait_until_runtime(&mut rt, &mut t, |app| {
+            app.app_state.vault_status.lock_state
+                == VaultLockState::Unlocked {
+                    mode: VaultUnlockMode::Argon2id,
+                }
+        }),
+        "rotated master password must unlock Vault"
+    );
+
+    // 4. Disable Master Password / Switch back to OS Keyring directly while unlocked.
+    click_key(&mut rt, VAULT_TRIGGER_BUTTON_KEY, &mut t);
+    click_key(&mut rt, VAULT_POPOVER_SECURITY_SETTINGS_BTN_KEY, &mut t);
+    rt.update(|app, _| {
+        app.app_state
+            .shell_ui
+            .vault_security
+            .new_password_edit
+            .replace_text("stale-input");
+    });
+    t += 0.05;
+    rt.frame(t);
+    click_key(&mut rt, SETTINGS_VAULT_DISABLE_PASSWORD_BTN_KEY, &mut t);
+    assert!(
+        rt.state
+            .app_state
+            .shell_ui
+            .vault_security
+            .new_password_edit
+            .text
+            .is_empty(),
+        "disabling master password must clear any stale password input"
+    );
+    assert!(
+        wait_until_runtime(&mut rt, &mut t, |app| {
+            app.app_state.vault_status.lock_state
+                == VaultLockState::Unlocked {
+                    mode: VaultUnlockMode::Keyring,
+                }
+                && !app.app_state.shell_ui.vault_security.in_flight
+        }),
+        "Vault must switch back to OS Keyring off the UI thread"
+    );
+    assert!(
+        rt.presented(SETTINGS_VAULT_DISABLE_PASSWORD_BTN_KEY)
+            .is_none(),
+        "Disable Master Password button must hide once Vault is back in Keyring mode"
+    );
+
+    // Close Settings -> popover badge says "钥匙串" -> lock shows Keyring-only lock screen.
+    rt.update(|app, _| {
+        app.app_state.shell_ui.close_settings();
+    });
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+
+    click_key(&mut rt, VAULT_TRIGGER_BUTTON_KEY, &mut t);
+    assert!(
+        tree_contains_text(&rt, "钥匙串"),
+        "Vault popover badge must revert to `钥匙串` after switching back to Keyring"
+    );
+
+    click_key(&mut rt, VAULT_LOCK_BUTTON_KEY, &mut t);
+    assert_eq!(
+        rt.state.app_state.vault_status.lock_state,
+        VaultLockState::Locked {
+            mode: VaultUnlockMode::Keyring
+        }
+    );
+    assert!(rt.presented(VAULT_LOCK_SCREEN_KEY).is_some());
+    assert!(
+        rt.presented(VAULT_PASSWORD_BOX_KEY).is_none(),
+        "after switching back to Keyring, lock screen must omit password input box"
+    );
+    click_key(&mut rt, VAULT_UNLOCK_SUBMIT_BTN_KEY, &mut t);
+    assert!(wait_until_runtime(&mut rt, &mut t, |app| {
+        app.app_state.vault_status.lock_state
+            == VaultLockState::Unlocked {
+                mode: VaultUnlockMode::Keyring,
+            }
+    }));
+}
+
+#[test]
+fn disable_master_password_surfaces_keyring_unavailable_error_clearly_without_leaving_argon2() {
+    let dir = TempDir::new().expect("tempdir");
+    let home_dir = dir.path().join("home");
+    std::fs::create_dir_all(home_dir.join(".ssh")).expect("create .ssh");
+    let vault_path = dir.path().join("vault.vard");
+    let failing_store = Arc::new(InMemorySecretStore::unavailable(
+        "OS keyring daemon unavailable",
+    ));
+
+    {
+        let mut seed = VaultSession::init_argon2id(
+            &vault_path,
+            failing_store.clone(),
+            "Keep-Argon2-Pass!",
+            Argon2Params::fast_for_tests(),
+            0.0,
+        )
+        .expect("init argon2");
+        seed.save().expect("save");
+    }
+
+    let config = VaultBootstrapConfig {
+        vault_path,
+        home_dir,
+        secret_store: failing_store,
+        argon2_params: Argon2Params::fast_for_tests(),
+    };
+    let mut rt = Runtime::new(
+        DesktopApp::new_with_vault(config),
+        view,
+        (1280.0, 720.0),
+        Env::new(true, 1.0),
+    );
+    rt.on_key = Some(on_key);
+    let mut t = 0.0;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+
+    rt.update(|app, _| {
+        app.app_state
+            .vault_password_edit
+            .replace_text("Keep-Argon2-Pass!");
+    });
+    t += 0.05;
+    rt.frame(t);
+    click_key(&mut rt, VAULT_UNLOCK_SUBMIT_BTN_KEY, &mut t);
+    assert!(wait_until_runtime(&mut rt, &mut t, |app| {
+        app.app_state.vault_status.lock_state
+            == VaultLockState::Unlocked {
+                mode: VaultUnlockMode::Argon2id,
+            }
+    }));
+
+    click_key(&mut rt, VAULT_TRIGGER_BUTTON_KEY, &mut t);
+    click_key(&mut rt, VAULT_POPOVER_SECURITY_SETTINGS_BTN_KEY, &mut t);
+    click_key(&mut rt, SETTINGS_VAULT_DISABLE_PASSWORD_BTN_KEY, &mut t);
+
+    assert!(
+        wait_until_runtime(&mut rt, &mut t, |app| {
+            !app.app_state.shell_ui.vault_security.in_flight
+                && app.app_state.vault_status.last_error.is_some()
+        }),
+        "keyring-unavailable error must be surfaced back to UI state"
+    );
+    assert_eq!(
+        rt.state.app_state.vault_status.lock_state,
+        VaultLockState::Unlocked {
+            mode: VaultUnlockMode::Argon2id
+        },
+        "Vault must remain safely in Argon2id mode when OS keyring is unavailable"
+    );
+    assert!(
+        rt.presented(SETTINGS_VAULT_ERROR_KEY).is_some(),
+        "Settings -> Vault & Security must display keyring-unavailable error banner"
+    );
+    assert!(
+        tree_contains_text(&rt, "OS keyring daemon unavailable"),
+        "error banner must display exact keyring unavailability reason"
+    );
+}
+
+#[test]
+fn idle_auto_lock_timeout_selector_updates_and_persists_in_both_keyring_and_argon2_modes() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = Arc::new(InMemorySecretStore::new());
+    let config = make_vault_config(&dir, store.clone());
+    let vault_path = config.vault_path.clone();
+
+    let mut rt = Runtime::new(
+        DesktopApp::new_with_vault(config),
+        view,
+        (1280.0, 720.0),
+        Env::new(true, 1.0),
+    );
+    rt.on_key = Some(on_key);
+    let mut t = 0.0;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+
+    assert_eq!(rt.state.app_state.vault_status.auto_lock_timeout_secs, None);
+
+    // Open Settings -> Vault & Security in Keyring mode.
+    click_key(&mut rt, VAULT_TRIGGER_BUTTON_KEY, &mut t);
+    click_key(&mut rt, VAULT_POPOVER_SECURITY_SETTINGS_BTN_KEY, &mut t);
+
+    for key in [
+        SETTINGS_AUTOLOCK_OFF_BTN_KEY,
+        SETTINGS_AUTOLOCK_5M_BTN_KEY,
+        SETTINGS_AUTOLOCK_15M_BTN_KEY,
+        SETTINGS_AUTOLOCK_30M_BTN_KEY,
+        SETTINGS_AUTOLOCK_60M_BTN_KEY,
+    ] {
+        assert!(
+            rt.presented(key).is_some(),
+            "auto-lock timeout option `{key}` must be presented"
+        );
+    }
+
+    // 1. Keyring mode: select 5 min -> persists to Vault file and triggers real auto-lock after 300s.
+    click_key(&mut rt, SETTINGS_AUTOLOCK_5M_BTN_KEY, &mut t);
+    assert_eq!(
+        rt.state.app_state.vault_status.auto_lock_timeout_secs,
+        Some(300)
+    );
+    // Advance past 0.5s persist debounce and wait for VaultPersisted.
+    t += 1.0;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+    assert!(
+        wait_until_runtime(&mut rt, &mut t, |_app| {
+            VaultSession::open(&vault_path, store.clone(), 0.0)
+                .ok()
+                .and_then(|s| s.data().ok().map(|d| d.settings.auto_lock_timeout_secs))
+                == Some(Some(300))
+        }),
+        "5 min auto-lock timeout must persist to disk in Keyring mode"
+    );
+
+    // Verify idle auto-lock triggers in Keyring mode after 300s of inactivity.
+    t += 305.0;
+    rt.update(|app, _| {
+        app.step_tick_for_test(t);
+    });
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+    assert_eq!(
+        rt.state.app_state.vault_status.lock_state,
+        VaultLockState::Locked {
+            mode: VaultUnlockMode::Keyring
+        },
+        "configured 5 min timeout must auto-lock Keyring Vault after 300s idle"
+    );
+
+    // Unlock via Keyring button and verify explicit 300s choice is preserved when enabling master password.
+    click_key(&mut rt, VAULT_UNLOCK_SUBMIT_BTN_KEY, &mut t);
+    assert!(wait_until_runtime(&mut rt, &mut t, |app| {
+        app.app_state.vault_status.lock_state
+            == VaultLockState::Unlocked {
+                mode: VaultUnlockMode::Keyring,
+            }
+    }));
+
+    // Settings is still open on Vault & Security (or re-open cleanly).
+    if !rt.state.app_state.shell_ui.settings_open {
+        click_key(&mut rt, VAULT_TRIGGER_BUTTON_KEY, &mut t);
+        click_key(&mut rt, VAULT_POPOVER_SECURITY_SETTINGS_BTN_KEY, &mut t);
+    }
+    rt.update(|app, _| {
+        app.app_state
+            .shell_ui
+            .vault_security
+            .new_password_edit
+            .replace_text("AutoLock-Pass-1!");
+        app.app_state
+            .shell_ui
+            .vault_security
+            .confirm_password_edit
+            .replace_text("AutoLock-Pass-1!");
+    });
+    t += 0.05;
+    rt.frame(t);
+    click_key(&mut rt, SETTINGS_VAULT_PASSWORD_SUBMIT_BTN_KEY, &mut t);
+    assert!(wait_until_runtime(&mut rt, &mut t, |app| {
+        app.app_state.vault_status.lock_state
+            == VaultLockState::Unlocked {
+                mode: VaultUnlockMode::Argon2id,
+            }
+            && !app.app_state.shell_ui.vault_security.in_flight
+    }));
+    assert_eq!(
+        rt.state.app_state.vault_status.auto_lock_timeout_secs,
+        Some(300),
+        "explicit user auto-lock timeout must be preserved when switching to Argon2id"
+    );
+
+    // 2. Argon2id mode: exercise 15m -> 30m -> 60m -> Off and verify disk persistence.
+    click_key(&mut rt, SETTINGS_AUTOLOCK_15M_BTN_KEY, &mut t);
+    assert_eq!(
+        rt.state.app_state.vault_status.auto_lock_timeout_secs,
+        Some(900)
+    );
+    click_key(&mut rt, SETTINGS_AUTOLOCK_30M_BTN_KEY, &mut t);
+    assert_eq!(
+        rt.state.app_state.vault_status.auto_lock_timeout_secs,
+        Some(1800)
+    );
+    click_key(&mut rt, SETTINGS_AUTOLOCK_60M_BTN_KEY, &mut t);
+    assert_eq!(
+        rt.state.app_state.vault_status.auto_lock_timeout_secs,
+        Some(3600)
+    );
+    t += 1.0;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+    assert!(
+        wait_until_runtime(&mut rt, &mut t, |_app| {
+            let Ok(mut reopened) = VaultSession::open(&vault_path, store.clone(), 0.0)
+            else {
+                return false;
+            };
+            reopened.unlock_with_password("AutoLock-Pass-1!", 0.0).is_ok()
+                && reopened
+                    .data()
+                    .ok()
+                    .map(|d| d.settings.auto_lock_timeout_secs)
+                    == Some(Some(3600))
+        }),
+        "60 min auto-lock timeout must persist to disk in Argon2id mode"
+    );
+
+    click_key(&mut rt, SETTINGS_AUTOLOCK_OFF_BTN_KEY, &mut t);
+    assert_eq!(rt.state.app_state.vault_status.auto_lock_timeout_secs, None);
+    t += 1.0;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+    assert!(
+        wait_until_runtime(&mut rt, &mut t, |_app| {
+            let Ok(mut reopened) = VaultSession::open(&vault_path, store.clone(), 0.0)
+            else {
+                return false;
+            };
+            reopened.unlock_with_password("AutoLock-Pass-1!", 0.0).is_ok()
+                && reopened
+                    .data()
+                    .ok()
+                    .map(|d| d.settings.auto_lock_timeout_secs)
+                    == Some(None)
+        }),
+        "Off (None) auto-lock timeout must persist to disk in Argon2id mode"
+    );
+}
