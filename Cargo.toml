@@ -38,7 +38,7 @@ feature-snippets = { path = "features/feature-snippets" }
 feature-terminal-surface = { path = "features/feature-terminal-surface" }
 feature-metrics-bar = { path = "features/feature-metrics-bar" }
 
-rune = { git = "https://github.com/anomalyco/rune", rev = "3ed4d2b45efce6b40c8e495059f2f972b6cf31e1" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "3ed4d2b45efce6b40c8e495059f2f972b6cf31e1", features = ["native-file-dialog"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "3ed4d2b45efce6b40c8e495059f2f972b6cf31e1", default-features = false, features = ["shell-layout", "chart", "table"] }
 rune-psychoscript = { git = "https://github.com/anomalyco/rune", rev = "3ed4d2b45efce6b40c8e495059f2f972b6cf31e1", default-features = false, features = ["runtime", "compiler"] }
 

@@ -1016,6 +1016,10 @@ impl VaultHost for DesktopHost {
         self.vault.group_summaries()
     }
 
+    fn default_ssh_key_dir(&self) -> Option<std::path::PathBuf> {
+        self.vault.default_ssh_key_dir()
+    }
+
     fn upsert_host(&mut self, draft: HostDraft) -> Result<HostId, String> {
         let host_id = self.vault.upsert_host(draft)?;
         self.strict_danger_guard_overrides.remove(&host_id);

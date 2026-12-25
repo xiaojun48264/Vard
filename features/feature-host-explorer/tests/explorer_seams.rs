@@ -1,8 +1,9 @@
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use app_kernel::{
-    AppCommand, AppEvent, Environment, GroupId, HostDraft, HostExplorerHost, HostGroupSummary,
-    HostId, HostSource, HostSummary, OpenHostTarget, VaultHost, VaultLockState,
+    AppCommand, AppEvent, Environment, GroupId, HostAuthMode, HostDraft, HostExplorerHost,
+    HostGroupSummary, HostId, HostSource, HostSummary, OpenHostTarget, VaultHost, VaultLockState,
     VaultStatusProjection, VaultUnlockMode,
 };
 use feature_host_explorer::{
@@ -17,6 +18,7 @@ struct FakeHostExplorerHost {
     next_host_id: u64,
     next_group_id: u64,
     managed_export_enabled: bool,
+    default_ssh_key_dir: Option<PathBuf>,
     vault_dirty_calls: usize,
     vard_ssh_config_dirty_calls: usize,
     host_summaries_calls: std::cell::Cell<usize>,
@@ -33,6 +35,7 @@ impl FakeHostExplorerHost {
             next_host_id: 100,
             next_group_id: 10,
             managed_export_enabled: true,
+            default_ssh_key_dir: None,
             vault_dirty_calls: 0,
             vard_ssh_config_dirty_calls: 0,
             host_summaries_calls: std::cell::Cell::new(0),
@@ -102,6 +105,10 @@ impl VaultHost for FakeHostExplorerHost {
 
     fn group_summaries(&self) -> Vec<HostGroupSummary> {
         self.groups.clone()
+    }
+
+    fn default_ssh_key_dir(&self) -> Option<PathBuf> {
+        self.default_ssh_key_dir.clone()
     }
 
     fn upsert_host(&mut self, draft: HostDraft) -> Result<HostId, String> {
@@ -978,4 +985,72 @@ fn host_editor_group_selection_defaults_to_none_and_supports_clearing() {
 
     assert!(explorer.react_action(HostExplorerAction::SetEditorGroup(None), &mut host));
     assert_eq!(explorer.editor().group_id, None);
+}
+
+#[test]
+fn host_editor_identity_file_action_sets_clears_and_persists_without_clobbering_on_edit_sync() {
+    let mut host = FakeHostExplorerHost::new();
+    host.default_ssh_key_dir = Some(PathBuf::from("/tmp/vard-home/.ssh"));
+
+    let mut explorer = HostExplorerState::new();
+    explorer.derive(&host);
+    assert_eq!(
+        explorer.default_ssh_key_dir(),
+        Some(Path::new("/tmp/vard-home/.ssh"))
+    );
+
+    // Create mode: pick private-key auth, pick a key file, edit another text field, then save.
+    assert!(explorer.react_action(
+        HostExplorerAction::OpenNewHostEditor { group_id: None },
+        &mut host,
+    ));
+    assert!(explorer.react_action(
+        HostExplorerAction::SetEditorAuthMode(HostAuthMode::PrivateKey),
+        &mut host,
+    ));
+    assert!(explorer.react_action(
+        HostExplorerAction::SetEditorIdentityFile(Some("/tmp/vard-home/.ssh/id_ed25519".to_owned())),
+        &mut host,
+    ));
+    assert_eq!(
+        explorer.editor().identity_file,
+        "/tmp/vard-home/.ssh/id_ed25519"
+    );
+
+    // Syncing text edits for other fields must never overwrite the picked identity_file path.
+    explorer.editor_mut().alias_edit.replace_text("key-box");
+    explorer.editor_mut().hostname_edit.replace_text("10.0.8.8");
+    assert!(explorer.react_action(HostExplorerAction::SyncEditorFromEdits, &mut host));
+    assert_eq!(
+        explorer.editor().identity_file,
+        "/tmp/vard-home/.ssh/id_ed25519"
+    );
+
+    // Clear in create mode, then re-select and save.
+    assert!(explorer.react_action(HostExplorerAction::SetEditorIdentityFile(None), &mut host));
+    assert_eq!(explorer.editor().identity_file, "");
+    assert!(!explorer.react_action(HostExplorerAction::SetEditorIdentityFile(None), &mut host));
+    assert!(explorer.react_action(
+        HostExplorerAction::SetEditorIdentityFile(Some("/tmp/vard-home/.ssh/id_ed25519".to_owned())),
+        &mut host,
+    ));
+    assert!(explorer.react_action(HostExplorerAction::SaveHostEditor, &mut host));
+    assert_eq!(host.vault_hosts.len(), 1);
+    let saved_id = host.vault_hosts[0].host_id;
+    assert_eq!(
+        host.vault_hosts[0].identity_file.as_deref(),
+        Some("/tmp/vard-home/.ssh/id_ed25519")
+    );
+
+    // Edit mode: open saved host, clear identity_file, save -> persists None.
+    explorer.derive(&host);
+    assert!(explorer.react_action(HostExplorerAction::OpenEditHostEditor(saved_id), &mut host));
+    assert_eq!(
+        explorer.editor().identity_file,
+        "/tmp/vard-home/.ssh/id_ed25519"
+    );
+    assert!(explorer.react_action(HostExplorerAction::SetEditorIdentityFile(None), &mut host));
+    assert_eq!(explorer.editor().identity_file, "");
+    assert!(explorer.react_action(HostExplorerAction::SaveHostEditor, &mut host));
+    assert_eq!(host.vault_hosts[0].identity_file, None);
 }
