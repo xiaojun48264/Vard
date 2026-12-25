@@ -1096,7 +1096,7 @@ fn host_editor_combobox_options_have_vertical_spacing_and_preserve_scroll_and_bo
     let mut pill_rects = Vec::new();
     for id in visible_ids {
         let outer_key = format!("{HOST_EDITOR_GROUP_COMBOBOX_KEY}-option-{id}");
-        let pill_key = format!("{HOST_EDITOR_GROUP_COMBOBOX_KEY}-option-pill-{id}");
+        let pill_key = format!("{HOST_EDITOR_GROUP_COMBOBOX_KEY}-pill-{id}");
         let outer = rt
             .presented(&outer_key)
             .unwrap_or_else(|| panic!("expected combobox outer option row `{outer_key}`"))
@@ -1147,7 +1147,7 @@ fn host_editor_combobox_options_have_vertical_spacing_and_preserve_scroll_and_bo
     t += 0.05;
     rt.frame(t);
 
-    let last_pill_key = format!("{HOST_EDITOR_GROUP_COMBOBOX_KEY}-option-pill-group:10");
+    let last_pill_key = format!("{HOST_EDITOR_GROUP_COMBOBOX_KEY}-pill-group:10");
     let last_pill = rt
         .presented(&last_pill_key)
         .expect("scrolling via ArrowDown must mount and reveal final combobox option pill")
@@ -1293,7 +1293,7 @@ fn quick_connect_popup_list_items_have_vertical_spacing_and_preserve_scroll_and_
     for &hid in &match_ids[..6] {
         let item_id = quick_connect_item_id(HostId(hid));
         let outer_key = format!("{QUICK_CONNECT_LIST_KEY}-option-{item_id}");
-        let pill_key = format!("{QUICK_CONNECT_LIST_KEY}-option-pill-{item_id}");
+        let pill_key = format!("{QUICK_CONNECT_LIST_KEY}-pill-{item_id}");
         let outer = rt
             .presented(&outer_key)
             .unwrap_or_else(|| panic!("expected Quick Connect outer option row `{outer_key}`"))
@@ -1352,7 +1352,7 @@ fn quick_connect_popup_list_items_have_vertical_spacing_and_preserve_scroll_and_
     );
     let last_hid = *match_ids.last().expect("last match");
     let last_item_id = quick_connect_item_id(HostId(last_hid));
-    let last_pill_key = format!("{QUICK_CONNECT_LIST_KEY}-option-pill-{last_item_id}");
+    let last_pill_key = format!("{QUICK_CONNECT_LIST_KEY}-pill-{last_item_id}");
     let last_pill = rt
         .presented(&last_pill_key)
         .expect("scrolling via Down must mount and reveal final Quick Connect option pill")

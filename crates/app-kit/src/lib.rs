@@ -465,8 +465,11 @@ impl EnvironmentTokens {
 
     /// Returns the element key convention for the visible inner option pill rendered inside a
     /// spaced `Combobox` or `PopupList` virtualized row.
+    ///
+    /// Uses the `-pill-` infix (distinct from `rune-kit`'s `{list_key}-option-{id}` row keys) so
+    /// prefix queries for `{list_key}-option-` continue to match outer option rows 1:1.
     pub fn popup_option_pill_key(list_key: &str, option_id: &str) -> String {
-        format!("{list_key}-option-pill-{option_id}")
+        format!("{list_key}-pill-{option_id}")
     }
 
     /// Clones this token set's `rune_kit::Kit` for a spaced popup list or `Combobox` popover:
