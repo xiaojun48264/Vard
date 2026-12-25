@@ -59,7 +59,7 @@ use rune_kit::{SplitAxis as KitSplitAxis, SplitPane, TextInput};
 use ssh_core::TransportSessionState;
 use vt_core::{MouseButton, TerminalKey, TerminalModifiers};
 
-use crate::tick::{FrameCtx, TickHost, TickInput, run_tick};
+use crate::tick::{FrameCtx, TickInput, run_tick};
 use crate::ui_overlays::{
     ContextMenuAction, ContextMenuEntry, ContextMenuState, DeleteConfirmState, PendingDeleteTarget,
     RightDrawerTab, SettingsTab, ThemeMode,
@@ -2293,34 +2293,21 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     // Mount the Staging / Prod 25px caution strip inside the main terminal column (immediately
     // below the workspace top bar) rather than above `SplitView`, so switching between Dev and
     // Prod Tabs never shifts the Host Explorer sidebar vertically mid-click or mid-double-click.
-    let main_pane = if let Some(env_warning_bar) = build_environment_warning_bar(app, tokens) {
-        col()
-            .key("vard-main-pane-column")
+    let mut main_pane = col()
+        .key("vard-main-pane-column")
+        .w_full()
+        .h_full()
+        .min_h(0.0);
+    if let Some(env_warning_bar) = build_environment_warning_bar(app, tokens) {
+        main_pane = main_pane.child(env_warning_bar);
+    }
+    let main_pane = main_pane.child(
+        el().key("vard-active-content-slot")
             .w_full()
-            .h_full()
+            .grow(1.0)
             .min_h(0.0)
-            .child(env_warning_bar)
-            .child(
-                el().key("vard-active-content-slot")
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .child(active_content),
-            )
-    } else {
-        col()
-            .key("vard-main-pane-column")
-            .w_full()
-            .h_full()
-            .min_h(0.0)
-            .child(
-                el().key("vard-active-content-slot")
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .child(active_content),
-            )
-    };
+            .child(active_content),
+    );
 
     let shell_main = SplitView::new(main_pane)
         .sidebar(
@@ -3048,25 +3035,13 @@ fn submit_settings_master_password(app: &mut DesktopApp, tx: &mut Tx) {
         app.app_state.shell_ui.vault_security.status_notice = None;
         return;
     }
-    let op = match app.app_state.vault_status.lock_state {
-        VaultLockState::Unlocked {
-            mode: app_kernel::VaultUnlockMode::Argon2id,
-        } => ui_overlays::VaultSecurityPendingOp::ChangePassword,
-        _ => ui_overlays::VaultSecurityPendingOp::EnablePassword,
-    };
     app.app_state.shell_ui.vault_security.clear_form();
-    app.app_state.shell_ui.vault_security.pending_op = Some(op);
-    app.app_state.shell_ui.vault_security.in_flight = true;
     app.dispatch_input(
         TickInput::Command(AppCommand::SwitchVaultToArgon2 {
             password: app_kernel::RedactedString::new(new_pw),
         }),
         tx,
     );
-    if !app.host.vault_envelope_switch_in_flight() {
-        app.app_state.shell_ui.vault_security.in_flight = false;
-        app.app_state.shell_ui.vault_security.pending_op = None;
-    }
 }
 
 fn disable_settings_master_password(app: &mut DesktopApp, tx: &mut Tx) {
@@ -3074,55 +3049,13 @@ fn disable_settings_master_password(app: &mut DesktopApp, tx: &mut Tx) {
         return;
     }
     app.app_state.shell_ui.vault_security.clear_form();
-    app.app_state.shell_ui.vault_security.pending_op =
-        Some(ui_overlays::VaultSecurityPendingOp::DisablePassword);
-    app.app_state.shell_ui.vault_security.in_flight = true;
     app.dispatch_input(TickInput::Command(AppCommand::SwitchVaultToKeyring), tx);
-    if !app.host.vault_envelope_switch_in_flight() {
-        app.app_state.shell_ui.vault_security.in_flight = false;
-        app.app_state.shell_ui.vault_security.pending_op = None;
-    }
 }
 
 fn submit_vault_unlock(app: &mut DesktopApp, tx: &mut Tx) {
-    match app.app_state.vault_status.lock_state {
-        VaultLockState::Locked {
-            mode: app_kernel::VaultUnlockMode::Keyring,
-        } => {
-            app.app_state.vault_password_input.clear();
-            app.app_state.vault_password_edit.replace_text("");
-            app.dispatch_input(TickInput::Command(AppCommand::UnlockVaultWithKeyring), tx);
-        }
-        VaultLockState::Locked {
-            mode: app_kernel::VaultUnlockMode::Argon2id,
-        } => {
-            let password = take_vault_password_submission(&mut app.app_state);
-            app.dispatch_input(
-                TickInput::Command(AppCommand::UnlockVaultWithPassword { password }),
-                tx,
-            );
-        }
-        VaultLockState::KeyringUnavailableFallbackRequired { .. } => {
-            let password = take_vault_password_submission(&mut app.app_state);
-            app.dispatch_input(
-                TickInput::Command(AppCommand::InitializeVaultArgon2 { password }),
-                tx,
-            );
-        }
-        VaultLockState::Unlocked { .. } => {}
+    if let Some(cmd) = tick::take_vault_unlock_command(&mut app.app_state) {
+        app.dispatch_input(TickInput::Command(cmd), tx);
     }
-}
-
-fn take_vault_password_submission(state: &mut AppState) -> app_kernel::RedactedString {
-    let raw = if !state.vault_password_edit.text.is_empty() {
-        state.vault_password_edit.text.clone()
-    } else {
-        state.vault_password_input.expose().to_owned()
-    };
-    let password = app_kernel::RedactedString::new(raw);
-    state.vault_password_input.clear();
-    state.vault_password_edit.replace_text("");
-    password
 }
 
 fn build_vault_lock_screen(

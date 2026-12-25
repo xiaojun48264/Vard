@@ -1123,6 +1123,16 @@ impl VaultRuntime {
         }
     }
 
+    /// Reverts the automatic 15-minute auto-lock default if an envelope switch to Argon2id fails
+    /// before committing.
+    fn rollback_defaulted_auto_lock(&mut self) {
+        if let Some(session) = self.session.as_mut()
+            && let Ok(data) = session.data_mut()
+        {
+            data.settings.auto_lock_timeout_secs = None;
+        }
+    }
+
     /// Snapshots and enqueues encrypted Vault bytes to the background `PersistWorker` BEFORE
     /// dropping/zeroizing the in-memory DEK so edits within the 500ms debounce window are never lost.
     fn flush_dirty_vault_before_lock(&mut self, out_events: &mut Vec<AppEvent>) {
@@ -1209,23 +1219,31 @@ impl VaultRuntime {
                         std::mem::take(&mut self.auto_lock_defaulted_for_switch);
                     match result {
                         Ok(new_envelope) => {
-                            if let Some(session) = self.session.as_mut() {
-                                session.commit_envelope_switch(new_envelope);
-                            }
-                            self.lock_state = VaultLockState::Unlocked {
-                                mode: VaultUnlockMode::Argon2id,
+                            let is_unlocked = self
+                                .session
+                                .as_mut()
+                                .map(|session| {
+                                    session.commit_envelope_switch(new_envelope);
+                                    session.is_unlocked()
+                                })
+                                .unwrap_or(false);
+                            self.lock_state = if is_unlocked {
+                                VaultLockState::Unlocked {
+                                    mode: VaultUnlockMode::Argon2id,
+                                }
+                            } else {
+                                VaultLockState::Locked {
+                                    mode: VaultUnlockMode::Argon2id,
+                                }
                             };
                             self.last_error = None;
-                            if self.vault_persist_pending {
+                            if is_unlocked && self.vault_persist_pending {
                                 self.vault_dirty = true;
                             }
                         }
                         Err(reason) => {
-                            if defaulted_auto_lock
-                                && let Some(session) = self.session.as_mut()
-                                && let Ok(data) = session.data_mut()
-                            {
-                                data.settings.auto_lock_timeout_secs = None;
+                            if defaulted_auto_lock {
+                                self.rollback_defaulted_auto_lock();
                             }
                             self.last_error = Some(reason);
                         }
@@ -1235,14 +1253,25 @@ impl VaultRuntime {
                     self.envelope_switch_in_flight = false;
                     match result {
                         Ok(new_envelope) => {
-                            if let Some(session) = self.session.as_mut() {
-                                session.commit_envelope_switch(new_envelope);
-                            }
-                            self.lock_state = VaultLockState::Unlocked {
-                                mode: VaultUnlockMode::Keyring,
+                            let is_unlocked = self
+                                .session
+                                .as_mut()
+                                .map(|session| {
+                                    session.commit_envelope_switch(new_envelope);
+                                    session.is_unlocked()
+                                })
+                                .unwrap_or(false);
+                            self.lock_state = if is_unlocked {
+                                VaultLockState::Unlocked {
+                                    mode: VaultUnlockMode::Keyring,
+                                }
+                            } else {
+                                VaultLockState::Locked {
+                                    mode: VaultUnlockMode::Keyring,
+                                }
                             };
                             self.last_error = None;
-                            if self.vault_persist_pending {
+                            if is_unlocked && self.vault_persist_pending {
                                 self.vault_dirty = true;
                             }
                         }
@@ -1426,13 +1455,9 @@ impl VaultRuntime {
                         mode: map_unlock_mode(session.mode()),
                     };
                 } else if self.ephemeral {
-                    let mode = match self.lock_state {
-                        VaultLockState::Unlocked { mode } | VaultLockState::Locked { mode } => mode,
-                        VaultLockState::KeyringUnavailableFallbackRequired { .. } => {
-                            VaultUnlockMode::Argon2id
-                        }
+                    self.lock_state = VaultLockState::Locked {
+                        mode: self.lock_state.effective_mode(),
                     };
-                    self.lock_state = VaultLockState::Locked { mode };
                 } else {
                     self.lock_state = VaultLockState::Locked {
                         mode: VaultUnlockMode::Argon2id,
@@ -1468,10 +1493,8 @@ impl VaultRuntime {
                 let ctx = match session.prepare_envelope_switch() {
                     Ok(ctx) => ctx,
                     Err(err) => {
-                        if should_default_auto_lock
-                            && let Ok(data) = session.data_mut()
-                        {
-                            data.settings.auto_lock_timeout_secs = None;
+                        if should_default_auto_lock {
+                            self.rollback_defaulted_auto_lock();
                         }
                         self.last_error = Some(err.to_string());
                         return true;
@@ -1490,13 +1513,8 @@ impl VaultRuntime {
                 };
                 if let Err(reason) = self.persist_worker.try_submit(job) {
                     self.envelope_switch_in_flight = false;
-                    if self.auto_lock_defaulted_for_switch {
-                        self.auto_lock_defaulted_for_switch = false;
-                        if let Some(session) = self.session.as_mut()
-                            && let Ok(data) = session.data_mut()
-                        {
-                            data.settings.auto_lock_timeout_secs = None;
-                        }
+                    if std::mem::take(&mut self.auto_lock_defaulted_for_switch) {
+                        self.rollback_defaulted_auto_lock();
                     }
                     self.last_error = Some(reason);
                 }

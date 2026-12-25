@@ -33,3 +33,4 @@ pub use vault::{
     DEFAULT_KEYRING_ACCOUNT, DEFAULT_KEYRING_SERVICE, EnvelopeSwitchContext, VaultError,
     VaultSession,
 };
+pub use zeroize::Zeroizing;

@@ -713,11 +713,12 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
     changed |= host.ingest_vault(frame.now_secs);
     let latest_vault = host.vault_status();
     if state.vault_status != latest_vault {
-        if !latest_vault.lock_state.is_unlocked() {
+        let locked_transition =
+            state.vault_status.lock_state.is_unlocked() && !latest_vault.lock_state.is_unlocked();
+        if locked_transition {
+            reset_ui_on_vault_lock(state);
+        } else if !latest_vault.lock_state.is_unlocked() {
             state.vault_dirty_since = None;
-            state.shell_ui.vault_security.clear_form();
-            state.shell_ui.vault_security.in_flight = false;
-            state.shell_ui.vault_security.pending_op = None;
         }
         state.vault_status = latest_vault;
         changed = true;
@@ -726,7 +727,11 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         state.shell_ui.vault_security.in_flight = false;
         let completed = state.shell_ui.vault_security.pending_op.take();
         state.shell_ui.vault_security.clear_sensitive_inputs();
-        if state.vault_status.last_error.is_none() {
+        if let Some(err) = state.vault_status.last_error.clone() {
+            state.shell_ui.vault_security.validation_error = Some(err);
+            state.shell_ui.vault_security.status_notice = None;
+        } else {
+            state.shell_ui.vault_security.validation_error = None;
             state.shell_ui.vault_security.status_notice = completed.map(|op| {
                 match op {
                     crate::ui_overlays::VaultSecurityPendingOp::EnablePassword => {
@@ -739,8 +744,6 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
                 }
                 .to_owned()
             });
-        } else {
-            state.shell_ui.vault_security.status_notice = None;
         }
         changed = true;
     }
@@ -1000,7 +1003,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     || state.shell_ui.ssh_diag_open
                     || state.shell_ui.delete_confirm.is_some()
                 {
-                    // Trap paste while shell modals are open so sensitive text never leaks to PTY.
+                    // Trap IME commits while shell modals are open so sensitive text never leaks to PTY.
                     host.record_vault_activity(frame.now_secs);
                 } else if state.danger_dialog.is_open() {
                     // Trap paste while Danger Guard modal is open so nothing leaks to PTY.
@@ -1052,7 +1055,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     || state.shell_ui.ssh_diag_open
                     || state.shell_ui.delete_confirm.is_some()
                 {
-                    // Trap paste while shell modals are open so sensitive text never leaks to PTY.
+                    // Trap IME commits while shell modals are open so sensitive text never leaks to PTY.
                     host.record_vault_activity(frame.now_secs);
                 } else if state.danger_dialog.is_open() {
                     // Trap IME commits while Danger Guard modal is open so nothing leaks to PTY.
@@ -1662,6 +1665,50 @@ fn append_vault_password_text(state: &mut AppState, text_input: &str) -> bool {
     pushed
 }
 
+fn reset_ui_on_vault_lock(state: &mut AppState) {
+    state.vault_password_input.clear();
+    state.vault_password_edit.replace_text("");
+    state.vault_dirty_since = None;
+    state.shell_ui.close_all_popovers();
+    state.shell_ui.vault_security.reset_all();
+}
+
+/// Extracts the appropriate Vault unlock/initialization command for the current lock state,
+/// clearing both lock-screen password buffers immediately.
+pub fn take_vault_unlock_command(state: &mut AppState) -> Option<AppCommand> {
+    let take_password = |state: &mut AppState| -> RedactedString {
+        let raw = if !state.vault_password_edit.text.is_empty() {
+            state.vault_password_edit.text.clone()
+        } else {
+            state.vault_password_input.expose().to_owned()
+        };
+        let password = RedactedString::new(raw);
+        state.vault_password_input.clear();
+        state.vault_password_edit.replace_text("");
+        password
+    };
+    match state.vault_status.lock_state {
+        VaultLockState::Locked {
+            mode: VaultUnlockMode::Keyring,
+        } => {
+            state.vault_password_input.clear();
+            state.vault_password_edit.replace_text("");
+            Some(AppCommand::UnlockVaultWithKeyring)
+        }
+        VaultLockState::Locked {
+            mode: VaultUnlockMode::Argon2id,
+        } => Some(AppCommand::UnlockVaultWithPassword {
+            password: take_password(state),
+        }),
+        VaultLockState::KeyringUnavailableFallbackRequired { .. } => {
+            Some(AppCommand::InitializeVaultArgon2 {
+                password: take_password(state),
+            })
+        }
+        VaultLockState::Unlocked { .. } => None,
+    }
+}
+
 fn react_vault_lock_key(
     state: &mut AppState,
     host: &mut dyn TickHost,
@@ -1678,9 +1725,9 @@ fn react_vault_lock_key(
         }
     ) {
         if *key == TerminalKey::Enter {
-            state.vault_password_input.clear();
-            state.vault_password_edit.replace_text("");
-            TerminalHost::push_command(host, AppCommand::UnlockVaultWithKeyring);
+            if let Some(cmd) = take_vault_unlock_command(state) {
+                TerminalHost::push_command(host, cmd);
+            }
             return true;
         }
         return false;
@@ -1704,24 +1751,11 @@ fn react_vault_lock_key(
             had_input
         }
         TerminalKey::Enter => {
-            let raw = if !state.vault_password_edit.text.is_empty() {
-                state.vault_password_edit.text.clone()
-            } else {
-                state.vault_password_input.expose().to_owned()
-            };
-            let password = RedactedString::new(raw);
-            state.vault_password_input.clear();
-            state.vault_password_edit.replace_text("");
-            let cmd = match state.vault_status.lock_state {
-                VaultLockState::KeyringUnavailableFallbackRequired { .. } => {
-                    AppCommand::InitializeVaultArgon2 { password }
-                }
-                VaultLockState::Locked { .. } | VaultLockState::Unlocked { .. } => {
-                    AppCommand::UnlockVaultWithPassword { password }
-                }
-            };
-            TerminalHost::push_command(host, cmd);
-            true
+            if let Some(cmd) = take_vault_unlock_command(state) {
+                TerminalHost::push_command(host, cmd);
+                return true;
+            }
+            false
         }
         _ => false,
     }
@@ -1773,6 +1807,46 @@ fn enqueue_pending_pty_outbound(
     }
 }
 
+/// Focuses `pane_id`, reconciles Tab/Pane visibility diffs, marks layout dirty when needed,
+/// and syncs the per-Tab right drawer if the active Tab changed. Returns `true` when
+/// `state.active_tab_id` changed.
+fn focus_pane_and_sync_visibility(
+    state: &mut AppState,
+    host: &mut dyn TickHost,
+    pane_id: PaneId,
+) -> bool {
+    let prev_focused = state.focused_pane_id;
+    let prev_active_tab = state.active_tab_id;
+    let prev_visible = state.workspace_layout.visible_pane_ids();
+    host.set_focused_pane(pane_id);
+    sync_layout_projection(state, host);
+    let next_visible = state.workspace_layout.visible_pane_ids();
+    if prev_visible != next_visible {
+        let next_set: HashSet<PaneId> = next_visible.iter().copied().collect();
+        let prev_set: HashSet<PaneId> = prev_visible.iter().copied().collect();
+        let diff = WorkspaceVisibilityDiff {
+            hidden: prev_visible
+                .into_iter()
+                .filter(|p| !next_set.contains(p))
+                .collect(),
+            shown: next_visible
+                .into_iter()
+                .filter(|p| !prev_set.contains(p))
+                .collect(),
+        };
+        apply_visibility_diff(state, host, &diff);
+        host.mark_layout_dirty();
+    } else if prev_focused != Some(pane_id) {
+        host.mark_layout_dirty();
+    }
+    sync_focus_flags(state, Some(pane_id));
+    let tab_changed = prev_active_tab != state.active_tab_id;
+    if tab_changed {
+        sync_right_drawer_for_active_tab(state, host);
+    }
+    tab_changed
+}
+
 fn route_command(
     state: &mut AppState,
     host: &mut dyn TickHost,
@@ -1781,34 +1855,7 @@ fn route_command(
 ) -> bool {
     match cmd {
         AppCommand::FocusPane(pane_id) => {
-            let prev_focused = state.focused_pane_id;
-            let prev_active_tab = state.active_tab_id;
-            let prev_visible = state.workspace_layout.visible_pane_ids();
-            host.set_focused_pane(pane_id);
-            sync_layout_projection(state, host);
-            let next_visible = state.workspace_layout.visible_pane_ids();
-            if prev_visible != next_visible {
-                let next_set: HashSet<PaneId> = next_visible.iter().copied().collect();
-                let prev_set: HashSet<PaneId> = prev_visible.iter().copied().collect();
-                let diff = WorkspaceVisibilityDiff {
-                    hidden: prev_visible
-                        .into_iter()
-                        .filter(|p| !next_set.contains(p))
-                        .collect(),
-                    shown: next_visible
-                        .into_iter()
-                        .filter(|p| !prev_set.contains(p))
-                        .collect(),
-                };
-                apply_visibility_diff(state, host, &diff);
-                host.mark_layout_dirty();
-            } else if prev_focused != Some(pane_id) {
-                host.mark_layout_dirty();
-            }
-            sync_focus_flags(state, Some(pane_id));
-            if prev_active_tab != state.active_tab_id {
-                sync_right_drawer_for_active_tab(state, host);
-            }
+            focus_pane_and_sync_visibility(state, host, pane_id);
             true
         }
         AppCommand::CreateTab { title } => {
@@ -2129,7 +2176,6 @@ fn route_command(
 
             let prev_tab_id = state.active_tab_id;
             let prev_focused = state.focused_pane_id;
-            let prev_visible = state.workspace_layout.visible_pane_ids();
 
             if !was_launch_mode
                 && prev_focused == Some(target_pane)
@@ -2142,30 +2188,7 @@ fn route_command(
             if prev_focused != Some(target_pane) {
                 state.shell_ui.zoomed_pane = None;
             }
-            host.set_focused_pane(target_pane);
-            sync_layout_projection(state, host);
-            let next_visible = state.workspace_layout.visible_pane_ids();
-            if prev_visible != next_visible {
-                let next_set: HashSet<PaneId> = next_visible.iter().copied().collect();
-                let prev_set: HashSet<PaneId> = prev_visible.iter().copied().collect();
-                let diff = WorkspaceVisibilityDiff {
-                    hidden: prev_visible
-                        .into_iter()
-                        .filter(|p| !next_set.contains(p))
-                        .collect(),
-                    shown: next_visible
-                        .into_iter()
-                        .filter(|p| !prev_set.contains(p))
-                        .collect(),
-                };
-                apply_visibility_diff(state, host, &diff);
-                host.mark_layout_dirty();
-            } else if prev_focused != Some(target_pane) {
-                host.mark_layout_dirty();
-            }
-            sync_focus_flags(state, Some(target_pane));
-            if state.active_tab_id != prev_tab_id {
-                sync_right_drawer_for_active_tab(state, host);
+            if focus_pane_and_sync_visibility(state, host, target_pane) {
                 TerminalHost::emit_event(
                     host,
                     AppEvent::TabSwitched {
@@ -2250,17 +2273,41 @@ fn route_command(
         | AppCommand::ExportEncryptedBackup { .. }
         | AppCommand::ImportEncryptedBackup { .. }) => {
             let was_synced = state.vault_status.sync_right_drawer_across_tabs;
+            let pending_switch_op = match &cmd {
+                AppCommand::SwitchVaultToArgon2 { .. } => {
+                    if state.vault_status.lock_state.effective_mode() == VaultUnlockMode::Argon2id {
+                        Some(crate::ui_overlays::VaultSecurityPendingOp::ChangePassword)
+                    } else {
+                        Some(crate::ui_overlays::VaultSecurityPendingOp::EnablePassword)
+                    }
+                }
+                AppCommand::SwitchVaultToKeyring => {
+                    Some(crate::ui_overlays::VaultSecurityPendingOp::DisablePassword)
+                }
+                _ => None,
+            };
             if matches!(cmd, AppCommand::LockVault) {
-                state.vault_password_input.clear();
-                state.vault_password_edit.replace_text("");
-                state.vault_dirty_since = None;
-                state.shell_ui.vault_security.clear_form();
-                state.shell_ui.vault_security.in_flight = false;
-                state.shell_ui.vault_security.pending_op = None;
-                state.shell_ui.close_all_popovers();
+                reset_ui_on_vault_lock(state);
             }
             let handled = host.handle_vault_command(cmd, now_secs);
             state.vault_status = host.vault_status();
+            if let Some(op) = pending_switch_op {
+                if host.vault_envelope_switch_in_flight() {
+                    if handled {
+                        state.shell_ui.vault_security.in_flight = true;
+                        state.shell_ui.vault_security.pending_op = Some(op);
+                        state.shell_ui.vault_security.validation_error = None;
+                        state.shell_ui.vault_security.status_notice = None;
+                    }
+                } else {
+                    state.shell_ui.vault_security.in_flight = false;
+                    state.shell_ui.vault_security.pending_op = None;
+                    state.shell_ui.vault_security.status_notice = None;
+                    if let Some(err) = state.vault_status.last_error.clone() {
+                        state.shell_ui.vault_security.validation_error = Some(err);
+                    }
+                }
+            }
             let now_synced = state.vault_status.sync_right_drawer_across_tabs;
             if was_synced && !now_synced {
                 let current = state.shell_ui.right_drawer_tab;
@@ -2582,6 +2629,7 @@ fn react_focused_terminal_key(
 ) -> bool {
     let (pane_id, is_focused) = match state.focused_terminal() {
         Some(surface) => (surface.pane_id(), surface.focused()),
+        // No terminal Pane is focused (e.g. Launch canvas): still honor global workspace binds.
         None => {
             return match resolve_bind(key, mods, false) {
                 Some(BindAction::QuickConnect) => {

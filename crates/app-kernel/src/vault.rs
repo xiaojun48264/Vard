@@ -31,6 +31,15 @@ impl VaultLockState {
     pub fn is_unlocked(&self) -> bool {
         matches!(self, Self::Unlocked { .. })
     }
+
+    /// Returns the effective [`VaultUnlockMode`] represented by this lock state
+    /// (`KeyringUnavailableFallbackRequired` maps to [`VaultUnlockMode::Argon2id`]).
+    pub fn effective_mode(&self) -> VaultUnlockMode {
+        match *self {
+            Self::Unlocked { mode } | Self::Locked { mode } => mode,
+            Self::KeyringUnavailableFallbackRequired { .. } => VaultUnlockMode::Argon2id,
+        }
+    }
 }
 
 /// Provenance of a merged **Host** entry (`ADR-0002`).

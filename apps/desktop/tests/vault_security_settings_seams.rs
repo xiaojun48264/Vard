@@ -6,11 +6,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use app_kernel::{
-    AppCommand, Environment, HostAuthMode, HostDraft, VaultHost, VaultLockState, VaultUnlockMode,
+    AppCommand, Environment, HostAuthMode, HostDraft, PaneId, RedactedString, VaultHost,
+    VaultLockState, VaultUnlockMode,
 };
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use tempfile::TempDir;
-use vard_desktop::tick::TickInput;
+use vard_desktop::tick::{FrameCtx, TickHost, TickInput, run_tick};
 use vard_desktop::ui_overlays::{
     SETTINGS_AUTOLOCK_5M_BTN_KEY, SETTINGS_AUTOLOCK_15M_BTN_KEY, SETTINGS_AUTOLOCK_30M_BTN_KEY,
     SETTINGS_AUTOLOCK_60M_BTN_KEY, SETTINGS_AUTOLOCK_OFF_BTN_KEY, SETTINGS_MODAL_KEY,
@@ -22,11 +23,77 @@ use vard_desktop::ui_overlays::{
 };
 use vard_desktop::vault_runtime::VaultBootstrapConfig;
 use vard_desktop::{
-    DesktopApp, SETTINGS_TRIGGER_BUTTON_KEY, VAULT_LOCK_BUTTON_KEY, VAULT_LOCK_SCREEN_KEY,
-    VAULT_PASSWORD_BOX_KEY, VAULT_POPOVER_MODE_BADGE_KEY, VAULT_TRIGGER_BUTTON_KEY,
-    VAULT_UNLOCK_SUBMIT_BTN_KEY, on_key, view,
+    AppState, DesktopApp, DesktopHost, SETTINGS_TRIGGER_BUTTON_KEY, VAULT_LOCK_BUTTON_KEY,
+    VAULT_LOCK_SCREEN_KEY, VAULT_PASSWORD_BOX_KEY, VAULT_POPOVER_MODE_BADGE_KEY,
+    VAULT_TRIGGER_BUTTON_KEY, VAULT_UNLOCK_SUBMIT_BTN_KEY, on_key, view,
 };
-use vault_core::{Argon2Params, InMemorySecretStore, VaultSession};
+use vault_core::{
+    Argon2Params, InMemorySecretStore, SecretStore, SecretStoreError, VaultSession, Zeroizing,
+};
+
+struct GatedSecretStore {
+    inner: InMemorySecretStore,
+    gate_set: parking_lot::Mutex<Option<(crossbeam_channel::Sender<()>, crossbeam_channel::Receiver<()>)>>,
+    gate_delete:
+        parking_lot::Mutex<Option<(crossbeam_channel::Sender<()>, crossbeam_channel::Receiver<()>)>>,
+}
+
+impl GatedSecretStore {
+    fn new() -> Self {
+        Self {
+            inner: InMemorySecretStore::new(),
+            gate_set: parking_lot::Mutex::new(None),
+            gate_delete: parking_lot::Mutex::new(None),
+        }
+    }
+
+    fn arm_delete_gate(&self) -> (crossbeam_channel::Receiver<()>, crossbeam_channel::Sender<()>) {
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+        *self.gate_delete.lock() = Some((entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+
+    fn arm_set_gate(&self) -> (crossbeam_channel::Receiver<()>, crossbeam_channel::Sender<()>) {
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+        *self.gate_set.lock() = Some((entered_tx, release_rx));
+        (entered_rx, release_tx)
+    }
+}
+
+impl SecretStore for GatedSecretStore {
+    fn get_secret(
+        &self,
+        service: &str,
+        account: &str,
+    ) -> Result<Zeroizing<Vec<u8>>, SecretStoreError> {
+        self.inner.get_secret(service, account)
+    }
+
+    fn set_secret(
+        &self,
+        service: &str,
+        account: &str,
+        secret: &[u8],
+    ) -> Result<(), SecretStoreError> {
+        let gate = self.gate_set.lock().take();
+        if let Some((entered_tx, release_rx)) = gate {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        }
+        self.inner.set_secret(service, account, secret)
+    }
+
+    fn delete_secret(&self, service: &str, account: &str) -> Result<(), SecretStoreError> {
+        let gate = self.gate_delete.lock().take();
+        if let Some((entered_tx, release_rx)) = gate {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+        }
+        self.inner.delete_secret(service, account)
+    }
+}
 
 fn make_vault_config(
     dir: &TempDir,
@@ -981,4 +1048,445 @@ fn idle_auto_lock_timeout_selector_updates_and_persists_in_both_keyring_and_argo
         }),
         "Off (None) auto-lock timeout must persist to disk in Argon2id mode"
     );
+}
+
+#[test]
+fn envelope_switch_keeps_in_flight_without_premature_success_notice_until_worker_completes() {
+    let dir = TempDir::new().expect("tempdir");
+    let home_dir = dir.path().join("home");
+    std::fs::create_dir_all(home_dir.join(".ssh")).expect("create .ssh");
+    let store = Arc::new(GatedSecretStore::new());
+    let config = VaultBootstrapConfig {
+        vault_path: dir.path().join("vault.vard"),
+        home_dir,
+        secret_store: store.clone(),
+        argon2_params: Argon2Params::fast_for_tests(),
+    };
+
+    let mut rt = Runtime::new(
+        DesktopApp::new_with_vault(config),
+        view,
+        (1280.0, 720.0),
+        Env::new(true, 1.0),
+    );
+    rt.on_key = Some(on_key);
+    let mut t = 0.0;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+
+    click_key(&mut rt, VAULT_TRIGGER_BUTTON_KEY, &mut t);
+    click_key(&mut rt, VAULT_POPOVER_SECURITY_SETTINGS_BTN_KEY, &mut t);
+
+    // Pause the background worker inside delete_secret during Keyring -> Argon2id switch.
+    let (entered_rx, release_tx) = store.arm_delete_gate();
+
+    rt.update(|app, _| {
+        app.app_state
+            .shell_ui
+            .vault_security
+            .new_password_edit
+            .replace_text("Gated-Pass-123!");
+        app.app_state
+            .shell_ui
+            .vault_security
+            .confirm_password_edit
+            .replace_text("Gated-Pass-123!");
+    });
+    t += 0.05;
+    rt.frame(t);
+    click_key(&mut rt, SETTINGS_VAULT_PASSWORD_SUBMIT_BTN_KEY, &mut t);
+
+    entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("background worker should enter delete_secret during envelope switch");
+
+    // Step additional frames while worker is strictly still in flight.
+    t += 0.05;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+
+    assert!(
+        rt.state.app_state.shell_ui.vault_security.in_flight,
+        "in_flight must remain true while off-thread envelope switch is still running"
+    );
+    assert!(
+        rt.state
+            .app_state
+            .shell_ui
+            .vault_security
+            .status_notice
+            .is_none(),
+        "status_notice must remain None until the off-thread envelope switch completes"
+    );
+    assert!(
+        rt.presented(SETTINGS_VAULT_NOTICE_KEY).is_none(),
+        "Settings must NOT display a premature success banner before the worker completes"
+    );
+    assert_eq!(
+        rt.state.app_state.vault_status.lock_state,
+        VaultLockState::Unlocked {
+            mode: VaultUnlockMode::Keyring
+        }
+    );
+
+    // Release worker and verify completion flips in_flight -> false and shows success notice.
+    release_tx.send(()).expect("release worker");
+    assert!(
+        wait_until_runtime(&mut rt, &mut t, |app| {
+            !app.app_state.shell_ui.vault_security.in_flight
+                && app.app_state.vault_status.lock_state
+                    == VaultLockState::Unlocked {
+                        mode: VaultUnlockMode::Argon2id,
+                    }
+        }),
+        "envelope switch must complete after worker is released"
+    );
+    assert_eq!(
+        rt.state
+            .app_state
+            .shell_ui
+            .vault_security
+            .status_notice
+            .as_deref(),
+        Some("已启用主密码保护")
+    );
+    assert!(
+        rt.presented(SETTINGS_VAULT_NOTICE_KEY).is_some(),
+        "success notice must appear once the worker finishes"
+    );
+}
+
+#[test]
+fn keyring_unavailable_error_is_dismissed_by_typing_or_reopening_settings() {
+    let dir = TempDir::new().expect("tempdir");
+    let home_dir = dir.path().join("home");
+    std::fs::create_dir_all(home_dir.join(".ssh")).expect("create .ssh");
+    let vault_path = dir.path().join("vault.vard");
+    let failing_store = Arc::new(InMemorySecretStore::unavailable(
+        "OS keyring daemon unavailable",
+    ));
+
+    {
+        let mut seed = VaultSession::init_argon2id(
+            &vault_path,
+            failing_store.clone(),
+            "Keep-Argon2-Pass!",
+            Argon2Params::fast_for_tests(),
+            0.0,
+        )
+        .expect("init argon2");
+        seed.save().expect("save");
+    }
+
+    let config = VaultBootstrapConfig {
+        vault_path,
+        home_dir,
+        secret_store: failing_store,
+        argon2_params: Argon2Params::fast_for_tests(),
+    };
+    let mut rt = Runtime::new(
+        DesktopApp::new_with_vault(config),
+        view,
+        (1280.0, 720.0),
+        Env::new(true, 1.0),
+    );
+    rt.on_key = Some(on_key);
+    let mut t = 0.0;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+
+    rt.update(|app, _| {
+        app.app_state
+            .vault_password_edit
+            .replace_text("Keep-Argon2-Pass!");
+    });
+    t += 0.05;
+    rt.frame(t);
+    click_key(&mut rt, VAULT_UNLOCK_SUBMIT_BTN_KEY, &mut t);
+    assert!(wait_until_runtime(&mut rt, &mut t, |app| {
+        app.app_state.vault_status.lock_state
+            == VaultLockState::Unlocked {
+                mode: VaultUnlockMode::Argon2id,
+            }
+    }));
+
+    // 1. Trigger KeyringUnavailable error in Settings -> Vault & Security.
+    click_key(&mut rt, VAULT_TRIGGER_BUTTON_KEY, &mut t);
+    click_key(&mut rt, VAULT_POPOVER_SECURITY_SETTINGS_BTN_KEY, &mut t);
+    click_key(&mut rt, SETTINGS_VAULT_DISABLE_PASSWORD_BTN_KEY, &mut t);
+    assert!(
+        wait_until_runtime(&mut rt, &mut t, |app| {
+            !app.app_state.shell_ui.vault_security.in_flight
+                && app
+                    .app_state
+                    .shell_ui
+                    .vault_security
+                    .validation_error
+                    .is_some()
+        }),
+        "KeyringUnavailable failure must be captured into vault_security.validation_error"
+    );
+    assert!(rt.presented(SETTINGS_VAULT_ERROR_KEY).is_some());
+
+    // 2. Closing and reopening Settings must cleanly dismiss the error.
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::NONE,
+    });
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+    assert!(!rt.state.app_state.shell_ui.settings_open);
+
+    click_key(&mut rt, VAULT_TRIGGER_BUTTON_KEY, &mut t);
+    click_key(&mut rt, VAULT_POPOVER_SECURITY_SETTINGS_BTN_KEY, &mut t);
+    assert!(
+        rt.presented(SETTINGS_VAULT_ERROR_KEY).is_none(),
+        "closing and reopening Settings must clear the KeyringUnavailable error banner"
+    );
+
+    // 3. Re-trigger KeyringUnavailable error, then type into the password field -> error clears.
+    click_key(&mut rt, SETTINGS_VAULT_DISABLE_PASSWORD_BTN_KEY, &mut t);
+    assert!(
+        wait_until_runtime(&mut rt, &mut t, |app| {
+            !app.app_state.shell_ui.vault_security.in_flight
+                && app
+                    .app_state
+                    .shell_ui
+                    .vault_security
+                    .validation_error
+                    .is_some()
+        }),
+        "re-triggering KeyringUnavailable must surface validation_error again"
+    );
+    assert!(rt.presented(SETTINGS_VAULT_ERROR_KEY).is_some());
+
+    click_key(&mut rt, SETTINGS_VAULT_NEW_PASSWORD_KEY, &mut t);
+    rt.key(KeyEvent {
+        key: Key::Text("a".to_owned()),
+        mods: Mods::NONE,
+    });
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+    assert!(
+        rt.presented(SETTINGS_VAULT_ERROR_KEY).is_none(),
+        "typing into the new password field must dismiss the KeyringUnavailable error banner"
+    );
+}
+
+#[test]
+fn locking_while_envelope_switch_in_flight_keeps_vault_locked_with_new_mode_and_zeroized_dek() {
+    let dir = TempDir::new().expect("tempdir");
+    let home_dir = dir.path().join("home");
+    std::fs::create_dir_all(home_dir.join(".ssh")).expect("create .ssh");
+    let store = Arc::new(GatedSecretStore::new());
+    let config = VaultBootstrapConfig {
+        vault_path: dir.path().join("vault.vard"),
+        home_dir,
+        secret_store: store.clone(),
+        argon2_params: Argon2Params::fast_for_tests(),
+    };
+
+    let mut state = AppState::new(PaneId(1));
+    let mut host = DesktopHost::new_with_vault(PaneId(1), "local-dev", Environment::Dev, config);
+    let mut t = 0.0;
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: t,
+            dark: true,
+        },
+    );
+    assert_eq!(
+        state.vault_status.lock_state,
+        VaultLockState::Unlocked {
+            mode: VaultUnlockMode::Keyring
+        }
+    );
+
+    // Part A: Manual LockVault while SwitchVaultToArgon2 is in flight.
+    let (entered_rx, release_tx) = store.arm_delete_gate();
+    state.push_input(TickInput::Command(AppCommand::SwitchVaultToArgon2 {
+        password: RedactedString::new("Race-Argon2-Pass!"),
+    }));
+    t += 0.1;
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: t,
+            dark: true,
+        },
+    );
+    assert!(host.vault_envelope_switch_in_flight());
+    entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("worker should pause inside delete_secret");
+
+    state.push_input(TickInput::Command(AppCommand::LockVault));
+    t += 0.1;
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: t,
+            dark: true,
+        },
+    );
+    assert!(!state.vault_status.lock_state.is_unlocked());
+    assert!(!host.vault_has_active_dek());
+
+    release_tx.send(()).expect("release SwitchToArgon2 worker");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && host.vault_envelope_switch_in_flight() {
+        t += 0.02;
+        run_tick(
+            &mut state,
+            &mut host,
+            &FrameCtx {
+                now_secs: t,
+                dark: true,
+            },
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!host.vault_envelope_switch_in_flight());
+    assert_eq!(
+        state.vault_status.lock_state,
+        VaultLockState::Locked {
+            mode: VaultUnlockMode::Argon2id
+        },
+        "completing SwitchToArgon2 after LockVault must keep Vault Locked in the newly committed Argon2id mode"
+    );
+    assert!(
+        !host.vault_has_active_dek(),
+        "Vault DEK must remain zeroized while locked"
+    );
+
+    // Unlocking with the newly committed master password must succeed.
+    state.push_input(TickInput::Command(AppCommand::UnlockVaultWithPassword {
+        password: RedactedString::new("Race-Argon2-Pass!"),
+    }));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !state.vault_status.lock_state.is_unlocked() {
+        t += 0.02;
+        run_tick(
+            &mut state,
+            &mut host,
+            &FrameCtx {
+                now_secs: t,
+                dark: true,
+            },
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        state.vault_status.lock_state,
+        VaultLockState::Unlocked {
+            mode: VaultUnlockMode::Argon2id
+        }
+    );
+    assert!(host.vault_has_active_dek());
+
+    // Part B: Idle auto-lock while SwitchVaultToKeyring is in flight.
+    state.push_input(TickInput::Command(AppCommand::SetVaultAutoLockTimeout {
+        timeout_secs: Some(10),
+    }));
+    t += 0.1;
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: t,
+            dark: true,
+        },
+    );
+
+    let (entered_rx, release_tx) = store.arm_set_gate();
+    state.push_input(TickInput::Command(AppCommand::SwitchVaultToKeyring));
+    t += 0.1;
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: t,
+            dark: true,
+        },
+    );
+    assert!(host.vault_envelope_switch_in_flight());
+    entered_rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("worker should pause inside set_secret");
+
+    // Advance past 10s idle timeout while SwitchToKeyring is still running off-thread.
+    t += 15.0;
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: t,
+            dark: true,
+        },
+    );
+    assert!(
+        !state.vault_status.lock_state.is_unlocked(),
+        "idle auto-lock must lock the Vault even while an envelope switch is in flight"
+    );
+    assert!(!host.vault_has_active_dek());
+
+    release_tx.send(()).expect("release SwitchToKeyring worker");
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && host.vault_envelope_switch_in_flight() {
+        t += 0.02;
+        run_tick(
+            &mut state,
+            &mut host,
+            &FrameCtx {
+                now_secs: t,
+                dark: true,
+            },
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!host.vault_envelope_switch_in_flight());
+    assert_eq!(
+        state.vault_status.lock_state,
+        VaultLockState::Locked {
+            mode: VaultUnlockMode::Keyring
+        },
+        "completing SwitchToKeyring after idle auto-lock must keep Vault Locked in the newly committed Keyring mode"
+    );
+    assert!(
+        !host.vault_has_active_dek(),
+        "Vault DEK must remain zeroized after SwitchToKeyring completes while locked"
+    );
+
+    // Keyring unlock must succeed cleanly with the newly committed envelope.
+    state.push_input(TickInput::Command(AppCommand::UnlockVaultWithKeyring));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !state.vault_status.lock_state.is_unlocked() {
+        t += 0.02;
+        run_tick(
+            &mut state,
+            &mut host,
+            &FrameCtx {
+                now_secs: t,
+                dark: true,
+            },
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        state.vault_status.lock_state,
+        VaultLockState::Unlocked {
+            mode: VaultUnlockMode::Keyring
+        }
+    );
+    assert!(host.vault_has_active_dek());
 }

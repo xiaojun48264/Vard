@@ -125,7 +125,7 @@ pub struct VaultSecurityFormState {
 }
 
 impl VaultSecurityFormState {
-    /// Clears sensitive password inputs and transient inline validation/status messages.
+    /// Clears sensitive master-password text inputs without altering inline feedback or in-flight state.
     pub fn clear_sensitive_inputs(&mut self) {
         self.new_password_edit.replace_text("");
         self.confirm_password_edit.replace_text("");
@@ -137,6 +137,13 @@ impl VaultSecurityFormState {
         self.clear_sensitive_inputs();
         self.validation_error = None;
         self.status_notice = None;
+    }
+
+    /// Resets all form fields, inline feedback, and in-flight operation tracking (used on Vault lock).
+    pub fn reset_all(&mut self) {
+        self.clear_form();
+        self.in_flight = false;
+        self.pending_op = None;
     }
 }
 
@@ -963,13 +970,7 @@ pub fn build_vault_popover(
     on_close: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
     overlays: &mut Vec<El>,
 ) {
-    let unlock_mode = match vault_status.lock_state {
-        app_kernel::VaultLockState::Unlocked { mode }
-        | app_kernel::VaultLockState::Locked { mode } => mode,
-        app_kernel::VaultLockState::KeyringUnavailableFallbackRequired { .. } => {
-            app_kernel::VaultUnlockMode::Argon2id
-        }
-    };
+    let unlock_mode = vault_status.lock_state.effective_mode();
     let export_enabled = vault_status.managed_export_enabled;
     let (mode_label, mode_bg, mode_fg) = match unlock_mode {
         app_kernel::VaultUnlockMode::Keyring => ("钥匙串", tokens.ok_bg, tokens.ok_fg),
@@ -1922,13 +1923,7 @@ pub fn build_settings_modal(
                     )),
             ),
         SettingsTab::VaultSecurity => {
-            let unlock_mode = match vault_status.lock_state {
-                app_kernel::VaultLockState::Unlocked { mode }
-                | app_kernel::VaultLockState::Locked { mode } => mode,
-                app_kernel::VaultLockState::KeyringUnavailableFallbackRequired { .. } => {
-                    app_kernel::VaultUnlockMode::Argon2id
-                }
-            };
+            let unlock_mode = vault_status.lock_state.effective_mode();
             let (mode_label, mode_desc, mode_bg, mode_fg) = match unlock_mode {
                 app_kernel::VaultUnlockMode::Keyring => (
                     "系统钥匙串",
@@ -1966,10 +1961,7 @@ pub fn build_settings_modal(
                 )
             };
 
-            let error_text = vault_security
-                .validation_error
-                .as_deref()
-                .or(vault_status.last_error.as_deref());
+            let error_text = vault_security.validation_error.as_deref();
 
             let mut password_card = col()
                 .w_full()

@@ -12,6 +12,7 @@ use app_kernel::{
 use rune::{Env, Key, KeyEvent, Mods, Runtime};
 use tempfile::TempDir;
 use vard_desktop::tick::{FrameCtx, TickInput, run_tick};
+use vard_desktop::ui_overlays::{ContextMenuState, VAULT_POPOVER_KEY};
 use vard_desktop::vault_runtime::VaultBootstrapConfig;
 use vard_desktop::{
     AppState, DesktopApp, DesktopHost, SETTINGS_TRIGGER_BUTTON_KEY, VAULT_LOCK_BUTTON_KEY,
@@ -837,5 +838,99 @@ fn ctrl_shift_l_and_cmd_shift_l_lock_vault_while_pane_focused_bare_ctrl_l_stays_
             mode: VaultUnlockMode::Keyring
         },
         "Cmd+Shift+L must lock Vault while terminal Pane is focused"
+    );
+}
+
+#[test]
+fn idle_auto_lock_closes_open_popovers_and_context_menu_so_they_do_not_reappear_after_unlock() {
+    let dir = TempDir::new().expect("tempdir");
+    let store = Arc::new(InMemorySecretStore::new());
+    let config = make_vault_config(&dir, store);
+
+    let mut rt = Runtime::new(
+        DesktopApp::new_with_vault(config),
+        view,
+        (1280.0, 720.0),
+        Env::new(true, 1.0),
+    );
+    rt.on_key = Some(on_key);
+    let mut t = 0.0;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+
+    // Configure 30s idle auto-lock in Keyring mode.
+    rt.update(|app, _| {
+        app.app_state
+            .push_input(TickInput::Command(AppCommand::SetVaultAutoLockTimeout {
+                timeout_secs: Some(30),
+            }));
+        app.step_tick_for_test(t);
+    });
+    t += 0.05;
+    rt.frame(t);
+
+    // Open Vault popover and a context menu + seed stale password buffers.
+    click_key(&mut rt, VAULT_TRIGGER_BUTTON_KEY, &mut t);
+    assert!(
+        rt.presented(VAULT_POPOVER_KEY).is_some(),
+        "Vault popover should be open before auto-lock"
+    );
+    rt.update(|app, _| {
+        app.app_state.shell_ui.context_menu = Some(ContextMenuState {
+            x: 100.0,
+            y: 100.0,
+            items: Vec::new(),
+        });
+        app.app_state.vault_password_input = RedactedString::new("stale-secret");
+        app.app_state
+            .vault_password_edit
+            .replace_text("stale-secret");
+    });
+    t += 0.05;
+    rt.frame(t);
+
+    // Advance past 30s idle timeout to trigger idle auto-lock during phase_ingest.
+    t += 35.0;
+    rt.update(|app, _| {
+        app.step_tick_for_test(t);
+    });
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+
+    assert_eq!(
+        rt.state.app_state.vault_status.lock_state,
+        VaultLockState::Locked {
+            mode: VaultUnlockMode::Keyring
+        },
+        "idle auto-lock must lock the Vault"
+    );
+    assert!(
+        !rt.state.app_state.shell_ui.vault_popover_open,
+        "idle auto-lock must close open popovers"
+    );
+    assert!(
+        rt.state.app_state.shell_ui.context_menu.is_none(),
+        "idle auto-lock must close any open context menu"
+    );
+    assert!(
+        rt.state.app_state.vault_password_input.is_empty()
+            && rt.state.app_state.vault_password_edit.text.is_empty(),
+        "idle auto-lock must clear lock-screen password buffers"
+    );
+
+    // Unlock and verify popovers/context menu do NOT reappear.
+    click_key(&mut rt, VAULT_UNLOCK_SUBMIT_BTN_KEY, &mut t);
+    assert!(wait_until_runtime(&mut rt, &mut t, |app| {
+        app.app_state.vault_status.lock_state.is_unlocked()
+    }));
+    assert!(
+        rt.presented(VAULT_POPOVER_KEY).is_none(),
+        "Vault popover must NOT reappear after unlocking from idle auto-lock"
+    );
+    assert!(
+        rt.state.app_state.shell_ui.context_menu.is_none(),
+        "context menu must NOT reappear after unlocking from idle auto-lock"
     );
 }
