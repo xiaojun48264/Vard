@@ -2,6 +2,7 @@
 //! (`ADR-0002`, `ADR-0003`, `ADR-0005`).
 
 use std::fmt;
+use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
@@ -191,6 +192,12 @@ pub trait VaultHost {
     fn host_summaries(&self) -> Vec<HostSummary>;
     fn group_summaries(&self) -> Vec<HostGroupSummary> {
         Vec::new()
+    }
+    /// Default starting directory for SSH private-key file pickers (`~/.ssh` when present,
+    /// falling back to the user's home directory). Resolved off the UI thread during bootstrap
+    /// or reload so UI handlers never perform synchronous filesystem probes.
+    fn default_ssh_key_dir(&self) -> Option<PathBuf> {
+        None
     }
     fn upsert_host(&mut self, _draft: HostDraft) -> Result<HostId, String> {
         Err("vault host editing is not supported by this host".to_owned())
