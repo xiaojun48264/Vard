@@ -90,6 +90,7 @@ impl VaultHost for FakeHostExplorerHost {
             ssh_config_diagnostics: Vec::new(),
             managed_export_enabled: self.managed_export_enabled,
             managed_include_configured: true,
+            auto_lock_timeout_secs: None,
             last_error: None,
         }
     }

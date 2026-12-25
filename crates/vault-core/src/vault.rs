@@ -14,7 +14,7 @@ use crate::crypto::{
     decrypt_payload, encrypt_payload, random_key_256, unwrap_dek_argon2id, unwrap_dek_keyring,
     wrap_dek_argon2id, wrap_dek_keyring,
 };
-use crate::model::VaultData;
+use crate::model::{DEFAULT_ARGON2_AUTO_LOCK_TIMEOUT_SECS, VaultData};
 use crate::secret_store::{SecretStore, SecretStoreError};
 
 pub const DEFAULT_KEYRING_SERVICE: &str = "dev.vard.vault";
@@ -126,7 +126,8 @@ impl VaultSession {
         let dek = random_key_256();
         let envelope = wrap_dek_argon2id(password, params, &dek).map_err(VaultError::Crypto)?;
 
-        let data = VaultData::default();
+        let mut data = VaultData::default();
+        data.settings.auto_lock_timeout_secs = Some(DEFAULT_ARGON2_AUTO_LOCK_TIMEOUT_SECS);
         let (payload_nonce_b64, payload_ciphertext_b64) = encrypt_vault_data(&dek, &data)?;
 
         let file = VaultFile {
@@ -258,7 +259,8 @@ impl VaultSession {
         Ok(())
     }
 
-    fn unlock_via_keyring(&mut self, now_secs: f64) -> Result<(), VaultError> {
+    /// Unlocks an OS Keyring-protected **Vault** via `SecretStore`.
+    pub fn unlock_via_keyring(&mut self, now_secs: f64) -> Result<(), VaultError> {
         let (service, account, nonce_b64, ct_b64) = match &self.file.envelope {
             VaultEnvelope::Keyring {
                 service,
@@ -321,10 +323,8 @@ impl VaultSession {
 
     /// Returns `true` if the Vault has exceeded its configured idle auto-lock timeout at `now_secs`
     /// without mutating or dropping the DEK (allowing callers to flush dirty encrypted bytes first).
+    /// Applies to both OS Keyring and Argon2id unlock modes.
     pub fn should_auto_lock(&self, now_secs: f64) -> bool {
-        if self.mode() != UnlockMode::Argon2id {
-            return false;
-        }
         let Some(timeout_secs) = self
             .unlocked
             .as_ref()
