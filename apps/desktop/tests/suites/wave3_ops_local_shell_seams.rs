@@ -15,7 +15,8 @@ use tempfile::TempDir;
 use vard_desktop::danger_dialog::DangerDialogAction;
 use vard_desktop::tick::{TickHost, TickInput};
 use vard_desktop::ui_overlays::{
-    BROADCAST_BANNER_KEY, BROADCAST_EXIT_BTN_KEY, SETTINGS_NAV_PLUGINS_KEY,
+    BROADCAST_BANNER_KEY, BROADCAST_EXIT_BTN_KEY, RECORDING_NOTICE_BANNER_KEY,
+    RECORDING_NOTICE_COPY_BTN_KEY, RECORDING_NOTICE_DISMISS_BTN_KEY, SETTINGS_NAV_PLUGINS_KEY,
     SETTINGS_PROD_AUTO_RECORD_TOGGLE_KEY, SETTINGS_RECORDING_CARD_KEY, broadcast_pane_chip_key,
 };
 use vard_desktop::vault_runtime::VaultBootstrapConfig;
@@ -249,6 +250,11 @@ fn session_recording_is_manual_by_default_writes_valid_cast_and_supports_opt_in_
     let cast_path = TickHost::pane_recording_path(&rt.state.host, PaneId(1))
         .expect("manual toggle must start active .cast recording");
     assert!(TickHost::pane_recording_elapsed_secs(&rt.state.host, PaneId(1)).is_some());
+    assert!(
+        rt.presented(RECORDING_NOTICE_BANNER_KEY).is_some(),
+        "starting recording must surface the recording status banner"
+    );
+    assert!(tree_contains_text(&rt, "正在录制"));
 
     // Type a command into loopback Pane so both input & output events stream to the .cast file.
     rt.update(|app, _| {
@@ -265,8 +271,20 @@ fn session_recording_is_manual_by_default_writes_valid_cast_and_supports_opt_in_
             }));
         app.step_tick_for_test(t + 0.15);
     });
+    t += 0.2;
+    rt.frame(t);
 
     assert!(TickHost::pane_recording_elapsed_secs(&rt.state.host, PaneId(1)).is_none());
+    assert!(
+        rt.presented(RECORDING_NOTICE_BANNER_KEY).is_some(),
+        "stopping recording must surface the saved-file banner with path"
+    );
+    assert!(tree_contains_text(&rt, "录制已保存"));
+    assert!(tree_contains_text(&rt, &cast_path));
+    click_key(&mut rt, RECORDING_NOTICE_COPY_BTN_KEY, &mut t);
+    assert!(tree_contains_text(&rt, "已复制路径"));
+    click_key(&mut rt, RECORDING_NOTICE_DISMISS_BTN_KEY, &mut t);
+    assert!(rt.presented(RECORDING_NOTICE_BANNER_KEY).is_none());
 
     // Wait briefly for background cast writer flush & close, then verify valid asciinema v2 JSON.
     let deadline = Instant::now() + Duration::from_secs(3);

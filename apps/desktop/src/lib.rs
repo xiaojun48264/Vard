@@ -3052,6 +3052,9 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     if let Some(ae_banner) = build_auto_expect_notice_banner(&app.app_state, tokens) {
         base = base.child(ae_banner);
     }
+    if let Some(rec_banner) = build_recording_notice_banner(&app.app_state, tokens) {
+        base = base.child(rec_banner);
+    }
 
     let workspace_body = el()
         .key("vard-workspace-body")
@@ -3757,6 +3760,121 @@ fn build_auto_expect_notice_banner(state: &AppState, tokens: &EnvironmentTokens)
                         .shrink(),
                     )
                     .child(spacer())
+                    .child(dismiss_btn),
+            )
+            .child(el().w_full().h(1.0).fill(border)),
+    )
+}
+
+fn build_recording_notice_banner(state: &AppState, tokens: &EnvironmentTokens) -> Option<El> {
+    let toast = state.shell_ui.recording_toast.as_ref()?;
+    let (badge_label, summary_prefix, path, copied, bg, border, fg) = match toast {
+        ui_overlays::RecordingToastState::Started { path, copied, .. } => (
+            "正在录制",
+            "会话录像写入中：",
+            path.clone(),
+            *copied,
+            tokens.err_bg,
+            Color::srgb(0xEF4444).alpha(0.38),
+            tokens.err_fg,
+        ),
+        ui_overlays::RecordingToastState::Stopped { path, copied, .. } => (
+            "录制已保存",
+            "会话录像已保存至：",
+            path.clone(),
+            *copied,
+            tokens.ok_bg,
+            tokens.ok_fg.alpha(0.35),
+            tokens.ok_fg,
+        ),
+    };
+
+    let copy_path = path.clone();
+    let copy_btn = el()
+        .key(ui_overlays::RECORDING_NOTICE_COPY_BTN_KEY)
+        .role("button")
+        .label("复制录像文件路径")
+        .h(20.0)
+        .px(8.0)
+        .radius(4.0)
+        .items_center()
+        .justify_center()
+        .fill(tokens.chrome_bg)
+        .border(1.0, tokens.border_strong)
+        .hover_fill(tokens.hover_bg)
+        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+            tx.copy(copy_path.clone());
+            if let Some(
+                ui_overlays::RecordingToastState::Started { copied, .. }
+                | ui_overlays::RecordingToastState::Stopped { copied, .. },
+            ) = app.app_state.shell_ui.recording_toast.as_mut()
+            {
+                *copied = true;
+            }
+            tx.instant();
+        })
+        .child(
+            text(if copied {
+                "已复制路径"
+            } else {
+                "复制路径"
+            })
+            .font(TextStyle::new(10.0, 600.0))
+            .color(tokens.terminal_fg)
+            .single_line(),
+        );
+
+    let dismiss_btn = el()
+        .key(ui_overlays::RECORDING_NOTICE_DISMISS_BTN_KEY)
+        .role("button")
+        .label("关闭录制提示")
+        .size(20.0, 20.0)
+        .radius(4.0)
+        .items_center()
+        .justify_center()
+        .hover_fill(tokens.hover_bg)
+        .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+            app.app_state.shell_ui.recording_toast = None;
+            tx.instant();
+        })
+        .child(icon(&icons::CLOSE, 11.0).color(fg));
+
+    Some(
+        col()
+            .w_full()
+            .child(
+                row()
+                    .key(ui_overlays::RECORDING_NOTICE_BANNER_KEY)
+                    .role("status")
+                    .label(format!("{badge_label} {path}"))
+                    .w_full()
+                    .h(28.0)
+                    .px(12.0)
+                    .gap(8.0)
+                    .fill(bg)
+                    .items_center()
+                    .child(
+                        el().key("vard-recording-notice-badge")
+                            .px(5.5)
+                            .py(1.5)
+                            .radius(3.0)
+                            .fill(fg.alpha(0.16))
+                            .child(
+                                text(badge_label)
+                                    .font(TextStyle::new(9.5, 700.0).mono())
+                                    .color(fg),
+                            ),
+                    )
+                    .child(
+                        text(format!("{summary_prefix}{path}"))
+                            .key("vard-recording-notice-path")
+                            .font(TextStyle::new(11.0, 500.0).mono())
+                            .color(fg)
+                            .truncate()
+                            .shrink(),
+                    )
+                    .child(spacer())
+                    .child(copy_btn)
                     .child(dismiss_btn),
             )
             .child(el().w_full().h(1.0).fill(border)),

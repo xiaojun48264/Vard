@@ -2257,6 +2257,7 @@ fn reset_ui_on_vault_lock(state: &mut AppState) {
     state.shell_ui.vault_backup.reset_all();
     state.shell_ui.ssh_key_manager.clear_transient();
     state.shell_ui.plugin_settings_ui.clear_transient();
+    state.shell_ui.recording_toast = None;
 }
 
 /// Extracts the appropriate Vault unlock/initialization command for the current lock state,
@@ -2949,6 +2950,14 @@ fn route_command(
                             },
                         );
                     }
+                    if let Some(path) = host.pane_recording_path(out.pane_id) {
+                        state.shell_ui.recording_toast =
+                            Some(crate::ui_overlays::RecordingToastState::Started {
+                                pane_id: out.pane_id,
+                                path,
+                                copied: false,
+                            });
+                    }
                     TerminalHost::emit_event(
                         host,
                         AppEvent::HostPaneOpened {
@@ -3057,7 +3066,28 @@ fn route_command(
             );
             true
         }
-        AppCommand::TogglePaneRecording { pane_id } => host.toggle_pane_recording(pane_id),
+        AppCommand::TogglePaneRecording { pane_id } => {
+            let prev_path = host.pane_recording_path(pane_id);
+            let toggled = host.toggle_pane_recording(pane_id);
+            if toggled {
+                if let Some(next_path) = host.pane_recording_path(pane_id) {
+                    state.shell_ui.recording_toast =
+                        Some(crate::ui_overlays::RecordingToastState::Started {
+                            pane_id,
+                            path: next_path,
+                            copied: false,
+                        });
+                } else if let Some(saved_path) = prev_path {
+                    state.shell_ui.recording_toast =
+                        Some(crate::ui_overlays::RecordingToastState::Stopped {
+                            pane_id,
+                            path: saved_path,
+                            copied: false,
+                        });
+                }
+            }
+            toggled
+        }
         cmd @ (AppCommand::UnlockVaultWithPassword { .. }
         | AppCommand::UnlockVaultWithKeyring
         | AppCommand::InitializeVaultArgon2 { .. }

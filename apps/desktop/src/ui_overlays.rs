@@ -153,6 +153,9 @@ pub const LAUNCH_LOCAL_SHELL_BTN_KEY: &str = "vard-launch-local-shell-btn";
 pub const BROADCAST_BANNER_KEY: &str = "vard-broadcast-banner";
 pub const BROADCAST_SELECT_ALL_BTN_KEY: &str = "vard-broadcast-select-all-btn";
 pub const BROADCAST_EXIT_BTN_KEY: &str = "vard-broadcast-exit-btn";
+pub const RECORDING_NOTICE_BANNER_KEY: &str = "vard-recording-notice-banner";
+pub const RECORDING_NOTICE_COPY_BTN_KEY: &str = "vard-recording-notice-copy-btn";
+pub const RECORDING_NOTICE_DISMISS_BTN_KEY: &str = "vard-recording-notice-dismiss-btn";
 
 pub fn broadcast_pane_chip_key(pane_id: PaneId) -> String {
     format!("vard-broadcast-pane-chip-{}", pane_id.0)
@@ -684,6 +687,21 @@ impl PluginSettingsFormState {
     }
 }
 
+/// Transient status banner shown when a **Pane** starts or stops `.cast` session recording.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecordingToastState {
+    Started {
+        pane_id: PaneId,
+        path: String,
+        copied: bool,
+    },
+    Stopped {
+        pane_id: PaneId,
+        path: String,
+        copied: bool,
+    },
+}
+
 /// Desktop shell transient UI state (popovers, modals, drawer tab, launch mode, context menu).
 #[derive(Debug, Default)]
 pub struct DesktopShellUi {
@@ -699,6 +717,7 @@ pub struct DesktopShellUi {
     pub vault_backup: VaultBackupModalState,
     pub ssh_key_manager: SshKeyManagerUiState,
     pub plugin_settings_ui: PluginSettingsFormState,
+    pub recording_toast: Option<RecordingToastState>,
     pub ssh_diag_open: bool,
     pub launch_mode: bool,
     pub launch_input: String,
