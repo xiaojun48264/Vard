@@ -3,13 +3,15 @@
 
 use std::collections::HashMap;
 
-use app_kernel::{Environment, GroupId, HostId, HostSummary, PaneId, TabId, VaultHost};
+use app_kernel::{
+    BackupImportMode, Environment, GroupId, HostId, HostSummary, PaneId, TabId, VaultHost,
+};
 use app_kit::{EnvironmentTokens, icons};
 use rune::{
-    Color, ColorScheme, El, ScrollSpec, TextEdit, TextStyle, Transition, Tx, Vec2, col, el, icon,
-    row, spacer, text,
+    Color, ColorScheme, El, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Transition, Tx, Vec2,
+    col, el, icon, row, spacer, text,
 };
-use rune_kit::TextInput;
+use rune_kit::{Spinner, TextInput};
 
 use crate::DesktopApp;
 
@@ -27,6 +29,23 @@ pub const SETTINGS_VAULT_ERROR_KEY: &str = "settings-vault-error";
 pub const SETTINGS_VAULT_NOTICE_KEY: &str = "settings-vault-notice";
 pub const SETTINGS_VAULT_PASSWORD_SUBMIT_BTN_KEY: &str = "settings-vault-password-submit-btn";
 pub const SETTINGS_VAULT_DISABLE_PASSWORD_BTN_KEY: &str = "settings-vault-disable-password-btn";
+pub const SETTINGS_VAULT_BACKUP_CARD_KEY: &str = "settings-vault-backup-card";
+pub const SETTINGS_VAULT_BACKUP_EXPORT_BTN_KEY: &str = "settings-vault-backup-export-btn";
+pub const SETTINGS_VAULT_BACKUP_IMPORT_BTN_KEY: &str = "settings-vault-backup-import-btn";
+pub const SETTINGS_VAULT_BACKUP_NOTICE_KEY: &str = "settings-vault-backup-notice";
+pub const SETTINGS_VAULT_BACKUP_ERROR_KEY: &str = "settings-vault-backup-error";
+pub const VAULT_BACKUP_EXPORT_MODAL_KEY: &str = "vard-vault-backup-export-modal";
+pub const VAULT_BACKUP_IMPORT_MODAL_KEY: &str = "vard-vault-backup-import-modal";
+pub const VAULT_BACKUP_PASSWORD_KEY: &str = "vault-backup-password";
+pub const VAULT_BACKUP_CONFIRM_PASSWORD_KEY: &str = "vault-backup-confirm-password";
+pub const VAULT_BACKUP_PATH_BTN_KEY: &str = "vault-backup-path-btn";
+pub const VAULT_BACKUP_MODE_MERGE_BTN_KEY: &str = "vault-backup-mode-merge-btn";
+pub const VAULT_BACKUP_MODE_REPLACE_BTN_KEY: &str = "vault-backup-mode-replace-btn";
+pub const VAULT_BACKUP_REPLACE_WARNING_KEY: &str = "vault-backup-replace-warning";
+pub const VAULT_BACKUP_ERROR_KEY: &str = "vault-backup-error";
+pub const VAULT_BACKUP_SPINNER_KEY: &str = "vault-backup-spinner";
+pub const VAULT_BACKUP_CANCEL_BTN_KEY: &str = "vault-backup-cancel-btn";
+pub const VAULT_BACKUP_SUBMIT_BTN_KEY: &str = "vault-backup-submit-btn";
 pub const SETTINGS_AUTOLOCK_SEGMENT_KEY: &str = "settings-autolock-segment";
 pub const SETTINGS_AUTOLOCK_OFF_BTN_KEY: &str = "settings-autolock-off";
 pub const SETTINGS_AUTOLOCK_5M_BTN_KEY: &str = "settings-autolock-5m";
@@ -50,6 +69,46 @@ pub fn validate_master_password(
         return Err("两次输入的主密码不一致。");
     }
     Ok(())
+}
+
+/// Validates an encrypted backup export password and confirmation pair.
+pub fn validate_backup_export_password(
+    password: &str,
+    confirm_password: &str,
+) -> Result<(), &'static str> {
+    if password.chars().count() < MIN_MASTER_PASSWORD_CHARS {
+        return Err("备份密码长度至少为 6 个字符。");
+    }
+    if password != confirm_password {
+        return Err("两次输入的备份密码不一致。");
+    }
+    Ok(())
+}
+
+/// Computes a default backup filename `vard-backup-YYYYMMDD.vard.bak` from UTC Unix seconds
+/// using pure integer civil-date conversion (zero extra crate dependencies).
+pub fn default_backup_filename_for_unix_secs(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("vard-backup-{year:04}{m:02}{d:02}.vard.bak")
+}
+
+/// Computes the default encrypted backup filename (`vard-backup-YYYYMMDD.vard.bak`) for today.
+pub fn default_backup_filename() -> String {
+    let unix_secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    default_backup_filename_for_unix_secs(unix_secs)
 }
 pub const SETTINGS_SYNC_RIGHT_DRAWER_TOGGLE_KEY: &str = "settings-sync-right-drawer-toggle";
 pub const SSH_DIAG_MODAL_KEY: &str = "vard-ssh-diag-modal";
@@ -120,6 +179,8 @@ pub struct VaultSecurityFormState {
     pub confirm_password_edit: TextEdit,
     pub validation_error: Option<String>,
     pub status_notice: Option<String>,
+    pub backup_notice: Option<String>,
+    pub backup_error: Option<String>,
     pub pending_op: Option<VaultSecurityPendingOp>,
     pub in_flight: bool,
 }
@@ -137,11 +198,86 @@ impl VaultSecurityFormState {
         self.clear_sensitive_inputs();
         self.validation_error = None;
         self.status_notice = None;
+        self.backup_notice = None;
+        self.backup_error = None;
     }
 
     /// Resets all form fields, inline feedback, and in-flight operation tracking (used on Vault lock).
     pub fn reset_all(&mut self) {
         self.clear_form();
+        self.in_flight = false;
+        self.pending_op = None;
+    }
+}
+
+/// Active encrypted backup modal kind shown above Settings → Vault & Security.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VaultBackupModalKind {
+    Export,
+    Import,
+}
+
+/// Active off-thread encrypted backup operation initiated from the backup modal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VaultBackupPendingOp {
+    Export { path: String },
+    Import { mode: BackupImportMode },
+}
+
+/// Transient modal state for encrypted Vault backup export & restore (`click_outside = false`,
+/// sensitive password fields always cleared immediately on submit/cancel/lock).
+#[derive(Debug, Default)]
+pub struct VaultBackupModalState {
+    pub open_kind: Option<VaultBackupModalKind>,
+    pub path: Option<String>,
+    pub password_edit: TextEdit,
+    pub confirm_password_edit: TextEdit,
+    pub import_mode: BackupImportMode,
+    pub error: Option<String>,
+    pub pending_op: Option<VaultBackupPendingOp>,
+    pub in_flight: bool,
+}
+
+impl VaultBackupModalState {
+    pub fn is_open(&self) -> bool {
+        self.open_kind.is_some()
+    }
+
+    pub fn open_export(&mut self) {
+        if self.in_flight {
+            return;
+        }
+        self.open_kind = Some(VaultBackupModalKind::Export);
+        self.path = None;
+        self.clear_sensitive_inputs();
+        self.error = None;
+    }
+
+    pub fn open_import(&mut self, path: String) {
+        if self.in_flight {
+            return;
+        }
+        self.open_kind = Some(VaultBackupModalKind::Import);
+        self.path = Some(path);
+        self.import_mode = BackupImportMode::Merge;
+        self.clear_sensitive_inputs();
+        self.error = None;
+    }
+
+    pub fn clear_sensitive_inputs(&mut self) {
+        self.password_edit.replace_text("");
+        self.confirm_password_edit.replace_text("");
+    }
+
+    pub fn close(&mut self) {
+        self.open_kind = None;
+        self.path = None;
+        self.clear_sensitive_inputs();
+        self.error = None;
+    }
+
+    pub fn reset_all(&mut self) {
+        self.close();
         self.in_flight = false;
         self.pending_op = None;
     }
@@ -284,6 +420,7 @@ pub struct DesktopShellUi {
     pub settings_open: bool,
     pub settings_tab: SettingsTab,
     pub vault_security: VaultSecurityFormState,
+    pub vault_backup: VaultBackupModalState,
     pub ssh_diag_open: bool,
     pub launch_mode: bool,
     pub launch_input: String,
@@ -316,6 +453,9 @@ impl DesktopShellUi {
     pub fn close_settings(&mut self) {
         self.settings_open = false;
         self.vault_security.clear_form();
+        if !self.vault_backup.in_flight {
+            self.vault_backup.close();
+        }
     }
 
     pub fn close_topmost_overlay(&mut self) -> bool {
@@ -324,6 +464,12 @@ impl DesktopShellUi {
         }
         if self.context_menu.take().is_some() {
             self.context_menu_tab = None;
+            return true;
+        }
+        if self.vault_backup.is_open() {
+            if !self.vault_backup.in_flight {
+                self.vault_backup.close();
+            }
             return true;
         }
         if self.settings_open {
@@ -666,106 +812,117 @@ pub fn build_connection_lifecycle_canvas(
                                 .px(20.0)
                                 .py(18.0)
                                 .gap(14.0)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(12.0)
-                        .items_center()
-                        .child(
-                            el().size(32.0, 32.0)
-                                .radius(8.0)
-                                .fill(stg_b.bg)
-                                .items_center()
-                                .justify_center()
-                                .child(icon(&icons::SPINNER, 16.0).color(stg_b.dot)),
-                        )
-                        .child(
-                            col()
-                                .grow(1.0)
-                                .min_w(0.0)
-                                .gap(2.0)
                                 .child(
                                     row()
-                                        .gap(7.0)
+                                        .w_full()
+                                        .gap(12.0)
                                         .items_center()
                                         .child(
-                                            text("正在建立 SSH2 连接...")
-                                                .font(TextStyle::new(13.0, 600.0))
-                                                .color(tokens.terminal_fg),
+                                            el().size(32.0, 32.0)
+                                                .radius(8.0)
+                                                .fill(stg_b.bg)
+                                                .items_center()
+                                                .justify_center()
+                                                .child(
+                                                    icon(&icons::SPINNER, 16.0).color(stg_b.dot),
+                                                ),
                                         )
                                         .child(
-                                            el().px(5.0).py(1.5).radius(3.0).fill(env_b.bg).child(
-                                                text(env_b.label)
-                                                    .font(TextStyle::new(9.5, 600.0).mono())
-                                                    .color(env_b.fg),
-                                            ),
+                                            col()
+                                                .grow(1.0)
+                                                .min_w(0.0)
+                                                .gap(2.0)
+                                                .child(
+                                                    row()
+                                                        .gap(7.0)
+                                                        .items_center()
+                                                        .child(
+                                                            text("正在建立 SSH2 连接...")
+                                                                .font(TextStyle::new(13.0, 600.0))
+                                                                .color(tokens.terminal_fg),
+                                                        )
+                                                        .child(
+                                                            el().px(5.0)
+                                                                .py(1.5)
+                                                                .radius(3.0)
+                                                                .fill(env_b.bg)
+                                                                .child(
+                                                                    text(env_b.label)
+                                                                        .font(
+                                                                            TextStyle::new(
+                                                                                9.5, 600.0,
+                                                                            )
+                                                                            .mono(),
+                                                                        )
+                                                                        .color(env_b.fg),
+                                                                ),
+                                                        ),
+                                                )
+                                                .child(
+                                                    text(format!("{host_name} · via {jump_str}"))
+                                                        .font(TextStyle::new(11.0, 400.0).mono())
+                                                        .color(tokens.fg_muted)
+                                                        .truncate(),
+                                                ),
+                                        )
+                                        .child(
+                                            text("0.4s")
+                                                .font(TextStyle::new(11.0, 400.0).mono())
+                                                .color(tokens.fg_muted),
                                         ),
                                 )
                                 .child(
-                                    text(format!("{host_name} · via {jump_str}"))
-                                        .font(TextStyle::new(11.0, 400.0).mono())
-                                        .color(tokens.fg_muted)
-                                        .truncate(),
+                                    col()
+                                        .w_full()
+                                        .px(12.0)
+                                        .py(10.0)
+                                        .gap(7.0)
+                                        .radius(8.0)
+                                        .fill(tokens.surface_bg)
+                                        .border(1.0, tokens.border_hairline)
+                                        .child(step_row(
+                                            &format!("✓ 1. 跳板链路 direct-tcpip ({jump_str})"),
+                                            "18ms",
+                                            tokens.ok_fg,
+                                            tokens.fg_muted,
+                                        ))
+                                        .child(step_row(
+                                            "✓ 2. SSH2 KEX (curve25519) 与 known_hosts 校验",
+                                            "11ms",
+                                            tokens.ok_fg,
+                                            tokens.fg_muted,
+                                        ))
+                                        .child(step_row(
+                                            &format!("● 3. 公钥认证 ({identity_hint})..."),
+                                            "进行中",
+                                            tokens.terminal_fg,
+                                            stg_b.dot,
+                                        ))
+                                        .child(step_row(
+                                            "○ 4. 分配 PTY Channel · 挂载 SFTP / Tunnels",
+                                            "等待",
+                                            tokens.fg_muted,
+                                            tokens.fg_muted,
+                                        )),
+                                )
+                                .child(
+                                    row().w_full().items_center().child(spacer()).child(
+                                        el().role("button")
+                                            .label("取消连接")
+                                            .px(12.0)
+                                            .py(6.0)
+                                            .radius(6.0)
+                                            .fill(tokens.hover_bg)
+                                            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                                on_cancel(app, tx);
+                                            })
+                                            .child(
+                                                text("取消连接")
+                                                    .font(TextStyle::new(11.5, 500.0))
+                                                    .color(tokens.fg_secondary),
+                                            ),
+                                    ),
                                 ),
-                        )
-                        .child(
-                            text("0.4s")
-                                .font(TextStyle::new(11.0, 400.0).mono())
-                                .color(tokens.fg_muted),
-                        ),
-                )
-                .child(
-                    col()
-                        .w_full()
-                        .px(12.0)
-                        .py(10.0)
-                        .gap(7.0)
-                        .radius(8.0)
-                        .fill(tokens.surface_bg)
-                        .border(1.0, tokens.border_hairline)
-                        .child(step_row(
-                            &format!("✓ 1. 跳板链路 direct-tcpip ({jump_str})"),
-                            "18ms",
-                            tokens.ok_fg,
-                            tokens.fg_muted,
-                        ))
-                        .child(step_row(
-                            "✓ 2. SSH2 KEX (curve25519) 与 known_hosts 校验",
-                            "11ms",
-                            tokens.ok_fg,
-                            tokens.fg_muted,
-                        ))
-                        .child(step_row(
-                            &format!("● 3. 公钥认证 ({identity_hint})..."),
-                            "进行中",
-                            tokens.terminal_fg,
-                            stg_b.dot,
-                        ))
-                        .child(step_row(
-                            "○ 4. 分配 PTY Channel · 挂载 SFTP / Tunnels",
-                            "等待",
-                            tokens.fg_muted,
-                            tokens.fg_muted,
-                        )),
-                )
-                .child(
-                    row().w_full().items_center().child(spacer()).child(
-                        el().role("button")
-                            .label("取消连接")
-                            .px(12.0)
-                            .py(6.0)
-                            .radius(6.0)
-                            .fill(tokens.hover_bg)
-                            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
-                                on_cancel(app, tx);
-                            })
-                            .child(
-                                text("取消连接")
-                                    .font(TextStyle::new(11.5, 500.0))
-                                    .color(tokens.fg_secondary),
-                            ),
-                    ),
-                ),
                         ),
                 );
 
@@ -834,96 +991,109 @@ pub fn build_connection_lifecycle_canvas(
                                 .px(20.0)
                                 .py(18.0)
                                 .gap(14.0)
-                        .child(
-                            col()
-                                .w_full()
-                                .gap(5.0)
+                                .child(
+                                    col()
+                                        .w_full()
+                                        .gap(5.0)
+                                        .child(
+                                            row()
+                                                .gap(8.0)
+                                                .items_center()
+                                                .child(
+                                                    el().px(6.0)
+                                                        .py(2.0)
+                                                        .radius(4.0)
+                                                        .fill(prod_b.bg)
+                                                        .child(
+                                                            text("连接失败")
+                                                                .font(
+                                                                    TextStyle::new(9.5, 600.0)
+                                                                        .mono(),
+                                                                )
+                                                                .color(prod_b.fg),
+                                                        ),
+                                                )
+                                                .child(
+                                                    text(error_code.clone())
+                                                        .font(TextStyle::new(10.5, 400.0).mono())
+                                                        .color(tokens.fg_muted),
+                                                ),
+                                        )
+                                        .child(
+                                            text(format!("无法连接到 {host_name}"))
+                                                .font(TextStyle::new(14.0, 600.0))
+                                                .color(tokens.terminal_fg),
+                                        )
+                                        .child(
+                                            text(summary.clone())
+                                                .font(TextStyle::new(12.0, 400.0).lh(18.0))
+                                                .color(tokens.fg_secondary)
+                                                .wrap(),
+                                        ),
+                                )
+                                .child(trace_box)
                                 .child(
                                     row()
+                                        .w_full()
                                         .gap(8.0)
                                         .items_center()
                                         .child(
-                                            el().px(6.0).py(2.0).radius(4.0).fill(prod_b.bg).child(
-                                                text("连接失败")
-                                                    .font(TextStyle::new(9.5, 600.0).mono())
-                                                    .color(prod_b.fg),
-                                            ),
+                                            el().role("button")
+                                                .label("查看 SSH Config 诊断")
+                                                .px(4.0)
+                                                .py(2.0)
+                                                .radius(4.0)
+                                                .hover_fill(tokens.hover_bg)
+                                                .on_press(
+                                                    move |app: &mut DesktopApp, tx: &mut Tx| {
+                                                        on_open_diag(app, tx);
+                                                    },
+                                                )
+                                                .child(
+                                                    text("查看 ~/.ssh/config 诊断")
+                                                        .font(TextStyle::new(11.0, 400.0).mono())
+                                                        .color(tokens.fg_muted),
+                                                ),
+                                        )
+                                        .child(spacer())
+                                        .child(
+                                            el().role("button")
+                                                .label("编辑连接配置")
+                                                .px(12.0)
+                                                .py(6.0)
+                                                .radius(6.0)
+                                                .fill(tokens.hover_bg)
+                                                .border(1.0, tokens.border_hairline)
+                                                .on_press(
+                                                    move |app: &mut DesktopApp, tx: &mut Tx| {
+                                                        on_edit_host(app, tx);
+                                                    },
+                                                )
+                                                .child(
+                                                    text("编辑连接配置")
+                                                        .font(TextStyle::new(11.5, 500.0))
+                                                        .color(tokens.terminal_fg),
+                                                ),
                                         )
                                         .child(
-                                            text(error_code.clone())
-                                                .font(TextStyle::new(10.5, 400.0).mono())
-                                                .color(tokens.fg_muted),
-                                        ),
-                                )
-                                .child(
-                                    text(format!("无法连接到 {host_name}"))
-                                        .font(TextStyle::new(14.0, 600.0))
-                                        .color(tokens.terminal_fg),
-                                )
-                                .child(
-                                    text(summary.clone())
-                                        .font(TextStyle::new(12.0, 400.0).lh(18.0))
-                                        .color(tokens.fg_secondary)
-                                        .wrap(),
-                                ),
-                        )
-                        .child(trace_box)
-                        .child(
-                            row()
-                                .w_full()
-                                .gap(8.0)
-                                .items_center()
-                                .child(
-                                    el().role("button")
-                                        .label("查看 SSH Config 诊断")
-                                        .px(4.0)
-                                        .py(2.0)
-                                        .radius(4.0)
-                                        .hover_fill(tokens.hover_bg)
-                                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
-                                            on_open_diag(app, tx);
-                                        })
-                                        .child(
-                                            text("查看 ~/.ssh/config 诊断")
-                                                .font(TextStyle::new(11.0, 400.0).mono())
-                                                .color(tokens.fg_muted),
-                                        ),
-                                )
-                                .child(spacer())
-                                .child(
-                                    el().role("button")
-                                        .label("编辑连接配置")
-                                        .px(12.0)
-                                        .py(6.0)
-                                        .radius(6.0)
-                                        .fill(tokens.hover_bg)
-                                        .border(1.0, tokens.border_hairline)
-                                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
-                                            on_edit_host(app, tx);
-                                        })
-                                        .child(
-                                            text("编辑连接配置")
-                                                .font(TextStyle::new(11.5, 500.0))
-                                                .color(tokens.terminal_fg),
-                                        ),
-                                )
-                                .child(
-                                    el().role("button")
-                                        .label("重试连接")
-                                        .px(14.0)
-                                        .py(6.0)
-                                        .radius(6.0)
-                                        .fill(tokens.btn_primary_bg)
-                                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
-                                            on_retry(app, tx);
-                                        })
-                                        .child(
-                                            text("重试连接")
-                                                .font(TextStyle::new(11.5, 600.0))
-                                                .color(tokens.btn_primary_fg),
+                                            el().role("button")
+                                                .label("重试连接")
+                                                .px(14.0)
+                                                .py(6.0)
+                                                .radius(6.0)
+                                                .fill(tokens.btn_primary_bg)
+                                                .on_press(
+                                                    move |app: &mut DesktopApp, tx: &mut Tx| {
+                                                        on_retry(app, tx);
+                                                    },
+                                                )
+                                                .child(
+                                                    text("重试连接")
+                                                        .font(TextStyle::new(11.5, 600.0))
+                                                        .color(tokens.btn_primary_fg),
+                                                ),
                                         ),
                                 ),
-                        ),
                         ),
                 );
 
@@ -1543,6 +1713,8 @@ pub fn build_settings_modal(
     on_submit_master_password: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
     on_disable_master_password: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
     on_select_auto_lock_timeout: impl Fn(&mut DesktopApp, Option<u64>, &mut Tx) + Copy + 'static,
+    on_open_backup_export: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    on_open_backup_import: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
     on_close: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
     overlays: &mut Vec<El>,
 ) {
@@ -2228,7 +2400,7 @@ pub fn build_settings_modal(
                 )
                 .child(auto_lock_segment);
 
-            col()
+            let mut vault_tab_col = col()
                 .key("settings-tab-body-vault")
                 .w_full()
                 .min_w(0.0)
@@ -2278,7 +2450,124 @@ pub fn build_settings_modal(
                         ),
                 )
                 .child(auto_lock_card)
-                .child(password_card)
+                .child(password_card);
+
+            if vault_status.lock_state.is_unlocked() {
+                let mut backup_card = col()
+                    .key(SETTINGS_VAULT_BACKUP_CARD_KEY)
+                    .w_full()
+                    .min_w(0.0)
+                    .px(14.0)
+                    .py(11.0)
+                    .gap(8.0)
+                    .radius(8.0)
+                    .fill(tokens.surface_bg)
+                    .border(1.0, tokens.border_hairline)
+                    .child(
+                        col()
+                            .w_full()
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text("加密备份与恢复")
+                                    .font(TextStyle::new(12.0, 500.0))
+                                    .color(tokens.terminal_fg),
+                            )
+                            .child(
+                                text("将主机配置、凭据、隧道与命令片段导出为独立密码保护的便携备份文件，或从备份文件恢复。")
+                                    .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                                    .color(tokens.fg_muted)
+                                    .w_full()
+                                    .wrap(),
+                            ),
+                    )
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(8.0)
+                            .items_center()
+                            .child(
+                                el().key(SETTINGS_VAULT_BACKUP_EXPORT_BTN_KEY)
+                                    .role("button")
+                                    .label("导出加密备份")
+                                    .h(28.0)
+                                    .px(12.0)
+                                    .radius(6.0)
+                                    .items_center()
+                                    .justify_center()
+                                    .fill(tokens.btn_primary_bg)
+                                    .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                        on_open_backup_export(app, tx);
+                                    })
+                                    .child(
+                                        text("导出加密备份")
+                                            .font(TextStyle::new(11.5, 600.0))
+                                            .color(tokens.btn_primary_fg)
+                                            .single_line(),
+                                    ),
+                            )
+                            .child(
+                                el().key(SETTINGS_VAULT_BACKUP_IMPORT_BTN_KEY)
+                                    .role("button")
+                                    .label("从备份恢复")
+                                    .h(28.0)
+                                    .px(12.0)
+                                    .radius(6.0)
+                                    .items_center()
+                                    .justify_center()
+                                    .fill(tokens.chrome_bg)
+                                    .border(1.0, tokens.border_strong)
+                                    .hover_fill(tokens.hover_bg)
+                                    .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                        on_open_backup_import(app, tx);
+                                    })
+                                    .child(
+                                        text("从备份恢复")
+                                            .font(TextStyle::new(11.5, 500.0))
+                                            .color(tokens.terminal_fg)
+                                            .single_line(),
+                                    ),
+                            ),
+                    );
+
+                if let Some(err) = vault_security.backup_error.as_deref() {
+                    backup_card = backup_card.child(
+                        el().key(SETTINGS_VAULT_BACKUP_ERROR_KEY)
+                            .w_full()
+                            .px(10.0)
+                            .py(6.0)
+                            .radius(6.0)
+                            .fill(tokens.err_bg)
+                            .child(
+                                text(err)
+                                    .font(TextStyle::new(11.0, 500.0).lh(15.0))
+                                    .color(tokens.err_fg)
+                                    .w_full()
+                                    .wrap(),
+                            ),
+                    );
+                } else if let Some(notice) = vault_security.backup_notice.as_deref() {
+                    backup_card = backup_card.child(
+                        el().key(SETTINGS_VAULT_BACKUP_NOTICE_KEY)
+                            .w_full()
+                            .px(10.0)
+                            .py(6.0)
+                            .radius(6.0)
+                            .fill(tokens.ok_bg)
+                            .child(
+                                text(notice)
+                                    .font(TextStyle::new(11.0, 500.0).lh(15.0))
+                                    .color(tokens.ok_fg)
+                                    .w_full()
+                                    .wrap(),
+                            ),
+                    );
+                }
+
+                vault_tab_col = vault_tab_col.child(backup_card);
+            }
+
+            vault_tab_col
         }
     };
 
@@ -2386,6 +2675,613 @@ pub fn build_settings_modal(
         .child(content_pane);
 
     push_centered_modal(card, tokens, on_close, overlays);
+}
+
+/// Builds the dedicated Encrypted Backup Export / Import modal rendered above Settings
+/// (`click_outside = false`, `12px` radius, `.clip_soft(12.0)`, `Spinner` while in-flight).
+#[allow(clippy::too_many_arguments)]
+pub fn build_vault_backup_modal(
+    backup: &VaultBackupModalState,
+    tokens: &EnvironmentTokens,
+    on_pick_path: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    on_select_import_mode: impl Fn(&mut DesktopApp, BackupImportMode, &mut Tx) + Copy + 'static,
+    on_submit: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    on_cancel: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    overlays: &mut Vec<El>,
+) {
+    let Some(kind) = backup.open_kind else {
+        return;
+    };
+    let in_flight = backup.in_flight;
+    let is_export = kind == VaultBackupModalKind::Export;
+    let is_replace = !is_export && backup.import_mode == BackupImportMode::Replace;
+    let modal_key = if is_export {
+        VAULT_BACKUP_EXPORT_MODAL_KEY
+    } else {
+        VAULT_BACKUP_IMPORT_MODAL_KEY
+    };
+    let title = if is_export {
+        "导出加密备份"
+    } else {
+        "从备份恢复"
+    };
+    let subtitle = if is_export {
+        "请设置独立的备份密码（至少 6 位）并选择保存路径。恢复此备份时必须提供该密码。"
+    } else {
+        "请输入导出该备份时设置的密码，并选择恢复策略。"
+    };
+
+    let path_label = if is_export {
+        "保存路径"
+    } else {
+        "备份文件"
+    };
+    let path_display = backup
+        .path
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .unwrap_or(if is_export {
+            "尚未选择保存路径（点击选择）"
+        } else {
+            "尚未选择备份文件"
+        });
+    let has_path = backup.path.as_deref().is_some_and(|p| !p.trim().is_empty());
+
+    let path_row = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(5.0)
+        .child(
+            text(path_label)
+                .font(TextStyle::new(11.5, 500.0))
+                .color(tokens.terminal_fg),
+        )
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .items_center()
+                .child(
+                    row()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h(30.0)
+                        .px(9.0)
+                        .gap(6.0)
+                        .items_center()
+                        .radius(6.0)
+                        .fill(tokens.surface_bg)
+                        .border(1.0, tokens.border_hairline)
+                        .child(icon(&icons::FILE_ARCHIVE, 12.0).color(if has_path {
+                            tokens.fg_secondary
+                        } else {
+                            tokens.fg_muted
+                        }))
+                        .child(
+                            text(path_display)
+                                .font(TextStyle::new(11.0, 400.0).mono())
+                                .color(if has_path {
+                                    tokens.terminal_fg
+                                } else {
+                                    tokens.fg_muted
+                                })
+                                .truncate()
+                                .grow(1.0)
+                                .shrink(),
+                        ),
+                )
+                .child(
+                    el().key(VAULT_BACKUP_PATH_BTN_KEY)
+                        .role("button")
+                        .label(if is_export {
+                            "选择保存位置"
+                        } else {
+                            "重新选择备份文件"
+                        })
+                        .disabled(in_flight)
+                        .h(30.0)
+                        .px(10.0)
+                        .radius(6.0)
+                        .items_center()
+                        .justify_center()
+                        .fill(tokens.chrome_bg)
+                        .border(1.0, tokens.border_strong)
+                        .hover_fill(tokens.hover_bg)
+                        .opacity(if in_flight { 0.6 } else { 1.0 })
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            if !app.app_state.shell_ui.vault_backup.in_flight {
+                                on_pick_path(app, tx);
+                            }
+                        })
+                        .child(
+                            text(if is_export {
+                                "选择位置..."
+                            } else {
+                                "重新选择"
+                            })
+                            .font(TextStyle::new(11.0, 500.0))
+                            .color(tokens.terminal_fg)
+                            .single_line(),
+                        ),
+                ),
+        );
+
+    let password_field = col()
+        .w_full()
+        .min_w(0.0)
+        .gap(5.0)
+        .child(
+            text("备份密码")
+                .font(TextStyle::new(11.5, 500.0))
+                .color(tokens.terminal_fg),
+        )
+        .child(
+            row()
+                .key(VAULT_BACKUP_PASSWORD_KEY)
+                .w_full()
+                .h(30.0)
+                .px(10.0)
+                .gap(8.0)
+                .items_center()
+                .radius(6.0)
+                .fill(tokens.surface_bg)
+                .border(1.0, tokens.border_strong)
+                .child(icon(&icons::LOCK, 12.0).color(tokens.fg_muted))
+                .child(
+                    el().w(0.0).grow(1.0).min_w(0.0).child(
+                        TextInput::new(&backup.password_edit)
+                            .label("备份密码")
+                            .placeholder(if is_export {
+                                "输入备份密码（至少 6 位）"
+                            } else {
+                                "输入导出该备份时设置的密码"
+                            })
+                            .secure()
+                            .plain()
+                            .width(None)
+                            .height(24.0)
+                            .text_style(TextStyle::new(12.0, 400.0).mono().lh(18.0))
+                            .on_edit(|app: &mut DesktopApp| {
+                                &mut app.app_state.shell_ui.vault_backup.password_edit
+                            })
+                            .on_change(|app: &mut DesktopApp, _tx: &mut Tx| {
+                                app.app_state.shell_ui.vault_backup.error = None;
+                            })
+                            .on_key_preview(
+                                move |app: &mut DesktopApp, ev: &KeyEvent, tx: &mut Tx| {
+                                    if ev.key == Key::Escape {
+                                        on_cancel(app, tx);
+                                        return true;
+                                    }
+                                    false
+                                },
+                            )
+                            .on_submit(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                if !is_export
+                                    && app.app_state.shell_ui.vault_backup.import_mode
+                                        == BackupImportMode::Merge
+                                {
+                                    on_submit(app, tx);
+                                }
+                            })
+                            .build(&tokens.kit),
+                    ),
+                ),
+        );
+
+    let mut form_body = col()
+        .w_full()
+        .min_w(0.0)
+        .px(20.0)
+        .py(14.0)
+        .gap(12.0)
+        .child(
+            text(subtitle)
+                .font(TextStyle::new(11.5, 400.0).lh(17.0))
+                .color(tokens.fg_secondary)
+                .w_full()
+                .wrap(),
+        )
+        .child(path_row)
+        .child(password_field);
+
+    if is_export {
+        form_body = form_body.child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(5.0)
+                .child(
+                    text("确认备份密码")
+                        .font(TextStyle::new(11.5, 500.0))
+                        .color(tokens.terminal_fg),
+                )
+                .child(
+                    row()
+                        .key(VAULT_BACKUP_CONFIRM_PASSWORD_KEY)
+                        .w_full()
+                        .h(30.0)
+                        .px(10.0)
+                        .gap(8.0)
+                        .items_center()
+                        .radius(6.0)
+                        .fill(tokens.surface_bg)
+                        .border(1.0, tokens.border_strong)
+                        .child(icon(&icons::LOCK, 12.0).color(tokens.fg_muted))
+                        .child(
+                            el().w(0.0).grow(1.0).min_w(0.0).child(
+                                TextInput::new(&backup.confirm_password_edit)
+                                    .label("确认备份密码")
+                                    .placeholder("再次输入备份密码以确认")
+                                    .secure()
+                                    .plain()
+                                    .width(None)
+                                    .height(24.0)
+                                    .text_style(TextStyle::new(12.0, 400.0).mono().lh(18.0))
+                                    .on_edit(|app: &mut DesktopApp| {
+                                        &mut app
+                                            .app_state
+                                            .shell_ui
+                                            .vault_backup
+                                            .confirm_password_edit
+                                    })
+                                    .on_change(|app: &mut DesktopApp, _tx: &mut Tx| {
+                                        app.app_state.shell_ui.vault_backup.error = None;
+                                    })
+                                    .on_key_preview(
+                                        move |app: &mut DesktopApp, ev: &KeyEvent, tx: &mut Tx| {
+                                            if ev.key == Key::Escape {
+                                                on_cancel(app, tx);
+                                                return true;
+                                            }
+                                            false
+                                        },
+                                    )
+                                    .on_submit(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                        on_submit(app, tx);
+                                    })
+                                    .build(&tokens.kit),
+                            ),
+                        ),
+                ),
+        );
+    } else {
+        let mode_btn =
+            |mode: BackupImportMode, key: &'static str, label: &'static str, desc: &'static str| {
+                let active = backup.import_mode == mode;
+                let border_col = if active && mode == BackupImportMode::Replace {
+                    Color::srgb(0xEF4444).alpha(0.55)
+                } else if active {
+                    tokens.btn_primary_bg.alpha(0.5)
+                } else {
+                    tokens.border_hairline
+                };
+                let bg_col = if active && mode == BackupImportMode::Replace {
+                    tokens.err_bg
+                } else if active {
+                    tokens.active_bg
+                } else {
+                    tokens.surface_bg
+                };
+                row()
+                    .key(key)
+                    .role("radio")
+                    .label(label)
+                    .disabled(in_flight)
+                    .w_full()
+                    .min_w(0.0)
+                    .px(10.0)
+                    .py(8.0)
+                    .gap(8.0)
+                    .items_center()
+                    .radius(6.0)
+                    .fill(bg_col)
+                    .border(1.0, border_col)
+                    .hover_fill(if active { bg_col } else { tokens.hover_bg })
+                    .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                        if !app.app_state.shell_ui.vault_backup.in_flight {
+                            on_select_import_mode(app, mode, tx);
+                        }
+                    })
+                    .child(
+                        el().size(12.0, 12.0)
+                            .radius(6.0)
+                            .border(
+                                1.5,
+                                if active {
+                                    if mode == BackupImportMode::Replace {
+                                        tokens.err_fg
+                                    } else {
+                                        tokens.btn_primary_bg
+                                    }
+                                } else {
+                                    tokens.fg_muted
+                                },
+                            )
+                            .items_center()
+                            .justify_center()
+                            .child(if active {
+                                el().size(6.0, 6.0).radius(3.0).fill(
+                                    if mode == BackupImportMode::Replace {
+                                        tokens.err_fg
+                                    } else {
+                                        tokens.btn_primary_bg
+                                    },
+                                )
+                            } else {
+                                el().size(0.0, 0.0)
+                            }),
+                    )
+                    .child(
+                        col()
+                            .w(0.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text(label)
+                                    .font(TextStyle::new(11.5, if active { 600.0 } else { 500.0 }))
+                                    .color(if active && mode == BackupImportMode::Replace {
+                                        tokens.err_fg
+                                    } else {
+                                        tokens.terminal_fg
+                                    }),
+                            )
+                            .child(
+                                text(desc)
+                                    .font(TextStyle::new(10.5, 400.0).lh(15.0))
+                                    .color(tokens.fg_muted)
+                                    .w_full()
+                                    .wrap(),
+                            ),
+                    )
+            };
+
+        form_body = form_body.child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .child(
+                    text("恢复策略")
+                        .font(TextStyle::new(11.5, 500.0))
+                        .color(tokens.terminal_fg),
+                )
+                .child(mode_btn(
+                    BackupImportMode::Merge,
+                    VAULT_BACKUP_MODE_MERGE_BTN_KEY,
+                    "合并新记录",
+                    "保留当前凭据库中的现有记录，仅追加并合并备份中的新增主机、分组、隧道与命令片段。",
+                ))
+                .child(mode_btn(
+                    BackupImportMode::Replace,
+                    VAULT_BACKUP_MODE_REPLACE_BTN_KEY,
+                    "完全替换当前凭据库",
+                    "清空当前凭据库并完全替换为备份文件内容。",
+                )),
+        );
+
+        if is_replace {
+            form_body = form_body.child(
+                row()
+                    .key(VAULT_BACKUP_REPLACE_WARNING_KEY)
+                    .w_full()
+                    .min_w(0.0)
+                    .px(10.0)
+                    .py(8.0)
+                    .gap(8.0)
+                    .items_center()
+                    .radius(6.0)
+                    .fill(tokens.err_bg)
+                    .border(1.0, Color::srgb(0xEF4444).alpha(0.45))
+                    .child(icon(&icons::SHIELD, 14.0).color(tokens.err_fg))
+                    .child(
+                        col().w(0.0).grow(1.0).min_w(0.0).child(
+                            text("警告：完全替换将覆盖当前凭据库中的全部主机、凭据、分组、隧道与命令片段，此操作不可撤销。建议先导出当前备份。")
+                                .font(TextStyle::new(11.0, 500.0).lh(16.0))
+                                .color(tokens.err_fg)
+                                .w_full()
+                                .wrap(),
+                        ),
+                    ),
+            );
+        }
+    }
+
+    if let Some(err) = backup.error.as_deref() {
+        form_body = form_body.child(
+            el().key(VAULT_BACKUP_ERROR_KEY)
+                .w_full()
+                .min_w(0.0)
+                .px(10.0)
+                .py(7.0)
+                .radius(6.0)
+                .fill(tokens.err_bg)
+                .child(
+                    text(err)
+                        .font(TextStyle::new(11.0, 500.0).lh(15.0))
+                        .color(tokens.err_fg)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    }
+
+    let submit_label = if is_export {
+        "导出备份"
+    } else if is_replace {
+        "确认替换并恢复"
+    } else {
+        "开始恢复"
+    };
+    let loading_label = if is_export {
+        "正在加密导出..."
+    } else {
+        "正在解密恢复..."
+    };
+
+    let (submit_bg, submit_fg, submit_border) = if is_replace {
+        (
+            Color::srgb(0xEF4444).alpha(0.18),
+            tokens.err_fg,
+            Some(Color::srgb(0xEF4444).alpha(0.45)),
+        )
+    } else {
+        (tokens.btn_primary_bg, tokens.btn_primary_fg, None)
+    };
+
+    let mut submit_btn = el()
+        .key(VAULT_BACKUP_SUBMIT_BTN_KEY)
+        .role("button")
+        .label(submit_label)
+        .disabled(in_flight)
+        .h(30.0)
+        .px(14.0)
+        .radius(6.0)
+        .items_center()
+        .justify_center()
+        .fill(submit_bg)
+        .opacity(if in_flight { 0.78 } else { 1.0 });
+    if let Some(border_col) = submit_border {
+        submit_btn = submit_btn.border(1.0, border_col);
+    }
+    if in_flight {
+        submit_btn = submit_btn.child(
+            row()
+                .gap(7.0)
+                .items_center()
+                .justify_center()
+                .child(
+                    el().key(VAULT_BACKUP_SPINNER_KEY).child(
+                        Spinner::new()
+                            .size(12.0)
+                            .color(submit_fg)
+                            .build(&tokens.kit),
+                    ),
+                )
+                .child(
+                    text(loading_label)
+                        .font(TextStyle::new(11.5, 600.0))
+                        .color(submit_fg)
+                        .single_line(),
+                ),
+        );
+    } else {
+        submit_btn = submit_btn
+            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                on_submit(app, tx);
+            })
+            .child(
+                text(submit_label)
+                    .font(TextStyle::new(11.5, 600.0))
+                    .color(submit_fg)
+                    .single_line(),
+            );
+    }
+
+    let body_scroll = col()
+        .key("vard-vault-backup-body-scroll")
+        .w_full()
+        .shrink()
+        .min_h(0.0)
+        .min_w(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(form_body);
+
+    let card = col()
+        .key(modal_key)
+        .w_full()
+        .max_w(460.0)
+        .shrink()
+        .min_h(0.0)
+        .radius(12.0)
+        .fill(tokens.elevated_bg)
+        .border(1.0, tokens.border_strong)
+        .clip_soft(12.0)
+        .child(
+            row()
+                .w_full()
+                .px(20.0)
+                .py(13.0)
+                .gap(8.0)
+                .items_center()
+                .child(icon(&icons::FILE_ARCHIVE, 14.0).color(tokens.fg_secondary))
+                .child(
+                    text(title)
+                        .font(TextStyle::new(13.5, 600.0))
+                        .color(tokens.terminal_fg),
+                )
+                .child(spacer())
+                .child(
+                    el().role("button")
+                        .label("关闭备份窗口")
+                        .disabled(in_flight)
+                        .size(24.0, 24.0)
+                        .radius(4.0)
+                        .items_center()
+                        .justify_center()
+                        .hover_fill(tokens.hover_bg)
+                        .opacity(if in_flight { 0.45 } else { 1.0 })
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            if !app.app_state.shell_ui.vault_backup.in_flight {
+                                on_cancel(app, tx);
+                            }
+                        })
+                        .child(icon(&icons::CLOSE, 12.0).color(tokens.fg_muted)),
+                ),
+        )
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(body_scroll)
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(
+            row()
+                .w_full()
+                .px(20.0)
+                .py(11.0)
+                .gap(8.0)
+                .items_center()
+                .fill(tokens.chrome_bg)
+                .child(spacer())
+                .child(
+                    el().key(VAULT_BACKUP_CANCEL_BTN_KEY)
+                        .role("button")
+                        .label("取消")
+                        .disabled(in_flight)
+                        .h(30.0)
+                        .px(12.0)
+                        .radius(6.0)
+                        .items_center()
+                        .justify_center()
+                        .fill(tokens.hover_bg)
+                        .border(1.0, tokens.border_hairline)
+                        .opacity(if in_flight { 0.55 } else { 1.0 })
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            if !app.app_state.shell_ui.vault_backup.in_flight {
+                                on_cancel(app, tx);
+                            }
+                        })
+                        .child(
+                            text("取消")
+                                .font(TextStyle::new(11.5, 500.0))
+                                .color(tokens.fg_secondary)
+                                .single_line(),
+                        ),
+                )
+                .child(submit_btn),
+        );
+
+    push_centered_modal_opts(
+        "vard-vault-backup",
+        card,
+        tokens,
+        false,
+        on_cancel,
+        overlays,
+    );
 }
 
 fn plugin_row(name: &str, desc: &str, tokens: &EnvironmentTokens) -> El {

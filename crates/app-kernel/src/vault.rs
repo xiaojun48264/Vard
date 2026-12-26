@@ -141,6 +141,16 @@ pub struct VaultStatusProjection {
     pub last_error: Option<String>,
 }
 
+/// Strategy applied when restoring records from an encrypted **Vault** backup.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BackupImportMode {
+    /// Keep existing local records and append/merge non-duplicate records from the backup.
+    #[default]
+    Merge,
+    /// Replace all current **Vault** records and settings with the backup's contents.
+    Replace,
+}
+
 /// Background persistence targets debounced during Phase 4 (`Persist`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PersistTarget {

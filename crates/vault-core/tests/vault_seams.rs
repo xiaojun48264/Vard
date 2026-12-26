@@ -587,7 +587,13 @@ fn vault_settings_sync_right_drawer_defaults_false_deserializes_legacy_and_round
     let store = Arc::new(InMemorySecretStore::new());
 
     let mut session = VaultSession::init_default(&vault_path, store.clone(), 0.0).expect("init");
-    assert!(!session.data().unwrap().settings.sync_right_drawer_across_tabs);
+    assert!(
+        !session
+            .data()
+            .unwrap()
+            .settings
+            .sync_right_drawer_across_tabs
+    );
     session
         .data_mut()
         .unwrap()
@@ -672,8 +678,292 @@ fn keyring_vault_defaults_auto_lock_off_and_honors_explicit_auto_lock_and_keyrin
     )
     .expect("init argon2id");
     assert_eq!(
-        argon2_session.data().unwrap().settings.auto_lock_timeout_secs,
+        argon2_session
+            .data()
+            .unwrap()
+            .settings
+            .auto_lock_timeout_secs,
         Some(900),
         "new Argon2id Vault must default auto_lock_timeout_secs to 900s (15 min)"
     );
+}
+
+#[test]
+fn vault_data_merge_from_remaps_colliding_ids_deduplicates_and_preserves_local_settings() {
+    use vault_core::{VaultData, VaultSettings};
+
+    let mut local = VaultData {
+        schema_version: 1,
+        groups: vec![
+            HostGroup {
+                id: GroupId(1),
+                name: "Production".to_owned(),
+                parent_id: None,
+            },
+            HostGroup {
+                id: GroupId(2),
+                name: "Local Only".to_owned(),
+                parent_id: None,
+            },
+        ],
+        hosts: vec![{
+            let mut h = sample_host();
+            h.id = HostId(1);
+            h.alias = "prod-web-01".to_owned();
+            h.hostname = "10.0.0.1".to_owned();
+            h.group_id = Some(GroupId(1));
+            h
+        }],
+        snippets: vec![SnippetRecord {
+            id: SnippetId(1),
+            name: "Check Disk".to_owned(),
+            body: "df -h".to_owned(),
+            tags: vec!["ops".to_owned()],
+            group_id: Some(GroupId(1)),
+        }],
+        tunnels: vec![TunnelRecord {
+            id: TunnelId(1),
+            host_id: HostId(1),
+            name: "Local PG".to_owned(),
+            kind: TunnelKind::Local {
+                bind_addr: "127.0.0.1".to_owned(),
+                bind_port: 15432,
+                target_host: "127.0.0.1".to_owned(),
+                target_port: 5432,
+            },
+            auto_start: false,
+        }],
+        settings: VaultSettings {
+            auto_lock_timeout_secs: Some(300),
+            managed_ssh_config_export_enabled: true,
+            sync_right_drawer_across_tabs: true,
+        },
+    };
+
+    // Incoming backup has:
+    // - Group 10 ("Production", root) -> matches existing GroupId(1) by (name, parent_id)
+    // - Group 2 ("Edge", parent Some(GroupId(10))) -> collides on GroupId(2) with "Local Only",
+    //   must remap to a fresh GroupId and update parent_id -> Some(GroupId(1))!
+    // - Host 1 ("prod-web-01") -> duplicate alias, must preserve local host (10.0.0.1), NOT overwrite
+    // - Host 1 ("staging-api-01") with colliding HostId(1) -> must remap to fresh HostId < 1<<62
+    // - Host (1<<62 | 7) ("out-of-range-host") -> must remap into safe < 1<<62 Vault HostId space
+    // - Snippet 1 ("Check Disk", "df -h") -> exact duplicate, skipped
+    // - Snippet 1 ("Tail Logs", "tail -f /var/log/app.log", group Some(2)) -> colliding SnippetId(1),
+    //   must remap SnippetId and remap group_id to new "Edge" GroupId!
+    // - Tunnel 1 on HostId(1) ("Local PG") -> exact duplicate, skipped
+    // - Tunnel 1 on incoming "staging-api-01" (HostId(2) -> remapped) -> colliding TunnelId(1),
+    //   must remap TunnelId and remap host_id to the remapped staging host!
+    // - Tunnel 2 on incoming duplicate host "prod-web-01" (incoming HostId(99)) -> must attach to
+    //   existing local HostId(1)!
+    let mut incoming_dup_host = sample_host();
+    incoming_dup_host.id = HostId(99);
+    incoming_dup_host.alias = "prod-web-01".to_owned();
+    incoming_dup_host.hostname = "10.99.99.99".to_owned();
+    incoming_dup_host.group_id = Some(GroupId(10));
+
+    let mut incoming_new_host = sample_host();
+    incoming_new_host.id = HostId(1);
+    incoming_new_host.alias = "staging-api-01".to_owned();
+    incoming_new_host.hostname = "10.20.0.10".to_owned();
+    incoming_new_host.group_id = Some(GroupId(2));
+
+    let mut incoming_high_id_host = sample_host();
+    incoming_high_id_host.id = HostId((1u64 << 62) | 7);
+    incoming_high_id_host.alias = "edge-gw-01".to_owned();
+    incoming_high_id_host.hostname = "10.30.0.1".to_owned();
+    incoming_high_id_host.group_id = Some(GroupId(10));
+
+    let incoming = VaultData {
+        schema_version: 1,
+        groups: vec![
+            // Deliberately put child BEFORE parent to prove topological resolution!
+            HostGroup {
+                id: GroupId(2),
+                name: "Edge".to_owned(),
+                parent_id: Some(GroupId(10)),
+            },
+            HostGroup {
+                id: GroupId(10),
+                name: "Production".to_owned(),
+                parent_id: None,
+            },
+        ],
+        hosts: vec![incoming_dup_host, incoming_new_host, incoming_high_id_host],
+        snippets: vec![
+            SnippetRecord {
+                id: SnippetId(1),
+                name: "Check Disk".to_owned(),
+                body: "df -h".to_owned(),
+                tags: vec![],
+                group_id: Some(GroupId(10)),
+            },
+            SnippetRecord {
+                id: SnippetId(1),
+                name: "Tail Logs".to_owned(),
+                body: "tail -f /var/log/app.log".to_owned(),
+                tags: vec!["logs".to_owned()],
+                group_id: Some(GroupId(2)),
+            },
+        ],
+        tunnels: vec![
+            TunnelRecord {
+                id: TunnelId(1),
+                host_id: HostId(99),
+                name: "Local PG".to_owned(),
+                kind: TunnelKind::Local {
+                    bind_addr: "127.0.0.1".to_owned(),
+                    bind_port: 15432,
+                    target_host: "127.0.0.1".to_owned(),
+                    target_port: 5432,
+                },
+                auto_start: false,
+            },
+            TunnelRecord {
+                id: TunnelId(1),
+                host_id: HostId(1),
+                name: "Staging Redis".to_owned(),
+                kind: TunnelKind::Local {
+                    bind_addr: "127.0.0.1".to_owned(),
+                    bind_port: 16379,
+                    target_host: "127.0.0.1".to_owned(),
+                    target_port: 6379,
+                },
+                auto_start: true,
+            },
+            TunnelRecord {
+                id: TunnelId(2),
+                host_id: HostId(99),
+                name: "Prod Metrics".to_owned(),
+                kind: TunnelKind::Dynamic {
+                    bind_addr: "127.0.0.1".to_owned(),
+                    bind_port: 1080,
+                },
+                auto_start: false,
+            },
+        ],
+        settings: VaultSettings {
+            auto_lock_timeout_secs: Some(3600),
+            managed_ssh_config_export_enabled: false,
+            sync_right_drawer_across_tabs: false,
+        },
+    };
+
+    local.merge_from(incoming);
+
+    // 1. Local settings are preserved in merge mode.
+    assert_eq!(local.settings.auto_lock_timeout_secs, Some(300));
+    assert!(local.settings.managed_ssh_config_export_enabled);
+    assert!(local.settings.sync_right_drawer_across_tabs);
+
+    // 2. Groups: Production deduplicated, Local Only preserved, Edge added with remapped ID & parent.
+    assert_eq!(local.groups.len(), 3);
+    let edge_group = local
+        .groups
+        .iter()
+        .find(|g| g.name == "Edge")
+        .expect("Edge group must be merged");
+    assert_ne!(edge_group.id, GroupId(1));
+    assert_ne!(edge_group.id, GroupId(2));
+    assert_eq!(edge_group.parent_id, Some(GroupId(1)));
+
+    // 3. Hosts: existing alias preserved, colliding/out-of-range HostIds remapped into < 1<<62.
+    assert_eq!(local.hosts.len(), 3);
+    let prod = local
+        .hosts
+        .iter()
+        .find(|h| h.alias == "prod-web-01")
+        .expect("prod-web-01 preserved");
+    assert_eq!(prod.id, HostId(1));
+    assert_eq!(
+        prod.hostname, "10.0.0.1",
+        "merge must not overwrite existing host"
+    );
+
+    let staging = local
+        .hosts
+        .iter()
+        .find(|h| h.alias == "staging-api-01")
+        .expect("staging-api-01 merged");
+    assert_ne!(staging.id, HostId(1));
+    assert!(staging.id.0 < (1u64 << 62));
+    assert_eq!(staging.group_id, Some(edge_group.id));
+
+    let edge_gw = local
+        .hosts
+        .iter()
+        .find(|h| h.alias == "edge-gw-01")
+        .expect("edge-gw-01 merged");
+    assert!(
+        edge_gw.id.0 < (1u64 << 62),
+        "remapped Vault HostId must stay strictly below 1 << 62"
+    );
+    assert_ne!(edge_gw.id, staging.id);
+    assert_ne!(edge_gw.id, prod.id);
+    assert_eq!(edge_gw.group_id, Some(GroupId(1)));
+
+    // 4. Snippets: exact duplicate skipped, new snippet has unique ID and remapped group_id.
+    assert_eq!(local.snippets.len(), 2);
+    let tail_logs = local
+        .snippets
+        .iter()
+        .find(|s| s.name == "Tail Logs")
+        .expect("Tail Logs snippet merged");
+    assert_ne!(tail_logs.id, SnippetId(1));
+    assert_eq!(tail_logs.group_id, Some(edge_group.id));
+
+    // 5. Tunnels: duplicate skipped, new tunnels have unique IDs and remapped host_ids.
+    assert_eq!(local.tunnels.len(), 3);
+    let staging_redis = local
+        .tunnels
+        .iter()
+        .find(|t| t.name == "Staging Redis")
+        .expect("Staging Redis tunnel merged");
+    assert_ne!(staging_redis.id, TunnelId(1));
+    assert_eq!(staging_redis.host_id, staging.id);
+
+    let prod_metrics = local
+        .tunnels
+        .iter()
+        .find(|t| t.name == "Prod Metrics")
+        .expect("Prod Metrics tunnel merged onto existing prod host");
+    assert_eq!(prod_metrics.host_id, HostId(1));
+    assert_ne!(prod_metrics.id, staging_redis.id);
+    assert_ne!(prod_metrics.id, TunnelId(1));
+}
+
+#[test]
+fn encrypted_backup_errors_are_localized_without_internal_jargon() {
+    let dir = TempDir::new().expect("tempdir");
+    let vault_path = dir.path().join("keyring-vault.vard");
+    let store = Arc::new(InMemorySecretStore::new());
+    let mut session =
+        VaultSession::init_default(&vault_path, store, 0.0).expect("init keyring vault");
+    session.save().expect("save");
+
+    // 1. Malformed JSON backup returns localized Chinese error without raw English/jargon.
+    let malformed_err = VaultSession::import_encrypted_backup(b"not-valid-json{", "secret-pw")
+        .expect_err("malformed backup must fail");
+    let malformed_msg = malformed_err.to_string();
+    assert!(
+        malformed_msg.contains("备份文件格式无效") || malformed_msg.contains("数据格式错误"),
+        "malformed backup error must be localized Simplified Chinese, got: {malformed_msg}"
+    );
+    for forbidden in ["Argon2id", "ADR-000", "VaultRuntime", "invalid backup JSON"] {
+        assert!(
+            !malformed_msg.contains(forbidden),
+            "backup error must not contain `{forbidden}`: {malformed_msg}"
+        );
+    }
+
+    // 2. Keyring-envelope vault file passed as backup must fail with Chinese error and no `Argon2id`.
+    let keyring_bytes = std::fs::read(&vault_path).expect("read keyring vault");
+    let non_backup_err = VaultSession::import_encrypted_backup(&keyring_bytes, "secret-pw")
+        .expect_err("keyring vault file must be rejected as portable backup");
+    let non_backup_msg = non_backup_err.to_string();
+    for forbidden in ["Argon2id", "ADR-000", "VaultRuntime", "envelope"] {
+        assert!(
+            !non_backup_msg.contains(forbidden),
+            "backup envelope error must not contain `{forbidden}`: {non_backup_msg}"
+        );
+    }
 }

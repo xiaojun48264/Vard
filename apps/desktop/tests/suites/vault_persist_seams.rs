@@ -1138,6 +1138,7 @@ fn opt_in_managed_export_and_encrypted_backup_commands_execute_off_thread_withou
     state.push_input(TickInput::Command(AppCommand::ImportEncryptedBackup {
         path: backup_path.to_string_lossy().into_owned(),
         password: RedactedString::new("backup-pw-42"),
+        mode: app_kernel::BackupImportMode::Replace,
     }));
     run_tick(
         &mut state,
