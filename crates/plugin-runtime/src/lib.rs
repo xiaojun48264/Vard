@@ -17,9 +17,13 @@ mod auto_expect;
 mod danger_guard;
 pub mod hot_reload;
 mod log_highlighter;
+pub mod manifest;
 pub mod vm;
 
-pub use app_kernel::{DangerSeverity, PluginKind};
+pub use app_kernel::{
+    DangerSeverity, DiscoveredPluginSummary, PluginCapability, PluginKind, PluginManifest,
+    PluginManifestValidationError, PluginTrustRecord, PluginTrustState, validate_plugin_manifest,
+};
 pub use auto_expect::{
     AutoExpectContext, AutoExpectDecision, AutoExpectRateLimitConfig, AutoExpectStage,
     DEFAULT_AUTO_EXPECT_JS, built_in_auto_expect_rules,
@@ -28,10 +32,17 @@ pub use danger_guard::{
     DEFAULT_DANGER_GUARD_JS, DangerCheckContext, DangerGuardVerdict, built_in_danger_guard_rules,
     validate_custom_danger_pattern,
 };
-pub use hot_reload::{PluginHotReloader, ReloadedPluginSource};
+pub use hot_reload::{PluginHotReloader, ReloadScanBatch, ReloadedPluginSource};
 pub use log_highlighter::{
     DEFAULT_LOG_HIGHLIGHTER_JS, HighlightCacheStats, PaneHighlightCache,
     built_in_log_highlighter_rules, validate_custom_log_keyword,
+};
+pub use manifest::{
+    DiscoveredPlugin, MAX_PLUGIN_ENTRY_BYTES, MAX_PLUGIN_MANIFEST_BYTES,
+    PLUGIN_DIGEST_DOMAIN_SEPARATOR, USER_PLUGINS_DIR_ENV, approve_plugin_trust,
+    compute_plugin_sha256, default_user_plugins_dir, evaluate_trust_state,
+    resolve_user_plugins_dir_with, revoke_plugin_trust, scan_all_plugin_roots, scan_plugin_dir,
+    scan_plugins_root, set_trusted_plugin_enabled,
 };
 pub use vm::{SyncPluginVm, VmLimits};
 
@@ -77,7 +88,10 @@ pub struct PluginRuntimeConfig {
     pub max_heap_bytes: usize,
     /// Optional root directory containing `<plugin>/index.js` (falls back to bundled defaults).
     pub plugins_dir: Option<PathBuf>,
-    /// Enable background `--plugin-hot` reload watching `plugins_dir`.
+    /// Optional user plugins root directory (`~/.vard/plugins` or `VARD_USER_PLUGINS_DIR`) scanned
+    /// strictly off the UI thread for `<id>/plugin.json` external plugins (`ADR-0006`).
+    pub user_plugins_dir: Option<PathBuf>,
+    /// Enable background `--plugin-hot` reload polling.
     pub hot_reload: bool,
     /// Background polling interval for `--plugin-hot` file change detection.
     pub hot_reload_poll_interval: Duration,
@@ -93,6 +107,7 @@ impl Default for PluginRuntimeConfig {
             slice_ms: vm.slice_ms,
             max_heap_bytes: vm.max_heap_bytes,
             plugins_dir: None,
+            user_plugins_dir: None,
             hot_reload: false,
             hot_reload_poll_interval: Duration::from_millis(120),
             auto_expect_rate_limit: AutoExpectRateLimitConfig::default(),
@@ -123,8 +138,10 @@ pub struct PluginRuntime {
     compiled_custom_danger_rules: Vec<CompiledDangerRule>,
     compiled_custom_log_rules: Vec<CompiledLogHighlightRule>,
     plugins_dir: Option<PathBuf>,
+    user_plugins_dir: Option<PathBuf>,
     hot_reload_active: bool,
     hot_reloader: Option<PluginHotReloader>,
+    discovered_plugins: Vec<DiscoveredPlugin>,
     reload_generation: u64,
     log_highlighter_generation: u64,
     auto_expect_generation: u64,
@@ -198,17 +215,21 @@ impl PluginRuntime {
         }
 
         let plugins_dir = config.plugins_dir.clone();
+        let user_plugins_dir = config.user_plugins_dir.clone();
         let hot_reload_active = config.hot_reload && plugins_dir.is_some();
-        let hot_reloader = plugins_dir.clone().map(|dir| {
-            PluginHotReloader::spawn_with_mode(
-                dir,
+        let hot_reloader = if plugins_dir.is_some() || user_plugins_dir.is_some() {
+            Some(PluginHotReloader::spawn_with_discovery(
+                plugins_dir.clone(),
+                user_plugins_dir.clone(),
                 PluginKind::ALL.to_vec(),
                 config.hot_reload_poll_interval,
                 initial_map,
                 wake,
                 config.hot_reload,
-            )
-        });
+            ))
+        } else {
+            None
+        };
 
         Ok(Self {
             limits,
@@ -220,8 +241,10 @@ impl PluginRuntime {
             compiled_custom_danger_rules: Vec::new(),
             compiled_custom_log_rules: Vec::new(),
             plugins_dir,
+            user_plugins_dir,
             hot_reload_active,
             hot_reloader,
+            discovered_plugins: Vec::new(),
             reload_generation: 0,
             log_highlighter_generation: 0,
             auto_expect_generation: 0,
@@ -250,8 +273,30 @@ impl PluginRuntime {
         self.plugins_dir.as_deref()
     }
 
-    /// Triggers a non-blocking background reload from `plugins_dir` over a bounded channel.
-    /// Returns `false` when using bundled defaults (no local plugin directory configured).
+    /// Configured user plugin directory (`~/.vard/plugins` or `VARD_USER_PLUGINS_DIR`), if any.
+    pub fn user_plugins_dir(&self) -> Option<&Path> {
+        self.user_plugins_dir.as_deref()
+    }
+
+    /// Raw background-discovered plugin candidates currently known to the runtime.
+    pub fn discovered_plugins(&self) -> &[DiscoveredPlugin] {
+        &self.discovered_plugins
+    }
+
+    /// Returns only valid external plugins that are explicitly trusted (SHA-256 + capabilities
+    /// match persisted [`PluginSettings`]) and currently enabled.
+    ///
+    /// Untrusted (`PendingTrust`), modified (`ModifiedNeedsReapproval`), or invalid plugins are
+    /// strictly excluded and are never compiled or evaluated in `SyncPluginVm`.
+    pub fn trusted_external_plugins(&self) -> Vec<&DiscoveredPlugin> {
+        self.discovered_plugins
+            .iter()
+            .filter(|plugin| plugin.is_trusted_external_and_enabled(&self.settings))
+            .collect()
+    }
+
+    /// Triggers a non-blocking background reload/rescan over a bounded channel.
+    /// Returns `false` when no local or user plugin directory is configured.
     pub fn trigger_manual_reload(&self) -> bool {
         self.hot_reloader
             .as_ref()
@@ -260,20 +305,28 @@ impl PluginRuntime {
 
     /// Read-only status projection for Settings → 插件与安全 UI.
     pub fn status_projection(&self) -> PluginRuntimeStatusProjection {
+        let discovered_plugins = self
+            .discovered_plugins
+            .iter()
+            .map(|plugin| plugin.to_summary(&self.settings))
+            .collect();
         PluginRuntimeStatusProjection {
             plugins_dir: self.plugins_dir.clone(),
+            user_plugins_dir: self.user_plugins_dir.clone(),
             hot_reload_active: self.hot_reload_active,
             reload_generation: self.reload_generation,
             last_reload_epoch_secs: self.last_reload_epoch_secs,
             last_reload_error: self.last_reload_error.clone(),
+            discovered_plugins,
         }
     }
 
-    /// Phase 1 (`Ingest`): non-blockingly drains reloaded JS sources produced by the background
-    /// `PluginHotReloader` thread and swaps VMs atomically.
+    /// Phase 1 (`Ingest`): non-blockingly drains reloaded built-in JS sources and discovered
+    /// external plugin metadata produced by the background `PluginHotReloader` thread.
     ///
-    /// Performs ZERO disk I/O on the calling (Rune UI) thread. Returns `true` if at least one
-    /// plugin reload event was processed (whether applied or recorded as a fail-safe error).
+    /// Performs ZERO disk I/O on the calling (Rune UI) thread, and NEVER compiles or executes
+    /// untrusted/modified external plugin scripts (`ADR-0006`). Returns `true` if at least one
+    /// background scan batch was processed.
     pub fn ingest_hot_reloads(&mut self) -> bool {
         let Some(reloader) = &self.hot_reloader else {
             return false;
@@ -284,6 +337,7 @@ impl PluginRuntime {
         }
         for batch in batches {
             let mut any_succeeded = false;
+            let had_sources = !batch.sources.is_empty();
             let mut batch_error = batch.error;
             for ev in batch.sources {
                 let res = match ev.kind {
@@ -311,11 +365,16 @@ impl PluginRuntime {
                     Err(err) => batch_error = Some(err.to_string()),
                 }
             }
+            if let Some(discovered) = batch.discovered_plugins {
+                self.discovered_plugins = discovered;
+            }
             if any_succeeded {
                 self.reload_generation = self.reload_generation.saturating_add(1);
                 self.last_reload_epoch_secs = Some(current_unix_epoch_secs());
             }
-            self.last_reload_error = batch_error;
+            if batch.manual || had_sources || batch_error.is_some() {
+                self.last_reload_error = batch_error;
+            }
         }
         true
     }

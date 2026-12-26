@@ -2,7 +2,7 @@
 
 > **文档定位**：本架构文档面向自动化工程实现（如 Antigravity）。文中定义的目录结构、依赖红线、线程模型、接口契约与分阶段验收标准均为**强制约束**，实现过程中应严格遵循，禁止破坏分层边界。
 >
-> **配套文档**：领域术语定义见根目录 [GLOSSARY.md](../GLOSSARY.md)；关键架构权衡见 [docs/adr/](./adr/)（`0001`–`0005`）；UI 与品牌视觉规范见 [docs/ui-design-spec.md](./ui-design-spec.md)；评审期判断规范见 [CODING_STANDARDS.md](../CODING_STANDARDS.md)。
+> **配套文档**：领域术语定义见根目录 [GLOSSARY.md](../GLOSSARY.md)；关键架构权衡见 [docs/adr/](./adr/)（`0001`–`0006`）；UI 与品牌视觉规范见 [docs/ui-design-spec.md](./ui-design-spec.md)；评审期判断规范见 [CODING_STANDARDS.md](../CODING_STANDARDS.md)。
 
 ---
 
