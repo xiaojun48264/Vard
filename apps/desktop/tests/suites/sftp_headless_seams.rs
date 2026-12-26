@@ -12,9 +12,9 @@ use app_kernel::{
     SftpTransferId, SftpTransferItem, SftpTransferStatus,
 };
 use feature_sftp_browser::{
-    SFTP_FILE_TABLE_KEY, SFTP_FOLLOW_CWD_BTN_KEY, SFTP_MKDIR_BTN_KEY,
-    SFTP_NAME_PROMPT_CANCEL_BTN_KEY, SFTP_NAME_PROMPT_KEY, SFTP_PANEL_KEY, SFTP_RENAME_BTN_KEY,
-    SFTP_SHOW_HIDDEN_BTN_KEY, SFTP_TRANSFER_QUEUE_KEY,
+    SFTP_DELETE_BTN_KEY, SFTP_DOWNLOAD_BTN_KEY, SFTP_FILE_TABLE_KEY, SFTP_FOLLOW_CWD_BTN_KEY,
+    SFTP_MKDIR_BTN_KEY, SFTP_NAME_PROMPT_CANCEL_BTN_KEY, SFTP_NAME_PROMPT_KEY, SFTP_PANEL_KEY,
+    SFTP_RENAME_BTN_KEY, SFTP_SHOW_HIDDEN_BTN_KEY, SFTP_TRANSFER_QUEUE_KEY,
 };
 use feature_terminal_surface::pane_viewport_key;
 use rune::{Env, Runtime};
@@ -131,6 +131,10 @@ fn headless_virtualized_sftp_browser_renders_large_directory_and_transfers_withi
             total_bytes: Some(512 * 1024),
             resumed_from_offset: 64 * 1024,
             status: SftpTransferStatus::Running,
+            is_recursive: false,
+            files_completed: 0,
+            total_files: None,
+            current_file: None,
         });
 
     // Click SFTP toggle button -> opens inspector containing virtualized table & transfer queue.
@@ -251,7 +255,10 @@ impl MiniFsSftp {
     fn attrs(meta: &fs::Metadata) -> FileAttributes {
         let mut a = FileAttributes::empty();
         a.size = Some(meta.len());
-        if meta.is_dir() {
+        if meta.file_type().is_symlink() {
+            a.set_symlink(true);
+            a.permissions = Some(a.permissions.unwrap_or(0) | 0o777);
+        } else if meta.is_dir() {
             a.set_dir(true);
             a.permissions = Some(a.permissions.unwrap_or(0) | 0o755);
         } else {
@@ -299,12 +306,21 @@ impl russh_sftp::server::Handler for MiniFsSftp {
         })
     }
 
+    async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
+        let (p, _) = self.resolve(&path);
+        let meta = fs::symlink_metadata(&p).map_err(|_| StatusCode::NoSuchFile)?;
+        Ok(Attrs {
+            id,
+            attrs: Self::attrs(&meta),
+        })
+    }
+
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
         let (p, _) = self.resolve(&path);
         let mut files = Vec::new();
         for entry in fs::read_dir(&p).map_err(|_| StatusCode::NoSuchFile)? {
             let entry = entry.map_err(|_| StatusCode::Failure)?;
-            let meta = entry.metadata().map_err(|_| StatusCode::Failure)?;
+            let meta = fs::symlink_metadata(entry.path()).map_err(|_| StatusCode::Failure)?;
             files.push(File::new(
                 entry.file_name().to_string_lossy().into_owned(),
                 Self::attrs(&meta),
@@ -316,6 +332,48 @@ impl russh_sftp::server::Handler for MiniFsSftp {
         ));
         self.open_dirs.insert(handle.clone(), Some(files));
         Ok(Handle { id, handle })
+    }
+
+    async fn mkdir(
+        &mut self,
+        id: u32,
+        path: String,
+        _attrs: FileAttributes,
+    ) -> Result<Status, Self::Error> {
+        let (p, _) = self.resolve(&path);
+        fs::create_dir(&p).map_err(|_| StatusCode::Failure)?;
+        Ok(Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: "Ok".to_owned(),
+            language_tag: "en-US".to_owned(),
+        })
+    }
+
+    async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, Self::Error> {
+        let (p, _) = self.resolve(&path);
+        fs::remove_dir(&p).map_err(|_| StatusCode::Failure)?;
+        Ok(Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: "Ok".to_owned(),
+            language_tag: "en-US".to_owned(),
+        })
+    }
+
+    async fn remove(&mut self, id: u32, filename: String) -> Result<Status, Self::Error> {
+        let (p, _) = self.resolve(&filename);
+        let res = match fs::symlink_metadata(&p) {
+            Ok(meta) if meta.file_type().is_symlink() && p.is_dir() => fs::remove_dir(&p),
+            _ => fs::remove_file(&p),
+        };
+        res.map_err(|_| StatusCode::Failure)?;
+        Ok(Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: "Ok".to_owned(),
+            language_tag: "en-US".to_owned(),
+        })
     }
 
     async fn readdir(&mut self, id: u32, handle: SftpHandle) -> Result<Name, Self::Error> {
@@ -716,4 +774,324 @@ fn slow_sftp_handshake_on_host_a_does_not_block_sftp_on_host_b() {
     tofu_task.abort();
     stall_task.abort();
     b_server_task.abort();
+}
+
+#[test]
+fn headless_sftp_toolbar_delete_opens_confirm_modal_and_renders_recursive_transfer_queue() {
+    let win_w = 1140.0;
+    let win_h = 740.0;
+    let mut rt = Runtime::new(
+        DesktopApp::new_loopback(),
+        view,
+        (win_w, win_h),
+        Env::new(true, 1.0),
+    );
+    rt.on_key = Some(on_key);
+    let mut t = 0.0;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+
+    rt.state.app_state.sftp.set_entries_for_test(vec![
+        SftpEntry {
+            name: "releases".to_owned(),
+            path: "/workspace/releases".to_owned(),
+            kind: SftpEntryKind::Directory,
+            size: 4096,
+            modified_epoch_secs: Some(1_700_000_000),
+            permissions: Some(0o755),
+        },
+        SftpEntry {
+            name: "app.conf".to_owned(),
+            path: "/workspace/app.conf".to_owned(),
+            kind: SftpEntryKind::File,
+            size: 512,
+            modified_epoch_secs: Some(1_700_000_000),
+            permissions: Some(0o644),
+        },
+    ]);
+    rt.state
+        .app_state
+        .sftp
+        .upsert_transfer_for_test(SftpTransferItem {
+            id: SftpTransferId(2),
+            host_id: HostId(1),
+            direction: SftpTransferDirection::Upload,
+            local_path: PathBuf::from("/local/releases"),
+            remote_path: "/workspace/releases".to_owned(),
+            bytes_transferred: 128 * 1024,
+            total_bytes: Some(512 * 1024),
+            resumed_from_offset: 0,
+            status: SftpTransferStatus::Running,
+            is_recursive: true,
+            files_completed: 3,
+            total_files: Some(10),
+            current_file: Some("v2/server.bin".to_owned()),
+        });
+
+    // Open SFTP drawer.
+    click_key(&mut rt, SFTP_TOGGLE_BUTTON_KEY, &mut t);
+    rt.settle_all();
+    t += 1.0 / 60.0;
+    rt.frame(t);
+
+    // Verify recursive transfer item & cancel button render within bounds.
+    assert_within_window(&rt, "vard-sftp-transfer-item-2", win_w, win_h);
+    assert_within_window(&rt, "vard-sftp-cancel-2", win_w, win_h);
+    assert_within_window(&rt, SFTP_DOWNLOAD_BTN_KEY, win_w, win_h);
+    assert_within_window(&rt, SFTP_DELETE_BTN_KEY, win_w, win_h);
+
+    // Select the directory and click toolbar Delete -> opens secondary confirmation modal
+    // (`click_outside = false`, `Enter` never confirms).
+    rt.state
+        .app_state
+        .sftp
+        .file_table
+        .select("/workspace/releases");
+    t += 1.0 / 60.0;
+    rt.frame(t);
+
+    click_key(&mut rt, SFTP_DELETE_BTN_KEY, &mut t);
+    rt.settle_all();
+    t += 1.0 / 60.0;
+    rt.frame(t);
+
+    let confirm = rt
+        .state
+        .app_state
+        .shell_ui
+        .delete_confirm
+        .as_ref()
+        .expect("toolbar delete on directory must open secondary confirmation modal");
+    assert!(confirm.title.contains("递归删除"));
+    assert!(confirm.desc.contains("所有子目录和文件"));
+    assert_within_window(
+        &rt,
+        vard_desktop::ui_overlays::CONFIRM_DELETE_MODAL_KEY,
+        win_w,
+        win_h,
+    );
+
+    // Clicking outside the modal backdrop MUST NOT dismiss (`click_outside = false`).
+    rt.pointer_move(10.0, 10.0);
+    rt.pointer_down(10.0, 10.0);
+    rt.pointer_up(10.0, 10.0);
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    assert!(
+        rt.state.app_state.shell_ui.delete_confirm.is_some(),
+        "clicking outside delete confirmation modal must NOT dismiss it"
+    );
+
+    // Clicking Cancel button dismisses modal cleanly.
+    click_key(&mut rt, "vard-confirm-delete-cancel", &mut t);
+    assert!(rt.state.app_state.shell_ui.delete_confirm.is_none());
+
+    // Context menu on a directory includes "下载目录到本地" and "删除..." and uses
+    // default_download_dir + sanitization (never temp_dir()).
+    let custom_dl = PathBuf::from("/custom/vard-downloads");
+    rt.state
+        .app_state
+        .sftp
+        .set_default_download_dir(custom_dl.clone());
+    assert_eq!(
+        rt.state
+            .app_state
+            .sftp
+            .download_path_for_remote_path("/workspace/..\\..\\CON"),
+        custom_dl.join("_CON")
+    );
+    let [tx, ty, tw, _th] = assert_within_window(&rt, SFTP_FILE_TABLE_KEY, win_w, win_h);
+    // First data row sits just below the ~28px table header.
+    let rx = tx + tw * 0.4;
+    let ry = ty + 42.0;
+    rt.pointer_move(rx, ry);
+    rt.secondary_down(rx, ry);
+    rt.secondary_up(rx, ry);
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    let menu = rt
+        .state
+        .app_state
+        .shell_ui
+        .context_menu
+        .as_ref()
+        .expect("right-clicking directory row must open context menu");
+    let labels: Vec<&str> = menu
+        .items
+        .iter()
+        .filter_map(|it| match it {
+            vard_desktop::ui_overlays::ContextMenuEntry::Action { label, .. } => {
+                Some(label.as_str())
+            }
+            vard_desktop::ui_overlays::ContextMenuEntry::Divider => None,
+        })
+        .collect();
+    assert!(
+        labels.contains(&"下载目录到本地"),
+        "directory context menu must expose recursive download action, got {labels:?}"
+    );
+    assert!(
+        labels.contains(&"删除..."),
+        "directory context menu must expose delete action, got {labels:?}"
+    );
+}
+
+#[test]
+fn desktop_sftp_runtime_handles_recursive_folder_upload_download_and_delete_end_to_end() {
+    use app_kernel::SftpEvent;
+    use ssh_core::{AuthChallengeKind, AuthResponse, SessionPool};
+    use vard_desktop::sftp_runtime::DesktopSftpRuntime;
+
+    let remote_root = TempDir::new().expect("remote tempdir");
+    let local_root = TempDir::new().expect("local tempdir");
+
+    // Prepare local folder to drag-upload via AppCommand::SftpUploadFiles.
+    let local_src = local_root.path().join("deploy_dir");
+    fs::create_dir_all(local_src.join("nested")).expect("mkdir local nested");
+    fs::write(local_src.join("index.html"), b"<h1>hello</h1>").expect("write index");
+    fs::write(local_src.join("nested/app.js"), b"console.log(42);").expect("write app.js");
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+
+    let (addr, _auth_count, _sftp_count, server_task) =
+        start_desktop_sftp_server(&rt, remote_root.path());
+
+    let kh_dir = TempDir::new().expect("kh tempdir");
+    let mut cfg = SshConnectConfig::new(
+        HostId(610),
+        addr.ip().to_string(),
+        addr.port(),
+        "ops",
+        SshAuthMethod::Password("secret".to_owned()),
+    );
+    cfg.known_hosts_path = Some(kh_dir.path().join("kh"));
+
+    let (pool, mut feed) = SessionPool::new(|| {});
+    let tofu_task = rt.spawn(async move {
+        while let Some(ch) = feed.rx_auth_challenges.recv().await {
+            if matches!(ch.kind, AuthChallengeKind::HostKeyTofu { .. }) {
+                let _ = ch.reply.send(AuthResponse::Accept);
+            }
+        }
+    });
+
+    let waker_slot = Arc::new(parking_lot::Mutex::new(None));
+    let mut sftp_rt = DesktopSftpRuntime::new_with_pool(rt.handle().clone(), pool, waker_slot);
+    sftp_rt.register_host_config(cfg);
+
+    // 1. Drop local folder -> DesktopSftpRuntime detects directory asynchronously on Tokio and
+    // enqueues a recursive upload.
+    assert!(sftp_rt.handle_command(AppCommand::SftpUploadFiles {
+        host_id: HostId(610),
+        local_paths: vec![local_src.clone()],
+        remote_dir: "/".to_owned(),
+    }));
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut upload_completed = false;
+    while Instant::now() < deadline {
+        for ev in sftp_rt.drain_events() {
+            if let SftpEvent::TransferUpdated(item) = ev
+                && item.direction == SftpTransferDirection::Upload
+                && item.is_recursive
+                && item.status == SftpTransferStatus::Completed
+            {
+                assert_eq!(item.files_completed, 2);
+                assert_eq!(item.total_files, Some(2));
+                upload_completed = true;
+                break;
+            }
+        }
+        if upload_completed {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(upload_completed, "recursive folder upload must complete");
+    assert_eq!(
+        fs::read(remote_root.path().join("deploy_dir/nested/app.js")).expect("remote app.js"),
+        b"console.log(42);"
+    );
+
+    // 2. Download the uploaded remote directory via AppCommand::SftpDownloadDir.
+    let dl_dir = local_root.path().join("downloaded_deploy");
+    assert!(sftp_rt.handle_command(AppCommand::SftpDownloadDir {
+        host_id: HostId(610),
+        remote_path: "/deploy_dir".to_owned(),
+        local_dir: dl_dir.clone(),
+    }));
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut download_completed = false;
+    while Instant::now() < deadline {
+        for ev in sftp_rt.drain_events() {
+            if let SftpEvent::TransferUpdated(item) = ev
+                && item.direction == SftpTransferDirection::Download
+                && item.is_recursive
+                && item.status == SftpTransferStatus::Completed
+            {
+                assert_eq!(item.files_completed, 2);
+                assert_eq!(item.total_files, Some(2));
+                download_completed = true;
+                break;
+            }
+        }
+        if download_completed {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        download_completed,
+        "recursive folder download must complete"
+    );
+    assert_eq!(
+        fs::read(dl_dir.join("index.html")).expect("local index.html"),
+        b"<h1>hello</h1>"
+    );
+    assert_eq!(
+        fs::read(dl_dir.join("nested/app.js")).expect("local app.js"),
+        b"console.log(42);"
+    );
+
+    // 3. Recursively delete the non-empty remote directory via AppCommand::SftpDelete { recursive: true }.
+    assert!(sftp_rt.handle_command(AppCommand::SftpDelete {
+        host_id: HostId(610),
+        path: "/deploy_dir".to_owned(),
+        is_dir: true,
+        recursive: true,
+    }));
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut delete_completed = false;
+    while Instant::now() < deadline {
+        for ev in sftp_rt.drain_events() {
+            if let SftpEvent::MutationCompleted {
+                host_id,
+                refresh_path,
+            } = ev
+                && host_id == HostId(610)
+                && refresh_path == "/"
+            {
+                delete_completed = true;
+                break;
+            }
+        }
+        if delete_completed {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(delete_completed, "recursive directory delete must complete");
+    assert!(
+        !remote_root.path().join("deploy_dir").exists(),
+        "remote /deploy_dir must be completely deleted"
+    );
+
+    tofu_task.abort();
+    server_task.abort();
 }

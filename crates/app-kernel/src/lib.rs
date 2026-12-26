@@ -308,10 +308,16 @@ pub enum AppCommand {
         old_path: String,
         new_path: String,
     },
+    SftpRequestDelete {
+        host_id: HostId,
+        path: String,
+        is_dir: bool,
+    },
     SftpDelete {
         host_id: HostId,
         path: String,
         is_dir: bool,
+        recursive: bool,
     },
     SftpUploadFiles {
         host_id: HostId,
@@ -322,6 +328,11 @@ pub enum AppCommand {
         host_id: HostId,
         remote_path: String,
         local_path: PathBuf,
+    },
+    SftpDownloadDir {
+        host_id: HostId,
+        remote_path: String,
+        local_dir: PathBuf,
     },
     SftpResumeTransfer {
         transfer_id: SftpTransferId,

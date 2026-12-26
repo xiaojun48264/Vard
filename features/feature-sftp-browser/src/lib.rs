@@ -523,6 +523,18 @@ impl SftpBrowserState {
             .join(sanitize_local_filename(&entry.name))
     }
 
+    /// Computes a traversal-safe local download destination inside `default_download_dir` from a
+    /// remote POSIX path (works for both files and directories).
+    pub fn download_path_for_remote_path(&self, remote_path: &str) -> PathBuf {
+        let normalized = normalize_remote_path(remote_path);
+        let raw_name = normalized
+            .rsplit('/')
+            .find(|seg| !seg.is_empty())
+            .unwrap_or("download");
+        self.default_download_dir
+            .join(sanitize_local_filename(raw_name))
+    }
+
     /// Returns the first currently selected entry in the virtualized `TableState`, if any.
     pub fn selected_entry(&self) -> Option<&SftpEntry> {
         self.visible_entries
@@ -1078,7 +1090,7 @@ impl SftpBrowserState {
             return false;
         };
         let is_dir = entry.is_dir();
-        host.push_sftp_command(AppCommand::SftpDelete {
+        host.push_sftp_command(AppCommand::SftpRequestDelete {
             host_id,
             path: entry.path,
             is_dir,
@@ -1125,6 +1137,42 @@ impl SftpBrowserState {
             local_path,
         });
         true
+    }
+
+    pub fn react_download_dir(
+        &mut self,
+        remote_path: &str,
+        local_parent_dir: Option<&Path>,
+        host: &mut dyn SftpHost,
+    ) -> bool {
+        let Some(host_id) = self.active_host_id else {
+            return false;
+        };
+        let normalized = normalize_remote_path(remote_path);
+        let raw_name = normalized
+            .rsplit('/')
+            .find(|seg| !seg.is_empty())
+            .unwrap_or("download");
+        let folder_name = sanitize_local_filename(raw_name);
+        let base_dir = local_parent_dir.unwrap_or(&self.default_download_dir);
+        let local_dir = base_dir.join(folder_name);
+        host.push_sftp_command(AppCommand::SftpDownloadDir {
+            host_id,
+            remote_path: normalized,
+            local_dir,
+        });
+        true
+    }
+
+    pub fn react_download_selected(&mut self, host: &mut dyn SftpHost) -> bool {
+        let Some(entry) = self.selected_entry().cloned() else {
+            return false;
+        };
+        if entry.is_dir() {
+            self.react_download_dir(&entry.path, None, host)
+        } else {
+            self.react_download_entry(&entry.path, None, host)
+        }
     }
 
     pub fn react_resume_transfer(
