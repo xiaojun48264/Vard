@@ -14,7 +14,7 @@ pub use links::{DetectedLink, HoverLinkAction, LinkKind, detect_links_in_row, li
 pub use render::{HOVER_CARD_KEY, HoverCardHandlers, IME_PREEDIT_KEY};
 
 use app_kernel::{
-    AppCommand, AppEvent, BindAction, DEFAULT_BINDS, Environment, KeyRouteOutcome, PaneId,
+    AppCommand, AppEvent, Bind, BindAction, DEFAULT_BINDS, Environment, KeyRouteOutcome, PaneId,
     PaneSummary, RowHighlightSpan, SelectionExtractPurpose, SplitAxis, TerminalAppearanceSettings,
     TerminalColorScheme, TerminalHost, TerminalZoomOp, route_key_layered,
 };
@@ -804,18 +804,31 @@ impl TerminalSurfaceState {
         true
     }
 
-    /// Phase 3 (`React`): routes a logical key press through the 4-layer compile-time `Bind`
-    /// pipeline (`WindowAccelerator -> BeforePlugins -> (Plugins) -> AfterPlugins -> Global`).
-    ///
-    /// While focused, only bindings marked `takes_from_pane = true` are intercepted; every other
-    /// keystroke (including `Ctrl+C` and `Ctrl+R`) passes losslessly to the remote PTY.
+    /// Phase 3 (`React`): routes a logical key press through the 4-layer `Bind` pipeline
+    /// (`WindowAccelerator -> BeforePlugins -> (Plugins) -> AfterPlugins -> Global`) using
+    /// `DEFAULT_BINDS`.
     pub fn react_key(
         &mut self,
         key: &TerminalKey,
         mods: TerminalModifiers,
         host: &mut dyn TerminalHost,
     ) -> bool {
-        match route_key_layered(DEFAULT_BINDS, key, mods, self.focused, |_, _| false) {
+        self.react_key_with_binds(DEFAULT_BINDS, key, mods, host)
+    }
+
+    /// Phase 3 (`React`): routes a logical key press through the 4-layer `Bind` pipeline using an
+    /// explicit effective bind table (e.g. `app_kernel::effective_binds(&overrides)`).
+    ///
+    /// While focused, only bindings marked `takes_from_pane = true` are intercepted; every other
+    /// keystroke (including `Ctrl+C` and `Ctrl+R`) passes losslessly to the remote PTY.
+    pub fn react_key_with_binds(
+        &mut self,
+        binds: &[Bind],
+        key: &TerminalKey,
+        mods: TerminalModifiers,
+        host: &mut dyn TerminalHost,
+    ) -> bool {
+        match route_key_layered(binds, key, mods, self.focused, |_, _| false) {
             KeyRouteOutcome::Bound { action, .. } => self.execute_bind_action(action, host),
             KeyRouteOutcome::PluginConsumed | KeyRouteOutcome::Unhandled => false,
             KeyRouteOutcome::PassToTerminal => {

@@ -1295,6 +1295,10 @@ impl VaultHost for DesktopHost {
         self.vault.host_auto_record_session(host_id)
     }
 
+    fn keybind_overrides(&self) -> app_kernel::KeybindOverrides {
+        self.vault.keybind_overrides()
+    }
+
     fn host_summaries(&self) -> Vec<HostSummary> {
         self.vault.host_summaries()
     }
