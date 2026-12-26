@@ -22,6 +22,7 @@ mod tick_seams;
 mod tunnel_tick_and_headless_seams;
 mod ui_polish_headless_seams;
 mod updater_runtime_seams;
+mod updater_ui_headless_seams;
 mod vault_locking_seams;
 mod vault_persist_seams;
 mod vault_security_settings_seams;

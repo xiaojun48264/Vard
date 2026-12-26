@@ -209,6 +209,8 @@ pub enum TickInput {
     SaveSelectionAsSnippet {
         text: String,
     },
+    ConfirmUpdateRestart,
+    CancelUpdateRestart,
     Command(AppCommand),
 }
 
@@ -806,6 +808,7 @@ impl AppState {
             || self.sftp.is_chmod_modal_open()
             || self.host_explorer.is_modal_open()
             || self.shell_ui.delete_confirm.is_some()
+            || self.shell_ui.update_restart_confirm.is_some()
             || self.shell_ui.vault_backup.is_open()
             || self.shell_ui.settings_open
             || self.shell_ui.ssh_diag_open
@@ -1418,6 +1421,12 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             TickInput::Key { key, mods } => {
                 let handled = if !vault_unlocked {
                     react_vault_lock_key(state, host, &key, mods)
+                } else if state.shell_ui.update_restart_confirm.is_some() {
+                    // Safe Restart Confirmation: Esc cancels; Enter NEVER auto-confirms.
+                    if key == TerminalKey::Escape {
+                        state.shell_ui.update_restart_confirm = None;
+                    }
+                    true
                 } else if state.shell_ui.delete_confirm.is_some() {
                     // Universal Secondary Delete Confirmation: Esc cancels; Enter NEVER confirms.
                     if key == TerminalKey::Escape {
@@ -1611,6 +1620,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     || state.shell_ui.vault_backup.is_open()
                     || state.shell_ui.ssh_diag_open
                     || state.shell_ui.delete_confirm.is_some()
+                    || state.shell_ui.update_restart_confirm.is_some()
                 {
                     // Trap paste while shell/backup modals are open so sensitive text never leaks to PTY.
                     host.record_vault_activity(frame.now_secs);
@@ -1676,6 +1686,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     || state.shell_ui.vault_backup.is_open()
                     || state.shell_ui.ssh_diag_open
                     || state.shell_ui.delete_confirm.is_some()
+                    || state.shell_ui.update_restart_confirm.is_some()
                 {
                     // Trap IME commits while shell/backup modals are open so sensitive text never leaks to PTY.
                     host.record_vault_activity(frame.now_secs);
@@ -1997,6 +2008,16 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     let _ = state
                         .snippets
                         .react_action(SnippetsAction::OpenNewEditorWithBody(text), host);
+                    changed = true;
+                }
+            }
+            TickInput::ConfirmUpdateRestart => {
+                if let Some(confirm) = state.shell_ui.update_restart_confirm.take() {
+                    changed |= execute_staged_update_restart(state, host, confirm.staged_version);
+                }
+            }
+            TickInput::CancelUpdateRestart => {
+                if state.shell_ui.update_restart_confirm.take().is_some() {
                     changed = true;
                 }
             }
@@ -2372,6 +2393,7 @@ fn reset_ui_on_vault_lock(state: &mut AppState) {
     state.shell_ui.plugin_settings_ui.clear_transient();
     state.shell_ui.keybinds_ui.clear_transient();
     state.shell_ui.recording_toast = None;
+    state.shell_ui.update_restart_confirm = None;
 }
 
 /// Extracts the appropriate Vault unlock/initialization command for the current lock state,
@@ -3721,10 +3743,18 @@ fn route_command(
             let Some(staged_version) = state.update_status.staged_version.clone() else {
                 return false;
             };
-            state.pending_update_restart = Some(staged_version.clone());
-            let _ = host.handle_update_command(AppCommand::ApplyStagedUpdateAndRestart);
-            TerminalHost::emit_event(host, AppEvent::UpdateRestartRequested { staged_version });
-            true
+            let (active_prod_panes, active_sftp_transfers) =
+                collect_update_restart_blockers(state, host);
+            if !active_prod_panes.is_empty() || !active_sftp_transfers.is_empty() {
+                state.shell_ui.update_restart_confirm =
+                    Some(crate::ui_overlays::UpdateRestartConfirmState {
+                        staged_version,
+                        active_prod_panes,
+                        active_sftp_transfers,
+                    });
+                return true;
+            }
+            execute_staged_update_restart(state, host, staged_version)
         }
         AppCommand::UpdateSettingsChanged(settings) => {
             let handled_by_vault = host.handle_vault_command(
@@ -4397,6 +4427,63 @@ fn dispatch_approved_command_batch(
         payload_len,
         source,
     });
+    true
+}
+
+fn collect_update_restart_blockers(
+    state: &AppState,
+    host: &dyn TickHost,
+) -> (Vec<String>, Vec<String>) {
+    let mut prod_panes = Vec::new();
+    for pane_id in state.workspace_layout.all_pane_ids() {
+        if let Some(summary) = host.pane_summary(pane_id)
+            && summary.environment == Environment::Prod
+        {
+            prod_panes.push(summary.host_label);
+        }
+    }
+    let mut active_transfers = Vec::new();
+    for transfer in state.sftp.transfers() {
+        if transfer.status.is_active() {
+            let dir = match transfer.direction {
+                app_kernel::SftpTransferDirection::Upload => "上传",
+                app_kernel::SftpTransferDirection::Download => "下载",
+            };
+            active_transfers.push(format!("{dir} {}", transfer.remote_path));
+        }
+    }
+    (prod_panes, active_transfers)
+}
+
+fn flush_all_pending_persistence(state: &mut AppState, host: &mut dyn TickHost) {
+    let layout_dirty = host.take_layout_dirty() || state.layout_dirty_since.take().is_some();
+    if layout_dirty {
+        host.schedule_async_persist_target(PersistTarget::Layout);
+    }
+
+    let vault_dirty = host.take_vault_dirty() || state.vault_dirty_since.take().is_some();
+    if vault_dirty {
+        host.schedule_async_persist_target(PersistTarget::Vault);
+    }
+
+    let vard_ssh_dirty =
+        host.take_vard_ssh_config_dirty() || state.vard_ssh_config_dirty_since.take().is_some();
+    if vard_ssh_dirty {
+        host.schedule_async_persist_target(PersistTarget::VardSshConfig);
+    }
+}
+
+fn execute_staged_update_restart(
+    state: &mut AppState,
+    host: &mut dyn TickHost,
+    staged_version: String,
+) -> bool {
+    state.shell_ui.update_restart_confirm = None;
+    state.shell_ui.close_settings();
+    flush_all_pending_persistence(state, host);
+    state.pending_update_restart = Some(staged_version.clone());
+    let _ = host.handle_update_command(AppCommand::ApplyStagedUpdateAndRestart);
+    TerminalHost::emit_event(host, AppEvent::UpdateRestartRequested { staged_version });
     true
 }
 

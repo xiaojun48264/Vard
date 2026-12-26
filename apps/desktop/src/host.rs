@@ -668,6 +668,18 @@ impl DesktopHost {
         self.updater.confirm_boot_health_async()
     }
 
+    /// Running thin-launcher executable path (`VARD_LAUNCHER_EXE`) when launched via
+    /// `vard-desktop-thin`.
+    pub fn updater_launcher_exe(&self) -> Option<&std::path::Path> {
+        self.updater.launcher_exe()
+    }
+
+    /// Consumes the off-UI-thread persist flush completion signal triggered prior to update
+    /// relaunch.
+    pub fn take_persist_flush_completed(&mut self) -> bool {
+        self.vault.take_persist_flush_completed()
+    }
+
     /// Returns the summary for the currently focused **Pane** (or first available **Pane**), or
     /// `None` when the workspace has no open **Panes** yet.
     pub fn active_summary(&self) -> Option<&PaneSummary> {
@@ -2051,7 +2063,10 @@ impl TickHost for DesktopHost {
                 self.updater.clear_candidate_if_version(&version);
                 true
             }
-            AppCommand::ApplyStagedUpdateAndRestart => true,
+            AppCommand::ApplyStagedUpdateAndRestart => {
+                self.vault.request_persist_flush_barrier();
+                true
+            }
             _ => false,
         }
     }
