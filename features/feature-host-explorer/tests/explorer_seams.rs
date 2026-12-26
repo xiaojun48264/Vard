@@ -190,6 +190,7 @@ impl VaultHost for FakeHostExplorerHost {
             strict_danger_guard: draft.strict_danger_guard,
             auto_expect: draft.auto_expect,
             auto_tmux_session: draft.auto_tmux_session,
+            proxy: app_kernel::HostProxySummary::default(),
             tags: draft.tags,
             source: HostSource::Vault,
         });
@@ -287,6 +288,7 @@ fn merged_tree_displays_nested_groups_vault_precedence_and_routes_crud_strictly_
         strict_danger_guard: false,
         auto_expect: false,
         auto_tmux_session: None,
+        proxy: app_kernel::HostProxySummary::default(),
         tags: vec!["api".to_owned()],
         source: HostSource::Vault,
     });
@@ -311,6 +313,7 @@ fn merged_tree_displays_nested_groups_vault_precedence_and_routes_crud_strictly_
         strict_danger_guard: false,
         auto_expect: false,
         auto_tmux_session: None,
+        proxy: app_kernel::HostProxySummary::default(),
         tags: Vec::new(),
         source: HostSource::SshConfigReadOnly,
     });
@@ -333,6 +336,7 @@ fn merged_tree_displays_nested_groups_vault_precedence_and_routes_crud_strictly_
         strict_danger_guard: false,
         auto_expect: false,
         auto_tmux_session: None,
+        proxy: app_kernel::HostProxySummary::default(),
         tags: Vec::new(),
         source: HostSource::SshConfigReadOnly,
     });
@@ -424,6 +428,13 @@ fn merged_tree_displays_nested_groups_vault_precedence_and_routes_crud_strictly_
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            proxy_mode: app_kernel::HostProxyMode::Direct,
+            proxy_host: None,
+            proxy_port: None,
+            proxy_username: None,
+            proxy_password: None,
+            clear_proxy_password: false,
+            proxy_command: None,
         })),
         &mut host,
     ));
@@ -462,6 +473,13 @@ fn merged_tree_displays_nested_groups_vault_precedence_and_routes_crud_strictly_
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            proxy_mode: app_kernel::HostProxyMode::Direct,
+            proxy_host: None,
+            proxy_port: None,
+            proxy_username: None,
+            proxy_password: None,
+            clear_proxy_password: false,
+            proxy_command: None,
         })),
         &mut host,
     ));
@@ -523,6 +541,7 @@ fn quick_connect_fuzzy_matches_and_filters_by_prod_and_jump_pills_and_emits_open
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            proxy: app_kernel::HostProxySummary::default(),
             tags: vec!["edge".to_owned()],
             source: HostSource::Vault,
         },
@@ -545,6 +564,7 @@ fn quick_connect_fuzzy_matches_and_filters_by_prod_and_jump_pills_and_emits_open
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            proxy: app_kernel::HostProxySummary::default(),
             tags: vec!["db".to_owned()],
             source: HostSource::Vault,
         },
@@ -567,6 +587,7 @@ fn quick_connect_fuzzy_matches_and_filters_by_prod_and_jump_pills_and_emits_open
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            proxy: app_kernel::HostProxySummary::default(),
             tags: vec!["sandbox".to_owned()],
             source: HostSource::Vault,
         },
@@ -677,6 +698,7 @@ fn host_editor_keyboard_flow_creates_vault_override_for_readonly_ssh_host_withou
         strict_danger_guard: false,
         auto_expect: false,
         auto_tmux_session: None,
+        proxy: app_kernel::HostProxySummary::default(),
         tags: Vec::new(),
         source: HostSource::SshConfigReadOnly,
     });
@@ -769,6 +791,13 @@ fn group_management_creates_nested_groups_updates_quick_connect_paths_and_ungrou
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            proxy_mode: app_kernel::HostProxyMode::Direct,
+            proxy_host: None,
+            proxy_port: None,
+            proxy_username: None,
+            proxy_password: None,
+            clear_proxy_password: false,
+            proxy_command: None,
         })),
         &mut host,
     ));
@@ -847,6 +876,7 @@ fn ungrouped_vault_hosts_render_above_groups_while_ssh_readonly_keeps_section() 
         strict_danger_guard: false,
         auto_expect: false,
         auto_tmux_session: None,
+        proxy: app_kernel::HostProxySummary::default(),
         tags: Vec::new(),
         source: HostSource::Vault,
     });
@@ -869,6 +899,7 @@ fn ungrouped_vault_hosts_render_above_groups_while_ssh_readonly_keeps_section() 
         strict_danger_guard: false,
         auto_expect: false,
         auto_tmux_session: None,
+        proxy: app_kernel::HostProxySummary::default(),
         tags: Vec::new(),
         source: HostSource::Vault,
     });
@@ -891,6 +922,7 @@ fn ungrouped_vault_hosts_render_above_groups_while_ssh_readonly_keeps_section() 
         strict_danger_guard: false,
         auto_expect: false,
         auto_tmux_session: None,
+        proxy: app_kernel::HostProxySummary::default(),
         tags: Vec::new(),
         source: HostSource::SshConfigReadOnly,
     });
@@ -950,6 +982,7 @@ fn host_editor_open_existing_preserves_identity_file_and_export_to_ssh_config() 
         strict_danger_guard: true,
         auto_expect: true,
         auto_tmux_session: Some("db-ops".to_owned()),
+        proxy: app_kernel::HostProxySummary::default(),
         tags: vec!["db".to_owned()],
         source: HostSource::Vault,
     });
@@ -996,6 +1029,7 @@ fn react_quick_connect_never_calls_derive_inside_react_phase() {
         strict_danger_guard: false,
         auto_expect: false,
         auto_tmux_session: None,
+        proxy: app_kernel::HostProxySummary::default(),
         tags: Vec::new(),
         source: HostSource::Vault,
     });
@@ -1076,6 +1110,7 @@ fn sidebar_select_host_highlights_and_emits_focus_command_without_opening_connec
         strict_danger_guard: false,
         auto_expect: false,
         auto_tmux_session: None,
+        proxy: app_kernel::HostProxySummary::default(),
         tags: Vec::new(),
         source: HostSource::Vault,
     });
@@ -1333,4 +1368,103 @@ fn host_editor_advanced_options_totp_validation_preview_preserve_clear_and_toggl
     assert!(explorer.react_action(HostExplorerAction::SaveHostEditor, &mut host));
     assert!(!host.vault_hosts[0].has_saved_totp);
     assert!(!host.saved_totp_secrets.contains_key(&saved_id));
+}
+
+#[test]
+fn host_editor_proxy_mode_validation_save_and_clear_roundtrip() {
+    use app_kernel::HostProxyMode;
+
+    let mut host = FakeHostExplorerHost::new();
+    let mut explorer = HostExplorerState::new();
+    explorer.derive(&host);
+
+    assert!(explorer.react_action(
+        HostExplorerAction::OpenNewHostEditor { group_id: None },
+        &mut host,
+    ));
+    explorer.editor_mut().alias_edit.replace_text("corp-db");
+    explorer
+        .editor_mut()
+        .hostname_edit
+        .replace_text("10.88.0.5");
+    assert!(explorer.react_action(HostExplorerAction::SyncEditorFromEdits, &mut host));
+    assert!(explorer.react_action(
+        HostExplorerAction::SetEditorAuthMode(HostAuthMode::Agent),
+        &mut host,
+    ));
+    assert!(explorer.react_action(HostExplorerAction::ToggleEditorAdvanced, &mut host));
+
+    // 1. Switching to HTTP proxy defaults port to 8080 and rejects empty host.
+    assert!(explorer.react_action(
+        HostExplorerAction::SetEditorProxyMode(HostProxyMode::HttpConnect),
+        &mut host,
+    ));
+    assert_eq!(explorer.editor().proxy_port, "8080");
+    assert!(explorer.react_action(HostExplorerAction::SaveHostEditor, &mut host));
+    assert!(explorer.editor().open);
+    assert!(
+        explorer
+            .editor()
+            .validation_error
+            .as_deref()
+            .is_some_and(|e| e.contains("代理服务器地址"))
+    );
+
+    // 2. Switching to ProxyCommand rejects empty command, accepts valid `%h` template.
+    assert!(explorer.react_action(
+        HostExplorerAction::SetEditorProxyMode(HostProxyMode::ProxyCommand),
+        &mut host,
+    ));
+    assert!(explorer.react_action(HostExplorerAction::SaveHostEditor, &mut host));
+    assert!(explorer.editor().open);
+    assert!(
+        explorer
+            .editor()
+            .validation_error
+            .as_deref()
+            .is_some_and(|e| e.contains("ProxyCommand"))
+    );
+
+    // 3. Valid SOCKS5 config with credentials produces exact HostDraft.
+    assert!(explorer.react_action(
+        HostExplorerAction::SetEditorProxyMode(HostProxyMode::Socks5),
+        &mut host,
+    ));
+    explorer
+        .editor_mut()
+        .proxy_host_edit
+        .replace_text("127.0.0.1");
+    explorer.editor_mut().proxy_port_edit.replace_text("1080");
+    explorer
+        .editor_mut()
+        .proxy_username_edit
+        .replace_text("proxy-ops");
+    explorer
+        .editor_mut()
+        .proxy_password_edit
+        .replace_text("proxy-secret");
+    assert!(explorer.react_action(HostExplorerAction::SyncEditorFromEdits, &mut host));
+
+    let draft = explorer.editor().to_draft().expect("valid SOCKS5 draft");
+    assert_eq!(draft.proxy_mode, HostProxyMode::Socks5);
+    assert_eq!(draft.proxy_host.as_deref(), Some("127.0.0.1"));
+    assert_eq!(draft.proxy_port, Some(1080));
+    assert_eq!(draft.proxy_username.as_deref(), Some("proxy-ops"));
+    assert_eq!(
+        draft.proxy_password.as_ref().map(|p| p.expose()),
+        Some("proxy-secret")
+    );
+    assert!(!draft.clear_proxy_password);
+
+    // 4. Switching back to Direct clears all proxy fields cleanly.
+    assert!(explorer.react_action(
+        HostExplorerAction::SetEditorProxyMode(HostProxyMode::Direct),
+        &mut host,
+    ));
+    let direct_draft = explorer.editor().to_draft().expect("valid Direct draft");
+    assert_eq!(direct_draft.proxy_mode, HostProxyMode::Direct);
+    assert!(direct_draft.proxy_host.is_none());
+    assert!(direct_draft.proxy_port.is_none());
+    assert!(direct_draft.proxy_command.is_none());
+    assert!(direct_draft.clear_proxy_password);
 }

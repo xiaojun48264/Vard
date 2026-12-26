@@ -39,8 +39,9 @@ pub use totp::{
 pub mod vault;
 pub use vault::{
     BackupImportMode, DEFAULT_COMMAND_ALERT_THRESHOLD_SECS, HostAuthMode, HostDraft,
-    HostExplorerHost, HostGroupSummary, HostSource, HostSummary, PersistTarget, RedactedString,
-    VaultHost, VaultLockState, VaultStatusProjection, VaultUnlockMode,
+    HostExplorerHost, HostGroupSummary, HostProxyMode, HostProxySummary, HostSource, HostSummary,
+    PersistTarget, RedactedString, VaultHost, VaultLockState, VaultStatusProjection,
+    VaultUnlockMode,
 };
 
 pub mod metrics;

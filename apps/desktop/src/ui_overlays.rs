@@ -26,6 +26,7 @@ pub const LAUNCH_CANVAS_KEY: &str = "vard-launch-canvas";
 pub const VAULT_POPOVER_KEY: &str = "vard-vault-popover";
 pub const VAULT_POPOVER_SECURITY_SETTINGS_BTN_KEY: &str = "vard-vault-security-settings-btn";
 pub const TRANSPORT_POPOVER_KEY: &str = "vard-transport-popover";
+pub const TRANSPORT_POPOVER_PROXY_VALUE_KEY: &str = "vard-transport-popover-proxy";
 pub const SETTINGS_MODAL_KEY: &str = "vard-settings-modal";
 pub const SETTINGS_NAV_INDICATOR_KEY: &str = "settings-nav-indicator";
 pub const SETTINGS_NAV_VAULT_KEY: &str = "settings-nav-vault";
@@ -1455,16 +1456,30 @@ pub fn build_vault_popover(
 }
 
 /// Builds the Transport Session & SSH2 Mux Inspector popover anchored bottom-left above the 26px
+/// Read-only diagnostics rendered inside the floating Transport Session popover.
+#[derive(Clone, Copy, Debug)]
+pub struct TransportPopoverProps<'a> {
+    pub host_label: &'a str,
+    pub proxy_label: &'a str,
+    pub active_panes: usize,
+    pub active_tunnels: usize,
+    pub backpressure_drops: u64,
+}
+
 /// footer.
 pub fn build_transport_popover(
-    host_label: &str,
-    active_panes: usize,
-    active_tunnels: usize,
-    backpressure_drops: u64,
+    props: TransportPopoverProps<'_>,
     tokens: &EnvironmentTokens,
     on_close: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
     overlays: &mut Vec<El>,
 ) {
+    let TransportPopoverProps {
+        host_label,
+        proxy_label,
+        active_panes,
+        active_tunnels,
+        backpressure_drops,
+    } = props;
     let ch_count = active_panes + active_tunnels + 1;
     let card = col()
         .key(TRANSPORT_POPOVER_KEY)
@@ -1561,6 +1576,30 @@ pub fn build_transport_popover(
                                 tokens.warn_fg
                             }),
                         ),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .px(8.0)
+                .py(6.0)
+                .gap(8.0)
+                .items_center()
+                .radius(6.0)
+                .fill(tokens.surface_bg)
+                .border(1.0, tokens.border_hairline)
+                .child(
+                    text("出站传输模式")
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(tokens.fg_muted),
+                )
+                .child(spacer())
+                .child(
+                    text(proxy_label.to_owned())
+                        .key(TRANSPORT_POPOVER_PROXY_VALUE_KEY)
+                        .font(TextStyle::new(10.5, 500.0).mono())
+                        .color(tokens.terminal_fg)
+                        .truncate(),
                 ),
         )
         .child(

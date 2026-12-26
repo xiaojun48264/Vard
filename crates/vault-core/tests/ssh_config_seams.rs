@@ -171,6 +171,7 @@ Host readonly-box
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            proxy: None,
         },
         // Pure Vault host.
         VaultHostEntry {
@@ -194,6 +195,7 @@ Host readonly-box
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            proxy: None,
         },
     ];
 
@@ -264,6 +266,7 @@ fn managed_export_writes_only_config_d_vard_conf_without_secrets_and_never_touch
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            proxy: None,
         },
         VaultHostEntry {
             id: HostId(2),
@@ -286,6 +289,7 @@ fn managed_export_writes_only_config_d_vard_conf_without_secrets_and_never_touch
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            proxy: None,
         },
     ];
 
@@ -414,6 +418,7 @@ fn ssh_config_import_guards_include_cycles_and_export_blocks_directive_injection
         strict_danger_guard: false,
         auto_expect: false,
         auto_tmux_session: None,
+        proxy: None,
     }];
     let report = export_managed_ssh_config_atomic(&ssh_dir, &malicious).expect("export");
     assert_eq!(report.exported_count, 0);
@@ -454,6 +459,7 @@ fn merged_host_summary_propagates_has_saved_totp_and_forward_agent_without_leaki
         strict_danger_guard: true,
         auto_expect: true,
         auto_tmux_session: Some("ops".to_owned()),
+        proxy: None,
     }];
 
     let merged = merge_vault_and_ssh_hosts(&vault_hosts, &imported.hosts);
@@ -476,4 +482,112 @@ fn merged_host_summary_propagates_has_saved_totp_and_forward_agent_without_leaki
     let vard_conf = std::fs::read_to_string(&report.output_path).expect("read vard.conf");
     assert!(vard_conf.contains("ForwardAgent no"));
     assert!(!vard_conf.contains("JBSWY3DPEHPK3PXP"));
+}
+
+#[test]
+fn proxy_command_imported_readonly_and_vault_proxy_secrets_never_exported_to_vard_conf() {
+    use app_kernel::HostProxyMode;
+    use vault_core::VaultProxyConfig;
+
+    let home = TempDir::new().expect("temp home");
+    let ssh_dir = home.path().join(".ssh");
+    std::fs::create_dir_all(&ssh_dir).expect("create .ssh");
+    let ssh_config_path = ssh_dir.join("config");
+    let raw_config = "\
+Host cf-edge
+    HostName edge.corp.example
+    User ops
+    ProxyCommand cloudflared access ssh --hostname %h
+
+Host direct-box
+    HostName 10.0.0.10
+    ProxyCommand none
+";
+    std::fs::write(&ssh_config_path, raw_config).expect("write ssh config");
+
+    let imported = import_ssh_config_readonly(home.path());
+    assert_eq!(imported.hosts.len(), 2);
+    let cf = imported
+        .hosts
+        .iter()
+        .find(|h| h.alias == "cf-edge")
+        .expect("cf-edge imported");
+    assert_eq!(
+        cf.proxy_command.as_deref(),
+        Some("cloudflared access ssh --hostname %h")
+    );
+    let direct = imported
+        .hosts
+        .iter()
+        .find(|h| h.alias == "direct-box")
+        .expect("direct-box imported");
+    assert_eq!(direct.proxy_command, None);
+
+    // 1. Read-only merge preserves ProxyCommand without modifying `~/.ssh/config`.
+    let ro_merged = merge_vault_and_ssh_hosts(&[], &imported.hosts);
+    let ro_cf = ro_merged
+        .iter()
+        .find(|h| h.alias == "cf-edge")
+        .expect("merged cf-edge");
+    assert_eq!(ro_cf.proxy.mode, HostProxyMode::ProxyCommand);
+    assert_eq!(
+        ro_cf.proxy.command.as_deref(),
+        Some("cloudflared access ssh --hostname %h")
+    );
+
+    // 2. Vault SOCKS5 override replaces inherited ProxyCommand and stores password encrypted.
+    let vault_hosts = vec![VaultHostEntry {
+        id: HostId(88),
+        alias: "cf-edge".to_owned(),
+        label: Some("CF Edge Override".to_owned()),
+        hostname: "edge.corp.example".to_owned(),
+        port: Some(22),
+        user: Some("ops".to_owned()),
+        environment: Environment::Prod,
+        group_id: None,
+        tags: vec![],
+        jump_chain: None,
+        auth_mode: None,
+        identity_file: None,
+        password: None,
+        passphrase: None,
+        totp_secret: None,
+        forward_agent: None,
+        export_to_ssh_config: true,
+        strict_danger_guard: false,
+        auto_expect: false,
+        auto_tmux_session: None,
+        proxy: Some(VaultProxyConfig {
+            mode: HostProxyMode::Socks5,
+            host: Some("127.0.0.1".to_owned()),
+            port: Some(1080),
+            username: Some("corp-user".to_owned()),
+            password: Some(SecretString::new("SUPER-SECRET-PROXY-PW")),
+            command: None,
+        }),
+    }];
+
+    let merged = merge_vault_and_ssh_hosts(&vault_hosts, &imported.hosts);
+    let overridden = merged
+        .iter()
+        .find(|h| h.alias == "cf-edge")
+        .expect("overridden cf-edge");
+    let summary = overridden.to_summary();
+    assert_eq!(summary.proxy.mode, HostProxyMode::Socks5);
+    assert_eq!(summary.proxy.host.as_deref(), Some("127.0.0.1"));
+    assert_eq!(summary.proxy.port, Some(1080));
+    assert_eq!(summary.proxy.username.as_deref(), Some("corp-user"));
+    assert!(summary.proxy.has_saved_password);
+    assert!(!format!("{summary:?}").contains("SUPER-SECRET-PROXY-PW"));
+
+    // 3. Managed `vard.conf` export MUST NEVER leak proxy credentials or modify `~/.ssh/config`.
+    let report = export_managed_ssh_config_atomic(&ssh_dir, &vault_hosts).expect("export");
+    let vard_conf = std::fs::read_to_string(&report.output_path).expect("read vard.conf");
+    assert!(!vard_conf.contains("SUPER-SECRET-PROXY-PW"));
+    assert!(!vard_conf.contains("corp-user"));
+    assert_eq!(
+        std::fs::read_to_string(&ssh_config_path).expect("read ssh config"),
+        raw_config,
+        "~/.ssh/config must remain strictly untouched"
+    );
 }

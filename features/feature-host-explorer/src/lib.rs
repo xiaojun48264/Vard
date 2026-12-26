@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 
 use app_kernel::{
     AppCommand, AppEvent, Environment, GroupId, HostAuthMode, HostDraft, HostExplorerHost,
-    HostGroupSummary, HostId, HostSummary, OpenHostTarget, VaultHost,
+    HostGroupSummary, HostId, HostProxyMode, HostSummary, OpenHostTarget, VaultHost,
 };
 use rune::TextEdit;
 use rune_kit::shell::PaneState;
@@ -31,6 +31,11 @@ pub use view::{
     HOST_EDITOR_FORWARD_AGENT_TOGGLE_KEY, HOST_EDITOR_GROUP_COMBOBOX_KEY,
     HOST_EDITOR_GROUP_ROW_KEY, HOST_EDITOR_IDENTITY_FIELD_KEY, HOST_EDITOR_KEY_CLEAR_BTN_KEY,
     HOST_EDITOR_KEY_PATH_DISPLAY_KEY, HOST_EDITOR_KEY_PICKER_BTN_KEY, HOST_EDITOR_PANEL_KEY,
+    HOST_EDITOR_PROXY_CMD_FIELD_KEY, HOST_EDITOR_PROXY_DIRECT_BTN_KEY,
+    HOST_EDITOR_PROXY_HOST_FIELD_KEY, HOST_EDITOR_PROXY_HTTP_BTN_KEY,
+    HOST_EDITOR_PROXY_PASS_CLEAR_BTN_KEY, HOST_EDITOR_PROXY_PASS_FIELD_KEY,
+    HOST_EDITOR_PROXY_PORT_FIELD_KEY, HOST_EDITOR_PROXY_PROXYCMD_BTN_KEY,
+    HOST_EDITOR_PROXY_ROW_KEY, HOST_EDITOR_PROXY_SOCKS5_BTN_KEY, HOST_EDITOR_PROXY_USER_FIELD_KEY,
     HOST_EDITOR_STRICT_DANGER_TOGGLE_KEY, HOST_EDITOR_TOTP_CLEAR_BTN_KEY,
     HOST_EDITOR_TOTP_ERROR_KEY, HOST_EDITOR_TOTP_FIELD_KEY, HOST_EDITOR_TOTP_PREVIEW_KEY,
     HOST_GROUP_EDITOR_PANEL_KEY, HOST_SIDEBAR_FILTER_INPUT_KEY, HOST_SIDEBAR_NEW_GROUP_BTN_KEY,
@@ -50,6 +55,7 @@ pub enum TreeSectionKind {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
 pub enum ExplorerTreeRow {
     Group {
         group_id: GroupId,
@@ -100,6 +106,11 @@ pub enum HostEditorField {
     Passphrase,
     TotpSecret,
     AutoTmuxSession,
+    ProxyHost,
+    ProxyPort,
+    ProxyUsername,
+    ProxyPassword,
+    ProxyCommand,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,6 +147,8 @@ pub enum HostExplorerAction {
     ToggleEditorForwardAgent,
     ToggleEditorStrictDangerGuard,
     ToggleEditorAutoExpect,
+    SetEditorProxyMode(HostProxyMode),
+    ClearEditorProxyPassword,
     SaveHostEditor,
     SaveHostDraft(Box<HostDraft>),
     DeleteHost(HostId),
@@ -619,6 +632,31 @@ impl HostExplorerState {
                 }
                 self.editor.auto_expect = !self.editor.auto_expect;
                 true
+            }
+            HostExplorerAction::SetEditorProxyMode(mode) => {
+                if !self.editor.open || self.editor.proxy_mode == mode {
+                    return false;
+                }
+                self.editor.proxy_mode = mode;
+                if matches!(mode, HostProxyMode::HttpConnect | HostProxyMode::Socks5)
+                    && self.editor.proxy_port.trim().is_empty()
+                {
+                    let default_port = if mode == HostProxyMode::HttpConnect {
+                        "8080"
+                    } else {
+                        "1080"
+                    };
+                    self.editor.proxy_port = default_port.to_owned();
+                    self.editor.proxy_port_edit.replace_text(default_port);
+                }
+                self.editor.validation_error = None;
+                true
+            }
+            HostExplorerAction::ClearEditorProxyPassword => {
+                if !self.editor.open {
+                    return false;
+                }
+                self.editor.clear_proxy_password()
             }
             HostExplorerAction::SaveHostEditor => match self.editor.to_draft() {
                 Ok(draft) => self.save_host_draft(draft, host),

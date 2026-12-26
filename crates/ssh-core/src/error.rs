@@ -50,4 +50,7 @@ pub enum SshError {
 
     #[error("tunnel error: {0}")]
     Tunnel(String),
+
+    #[error("outbound proxy error: {0}")]
+    Proxy(String),
 }

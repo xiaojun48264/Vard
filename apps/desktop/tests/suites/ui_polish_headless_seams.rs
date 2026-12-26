@@ -72,6 +72,7 @@ fn build_seeded_runtime(win_w: f32, win_h: f32) -> (TempDir, Runtime<DesktopApp>
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            proxy: None,
         });
         session.save().expect("save vault");
     }
@@ -1224,6 +1225,7 @@ fn quick_connect_popup_list_items_have_vertical_spacing_and_preserve_scroll_and_
                 strict_danger_guard: false,
                 auto_expect: false,
                 auto_tmux_session: None,
+                proxy: None,
             });
         }
         session.save().expect("save vault");
