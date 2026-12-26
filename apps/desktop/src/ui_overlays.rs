@@ -5,9 +5,9 @@ use std::collections::HashMap;
 use std::fmt;
 
 use app_kernel::{
-    AppCommand, BackupImportMode, BuiltInRuleSummary, DEFAULT_TERMINAL_FONT_SIZE,
+    AppCommand, BackupImportMode, BindAction, BuiltInRuleSummary, DEFAULT_TERMINAL_FONT_SIZE,
     DEFAULT_TERMINAL_LINE_HEIGHT_PCT, DangerSeverity, Environment, GroupId, HighlightColorPreset,
-    HostId, HostSummary, KnownHostEntrySummary, MAX_TERMINAL_FONT_SIZE,
+    HostId, HostSummary, KeybindOverrides, KnownHostEntrySummary, MAX_TERMINAL_FONT_SIZE,
     MAX_TERMINAL_LINE_HEIGHT_PCT, MIN_TERMINAL_FONT_SIZE, MIN_TERMINAL_LINE_HEIGHT_PCT, PaneId,
     PluginKind, PluginRuntimeStatusProjection, PluginSettings, SshKeySummary, TabId,
     TerminalAppearanceSettings, TerminalColorScheme, TerminalCursorStyle, VaultHost,
@@ -30,6 +30,20 @@ pub const TRANSPORT_POPOVER_PROXY_VALUE_KEY: &str = "vard-transport-popover-prox
 pub const SETTINGS_MODAL_KEY: &str = "vard-settings-modal";
 pub const SETTINGS_NAV_INDICATOR_KEY: &str = "settings-nav-indicator";
 pub const SETTINGS_NAV_VAULT_KEY: &str = "settings-nav-vault";
+pub const SETTINGS_NAV_BINDS_KEY: &str = "settings-nav-binds";
+pub const SETTINGS_BINDS_ERROR_KEY: &str = "settings-binds-error";
+pub const SETTINGS_BINDS_NOTICE_KEY: &str = "settings-binds-notice";
+pub const SETTINGS_BINDS_RESET_ALL_BTN_KEY: &str = "settings-binds-reset-all-btn";
+pub const SETTINGS_BINDS_RESET_ALL_CONFIRM_BTN_KEY: &str = "settings-binds-reset-all-confirm-btn";
+pub const SETTINGS_BINDS_RESET_ALL_CANCEL_BTN_KEY: &str = "settings-binds-reset-all-cancel-btn";
+
+pub fn settings_bind_record_btn_key(action: BindAction) -> String {
+    format!("settings-bind-record-{action:?}")
+}
+
+pub fn settings_bind_reset_btn_key(action: BindAction) -> String {
+    format!("settings-bind-reset-{action:?}")
+}
 pub const SETTINGS_VAULT_MODE_BADGE_KEY: &str = "settings-vault-mode-badge";
 pub const SETTINGS_VAULT_NEW_PASSWORD_KEY: &str = "settings-vault-new-password";
 pub const SETTINGS_VAULT_CONFIRM_PASSWORD_KEY: &str = "settings-vault-confirm-password";
@@ -702,6 +716,24 @@ pub enum RecordingToastState {
     },
 }
 
+/// Transient interactive chord-recorder UI state for `Settings → 快捷键`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct KeybindsSettingsUiState {
+    pub recording_action: Option<BindAction>,
+    pub error: Option<String>,
+    pub notice: Option<String>,
+    pub confirm_reset_all: bool,
+}
+
+impl KeybindsSettingsUiState {
+    pub fn clear_transient(&mut self) {
+        self.recording_action = None;
+        self.error = None;
+        self.notice = None;
+        self.confirm_reset_all = false;
+    }
+}
+
 /// Desktop shell transient UI state (popovers, modals, drawer tab, launch mode, context menu).
 #[derive(Debug, Default)]
 pub struct DesktopShellUi {
@@ -717,6 +749,7 @@ pub struct DesktopShellUi {
     pub vault_backup: VaultBackupModalState,
     pub ssh_key_manager: SshKeyManagerUiState,
     pub plugin_settings_ui: PluginSettingsFormState,
+    pub keybinds_ui: KeybindsSettingsUiState,
     pub recording_toast: Option<RecordingToastState>,
     pub ssh_diag_open: bool,
     pub launch_mode: bool,
@@ -753,6 +786,7 @@ impl DesktopShellUi {
         self.vault_security.clear_form();
         self.ssh_key_manager.clear_transient();
         self.plugin_settings_ui.clear_transient();
+        self.keybinds_ui.clear_transient();
         if !self.vault_backup.in_flight {
             self.vault_backup.close();
         }
@@ -2070,6 +2104,8 @@ pub struct SettingsModalProps<'a> {
     pub plugin_status: &'a PluginRuntimeStatusProjection,
     pub plugin_ui: &'a PluginSettingsFormState,
     pub prod_auto_record_sessions: bool,
+    pub keybind_overrides: &'a KeybindOverrides,
+    pub keybinds_ui: &'a KeybindsSettingsUiState,
 }
 
 /// Bundled action callbacks dispatched from the 4-tab Settings modal.
@@ -2118,6 +2154,8 @@ pub fn build_settings_modal(
         plugin_status,
         plugin_ui,
         prod_auto_record_sessions,
+        keybind_overrides,
+        keybinds_ui,
     } = props;
     let SettingsModalCallbacks {
         on_select_tab,
@@ -2211,7 +2249,11 @@ pub fn build_settings_modal(
             "settings-nav-plugins",
             "插件与安全",
         ))
-        .child(nav_item(SettingsTab::Binds, "settings-nav-binds", "快捷键"))
+        .child(nav_item(
+            SettingsTab::Binds,
+            SETTINGS_NAV_BINDS_KEY,
+            "快捷键",
+        ))
         .child(nav_item(
             SettingsTab::VaultSecurity,
             SETTINGS_NAV_VAULT_KEY,
@@ -2457,52 +2499,12 @@ pub fn build_settings_modal(
             tokens,
             on_plugin_command,
         ),
-        SettingsTab::Binds => col()
-            .key("settings-tab-body-binds")
-            .w_full()
-            .min_w(0.0)
-            .gap(10.0)
-            .child(
-                col()
-                    .key("settings-binds-notice")
-                    .w_full()
-                    .min_w(0.0)
-                    .px(12.0)
-                    .py(9.0)
-                    .radius(6.0)
-                    .fill(tokens.ok_bg)
-                    .child(
-                        text("终端聚焦时，Ctrl+C / R / Z 等按键直接发送到远端。")
-                            .key("settings-binds-notice-text")
-                            .font(TextStyle::new(11.0, 400.0).lh(17.0))
-                            .color(tokens.ok_fg)
-                            .w_full()
-                            .wrap(),
-                    ),
-            )
-            .child(
-                col()
-                    .w_full()
-                    .min_w(0.0)
-                    .radius(8.0)
-                    .fill(tokens.surface_bg)
-                    .border(1.0, tokens.border_hairline)
-                    .child(bind_row("快捷连接 / 命令面板", "Ctrl / ⌘ + K", tokens))
-                    .child(el().w_full().h(1.0).fill(tokens.border_hairline))
-                    .child(bind_row("终端内查找", "Ctrl + Shift + F", tokens))
-                    .child(el().w_full().h(1.0).fill(tokens.border_hairline))
-                    .child(bind_row("缩放 / 重置终端字号", "Ctrl / ⌘ + = / - / 0", tokens))
-                    .child(el().w_full().h(1.0).fill(tokens.border_hairline))
-                    .child(bind_row("左右 / 上下分屏", "Ctrl + Shift + D / E", tokens))
-                    .child(el().w_full().h(1.0).fill(tokens.border_hairline))
-                    .child(bind_row("锁定 Vault", "Ctrl / ⌘ + Shift + L", tokens))
-                    .child(el().w_full().h(1.0).fill(tokens.border_hairline))
-                    .child(bind_row(
-                        "Ctrl+C / Ctrl+R / Ctrl+L / Vim",
-                        "100% 透传 PTY",
-                        tokens,
-                    )),
-            ),
+        SettingsTab::Binds => build_keybinds_settings_tab(
+            keybind_overrides,
+            keybinds_ui,
+            tokens,
+            on_plugin_command,
+        ),
         SettingsTab::VaultSecurity => {
             let unlock_mode = vault_status.lock_state.effective_mode();
             let (mode_label, mode_desc, mode_bg, mode_fg) = match unlock_mode {
@@ -5585,6 +5587,315 @@ fn build_plugins_settings_tab(
     }
 
     tab_col.child(reload_card).child(recording_card)
+}
+
+fn build_keybinds_settings_tab(
+    overrides: &KeybindOverrides,
+    ui: &KeybindsSettingsUiState,
+    tokens: &EnvironmentTokens,
+    on_command: impl Fn(&mut DesktopApp, AppCommand, &mut Tx) + Copy + 'static,
+) -> El {
+    let mut tab_col = col()
+        .key("settings-tab-body-binds")
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .child(
+            col()
+                .key("settings-binds-notice")
+                .w_full()
+                .min_w(0.0)
+                .px(12.0)
+                .py(9.0)
+                .radius(6.0)
+                .fill(tokens.ok_bg)
+                .child(
+                    text("终端聚焦时，Ctrl+C / R / Z / L 等按键始终 100% 透传远端 PTY；点击任意快捷键即可录制新组合（Esc 取消）。")
+                        .key("settings-binds-notice-text")
+                        .font(TextStyle::new(11.0, 400.0).lh(17.0))
+                        .color(tokens.ok_fg)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+
+    if let Some(err) = ui.error.as_deref() {
+        tab_col = tab_col.child(
+            el().key(SETTINGS_BINDS_ERROR_KEY)
+                .w_full()
+                .px(10.0)
+                .py(7.0)
+                .radius(6.0)
+                .fill(tokens.err_bg)
+                .child(
+                    text(err)
+                        .font(TextStyle::new(11.0, 500.0).lh(16.0))
+                        .color(tokens.err_fg)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    } else if let Some(notice) = ui.notice.as_deref() {
+        tab_col = tab_col.child(
+            el().key(SETTINGS_BINDS_NOTICE_KEY)
+                .w_full()
+                .px(10.0)
+                .py(7.0)
+                .radius(6.0)
+                .fill(tokens.ok_bg)
+                .child(
+                    text(notice)
+                        .font(TextStyle::new(11.0, 500.0).lh(16.0))
+                        .color(tokens.ok_fg)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    }
+
+    let mut header_bar = row()
+        .key("settings-binds-toolbar")
+        .w_full()
+        .items_center()
+        .gap(8.0)
+        .child(
+            text(if overrides.is_empty() {
+                "当前全部使用默认快捷键".to_owned()
+            } else {
+                format!("已自定义 {} 项快捷键", overrides.len())
+            })
+            .font(TextStyle::new(11.0, 500.0))
+            .color(tokens.fg_secondary),
+        )
+        .child(spacer());
+
+    if ui.confirm_reset_all {
+        header_bar = header_bar
+            .child(
+                text("确认恢复全部默认？")
+                    .font(TextStyle::new(11.0, 600.0))
+                    .color(tokens.warn_fg),
+            )
+            .child(
+                el().key(SETTINGS_BINDS_RESET_ALL_CONFIRM_BTN_KEY)
+                    .role("button")
+                    .label("确认恢复全部默认")
+                    .h(24.0)
+                    .px(9.0)
+                    .radius(5.0)
+                    .items_center()
+                    .justify_center()
+                    .fill(Color::srgb(0xEF4444).alpha(0.18))
+                    .border(1.0, Color::srgb(0xEF4444).alpha(0.45))
+                    .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                        app.app_state.shell_ui.keybinds_ui.clear_transient();
+                        app.app_state.shell_ui.keybinds_ui.notice =
+                            Some("已恢复全部默认快捷键。".to_owned());
+                        on_command(app, AppCommand::ResetAllKeybindOverrides, tx);
+                        tx.instant();
+                    })
+                    .child(
+                        text("确认恢复")
+                            .font(TextStyle::new(10.5, 600.0))
+                            .color(tokens.err_fg)
+                            .single_line(),
+                    ),
+            )
+            .child(
+                el().key(SETTINGS_BINDS_RESET_ALL_CANCEL_BTN_KEY)
+                    .role("button")
+                    .label("取消恢复全部默认")
+                    .h(24.0)
+                    .px(8.0)
+                    .radius(5.0)
+                    .items_center()
+                    .justify_center()
+                    .fill(tokens.chrome_bg)
+                    .border(1.0, tokens.border_strong)
+                    .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+                        app.app_state.shell_ui.keybinds_ui.confirm_reset_all = false;
+                        tx.instant();
+                    })
+                    .child(
+                        text("取消")
+                            .font(TextStyle::new(10.5, 500.0))
+                            .color(tokens.terminal_fg)
+                            .single_line(),
+                    ),
+            );
+    } else if !overrides.is_empty() {
+        header_bar = header_bar.child(
+            el().key(SETTINGS_BINDS_RESET_ALL_BTN_KEY)
+                .role("button")
+                .label("恢复全部默认")
+                .h(24.0)
+                .px(9.0)
+                .radius(5.0)
+                .items_center()
+                .justify_center()
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_strong)
+                .hover_fill(tokens.hover_bg)
+                .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+                    app.app_state.shell_ui.keybinds_ui.recording_action = None;
+                    app.app_state.shell_ui.keybinds_ui.error = None;
+                    app.app_state.shell_ui.keybinds_ui.confirm_reset_all = true;
+                    tx.instant();
+                })
+                .child(
+                    text("恢复全部默认")
+                        .font(TextStyle::new(10.5, 500.0))
+                        .color(tokens.terminal_fg)
+                        .single_line(),
+                ),
+        );
+    }
+    tab_col = tab_col.child(header_bar);
+
+    let mut table = col()
+        .key("settings-binds-table")
+        .w_full()
+        .min_w(0.0)
+        .radius(8.0)
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline);
+
+    for (idx, &action) in BindAction::ALL_CUSTOMIZABLE.iter().enumerate() {
+        if idx > 0 {
+            table = table.child(
+                el().key(format!("settings-bind-div-{idx}"))
+                    .w_full()
+                    .h(1.0)
+                    .fill(tokens.border_hairline),
+            );
+        }
+        let is_recording = ui.recording_action == Some(action);
+        let override_chord = overrides.get(&action).copied();
+        let display_chord = override_chord
+            .unwrap_or_else(|| action.default_primary_chord())
+            .display_label();
+        let pill_label = if is_recording {
+            "按下新快捷键，Esc 取消".to_owned()
+        } else {
+            display_chord
+        };
+
+        let mut row_el = row()
+            .key(format!("settings-bind-row-{action:?}"))
+            .w_full()
+            .px(12.0)
+            .py(8.0)
+            .gap(8.0)
+            .items_center()
+            .child(
+                text(action.display_label())
+                    .font(TextStyle::new(11.5, 400.0))
+                    .color(tokens.terminal_fg),
+            )
+            .child(spacer())
+            .child(
+                el().key(settings_bind_record_btn_key(action))
+                    .role("button")
+                    .label(format!("修改快捷键：{}", action.display_label()))
+                    .h(24.0)
+                    .px(8.0)
+                    .radius(5.0)
+                    .items_center()
+                    .justify_center()
+                    .fill(if is_recording {
+                        tokens.switch_on_bg.alpha(0.22)
+                    } else if override_chord.is_some() {
+                        tokens.active_bg
+                    } else {
+                        tokens.chrome_bg
+                    })
+                    .border(
+                        1.0,
+                        if is_recording {
+                            tokens.switch_on_bg
+                        } else {
+                            tokens.border_strong
+                        },
+                    )
+                    .hover_fill(tokens.hover_bg)
+                    .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                        let kb_ui = &mut app.app_state.shell_ui.keybinds_ui;
+                        kb_ui.error = None;
+                        kb_ui.notice = None;
+                        kb_ui.confirm_reset_all = false;
+                        if kb_ui.recording_action == Some(action) {
+                            kb_ui.recording_action = None;
+                        } else {
+                            kb_ui.recording_action = Some(action);
+                        }
+                        tx.instant();
+                    })
+                    .child(
+                        text(pill_label)
+                            .font(
+                                TextStyle::new(10.5, if is_recording { 600.0 } else { 500.0 })
+                                    .mono(),
+                            )
+                            .color(if is_recording {
+                                tokens.switch_on_bg
+                            } else {
+                                tokens.terminal_fg
+                            })
+                            .single_line(),
+                    ),
+            );
+
+        if override_chord.is_some() {
+            row_el = row_el.child(
+                el().key(settings_bind_reset_btn_key(action))
+                    .role("button")
+                    .label(format!("重置快捷键：{}", action.display_label()))
+                    .h(24.0)
+                    .px(7.0)
+                    .radius(5.0)
+                    .items_center()
+                    .justify_center()
+                    .fill(tokens.chrome_bg)
+                    .border(1.0, tokens.border_hairline)
+                    .hover_fill(tokens.hover_bg)
+                    .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                        let kb_ui = &mut app.app_state.shell_ui.keybinds_ui;
+                        kb_ui.recording_action = None;
+                        kb_ui.error = None;
+                        kb_ui.confirm_reset_all = false;
+                        kb_ui.notice = Some(format!(
+                            "已将「{}」恢复为默认快捷键。",
+                            action.display_label()
+                        ));
+                        on_command(app, AppCommand::ResetKeybindOverride { action }, tx);
+                        tx.instant();
+                    })
+                    .child(
+                        text("重置")
+                            .font(TextStyle::new(10.0, 500.0))
+                            .color(tokens.fg_secondary)
+                            .single_line(),
+                    ),
+            );
+        }
+
+        table = table.child(row_el);
+    }
+
+    table = table
+        .child(
+            el().key("settings-bind-div-pty-guard")
+                .w_full()
+                .h(1.0)
+                .fill(tokens.border_hairline),
+        )
+        .child(bind_row(
+            "Ctrl+C / Ctrl+R / Ctrl+L / Vim",
+            "100% 透传 PTY（不可覆盖）",
+            tokens,
+        ));
+
+    tab_col.child(table)
 }
 
 fn format_utc_hms(unix_secs: u64) -> String {

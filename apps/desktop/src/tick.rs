@@ -6,12 +6,14 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 use app_kernel::{
-    AppCommand, AppEvent, BindAction, CommandBatchSource, DEFAULT_BINDS, Environment,
-    HostExplorerHost, HostId, KeyRouteOutcome, MetricsHost, OpenHostTarget, PaneId, PersistTarget,
-    PluginKind, PluginSettings, PtySendResult, RedactedString, SelectionExtractPurpose, SftpHost,
-    SftpTargetContext, SnippetsHost, SplitAxis, SplitId, TabId, TerminalAppearanceSettings,
-    TerminalHost, TunnelHost, VaultHost, VaultLockState, VaultStatusProjection, VaultUnlockMode,
-    WorkspaceHost, WorkspaceLayout, WorkspaceVisibilityDiff, resolve_bind, route_key_layered,
+    AppCommand, AppEvent, Bind, BindAction, CommandBatchSource, DEFAULT_BINDS, Environment,
+    HostExplorerHost, HostId, KeyChord, KeyRouteOutcome, KeybindOverrides, MetricsHost,
+    OpenHostTarget, PaneId, PersistTarget, PluginKind, PluginSettings, PtySendResult,
+    RedactedString, SelectionExtractPurpose, SftpHost, SftpTargetContext, SnippetsHost, SplitAxis,
+    SplitId, TabId, TerminalAppearanceSettings, TerminalHost, TunnelHost, VaultHost,
+    VaultLockState, VaultStatusProjection, VaultUnlockMode, WorkspaceHost, WorkspaceLayout,
+    WorkspaceVisibilityDiff, effective_binds, resolve_bind_with, route_key_layered,
+    validate_keybind_override,
 };
 use app_kit::EnvironmentTokens;
 use bytes::Bytes;
@@ -542,6 +544,8 @@ pub struct AppState {
     pub snippets: SnippetsState,
     pub shell_ui: DesktopShellUi,
     pub terminal_appearance: TerminalAppearanceSettings,
+    pub keybind_overrides: KeybindOverrides,
+    pub effective_binds: Vec<Bind>,
     pub tab_command_alerts: BTreeMap<TabId, TabCommandAlert>,
     /// Per-**Tab** interactive multi-**Pane** broadcast targets (presence = broadcast active).
     pub broadcast_tabs: HashMap<TabId, std::collections::BTreeSet<PaneId>>,
@@ -561,6 +565,7 @@ pub struct AppState {
     plugin_derive_dirty: bool,
     last_host_plugin_settings: Option<PluginSettings>,
     last_host_terminal_appearance: Option<TerminalAppearanceSettings>,
+    last_host_keybind_overrides: Option<KeybindOverrides>,
     pending_terminal_appearance_sync: bool,
     auto_expect_hosts: HashMap<HostId, bool>,
     bastion_interaction_panes: HashSet<PaneId>,
@@ -627,6 +632,8 @@ impl AppState {
             snippets: SnippetsState::new(),
             shell_ui: DesktopShellUi::new(),
             terminal_appearance: TerminalAppearanceSettings::default(),
+            keybind_overrides: KeybindOverrides::new(),
+            effective_binds: DEFAULT_BINDS.to_vec(),
             tab_command_alerts: BTreeMap::new(),
             broadcast_tabs: HashMap::new(),
             manual_reconnect_count: 0,
@@ -645,6 +652,7 @@ impl AppState {
             plugin_derive_dirty: false,
             last_host_plugin_settings: None,
             last_host_terminal_appearance: None,
+            last_host_keybind_overrides: None,
             pending_terminal_appearance_sync: false,
             auto_expect_hosts: HashMap::new(),
             bastion_interaction_panes: HashSet::new(),
@@ -1183,6 +1191,15 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
                 changed = true;
             }
         }
+        let host_keybinds = host.keybind_overrides();
+        if state.last_host_keybind_overrides.as_ref() != Some(&host_keybinds) {
+            state.last_host_keybind_overrides = Some(host_keybinds.clone());
+            if state.keybind_overrides != host_keybinds {
+                state.keybind_overrides = host_keybinds;
+                state.effective_binds = effective_binds(&state.keybind_overrides);
+                changed = true;
+            }
+        }
     }
     // Non-blocking drain of background `--plugin-hot` / manual reloaded JS sources (zero UI disk I/O).
     if state.plugin_runtime.ingest_hot_reloads() {
@@ -1374,7 +1391,47 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     }
                     true
                 } else if state.shell_ui.settings_open || state.shell_ui.ssh_diag_open {
-                    if key == TerminalKey::Escape {
+                    if state.shell_ui.settings_open
+                        && state.shell_ui.settings_tab == crate::ui_overlays::SettingsTab::Binds
+                        && let Some(action) = state.shell_ui.keybinds_ui.recording_action
+                    {
+                        host.record_vault_activity(frame.now_secs);
+                        if key == TerminalKey::Escape {
+                            state.shell_ui.keybinds_ui.recording_action = None;
+                            state.shell_ui.keybinds_ui.error = None;
+                        } else if let Some(chord) = KeyChord::from_terminal_key(&key, mods) {
+                            match validate_keybind_override(action, chord, &state.keybind_overrides)
+                            {
+                                Ok(validated) => {
+                                    state.shell_ui.keybinds_ui.recording_action = None;
+                                    state.shell_ui.keybinds_ui.error = None;
+                                    state.shell_ui.keybinds_ui.confirm_reset_all = false;
+                                    state.shell_ui.keybinds_ui.notice = Some(format!(
+                                        "已将「{}」快捷键更新为 {}。",
+                                        action.display_label(),
+                                        validated.display_label()
+                                    ));
+                                    TerminalHost::push_command(
+                                        host,
+                                        AppCommand::SetKeybindOverride {
+                                            action,
+                                            chord: validated,
+                                        },
+                                    );
+                                }
+                                Err(reason) => {
+                                    state.shell_ui.keybinds_ui.error = Some(reason);
+                                    state.shell_ui.keybinds_ui.notice = None;
+                                }
+                            }
+                        } else {
+                            state.shell_ui.keybinds_ui.error = Some(
+                                "暂不支持该按键，请使用 字母/数字/符号 或 PageUp/PageDown/Home/End 组合键（Esc 取消）。"
+                                    .to_owned(),
+                            );
+                            state.shell_ui.keybinds_ui.notice = None;
+                        }
+                    } else if key == TerminalKey::Escape {
                         state.shell_ui.close_settings();
                         state.shell_ui.ssh_diag_open = false;
                     }
@@ -2251,12 +2308,14 @@ fn reset_ui_on_vault_lock(state: &mut AppState) {
     state.vault_dirty_since = None;
     state.last_host_plugin_settings = None;
     state.last_host_terminal_appearance = None;
+    state.last_host_keybind_overrides = None;
     state.pending_terminal_appearance_sync = false;
     state.shell_ui.close_all_popovers();
     state.shell_ui.vault_security.reset_all();
     state.shell_ui.vault_backup.reset_all();
     state.shell_ui.ssh_key_manager.clear_transient();
     state.shell_ui.plugin_settings_ui.clear_transient();
+    state.shell_ui.keybinds_ui.clear_transient();
     state.shell_ui.recording_toast = None;
 }
 
@@ -3106,7 +3165,10 @@ fn route_command(
         | AppCommand::DeleteKnownHostEntry { .. }
         | AppCommand::SetProdAutoRecordSessions { .. }
         | AppCommand::SetSessionLogDir { .. }
-        | AppCommand::SetHostAutoRecordSession { .. }) => {
+        | AppCommand::SetHostAutoRecordSession { .. }
+        | AppCommand::SetKeybindOverride { .. }
+        | AppCommand::ResetKeybindOverride { .. }
+        | AppCommand::ResetAllKeybindOverrides) => {
             let was_synced = state.vault_status.sync_right_drawer_across_tabs;
             let pending_switch_op = match &cmd {
                 AppCommand::SwitchVaultToArgon2 { .. } => {
@@ -3136,6 +3198,12 @@ fn route_command(
             let handled = host.handle_vault_command(cmd, now_secs);
             state.vault_status = host.vault_status();
             state.vault_unlock_in_flight = host.vault_unlock_in_flight();
+            let updated_keybinds = host.keybind_overrides();
+            if state.keybind_overrides != updated_keybinds {
+                state.keybind_overrides = updated_keybinds.clone();
+                state.last_host_keybind_overrides = Some(updated_keybinds);
+                state.effective_binds = effective_binds(&state.keybind_overrides);
+            }
             if let Some(op) = pending_switch_op {
                 if host.vault_envelope_switch_in_flight() {
                     if handled {
@@ -3777,7 +3845,7 @@ fn react_focused_terminal_key(
         Some(surface) => (surface.pane_id(), surface.focused()),
         // No terminal Pane is focused (e.g. Launch canvas): still honor global workspace binds.
         None => {
-            return match resolve_bind(key, mods, false) {
+            return match resolve_bind_with(&state.effective_binds, key, mods, false) {
                 Some(BindAction::QuickConnect) => {
                     TerminalHost::push_command(host, AppCommand::RequestQuickConnect);
                     true
@@ -3791,7 +3859,7 @@ fn react_focused_terminal_key(
         }
     };
     let passes_to_terminal = is_focused
-        && route_key_layered(DEFAULT_BINDS, key, mods, true, |_, _| false)
+        && route_key_layered(&state.effective_binds, key, mods, true, |_, _| false)
             == KeyRouteOutcome::PassToTerminal;
     let broadcast_targets = state.active_broadcast_targets();
     if is_terminal_enter_key(key, mods)
@@ -3854,9 +3922,10 @@ fn react_focused_terminal_key(
         }
         return any_sent;
     }
+    let binds_snapshot = state.effective_binds.clone();
     let handled = state
         .terminal_mut(pane_id)
-        .is_some_and(|surface| surface.react_key(key, mods, host));
+        .is_some_and(|surface| surface.react_key_with_binds(&binds_snapshot, key, mods, host));
     if handled && passes_to_terminal && KeyEncoder::encode(key, mods).is_some() {
         disarm_post_connect_bastion(state, host, pane_id);
     }

@@ -363,3 +363,112 @@ fn ctrl_and_cmd_zoom_shortcuts_intercept_focused_terminal_pane() {
         );
     }
 }
+
+#[test]
+fn keybind_override_validation_blocks_pty_signals_bare_keys_and_collisions_and_routes_custom_chords()
+ {
+    use app_kernel::{
+        KeybindOverrides, effective_binds, resolve_bind_with, validate_keybind_override,
+    };
+
+    let mut overrides = KeybindOverrides::new();
+
+    // 1. Bare Ctrl+<letter> (except Ctrl+K for QuickConnect) must be rejected to keep PTY lossless.
+    for ch in ['c', 'r', 'd', 'l', 'z', 'u', 'w'] {
+        let chord = KeyChord {
+            key: KeySpec::Char(ch),
+            mods: TerminalModifiers::CTRL,
+        };
+        assert!(
+            validate_keybind_override(BindAction::NewTab, chord, &overrides).is_err(),
+            "Ctrl+{ch} must be rejected as PTY-conflicting"
+        );
+    }
+
+    // 2. Bare printable keys & bare Shift+char & bare navigation keys must be rejected.
+    assert!(
+        validate_keybind_override(
+            BindAction::QuickConnect,
+            KeyChord {
+                key: KeySpec::Char('k'),
+                mods: TerminalModifiers::NONE,
+            },
+            &overrides,
+        )
+        .is_err()
+    );
+    assert!(
+        validate_keybind_override(
+            BindAction::QuickConnect,
+            KeyChord {
+                key: KeySpec::Char('K'),
+                mods: TerminalModifiers::SHIFT,
+            },
+            &overrides,
+        )
+        .is_err()
+    );
+    assert!(
+        validate_keybind_override(
+            BindAction::ScrollPageUp,
+            KeyChord {
+                key: KeySpec::PageUp,
+                mods: TerminalModifiers::NONE,
+            },
+            &overrides,
+        )
+        .is_err()
+    );
+
+    // 3. Collision with another action's active binding must be rejected.
+    let ctrl_shift = TerminalModifiers {
+        ctrl: true,
+        shift: true,
+        ..TerminalModifiers::NONE
+    };
+    let copy_chord = KeyChord {
+        key: KeySpec::Char('c'),
+        mods: ctrl_shift,
+    };
+    assert!(
+        validate_keybind_override(BindAction::NewTab, copy_chord, &overrides).is_err(),
+        "Ctrl+Shift+C is already bound to CopySelection and must be rejected as collision"
+    );
+
+    // 4. Valid PTY-safe override (Ctrl+Shift+P -> QuickConnect) succeeds and takes effect cleanly.
+    let custom_qc = KeyChord {
+        key: KeySpec::Char('P'),
+        mods: ctrl_shift,
+    };
+    let validated = validate_keybind_override(BindAction::QuickConnect, custom_qc, &overrides)
+        .expect("Ctrl+Shift+P should be accepted");
+    assert_eq!(validated.key, KeySpec::Char('p'));
+    overrides.insert(BindAction::QuickConnect, validated);
+
+    let table = effective_binds(&overrides);
+    assert_eq!(
+        resolve_bind_with(&table, &TerminalKey::Text("p".into()), ctrl_shift, true),
+        Some(BindAction::QuickConnect)
+    );
+    // Old default Ctrl+K no longer matches QuickConnect once overridden.
+    assert_eq!(
+        resolve_bind_with(
+            &table,
+            &TerminalKey::Text("k".into()),
+            TerminalModifiers::CTRL,
+            true
+        ),
+        None
+    );
+    // Bare Ctrl+C remains 100% lossless PTY passthrough.
+    assert_eq!(
+        route_key_layered(
+            &table,
+            &TerminalKey::Text("c".into()),
+            TerminalModifiers::CTRL,
+            true,
+            |_, _| false,
+        ),
+        KeyRouteOutcome::PassToTerminal
+    );
+}

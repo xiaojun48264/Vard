@@ -390,7 +390,9 @@ impl DesktopApp {
                 | AppEvent::BroadcastStateChanged { .. }
                 | AppEvent::PaneRecordingStarted { .. }
                 | AppEvent::PaneRecordingStopped { .. }
-                | AppEvent::SessionRecordingFailed { .. } => {}
+                | AppEvent::SessionRecordingFailed { .. }
+                | AppEvent::KeybindsUpdated
+                | AppEvent::KeybindValidationFailed { .. } => {}
             }
         }
     }
@@ -3285,6 +3287,8 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                 plugin_status: &plugin_status,
                 plugin_ui: &app.app_state.shell_ui.plugin_settings_ui,
                 prod_auto_record_sessions: app.host.prod_auto_record_sessions(),
+                keybind_overrides: &app.app_state.keybind_overrides,
+                keybinds_ui: &app.app_state.shell_ui.keybinds_ui,
             },
             ui_overlays::SettingsModalCallbacks {
                 on_select_tab: |app: &mut DesktopApp, tab: SettingsTab, tx: &mut Tx| {
@@ -3292,6 +3296,7 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                         app.app_state.shell_ui.vault_security.clear_form();
                         app.app_state.shell_ui.ssh_key_manager.clear_transient();
                         app.app_state.shell_ui.plugin_settings_ui.clear_transient();
+                        app.app_state.shell_ui.keybinds_ui.clear_transient();
                     }
                     app.app_state.shell_ui.settings_tab = tab;
                     if tab == SettingsTab::VaultSecurity {

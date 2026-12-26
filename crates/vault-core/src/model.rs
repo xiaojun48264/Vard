@@ -5,7 +5,7 @@ use std::fmt;
 
 use app_kernel::{
     DEFAULT_COMMAND_ALERT_THRESHOLD_SECS, Environment, HostAuthMode, HostId, HostProxyMode,
-    HostProxySummary, PluginSettings, TerminalAppearanceSettings,
+    HostProxySummary, KeybindOverrides, PluginSettings, TerminalAppearanceSettings,
 };
 pub use app_kernel::{GroupId, SnippetId, TunnelId};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -241,6 +241,9 @@ pub struct VaultSettings {
     /// `~/.vard/recordings`).
     #[serde(default)]
     pub session_log_dir: Option<String>,
+    /// Validated PTY-safe user keybind overrides overlaid onto `DEFAULT_BINDS`.
+    #[serde(default)]
+    pub keybind_overrides: KeybindOverrides,
 }
 
 impl Default for VaultSettings {
@@ -254,6 +257,7 @@ impl Default for VaultSettings {
             command_alert_threshold_secs: DEFAULT_COMMAND_ALERT_THRESHOLD_SECS,
             prod_auto_record_sessions: false,
             session_log_dir: None,
+            keybind_overrides: KeybindOverrides::new(),
         }
     }
 }
