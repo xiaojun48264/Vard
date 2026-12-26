@@ -7,10 +7,10 @@ use std::fmt;
 use app_kernel::{
     AppCommand, BackupImportMode, BuiltInRuleSummary, DEFAULT_TERMINAL_FONT_SIZE,
     DEFAULT_TERMINAL_LINE_HEIGHT_PCT, DangerSeverity, Environment, GroupId, HighlightColorPreset,
-    HostId, HostSummary, MAX_TERMINAL_FONT_SIZE, MAX_TERMINAL_LINE_HEIGHT_PCT,
-    MIN_TERMINAL_FONT_SIZE, MIN_TERMINAL_LINE_HEIGHT_PCT, PaneId, PluginKind,
-    PluginRuntimeStatusProjection, PluginSettings, TabId, TerminalAppearanceSettings,
-    TerminalColorScheme, TerminalCursorStyle, VaultHost,
+    HostId, HostSummary, KnownHostEntrySummary, MAX_TERMINAL_FONT_SIZE,
+    MAX_TERMINAL_LINE_HEIGHT_PCT, MIN_TERMINAL_FONT_SIZE, MIN_TERMINAL_LINE_HEIGHT_PCT, PaneId,
+    PluginKind, PluginRuntimeStatusProjection, PluginSettings, SshKeySummary, TabId,
+    TerminalAppearanceSettings, TerminalColorScheme, TerminalCursorStyle, VaultHost,
 };
 use app_kit::{EnvironmentTokens, icons};
 use rune::{
@@ -42,6 +42,34 @@ pub const SETTINGS_VAULT_BACKUP_EXPORT_BTN_KEY: &str = "settings-vault-backup-ex
 pub const SETTINGS_VAULT_BACKUP_IMPORT_BTN_KEY: &str = "settings-vault-backup-import-btn";
 pub const SETTINGS_VAULT_BACKUP_NOTICE_KEY: &str = "settings-vault-backup-notice";
 pub const SETTINGS_VAULT_BACKUP_ERROR_KEY: &str = "settings-vault-backup-error";
+pub const SETTINGS_SSH_KEY_MANAGER_CARD_KEY: &str = "settings-ssh-key-manager-card";
+pub const SETTINGS_SSH_KEY_REFRESH_BTN_KEY: &str = "settings-ssh-key-refresh-btn";
+pub const SETTINGS_SSH_KEY_FILENAME_INPUT_KEY: &str = "settings-ssh-key-filename-input";
+pub const SETTINGS_SSH_KEY_COMMENT_INPUT_KEY: &str = "settings-ssh-key-comment-input";
+pub const SETTINGS_SSH_KEY_PASSPHRASE_INPUT_KEY: &str = "settings-ssh-key-passphrase-input";
+pub const SETTINGS_SSH_KEY_GENERATE_BTN_KEY: &str = "settings-ssh-key-generate-btn";
+pub const SETTINGS_SSH_KEY_NOTICE_KEY: &str = "settings-ssh-key-notice";
+pub const SETTINGS_SSH_KEY_ERROR_KEY: &str = "settings-ssh-key-error";
+pub const SETTINGS_SSH_KEY_DEPLOY_HOST_CYCLE_BTN_KEY: &str = "settings-ssh-key-deploy-host-btn";
+pub const SETTINGS_KNOWN_HOSTS_CARD_KEY: &str = "settings-known-hosts-card";
+pub const SETTINGS_KNOWN_HOSTS_FILTER_INPUT_KEY: &str = "settings-known-hosts-filter-input";
+pub const SETTINGS_KNOWN_HOSTS_NOTICE_KEY: &str = "settings-known-hosts-notice";
+pub const SETTINGS_KNOWN_HOSTS_ERROR_KEY: &str = "settings-known-hosts-error";
+pub const SETTINGS_VAULT_SUBTAB_PROTECTION_KEY: &str = "settings-vault-subtab-protection";
+pub const SETTINGS_VAULT_SUBTAB_SSH_KEYS_KEY: &str = "settings-vault-subtab-ssh-keys";
+pub const SETTINGS_VAULT_SUBTAB_KNOWN_HOSTS_KEY: &str = "settings-vault-subtab-known-hosts";
+
+pub fn settings_ssh_key_copy_btn_key(name: &str) -> String {
+    format!("settings-ssh-key-copy-{name}")
+}
+
+pub fn settings_ssh_key_deploy_btn_key(name: &str) -> String {
+    format!("settings-ssh-key-deploy-{name}")
+}
+
+pub fn settings_known_host_delete_btn_key(line_number: usize) -> String {
+    format!("settings-known-host-delete-{line_number}")
+}
 pub const VAULT_BACKUP_EXPORT_MODAL_KEY: &str = "vard-vault-backup-export-modal";
 pub const VAULT_BACKUP_IMPORT_MODAL_KEY: &str = "vard-vault-backup-import-modal";
 pub const VAULT_BACKUP_PASSWORD_KEY: &str = "vault-backup-password";
@@ -495,6 +523,103 @@ pub enum PendingDeleteTarget {
     },
     Tunnel(app_kernel::TunnelId),
     Snippet(app_kernel::SnippetId),
+    KnownHostEntry {
+        line_number: usize,
+        expected_fingerprint: String,
+    },
+}
+
+/// Builds a Universal Secondary Delete Confirmation Modal (`click_outside = false`, `Enter`
+/// blocked) before removing a `~/.ssh/known_hosts` entry.
+pub fn known_host_delete_confirm_state(
+    line_number: usize,
+    host_pattern: String,
+    fingerprint: String,
+    is_hashed: bool,
+) -> DeleteConfirmState {
+    let display_host = if is_hashed {
+        format!("已哈希主机条目（第 {line_number} 行）")
+    } else {
+        host_pattern.clone()
+    };
+    DeleteConfirmState {
+        badge: "KNOWN_HOSTS".to_owned(),
+        env: None,
+        host_name: None,
+        title: "移除已知主机指纹？".to_owned(),
+        desc: "确认后将原子重写 ~/.ssh/known_hosts 并移除该行记录（其余注释、哈希条目与主机记录保持不变）；下次连接该主机时将重新进行首次信任确认。".to_owned(),
+        target_text: format!("{display_host}\n{fingerprint}"),
+        target: PendingDeleteTarget::KnownHostEntry {
+            line_number,
+            expected_fingerprint: fingerprint,
+        },
+    }
+}
+
+/// Sub-view selector inside `Settings → Vault 与安全`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VaultSecuritySubTab {
+    #[default]
+    VaultProtection,
+    SshKeys,
+    KnownHosts,
+}
+
+/// Transient UI state for SSH Key Manager & `~/.ssh/known_hosts` Manager inside
+/// `Settings → Vault 与安全`.
+#[derive(Default)]
+pub struct SshKeyManagerUiState {
+    pub active_sub_tab: VaultSecuritySubTab,
+    pub key_filename_edit: TextEdit,
+    pub key_comment_edit: TextEdit,
+    pub key_passphrase_edit: TextEdit,
+    pub known_hosts_filter_edit: TextEdit,
+    pub selected_deploy_host_id: Option<HostId>,
+    pub keys: Vec<SshKeySummary>,
+    pub known_hosts: Vec<KnownHostEntrySummary>,
+    pub keygen_in_flight: bool,
+    pub deploy_in_flight: bool,
+    pub known_hosts_in_flight: bool,
+    pub key_notice: Option<String>,
+    pub key_error: Option<String>,
+    pub known_hosts_notice: Option<String>,
+    pub known_hosts_error: Option<String>,
+}
+
+impl fmt::Debug for SshKeyManagerUiState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SshKeyManagerUiState")
+            .field("key_filename", &self.key_filename_edit.text)
+            .field("key_passphrase", &"[REDACTED]")
+            .field("keys_len", &self.keys.len())
+            .field("known_hosts_len", &self.known_hosts.len())
+            .field("keygen_in_flight", &self.keygen_in_flight)
+            .field("deploy_in_flight", &self.deploy_in_flight)
+            .field("known_hosts_in_flight", &self.known_hosts_in_flight)
+            .finish()
+    }
+}
+
+impl Drop for SshKeyManagerUiState {
+    fn drop(&mut self) {
+        self.clear_sensitive_inputs();
+    }
+}
+
+impl SshKeyManagerUiState {
+    pub fn clear_sensitive_inputs(&mut self) {
+        let mut raw = std::mem::take(&mut self.key_passphrase_edit.text);
+        raw.zeroize();
+        self.key_passphrase_edit.replace_text("");
+    }
+
+    pub fn clear_transient(&mut self) {
+        self.clear_sensitive_inputs();
+        self.key_notice = None;
+        self.key_error = None;
+        self.known_hosts_notice = None;
+        self.known_hosts_error = None;
+    }
 }
 
 /// Universal Secondary Delete Confirmation Modal state (`Enter` NEVER confirms!).
@@ -551,6 +676,7 @@ pub struct DesktopShellUi {
     pub settings_tab: SettingsTab,
     pub vault_security: VaultSecurityFormState,
     pub vault_backup: VaultBackupModalState,
+    pub ssh_key_manager: SshKeyManagerUiState,
     pub plugin_settings_ui: PluginSettingsFormState,
     pub ssh_diag_open: bool,
     pub launch_mode: bool,
@@ -585,6 +711,7 @@ impl DesktopShellUi {
     pub fn close_settings(&mut self) {
         self.settings_open = false;
         self.vault_security.clear_form();
+        self.ssh_key_manager.clear_transient();
         self.plugin_settings_ui.clear_transient();
         if !self.vault_backup.in_flight {
             self.vault_backup.close();
@@ -1878,6 +2005,8 @@ pub struct SettingsModalProps<'a> {
     pub command_alert_threshold_secs: u64,
     pub vault_status: &'a app_kernel::VaultStatusProjection,
     pub vault_security: &'a VaultSecurityFormState,
+    pub ssh_key_manager: &'a SshKeyManagerUiState,
+    pub hosts: &'a [HostSummary],
     pub plugin_settings: &'a PluginSettings,
     pub plugin_status: &'a PluginRuntimeStatusProjection,
     pub plugin_ui: &'a PluginSettingsFormState,
@@ -1897,6 +2026,12 @@ pub struct SettingsModalCallbacks {
     pub on_select_auto_lock_timeout: fn(&mut DesktopApp, Option<u64>, &mut Tx),
     pub on_open_backup_export: fn(&mut DesktopApp, &mut Tx),
     pub on_open_backup_import: fn(&mut DesktopApp, &mut Tx),
+    pub on_refresh_ssh_key_manager: fn(&mut DesktopApp, &mut Tx),
+    pub on_generate_ed25519_key: fn(&mut DesktopApp, &mut Tx),
+    pub on_copy_ssh_public_key: fn(&mut DesktopApp, String, String, &mut Tx),
+    pub on_deploy_ssh_public_key: fn(&mut DesktopApp, HostId, String, &mut Tx),
+    pub on_cycle_deploy_host: fn(&mut DesktopApp, &mut Tx),
+    pub on_request_delete_known_host: fn(&mut DesktopApp, usize, String, String, bool, &mut Tx),
     pub on_close: fn(&mut DesktopApp, &mut Tx),
 }
 
@@ -1917,6 +2052,8 @@ pub fn build_settings_modal(
         command_alert_threshold_secs,
         vault_status,
         vault_security,
+        ssh_key_manager,
+        hosts,
         plugin_settings,
         plugin_status,
         plugin_ui,
@@ -1933,6 +2070,12 @@ pub fn build_settings_modal(
         on_select_auto_lock_timeout,
         on_open_backup_export,
         on_open_backup_import,
+        on_refresh_ssh_key_manager,
+        on_generate_ed25519_key,
+        on_copy_ssh_public_key,
+        on_deploy_ssh_public_key,
+        on_cycle_deploy_host,
+        on_request_delete_known_host,
         on_close,
     } = callbacks;
     let on_select_theme = move |app: &mut DesktopApp, mode: ThemeMode, tx: &mut Tx| {
@@ -2801,9 +2944,136 @@ pub fn build_settings_modal(
                 vault_tab_col = vault_tab_col.child(backup_card);
             }
 
-            vault_tab_col
+            match ssh_key_manager.active_sub_tab {
+                VaultSecuritySubTab::VaultProtection => vault_tab_col,
+                VaultSecuritySubTab::SshKeys => col()
+                    .key("settings-tab-body-ssh-keys")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .child(build_ssh_key_manager_card(
+                        ssh_key_manager,
+                        hosts,
+                        on_refresh_ssh_key_manager,
+                        on_generate_ed25519_key,
+                        on_copy_ssh_public_key,
+                        on_deploy_ssh_public_key,
+                        on_cycle_deploy_host,
+                        tokens,
+                    )),
+                VaultSecuritySubTab::KnownHosts => col()
+                    .key("settings-tab-body-known-hosts")
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .child(build_known_hosts_manager_card(
+                        ssh_key_manager,
+                        on_refresh_ssh_key_manager,
+                        on_request_delete_known_host,
+                        tokens,
+                    )),
+            }
         }
     };
+
+    let mut modal_header = row()
+        .key("settings-modal-header")
+        .w_full()
+        .px(20.0)
+        .py(13.0)
+        .gap(10.0)
+        .items_center()
+        .child(
+            text(section_title)
+                .font(TextStyle::new(13.5, 600.0))
+                .color(tokens.terminal_fg)
+                .single_line(),
+        );
+
+    if active_tab == SettingsTab::VaultSecurity {
+        let sub_tabs: [(VaultSecuritySubTab, &'static str, &'static str); 3] = [
+            (
+                VaultSecuritySubTab::VaultProtection,
+                SETTINGS_VAULT_SUBTAB_PROTECTION_KEY,
+                "凭据库",
+            ),
+            (
+                VaultSecuritySubTab::SshKeys,
+                SETTINGS_VAULT_SUBTAB_SSH_KEYS_KEY,
+                "SSH 密钥",
+            ),
+            (
+                VaultSecuritySubTab::KnownHosts,
+                SETTINGS_VAULT_SUBTAB_KNOWN_HOSTS_KEY,
+                "已知主机",
+            ),
+        ];
+        let mut sub_tab_bar = row()
+            .key("settings-vault-subtab-bar")
+            .h(24.0)
+            .px(2.0)
+            .py(2.0)
+            .gap(2.0)
+            .radius(6.0)
+            .fill(tokens.chrome_bg)
+            .border(1.0, tokens.border_hairline)
+            .items_center();
+
+        for (sub_tab, key, label) in sub_tabs {
+            let active = ssh_key_manager.active_sub_tab == sub_tab;
+            sub_tab_bar = sub_tab_bar.child(
+                el().key(key)
+                    .role("tab")
+                    .label(label)
+                    .h(20.0)
+                    .px(8.0)
+                    .radius(4.0)
+                    .items_center()
+                    .justify_center()
+                    .fill(if active {
+                        tokens.active_bg
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover_fill(if active {
+                        tokens.active_bg
+                    } else {
+                        tokens.hover_bg
+                    })
+                    .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                        app.app_state.shell_ui.ssh_key_manager.active_sub_tab = sub_tab;
+                        if sub_tab != VaultSecuritySubTab::VaultProtection {
+                            on_refresh_ssh_key_manager(app, tx);
+                        }
+                    })
+                    .child(
+                        text(label)
+                            .font(TextStyle::new(10.5, if active { 600.0 } else { 400.0 }))
+                            .color(if active {
+                                tokens.terminal_fg
+                            } else {
+                                tokens.fg_muted
+                            })
+                            .single_line(),
+                    ),
+            );
+        }
+        modal_header = modal_header.child(sub_tab_bar);
+    }
+
+    modal_header = modal_header.child(spacer()).child(
+        el().role("button")
+            .label("关闭设置")
+            .size(24.0, 24.0)
+            .radius(4.0)
+            .items_center()
+            .justify_center()
+            .hover_fill(tokens.hover_bg)
+            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                on_close(app, tx);
+            })
+            .child(icon(&icons::CLOSE, 12.0).color(tokens.fg_muted)),
+    );
 
     let content_pane = col()
         .key("settings-content-pane")
@@ -2811,33 +3081,7 @@ pub fn build_settings_modal(
         .grow(1.0)
         .min_w(0.0)
         .h_full()
-        .child(
-            row()
-                .key("settings-modal-header")
-                .w_full()
-                .px(20.0)
-                .py(13.0)
-                .items_center()
-                .child(
-                    text(section_title)
-                        .font(TextStyle::new(13.5, 600.0))
-                        .color(tokens.terminal_fg),
-                )
-                .child(spacer())
-                .child(
-                    el().role("button")
-                        .label("关闭设置")
-                        .size(24.0, 24.0)
-                        .radius(4.0)
-                        .items_center()
-                        .justify_center()
-                        .hover_fill(tokens.hover_bg)
-                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
-                            on_close(app, tx);
-                        })
-                        .child(icon(&icons::CLOSE, 12.0).color(tokens.fg_muted)),
-                ),
-        )
+        .child(modal_header)
         .child(
             el().key("settings-div-top")
                 .w_full()
@@ -2909,6 +3153,719 @@ pub fn build_settings_modal(
         .child(content_pane);
 
     push_centered_modal(card, tokens, on_close, overlays);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_ssh_key_manager_card(
+    ssh_key_manager: &SshKeyManagerUiState,
+    hosts: &[HostSummary],
+    on_refresh: fn(&mut DesktopApp, &mut Tx),
+    on_generate: fn(&mut DesktopApp, &mut Tx),
+    on_copy_pubkey: fn(&mut DesktopApp, String, String, &mut Tx),
+    on_deploy_pubkey: fn(&mut DesktopApp, HostId, String, &mut Tx),
+    on_cycle_deploy_host: fn(&mut DesktopApp, &mut Tx),
+    tokens: &EnvironmentTokens,
+) -> El {
+    let selected_host = ssh_key_manager
+        .selected_deploy_host_id
+        .and_then(|id| hosts.iter().find(|h| h.host_id == id))
+        .or_else(|| hosts.first());
+
+    let deploy_host_label = selected_host
+        .map(|h| {
+            if !h.label.is_empty() {
+                h.label.clone()
+            } else {
+                h.alias.clone()
+            }
+        })
+        .unwrap_or_else(|| "暂无可用主机".to_owned());
+
+    let gen_busy = ssh_key_manager.keygen_in_flight;
+    let deploy_busy = ssh_key_manager.deploy_in_flight;
+    let gen_btn_label = if gen_busy {
+        "正在生成..."
+    } else {
+        "生成 Ed25519 密钥"
+    };
+
+    let mut card = col()
+        .key(SETTINGS_SSH_KEY_MANAGER_CARD_KEY)
+        .w_full()
+        .min_w(0.0)
+        .px(14.0)
+        .py(11.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("SSH 密钥管理")
+                                .font(TextStyle::new(12.0, 500.0))
+                                .color(tokens.terminal_fg),
+                        )
+                        .child(
+                            text("在 ~/.ssh 中生成 Ed25519 密钥对、查看本地与凭据库关联公钥指纹，并安全部署公钥至目标主机。")
+                                .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                                .color(tokens.fg_muted)
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    el().key(SETTINGS_SSH_KEY_REFRESH_BTN_KEY)
+                        .role("button")
+                        .label("刷新密钥列表")
+                        .h(26.0)
+                        .px(10.0)
+                        .radius(6.0)
+                        .items_center()
+                        .justify_center()
+                        .fill(tokens.chrome_bg)
+                        .border(1.0, tokens.border_strong)
+                        .hover_fill(tokens.hover_bg)
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_refresh(app, tx);
+                        })
+                        .child(
+                            text("刷新")
+                                .font(TextStyle::new(11.0, 500.0))
+                                .color(tokens.terminal_fg)
+                                .single_line(),
+                        ),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .items_center()
+                .child(
+                    row()
+                        .key(SETTINGS_SSH_KEY_FILENAME_INPUT_KEY)
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h(28.0)
+                        .px(8.0)
+                        .items_center()
+                        .radius(6.0)
+                        .fill(tokens.chrome_bg)
+                        .border(1.0, tokens.border_strong)
+                        .child(
+                            el().w(0.0).grow(1.0).min_w(0.0).child(
+                                TextInput::new(&ssh_key_manager.key_filename_edit)
+                                    .label("密钥文件名")
+                                    .placeholder("文件名（如 id_ed25519_vard）")
+                                    .plain()
+                                    .width(None)
+                                    .height(22.0)
+                                    .text_style(TextStyle::new(11.5, 400.0).mono().lh(16.0))
+                                    .on_edit(|app: &mut DesktopApp| {
+                                        &mut app.app_state.shell_ui.ssh_key_manager.key_filename_edit
+                                    })
+                                    .on_change(|app: &mut DesktopApp, _tx: &mut Tx| {
+                                        app.app_state.shell_ui.ssh_key_manager.key_error = None;
+                                    })
+                                    .build(&tokens.kit),
+                            ),
+                        ),
+                )
+                .child(
+                    row()
+                        .key(SETTINGS_SSH_KEY_COMMENT_INPUT_KEY)
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h(28.0)
+                        .px(8.0)
+                        .items_center()
+                        .radius(6.0)
+                        .fill(tokens.chrome_bg)
+                        .border(1.0, tokens.border_strong)
+                        .child(
+                            el().w(0.0).grow(1.0).min_w(0.0).child(
+                                TextInput::new(&ssh_key_manager.key_comment_edit)
+                                    .label("密钥注释")
+                                    .placeholder("可选注释（如 ops@vard）")
+                                    .plain()
+                                    .width(None)
+                                    .height(22.0)
+                                    .text_style(TextStyle::new(11.5, 400.0).mono().lh(16.0))
+                                    .on_edit(|app: &mut DesktopApp| {
+                                        &mut app.app_state.shell_ui.ssh_key_manager.key_comment_edit
+                                    })
+                                    .build(&tokens.kit),
+                            ),
+                        ),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    row()
+                        .key(SETTINGS_SSH_KEY_PASSPHRASE_INPUT_KEY)
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h(28.0)
+                        .px(8.0)
+                        .gap(6.0)
+                        .items_center()
+                        .radius(6.0)
+                        .fill(tokens.chrome_bg)
+                        .border(1.0, tokens.border_strong)
+                        .child(icon(&icons::LOCK, 11.5).color(tokens.fg_muted))
+                        .child(
+                            el().w(0.0).grow(1.0).min_w(0.0).child(
+                                TextInput::new(&ssh_key_manager.key_passphrase_edit)
+                                    .label("密钥保护口令")
+                                    .placeholder("可选口令（留空则生成无口令私钥）")
+                                    .secure()
+                                    .plain()
+                                    .width(None)
+                                    .height(22.0)
+                                    .text_style(TextStyle::new(11.5, 400.0).mono().lh(16.0))
+                                    .on_edit(|app: &mut DesktopApp| {
+                                        &mut app
+                                            .app_state
+                                            .shell_ui
+                                            .ssh_key_manager
+                                            .key_passphrase_edit
+                                    })
+                                    .on_submit(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                        if !app.app_state.shell_ui.ssh_key_manager.keygen_in_flight {
+                                            on_generate(app, tx);
+                                        }
+                                    })
+                                    .build(&tokens.kit),
+                            ),
+                        ),
+                )
+                .child(
+                    el().key(SETTINGS_SSH_KEY_GENERATE_BTN_KEY)
+                        .role("button")
+                        .label(gen_btn_label)
+                        .h(28.0)
+                        .px(12.0)
+                        .radius(6.0)
+                        .items_center()
+                        .justify_center()
+                        .fill(tokens.btn_primary_bg)
+                        .opacity(if gen_busy { 0.6 } else { 1.0 })
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            if !app.app_state.shell_ui.ssh_key_manager.keygen_in_flight {
+                                on_generate(app, tx);
+                            }
+                        })
+                        .child(
+                            text(gen_btn_label)
+                                .font(TextStyle::new(11.0, 600.0))
+                                .color(tokens.btn_primary_fg)
+                                .single_line(),
+                        ),
+                ),
+        );
+
+    if let Some(err) = ssh_key_manager.key_error.as_deref() {
+        card = card.child(
+            el().key(SETTINGS_SSH_KEY_ERROR_KEY)
+                .w_full()
+                .px(10.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(tokens.err_bg)
+                .child(
+                    text(err)
+                        .font(TextStyle::new(11.0, 500.0).lh(15.0))
+                        .color(tokens.err_fg)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    } else if let Some(notice) = ssh_key_manager.key_notice.as_deref() {
+        card = card.child(
+            el().key(SETTINGS_SSH_KEY_NOTICE_KEY)
+                .w_full()
+                .px(10.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(tokens.ok_bg)
+                .child(
+                    text(notice)
+                        .font(TextStyle::new(11.0, 500.0).lh(15.0))
+                        .color(tokens.ok_fg)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    }
+
+    card = card.child(
+        row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .child(
+                text("公钥部署目标主机")
+                    .font(TextStyle::new(11.0, 500.0))
+                    .color(tokens.fg_secondary)
+                    .single_line(),
+            )
+            .child(
+                el().key(SETTINGS_SSH_KEY_DEPLOY_HOST_CYCLE_BTN_KEY)
+                    .role("button")
+                    .label("切换部署目标主机")
+                    .h(24.0)
+                    .px(8.0)
+                    .radius(5.0)
+                    .items_center()
+                    .justify_center()
+                    .fill(tokens.chrome_bg)
+                    .border(1.0, tokens.border_strong)
+                    .hover_fill(tokens.hover_bg)
+                    .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                        on_cycle_deploy_host(app, tx);
+                    })
+                    .child(
+                        text(deploy_host_label)
+                            .font(TextStyle::new(11.0, 500.0).mono())
+                            .color(tokens.terminal_fg)
+                            .single_line(),
+                    ),
+            )
+            .child(spacer())
+            .child(
+                text(format!("共 {} 个本地公钥", ssh_key_manager.keys.len()))
+                    .font(TextStyle::new(10.5, 400.0))
+                    .color(tokens.fg_muted)
+                    .single_line(),
+            ),
+    );
+
+    if ssh_key_manager.keys.is_empty() {
+        card = card.child(
+            el().key("settings-ssh-keys-empty")
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .radius(6.0)
+                .fill(tokens.chrome_bg)
+                .child(
+                    text("暂未发现 ~/.ssh/*.pub 公钥文件，可在上方生成新的 Ed25519 密钥对。")
+                        .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                        .color(tokens.fg_muted)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    } else {
+        let mut list = col()
+            .key("settings-ssh-keys-list")
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0);
+        for key in &ssh_key_manager.keys {
+            let copy_name = key.name.clone();
+            let copy_pubkey = key.public_key_openssh.clone();
+            let deploy_pubkey = key.public_key_openssh.clone();
+            let deploy_target = selected_host.map(|h| h.host_id);
+            let meta = match key.comment.as_deref() {
+                Some(comment) => format!("{} · {comment}", key.algorithm),
+                None => key.algorithm.clone(),
+            };
+            let mut row_el = row()
+                .key(format!("settings-ssh-key-row-{}", key.public_key_path))
+                .w_full()
+                .min_w(0.0)
+                .px(10.0)
+                .py(7.0)
+                .gap(8.0)
+                .radius(6.0)
+                .items_center()
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_hairline)
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(6.0)
+                                .items_center()
+                                .child(
+                                    text(key.name.clone())
+                                        .font(TextStyle::new(11.5, 600.0).mono())
+                                        .color(tokens.terminal_fg)
+                                        .single_line(),
+                                )
+                                .child(
+                                    text(meta)
+                                        .font(TextStyle::new(10.5, 400.0))
+                                        .color(tokens.fg_muted)
+                                        .single_line(),
+                                ),
+                        )
+                        .child(
+                            text(key.fingerprint.clone())
+                                .font(TextStyle::new(10.0, 400.0).mono())
+                                .color(tokens.fg_secondary)
+                                .single_line(),
+                        ),
+                )
+                .child(
+                    el().key(settings_ssh_key_copy_btn_key(&key.name))
+                        .role("button")
+                        .label(format!("复制公钥 {}", key.name))
+                        .h(24.0)
+                        .px(8.0)
+                        .radius(5.0)
+                        .items_center()
+                        .justify_center()
+                        .fill(tokens.surface_bg)
+                        .border(1.0, tokens.border_strong)
+                        .hover_fill(tokens.hover_bg)
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_copy_pubkey(app, copy_name.clone(), copy_pubkey.clone(), tx);
+                        })
+                        .child(
+                            text("复制公钥")
+                                .font(TextStyle::new(10.5, 500.0))
+                                .color(tokens.terminal_fg)
+                                .single_line(),
+                        ),
+                );
+            if let Some(target_host_id) = deploy_target {
+                let deploy_label = if deploy_busy {
+                    "部署中..."
+                } else {
+                    "部署公钥"
+                };
+                row_el = row_el.child(
+                    el().key(settings_ssh_key_deploy_btn_key(&key.name))
+                        .role("button")
+                        .label(format!("部署公钥 {} 到目标主机", key.name))
+                        .h(24.0)
+                        .px(8.0)
+                        .radius(5.0)
+                        .items_center()
+                        .justify_center()
+                        .fill(tokens.btn_primary_bg)
+                        .opacity(if deploy_busy { 0.6 } else { 1.0 })
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            if !app.app_state.shell_ui.ssh_key_manager.deploy_in_flight {
+                                on_deploy_pubkey(app, target_host_id, deploy_pubkey.clone(), tx);
+                            }
+                        })
+                        .child(
+                            text(deploy_label)
+                                .font(TextStyle::new(10.5, 600.0))
+                                .color(tokens.btn_primary_fg)
+                                .single_line(),
+                        ),
+                );
+            }
+            list = list.child(row_el);
+        }
+        card = card.child(list);
+    }
+
+    card
+}
+
+fn build_known_hosts_manager_card(
+    ssh_key_manager: &SshKeyManagerUiState,
+    on_refresh: fn(&mut DesktopApp, &mut Tx),
+    on_request_delete: fn(&mut DesktopApp, usize, String, String, bool, &mut Tx),
+    tokens: &EnvironmentTokens,
+) -> El {
+    let filter_lc = ssh_key_manager
+        .known_hosts_filter_edit
+        .text
+        .trim()
+        .to_ascii_lowercase();
+    let filtered: Vec<&KnownHostEntrySummary> = ssh_key_manager
+        .known_hosts
+        .iter()
+        .filter(|entry| {
+            if filter_lc.is_empty() {
+                return true;
+            }
+            entry.host_pattern.to_ascii_lowercase().contains(&filter_lc)
+                || entry.algorithm.to_ascii_lowercase().contains(&filter_lc)
+                || entry.fingerprint.to_ascii_lowercase().contains(&filter_lc)
+                || entry
+                    .marker
+                    .as_deref()
+                    .is_some_and(|m| m.to_ascii_lowercase().contains(&filter_lc))
+        })
+        .collect();
+
+    let mut card = col()
+        .key(SETTINGS_KNOWN_HOSTS_CARD_KEY)
+        .w_full()
+        .min_w(0.0)
+        .px(14.0)
+        .py(11.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(8.0)
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(format!(
+                                "已知主机 (known_hosts) · {} 条",
+                                ssh_key_manager.known_hosts.len()
+                            ))
+                            .font(TextStyle::new(12.0, 500.0))
+                            .color(tokens.terminal_fg),
+                        )
+                        .child(
+                            text("查看、筛选并按行安全清理 ~/.ssh/known_hosts 指纹，保留注释与已哈希主机记录。")
+                                .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                                .color(tokens.fg_muted)
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    el().role("button")
+                        .label("刷新已知主机列表")
+                        .h(26.0)
+                        .px(10.0)
+                        .radius(6.0)
+                        .items_center()
+                        .justify_center()
+                        .fill(tokens.chrome_bg)
+                        .border(1.0, tokens.border_strong)
+                        .hover_fill(tokens.hover_bg)
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_refresh(app, tx);
+                        })
+                        .child(
+                            text("刷新")
+                                .font(TextStyle::new(11.0, 500.0))
+                                .color(tokens.terminal_fg)
+                                .single_line(),
+                        ),
+                ),
+        )
+        .child(
+            row()
+                .key(SETTINGS_KNOWN_HOSTS_FILTER_INPUT_KEY)
+                .w_full()
+                .h(28.0)
+                .px(8.0)
+                .gap(6.0)
+                .items_center()
+                .radius(6.0)
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_strong)
+                .child(icon(&icons::SEARCH, 11.5).color(tokens.fg_muted))
+                .child(
+                    el().w(0.0).grow(1.0).min_w(0.0).child(
+                        TextInput::new(&ssh_key_manager.known_hosts_filter_edit)
+                            .label("筛选已知主机")
+                            .placeholder("按主机名、算法或指纹筛选...")
+                            .plain()
+                            .width(None)
+                            .height(22.0)
+                            .text_style(TextStyle::new(11.5, 400.0).mono().lh(16.0))
+                            .on_edit(|app: &mut DesktopApp| {
+                                &mut app
+                                    .app_state
+                                    .shell_ui
+                                    .ssh_key_manager
+                                    .known_hosts_filter_edit
+                            })
+                            .build(&tokens.kit),
+                    ),
+                ),
+        );
+
+    if let Some(err) = ssh_key_manager.known_hosts_error.as_deref() {
+        card = card.child(
+            el().key(SETTINGS_KNOWN_HOSTS_ERROR_KEY)
+                .w_full()
+                .px(10.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(tokens.err_bg)
+                .child(
+                    text(err)
+                        .font(TextStyle::new(11.0, 500.0).lh(15.0))
+                        .color(tokens.err_fg)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    } else if let Some(notice) = ssh_key_manager.known_hosts_notice.as_deref() {
+        card = card.child(
+            el().key(SETTINGS_KNOWN_HOSTS_NOTICE_KEY)
+                .w_full()
+                .px(10.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(tokens.ok_bg)
+                .child(
+                    text(notice)
+                        .font(TextStyle::new(11.0, 500.0).lh(15.0))
+                        .color(tokens.ok_fg)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    }
+
+    if filtered.is_empty() {
+        let empty_msg = if ssh_key_manager.known_hosts.is_empty() {
+            "当前 ~/.ssh/known_hosts 暂无记录。"
+        } else {
+            "未找到匹配的已知主机记录。"
+        };
+        card = card.child(
+            el().key("settings-known-hosts-empty")
+                .w_full()
+                .px(10.0)
+                .py(8.0)
+                .radius(6.0)
+                .fill(tokens.chrome_bg)
+                .child(
+                    text(empty_msg)
+                        .font(TextStyle::new(11.0, 400.0))
+                        .color(tokens.fg_muted),
+                ),
+        );
+    } else {
+        let mut list = col()
+            .key("settings-known-hosts-list")
+            .w_full()
+            .min_w(0.0)
+            .gap(5.0);
+        for entry in filtered.into_iter().take(40) {
+            let line_number = entry.line_number;
+            let host_pattern = entry.host_pattern.clone();
+            let fingerprint = entry.fingerprint.clone();
+            let is_hashed = entry.is_hashed;
+            let display_host = if is_hashed {
+                format!("已哈希主机 (第 {line_number} 行)")
+            } else {
+                host_pattern.clone()
+            };
+            let mut title_row = row().w_full().gap(6.0).items_center().child(
+                text(display_host)
+                    .font(TextStyle::new(11.5, 600.0).mono())
+                    .color(tokens.terminal_fg)
+                    .single_line(),
+            );
+            if let Some(marker) = entry.marker.as_deref() {
+                title_row = title_row.child(
+                    el().key("marker")
+                        .px(5.0)
+                        .py(1.0)
+                        .radius(4.0)
+                        .fill(tokens.warn_bg)
+                        .child(
+                            text(marker)
+                                .font(TextStyle::new(9.5, 600.0).mono())
+                                .color(tokens.warn_fg)
+                                .single_line(),
+                        ),
+                );
+            }
+            title_row = title_row.child(
+                text(entry.algorithm.clone())
+                    .font(TextStyle::new(10.0, 400.0).mono())
+                    .color(tokens.fg_muted)
+                    .single_line(),
+            );
+            list = list.child(
+                row()
+                    .key(format!("settings-known-host-row-{line_number}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .px(10.0)
+                    .py(6.0)
+                    .gap(8.0)
+                    .radius(6.0)
+                    .items_center()
+                    .fill(tokens.chrome_bg)
+                    .border(1.0, tokens.border_hairline)
+                    .child(
+                        col()
+                            .w(0.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(title_row)
+                            .child(
+                                text(format!("第 {line_number} 行 · {}", entry.fingerprint))
+                                    .font(TextStyle::new(10.0, 400.0).mono())
+                                    .color(tokens.fg_secondary)
+                                    .single_line(),
+                            ),
+                    )
+                    .child(
+                        el().key(settings_known_host_delete_btn_key(line_number))
+                            .role("button")
+                            .label(format!("删除已知主机第 {line_number} 行"))
+                            .h(24.0)
+                            .px(8.0)
+                            .radius(5.0)
+                            .items_center()
+                            .justify_center()
+                            .fill(Color::srgb(0xEF4444).alpha(0.14))
+                            .border(1.0, Color::srgb(0xEF4444).alpha(0.35))
+                            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                on_request_delete(
+                                    app,
+                                    line_number,
+                                    host_pattern.clone(),
+                                    fingerprint.clone(),
+                                    is_hashed,
+                                    tx,
+                                );
+                            })
+                            .child(
+                                text("删除")
+                                    .font(TextStyle::new(10.5, 600.0))
+                                    .color(tokens.err_fg)
+                                    .single_line(),
+                            ),
+                    ),
+            );
+        }
+        card = card.child(list);
+    }
+
+    card
 }
 
 /// Builds the dedicated Encrypted Backup Export / Import modal rendered above Settings

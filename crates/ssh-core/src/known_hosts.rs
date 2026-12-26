@@ -35,9 +35,122 @@ pub enum KnownHostStatus {
     Revoked { fingerprint: String, line: usize },
 }
 
+/// Structured view of a single key entry inside `~/.ssh/known_hosts`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KnownHostEntry {
+    /// 1-based line number in the `known_hosts` file.
+    pub line_number: usize,
+    /// Raw OpenSSH host pattern (`host`, `[host]:port`, comma-list, or `|1|...` hashed entry).
+    pub host_pattern: String,
+    /// `true` when the host pattern uses OpenSSH HMAC-SHA1 hashing (`|1|...`).
+    pub is_hashed: bool,
+    /// Optional OpenSSH marker such as `@revoked` or `@cert-authority`.
+    pub marker: Option<String>,
+    /// Public key algorithm identifier (e.g. `ssh-ed25519`).
+    pub algorithm: String,
+    /// Canonical OpenSSH SHA-256 fingerprint (`SHA256:...`).
+    pub fingerprint: String,
+    /// Optional trailing comment stored on the line.
+    pub comment: Option<String>,
+}
+
 /// Computes the canonical OpenSSH SHA-256 fingerprint (`SHA256:...`) for `pubkey`.
 pub fn pubkey_fingerprint(pubkey: &PublicKey) -> String {
     pubkey.fingerprint(HashAlg::Sha256).to_string()
+}
+
+/// Reads and parses all valid key entries in `path` for inspection in the `known_hosts` manager.
+///
+/// Missing files return an empty list without error. Comments, blank lines, and malformed lines
+/// are skipped cleanly while preserving exact 1-based line numbers.
+pub fn list_known_hosts(path: &Path) -> io::Result<Vec<KnownHostEntry>> {
+    let contents = match fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err),
+    };
+
+    let mut entries = Vec::new();
+    for (idx, raw_line) in contents.lines().enumerate() {
+        let line_number = idx + 1;
+        let Some((marker, hosts_field, key_field)) = split_known_hosts_line(raw_line) else {
+            continue;
+        };
+        let Ok(pubkey) = PublicKey::from_openssh(key_field) else {
+            continue;
+        };
+        let comment = {
+            let raw = pubkey.comment().to_string();
+            let c = raw.trim();
+            if c.is_empty() {
+                None
+            } else {
+                Some(c.to_owned())
+            }
+        };
+        entries.push(KnownHostEntry {
+            line_number,
+            host_pattern: hosts_field.to_owned(),
+            is_hashed: hosts_field.starts_with("|1|"),
+            marker: marker.map(str::to_owned),
+            algorithm: pubkey.algorithm().to_string(),
+            fingerprint: pubkey_fingerprint(&pubkey),
+            comment,
+        });
+    }
+    Ok(entries)
+}
+
+/// Atomically deletes a single entry at 1-based `line_number` from `path` while preserving all
+/// comments, blank lines, hashed entries, markers, other host entries, and file permissions.
+///
+/// When `expected_fingerprint` is supplied, the line is only removed if its parsed key fingerprint
+/// still matches (preventing accidental deletion after concurrent external edits). Returns
+/// `Ok(true)` if the line was removed, or `Ok(false)` if no matching entry existed.
+pub fn delete_known_host_line(
+    path: &Path,
+    line_number: usize,
+    expected_fingerprint: Option<&str>,
+) -> io::Result<bool> {
+    if line_number == 0 {
+        return Ok(false);
+    }
+    let existing = match fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+
+    let mut removed = false;
+    let mut output = String::with_capacity(existing.len());
+    for (idx, raw_line) in existing.lines().enumerate() {
+        let current_line = idx + 1;
+        if current_line == line_number {
+            let Some((_, _, key_field)) = split_known_hosts_line(raw_line) else {
+                return Ok(false);
+            };
+            let Ok(pubkey) = PublicKey::from_openssh(key_field) else {
+                return Ok(false);
+            };
+            if let Some(expected_fp) = expected_fingerprint
+                && pubkey_fingerprint(&pubkey) != expected_fp
+            {
+                return Ok(false);
+            }
+            removed = true;
+            continue;
+        }
+        output.push_str(raw_line);
+        output.push('\n');
+    }
+
+    if !removed {
+        return Ok(false);
+    }
+
+    ensure_parent_dir(path)?;
+    atomic_write_private(path, output.as_bytes())?;
+    Ok(true)
 }
 
 /// Resolves the default user `~/.ssh/known_hosts` path without reading or writing `~/.ssh/config`.

@@ -10,14 +10,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use app_kernel::{
     AppCommand, AppEvent, ClosePaneOutcome, CloseTabOutcome, CreateTabOutcome, DetachedWindowId,
     Environment, GroupId, HostDraft, HostExplorerHost, HostGroupSummary, HostId, HostSummary,
-    MetricsHost, MetricsSample, MetricsTarget, OpenHostTarget, PaneId, PaneSummary, PersistTarget,
-    PtySendResult, ReattachTabOutcome, SelectionExtractPurpose, SftpEvent, SftpHost, SnippetDraft,
-    SnippetId, SnippetSummary, SnippetsHost, SplitAxis, SplitId, SplitPaneOutcome, TabId,
-    TabSummary, TearOffTabOutcome, TerminalAppearanceSettings, TerminalHost, TunnelDraft,
-    TunnelEvent, TunnelHost, TunnelId, TunnelSpec, VaultHost, VaultStatusProjection, WorkspaceHost,
-    WorkspaceLayout, WorkspaceSummary, WorkspaceVisibilityDiff,
+    KnownHostEntrySummary, MetricsHost, MetricsSample, MetricsTarget, OpenHostTarget, PaneId,
+    PaneSummary, PersistTarget, PtySendResult, ReattachTabOutcome, SelectionExtractPurpose,
+    SftpEvent, SftpHost, SnippetDraft, SnippetId, SnippetSummary, SnippetsHost, SplitAxis, SplitId,
+    SplitPaneOutcome, SshKeySummary, TabId, TabSummary, TearOffTabOutcome,
+    TerminalAppearanceSettings, TerminalHost, TunnelDraft, TunnelEvent, TunnelHost, TunnelId,
+    TunnelSpec, VaultHost, VaultStatusProjection, WorkspaceHost, WorkspaceLayout, WorkspaceSummary,
+    WorkspaceVisibilityDiff,
 };
-use crossbeam_channel::{Receiver, TryRecvError};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use parking_lot::Mutex;
 use rune::Waker;
 use ssh_core::{AuthChallenge, LocalLoopbackPty, PooledTransportHandle, SshEvent, TransportKey};
@@ -93,6 +94,11 @@ pub struct DesktopHost {
     strict_danger_guard_overrides: HashMap<HostId, bool>,
     auto_expect_overrides: HashMap<HostId, bool>,
     scene_snapshots: BTreeMap<PaneId, RenderSnapshot>,
+    tx_key_deploy_done: Sender<(HostId, Result<ssh_core::DeployKeyOutcome, String>)>,
+    rx_key_deploy_done: Receiver<(HostId, Result<ssh_core::DeployKeyOutcome, String>)>,
+    ssh_key_deploy_in_flight: bool,
+    last_ssh_key_deploy_notice: Option<String>,
+    last_ssh_key_deploy_error: Option<String>,
 }
 
 impl DesktopHost {
@@ -105,6 +111,7 @@ impl DesktopHost {
         let waker_for_metrics = Arc::clone(&waker_slot);
         let waker_for_sftp = Arc::clone(&waker_slot);
         let waker_for_tunnel = Arc::clone(&waker_slot);
+        let (tx_key_deploy_done, rx_key_deploy_done) = bounded(8);
 
         let vault = VaultRuntime::bootstrap(vault_config, waker_for_vault, 0.0);
         let metrics = DesktopMetricsRuntime::new(waker_for_metrics);
@@ -131,6 +138,11 @@ impl DesktopHost {
             strict_danger_guard_overrides: HashMap::new(),
             auto_expect_overrides: HashMap::new(),
             scene_snapshots: BTreeMap::new(),
+            tx_key_deploy_done,
+            rx_key_deploy_done,
+            ssh_key_deploy_in_flight: false,
+            last_ssh_key_deploy_notice: None,
+            last_ssh_key_deploy_error: None,
         }
     }
 
@@ -230,6 +242,7 @@ impl DesktopHost {
 
         let waker_for_sftp = Arc::clone(&waker_slot);
         let waker_for_tunnel = Arc::clone(&waker_slot);
+        let (tx_key_deploy_done, rx_key_deploy_done) = bounded(8);
         Self {
             layout,
             panes,
@@ -252,6 +265,11 @@ impl DesktopHost {
             strict_danger_guard_overrides: HashMap::new(),
             auto_expect_overrides: HashMap::new(),
             scene_snapshots: BTreeMap::new(),
+            tx_key_deploy_done,
+            rx_key_deploy_done,
+            ssh_key_deploy_in_flight: false,
+            last_ssh_key_deploy_notice: None,
+            last_ssh_key_deploy_error: None,
         }
     }
 
@@ -338,6 +356,7 @@ impl DesktopHost {
         let layout = WorkspaceLayout::single_pane(TabId(1), pane_id, host_label.clone());
         let waker_for_sftp = Arc::clone(&waker_slot);
         let waker_for_tunnel = Arc::clone(&waker_slot);
+        let (tx_key_deploy_done, rx_key_deploy_done) = bounded(8);
 
         Self {
             layout,
@@ -361,6 +380,11 @@ impl DesktopHost {
             strict_danger_guard_overrides: HashMap::new(),
             auto_expect_overrides: HashMap::new(),
             scene_snapshots: BTreeMap::new(),
+            tx_key_deploy_done,
+            rx_key_deploy_done,
+            ssh_key_deploy_in_flight: false,
+            last_ssh_key_deploy_notice: None,
+            last_ssh_key_deploy_error: None,
         }
     }
 
@@ -390,6 +414,7 @@ impl DesktopHost {
         let waker_for_sftp = Arc::clone(&waker_slot);
         let waker_for_metrics = Arc::clone(&waker_slot);
         let waker_for_tunnel = Arc::clone(&waker_slot);
+        let (tx_key_deploy_done, rx_key_deploy_done) = bounded(8);
 
         let mut extra_host_labels = HashMap::new();
         Self::record_jump_hop_labels(&mut extra_host_labels, &launch);
@@ -458,6 +483,11 @@ impl DesktopHost {
             strict_danger_guard_overrides: HashMap::new(),
             auto_expect_overrides: HashMap::new(),
             scene_snapshots: BTreeMap::new(),
+            tx_key_deploy_done,
+            rx_key_deploy_done,
+            ssh_key_deploy_in_flight: false,
+            last_ssh_key_deploy_notice: None,
+            last_ssh_key_deploy_error: None,
         }
     }
 
@@ -1412,7 +1442,41 @@ impl TickHost for DesktopHost {
     }
 
     fn ingest_vault(&mut self, now_secs: f64) -> bool {
-        self.vault.ingest(now_secs, &mut self.events)
+        let mut changed = self.vault.ingest(now_secs, &mut self.events);
+        while let Ok((host_id, result)) = self.rx_key_deploy_done.try_recv() {
+            self.ssh_key_deploy_in_flight = false;
+            changed = true;
+            let host_label = self
+                .vault
+                .resolve_host_label(host_id)
+                .unwrap_or_else(|| format!("主机 #{}", host_id.0));
+            match result {
+                Ok(ssh_core::DeployKeyOutcome::Added) => {
+                    self.last_ssh_key_deploy_error = None;
+                    self.last_ssh_key_deploy_notice =
+                        Some(format!("已将公钥安全部署至「{host_label}」。"));
+                    self.events.push(AppEvent::SshKeyDeployed {
+                        host_id,
+                        already_present: false,
+                    });
+                }
+                Ok(ssh_core::DeployKeyOutcome::AlreadyPresent) => {
+                    self.last_ssh_key_deploy_error = None;
+                    self.last_ssh_key_deploy_notice =
+                        Some(format!("公钥已存在于「{host_label}」，无需重复写入。"));
+                    self.events.push(AppEvent::SshKeyDeployed {
+                        host_id,
+                        already_present: true,
+                    });
+                }
+                Err(reason) => {
+                    self.last_ssh_key_deploy_notice = None;
+                    self.last_ssh_key_deploy_error = Some(reason.clone());
+                    self.events.push(AppEvent::SshKeyManagerFailed { reason });
+                }
+            }
+        }
+        changed
     }
 
     fn record_vault_activity(&mut self, now_secs: f64) {
@@ -1437,6 +1501,97 @@ impl TickHost for DesktopHost {
 
     fn vault_last_backup_error(&self) -> Option<String> {
         self.vault.last_backup_error()
+    }
+
+    fn ssh_keys(&self) -> Vec<SshKeySummary> {
+        self.vault.ssh_keys()
+    }
+
+    fn known_hosts(&self) -> Vec<KnownHostEntrySummary> {
+        self.vault.known_hosts()
+    }
+
+    fn ssh_keygen_in_flight(&self) -> bool {
+        self.vault.ssh_keygen_in_flight()
+    }
+
+    fn ssh_key_deploy_in_flight(&self) -> bool {
+        self.ssh_key_deploy_in_flight
+    }
+
+    fn ssh_known_hosts_in_flight(&self) -> bool {
+        self.vault.ssh_known_hosts_in_flight()
+    }
+
+    fn last_ssh_key_notice(&self) -> Option<String> {
+        self.last_ssh_key_deploy_notice
+            .clone()
+            .or_else(|| self.vault.last_ssh_key_notice())
+    }
+
+    fn last_ssh_key_error(&self) -> Option<String> {
+        self.last_ssh_key_deploy_error
+            .clone()
+            .or_else(|| self.vault.last_ssh_key_error())
+    }
+
+    fn last_known_hosts_notice(&self) -> Option<String> {
+        self.vault.last_known_hosts_notice()
+    }
+
+    fn last_known_hosts_error(&self) -> Option<String> {
+        self.vault.last_known_hosts_error()
+    }
+
+    fn handle_deploy_public_key(&mut self, host_id: HostId, public_key_openssh: String) -> bool {
+        if self.ssh_key_deploy_in_flight {
+            return false;
+        }
+        let canonical = match ssh_core::validate_openssh_public_key(&public_key_openssh) {
+            Ok(key) => key,
+            Err(err) => {
+                let reason = err.to_string();
+                self.last_ssh_key_deploy_notice = None;
+                self.last_ssh_key_deploy_error = Some(reason.clone());
+                self.events.push(AppEvent::SshKeyManagerFailed { reason });
+                return true;
+            }
+        };
+        let launch = match self.vault.resolve_host_launch(host_id) {
+            Ok(launch) => launch,
+            Err(reason) => {
+                self.last_ssh_key_deploy_notice = None;
+                self.last_ssh_key_deploy_error = Some(reason.clone());
+                self.events.push(AppEvent::SshKeyManagerFailed { reason });
+                return true;
+            }
+        };
+        Self::record_jump_hop_labels(&mut self.extra_host_labels, &launch);
+        let bridge = self
+            .session_bridge
+            .get_or_insert_with(|| DesktopSessionBridge::new(Arc::clone(&self.waker_slot)));
+        let rt_handle = bridge.runtime_handle();
+        let pool = bridge.pool().clone();
+        let tx_done = self.tx_key_deploy_done.clone();
+        let waker_slot = Arc::clone(&self.waker_slot);
+
+        self.ssh_key_deploy_in_flight = true;
+        self.last_ssh_key_deploy_notice = None;
+        self.last_ssh_key_deploy_error = None;
+
+        rt_handle.spawn(async move {
+            let outcome = match pool.acquire_session(&launch.connect).await {
+                Ok(transport) => ssh_core::deploy_public_key_over_transport(&transport, &canonical)
+                    .await
+                    .map_err(|err| err.to_string()),
+                Err(err) => Err(format!("连接目标主机失败：{err}")),
+            };
+            let _ = tx_done.try_send((host_id, outcome));
+            if let Some(waker) = waker_slot.lock().as_ref() {
+                waker();
+            }
+        });
+        true
     }
 
     fn handle_sftp_command(&mut self, cmd: AppCommand) -> bool {

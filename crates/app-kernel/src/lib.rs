@@ -40,8 +40,8 @@ pub mod vault;
 pub use vault::{
     BackupImportMode, DEFAULT_COMMAND_ALERT_THRESHOLD_SECS, HostAuthMode, HostDraft,
     HostExplorerHost, HostGroupSummary, HostProxyMode, HostProxySummary, HostSource, HostSummary,
-    PersistTarget, RedactedString, VaultHost, VaultLockState, VaultStatusProjection,
-    VaultUnlockMode,
+    KnownHostEntrySummary, PersistTarget, RedactedString, SshKeySummary, VaultHost, VaultLockState,
+    VaultStatusProjection, VaultUnlockMode,
 };
 
 pub mod metrics;
@@ -497,6 +497,26 @@ pub enum AppCommand {
     SetTerminalAppearance(TerminalAppearanceSettings),
     /// Adjusts or resets live terminal font zoom (`Ctrl/Cmd + = / - / 0`) and persists it.
     ZoomTerminal(TerminalZoomOp),
+    /// Asynchronously scans local SSH keys (`~/.ssh/*.pub` + Vault-referenced paths) and
+    /// `~/.ssh/known_hosts` entries off the Rune UI thread.
+    RefreshSshKeyManager,
+    /// Generates an Ed25519 OpenSSH keypair inside `~/.ssh/` off the Rune UI thread.
+    GenerateEd25519Key {
+        filename: String,
+        comment: Option<String>,
+        passphrase: Option<RedactedString>,
+    },
+    /// Safely deploys an OpenSSH public key onto a target **Host** over a multiplexed
+    /// **Transport Session** (`ssh-copy-id` equivalent).
+    DeployPublicKeyToHost {
+        host_id: HostId,
+        public_key_openssh: String,
+    },
+    /// Atomically removes a single confirmed entry from `~/.ssh/known_hosts` off the UI thread.
+    DeleteKnownHostEntry {
+        line_number: usize,
+        expected_fingerprint: String,
+    },
 }
 
 /// Observable events produced during a tick cycle for telemetry, UI feedback, and deterministic tests.
@@ -756,6 +776,24 @@ pub enum AppEvent {
         duration_ms: u64,
         command_line: Option<String>,
         alerted: bool,
+    },
+    SshKeyManagerRefreshed {
+        key_count: usize,
+        known_host_count: usize,
+    },
+    SshKeyGenerated {
+        name: String,
+        fingerprint: String,
+    },
+    SshKeyDeployed {
+        host_id: HostId,
+        already_present: bool,
+    },
+    KnownHostDeleted {
+        line_number: usize,
+    },
+    SshKeyManagerFailed {
+        reason: String,
     },
 }
 

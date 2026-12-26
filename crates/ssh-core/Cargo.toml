@@ -10,6 +10,7 @@ bytes.workspace = true
 data-encoding = "2"
 hmac = "0.13"
 parking_lot.workspace = true
+rand = "0.10"
 russh.workspace = true
 sha1 = "0.11"
 sha2 = "0.11"
@@ -20,7 +21,6 @@ zeroize = "1"
 
 [dev-dependencies]
 futures = "0.3"
-rand = "0.10"
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
 
 [lints]
