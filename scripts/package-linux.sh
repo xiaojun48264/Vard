@@ -38,6 +38,7 @@ for f in "$THIN_BIN" "$DESKTOP_SO"; do
 done
 
 mkdir -p "$OUT_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 BUNDLE_NAME="vard-${VERSION}-linux-${ARCH}"
 STAGE_DIR="$OUT_DIR/${BUNDLE_NAME}"
 rm -rf "$STAGE_DIR"
@@ -103,10 +104,33 @@ rm -rf "$RUNTIME_STAGE" "$RUNTIME_ZIP"
 mkdir -p "$RUNTIME_STAGE"
 cp -L "$STAGE_DIR/libvard_desktop.so" "$RUNTIME_STAGE/"
 shopt -s nullglob
-for so in "$STAGE_DIR"/libghostty-vt.so*; do
-  cp -L "$so" "$RUNTIME_STAGE/"
-done
+vt_candidates=("$STAGE_DIR"/libghostty-vt.so*)
 shopt -u nullglob
+if [[ "${#vt_candidates[@]}" -gt 0 ]]; then
+  soname=""
+  if command -v readelf >/dev/null 2>&1; then
+    soname="$(readelf -d "$STAGE_DIR/libvard_desktop.so" 2>/dev/null | sed -n 's/.*Shared library: \[\(libghostty-vt\.so[^]]*\)\].*/\1/p' | head -n 1 || true)"
+  fi
+  if [[ -n "$soname" && -e "$STAGE_DIR/$soname" ]]; then
+    cp -L "$STAGE_DIR/$soname" "$RUNTIME_STAGE/$soname"
+  else
+    picked=""
+    for so in "${vt_candidates[@]}"; do
+      if [[ ! -L "$so" ]]; then
+        picked="$so"
+        break
+      fi
+    done
+    picked="${picked:-${vt_candidates[0]}}"
+    soname="$(basename "$picked")"
+    cp -L "$picked" "$RUNTIME_STAGE/$soname"
+  fi
+  if [[ "$soname" != "libghostty-vt.so" && -e "$STAGE_DIR/libghostty-vt.so" ]]; then
+    if [[ "$(readlink -f "$STAGE_DIR/libghostty-vt.so")" != "$(readlink -f "$STAGE_DIR/$soname")" ]]; then
+      cp -L "$STAGE_DIR/libghostty-vt.so" "$RUNTIME_STAGE/libghostty-vt.so"
+    fi
+  fi
+fi
 if command -v zip >/dev/null 2>&1; then
   (
     cd "$RUNTIME_STAGE"

@@ -31,6 +31,33 @@ pub use release::{
 /// performed in a single launch.
 const MAX_STAGED_LAUNCH_ATTEMPTS: usize = 3;
 
+/// Returns `true` when CLI arguments represent a non-live utility, headless, help, or benchmark
+/// invocation that will never render a live interactive window frame (and therefore must NOT
+/// increment `boot_attempts` or mutate `active-release.json`).
+pub fn is_non_live_cli_invocation<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter().any(|raw| {
+        let arg = raw.as_ref();
+        matches!(
+            arg,
+            "--list-scenes"
+                | "--headless-scene"
+                | "--snap"
+                | "--tree"
+                | "--script"
+                | "--help"
+                | "-h"
+        ) || arg.starts_with("--headless-scene=")
+            || arg.starts_with("--snap=")
+            || arg.starts_with("--tree=")
+            || arg.starts_with("--script=")
+            || arg.starts_with("--bench-")
+    })
+}
+
 /// Resolves the main Vard desktop shared library (honoring `VARD_DESKTOP_DLL_PATH`, A/B
 /// `active-release.json` activation/rollback, and bundled sibling fallback), exports launcher
 /// metadata env vars, and runs `vard_desktop_run_native`.
@@ -38,10 +65,16 @@ pub fn run_thin_launcher() -> Result<i32, LoaderError> {
     let exe_path = std::env::current_exe().ok();
     let env_override = std::env::var_os(DLL_PATH_ENV);
     let updates_dir = release::resolve_updates_dir_from_env();
-    run_with_loader(
+    let live_invocation = !is_non_live_cli_invocation(
+        std::env::args_os()
+            .skip(1)
+            .map(|a| a.to_string_lossy().into_owned()),
+    );
+    run_with_loader_mode(
         exe_path.as_deref(),
         env_override.as_deref(),
         updates_dir.as_deref(),
+        live_invocation,
         |lib_path, rolled_back_from| {
             loader::export_launcher_env(
                 CURRENT_LAUNCHER_VERSION,
@@ -53,12 +86,31 @@ pub fn run_thin_launcher() -> Result<i32, LoaderError> {
     )
 }
 
-/// Executes thin-launcher resolution, boot-attempt accounting, and automatic rollback using a
-/// caller-supplied `load_fn(library_path, rolled_back_from)` seam.
+/// Executes thin-launcher resolution, boot-attempt accounting, and automatic rollback (live
+/// interactive mode) using a caller-supplied `load_fn(library_path, rolled_back_from)` seam.
 pub fn run_with_loader<F>(
     exe_path: Option<&Path>,
     env_override: Option<&OsStr>,
     updates_dir: Option<&Path>,
+    load_fn: F,
+) -> Result<i32, LoaderError>
+where
+    F: FnMut(&Path, Option<&str>) -> Result<i32, LoaderError>,
+{
+    run_with_loader_mode(exe_path, env_override, updates_dir, true, load_fn)
+}
+
+/// Executes thin-launcher resolution using a caller-supplied `load_fn(library_path,
+/// rolled_back_from)` seam.
+///
+/// When `live_invocation == false` (headless / `--list-scenes` / `--help` / `--bench-*`), resolves
+/// the staged or bundled library in read-only mode WITHOUT incrementing `boot_attempts` or
+/// mutating `active-release.json`.
+pub fn run_with_loader_mode<F>(
+    exe_path: Option<&Path>,
+    env_override: Option<&OsStr>,
+    updates_dir: Option<&Path>,
+    live_invocation: bool,
     mut load_fn: F,
 ) -> Result<i32, LoaderError>
 where
@@ -79,6 +131,32 @@ where
         && let Some(mut state) = release::read_active_release(dir)
         && state.active_version.is_some()
     {
+        if !live_invocation {
+            // Non-live CLI/headless/bench invocation: resolve staged active/previous library
+            // read-only without mutating `boot_attempts` or `active-release.json`.
+            for candidate_ver in [
+                state.active_version.as_deref(),
+                state.previous_version.as_deref(),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if state.failed_versions.iter().any(|v| v == candidate_ver) {
+                    continue;
+                }
+                let Some(lib_path) = release::staged_library_path(dir, candidate_ver) else {
+                    continue;
+                };
+                match load_fn(&lib_path, None) {
+                    Ok(code) => return Ok(code),
+                    Err(err) if err.is_pre_invocation_error() => continue,
+                    Err(err) => return Err(err),
+                }
+            }
+            let bundled_path = resolve_library_path(exe_path, None)?;
+            return load_fn(&bundled_path, None);
+        }
+
         for _ in 0..MAX_STAGED_LAUNCH_ATTEMPTS {
             let Some(active_ver) = state.active_version.clone() else {
                 break;

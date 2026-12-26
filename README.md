@@ -164,6 +164,7 @@ cargo run -p vard-desktop -- --headless-scene split-env-isolation --size 1120x70
 | `GHOSTTY_VT_LIB_DIR` 或 `GHOSTTY_VT_DIR` | 构建时手动指定本地 `libghostty-vt` 目录，跳过自动下载 |
 | `VARD_GHOSTTY_VT_CACHE_DIR` | 自定义 `libghostty-vt` 预编译包本地缓存根目录。Windows 默认 `%LOCALAPPDATA%\vard\ghostty-vt\1.1.0`，Unix 默认 `$XDG_CACHE_HOME/vard/ghostty-vt/1.1.0` 或 `~/.cache/vard/ghostty-vt/1.1.0` |
 | `VARD_DESKTOP_DLL_PATH` | 指定 `vard-desktop-thin` 加载的主共享库路径，默认查找同目录的 `vard_desktop.dll`、`libvard_desktop.dylib` 或 `libvard_desktop.so` |
+| `VARD_UPDATE_PUBLIC_KEY` | 编译期必需环境变量（正式发行版），用于向桌面端内置官方 Ed25519 更新清单验证公钥；未内置时在线更新将按 fail-closed 原则拒绝校验清单（仅 debug 构建支持运行时环境变量覆盖） |
 
 ## 项目结构
 
@@ -251,8 +252,9 @@ cargo test --workspace
    node scripts/release-manifest.mjs keygen --out-private vard-update.key --out-public vard-update.pub --out-public-raw vard-update.pub.b64
    ```
    - 将私钥（`vard-update.key` 的完整 PKCS#8 PEM 内容，或单行 base64）配置到 GitHub Repository Secrets：`VARD_UPDATE_SIGNING_KEY`。
-   - 可选将原始 32 字节公钥（`vard-update.pub.b64`）配置到 Repository Variables：`VARD_UPDATE_PUBLIC_KEY`，供 CI 在签名后自动复验。
-   - 推送正式版本标签 `v*.*.*` 时，CI 强制要求 `VARD_UPDATE_SIGNING_KEY` 存在；手动触发 `workflow_dispatch` 演练时若未配置该 Secret，则优雅跳过 `latest.json.sig` 上传。
+   - **必需配置**：将原始 32 字节公钥（`vard-update.pub.b64`）配置到 Repository Variables：`VARD_UPDATE_PUBLIC_KEY`。CI 会在 Windows、macOS、Linux 三个打包阶段将其作为编译期环境变量内置到桌面端二进制，并在签名后自动复验其与 `VARD_UPDATE_SIGNING_KEY` 一致；未内置有效公钥的构建在检查更新时会直接拒绝校验（fail-closed）。
+   - 推送正式版本标签 `v*.*.*` 时，CI 强制要求 `VARD_UPDATE_SIGNING_KEY` 与 `VARD_UPDATE_PUBLIC_KEY` 同时存在且成对匹配；手动触发 `workflow_dispatch` 演练时若未配置密钥，则优雅跳过签名上传。
+   - **更新通道清单**：稳定版（`Stable`）默认拉取 `/releases/latest/download/latest.json`；测试版（`Beta`）默认拉取滚动预发布标签 `/releases/download/beta/latest-beta.json`（含对应 `.sig` 签名文件），预发布标签（如 `v0.2.0-beta.1`）发布时由 CI 自动同步更新。
 
 2. **本地生成、签名与校验 `latest.json`**：
    ```bash

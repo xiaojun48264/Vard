@@ -4,6 +4,7 @@
 
 use std::cmp::Ordering;
 use std::collections::BTreeMap;
+use std::fmt;
 
 use semver::Version;
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,8 @@ pub const UPDATE_MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub const ACTIVE_RELEASE_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_UPDATE_MANIFEST_URL: &str =
     "https://github.com/xiaojun48264/Vard/releases/latest/download/latest.json";
+pub const DEFAULT_BETA_UPDATE_MANIFEST_URL: &str =
+    "https://github.com/xiaojun48264/Vard/releases/download/beta/latest-beta.json";
 pub const DEFAULT_UPDATE_CHECK_INTERVAL_HOURS: u32 = 24;
 
 pub const TARGET_WINDOWS_X86_64: &str = "windows-x86_64";
@@ -56,6 +59,14 @@ impl UpdateChannel {
         match self {
             Self::Stable => matches!(release_channel, Self::Stable),
             Self::Beta => true,
+        }
+    }
+
+    /// Canonical default update manifest URL for this release channel.
+    pub const fn default_manifest_url(self) -> &'static str {
+        match self {
+            Self::Stable => DEFAULT_UPDATE_MANIFEST_URL,
+            Self::Beta => DEFAULT_BETA_UPDATE_MANIFEST_URL,
         }
     }
 }
@@ -115,6 +126,37 @@ pub enum UpdateManifestError {
     ZeroPayloadSize { target: String },
 }
 
+impl UpdateManifestError {
+    /// Returns a user-facing Simplified Chinese description free of raw English parser jargon.
+    pub fn message_zh(&self) -> String {
+        match self {
+            Self::Json(_) => "更新清单格式无效或已损坏。".to_owned(),
+            Self::UnsupportedSchemaVersion { found, expected } => {
+                format!("不支持的更新清单协议版本（当前 {found}，期望 {expected}）。")
+            }
+            Self::InvalidSemver { value, .. } => {
+                format!("更新清单包含无效的版本号「{value}」。")
+            }
+            Self::EmptyField { field } => {
+                let label = match *field {
+                    "published_at" => "发布时间",
+                    other => other,
+                };
+                format!("更新清单缺少必填字段「{label}」。")
+            }
+            Self::InvalidSha256 { target, .. } => {
+                format!("目标平台「{target}」的 SHA-256 校验摘要格式无效。")
+            }
+            Self::InvalidUrl { target, .. } => {
+                format!("目标平台「{target}」的下载地址无效（必须使用 HTTPS 协议）。")
+            }
+            Self::ZeroPayloadSize { target } => {
+                format!("目标平台「{target}」的更新包大小无效。")
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UpdateEligibility {
     UpToDate,
@@ -161,7 +203,7 @@ impl Default for ActiveReleaseState {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateSettings {
     #[serde(default = "default_true")]
     pub auto_check_enabled: bool,
@@ -177,6 +219,24 @@ pub struct UpdateSettings {
     /// (e.g. `http://127.0.0.1:8080` or `socks5h://127.0.0.1:1080`). `None` uses system/env proxy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy_url: Option<String>,
+}
+
+impl fmt::Debug for UpdateSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let custom_manifest_url = self
+            .custom_manifest_url
+            .as_deref()
+            .map(redact_url_credentials);
+        let proxy_url = self.proxy_url.as_deref().map(redact_url_credentials);
+        f.debug_struct("UpdateSettings")
+            .field("auto_check_enabled", &self.auto_check_enabled)
+            .field("channel", &self.channel)
+            .field("check_interval_hours", &self.check_interval_hours)
+            .field("skipped_version", &self.skipped_version)
+            .field("custom_manifest_url", &custom_manifest_url)
+            .field("proxy_url", &proxy_url)
+            .finish()
+    }
 }
 
 impl Default for UpdateSettings {
@@ -260,16 +320,20 @@ impl UpdateStatusProjection {
             UpdateEvent::UpToDate {
                 checked_at_epoch_secs,
             } => {
-                self.phase = UpdatePhase::UpToDate;
-                self.available_version = None;
-                self.release_notes_md = None;
-                self.published_at = None;
-                self.update_kind = None;
-                self.installer_url = None;
-                self.downloaded_bytes = 0;
-                self.total_bytes = None;
                 self.last_checked_epoch_secs = Some(*checked_at_epoch_secs);
                 self.last_error = None;
+                if self.staged_version.is_some() {
+                    self.phase = UpdatePhase::ReadyToRestart;
+                } else {
+                    self.phase = UpdatePhase::UpToDate;
+                    self.available_version = None;
+                    self.release_notes_md = None;
+                    self.published_at = None;
+                    self.update_kind = None;
+                    self.installer_url = None;
+                    self.downloaded_bytes = 0;
+                    self.total_bytes = None;
+                }
             }
             UpdateEvent::UpdateAvailable {
                 version,
@@ -282,21 +346,32 @@ impl UpdateStatusProjection {
                 requires_launcher_upgrade,
                 checked_at_epoch_secs,
             } => {
-                self.phase = if *requires_launcher_upgrade || *update_kind == UpdateKind::Installer
-                {
-                    UpdatePhase::InstallerRequired
+                let keep_staged_ready = self.staged_version.as_deref().is_some_and(|staged| {
+                    !matches!(compare_versions(version, staged), Ok(Ordering::Greater))
+                });
+                if keep_staged_ready {
+                    self.phase = UpdatePhase::ReadyToRestart;
+                    self.published_at = Some(published_at.clone());
+                    self.release_notes_md = Some(release_notes_md.clone());
+                    self.last_checked_epoch_secs = Some(*checked_at_epoch_secs);
+                    self.last_error = None;
                 } else {
-                    UpdatePhase::Available
-                };
-                self.available_version = Some(version.clone());
-                self.published_at = Some(published_at.clone());
-                self.release_notes_md = Some(release_notes_md.clone());
-                self.update_kind = Some(*update_kind);
-                self.installer_url = installer_url.clone();
-                self.downloaded_bytes = 0;
-                self.total_bytes = Some(*payload_size);
-                self.last_checked_epoch_secs = Some(*checked_at_epoch_secs);
-                self.last_error = None;
+                    self.phase =
+                        if *requires_launcher_upgrade || *update_kind == UpdateKind::Installer {
+                            UpdatePhase::InstallerRequired
+                        } else {
+                            UpdatePhase::Available
+                        };
+                    self.available_version = Some(version.clone());
+                    self.published_at = Some(published_at.clone());
+                    self.release_notes_md = Some(release_notes_md.clone());
+                    self.update_kind = Some(*update_kind);
+                    self.installer_url = installer_url.clone();
+                    self.downloaded_bytes = 0;
+                    self.total_bytes = Some(*payload_size);
+                    self.last_checked_epoch_secs = Some(*checked_at_epoch_secs);
+                    self.last_error = None;
+                }
             }
             UpdateEvent::DownloadProgress {
                 version,
@@ -540,15 +615,117 @@ fn is_valid_sha256(digest: &str) -> bool {
     digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-fn is_valid_http_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
+fn has_disallowed_url_chars(url: &str) -> bool {
+    url.is_empty()
+        || url
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+}
+
+fn extract_host_port(after_scheme: &str) -> Option<&str> {
+    let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() {
+        return None;
+    }
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
+    if host_port.is_empty() {
+        return None;
+    }
+    Some(host_port)
+}
+
+fn is_loopback_host_port(host_port: &str) -> bool {
+    if let Some(rest) = host_port.strip_prefix("[::1]") {
+        return rest.is_empty()
+            || rest
+                .strip_prefix(':')
+                .is_some_and(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()));
+    }
+    let (host, port) = match host_port.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (host_port, None),
+    };
+    if let Some(p) = port
+        && (p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+    {
         return false;
     }
-    let rest = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"));
-    matches!(rest, Some(after) if !after.is_empty())
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
+}
+
+/// Returns `true` when `url` is a clean `http://` or `https://` URL targeting a local loopback
+/// host (`127.0.0.1`, `[::1]`, or `localhost`).
+pub fn is_loopback_http_url(url: &str) -> bool {
+    if has_disallowed_url_chars(url) {
+        return false;
+    }
+    let Some(rest) = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    extract_host_port(rest).is_some_and(is_loopback_host_port)
+}
+
+/// Returns `true` when `url` is a clean `https://` URL with a non-empty host and zero whitespace
+/// or control characters.
+pub fn is_valid_https_url(url: &str) -> bool {
+    if has_disallowed_url_chars(url) {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    let Some(host_port) = extract_host_port(rest) else {
+        return false;
+    };
+    if host_port.starts_with('[') {
+        host_port.contains(']')
+    } else {
+        !host_port.starts_with(':')
+    }
+}
+
+/// Validates an update manifest, payload, or installer URL:
+/// - Rejects whitespace and ASCII control characters.
+/// - Requires `https://` for all non-loopback hosts.
+/// - Permits `http://` ONLY for loopback hosts (`127.0.0.1`, `[::1]`, `localhost`).
+pub fn is_valid_update_url(url: &str) -> bool {
+    if has_disallowed_url_chars(url) {
+        return false;
+    }
+    if url.starts_with("https://") {
+        return is_valid_https_url(url);
+    }
+    if let Some(rest) = url.strip_prefix("http://") {
+        return extract_host_port(rest).is_some_and(is_loopback_host_port);
+    }
+    false
+}
+
+fn is_valid_http_url(url: &str) -> bool {
+    is_valid_update_url(url)
+}
+
+/// Redacts embedded `userinfo@` credentials from any URL (`scheme://user:pass@host/...` ->
+/// `scheme://***@host/...`) for safe debug logging and user-facing error messages.
+pub fn redact_url_credentials(url: &str) -> String {
+    let Some(scheme_end) = url.find("://") else {
+        return url.to_owned();
+    };
+    let after_scheme_idx = scheme_end + 3;
+    let rest = &url[after_scheme_idx..];
+    let authority_end_rel = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end_rel];
+    let Some(at_rel) = authority.rfind('@') else {
+        return url.to_owned();
+    };
+    let mut out = String::with_capacity(url.len());
+    out.push_str(&url[..after_scheme_idx]);
+    out.push_str("***@");
+    out.push_str(&rest[at_rel + 1..]);
+    out
 }
 
 pub fn compare_versions(a: &str, b: &str) -> Result<Ordering, UpdateManifestError> {
@@ -1166,5 +1343,172 @@ fs.writeFileSync(path.join(dir, 'SHA256SUMS.txt'), lines.join('\n') + '\n');
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn update_url_validation_enforces_https_except_loopback_and_rejects_control_chars() {
+        assert!(is_valid_update_url(
+            "https://github.com/xiaojun48264/Vard/releases/latest/download/latest.json"
+        ));
+        assert!(is_valid_update_url("http://127.0.0.1:8080/latest.json"));
+        assert!(is_valid_update_url("http://127.0.0.1/latest.json"));
+        assert!(is_valid_update_url("http://[::1]:9000/latest.json"));
+        assert!(is_valid_update_url("http://[::1]/latest.json"));
+        assert!(is_valid_update_url("http://localhost:3000/latest.json"));
+        assert!(is_valid_update_url("http://LOCALHOST/latest.json"));
+
+        // Non-loopback HTTP MUST be rejected.
+        assert!(!is_valid_update_url("http://example.com/latest.json"));
+        assert!(!is_valid_update_url(
+            "http://127.0.0.1.evil.com/latest.json"
+        ));
+        assert!(!is_valid_update_url(
+            "http://localhost.evil.com/latest.json"
+        ));
+        assert!(!is_valid_update_url("http://192.168.1.1/latest.json"));
+        assert!(!is_valid_update_url("file:///tmp/latest.json"));
+        assert!(!is_valid_update_url("javascript:alert(1)"));
+
+        // Whitespace and control characters MUST be rejected.
+        assert!(!is_valid_update_url("https://example.com/a b"));
+        assert!(!is_valid_update_url(" https://example.com/a"));
+        assert!(!is_valid_update_url("https://example.com/a\r\n"));
+        assert!(!is_valid_update_url("https://example.com/a\x00"));
+        assert!(!is_valid_update_url("https://"));
+
+        // Strict HTTPS helper rejects loopback http:// too.
+        assert!(is_valid_https_url("https://example.com/setup.exe"));
+        assert!(!is_valid_https_url("http://127.0.0.1:8080/setup.exe"));
+        assert!(!is_valid_https_url("http://example.com/setup.exe"));
+
+        // Manifest validation rejects non-loopback http:// payload_url or installer_url.
+        let http_payload = sample_manifest_json().replace(
+            "https://github.com/xiaojun48264/Vard/releases/download/v0.2.0/vard-0.2.0-windows-x86_64-runtime.zip",
+            "http://github.com/xiaojun48264/Vard/releases/download/v0.2.0/vard-0.2.0-windows-x86_64-runtime.zip",
+        );
+        assert!(matches!(
+            UpdateManifest::parse_json(&http_payload),
+            Err(UpdateManifestError::InvalidUrl {
+                field: "payload_url",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn update_settings_debug_redacts_credentials_and_manifest_errors_localize_to_zh() {
+        assert_eq!(
+            redact_url_credentials("http://alice:s3cr3t@proxy.corp.local:8080/path"),
+            "http://***@proxy.corp.local:8080/path"
+        );
+        assert_eq!(
+            redact_url_credentials("https://token@mirror.example.com/latest.json"),
+            "https://***@mirror.example.com/latest.json"
+        );
+        assert_eq!(
+            redact_url_credentials("https://example.com/latest.json"),
+            "https://example.com/latest.json"
+        );
+
+        let settings = UpdateSettings {
+            custom_manifest_url: Some(
+                "https://user:topsecret@mirror.example.com/latest.json".into(),
+            ),
+            proxy_url: Some("http://proxyuser:proxypass@127.0.0.1:8080".into()),
+            ..UpdateSettings::default()
+        };
+        let dbg = format!("{settings:?}");
+        assert!(
+            !dbg.contains("topsecret"),
+            "Debug leaked manifest secret: {dbg}"
+        );
+        assert!(
+            !dbg.contains("proxypass"),
+            "Debug leaked proxy secret: {dbg}"
+        );
+        assert!(dbg.contains("***@mirror.example.com"));
+        assert!(dbg.contains("***@127.0.0.1:8080"));
+
+        let errors = [
+            UpdateManifestError::Json("raw serde".into()),
+            UpdateManifestError::UnsupportedSchemaVersion {
+                found: 2,
+                expected: 1,
+            },
+            UpdateManifestError::InvalidSemver {
+                value: "bad".into(),
+                reason: "parse".into(),
+            },
+            UpdateManifestError::EmptyField {
+                field: "published_at",
+            },
+            UpdateManifestError::InvalidSha256 {
+                target: "windows-x86_64".into(),
+                field: "payload_sha256",
+                digest: "xyz".into(),
+            },
+            UpdateManifestError::InvalidUrl {
+                target: "windows-x86_64".into(),
+                field: "payload_url",
+            },
+            UpdateManifestError::ZeroPayloadSize {
+                target: "windows-x86_64".into(),
+            },
+        ];
+        for err in errors {
+            let zh = err.message_zh();
+            assert!(!zh.is_empty());
+            assert!(
+                !zh.contains("failed to parse")
+                    && !zh.contains("unsupported update manifest")
+                    && !zh.contains("must not be empty"),
+                "message_zh leaked English text: {zh}"
+            );
+        }
+    }
+
+    #[test]
+    fn status_projection_preserves_ready_to_restart_unless_strictly_newer_version_arrives() {
+        let mut projection = UpdateStatusProjection::default();
+        projection.apply_event(&UpdateEvent::StagedReady {
+            version: "0.2.0".to_owned(),
+        });
+        assert_eq!(projection.phase, UpdatePhase::ReadyToRestart);
+        assert_eq!(projection.staged_version.as_deref(), Some("0.2.0"));
+
+        // Re-check finding the same staged version keeps ReadyToRestart and updates notes/timestamp.
+        projection.apply_event(&UpdateEvent::UpdateAvailable {
+            version: "v0.2.0".to_owned(),
+            channel: UpdateChannel::Stable,
+            published_at: "2026-04-02T00:00:00Z".to_owned(),
+            release_notes_md: "Updated notes".to_owned(),
+            update_kind: UpdateKind::ThinRuntime,
+            payload_size: 4096,
+            installer_url: None,
+            requires_launcher_upgrade: false,
+            checked_at_epoch_secs: 200,
+        });
+        assert_eq!(projection.phase, UpdatePhase::ReadyToRestart);
+        assert_eq!(projection.staged_version.as_deref(), Some("0.2.0"));
+        assert_eq!(
+            projection.release_notes_md.as_deref(),
+            Some("Updated notes")
+        );
+        assert_eq!(projection.last_checked_epoch_secs, Some(200));
+
+        // Strictly newer version transitions to Available.
+        projection.apply_event(&UpdateEvent::UpdateAvailable {
+            version: "0.3.0".to_owned(),
+            channel: UpdateChannel::Stable,
+            published_at: "2026-04-05T00:00:00Z".to_owned(),
+            release_notes_md: "v0.3.0 notes".to_owned(),
+            update_kind: UpdateKind::ThinRuntime,
+            payload_size: 8192,
+            installer_url: None,
+            requires_launcher_upgrade: false,
+            checked_at_epoch_secs: 300,
+        });
+        assert_eq!(projection.phase, UpdatePhase::Available);
+        assert_eq!(projection.available_version.as_deref(), Some("0.3.0"));
     }
 }

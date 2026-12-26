@@ -24,7 +24,7 @@ use tokio::net::TcpListener;
 use vard_desktop::tick::{FrameCtx, TickInput, run_tick};
 use vard_desktop::updater_runtime::{
     DesktopUpdaterRuntime, UpdaterConfig, confirm_boot_health_and_prune, decode_ed25519_public_key,
-    verify_manifest_signature,
+    extract_and_activate_release_with_budget, verify_manifest_signature,
 };
 use vard_desktop::vault_runtime::VaultBootstrapConfig;
 use vard_desktop::{AppState, DesktopApp, DesktopHost, poll, view};
@@ -228,7 +228,7 @@ fn base_test_config(
         rolled_back_from: None,
         target_id: Some(TARGET_WINDOWS_X86_64.to_owned()),
         default_manifest_url: server.url("/latest.json"),
-        public_key: keypair.pubkey,
+        public_key: Some(keypair.pubkey),
         updates_dir: Some(updates_dir),
         proxy_url: None,
     }
@@ -1057,7 +1057,7 @@ async fn updater_respects_configured_outbound_http_proxy() {
         "0.3.0",
         UpdateChannel::Stable,
         "0.1.0",
-        "http://vard-update.invalid/runtime.zip".to_owned(),
+        "http://localhost:1/runtime.zip".to_owned(),
         sha256_hex(&payload),
         payload.len() as u64,
         UpdateKind::ThinRuntime,
@@ -1065,8 +1065,8 @@ async fn updater_respects_configured_outbound_http_proxy() {
     let sig_bytes = keypair.sign_b64(&manifest_bytes).into_bytes();
 
     // Spin up an in-process HTTP forward proxy listening on loopback that serves absolute-URI
-    // requests targeting an unresolvable host (`vard-update.invalid`), proving traffic went
-    // through `reqwest::Proxy::all(...)`.
+    // requests targeting an unreachable loopback port (`http://localhost:1`), proving traffic went
+    // through `reqwest::Proxy::all(...)` while obeying HTTPS-except-loopback validation.
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind mock proxy");
@@ -1097,8 +1097,8 @@ async fn updater_respects_configured_outbound_http_proxy() {
                 hits.fetch_add(1, Ordering::SeqCst);
 
                 let (status, body) = match target {
-                    "http://vard-update.invalid/latest.json" => (200, manifest_body),
-                    "http://vard-update.invalid/latest.json.sig" => (200, sig_body),
+                    "http://localhost:1/latest.json" => (200, manifest_body),
+                    "http://localhost:1/latest.json.sig" => (200, sig_body),
                     _ => (404, b"not found".to_vec()),
                 };
                 let header = format!(
@@ -1118,8 +1118,8 @@ async fn updater_respects_configured_outbound_http_proxy() {
         launcher_exe: Some(PathBuf::from("vard-desktop-thin")),
         rolled_back_from: None,
         target_id: Some(TARGET_WINDOWS_X86_64.to_owned()),
-        default_manifest_url: "http://vard-update.invalid/latest.json".to_owned(),
-        public_key: keypair.pubkey,
+        default_manifest_url: "http://localhost:1/latest.json".to_owned(),
+        public_key: Some(keypair.pubkey),
         updates_dir: Some(dir.path().join("updates")),
         proxy_url: None,
     };
@@ -1246,7 +1246,7 @@ async fn updater_confirm_boot_health_clears_pending_flag_and_prunes_obsolete_ver
         rolled_back_from: None,
         target_id: Some(TARGET_WINDOWS_X86_64.to_owned()),
         default_manifest_url: "http://127.0.0.1:1/latest.json".to_owned(),
-        public_key: [0u8; 32],
+        public_key: Some([0u8; 32]),
         updates_dir: Some(updates_dir.clone()),
         proxy_url: None,
     };
@@ -1315,7 +1315,7 @@ async fn updater_confirm_boot_health_emits_rollback_detected_when_launched_after
         rolled_back_from: Some("0.2.0".to_owned()),
         target_id: Some(TARGET_WINDOWS_X86_64.to_owned()),
         default_manifest_url: "http://127.0.0.1:1/latest.json".to_owned(),
-        public_key: [0u8; 32],
+        public_key: Some([0u8; 32]),
         updates_dir: Some(updates_dir),
         proxy_url: None,
     };
@@ -1373,7 +1373,7 @@ fn desktop_app_headless_skips_boot_health_confirm_while_live_first_frame_confirm
         rolled_back_from: None,
         target_id: Some(TARGET_WINDOWS_X86_64.to_owned()),
         default_manifest_url: "http://127.0.0.1:1/latest.json".to_owned(),
-        public_key: [0u8; 32],
+        public_key: Some([0u8; 32]),
         updates_dir: Some(updates_dir.clone()),
         proxy_url: None,
     };
@@ -1426,4 +1426,442 @@ fn desktop_app_headless_skips_boot_health_confirm_while_live_first_frame_confirm
     assert!(versions_dir.join("0.2.0").is_dir());
     assert!(versions_dir.join("0.1.5").is_dir());
     assert!(!versions_dir.join("0.1.0").exists());
+}
+
+#[tokio::test]
+async fn updater_fails_closed_when_public_key_is_missing() {
+    let server = MockHttpServer::start().await;
+    let keypair = TestKeypair::generate();
+    let dir = TempDir::new().expect("tempdir");
+    let updates_dir = dir.path().join("updates");
+
+    let payload = build_zip_bytes(&[("vard_desktop.dll", b"v0.2.0")]);
+    let manifest_bytes = build_manifest_bytes(
+        "0.2.0",
+        UpdateChannel::Stable,
+        "0.1.0",
+        server.url("/runtime.zip"),
+        sha256_hex(&payload),
+        payload.len() as u64,
+        UpdateKind::ThinRuntime,
+    );
+    let sig = keypair.sign_b64(&manifest_bytes);
+    let manifest_hits = server.set_route("/latest.json", 200, manifest_bytes);
+    server.set_route("/latest.json.sig", 200, sig.into_bytes());
+
+    let mut cfg = base_test_config(
+        &server,
+        &keypair,
+        updates_dir.clone(),
+        "0.1.0",
+        Some("0.1.0"),
+    );
+    cfg.public_key = None;
+
+    let mut rt = DesktopUpdaterRuntime::with_handle(
+        cfg,
+        tokio::runtime::Handle::current(),
+        Arc::new(Mutex::new(None)),
+    );
+
+    assert!(rt.trigger_check(UpdateSettings::default()));
+    let events = wait_until_idle_and_collect(&mut rt).await;
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            UpdateEvent::Failed { message }
+                if message == "当前构建未内置官方更新验证公钥，已拒绝校验更新清单。"
+        )),
+        "missing public key must fail closed with localized Chinese error, got {events:?}"
+    );
+    assert_eq!(
+        manifest_hits.load(Ordering::SeqCst),
+        0,
+        "fail-closed check must not even issue HTTP requests"
+    );
+    assert!(!updates_dir.join("active-release.json").exists());
+}
+
+#[tokio::test]
+async fn updater_rejects_non_https_manifest_url_and_non_https_redirect() {
+    let keypair = TestKeypair::generate();
+    let dir = TempDir::new().expect("tempdir");
+
+    // 1. Direct non-loopback HTTP manifest URL rejected before network I/O.
+    let cfg_http = UpdaterConfig {
+        current_version: "0.1.0".to_owned(),
+        launcher_version: Some("0.1.0".to_owned()),
+        launcher_exe: Some(PathBuf::from("vard-desktop-thin")),
+        rolled_back_from: None,
+        target_id: Some(TARGET_WINDOWS_X86_64.to_owned()),
+        default_manifest_url: "http://updates.example.com/latest.json".to_owned(),
+        public_key: Some(keypair.pubkey),
+        updates_dir: Some(dir.path().join("updates-http")),
+        proxy_url: None,
+    };
+    let mut rt_http = DesktopUpdaterRuntime::with_handle(
+        cfg_http,
+        tokio::runtime::Handle::current(),
+        Arc::new(Mutex::new(None)),
+    );
+    assert!(rt_http.trigger_check(UpdateSettings::default()));
+    let events_http = wait_until_idle_and_collect(&mut rt_http).await;
+    assert!(
+        events_http.iter().any(|ev| matches!(
+            ev,
+            UpdateEvent::Failed { message } if message.contains("HTTPS")
+        )),
+        "non-loopback http:// manifest URL must be rejected, got {events_http:?}"
+    );
+
+    // 2. Redirect to non-loopback HTTP URL rejected by custom redirect policy.
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind redirect server");
+    let addr = listener.local_addr().expect("redirect addr");
+    let redirect_task = tokio::spawn(async move {
+        if let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = vec![0u8; 2048];
+            let _ = socket.read(&mut buf).await;
+            let resp = "HTTP/1.1 302 Found\r\nLocation: http://evil.example.com/latest.json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            let _ = socket.write_all(resp.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        }
+    });
+
+    let cfg_redir = UpdaterConfig {
+        current_version: "0.1.0".to_owned(),
+        launcher_version: Some("0.1.0".to_owned()),
+        launcher_exe: Some(PathBuf::from("vard-desktop-thin")),
+        rolled_back_from: None,
+        target_id: Some(TARGET_WINDOWS_X86_64.to_owned()),
+        default_manifest_url: format!("http://{addr}/latest.json"),
+        public_key: Some(keypair.pubkey),
+        updates_dir: Some(dir.path().join("updates-redir")),
+        proxy_url: None,
+    };
+    let mut rt_redir = DesktopUpdaterRuntime::with_handle(
+        cfg_redir,
+        tokio::runtime::Handle::current(),
+        Arc::new(Mutex::new(None)),
+    );
+    assert!(rt_redir.trigger_check(UpdateSettings::default()));
+    let events_redir = wait_until_idle_and_collect(&mut rt_redir).await;
+    redirect_task.abort();
+    assert!(
+        events_redir.iter().any(|ev| matches!(
+            ev,
+            UpdateEvent::Failed { message } if message.contains("获取更新清单失败")
+        )),
+        "redirect to non-loopback HTTP must be rejected, got {events_redir:?}"
+    );
+}
+
+#[test]
+fn updater_enforces_real_byte_budget_on_zip_bomb_and_cleans_staging_dir() {
+    let dir = TempDir::new().expect("tempdir");
+    let updates_dir = dir.path().join("updates");
+
+    // Craft a highly compressible zip (128 KiB of zeros -> < 1 KiB compressed), then forge its
+    // local and central directory uncompressed size fields to a tiny value (64 bytes) so Pass 1's
+    // header check alone would be fooled while Pass 2's real `Read::take` budget catches it!
+    let raw_payload = vec![0u8; 128 * 1024];
+    let mut zip_bytes = build_zip_bytes(&[("vard_desktop.dll", &raw_payload)]);
+
+    let orig_size_le = (raw_payload.len() as u32).to_le_bytes();
+    let forged_size_le = 64u32.to_le_bytes();
+    let mut patched = 0usize;
+    for i in 0..zip_bytes.len().saturating_sub(4) {
+        if zip_bytes[i..i + 4] == orig_size_le {
+            zip_bytes[i..i + 4].copy_from_slice(&forged_size_le);
+            patched += 1;
+        }
+    }
+    assert!(
+        patched >= 2,
+        "expected to patch local + central header uncompressed size, patched={patched}"
+    );
+
+    let zip_path = dir.path().join("forged-bomb.zip");
+    fs::write(&zip_path, &zip_bytes).expect("write forged bomb zip");
+
+    // Budget is 4 KiB; Pass 1 sees forged 64 bytes, Pass 2 reads actual stream and MUST fail closed.
+    let err = extract_and_activate_release_with_budget(&zip_path, &updates_dir, "0.2.0", 4096)
+        .expect_err("forged zip-bomb must be rejected by real decompressed byte budget");
+    assert!(
+        err.contains("超出安全上限"),
+        "expected budget error in Chinese, got: {err}"
+    );
+
+    // Zero leftover `.staging-*` directories, zero version directory, and no active-release.json.
+    assert!(!updates_dir.join("versions").join("0.2.0").exists());
+    assert!(!updates_dir.join("active-release.json").exists());
+    if updates_dir.join("versions").is_dir() {
+        let entries: Vec<_> = fs::read_dir(updates_dir.join("versions"))
+            .unwrap()
+            .filter_map(Result::ok)
+            .collect();
+        assert!(
+            entries.is_empty(),
+            "staging directory must be removed on zip-bomb rejection, found {entries:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn updater_channel_switch_invalidates_cached_candidate_and_resets_stale_projection() {
+    let server = MockHttpServer::start().await;
+    let keypair = TestKeypair::generate();
+    let dir = TempDir::new().expect("tempdir");
+
+    let payload = build_zip_bytes(&[("vard_desktop.dll", b"v0.2.0")]);
+    let manifest_bytes = build_manifest_bytes(
+        "0.2.0",
+        UpdateChannel::Stable,
+        "0.1.0",
+        server.url("/runtime.zip"),
+        sha256_hex(&payload),
+        payload.len() as u64,
+        UpdateKind::ThinRuntime,
+    );
+    let sig = keypair.sign_b64(&manifest_bytes);
+    server.set_route("/latest.json", 200, manifest_bytes);
+    server.set_route("/latest.json.sig", 200, sig.into_bytes());
+    let payload_hits = server.set_route("/runtime.zip", 200, payload);
+
+    let vault_cfg = VaultBootstrapConfig {
+        vault_path: dir.path().join("vault.vard"),
+        home_dir: dir.path().join("home"),
+        secret_store: Arc::new(InMemorySecretStore::new()),
+        argon2_params: Argon2Params::fast_for_tests(),
+    };
+    let mut host = DesktopHost::new_with_vault(PaneId(1), "dev", Environment::Dev, vault_cfg);
+    host.set_updater_config(base_test_config(
+        &server,
+        &keypair,
+        dir.path().join("updates"),
+        "0.1.0",
+        Some("0.1.0"),
+    ));
+    let mut state = AppState::new(PaneId(1));
+
+    // 1. CheckForUpdates caches 0.2.0 and enters UpdatePhase::Available.
+    state.push_input(TickInput::Command(AppCommand::CheckForUpdates));
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: 1.0,
+            dark: true,
+        },
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state.update_status.phase != UpdatePhase::Available {
+        assert!(Instant::now() < deadline, "timed out waiting for Available");
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        run_tick(
+            &mut state,
+            &mut host,
+            &FrameCtx {
+                now_secs: 1.1,
+                dark: true,
+            },
+        );
+    }
+
+    // 2. Switch channel Stable -> Beta: must reset projection to Idle and clear cached candidate.
+    state.push_input(TickInput::Command(AppCommand::UpdateSettingsChanged(
+        UpdateSettings {
+            channel: UpdateChannel::Beta,
+            ..state.update_settings.clone()
+        },
+    )));
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: 2.0,
+            dark: true,
+        },
+    );
+    assert_eq!(state.update_status.phase, UpdatePhase::Idle);
+    assert_eq!(state.update_status.available_version, None);
+
+    // 3. Attempting to download now must fail cleanly without hitting the payload endpoint.
+    state.push_input(TickInput::Command(AppCommand::DownloadAvailableUpdate));
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: 2.1,
+            dark: true,
+        },
+    );
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: 2.2,
+            dark: true,
+        },
+    );
+    assert_eq!(state.update_status.phase, UpdatePhase::Error);
+    assert_eq!(payload_hits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn updater_auto_check_schedules_initial_and_periodic_checks_only_when_enabled() {
+    let server = MockHttpServer::start().await;
+    let keypair = TestKeypair::generate();
+    let dir = TempDir::new().expect("tempdir");
+
+    let payload = build_zip_bytes(&[("vard_desktop.dll", b"v0.1.0")]);
+    let manifest_bytes = build_manifest_bytes(
+        "0.1.0",
+        UpdateChannel::Stable,
+        "0.1.0",
+        server.url("/runtime.zip"),
+        sha256_hex(&payload),
+        payload.len() as u64,
+        UpdateKind::ThinRuntime,
+    );
+    let sig = keypair.sign_b64(&manifest_bytes);
+    let manifest_hits = server.set_route("/latest.json", 200, manifest_bytes);
+    server.set_route("/latest.json.sig", 200, sig.into_bytes());
+
+    let cfg = base_test_config(
+        &server,
+        &keypair,
+        dir.path().join("updates"),
+        "0.1.0",
+        Some("0.1.0"),
+    );
+
+    // 1. Default DesktopApp (auto_update_check = false) performs ZERO network requests.
+    let mut headless_app = DesktopApp::new_loopback();
+    headless_app.host.set_updater_config(cfg.clone());
+    let mut headless_rt = rune::Runtime::new(
+        headless_app,
+        view,
+        (960.0, 620.0),
+        rune::Env::new(true, 1.0),
+    );
+    headless_rt.poll = Some(poll);
+    headless_rt.frame(0.0);
+    headless_rt.frame(4000.0);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(
+        manifest_hits.load(Ordering::SeqCst),
+        0,
+        "default/headless DesktopApp must never trigger background auto update checks"
+    );
+
+    // 2. Live DesktopApp with `with_auto_update_check(true)` schedules initial check once unlocked
+    //    and periodic re-checks every `check_interval_hours.max(1)` hours when idle.
+    let mut live_app = DesktopApp::new_loopback().with_auto_update_check(true);
+    live_app.host.set_updater_config(cfg);
+    live_app
+        .app_state
+        .push_input(TickInput::Command(AppCommand::UpdateSettingsChanged(
+            UpdateSettings {
+                auto_check_enabled: true,
+                check_interval_hours: 1,
+                ..UpdateSettings::default()
+            },
+        )));
+    let mut live_rt = rune::Runtime::new(live_app, view, (960.0, 620.0), rune::Env::new(true, 1.0));
+    live_rt.poll = Some(poll);
+    // Note: `rune::Runtime::frame(dt)` advances the virtual clock by delta `dt` seconds.
+    live_rt.frame(1.0);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while live_rt.state.app_state.update_status.phase != UpdatePhase::UpToDate
+        || live_rt.state.host.updater_is_in_flight()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for initial auto-check; phase={:?}",
+            live_rt.state.app_state.update_status.phase
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        live_rt.frame(0.05);
+    }
+    let hits_after_initial = manifest_hits.load(Ordering::SeqCst);
+    assert_eq!(hits_after_initial, 1);
+
+    // 30 minutes later (< 1 hour interval): no re-check.
+    live_rt.frame(1800.0);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(manifest_hits.load(Ordering::SeqCst), hits_after_initial);
+
+    // Another 31 minutes later (total > 1 hour since initial check): periodic re-check fires.
+    live_rt.frame(1860.0);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while manifest_hits.load(Ordering::SeqCst) < 2 || live_rt.state.host.updater_is_in_flight() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for periodic auto-check"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        live_rt.frame(0.05);
+    }
+    assert_eq!(manifest_hits.load(Ordering::SeqCst), 2);
+
+    // While staged (`ReadyToRestart`), advancing another 2 hours must NOT trigger a re-check.
+    live_rt.state.app_state.update_status.phase = UpdatePhase::ReadyToRestart;
+    live_rt.state.app_state.update_status.staged_version = Some("0.2.0".to_owned());
+    let hits_before_staged = manifest_hits.load(Ordering::SeqCst);
+    live_rt.frame(7200.0);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert_eq!(manifest_hits.load(Ordering::SeqCst), hits_before_staged);
+}
+
+#[tokio::test]
+async fn updater_config_debug_and_proxy_error_redact_credentials() {
+    let dir = TempDir::new().expect("tempdir");
+    let cfg = UpdaterConfig {
+        current_version: "0.1.0".to_owned(),
+        launcher_version: Some("0.1.0".to_owned()),
+        launcher_exe: None,
+        rolled_back_from: None,
+        target_id: Some(TARGET_WINDOWS_X86_64.to_owned()),
+        default_manifest_url: "https://user:manifest_secret@example.com/latest.json".to_owned(),
+        public_key: Some([0x11u8; 32]),
+        updates_dir: Some(dir.path().join("updates")),
+        proxy_url: Some("not-a-valid-scheme://alice:proxy_secret@proxy.local:99999".to_owned()),
+    };
+    let dbg = format!("{cfg:?}");
+    assert!(
+        !dbg.contains("manifest_secret"),
+        "Debug leaked manifest secret: {dbg}"
+    );
+    assert!(
+        !dbg.contains("proxy_secret"),
+        "Debug leaked proxy secret: {dbg}"
+    );
+    assert!(dbg.contains("***@example.com"));
+    assert!(dbg.contains("***@proxy.local:99999"));
+
+    let mut rt = DesktopUpdaterRuntime::with_handle(
+        cfg,
+        tokio::runtime::Handle::current(),
+        Arc::new(Mutex::new(None)),
+    );
+    assert!(rt.trigger_check(UpdateSettings::default()));
+    let events = wait_until_idle_and_collect(&mut rt).await;
+    let err_msg = events
+        .iter()
+        .find_map(|ev| match ev {
+            UpdateEvent::Failed { message } => Some(message.as_str()),
+            _ => None,
+        })
+        .expect("invalid proxy must emit Failed event");
+    assert!(
+        !err_msg.contains("proxy_secret"),
+        "proxy error message leaked credentials: {err_msg}"
+    );
+    assert!(
+        err_msg.contains("***@proxy.local:99999"),
+        "proxy error message should show redacted host: {err_msg}"
+    );
 }

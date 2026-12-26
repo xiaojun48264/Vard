@@ -441,7 +441,7 @@ fn settings_about_update_controls_dispatch_expected_commands_and_render_states()
     click_key(&mut rt, SETTINGS_UPDATE_CLEAR_SKIPPED_BTN_KEY, &mut t);
     assert_eq!(rt.state.app_state.update_settings.skipped_version, None);
 
-    // Downloading & Verifying states render determinate progress bar.
+    // Downloading & Verifying states render determinate progress bar and block channel switching.
     rt.update(|app, _tx| {
         app.app_state.update_status.phase = UpdatePhase::Downloading;
         app.app_state.update_status.available_version = Some("0.2.0".to_owned());
@@ -461,6 +461,17 @@ fn settings_about_update_controls_dispatch_expected_commands_and_render_states()
         DEFAULT_WINDOW_SIZE.0,
         DEFAULT_WINDOW_SIZE.1,
     );
+    // Channel segmented button must be guarded while is_busy (Downloading).
+    assert_eq!(
+        rt.state.app_state.update_settings.channel,
+        UpdateChannel::Stable
+    );
+    click_key(&mut rt, SETTINGS_UPDATE_CHANNEL_BETA_BTN_KEY, &mut t);
+    assert_eq!(
+        rt.state.app_state.update_settings.channel,
+        UpdateChannel::Stable,
+        "channel switch must be blocked while update download is in progress"
+    );
 
     rt.update(|app, _tx| {
         app.app_state.update_status.phase = UpdatePhase::Verifying;
@@ -473,15 +484,14 @@ fn settings_about_update_controls_dispatch_expected_commands_and_render_states()
         DEFAULT_WINDOW_SIZE.1,
     );
 
-    // InstallerRequired renders installer download CTA.
+    // InstallerRequired renders installer download CTA + Check button; non-HTTPS installer_url
+    // must fall back to the official HTTPS releases page.
     rt.update(|app, _tx| {
         app.app_state.update_status.phase = UpdatePhase::InstallerRequired;
         app.app_state.update_status.available_version = Some("0.3.0".to_owned());
         app.app_state.update_status.update_kind = Some(UpdateKind::Installer);
-        app.app_state.update_status.installer_url = Some(
-            "https://github.com/xiaojun48264/Vard/releases/download/v0.3.0/vard-setup.exe"
-                .to_owned(),
-        );
+        app.app_state.update_status.installer_url =
+            Some("http://insecure.example.com/vard-setup.exe".to_owned());
     });
     t = settle_frames(&mut rt, t);
     assert_rect_inside_viewport(
@@ -489,6 +499,22 @@ fn settings_about_update_controls_dispatch_expected_commands_and_render_states()
         SETTINGS_UPDATE_INSTALLER_BTN_KEY,
         DEFAULT_WINDOW_SIZE.0,
         DEFAULT_WINDOW_SIZE.1,
+    );
+    assert_rect_inside_viewport(
+        &rt,
+        SETTINGS_UPDATE_CHECK_BTN_KEY,
+        DEFAULT_WINDOW_SIZE.0,
+        DEFAULT_WINDOW_SIZE.1,
+    );
+    let _ = rt.state.host.drain_events_for_test();
+    click_key(&mut rt, SETTINGS_UPDATE_INSTALLER_BTN_KEY, &mut t);
+    assert!(
+        !rt.state
+            .host
+            .drain_events_for_test()
+            .iter()
+            .any(|ev| matches!(ev, AppEvent::OpenExternalUrlRequested { url } if url.starts_with("http://"))),
+        "non-HTTPS installer_url must never be opened externally"
     );
 
     // Rollback + Error banners render cleanly without clipping.

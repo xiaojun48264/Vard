@@ -800,6 +800,16 @@ impl AppState {
         self.last_key_handled
     }
 
+    /// Whether any shell-level modal (Settings, Vault backup, SSH diagnostics, delete
+    /// confirmation, or update restart confirmation) is open and must trap clipboard/IME input.
+    pub fn has_shell_blocking_modal(&self) -> bool {
+        self.shell_ui.delete_confirm.is_some()
+            || self.shell_ui.update_restart_confirm.is_some()
+            || self.shell_ui.vault_backup.is_open()
+            || self.shell_ui.settings_open
+            || self.shell_ui.ssh_diag_open
+    }
+
     /// Whether any full-screen/top-level modal currently blocks terminal viewport interactions.
     pub fn has_blocking_modal(&self) -> bool {
         self.danger_dialog.is_open()
@@ -807,11 +817,7 @@ impl AppState {
             || self.sftp.is_diff_modal_open()
             || self.sftp.is_chmod_modal_open()
             || self.host_explorer.is_modal_open()
-            || self.shell_ui.delete_confirm.is_some()
-            || self.shell_ui.update_restart_confirm.is_some()
-            || self.shell_ui.vault_backup.is_open()
-            || self.shell_ui.settings_open
-            || self.shell_ui.ssh_diag_open
+            || self.has_shell_blocking_modal()
     }
 
     /// Whether Phase 2 (`Derive`) has pending UI projection updates invalidated by Phase 3 (`React`).
@@ -1616,12 +1622,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     ) {
                         changed |= append_vault_password_text(state, &text);
                     }
-                } else if state.shell_ui.settings_open
-                    || state.shell_ui.vault_backup.is_open()
-                    || state.shell_ui.ssh_diag_open
-                    || state.shell_ui.delete_confirm.is_some()
-                    || state.shell_ui.update_restart_confirm.is_some()
-                {
+                } else if state.has_shell_blocking_modal() {
                     // Trap paste while shell/backup modals are open so sensitive text never leaks to PTY.
                     host.record_vault_activity(frame.now_secs);
                 } else if state.danger_dialog.is_open() {
@@ -1682,12 +1683,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     ) {
                         changed |= append_vault_password_text(state, &text);
                     }
-                } else if state.shell_ui.settings_open
-                    || state.shell_ui.vault_backup.is_open()
-                    || state.shell_ui.ssh_diag_open
-                    || state.shell_ui.delete_confirm.is_some()
-                    || state.shell_ui.update_restart_confirm.is_some()
-                {
+                } else if state.has_shell_blocking_modal() {
                     // Trap IME commits while shell/backup modals are open so sensitive text never leaks to PTY.
                     host.record_vault_activity(frame.now_secs);
                 } else if state.danger_dialog.is_open() {
@@ -3724,7 +3720,12 @@ fn route_command(
                 .update_status
                 .available_version
                 .as_deref()
-                .is_some_and(|v| v.trim() == trimmed)
+                .is_some_and(|v| {
+                    matches!(
+                        app_kernel::compare_versions(v, &trimmed),
+                        Ok(std::cmp::Ordering::Equal)
+                    ) || v.trim() == trimmed
+                })
             {
                 state.update_status.available_version = None;
                 state.update_status.release_notes_md = None;
@@ -3757,6 +3758,8 @@ fn route_command(
             execute_staged_update_restart(state, host, staged_version)
         }
         AppCommand::UpdateSettingsChanged(settings) => {
+            let prev_channel = state.update_settings.channel;
+            let prev_custom_manifest_url = state.update_settings.custom_manifest_url.clone();
             let handled_by_vault = host.handle_vault_command(
                 AppCommand::UpdateSettingsChanged(settings.clone()),
                 now_secs,
@@ -3768,9 +3771,31 @@ fn route_command(
                 TerminalHost::emit_event(host, AppEvent::UpdateSettingsUpdated(settings.clone()));
                 settings
             };
+            let feed_changed = prev_channel != effective.channel
+                || prev_custom_manifest_url != effective.custom_manifest_url;
             state.update_settings = effective.clone();
             state.last_host_update_settings = Some(effective.clone());
             state.update_status.channel = effective.channel;
+            if feed_changed {
+                let _ = host
+                    .handle_update_command(AppCommand::UpdateSettingsChanged(effective.clone()));
+                if state.update_status.staged_version.is_none()
+                    && matches!(
+                        state.update_status.phase,
+                        UpdatePhase::Available | UpdatePhase::InstallerRequired
+                    )
+                {
+                    state.update_status.phase = UpdatePhase::Idle;
+                    state.update_status.available_version = None;
+                    state.update_status.release_notes_md = None;
+                    state.update_status.published_at = None;
+                    state.update_status.update_kind = None;
+                    state.update_status.installer_url = None;
+                    state.update_status.downloaded_bytes = 0;
+                    state.update_status.total_bytes = None;
+                    state.update_status.last_error = None;
+                }
+            }
             true
         }
     }

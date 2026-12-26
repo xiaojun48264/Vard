@@ -7643,9 +7643,11 @@ fn build_about_update_settings_tab(
         UpdatePhase::InstallerRequired | UpdatePhase::Available => {
             let download_url = update_status
                 .installer_url
-                .clone()
-                .filter(|u| !u.trim().is_empty())
-                .unwrap_or_else(|| DEFAULT_RELEASES_DOWNLOAD_URL.to_owned());
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| app_kernel::is_valid_https_url(u))
+                .unwrap_or(DEFAULT_RELEASES_DOWNLOAD_URL)
+                .to_owned();
             action_row = action_row.child(
                 el().key(SETTINGS_UPDATE_INSTALLER_BTN_KEY)
                     .role("button")
@@ -7702,6 +7704,27 @@ fn build_about_update_settings_tab(
                         ),
                 );
             }
+            action_row = action_row.child(
+                el().key(SETTINGS_UPDATE_CHECK_BTN_KEY)
+                    .role("button")
+                    .label("检查更新")
+                    .h(28.0)
+                    .px(10.0)
+                    .radius(6.0)
+                    .items_center()
+                    .justify_center()
+                    .fill(Color::TRANSPARENT)
+                    .hover_fill(tokens.hover_bg)
+                    .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                        on_update_command(app, AppCommand::CheckForUpdates, tx);
+                    })
+                    .child(
+                        text("检查更新")
+                            .font(TextStyle::new(11.0, 500.0))
+                            .color(tokens.fg_muted)
+                            .single_line(),
+                    ),
+            );
         }
         UpdatePhase::Idle | UpdatePhase::UpToDate | UpdatePhase::Error => {
             action_row = action_row.child(
@@ -8102,7 +8125,7 @@ fn build_about_update_settings_tab(
                     tokens.hover_bg
                 })
                 .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
-                    if !active {
+                    if !active && !is_busy {
                         on_update_command(
                             app,
                             AppCommand::UpdateSettingsChanged(next_settings.clone()),

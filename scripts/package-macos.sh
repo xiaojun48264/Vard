@@ -38,6 +38,7 @@ for f in "$THIN_BIN" "$DESKTOP_DYLIB"; do
 done
 
 mkdir -p "$OUT_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 BUNDLE_NAME="vard-${VERSION}-macos-${ARCH}"
 STAGE_DIR="$OUT_DIR/${BUNDLE_NAME}-stage"
 APP_BUNDLE="$STAGE_DIR/Vard.app"

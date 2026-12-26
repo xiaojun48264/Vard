@@ -75,12 +75,13 @@ pub use terminal_appearance::{
 
 pub mod updater;
 pub use updater::{
-    ACTIVE_RELEASE_SCHEMA_VERSION, ActiveReleaseState, DEFAULT_UPDATE_CHECK_INTERVAL_HOURS,
-    DEFAULT_UPDATE_MANIFEST_URL, TARGET_LINUX_X86_64, TARGET_MACOS_ARM64, TARGET_WINDOWS_X86_64,
-    UPDATE_MANIFEST_SCHEMA_VERSION, UpdateChannel, UpdateEligibility, UpdateEvent, UpdateKind,
-    UpdateManifest, UpdateManifestError, UpdatePhase, UpdateSettings, UpdateStatusProjection,
-    UpdateTargetEntry, compare_versions, current_target_id, is_newer_version, parse_semver,
-    target_id_for,
+    ACTIVE_RELEASE_SCHEMA_VERSION, ActiveReleaseState, DEFAULT_BETA_UPDATE_MANIFEST_URL,
+    DEFAULT_UPDATE_CHECK_INTERVAL_HOURS, DEFAULT_UPDATE_MANIFEST_URL, TARGET_LINUX_X86_64,
+    TARGET_MACOS_ARM64, TARGET_WINDOWS_X86_64, UPDATE_MANIFEST_SCHEMA_VERSION, UpdateChannel,
+    UpdateEligibility, UpdateEvent, UpdateKind, UpdateManifest, UpdateManifestError, UpdatePhase,
+    UpdateSettings, UpdateStatusProjection, UpdateTargetEntry, compare_versions, current_target_id,
+    is_loopback_http_url, is_newer_version, is_valid_https_url, is_valid_update_url, parse_semver,
+    redact_url_credentials, target_id_for,
 };
 
 // ---- Canonical Domain IDs (GLOSSARY.md) ----

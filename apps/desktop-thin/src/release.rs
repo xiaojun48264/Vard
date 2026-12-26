@@ -175,8 +175,8 @@ pub fn resolve_updates_dir(
 pub fn resolve_updates_dir_from_env() -> Option<PathBuf> {
     let env_override = std::env::var_os(UPDATES_DIR_ENV);
     let home_dir = std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
         .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
         .map(PathBuf::from);
     resolve_updates_dir(env_override.as_deref(), home_dir.as_deref())
 }
@@ -231,12 +231,43 @@ pub fn write_active_release_atomic(
         return Err(err);
     }
 
-    if let Err(err) = fs::rename(&tmp_path, &target) {
+    if let Err(err) = rename_with_retry(&tmp_path, &target) {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
 
     Ok(())
+}
+
+fn rename_with_retry(src: &Path, dst: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        const MAX_ATTEMPTS: usize = 5;
+        let mut delay_ms = 10u64;
+        for attempt in 0..MAX_ATTEMPTS {
+            match fs::rename(src, dst) {
+                Ok(()) => return Ok(()),
+                Err(err)
+                    if attempt + 1 < MAX_ATTEMPTS
+                        && matches!(
+                            err.raw_os_error(),
+                            Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+                        ) =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+                    delay_ms = delay_ms.saturating_mul(2);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        fs::rename(src, dst)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(src, dst)
+    }
 }
 
 /// Returns the current Unix timestamp in seconds.

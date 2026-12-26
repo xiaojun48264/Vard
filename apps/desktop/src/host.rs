@@ -674,10 +674,21 @@ impl DesktopHost {
         self.updater.launcher_exe()
     }
 
+    /// Returns `true` when an off-UI-thread update check or download task is currently running.
+    pub fn updater_is_in_flight(&self) -> bool {
+        self.updater.is_in_flight()
+    }
+
     /// Consumes the off-UI-thread persist flush completion signal triggered prior to update
     /// relaunch.
     pub fn take_persist_flush_completed(&mut self) -> bool {
         self.vault.take_persist_flush_completed()
+    }
+
+    /// Consumes any fatal persist flush error (e.g. disconnected background worker) so update
+    /// restart can abort cleanly instead of failing open.
+    pub fn take_persist_flush_error(&mut self) -> Option<String> {
+        self.vault.take_persist_flush_error()
     }
 
     /// Returns the summary for the currently focused **Pane** (or first available **Pane**), or
@@ -2063,8 +2074,12 @@ impl TickHost for DesktopHost {
                 self.updater.clear_candidate_if_version(&version);
                 true
             }
+            AppCommand::UpdateSettingsChanged(_) => {
+                self.updater.clear_candidate();
+                true
+            }
             AppCommand::ApplyStagedUpdateAndRestart => {
-                self.vault.request_persist_flush_barrier();
+                self.vault.request_persist_flush_barrier(&mut self.events);
                 true
             }
             _ => false,

@@ -193,6 +193,8 @@ pub struct DesktopApp {
     native_restart_enabled: bool,
     update_restart_dispatched: bool,
     boot_health_confirm_pending: bool,
+    auto_update_check_enabled: bool,
+    last_auto_update_check_secs: Option<f64>,
     first_live_frame_rendered: std::sync::atomic::AtomicBool,
     pub(crate) secondary_windows:
         std::collections::BTreeMap<app_kernel::DetachedWindowId, rune::WindowHandle>,
@@ -243,6 +245,50 @@ impl DesktopApp {
         self
     }
 
+    /// Enables or disables automatic background update checks driven by
+    /// `UpdateSettings::{auto_check_enabled, check_interval_hours}` (enabled only on live
+    /// non-headless native runs; default `false` for headless/tests so tests make zero network
+    /// calls).
+    pub fn with_auto_update_check(mut self, enabled: bool) -> Self {
+        self.auto_update_check_enabled = enabled;
+        self
+    }
+
+    fn maybe_schedule_auto_update_check(&mut self, now_secs: f64) -> bool {
+        if !self.auto_update_check_enabled {
+            return false;
+        }
+        if !self.app_state.vault_status.lock_state.is_unlocked() {
+            return false;
+        }
+        if !self.app_state.update_settings.auto_check_enabled {
+            return false;
+        }
+        if self.host.updater_is_in_flight()
+            || self.app_state.update_status.staged_version.is_some()
+            || matches!(
+                self.app_state.update_status.phase,
+                app_kernel::UpdatePhase::Checking
+                    | app_kernel::UpdatePhase::Downloading
+                    | app_kernel::UpdatePhase::Verifying
+                    | app_kernel::UpdatePhase::ReadyToRestart
+            )
+        {
+            return false;
+        }
+        let interval_secs =
+            f64::from(self.app_state.update_settings.check_interval_hours.max(1)) * 3600.0;
+        let due = match self.last_auto_update_check_secs {
+            None => true,
+            Some(last) => (now_secs - last) >= interval_secs,
+        };
+        if !due {
+            return false;
+        }
+        self.last_auto_update_check_secs = Some(now_secs);
+        self.dispatch_input_no_tx(TickInput::Command(AppCommand::CheckForUpdates))
+    }
+
     /// Number of currently tracked native secondary OS windows.
     pub fn open_secondary_window_count(&self) -> usize {
         self.secondary_windows.len()
@@ -264,6 +310,8 @@ impl DesktopApp {
             native_restart_enabled: false,
             update_restart_dispatched: false,
             boot_health_confirm_pending: false,
+            auto_update_check_enabled: false,
+            last_auto_update_check_secs: None,
             first_live_frame_rendered: std::sync::atomic::AtomicBool::new(false),
             secondary_windows: std::collections::BTreeMap::new(),
         }
@@ -288,6 +336,8 @@ impl DesktopApp {
             native_restart_enabled: false,
             update_restart_dispatched: false,
             boot_health_confirm_pending: false,
+            auto_update_check_enabled: false,
+            last_auto_update_check_secs: None,
             first_live_frame_rendered: std::sync::atomic::AtomicBool::new(false),
             secondary_windows: std::collections::BTreeMap::new(),
         }
@@ -313,6 +363,8 @@ impl DesktopApp {
             native_restart_enabled: false,
             update_restart_dispatched: false,
             boot_health_confirm_pending: false,
+            auto_update_check_enabled: false,
+            last_auto_update_check_secs: None,
             first_live_frame_rendered: std::sync::atomic::AtomicBool::new(false),
             secondary_windows: std::collections::BTreeMap::new(),
         }
@@ -337,6 +389,8 @@ impl DesktopApp {
             native_restart_enabled: false,
             update_restart_dispatched: false,
             boot_health_confirm_pending: false,
+            auto_update_check_enabled: false,
+            last_auto_update_check_secs: None,
             first_live_frame_rendered: std::sync::atomic::AtomicBool::new(false),
             secondary_windows: std::collections::BTreeMap::new(),
         }
@@ -367,6 +421,8 @@ impl DesktopApp {
             native_restart_enabled: false,
             update_restart_dispatched: false,
             boot_health_confirm_pending: false,
+            auto_update_check_enabled: false,
+            last_auto_update_check_secs: None,
             first_live_frame_rendered: std::sync::atomic::AtomicBool::new(false),
             secondary_windows: std::collections::BTreeMap::new(),
         }
@@ -391,6 +447,8 @@ impl DesktopApp {
             native_restart_enabled: false,
             update_restart_dispatched: false,
             boot_health_confirm_pending: false,
+            auto_update_check_enabled: false,
+            last_auto_update_check_secs: None,
             first_live_frame_rendered: std::sync::atomic::AtomicBool::new(false),
             secondary_windows: std::collections::BTreeMap::new(),
         }
@@ -609,33 +667,36 @@ impl DesktopApp {
 
         // Complete staged update restart ONLY after off-UI-thread PersistWorker finishes flushing
         // all pending Vault / layout / managed SSH config writes.
-        if self.app_state.pending_update_restart.is_some()
-            && !self.update_restart_dispatched
-            && self.host.take_persist_flush_completed()
-        {
-            if self.native_restart_enabled {
-                match resolve_relaunch_executable(self.host.updater_launcher_exe()) {
-                    Some(exe) => match std::process::Command::new(&exe).spawn() {
-                        Ok(_) => {
-                            self.update_restart_dispatched = true;
-                            tx.quit();
-                        }
-                        Err(err) => {
+        if self.app_state.pending_update_restart.is_some() && !self.update_restart_dispatched {
+            if let Some(err) = self.host.take_persist_flush_error() {
+                self.app_state.pending_update_restart = None;
+                self.app_state.update_status.phase = app_kernel::UpdatePhase::Error;
+                self.app_state.update_status.last_error = Some(err);
+            } else if self.host.take_persist_flush_completed() {
+                if self.native_restart_enabled {
+                    match resolve_relaunch_executable(self.host.updater_launcher_exe()) {
+                        Some(exe) => match std::process::Command::new(&exe).spawn() {
+                            Ok(_) => {
+                                self.update_restart_dispatched = true;
+                                tx.quit();
+                            }
+                            Err(err) => {
+                                self.app_state.pending_update_restart = None;
+                                self.app_state.update_status.phase = app_kernel::UpdatePhase::Error;
+                                self.app_state.update_status.last_error =
+                                    Some(format!("重启应用失败，请手动重新打开 Vard：{err}"));
+                            }
+                        },
+                        None => {
                             self.app_state.pending_update_restart = None;
                             self.app_state.update_status.phase = app_kernel::UpdatePhase::Error;
                             self.app_state.update_status.last_error =
-                                Some(format!("重启应用失败，请手动重新打开 Vard：{err}"));
+                                Some("未找到可重启的程序路径，请手动重新打开 Vard。".to_owned());
                         }
-                    },
-                    None => {
-                        self.app_state.pending_update_restart = None;
-                        self.app_state.update_status.phase = app_kernel::UpdatePhase::Error;
-                        self.app_state.update_status.last_error =
-                            Some("未找到可重启的程序路径，请手动重新打开 Vard。".to_owned());
                     }
+                } else {
+                    self.update_restart_dispatched = true;
                 }
-            } else {
-                self.update_restart_dispatched = true;
             }
         }
     }
@@ -1156,7 +1217,10 @@ pub fn poll(app: &mut DesktopApp, now: f64, tx: &mut Tx) -> bool {
         .focused_terminal()
         .is_some_and(feature_terminal_surface::TerminalSurfaceState::is_find_capturing);
     let was_snippet_editor_open = app.app_state.snippets.is_editor_open();
-    let changed = app.step_tick(now, app.last_dark);
+    let mut changed = app.step_tick(now, app.last_dark);
+    if app.maybe_schedule_auto_update_check(now) {
+        changed = true;
+    }
     if app.app_state.active_tokens.environment != prev_env
         || app.app_state.active_tokens.dark != prev_dark
     {
@@ -5248,7 +5312,8 @@ pub fn run_native_with_args(raw_args: impl IntoIterator<Item = String>) -> Resul
                 .with_plugin_launch(&plugin_launch)
                 .with_native_multi_window(true)
                 .with_native_restart(true)
-                .with_boot_health_confirmation(true);
+                .with_boot_health_confirmation(true)
+                .with_auto_update_check(true);
                 app.host.enable_sftp_system_editor_launcher();
                 app.host.trigger_sftp_stale_sweep();
                 app

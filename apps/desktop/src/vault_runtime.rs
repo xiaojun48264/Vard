@@ -52,7 +52,8 @@ impl VaultBootstrapConfig {
     /// Production OS paths (`~/.vard/vault.vard`, `~`) + real OS Keyring (`OsKeyringSecretStore`).
     pub fn os_default() -> Self {
         let home_dir = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
         let vault_path = home_dir.join(".vard").join("vault.vard");
@@ -211,6 +212,12 @@ enum PersistOutcome {
         target: PersistTarget,
         reason: String,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PersistSubmitError {
+    Full,
+    Disconnected,
 }
 
 struct PersistWorker {
@@ -457,13 +464,20 @@ impl PersistWorker {
         }
     }
 
-    fn try_submit(&self, job: PersistJob) -> Result<(), String> {
+    fn try_submit_raw(&self, job: PersistJob) -> Result<(), PersistSubmitError> {
         let Some(tx) = self.tx_jobs.as_ref() else {
-            return Err("后台持久化线程已停止".to_owned());
+            return Err(PersistSubmitError::Disconnected);
         };
         tx.try_send(job).map_err(|err| match err {
-            TrySendError::Full(_) => "持久化任务队列已满，请稍后重试".to_owned(),
-            TrySendError::Disconnected(_) => "后台持久化线程已停止".to_owned(),
+            TrySendError::Full(_) => PersistSubmitError::Full,
+            TrySendError::Disconnected(_) => PersistSubmitError::Disconnected,
+        })
+    }
+
+    fn try_submit(&self, job: PersistJob) -> Result<(), String> {
+        self.try_submit_raw(job).map_err(|err| match err {
+            PersistSubmitError::Full => "持久化任务队列已满，请稍后重试".to_owned(),
+            PersistSubmitError::Disconnected => "后台持久化线程已停止".to_owned(),
         })
     }
 
@@ -521,7 +535,9 @@ pub struct VaultRuntime {
     pending_events: Vec<AppEvent>,
     persist_flush_nonce: u64,
     pending_flush_barrier_nonce: Option<u64>,
+    flush_barrier_submitted_nonce: Option<u64>,
     persist_flush_completed: bool,
+    persist_flush_error: Option<String>,
     persist_worker: PersistWorker,
 }
 
@@ -562,7 +578,9 @@ impl VaultRuntime {
             pending_events: Vec::new(),
             persist_flush_nonce: 0,
             pending_flush_barrier_nonce: None,
+            flush_barrier_submitted_nonce: None,
             persist_flush_completed: false,
+            persist_flush_error: None,
             persist_worker: PersistWorker::spawn(waker_slot),
         }
     }
@@ -677,7 +695,9 @@ impl VaultRuntime {
             pending_events,
             persist_flush_nonce: 0,
             pending_flush_barrier_nonce: None,
+            flush_barrier_submitted_nonce: None,
             persist_flush_completed: false,
+            persist_flush_error: None,
             persist_worker: PersistWorker::spawn(waker_slot),
         }
     }
@@ -1809,9 +1829,22 @@ impl VaultRuntime {
                     }
                 }
                 PersistOutcome::FlushBarrierCompleted { nonce } => {
-                    if self.pending_flush_barrier_nonce == Some(nonce) {
-                        self.pending_flush_barrier_nonce = None;
-                        self.persist_flush_completed = true;
+                    if self.pending_flush_barrier_nonce == Some(nonce)
+                        && self.flush_barrier_submitted_nonce == Some(nonce)
+                    {
+                        if self.envelope_switch_in_flight
+                            || self.vault_persist_pending
+                            || self.vault_dirty
+                        {
+                            self.persist_flush_nonce =
+                                self.persist_flush_nonce.wrapping_add(1).max(1);
+                            self.pending_flush_barrier_nonce = Some(self.persist_flush_nonce);
+                            self.flush_barrier_submitted_nonce = None;
+                        } else {
+                            self.pending_flush_barrier_nonce = None;
+                            self.flush_barrier_submitted_nonce = None;
+                            self.persist_flush_completed = true;
+                        }
                     }
                 }
                 PersistOutcome::Failed { target, reason } => {
@@ -1819,6 +1852,10 @@ impl VaultRuntime {
                     out_events.push(AppEvent::PersistFailed { target, reason });
                 }
             }
+        }
+
+        if self.pending_flush_barrier_nonce.is_some() {
+            changed |= self.try_advance_pending_flush_barrier(out_events);
         }
 
         if self
@@ -2566,24 +2603,75 @@ impl VaultRuntime {
     /// Enqueues a non-blocking FIFO flush barrier behind all pending `WriteLayout`, `WriteVault`,
     /// and `ExportManagedSshConfig` jobs on the background `PersistWorker` so callers (such as
     /// restart-to-update) can spawn the relaunched binary only after every atomic write finishes.
-    pub fn request_persist_flush_barrier(&mut self) {
+    ///
+    /// Never fails open on a full worker queue or while an envelope switch / deferred `WriteVault`
+    /// is pending: records `pending_flush_barrier_nonce` and retries submission during `ingest`
+    /// once the deferred write has been queued (or reports a localized error if the worker thread
+    /// is disconnected).
+    pub fn request_persist_flush_barrier(&mut self, out_events: &mut Vec<AppEvent>) {
         self.persist_flush_nonce = self.persist_flush_nonce.wrapping_add(1).max(1);
         let nonce = self.persist_flush_nonce;
         self.pending_flush_barrier_nonce = Some(nonce);
+        self.flush_barrier_submitted_nonce = None;
         self.persist_flush_completed = false;
-        if self
+        self.persist_flush_error = None;
+        let _ = self.try_advance_pending_flush_barrier(out_events);
+    }
+
+    fn try_advance_pending_flush_barrier(&mut self, out_events: &mut Vec<AppEvent>) -> bool {
+        let Some(nonce) = self.pending_flush_barrier_nonce else {
+            return false;
+        };
+        if self.flush_barrier_submitted_nonce == Some(nonce) {
+            return false;
+        }
+        if self.envelope_switch_in_flight {
+            return false;
+        }
+        if self.vault_persist_pending || self.vault_dirty {
+            self.vault_dirty = false;
+            self.schedule_async_persist(PersistTarget::Vault, out_events);
+            if self.vault_persist_pending {
+                return false;
+            }
+        }
+        match self
             .persist_worker
-            .try_submit(PersistJob::FlushBarrier { nonce })
-            .is_err()
+            .try_submit_raw(PersistJob::FlushBarrier { nonce })
         {
-            self.pending_flush_barrier_nonce = None;
-            self.persist_flush_completed = true;
+            Ok(()) => {
+                self.flush_barrier_submitted_nonce = Some(nonce);
+                true
+            }
+            Err(PersistSubmitError::Full) => {
+                // Keep pending_flush_barrier_nonce set and retry on the next ingest tick.
+                false
+            }
+            Err(PersistSubmitError::Disconnected) => {
+                self.pending_flush_barrier_nonce = None;
+                self.flush_barrier_submitted_nonce = None;
+                self.persist_flush_completed = false;
+                let reason = "后台持久化线程已停止，无法确认数据落盘，已取消重启。".to_owned();
+                self.persist_flush_error = Some(reason.clone());
+                self.last_error = Some(reason.clone());
+                out_events.push(AppEvent::PersistFailed {
+                    target: PersistTarget::Vault,
+                    reason,
+                });
+                true
+            }
         }
     }
 
     /// Consumes the off-UI-thread persist flush completion flag once the barrier has cleared.
     pub fn take_persist_flush_completed(&mut self) -> bool {
         std::mem::take(&mut self.persist_flush_completed)
+    }
+
+    /// Consumes any fatal persist flush error (e.g. disconnected background worker) so update
+    /// restart can abort cleanly with a Simplified Chinese message.
+    pub fn take_persist_flush_error(&mut self) -> Option<String> {
+        self.persist_flush_error.take()
     }
 
     /// Submits a serialized workspace layout snapshot to the background atomic `PersistWorker`
@@ -3080,6 +3168,65 @@ mod tests {
         assert!(
             start.elapsed() < std::time::Duration::from_secs(3),
             "PersistWorker::drop must never deadlock when queue is saturated"
+        );
+    }
+
+    #[test]
+    fn persist_flush_barrier_never_fails_open_on_envelope_switch_or_disconnect() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let cfg = VaultBootstrapConfig {
+            vault_path: dir.path().join("vault.vard"),
+            home_dir: dir.path().join("home"),
+            secret_store: Arc::new(InMemorySecretStore::new()),
+            argon2_params: Argon2Params::fast_for_tests(),
+        };
+        let mut rt = VaultRuntime::bootstrap(cfg, Arc::new(Mutex::new(None)), 1.0);
+        let mut events = Vec::new();
+
+        // 1. Simulate active envelope switch + deferred WriteVault: FlushBarrier must NOT complete
+        //    or even be submitted until the envelope switch finishes!
+        rt.envelope_switch_in_flight = true;
+        rt.vault_persist_pending = true;
+        rt.request_persist_flush_barrier(&mut events);
+        assert!(rt.pending_flush_barrier_nonce.is_some());
+        assert_eq!(rt.flush_barrier_submitted_nonce, None);
+        assert!(!rt.take_persist_flush_completed());
+        assert!(rt.take_persist_flush_error().is_none());
+
+        // Even while ingest ticks run, barrier stays pending while envelope switch is in flight.
+        rt.ingest(2.0, &mut events);
+        assert!(!rt.take_persist_flush_completed());
+        assert_eq!(rt.flush_barrier_submitted_nonce, None);
+
+        // Once envelope switch clears, ingest flushes deferred WriteVault and submits FlushBarrier,
+        // which then completes cleanly!
+        rt.envelope_switch_in_flight = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut completed = false;
+        while !completed {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for deferred flush barrier"
+            );
+            rt.ingest(3.0, &mut events);
+            if rt.take_persist_flush_completed() {
+                completed = true;
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        assert!(!rt.vault_persist_pending);
+
+        // 2. Disconnected worker must NEVER fail open; must surface a Simplified Chinese error.
+        let _ = rt.persist_worker.tx_jobs.take();
+        rt.request_persist_flush_barrier(&mut events);
+        assert!(!rt.take_persist_flush_completed());
+        let err = rt
+            .take_persist_flush_error()
+            .expect("disconnected worker must report flush error");
+        assert!(
+            err.contains("后台持久化线程已停止"),
+            "expected localized flush error, got: {err}"
         );
     }
 }

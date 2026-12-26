@@ -13,6 +13,7 @@
 //!   pass strict path-traversal checks before modifying `versions/` or `active-release.json`.
 
 use std::cmp::Ordering;
+use std::fmt;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -21,9 +22,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use app_kernel::{
-    ACTIVE_RELEASE_SCHEMA_VERSION, ActiveReleaseState, DEFAULT_UPDATE_MANIFEST_URL,
-    UpdateEligibility, UpdateEvent, UpdateKind, UpdateManifest, UpdateSettings, UpdateTargetEntry,
-    compare_versions, current_target_id,
+    ACTIVE_RELEASE_SCHEMA_VERSION, ActiveReleaseState, DEFAULT_BETA_UPDATE_MANIFEST_URL,
+    DEFAULT_UPDATE_MANIFEST_URL, UpdateChannel, UpdateEligibility, UpdateEvent, UpdateKind,
+    UpdateManifest, UpdateSettings, UpdateTargetEntry, compare_versions, current_target_id,
+    is_loopback_http_url, is_valid_update_url, redact_url_credentials,
 };
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -39,26 +41,22 @@ use vault_core::atomic_write_private;
 use zip::ZipArchive;
 
 const UPDATE_EVENT_QUEUE_CAPACITY: usize = 64;
+const TERMINAL_EVENT_HEADROOM: usize = 8;
 const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
 const MAX_SIGNATURE_BYTES: usize = 4096;
 const MAX_UNCOMPRESSED_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
-const PROGRESS_EMIT_BYTES_STEP: u64 = 64 * 1024;
+const MAX_REDIRECT_HOPS: usize = 10;
 const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(50);
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const MANIFEST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const PAYLOAD_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
+const MISSING_PUBLIC_KEY_ERROR_ZH: &str = "当前构建未内置官方更新验证公钥，已拒绝校验更新清单。";
+
 /// ASN.1 DER SubjectPublicKeyInfo prefix for raw 32-byte Ed25519 public keys.
 const ED25519_SPKI_PREFIX: [u8; 12] = [
     0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
 ];
-
-/// Embedded fallback 32-byte Ed25519 public key (raw base64) used to verify `latest.json.sig`.
-///
-/// Release builds may override this at compile time via `VARD_UPDATE_PUBLIC_KEY`, and tests or
-/// enterprise deployments may override it via `UpdaterConfig::public_key` or the runtime
-/// `VARD_UPDATE_PUBLIC_KEY` environment variable.
-pub const DEFAULT_UPDATE_PUBLIC_KEY_B64: &str = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=";
 
 /// Environment variable overriding the updates root directory (`~/.vard/updates` by default).
 pub const VARD_UPDATES_DIR_ENV: &str = "VARD_UPDATES_DIR";
@@ -70,13 +68,15 @@ pub const VARD_LAUNCHER_EXE_ENV: &str = "VARD_LAUNCHER_EXE";
 /// Optional environment variable exported by `vard-desktop-thin` when the current launch rolled
 /// back from a failed staged version.
 pub const VARD_ROLLED_BACK_FROM_ENV: &str = "VARD_ROLLED_BACK_FROM";
-/// Optional environment variable overriding the trusted Ed25519 update public key.
+/// Compile-time (and debug-only runtime) environment variable supplying the trusted Ed25519
+/// update public key.
 pub const VARD_UPDATE_PUBLIC_KEY_ENV: &str = "VARD_UPDATE_PUBLIC_KEY";
 
 static STAGING_NONCE: AtomicU64 = AtomicU64::new(1);
+static STAGING_MUTEX: Mutex<()> = Mutex::new(());
 
 /// Configuration for [`DesktopUpdaterRuntime`].
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct UpdaterConfig {
     /// Currently running application semver version (`env!("CARGO_PKG_VERSION")` by default).
     pub current_version: String,
@@ -94,12 +94,32 @@ pub struct UpdaterConfig {
     /// Default manifest URL used when `UpdateSettings::custom_manifest_url` is `None`.
     pub default_manifest_url: String,
     /// Trusted raw 32-byte Ed25519 public key used to verify `latest.json.sig`.
-    pub public_key: [u8; 32],
+    /// `None` fails closed and refuses to verify or stage any update.
+    pub public_key: Option<[u8; 32]>,
     /// Optional explicit updates root directory (defaults to `VARD_UPDATES_DIR` or
     /// `~/.vard/updates`).
     pub updates_dir: Option<PathBuf>,
     /// Optional explicit outbound HTTP/HTTPS/SOCKS5 proxy URL overriding `UpdateSettings::proxy_url`.
     pub proxy_url: Option<String>,
+}
+
+impl fmt::Debug for UpdaterConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let default_manifest_url = redact_url_credentials(&self.default_manifest_url);
+        let proxy_url = self.proxy_url.as_deref().map(redact_url_credentials);
+        let public_key = self.public_key.as_ref().map(|_| "<ed25519:32B>");
+        f.debug_struct("UpdaterConfig")
+            .field("current_version", &self.current_version)
+            .field("launcher_version", &self.launcher_version)
+            .field("launcher_exe", &self.launcher_exe)
+            .field("rolled_back_from", &self.rolled_back_from)
+            .field("target_id", &self.target_id)
+            .field("default_manifest_url", &default_manifest_url)
+            .field("public_key", &public_key)
+            .field("updates_dir", &self.updates_dir)
+            .field("proxy_url", &proxy_url)
+            .finish()
+    }
 }
 
 impl Default for UpdaterConfig {
@@ -157,6 +177,26 @@ impl UpdaterConfig {
             .as_deref()
             .unwrap_or(&self.current_version)
     }
+
+    /// Resolves the effective update manifest URL for `settings`, honoring explicit
+    /// `custom_manifest_url` first and switching the official default feed to `latest-beta.json`
+    /// when subscribed to [`UpdateChannel::Beta`].
+    pub fn effective_manifest_url(&self, settings: &UpdateSettings) -> String {
+        if let Some(custom) = settings
+            .custom_manifest_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return custom.to_owned();
+        }
+        if settings.channel == UpdateChannel::Beta
+            && self.default_manifest_url == DEFAULT_UPDATE_MANIFEST_URL
+        {
+            return DEFAULT_BETA_UPDATE_MANIFEST_URL.to_owned();
+        }
+        self.default_manifest_url.clone()
+    }
 }
 
 /// Summary returned by [`confirm_boot_health_and_prune`].
@@ -171,12 +211,63 @@ pub struct BootHealthConfirmOutcome {
 
 /// Verified update candidate cached in memory after `latest.json` passes Ed25519 signature check
 /// and client eligibility evaluation.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct VerifiedUpdateCandidate {
     manifest: UpdateManifest,
     target: UpdateTargetEntry,
     effective_kind: UpdateKind,
     proxy_url: Option<String>,
+}
+
+impl fmt::Debug for VerifiedUpdateCandidate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let proxy_url = self.proxy_url.as_deref().map(redact_url_credentials);
+        f.debug_struct("VerifiedUpdateCandidate")
+            .field("manifest", &self.manifest)
+            .field("target", &self.target)
+            .field("effective_kind", &self.effective_kind)
+            .field("proxy_url", &proxy_url)
+            .finish()
+    }
+}
+
+/// RAII guard that releases `active_generation` ONLY if this task is still the active generation
+/// (preventing a cancelled task from clearing a newer task's `in_flight` state).
+struct TaskGenerationGuard {
+    active_generation: Arc<AtomicU64>,
+    generation: u64,
+}
+
+impl Drop for TaskGenerationGuard {
+    fn drop(&mut self) {
+        let _ = self.active_generation.compare_exchange(
+            self.generation,
+            0,
+            AtomicOrdering::AcqRel,
+            AtomicOrdering::Acquire,
+        );
+    }
+}
+
+/// RAII guard that deletes a temporary `.zip.part` download file on error or task cancellation.
+struct TempPartGuard(Option<PathBuf>);
+
+impl TempPartGuard {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for TempPartGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
 }
 
 /// Non-blocking desktop updater runtime owning bounded event reporting and off-UI-thread Tokio
@@ -187,7 +278,8 @@ pub struct DesktopUpdaterRuntime {
     tx_events: Sender<UpdateEvent>,
     rx_events: Receiver<UpdateEvent>,
     candidate: Arc<Mutex<Option<VerifiedUpdateCandidate>>>,
-    in_flight: Arc<AtomicBool>,
+    generation_counter: AtomicU64,
+    active_generation: Arc<AtomicU64>,
     in_flight_task: Option<JoinHandle<()>>,
     health_confirm_dispatched: bool,
     health_in_flight: Arc<AtomicBool>,
@@ -212,7 +304,8 @@ impl DesktopUpdaterRuntime {
             tx_events,
             rx_events,
             candidate: Arc::new(Mutex::new(None)),
-            in_flight: Arc::new(AtomicBool::new(false)),
+            generation_counter: AtomicU64::new(1),
+            active_generation: Arc::new(AtomicU64::new(0)),
             in_flight_task: None,
             health_confirm_dispatched: false,
             health_in_flight: Arc::new(AtomicBool::new(false)),
@@ -256,11 +349,16 @@ impl DesktopUpdaterRuntime {
     }
 
     pub fn is_in_flight(&self) -> bool {
-        self.in_flight.load(AtomicOrdering::Acquire)
+        self.active_generation.load(AtomicOrdering::Acquire) != 0
     }
 
     pub fn is_health_check_in_flight(&self) -> bool {
         self.health_in_flight.load(AtomicOrdering::Acquire)
+    }
+
+    /// Clears any cached verified update candidate (e.g. after switching channel or manifest URL).
+    pub fn clear_candidate(&mut self) {
+        *self.candidate.lock() = None;
     }
 
     /// Dispatches one-shot post-boot health confirmation off the Rune UI thread after the first
@@ -337,16 +435,27 @@ impl DesktopUpdaterRuntime {
     ///
     /// Returns `false` immediately if another check or download is already in flight.
     pub fn trigger_check(&mut self, settings: UpdateSettings) -> bool {
+        let generation = self.next_task_generation();
         if self
-            .in_flight
-            .compare_exchange(false, true, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
+            .active_generation
+            .compare_exchange(
+                0,
+                generation,
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Acquire,
+            )
             .is_err()
         {
             return false;
         }
 
         let Some(rt_handle) = self.ensure_runtime_handle() else {
-            self.in_flight.store(false, AtomicOrdering::Release);
+            let _ = self.active_generation.compare_exchange(
+                generation,
+                0,
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Acquire,
+            );
             emit_event(
                 &self.tx_events,
                 &self.waker_slot,
@@ -361,12 +470,19 @@ impl DesktopUpdaterRuntime {
         let tx_events = self.tx_events.clone();
         let waker_slot = Arc::clone(&self.waker_slot);
         let candidate_slot = Arc::clone(&self.candidate);
-        let in_flight = Arc::clone(&self.in_flight);
+        let active_generation = Arc::clone(&self.active_generation);
 
         emit_event(&tx_events, &waker_slot, UpdateEvent::CheckStarted);
 
         self.in_flight_task = Some(rt_handle.spawn(async move {
+            let _gen_guard = TaskGenerationGuard {
+                active_generation: Arc::clone(&active_generation),
+                generation,
+            };
             let result = execute_check_for_updates(&config, &settings).await;
+            if active_generation.load(AtomicOrdering::Acquire) != generation {
+                return;
+            }
             match result {
                 Ok(CheckOutcome::UpToDate {
                     checked_at_epoch_secs,
@@ -404,7 +520,6 @@ impl DesktopUpdaterRuntime {
                     emit_event(&tx_events, &waker_slot, UpdateEvent::Failed { message });
                 }
             }
-            in_flight.store(false, AtomicOrdering::Release);
         }));
 
         true
@@ -413,17 +528,45 @@ impl DesktopUpdaterRuntime {
     /// Starts streaming download, SHA-256 verification, zip-slip inspection, atomic extraction,
     /// and atomic `active-release.json` staging for the currently cached verified update candidate.
     pub fn trigger_download(&mut self) -> bool {
+        let generation = self.next_task_generation();
         if self
-            .in_flight
-            .compare_exchange(false, true, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
+            .active_generation
+            .compare_exchange(
+                0,
+                generation,
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Acquire,
+            )
             .is_err()
         {
             return false;
         }
 
+        if self.config.public_key.is_none() {
+            let _ = self.active_generation.compare_exchange(
+                generation,
+                0,
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Acquire,
+            );
+            emit_event(
+                &self.tx_events,
+                &self.waker_slot,
+                UpdateEvent::Failed {
+                    message: MISSING_PUBLIC_KEY_ERROR_ZH.to_owned(),
+                },
+            );
+            return true;
+        }
+
         let candidate = { self.candidate.lock().clone() };
         let Some(candidate) = candidate else {
-            self.in_flight.store(false, AtomicOrdering::Release);
+            let _ = self.active_generation.compare_exchange(
+                generation,
+                0,
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Acquire,
+            );
             emit_event(
                 &self.tx_events,
                 &self.waker_slot,
@@ -435,7 +578,12 @@ impl DesktopUpdaterRuntime {
         };
 
         if candidate.effective_kind == UpdateKind::Installer {
-            self.in_flight.store(false, AtomicOrdering::Release);
+            let _ = self.active_generation.compare_exchange(
+                generation,
+                0,
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Acquire,
+            );
             emit_event(
                 &self.tx_events,
                 &self.waker_slot,
@@ -447,7 +595,12 @@ impl DesktopUpdaterRuntime {
         }
 
         let Some(rt_handle) = self.ensure_runtime_handle() else {
-            self.in_flight.store(false, AtomicOrdering::Release);
+            let _ = self.active_generation.compare_exchange(
+                generation,
+                0,
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Acquire,
+            );
             emit_event(
                 &self.tx_events,
                 &self.waker_slot,
@@ -461,10 +614,19 @@ impl DesktopUpdaterRuntime {
         let config = self.config.clone();
         let tx_events = self.tx_events.clone();
         let waker_slot = Arc::clone(&self.waker_slot);
-        let in_flight = Arc::clone(&self.in_flight);
+        let active_generation = Arc::clone(&self.active_generation);
 
         self.in_flight_task = Some(rt_handle.spawn(async move {
-            match execute_download_and_stage(&config, &candidate, &tx_events, &waker_slot).await {
+            let _gen_guard = TaskGenerationGuard {
+                active_generation: Arc::clone(&active_generation),
+                generation,
+            };
+            let result =
+                execute_download_and_stage(&config, &candidate, &tx_events, &waker_slot).await;
+            if active_generation.load(AtomicOrdering::Acquire) != generation {
+                return;
+            }
+            match result {
                 Ok(version) => {
                     emit_event(
                         &tx_events,
@@ -476,7 +638,6 @@ impl DesktopUpdaterRuntime {
                     emit_event(&tx_events, &waker_slot, UpdateEvent::Failed { message });
                 }
             }
-            in_flight.store(false, AtomicOrdering::Release);
         }));
 
         true
@@ -487,7 +648,16 @@ impl DesktopUpdaterRuntime {
         if let Some(handle) = self.in_flight_task.take() {
             handle.abort();
         }
-        self.in_flight.store(false, AtomicOrdering::Release);
+        self.active_generation.store(0, AtomicOrdering::Release);
+    }
+
+    fn next_task_generation(&self) -> u64 {
+        loop {
+            let g = self.generation_counter.fetch_add(1, AtomicOrdering::AcqRel);
+            if g != 0 {
+                return g;
+            }
+        }
     }
 
     fn ensure_runtime_handle(&mut self) -> Option<tokio::runtime::Handle> {
@@ -614,19 +784,18 @@ fn extract_raw_pubkey_from_spki(der: &[u8]) -> Result<[u8; 32], String> {
     Ok(out)
 }
 
-fn resolve_default_public_key() -> [u8; 32] {
-    if let Ok(env_key) = std::env::var(VARD_UPDATE_PUBLIC_KEY_ENV)
-        && let Ok(decoded) = decode_ed25519_public_key(&env_key)
-    {
-        return decoded;
+fn resolve_default_public_key() -> Option<[u8; 32]> {
+    #[cfg(debug_assertions)]
+    if let Ok(env_key) = std::env::var(VARD_UPDATE_PUBLIC_KEY_ENV) {
+        let trimmed = env_key.trim();
+        if !trimmed.is_empty() {
+            return decode_ed25519_public_key(trimmed).ok();
+        }
     }
-    if let Some(compile_key) = option_env!("VARD_UPDATE_PUBLIC_KEY")
-        && let Ok(decoded) = decode_ed25519_public_key(compile_key)
-    {
-        return decoded;
-    }
-    decode_ed25519_public_key(DEFAULT_UPDATE_PUBLIC_KEY_B64)
-        .expect("embedded DEFAULT_UPDATE_PUBLIC_KEY_B64 must be a valid 32-byte Ed25519 key")
+    option_env!("VARD_UPDATE_PUBLIC_KEY")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|compile_key| decode_ed25519_public_key(compile_key).ok())
 }
 
 /// Derives the companion signature URL (`<manifest_url>.sig`) preserving any query string.
@@ -643,13 +812,14 @@ async fn execute_check_for_updates(
     config: &UpdaterConfig,
     settings: &UpdateSettings,
 ) -> Result<CheckOutcome, String> {
-    let manifest_url = settings
-        .custom_manifest_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&config.default_manifest_url)
-        .to_owned();
+    let Some(public_key) = config.public_key else {
+        return Err(MISSING_PUBLIC_KEY_ERROR_ZH.to_owned());
+    };
+
+    let manifest_url = config.effective_manifest_url(settings);
+    if !is_valid_update_url(&manifest_url) {
+        return Err("更新清单地址无效：仅支持 HTTPS 地址（本地回环地址除外）。".to_owned());
+    }
     let sig_url = derive_signature_url(&manifest_url);
 
     let effective_proxy = config
@@ -678,12 +848,12 @@ async fn execute_check_for_updates(
         .map_err(|_| "更新清单签名文件编码无效，已中止更新。".to_owned())?;
 
     // CRITICAL: verify Ed25519 signature on exact raw manifest bytes BEFORE trusting JSON.
-    verify_manifest_signature(&manifest_bytes, sig_text, &config.public_key)?;
+    verify_manifest_signature(&manifest_bytes, sig_text, &public_key)?;
 
     let manifest_str = std::str::from_utf8(&manifest_bytes)
         .map_err(|_| "更新清单不是有效的 UTF-8 文本。".to_owned())?;
     let manifest = UpdateManifest::parse_json(manifest_str)
-        .map_err(|err| format!("更新清单校验失败：{err}"))?;
+        .map_err(|err| format!("更新清单校验失败：{}", err.message_zh()))?;
 
     let checked_at_epoch_secs = now_unix_secs();
     let Some(target_id) = config.target_id.as_deref() else {
@@ -699,7 +869,7 @@ async fn execute_check_for_updates(
             settings.channel,
             target_id,
         )
-        .map_err(|err| format!("版本号评估失败：{err}"))?;
+        .map_err(|err| format!("版本号评估失败：{}", err.message_zh()))?;
 
     match eligibility {
         UpdateEligibility::UpToDate
@@ -749,6 +919,13 @@ async fn execute_download_and_stage(
     tx_events: &Sender<UpdateEvent>,
     waker_slot: &Arc<Mutex<Option<Waker>>>,
 ) -> Result<String, String> {
+    if config.public_key.is_none() {
+        return Err(MISSING_PUBLIC_KEY_ERROR_ZH.to_owned());
+    }
+    if !is_valid_update_url(&candidate.target.payload_url) {
+        return Err("更新包下载地址无效：仅支持 HTTPS 地址（本地回环地址除外）。".to_owned());
+    }
+
     let version = candidate.manifest.version.clone();
     let updates_dir = config.resolve_updates_dir();
     let downloads_dir = updates_dir.join("downloads");
@@ -784,6 +961,7 @@ async fn execute_download_and_stage(
 
     let expected_size = candidate.target.payload_size;
     let total_bytes = response.content_length().or(Some(expected_size));
+    let mut part_guard = TempPartGuard::new(part_path.clone());
     let mut part_file = tokio::fs::File::create(&part_path)
         .await
         .map_err(|err| format!("创建临时下载文件失败：{err}"))?;
@@ -812,10 +990,12 @@ async fn execute_download_and_stage(
                 .await
                 .map_err(|err| format!("写入临时更新包失败：{err}"))?;
 
-            let should_emit = !emitted_once
-                || downloaded_bytes.saturating_sub(last_emitted_bytes) >= PROGRESS_EMIT_BYTES_STEP
-                || last_emitted_at.elapsed() >= PROGRESS_EMIT_INTERVAL;
-            if should_emit {
+            // Throttle non-final progress by elapsed interval AND reserve queue headroom so
+            // terminal/lifecycle events are never dropped under UI stalls.
+            let should_emit = !emitted_once || last_emitted_at.elapsed() >= PROGRESS_EMIT_INTERVAL;
+            if should_emit
+                && tx_events.len() < UPDATE_EVENT_QUEUE_CAPACITY - TERMINAL_EVENT_HEADROOM
+            {
                 emitted_once = true;
                 last_emitted_bytes = downloaded_bytes;
                 last_emitted_at = Instant::now();
@@ -843,12 +1023,11 @@ async fn execute_download_and_stage(
     .await;
 
     drop(part_file);
-    if let Err(err) = download_res {
-        let _ = tokio::fs::remove_file(&part_path).await;
-        return Err(err);
-    }
+    download_res?;
 
-    if downloaded_bytes != last_emitted_bytes {
+    if downloaded_bytes != last_emitted_bytes
+        && tx_events.len() < UPDATE_EVENT_QUEUE_CAPACITY - (TERMINAL_EVENT_HEADROOM / 2)
+    {
         emit_event(
             tx_events,
             waker_slot,
@@ -869,7 +1048,6 @@ async fn execute_download_and_stage(
     );
 
     if downloaded_bytes != expected_size {
-        let _ = tokio::fs::remove_file(&part_path).await;
         return Err(format!(
             "更新包大小校验失败（期望 {expected_size} 字节，实际 {downloaded_bytes} 字节），已中止更新。"
         ));
@@ -878,7 +1056,6 @@ async fn execute_download_and_stage(
     let actual_sha = hex::encode(hasher.finalize());
     let expected_sha = candidate.target.payload_sha256.to_ascii_lowercase();
     if actual_sha != expected_sha {
-        let _ = tokio::fs::remove_file(&part_path).await;
         return Err("更新包 SHA-256 完整性校验失败，已中止更新。".to_owned());
     }
 
@@ -894,11 +1071,13 @@ async fn execute_download_and_stage(
     .map_err(|err| format!("后台解压任务异常终止：{err}"))?;
 
     let _ = tokio::fs::remove_file(&part_path).await;
+    part_guard.disarm();
     stage_res?;
     Ok(version)
 }
 
-/// Validates every entry in `zip_path` for path traversal / symlinks, extracts atomically into
+/// Validates every entry in `zip_path` for path traversal / symlinks, enforces a strict real
+/// decompressed byte budget (`MAX_UNCOMPRESSED_ARCHIVE_BYTES`), extracts atomically into
 /// `<updates_dir>/versions/<version>/`, and atomically writes `<updates_dir>/active-release.json`
 /// preserving `previous_version` and setting `pending_health_check = true`, `boot_attempts = 0`.
 pub fn extract_and_activate_release(
@@ -906,6 +1085,24 @@ pub fn extract_and_activate_release(
     updates_dir: &Path,
     version: &str,
 ) -> Result<PathBuf, String> {
+    extract_and_activate_release_with_budget(
+        zip_path,
+        updates_dir,
+        version,
+        MAX_UNCOMPRESSED_ARCHIVE_BYTES,
+    )
+}
+
+/// Inner implementation of [`extract_and_activate_release`] accepting an explicit uncompressed
+/// byte budget (serialized across concurrent callers via `STAGING_MUTEX`).
+pub fn extract_and_activate_release_with_budget(
+    zip_path: &Path,
+    updates_dir: &Path,
+    version: &str,
+    max_uncompressed_bytes: u64,
+) -> Result<PathBuf, String> {
+    let _staging_lock = STAGING_MUTEX.lock();
+
     let safe_ver = sanitize_version_for_path(version)?;
     let versions_dir = updates_dir.join("versions");
     fs::create_dir_all(&versions_dir).map_err(|err| format!("创建版本目录失败：{err}"))?;
@@ -927,7 +1124,7 @@ pub fn extract_and_activate_release(
             total_uncompressed = total_uncompressed
                 .checked_add(entry.size())
                 .ok_or_else(|| "更新压缩包解压体积异常，已拒绝解压。".to_owned())?;
-            if total_uncompressed > MAX_UNCOMPRESSED_ARCHIVE_BYTES {
+            if total_uncompressed > max_uncompressed_bytes {
                 return Err("更新压缩包解压体积超出安全上限，已拒绝解压。".to_owned());
             }
         }
@@ -936,7 +1133,8 @@ pub fn extract_and_activate_release(
         return Err("更新压缩包为空，已拒绝更新。".to_owned());
     }
 
-    // Pass 2: extract cleanly into a private sibling staging directory.
+    // Pass 2: extract cleanly into a private sibling staging directory while enforcing a real
+    // decompressed byte budget via `io::Read::take` (defending against forged zip headers).
     let nonce = STAGING_NONCE.fetch_add(1, AtomicOrdering::Relaxed);
     let staging_dir = versions_dir.join(format!(
         ".staging-{safe_ver}-{}-{nonce}",
@@ -945,6 +1143,7 @@ pub fn extract_and_activate_release(
     fs::create_dir_all(&staging_dir).map_err(|err| format!("创建暂存目录失败：{err}"))?;
 
     let extract_result = (|| -> Result<(), String> {
+        let mut remaining_budget = max_uncompressed_bytes;
         for idx in 0..archive.len() {
             let mut entry = archive
                 .by_index(idx)
@@ -959,10 +1158,16 @@ pub fn extract_and_activate_release(
             if let Some(parent) = dest_path.parent() {
                 fs::create_dir_all(parent).map_err(|err| format!("创建解压父目录失败：{err}"))?;
             }
+            let declared_size = entry.size();
             let mut out_file =
                 File::create(&dest_path).map_err(|err| format!("写入解压文件失败：{err}"))?;
-            io::copy(&mut entry, &mut out_file)
+            let mut limited = io::Read::take(&mut entry, remaining_budget.saturating_add(1));
+            let written = io::copy(&mut limited, &mut out_file)
                 .map_err(|err| format!("解压文件内容失败：{err}"))?;
+            if written > remaining_budget || written > declared_size {
+                return Err("更新压缩包实际解压体积超出安全上限，已拒绝解压。".to_owned());
+            }
+            remaining_budget -= written;
             out_file
                 .sync_all()
                 .map_err(|err| format!("同步解压文件失败：{err}"))?;
@@ -1212,14 +1417,31 @@ fn build_http_client(
     target_url: &str,
     read_timeout: Duration,
 ) -> Result<reqwest::Client, String> {
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= MAX_REDIRECT_HOPS {
+            return attempt.error("重定向次数超过安全上限");
+        }
+        let target = attempt.url();
+        let target_str = target.as_str();
+        let from_https = attempt.previous().iter().any(|u| u.scheme() == "https");
+        let is_https = target.scheme() == "https";
+        let is_loopback = is_loopback_http_url(target_str);
+        if (from_https && !is_https && !is_loopback) || (!is_https && !is_loopback) {
+            return attempt.error("已拒绝重定向至非 HTTPS 地址");
+        }
+        attempt.follow()
+    });
+
     let mut builder = reqwest::Client::builder()
         .user_agent(format!("Vard/{current_version}"))
         .connect_timeout(HTTP_CONNECT_TIMEOUT)
-        .read_timeout(read_timeout);
+        .read_timeout(read_timeout)
+        .redirect(redirect_policy);
 
     if let Some(proxy_str) = proxy_url {
+        let redacted = redact_url_credentials(proxy_str);
         let proxy = reqwest::Proxy::all(proxy_str)
-            .map_err(|err| format!("无效的代理地址「{proxy_str}」：{err}"))?;
+            .map_err(|_| format!("无效的代理地址「{redacted}」，请检查代理配置。"))?;
         builder = builder.no_proxy().proxy(proxy);
     } else if is_loopback_http_url(target_url) {
         // Bypass host environment proxies for local loopback test endpoints when no explicit
@@ -1230,21 +1452,6 @@ fn build_http_client(
     builder
         .build()
         .map_err(|err| format!("初始化网络客户端失败：{err}"))
-}
-
-fn is_loopback_http_url(url: &str) -> bool {
-    let trimmed = url.trim();
-    let rest = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .unwrap_or("");
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    if host_port.starts_with("[::1]") {
-        return true;
-    }
-    let host = host_port.split(':').next().unwrap_or("");
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
 }
 
 async fn fetch_bounded_bytes(
@@ -1298,7 +1505,8 @@ fn versions_match(a: &str, b: &str) -> bool {
 
 fn default_home_dir() -> PathBuf {
     std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
+        .filter(|v| !v.is_empty())
+        .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."))
 }

@@ -7,8 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use vard_desktop_thin::{
     ACTIVE_RELEASE_SCHEMA_VERSION, ActiveReleaseState, CURRENT_LAUNCHER_VERSION, DLL_PATH_ENV,
     LAUNCHER_EXE_ENV, LAUNCHER_VERSION_ENV, LoaderError, ROLLED_BACK_FROM_ENV, UPDATES_DIR_ENV,
-    expected_library_filename, load_and_run, read_active_release, resolve_library_path,
-    run_thin_launcher, run_with_loader, write_active_release_atomic,
+    expected_library_filename, is_non_live_cli_invocation, load_and_run, read_active_release,
+    resolve_library_path, run_thin_launcher, run_with_loader, run_with_loader_mode,
+    write_active_release_atomic,
 };
 
 fn unique_temp_dir(tag: &str) -> PathBuf {
@@ -485,20 +486,19 @@ fn thin_launcher_exe_end_to_end_ab_activation_corrupt_fallback_and_crash_rollbac
     copy_runtime_libs_into(profile_dir, &v020_dir);
     copy_runtime_libs_into(profile_dir, &v015_dir);
 
-    // 1. Normal A/B activation from staged `versions/0.2.0/`.
-    write_active_release_atomic(
-        &updates_dir,
-        &ActiveReleaseState {
-            schema_version: ACTIVE_RELEASE_SCHEMA_VERSION,
-            active_version: Some("0.2.0".to_owned()),
-            previous_version: Some("0.1.5".to_owned()),
-            pending_health_check: true,
-            boot_attempts: 0,
-            failed_versions: Vec::new(),
-            updated_at_epoch_secs: 1000,
-        },
-    )
-    .expect("write active-release.json");
+    // 1. Normal A/B activation from staged `versions/0.2.0/` via non-live CLI (`--list-scenes`).
+    //    Non-live utility invocations MUST resolve the staged library WITHOUT incrementing
+    //    `boot_attempts` or mutating `active-release.json`.
+    let initial_pending = ActiveReleaseState {
+        schema_version: ACTIVE_RELEASE_SCHEMA_VERSION,
+        active_version: Some("0.2.0".to_owned()),
+        previous_version: Some("0.1.5".to_owned()),
+        pending_health_check: true,
+        boot_attempts: 0,
+        failed_versions: Vec::new(),
+        updated_at_epoch_secs: 1000,
+    };
+    write_active_release_atomic(&updates_dir, &initial_pending).expect("write active-release.json");
 
     let out_activate = Command::new(&isolated_thin_exe)
         .env_remove(DLL_PATH_ENV)
@@ -514,61 +514,51 @@ fn thin_launcher_exe_end_to_end_ab_activation_corrupt_fallback_and_crash_rollbac
     );
     assert!(String::from_utf8_lossy(&out_activate.stdout).contains("split-env-isolation"));
 
-    // Because `--list-scenes` is headless, `pending_health_check` remains true while `boot_attempts`
-    // was incremented to 1 — accurately reproducing a crash before first live frame.
-    let state_after_boot1 = read_active_release(&updates_dir).expect("read state after boot 1");
-    assert_eq!(state_after_boot1.active_version.as_deref(), Some("0.2.0"));
-    assert!(state_after_boot1.pending_health_check);
-    assert_eq!(state_after_boot1.boot_attempts, 1);
+    // Non-live `--list-scenes` must leave `boot_attempts == 0` and `active-release.json` untouched!
+    assert_eq!(
+        read_active_release(&updates_dir),
+        Some(initial_pending),
+        "non-live --list-scenes must never increment boot_attempts or mutate active-release.json"
+    );
 
-    // 2. Next launch detects `pending_health_check == true && boot_attempts >= 1` and rolls back
-    //    automatically to `0.1.5` (even after we corrupt `0.2.0` to prove 0.2.0 is never loaded).
-    fs::write(v020_dir.join(lib_name), b"corrupt-should-never-load").expect("corrupt 0.2.0");
-    let out_rollback = Command::new(&isolated_thin_exe)
+    // 2. Non-live CLI with corrupt `0.2.0` falls back cleanly to `0.1.5` in-process WITHOUT
+    //    mutating `active-release.json` on disk.
+    fs::write(v020_dir.join(lib_name), b"corrupt-staged-lib").expect("corrupt 0.2.0");
+    let state_before_corrupt_cli = read_active_release(&updates_dir).expect("read state");
+    let out_fallback_cli = Command::new(&isolated_thin_exe)
         .env_remove(DLL_PATH_ENV)
         .env(UPDATES_DIR_ENV, &updates_dir)
         .arg("--list-scenes")
         .output()
-        .expect("run isolated thin exe for automatic crash rollback");
+        .expect("run isolated thin exe with corrupt 0.2.0 falling back to 0.1.5");
     assert!(
-        out_rollback.status.success(),
-        "automatic rollback to 0.1.5 failed: stdout={}, stderr={}",
-        String::from_utf8_lossy(&out_rollback.stdout),
-        String::from_utf8_lossy(&out_rollback.stderr)
+        out_fallback_cli.status.success(),
+        "non-live fallback to 0.1.5 failed: stdout={}, stderr={}",
+        String::from_utf8_lossy(&out_fallback_cli.stdout),
+        String::from_utf8_lossy(&out_fallback_cli.stderr)
     );
-    assert!(String::from_utf8_lossy(&out_rollback.stdout).contains("split-env-isolation"));
-
-    let state_after_rollback = read_active_release(&updates_dir).expect("read rolled-back state");
+    assert!(String::from_utf8_lossy(&out_fallback_cli.stdout).contains("split-env-isolation"));
     assert_eq!(
-        state_after_rollback.active_version.as_deref(),
-        Some("0.1.5")
-    );
-    assert_eq!(state_after_rollback.previous_version, None);
-    assert!(!state_after_rollback.pending_health_check);
-    assert_eq!(state_after_rollback.boot_attempts, 0);
-    assert_eq!(
-        state_after_rollback.failed_versions,
-        vec!["0.2.0".to_owned()]
+        read_active_release(&updates_dir),
+        Some(state_before_corrupt_cli),
+        "non-live CLI fallback must not mutate active-release.json"
     );
 
-    // 3. Load-error immediate in-process fallback from corrupt `0.3.0` -> bundled sibling library!
+    // 3. Load-error fallback from corrupt `0.3.0` -> bundled sibling library via non-live CLI.
     copy_runtime_libs_into(profile_dir, &isolated_bin_dir);
     let v030_dir = updates_dir.join("versions").join("0.3.0");
     fs::create_dir_all(&v030_dir).expect("create v030 dir");
     fs::write(v030_dir.join(lib_name), b"not-a-valid-shared-library").expect("write corrupt 0.3.0");
-    write_active_release_atomic(
-        &updates_dir,
-        &ActiveReleaseState {
-            schema_version: ACTIVE_RELEASE_SCHEMA_VERSION,
-            active_version: Some("0.3.0".to_owned()),
-            previous_version: None,
-            pending_health_check: true,
-            boot_attempts: 0,
-            failed_versions: Vec::new(),
-            updated_at_epoch_secs: 2000,
-        },
-    )
-    .expect("seed corrupt 0.3.0 state");
+    let corrupt_030 = ActiveReleaseState {
+        schema_version: ACTIVE_RELEASE_SCHEMA_VERSION,
+        active_version: Some("0.3.0".to_owned()),
+        previous_version: None,
+        pending_health_check: true,
+        boot_attempts: 0,
+        failed_versions: Vec::new(),
+        updated_at_epoch_secs: 2000,
+    };
+    write_active_release_atomic(&updates_dir, &corrupt_030).expect("seed corrupt 0.3.0 state");
 
     let out_corrupt_fallback = Command::new(&isolated_thin_exe)
         .env_remove(DLL_PATH_ENV)
@@ -578,19 +568,15 @@ fn thin_launcher_exe_end_to_end_ab_activation_corrupt_fallback_and_crash_rollbac
         .expect("run isolated thin exe with corrupt 0.3.0");
     assert!(
         out_corrupt_fallback.status.success(),
-        "corrupt 0.3.0 immediate bundled fallback failed: stdout={}, stderr={}",
+        "corrupt 0.3.0 bundled fallback failed: stdout={}, stderr={}",
         String::from_utf8_lossy(&out_corrupt_fallback.stdout),
         String::from_utf8_lossy(&out_corrupt_fallback.stderr)
     );
     assert!(String::from_utf8_lossy(&out_corrupt_fallback.stdout).contains("split-env-isolation"));
-
-    let state_after_corrupt = read_active_release(&updates_dir).expect("read post-corrupt state");
-    assert_eq!(state_after_corrupt.active_version, None);
-    assert!(!state_after_corrupt.pending_health_check);
-    assert_eq!(state_after_corrupt.boot_attempts, 0);
     assert_eq!(
-        state_after_corrupt.failed_versions,
-        vec!["0.3.0".to_owned()]
+        read_active_release(&updates_dir),
+        Some(corrupt_030),
+        "non-live CLI bundled fallback must keep active-release.json untouched"
     );
 
     // 4. `VARD_DESKTOP_DLL_PATH` override beats `active-release.json` and leaves it untouched.
@@ -671,4 +657,65 @@ fn thin_launcher_exports_version_and_exe_env_before_loading() {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+#[test]
+fn non_live_cli_detection_and_readonly_ab_resolution_preserve_boot_attempts() {
+    assert!(is_non_live_cli_invocation(["--list-scenes"]));
+    assert!(is_non_live_cli_invocation(["--headless-scene", "foo"]));
+    assert!(is_non_live_cli_invocation(["--headless-scene=foo"]));
+    assert!(is_non_live_cli_invocation(["--snap", "out.png"]));
+    assert!(is_non_live_cli_invocation(["--snap=out.png"]));
+    assert!(is_non_live_cli_invocation(["--tree=out.json"]));
+    assert!(is_non_live_cli_invocation(["--script=test.script"]));
+    assert!(is_non_live_cli_invocation(["--help"]));
+    assert!(is_non_live_cli_invocation(["-h"]));
+    assert!(is_non_live_cli_invocation(["--bench-startup"]));
+    assert!(!is_non_live_cli_invocation::<[&str; 0], &str>([]));
+    assert!(!is_non_live_cli_invocation(["--ssh", "ops@10.0.0.1"]));
+
+    let dir = unique_temp_dir("non-live-preserve");
+    let bin_dir = dir.join("bin");
+    let updates_dir = dir.join("updates");
+    let lib_name = expected_library_filename();
+    fs::create_dir_all(&bin_dir).expect("create bin dir");
+    let fake_exe = bin_dir.join("vard-desktop-thin.exe");
+    fs::write(bin_dir.join(lib_name), b"bundled").expect("write bundled");
+    let v020_dir = updates_dir.join("versions").join("0.2.0");
+    fs::create_dir_all(&v020_dir).expect("create v020 dir");
+    let v020_lib = v020_dir.join(lib_name);
+    fs::write(&v020_lib, b"v0.2.0").expect("write v020");
+
+    let initial = ActiveReleaseState {
+        schema_version: ACTIVE_RELEASE_SCHEMA_VERSION,
+        active_version: Some("0.2.0".to_owned()),
+        previous_version: None,
+        pending_health_check: true,
+        boot_attempts: 0,
+        failed_versions: Vec::new(),
+        updated_at_epoch_secs: 500,
+    };
+    write_active_release_atomic(&updates_dir, &initial).expect("write initial");
+
+    let mut loaded = Vec::new();
+    let code = run_with_loader_mode(
+        Some(&fake_exe),
+        None,
+        Some(&updates_dir),
+        false,
+        |path, rolled_back| {
+            loaded.push((path.to_path_buf(), rolled_back.map(str::to_owned)));
+            Ok(0)
+        },
+    )
+    .expect("non-live launch succeeds");
+    assert_eq!(code, 0);
+    assert_eq!(loaded, vec![(v020_lib, None)]);
+    assert_eq!(
+        read_active_release(&updates_dir),
+        Some(initial),
+        "non-live mode must not increment boot_attempts"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }
