@@ -155,6 +155,20 @@ pub static CLOSE: Icon = Icon {
     body: r#"<path d="M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,
 };
 
+/// Upward chevron icon (previous search match).
+pub static CHEVRON_UP: Icon = Icon {
+    name: "vard-chevron-up",
+    view: 16.0,
+    body: r#"<path d="M4 10L8 6L12 10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Downward chevron icon (next search match).
+pub static CHEVRON_DOWN: Icon = Icon {
+    name: "vard-chevron-down",
+    view: 16.0,
+    body: r#"<path d="M4 6L8 10L12 6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 /// Upload arrow icon.
 pub static UPLOAD: Icon = Icon {
     name: "vard-upload",

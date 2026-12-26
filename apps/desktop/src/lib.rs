@@ -458,8 +458,7 @@ impl DesktopApp {
             ContextMenuAction::CloseTabsToRight(anchor_id) => {
                 let tabs = &self.app_state.workspace_layout.tabs;
                 if let Some(idx) = tabs.iter().position(|t| t.id == anchor_id) {
-                    let to_close: Vec<TabId> =
-                        tabs.iter().skip(idx + 1).map(|t| t.id).collect();
+                    let to_close: Vec<TabId> = tabs.iter().skip(idx + 1).map(|t| t.id).collect();
                     for tid in to_close {
                         self.dispatch_input(TickInput::Command(AppCommand::CloseTab(tid)), tx);
                     }
@@ -555,9 +554,18 @@ impl DesktopApp {
                 });
             }
             ContextMenuAction::PaneFind(pane_id) => {
-                if let Some(surface) = self.app_state.terminal_mut(pane_id) {
-                    surface.set_find_open(true);
-                }
+                self.dispatch_input(
+                    TickInput::PaneFind {
+                        pane_id,
+                        action: crate::tick::TerminalFindAction::Open,
+                    },
+                    tx,
+                );
+                tx.focus_when_shown_in(
+                    feature_terminal_surface::TERMINAL_FIND_INPUT_KEY,
+                    "input",
+                    false,
+                );
             }
             ContextMenuAction::PaneToggleZoom(pane_id) => {
                 if self.app_state.shell_ui.zoomed_pane == Some(pane_id) {
@@ -759,7 +767,29 @@ pub fn on_key(app: &mut DesktopApp, event: &KeyEvent, tx: &mut Tx) -> bool {
     let Some((key, mods)) = translate_rune_key(event) else {
         return false;
     };
+    let was_find_capturing = app
+        .app_state
+        .focused_terminal()
+        .is_some_and(feature_terminal_surface::TerminalSurfaceState::is_find_capturing);
+    let is_find_shortcut = (mods.ctrl && mods.shift || mods.super_key)
+        && matches!(&key, vt_core::TerminalKey::Text(s) if s.eq_ignore_ascii_case("f"));
     app.dispatch_input(TickInput::Key { key, mods }, tx);
+    let now_find_capturing = app
+        .app_state
+        .focused_terminal()
+        .is_some_and(feature_terminal_surface::TerminalSurfaceState::is_find_capturing);
+    if now_find_capturing && (!was_find_capturing || is_find_shortcut) {
+        tx.focus_when_shown_in(
+            feature_terminal_surface::TERMINAL_FIND_INPUT_KEY,
+            "input",
+            false,
+        );
+    } else if was_find_capturing
+        && !now_find_capturing
+        && let Some(pid) = app.app_state.focused_pane_id()
+    {
+        tx.focus(feature_terminal_surface::pane_viewport_key(pid), false);
+    }
     app.app_state.last_key_handled()
 }
 
@@ -1444,9 +1474,25 @@ fn build_pane_element(
         jump_label,
         rtt_label: None,
         on_find: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
-            if let Some(s) = app.app_state.terminal_mut(pane_id) {
-                let next = !s.find_open();
-                s.set_find_open(next);
+            app.dispatch_input(
+                TickInput::PaneFind {
+                    pane_id,
+                    action: crate::tick::TerminalFindAction::Toggle,
+                },
+                tx,
+            );
+            if app
+                .app_state
+                .terminal(pane_id)
+                .is_some_and(feature_terminal_surface::TerminalSurfaceState::find_open)
+            {
+                tx.focus_when_shown_in(
+                    feature_terminal_surface::TERMINAL_FIND_INPUT_KEY,
+                    "input",
+                    false,
+                );
+            } else {
+                tx.focus(feature_terminal_surface::pane_viewport_key(pane_id), false);
             }
             tx.instant();
         })),
@@ -1534,22 +1580,76 @@ fn build_pane_element(
             });
             tx.instant();
         })),
+        on_find_prev: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
+            app.dispatch_input(
+                TickInput::PaneFind {
+                    pane_id,
+                    action: crate::tick::TerminalFindAction::Step(-1),
+                },
+                tx,
+            );
+            tx.focus_in(
+                feature_terminal_surface::TERMINAL_FIND_INPUT_KEY,
+                "input",
+                false,
+            );
+            tx.instant();
+        })),
+        on_find_next: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
+            app.dispatch_input(
+                TickInput::PaneFind {
+                    pane_id,
+                    action: crate::tick::TerminalFindAction::Step(1),
+                },
+                tx,
+            );
+            tx.focus_in(
+                feature_terminal_surface::TERMINAL_FIND_INPUT_KEY,
+                "input",
+                false,
+            );
+            tx.instant();
+        })),
         on_find_toggle_case: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
-            if let Some(s) = app.app_state.terminal_mut(pane_id) {
-                s.toggle_find_case_sensitive();
-            }
+            app.dispatch_input(
+                TickInput::PaneFind {
+                    pane_id,
+                    action: crate::tick::TerminalFindAction::ToggleCaseSensitive,
+                },
+                tx,
+            );
+            tx.focus_in(
+                feature_terminal_surface::TERMINAL_FIND_INPUT_KEY,
+                "input",
+                false,
+            );
             tx.instant();
         })),
         on_find_toggle_regex: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
-            if let Some(s) = app.app_state.terminal_mut(pane_id) {
-                s.toggle_find_regex();
-            }
+            app.dispatch_input(
+                TickInput::PaneFind {
+                    pane_id,
+                    action: crate::tick::TerminalFindAction::ToggleRegex,
+                },
+                tx,
+            );
+            tx.focus_in(
+                feature_terminal_surface::TERMINAL_FIND_INPUT_KEY,
+                "input",
+                false,
+            );
             tx.instant();
         })),
-        on_find_close: Some(TxHandler::new(move |app: &mut DesktopApp, _tx: &mut Tx| {
-            if let Some(s) = app.app_state.terminal_mut(pane_id) {
-                s.set_find_open(false);
-            }
+        on_find_close: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
+            app.dispatch_input(
+                TickInput::PaneFind {
+                    pane_id,
+                    action: crate::tick::TerminalFindAction::Close,
+                },
+                tx,
+            );
+            tx.focus(feature_terminal_surface::pane_viewport_key(pane_id), false);
+            tx.instant();
         })),
         find_input_el: (surface.focused() && surface.find_open()).then(|| {
             TextInput::new(surface.find_edit())
@@ -1568,16 +1668,48 @@ fn build_pane_element(
                         })
                         .find_edit_mut()
                 })
-                .on_change(move |app: &mut DesktopApp, _tx: &mut Tx| {
+                .on_change(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    app.dispatch_input(
+                        TickInput::PaneFind {
+                            pane_id,
+                            action: crate::tick::TerminalFindAction::SyncFromEdit,
+                        },
+                        tx,
+                    );
+                })
+                .on_focus_change(move |app: &mut DesktopApp, focused: bool, _tx: &mut Tx| {
                     if let Some(s) = app.app_state.terminal_mut(pane_id) {
-                        s.sync_find_from_edit();
+                        s.set_find_input_focused(focused);
                     }
                 })
-                .on_key_preview(move |app: &mut DesktopApp, ev: &KeyEvent, _tx: &mut Tx| {
+                .on_key_preview(move |app: &mut DesktopApp, ev: &KeyEvent, tx: &mut Tx| {
                     if ev.key == Key::Escape {
-                        if let Some(s) = app.app_state.terminal_mut(pane_id) {
-                            s.set_find_open(false);
-                        }
+                        app.dispatch_input(
+                            TickInput::PaneFind {
+                                pane_id,
+                                action: crate::tick::TerminalFindAction::Close,
+                            },
+                            tx,
+                        );
+                        tx.focus(feature_terminal_surface::pane_viewport_key(pane_id), false);
+                        tx.instant();
+                        return true;
+                    }
+                    if ev.key == Key::Enter {
+                        let delta = if ev.mods.shift { -1 } else { 1 };
+                        app.dispatch_input(
+                            TickInput::PaneFind {
+                                pane_id,
+                                action: crate::tick::TerminalFindAction::Step(delta),
+                            },
+                            tx,
+                        );
+                        tx.instant();
+                        return true;
+                    }
+                    if ((ev.mods.ctrl && ev.mods.shift) || ev.mods.logo)
+                        && matches!(&ev.key, Key::Text(s) if s.eq_ignore_ascii_case("f"))
+                    {
                         return true;
                     }
                     false
@@ -1608,6 +1740,9 @@ fn build_pane_element(
             };
             let input = match drag.phase {
                 Phase::Down => {
+                    if let Some(s) = app.app_state.terminal_mut(pane_id) {
+                        s.set_find_input_focused(false);
+                    }
                     tx.focus(feature_terminal_surface::pane_viewport_key(pane_id), false);
                     TickInput::PanePointerDown {
                         pane_id,

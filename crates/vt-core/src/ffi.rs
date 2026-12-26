@@ -1097,6 +1097,76 @@ impl GhosttyTerminal {
         String::from_utf8_lossy(&out).into_owned()
     }
 
+    /// Extracts plain UTF-8 lines across the entire scrollback + active screen (one entry per
+    /// screen row, `UNWRAP = false`, `TRIM = true`, no selection) without mutating `render_state`.
+    pub fn extract_full_scrollback_lines(&self) -> Vec<String> {
+        let mut formatter: GhosttyFormatterRaw = ptr::null_mut();
+        // SAFETY: Default allocator (`NULL`), `self.raw` outlives `formatter`.
+        let rc = unsafe { ghostty_formatter_terminal_new(ptr::null(), &mut formatter, self.raw) };
+        if rc != GHOSTTY_SUCCESS || formatter.is_null() {
+            return Vec::new();
+        }
+
+        struct FormatterGuard(GhosttyFormatterRaw);
+        impl Drop for FormatterGuard {
+            fn drop(&mut self) {
+                // SAFETY: `self.0` was created by `ghostty_formatter_terminal_new`.
+                unsafe { ghostty_formatter_free(self.0) };
+            }
+        }
+        let _guard = FormatterGuard(formatter);
+
+        let emit = GHOSTTY_FORMATTER_FORMAT_PLAIN;
+        let unwrap = false;
+        let trim = true;
+        // SAFETY: `formatter` is valid and all option pointers match `formatter.h` types;
+        // passing NULL for `GHOSTTY_FORMATTER_OPT_SELECTION` formats the entire screen.
+        unsafe {
+            let _ = ghostty_formatter_set(
+                formatter,
+                GHOSTTY_FORMATTER_OPT_EMIT,
+                (&raw const emit).cast(),
+            );
+            let _ = ghostty_formatter_set(
+                formatter,
+                GHOSTTY_FORMATTER_OPT_UNWRAP,
+                (&raw const unwrap).cast(),
+            );
+            let _ = ghostty_formatter_set(
+                formatter,
+                GHOSTTY_FORMATTER_OPT_TRIM,
+                (&raw const trim).cast(),
+            );
+            let _ = ghostty_formatter_set(formatter, GHOSTTY_FORMATTER_OPT_SELECTION, ptr::null());
+        }
+
+        let mut needed: usize = 0;
+        // SAFETY: `NULL` buffer with `0` length queries exact byte count per `formatter.h`.
+        let size_rc =
+            unsafe { ghostty_formatter_format_buf(formatter, ptr::null_mut(), 0, &mut needed) };
+        if (size_rc == GHOSTTY_SUCCESS && needed == 0)
+            || size_rc != GHOSTTY_OUT_OF_SPACE
+            || needed == 0
+        {
+            return Vec::new();
+        }
+
+        let mut out = vec![0u8; needed];
+        let mut written: usize = 0;
+        // SAFETY: `out` has capacity `needed`.
+        let fmt_rc = unsafe {
+            ghostty_formatter_format_buf(formatter, out.as_mut_ptr(), out.len(), &mut written)
+        };
+        if fmt_rc != GHOSTTY_SUCCESS {
+            return Vec::new();
+        }
+        out.truncate(written);
+        String::from_utf8_lossy(&out)
+            .split('\n')
+            .map(str::to_owned)
+            .collect()
+    }
+
     unsafe fn read_string_data(raw: GhosttyTerminalRaw, data: c_int) -> Option<String> {
         let mut s = GhosttyString::default();
         // SAFETY: Caller guarantees `raw` is valid on the owning thread.
@@ -1393,6 +1463,7 @@ impl GhosttyTerminal {
                 default_bg,
                 cursor_color,
             },
+            search: None,
         })
     }
 }
