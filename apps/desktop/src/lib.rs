@@ -2911,11 +2911,23 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         let transport_host_label = focused_summary
             .map(|s| s.host_label.as_str())
             .unwrap_or("未连接");
+        let transport_proxy_label = focused_summary
+            .and_then(|s| {
+                app.host
+                    .host_summaries()
+                    .into_iter()
+                    .find(|h| h.host_id == s.host_id)
+            })
+            .map(|h| h.proxy.display_label())
+            .unwrap_or_else(|| "直连".to_owned());
         ui_overlays::build_transport_popover(
-            transport_host_label,
-            active_panes,
-            active_tunnels,
-            app.app_state.total_backpressure_drops(),
+            ui_overlays::TransportPopoverProps {
+                host_label: transport_host_label,
+                proxy_label: &transport_proxy_label,
+                active_panes,
+                active_tunnels,
+                backpressure_drops: app.app_state.total_backpressure_drops(),
+            },
             tokens,
             |app: &mut DesktopApp, _tx: &mut Tx| {
                 app.app_state.shell_ui.transport_popover_open = false;

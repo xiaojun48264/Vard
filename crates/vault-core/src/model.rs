@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use app_kernel::{
-    DEFAULT_COMMAND_ALERT_THRESHOLD_SECS, Environment, HostAuthMode, HostId, PluginSettings,
-    TerminalAppearanceSettings,
+    DEFAULT_COMMAND_ALERT_THRESHOLD_SECS, Environment, HostAuthMode, HostId, HostProxyMode,
+    HostProxySummary, PluginSettings, TerminalAppearanceSettings,
 };
 pub use app_kernel::{GroupId, SnippetId, TunnelId};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -41,6 +41,45 @@ pub struct HostGroup {
     pub id: GroupId,
     pub name: String,
     pub parent_id: Option<GroupId>,
+}
+
+/// Outbound proxy configuration persisted encrypted inside the **Vault** (NEVER exported to
+/// `config.d/vard.conf`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultProxyConfig {
+    #[serde(default)]
+    pub mode: HostProxyMode,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<SecretString>,
+    #[serde(default)]
+    pub command: Option<String>,
+}
+
+impl VaultProxyConfig {
+    pub fn to_summary(&self) -> HostProxySummary {
+        HostProxySummary {
+            mode: self.mode,
+            host: self.host.clone(),
+            port: self.port,
+            username: self.username.clone(),
+            has_saved_password: self.password.as_ref().is_some_and(|p| !p.is_empty()),
+            command: self.command.clone(),
+        }
+    }
+}
+
+impl Zeroize for VaultProxyConfig {
+    fn zeroize(&mut self) {
+        if let Some(pw) = self.password.as_mut() {
+            pw.zeroize();
+        }
+    }
 }
 
 /// Host entry stored in the encrypted **Vault** (primary source of truth per ADR-0002).
@@ -87,6 +126,10 @@ pub struct VaultHostEntry {
     /// Optional remote `tmux` session name to attach/reattach automatically after reconnect.
     #[serde(default)]
     pub auto_tmux_session: Option<String>,
+    /// Optional per-**Host** outbound proxy (`HTTP CONNECT` / `SOCKS5` / `ProxyCommand`) override.
+    /// `None` inherits read-only `ProxyCommand` from `~/.ssh/config` if present.
+    #[serde(default)]
+    pub proxy: Option<VaultProxyConfig>,
 }
 
 impl Zeroize for VaultHostEntry {
@@ -99,6 +142,9 @@ impl Zeroize for VaultHostEntry {
         }
         if let Some(totp) = self.totp_secret.as_mut() {
             totp.zeroize();
+        }
+        if let Some(proxy) = self.proxy.as_mut() {
+            proxy.zeroize();
         }
     }
 }

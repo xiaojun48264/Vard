@@ -15,23 +15,23 @@ use std::thread::{self, JoinHandle};
 
 use app_kernel::{
     AppCommand, AppEvent, BackupImportMode, GroupId, HostAuthMode, HostDraft, HostGroupSummary,
-    HostId, HostSummary, PersistTarget, PluginKind, PluginSettings, RedactedString, SnippetDraft,
-    SnippetId, SnippetSummary, TerminalAppearanceSettings, TunnelDraft, TunnelId, TunnelKind,
-    TunnelSpec, VaultLockState, VaultStatusProjection, VaultUnlockMode,
+    HostId, HostProxyMode, HostSummary, PersistTarget, PluginKind, PluginSettings, RedactedString,
+    SnippetDraft, SnippetId, SnippetSummary, TerminalAppearanceSettings, TunnelDraft, TunnelId,
+    TunnelKind, TunnelSpec, VaultLockState, VaultStatusProjection, VaultUnlockMode,
 };
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use parking_lot::Mutex;
 use rune::Waker;
 use ssh_core::{
-    AgentConnector, JumpHopConfig, SshAuthMethod, SshConnectConfig, TotpAuthMode, TotpConfig,
-    TotpSecret,
+    AgentConnector, JumpHopConfig, ProxyConfig, ProxySecret, SshAuthMethod, SshConnectConfig,
+    TotpAuthMode, TotpConfig, TotpSecret,
 };
 use vault_core::{
     Argon2Params, DEFAULT_ARGON2_AUTO_LOCK_TIMEOUT_SECS, EnvelopeSwitchContext, HostGroup,
     InMemorySecretStore, MergedHost, OsKeyringSecretStore, SecretStore, SecretString,
     SnippetRecord, SshConfigImportResult, UnlockMode, VaultData, VaultEnvelope, VaultError,
-    VaultHostEntry, VaultSession, atomic_write_private, export_managed_ssh_config_atomic,
-    import_ssh_config_readonly, merge_vault_and_ssh_hosts,
+    VaultHostEntry, VaultProxyConfig, VaultSession, atomic_write_private,
+    export_managed_ssh_config_atomic, import_ssh_config_readonly, merge_vault_and_ssh_hosts,
 };
 
 use crate::ssh_launch::SshLaunchConfig;
@@ -715,6 +715,7 @@ impl VaultRuntime {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
+            let next_proxy = build_vault_proxy_config(&draft, data.hosts[idx].proxy.as_ref());
             let entry = &mut data.hosts[idx];
             entry.alias = alias;
             entry.label = draft.label;
@@ -753,6 +754,7 @@ impl VaultRuntime {
             entry.strict_danger_guard = draft.strict_danger_guard;
             entry.auto_expect = draft.auto_expect;
             entry.auto_tmux_session = auto_tmux_session;
+            entry.proxy = next_proxy;
             return Ok(entry.id);
         }
 
@@ -762,6 +764,7 @@ impl VaultRuntime {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let next_proxy = build_vault_proxy_config(&draft, None);
         let next_id = data
             .hosts
             .iter()
@@ -806,6 +809,7 @@ impl VaultRuntime {
             strict_danger_guard: draft.strict_danger_guard,
             auto_expect: draft.auto_expect,
             auto_tmux_session,
+            proxy: next_proxy,
         });
         Ok(id)
     }
@@ -1019,6 +1023,8 @@ impl VaultRuntime {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        connect.proxy =
+            resolve_proxy_for_host(target, vault_by_alias.get(target.alias.as_str()).copied());
 
         for hop_spec in &target.jump_chain {
             let hop = if let Some(hop_merged) = merged_by_alias.get(hop_spec.as_str()) {
@@ -1048,6 +1054,10 @@ impl VaultRuntime {
                 );
                 h.second_factor = hop_2fa;
                 h.known_hosts_path = known_hosts_path.clone();
+                h.proxy = resolve_proxy_for_host(
+                    hop_merged,
+                    vault_by_alias.get(hop_merged.alias.as_str()).copied(),
+                );
                 h
             } else {
                 let (hop_user, hop_host, hop_port) = parse_inline_hop(hop_spec, &default_user);
@@ -2187,6 +2197,101 @@ fn expand_tilde(path: &str, home_dir: &Path) -> PathBuf {
         home_dir.join(rest)
     } else {
         PathBuf::from(path)
+    }
+}
+
+fn build_vault_proxy_config(
+    draft: &HostDraft,
+    existing: Option<&VaultProxyConfig>,
+) -> Option<VaultProxyConfig> {
+    match draft.proxy_mode {
+        HostProxyMode::Direct => Some(VaultProxyConfig {
+            mode: HostProxyMode::Direct,
+            ..VaultProxyConfig::default()
+        }),
+        HostProxyMode::HttpConnect | HostProxyMode::Socks5 => {
+            let password = if draft.clear_proxy_password {
+                None
+            } else if let Some(pw) = draft.proxy_password.as_ref().filter(|p| !p.is_empty()) {
+                Some(SecretString::new(pw.expose()))
+            } else {
+                existing.and_then(|e| e.password.clone())
+            };
+            Some(VaultProxyConfig {
+                mode: draft.proxy_mode,
+                host: draft
+                    .proxy_host
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                port: draft.proxy_port,
+                username: draft
+                    .proxy_username
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                password,
+                command: None,
+            })
+        }
+        HostProxyMode::ProxyCommand => Some(VaultProxyConfig {
+            mode: HostProxyMode::ProxyCommand,
+            host: None,
+            port: None,
+            username: None,
+            password: None,
+            command: draft
+                .proxy_command
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        }),
+    }
+}
+
+fn resolve_proxy_for_host(
+    merged: &MergedHost,
+    vault_entry: Option<&VaultHostEntry>,
+) -> Option<ProxyConfig> {
+    match merged.proxy.mode {
+        HostProxyMode::Direct => None,
+        HostProxyMode::HttpConnect => {
+            let host = merged.proxy.host.clone().filter(|s| !s.is_empty())?;
+            let port = merged.proxy.port?;
+            let password = vault_entry
+                .and_then(|v| v.proxy.as_ref())
+                .and_then(|p| p.password.as_ref())
+                .filter(|pw| !pw.is_empty())
+                .map(|pw| ProxySecret::new(pw.expose()));
+            Some(ProxyConfig::HttpConnect {
+                host,
+                port,
+                username: merged.proxy.username.clone().filter(|s| !s.is_empty()),
+                password,
+            })
+        }
+        HostProxyMode::Socks5 => {
+            let host = merged.proxy.host.clone().filter(|s| !s.is_empty())?;
+            let port = merged.proxy.port?;
+            let password = vault_entry
+                .and_then(|v| v.proxy.as_ref())
+                .and_then(|p| p.password.as_ref())
+                .filter(|pw| !pw.is_empty())
+                .map(|pw| ProxySecret::new(pw.expose()));
+            Some(ProxyConfig::Socks5 {
+                host,
+                port,
+                username: merged.proxy.username.clone().filter(|s| !s.is_empty()),
+                password,
+            })
+        }
+        HostProxyMode::ProxyCommand => {
+            let command = merged.proxy.command.clone().filter(|s| !s.is_empty())?;
+            Some(ProxyConfig::ProxyCommand { command })
+        }
     }
 }
 

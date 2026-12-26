@@ -33,6 +33,7 @@ use crate::known_hosts::{
     replace_known_host,
 };
 use crate::pool::PtyChannelConfig;
+use crate::proxy::{ProxyConfig, connect_outer_transport};
 use crate::reconnect::{
     DEFAULT_KEEPALIVE_INTERVAL, DEFAULT_KEEPALIVE_MAX, DisconnectNotice, ReconnectPolicy,
     build_tmux_attach_command,
@@ -141,6 +142,8 @@ pub struct JumpHopConfig {
     pub channel_buffer_size: usize,
     pub keepalive_interval: Option<Duration>,
     pub keepalive_max: usize,
+    /// Optional outbound proxy or `ProxyCommand` used when this hop is the outermost transport.
+    pub proxy: Option<ProxyConfig>,
 }
 
 impl JumpHopConfig {
@@ -163,6 +166,7 @@ impl JumpHopConfig {
             channel_buffer_size: DEFAULT_SSH_CHANNEL_BUFFER_SIZE,
             keepalive_interval: Some(DEFAULT_KEEPALIVE_INTERVAL),
             keepalive_max: DEFAULT_KEEPALIVE_MAX,
+            proxy: None,
         }
     }
 }
@@ -181,6 +185,7 @@ impl fmt::Debug for JumpHopConfig {
             .field("channel_buffer_size", &self.channel_buffer_size)
             .field("keepalive_interval", &self.keepalive_interval)
             .field("keepalive_max", &self.keepalive_max)
+            .field("proxy", &self.proxy)
             .finish()
     }
 }
@@ -220,6 +225,9 @@ pub struct SshConnectConfig {
     /// Local SSH Agent connector used when `forward_agent` is enabled (defaults to
     /// [`AgentConnector::System`]).
     pub forward_agent_connector: AgentConnector,
+    /// Optional outbound HTTP `CONNECT` / SOCKS5 proxy or `ProxyCommand` for the outermost
+    /// transport connection (or first hop in a `ProxyJump` **Jump Chain**).
+    pub proxy: Option<ProxyConfig>,
 }
 
 impl fmt::Debug for SshConnectConfig {
@@ -246,6 +254,7 @@ impl fmt::Debug for SshConnectConfig {
             .field("auto_tmux_session", &self.auto_tmux_session)
             .field("forward_agent", &self.forward_agent)
             .field("forward_agent_connector", &self.forward_agent_connector)
+            .field("proxy", &self.proxy)
             .finish()
     }
 }
@@ -280,6 +289,7 @@ impl SshConnectConfig {
             auto_tmux_session: None,
             forward_agent: false,
             forward_agent_connector: AgentConnector::System,
+            proxy: None,
         }
     }
 
@@ -1047,7 +1057,10 @@ async fn run_ssh_session_inner(
                 .await?;
             client::connect_stream(hop_russh_cfg, tunnel.into_stream(), hop_handler).await?
         } else {
-            client::connect(hop_russh_cfg, (hop.host.as_str(), hop.port), hop_handler).await?
+            let outer_proxy = hop.proxy.as_ref().or(config.proxy.as_ref());
+            let stream =
+                connect_outer_transport(outer_proxy, &hop.host, hop.port, &hop.user).await?;
+            client::connect_stream(hop_russh_cfg, stream, hop_handler).await?
         };
 
         if let Err(err) = authenticate_credentials(
@@ -1100,7 +1113,17 @@ async fn run_ssh_session_inner(
             Err(err) => Err(SshError::Protocol(err)),
         }
     } else {
-        client::connect(russh_cfg, (config.host.as_str(), config.port), handler).await
+        match connect_outer_transport(
+            config.proxy.as_ref(),
+            &config.host,
+            config.port,
+            &config.user,
+        )
+        .await
+        {
+            Ok(stream) => client::connect_stream(russh_cfg, stream, handler).await,
+            Err(err) => Err(err),
+        }
     } {
         Ok(h) => h,
         Err(err) => {

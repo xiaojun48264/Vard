@@ -5,6 +5,7 @@ mod known_hosts_seams;
 mod loopback_seams;
 mod metrics_seams;
 mod pool_seams;
+mod proxy_seams;
 mod proxyjump_seams;
 mod reconnect_seams;
 mod russh_seams;

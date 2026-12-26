@@ -76,6 +76,58 @@ pub enum HostAuthMode {
     Agent,
 }
 
+/// Outbound transport proxy mode for reaching a **Host** (or first bastion in a **Jump Chain**).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostProxyMode {
+    #[default]
+    Direct,
+    HttpConnect,
+    Socks5,
+    ProxyCommand,
+}
+
+/// Non-sensitive summary of a **Host**'s outbound proxy settings exposed to Tier-2 UI and
+/// transport diagnostics (proxy passwords stay strictly inside the encrypted **Vault**).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct HostProxySummary {
+    pub mode: HostProxyMode,
+    pub host: Option<String>,
+    pub port: Option<u16>,
+    pub username: Option<String>,
+    pub has_saved_password: bool,
+    pub command: Option<String>,
+}
+
+impl HostProxySummary {
+    pub fn display_label(&self) -> String {
+        match self.mode {
+            HostProxyMode::Direct => "直连".to_owned(),
+            HostProxyMode::HttpConnect => match (self.host.as_deref(), self.port) {
+                (Some(h), Some(p)) if !h.is_empty() => format!("HTTP 代理 {h}:{p}"),
+                (Some(h), None) if !h.is_empty() => format!("HTTP 代理 {h}"),
+                _ => "HTTP 代理".to_owned(),
+            },
+            HostProxyMode::Socks5 => match (self.host.as_deref(), self.port) {
+                (Some(h), Some(p)) if !h.is_empty() => format!("SOCKS5 代理 {h}:{p}"),
+                (Some(h), None) if !h.is_empty() => format!("SOCKS5 代理 {h}"),
+                _ => "SOCKS5 代理".to_owned(),
+            },
+            HostProxyMode::ProxyCommand => match self.command.as_deref().map(str::trim) {
+                Some(cmd) if !cmd.is_empty() => {
+                    let preview: String = cmd.chars().take(28).collect();
+                    if cmd.chars().count() > 28 {
+                        format!("ProxyCommand ({preview}…)")
+                    } else {
+                        format!("ProxyCommand ({preview})")
+                    }
+                }
+                _ => "ProxyCommand".to_owned(),
+            },
+        }
+    }
+}
+
 /// Read-only **Host** summary projection shared across Tier-2 features.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostSummary {
@@ -97,6 +149,7 @@ pub struct HostSummary {
     pub strict_danger_guard: bool,
     pub auto_expect: bool,
     pub auto_tmux_session: Option<String>,
+    pub proxy: HostProxySummary,
     pub tags: Vec<String>,
     pub source: HostSource,
 }
@@ -133,6 +186,16 @@ pub struct HostDraft {
     pub strict_danger_guard: bool,
     pub auto_expect: bool,
     pub auto_tmux_session: Option<String>,
+    /// Outbound proxy mode (`Direct`, `HttpConnect`, `Socks5`, or `ProxyCommand`).
+    pub proxy_mode: HostProxyMode,
+    pub proxy_host: Option<String>,
+    pub proxy_port: Option<u16>,
+    pub proxy_username: Option<String>,
+    /// Optional proxy password (`None` or blank preserves existing saved password on edit unless
+    /// `clear_proxy_password` is `true` or `proxy_mode` switches to `Direct` / `ProxyCommand`).
+    pub proxy_password: Option<RedactedString>,
+    pub clear_proxy_password: bool,
+    pub proxy_command: Option<String>,
 }
 
 /// Read-only **Vault** status projection exposed to UI shells and Tier-2 features.

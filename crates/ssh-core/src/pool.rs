@@ -28,6 +28,7 @@ use tokio::task::JoinHandle;
 use vt_core::{PTY_OUTPUT_CHANNEL_CAPACITY, PtyOutbound};
 
 use crate::error::SshError;
+use crate::proxy::{ProxyConfig, connect_outer_transport};
 use crate::reconnect::DisconnectNotice;
 use crate::session::{
     AgentConnector, ChannelOpenedNotifier, ForwardedTcpipChannel, ForwardedTcpipRegistry,
@@ -140,6 +141,7 @@ struct PoolSlotKey {
     jump_endpoints: Vec<(HostId, String, String, u16)>,
     forward_agent: bool,
     forward_agent_connector: Option<AgentConnector>,
+    proxy_key: Option<String>,
 }
 
 impl PoolSlotKey {
@@ -151,6 +153,7 @@ impl PoolSlotKey {
             forward_agent_connector: config
                 .forward_agent
                 .then(|| config.forward_agent_connector.clone()),
+            proxy_key: config.proxy.as_ref().map(ProxyConfig::slot_identity),
         }
     }
 }
@@ -1136,7 +1139,7 @@ impl SessionPool {
                 enum SlotAction {
                     Reuse(Arc<PooledTransport>),
                     Follow(watch::Receiver<ConnectSlotState>),
-                    Lead(LeaderGuard, watch::Receiver<bool>),
+                    Lead(Box<LeaderGuard>, watch::Receiver<bool>),
                 }
 
                 let action = {
@@ -1166,13 +1169,13 @@ impl SessionPool {
                                 },
                             );
                             SlotAction::Lead(
-                                LeaderGuard {
+                                Box::new(LeaderGuard {
                                     inner: Arc::clone(&self.inner),
                                     slot_key: slot_key.clone(),
                                     slot_id,
                                     tx: Some(tx),
                                     completed: false,
-                                },
+                                }),
                                 cancel_rx,
                             )
                         }
@@ -1265,8 +1268,12 @@ impl SessionPool {
         }
 
         let parent = if let Some((last_hop, prefix_hops)) = config.jump_chain.split_last() {
-            let parent_cfg =
-                build_parent_hop_config(last_hop, prefix_hops, config.known_hosts_path.as_ref());
+            let parent_cfg = build_parent_hop_config(
+                last_hop,
+                prefix_hops,
+                config.known_hosts_path.as_ref(),
+                config.proxy.as_ref(),
+            );
             Some(self.acquire_transport_boxed(parent_cfg).await?)
         } else {
             None
@@ -1302,7 +1309,14 @@ impl SessionPool {
                 .await?;
             client::connect_stream(russh_cfg, tunnel.into_stream(), handler).await?
         } else {
-            client::connect(russh_cfg, (config.host.as_str(), config.port), handler).await?
+            let stream = connect_outer_transport(
+                config.proxy.as_ref(),
+                &config.host,
+                config.port,
+                &config.user,
+            )
+            .await?;
+            client::connect_stream(russh_cfg, stream, handler).await?
         };
 
         if let Err(err) = authenticate_credentials(
@@ -1680,6 +1694,7 @@ fn build_parent_hop_config(
     hop: &JumpHopConfig,
     prefix_hops: &[JumpHopConfig],
     fallback_known_hosts: Option<&std::path::PathBuf>,
+    outer_proxy: Option<&ProxyConfig>,
 ) -> SshConnectConfig {
     let mut cfg = SshConnectConfig::new(
         hop.host_id,
@@ -1698,6 +1713,11 @@ fn build_parent_hop_config(
     cfg.channel_buffer_size = hop.channel_buffer_size;
     cfg.keepalive_interval = hop.keepalive_interval;
     cfg.keepalive_max = hop.keepalive_max;
+    cfg.proxy = if prefix_hops.is_empty() {
+        hop.proxy.clone().or_else(|| outer_proxy.cloned())
+    } else {
+        outer_proxy.cloned()
+    };
     cfg
 }
 

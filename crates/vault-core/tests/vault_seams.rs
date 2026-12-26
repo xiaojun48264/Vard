@@ -30,6 +30,7 @@ fn sample_host() -> VaultHostEntry {
         strict_danger_guard: false,
         auto_expect: false,
         auto_tmux_session: None,
+        proxy: None,
     }
 }
 

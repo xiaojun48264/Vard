@@ -9,7 +9,10 @@ use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
-use app_kernel::{Environment, GroupId, HostAuthMode, HostId, HostSource, HostSummary};
+use app_kernel::{
+    Environment, GroupId, HostAuthMode, HostId, HostProxyMode, HostProxySummary, HostSource,
+    HostSummary,
+};
 use ssh2_config::{ForwardAgent, ParseRule, SshConfig};
 
 use crate::atomic_io::atomic_write_private;
@@ -48,6 +51,7 @@ pub struct ImportedSshHost {
     pub identity_file: Option<String>,
     pub jump_chain: Vec<String>,
     pub forward_agent: Option<bool>,
+    pub proxy_command: Option<String>,
 }
 
 /// Outcome of read-only `~/.ssh/config` import.
@@ -79,6 +83,7 @@ pub struct MergedHost {
     pub strict_danger_guard: bool,
     pub auto_expect: bool,
     pub auto_tmux_session: Option<String>,
+    pub proxy: HostProxySummary,
     pub tags: Vec<String>,
     pub source: HostSource,
 }
@@ -104,6 +109,7 @@ impl MergedHost {
             strict_danger_guard: self.strict_danger_guard,
             auto_expect: self.auto_expect,
             auto_tmux_session: self.auto_tmux_session.clone(),
+            proxy: self.proxy.clone(),
             tags: self.tags.clone(),
             source: self.source,
         }
@@ -212,6 +218,10 @@ pub fn import_ssh_config_readonly(home_dir: &Path) -> SshConfigImportResult {
         let forward_agent = params
             .forward_agent
             .map(|fa| !matches!(fa, ForwardAgent::No));
+        let proxy_command = params
+            .proxy_command
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"));
 
         hosts.push(ImportedSshHost {
             alias,
@@ -221,6 +231,7 @@ pub fn import_ssh_config_readonly(home_dir: &Path) -> SshConfigImportResult {
             identity_file,
             jump_chain,
             forward_agent,
+            proxy_command,
         });
     }
 
@@ -293,6 +304,13 @@ pub fn merge_vault_and_ssh_hosts(
                 strict_danger_guard: vh.strict_danger_guard,
                 auto_expect: vh.auto_expect,
                 auto_tmux_session: vh.auto_tmux_session.clone(),
+                proxy: vh
+                    .proxy
+                    .as_ref()
+                    .map(crate::model::VaultProxyConfig::to_summary)
+                    .unwrap_or_else(|| {
+                        proxy_summary_from_command(imported.proxy_command.as_deref())
+                    }),
                 tags: vh.tags.clone(),
                 source: HostSource::VaultOverridingSshConfig,
             });
@@ -331,6 +349,11 @@ pub fn merge_vault_and_ssh_hosts(
                 strict_danger_guard: vh.strict_danger_guard,
                 auto_expect: vh.auto_expect,
                 auto_tmux_session: vh.auto_tmux_session.clone(),
+                proxy: vh
+                    .proxy
+                    .as_ref()
+                    .map(crate::model::VaultProxyConfig::to_summary)
+                    .unwrap_or_default(),
                 tags: vh.tags.clone(),
                 source: HostSource::Vault,
             });
@@ -365,12 +388,27 @@ pub fn merge_vault_and_ssh_hosts(
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            proxy: proxy_summary_from_command(imp.proxy_command.as_deref()),
             tags: Vec::new(),
             source: HostSource::SshConfigReadOnly,
         });
     }
 
     merged
+}
+
+fn proxy_summary_from_command(cmd: Option<&str>) -> HostProxySummary {
+    match cmd.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(c) => HostProxySummary {
+            mode: HostProxyMode::ProxyCommand,
+            host: None,
+            port: None,
+            username: None,
+            has_saved_password: false,
+            command: Some(c.to_owned()),
+        },
+        None => HostProxySummary::default(),
+    }
 }
 
 /// Renders ONLY OpenSSH-compatible non-sensitive fields for managed `config.d/vard.conf` export.

@@ -366,6 +366,13 @@ fn enable_master_password_validates_inputs_switches_to_argon2_defaults_auto_lock
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            proxy_mode: app_kernel::HostProxyMode::Direct,
+            proxy_host: None,
+            proxy_port: None,
+            proxy_username: None,
+            proxy_password: None,
+            clear_proxy_password: false,
+            proxy_command: None,
         })
         .expect("seed host");
     rt.state.step_tick_for_test(t);
@@ -1629,6 +1636,13 @@ fn encrypted_backup_export_modal_validates_enforces_click_outside_esc_layering_a
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            proxy_mode: app_kernel::HostProxyMode::Direct,
+            proxy_host: None,
+            proxy_port: None,
+            proxy_username: None,
+            proxy_password: None,
+            clear_proxy_password: false,
+            proxy_command: None,
         })
         .expect("seed host");
     rt.state.step_tick_for_test(t);
@@ -1922,6 +1936,13 @@ fn encrypted_backup_import_modal_supports_merge_replace_wrong_password_recovery_
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            proxy_mode: app_kernel::HostProxyMode::Direct,
+            proxy_host: None,
+            proxy_port: None,
+            proxy_username: None,
+            proxy_password: None,
+            clear_proxy_password: false,
+            proxy_command: None,
         })
         .expect("seed host_a");
     let snip_a = rt
@@ -2000,6 +2021,13 @@ fn encrypted_backup_import_modal_supports_merge_replace_wrong_password_recovery_
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            proxy_mode: app_kernel::HostProxyMode::Direct,
+            proxy_host: None,
+            proxy_port: None,
+            proxy_username: None,
+            proxy_password: None,
+            clear_proxy_password: false,
+            proxy_command: None,
         })
         .expect("seed host_b");
     rt.state

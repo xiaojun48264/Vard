@@ -414,6 +414,13 @@ fn lock_and_unlock_preserve_tabs_panes_tunnels_and_flush_dirty_vault_edits() {
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            proxy_mode: app_kernel::HostProxyMode::Direct,
+            proxy_host: None,
+            proxy_port: None,
+            proxy_username: None,
+            proxy_password: None,
+            clear_proxy_password: false,
+            proxy_command: None,
         })
         .expect("upsert host");
     host.upsert_tunnel(TunnelDraft {
