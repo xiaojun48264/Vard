@@ -1638,3 +1638,245 @@ fn vt_worker_applies_initial_and_live_appearance_colors_palette_and_cursor() {
     drop(tx_pty_out);
     worker.join();
 }
+
+fn recv_command_finished(
+    rx: &crossbeam_channel::Receiver<VtEffectEvent>,
+    timeout: Duration,
+) -> Option<(Option<i32>, u64, Option<String>)> {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        match rx.try_recv() {
+            Ok(VtEffectEvent::CommandFinished {
+                exit_code,
+                duration_ms,
+                command_line,
+            }) => return Some((exit_code, duration_ms, command_line)),
+            Ok(_) => {}
+            Err(_) => std::thread::sleep(Duration::from_millis(2)),
+        }
+    }
+    None
+}
+
+#[test]
+fn vt_worker_emits_osc133_command_finished_with_duration_exit_code_and_reset_clearing() {
+    let (tx_pty_out, rx_pty_out) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+    let (tx_pty_in, _rx_pty_in) = mpsc::channel(32);
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_clone = Arc::clone(&wakes);
+
+    let worker = spawn_vt_worker(
+        VtWorkerConfig {
+            cols: 80,
+            rows: 10,
+            visible: true,
+            ..VtWorkerConfig::default()
+        },
+        rx_pty_out,
+        tx_pty_in,
+        move || {
+            wakes_clone.fetch_add(1, Ordering::Relaxed);
+        },
+    );
+
+    // 1. Prompt + input zone (no `cmdline` param on 133;C -> falls back to captured command line).
+    tx_pty_out
+        .try_send(Bytes::from_static(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07cargo test --workspace",
+        ))
+        .expect("send prompt and input");
+    assert!(
+        wait_until_dirty(&worker.bridge.dirty, Duration::from_secs(2)),
+        "expected snapshot capturing current_command_line"
+    );
+    assert_eq!(
+        worker
+            .bridge
+            .snapshot
+            .lock()
+            .current_command_line
+            .as_deref(),
+        Some("cargo test --workspace")
+    );
+
+    // Command starts (133;C), runs briefly, then completes with exit code 0 (133;D;0).
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\r\n\x1b]133;C\x07running...\r\n"))
+        .expect("send 133;C");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    std::thread::sleep(Duration::from_millis(35));
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1b]133;D;0\x07"))
+        .expect("send 133;D;0");
+
+    let (exit_code, duration_ms, cmd_line) =
+        recv_command_finished(&worker.bridge.rx_vt_events, Duration::from_secs(2))
+            .expect("expected VtEffectEvent::CommandFinished for 133;D;0");
+    assert_eq!(exit_code, Some(0));
+    assert!(
+        duration_ms >= 20,
+        "expected measured duration >= 20ms, got {duration_ms}ms"
+    );
+    assert_eq!(cmd_line.as_deref(), Some("cargo test --workspace"));
+
+    // 2. Non-zero exit code without preceding prompt text (133;C -> 133;D;127).
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1b]133;C\x07command not found\r\n"))
+        .expect("send second 133;C");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    std::thread::sleep(Duration::from_millis(25));
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1b]133;D;127\x07"))
+        .expect("send 133;D;127");
+
+    let (exit_code2, duration_ms2, _cmd2) =
+        recv_command_finished(&worker.bridge.rx_vt_events, Duration::from_secs(2))
+            .expect("expected VtEffectEvent::CommandFinished for 133;D;127");
+    assert_eq!(exit_code2, Some(127));
+    assert!(duration_ms2 >= 15);
+
+    // 3. Full reset (RIS: ESC c) clears in-flight command start & line.
+    tx_pty_out
+        .try_send(Bytes::from_static(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07long-job\r\n\x1b]133;C\x07",
+        ))
+        .expect("start third command");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    std::thread::sleep(Duration::from_millis(40));
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1bc\x1b]133;D;2\x07"))
+        .expect("send RIS reset then stray 133;D;2");
+
+    let (exit_code3, duration_ms3, cmd3) =
+        recv_command_finished(&worker.bridge.rx_vt_events, Duration::from_secs(2))
+            .expect("expected CommandFinished after RIS");
+    assert_eq!(exit_code3, Some(2));
+    assert_eq!(
+        duration_ms3, 0,
+        "RIS reset must clear in-flight start Instant so stray 133;D reports 0ms"
+    );
+    assert_eq!(cmd3, None, "RIS reset must clear in-flight command_line");
+
+    drop(tx_pty_out);
+    worker.join();
+}
+
+#[test]
+fn vt_worker_hidden_background_tab_emits_osc133_command_finished_and_wakes_ui() {
+    let (tx_pty_out, rx_pty_out) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+    let (tx_pty_in, _rx_pty_in) = mpsc::channel(32);
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_clone = Arc::clone(&wakes);
+
+    let worker = spawn_vt_worker(
+        VtWorkerConfig {
+            cols: 80,
+            rows: 10,
+            visible: false,
+            ..VtWorkerConfig::default()
+        },
+        rx_pty_out,
+        tx_pty_in,
+        move || {
+            wakes_clone.fetch_add(1, Ordering::Relaxed);
+        },
+    );
+
+    let wakes_before = wakes.load(Ordering::Relaxed);
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1b]133;C\x07building...\r\n"))
+        .expect("send 133;C to hidden worker");
+    std::thread::sleep(Duration::from_millis(35));
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1b]133;D;1\x07"))
+        .expect("send 133;D;1 to hidden worker");
+
+    let (exit_code, duration_ms, _) =
+        recv_command_finished(&worker.bridge.rx_vt_events, Duration::from_secs(2))
+            .expect("hidden background tab must still emit VtEffectEvent::CommandFinished");
+    assert_eq!(exit_code, Some(1));
+    assert!(duration_ms >= 20);
+
+    // Hidden tab MUST call wake() on CommandFinished without dirtying the hidden snapshot.
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while wakes.load(Ordering::Relaxed) == wakes_before && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    assert!(
+        wakes.load(Ordering::Relaxed) > wakes_before,
+        "hidden background tab MUST wake the UI when CommandFinished arrives"
+    );
+    assert!(
+        !worker.bridge.dirty.load(Ordering::Acquire),
+        "hidden tab must not publish RenderSnapshot when waking for CommandFinished"
+    );
+
+    drop(tx_pty_out);
+    worker.join();
+}
+
+#[test]
+fn vt_worker_clear_buffer_clears_scrollback_and_active_viewport() {
+    let (tx_pty_out, rx_pty_out) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+    let (tx_pty_in, _rx_pty_in) = mpsc::channel(32);
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_clone = Arc::clone(&wakes);
+
+    let worker = spawn_vt_worker(
+        VtWorkerConfig {
+            cols: 40,
+            rows: 5,
+            visible: true,
+            ..VtWorkerConfig::default()
+        },
+        rx_pty_out,
+        tx_pty_in,
+        move || {
+            wakes_clone.fetch_add(1, Ordering::Relaxed);
+        },
+    );
+
+    let lines = (0..18)
+        .map(|i| format!("line-{i:02}"))
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    tx_pty_out
+        .try_send(Bytes::from(lines))
+        .expect("send scrollback lines");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let before = worker.bridge.snapshot.lock().clone();
+    assert!(before.scrollback_len >= 10);
+    assert!(before.grid.plain_text().contains("line-17"));
+
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::ClearBuffer)
+        .expect("send ClearBuffer");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let after = worker.bridge.snapshot.lock().clone();
+    assert_eq!(after.scrollback_len, 0, "ClearBuffer must clear scrollback");
+    assert!(
+        after.grid.plain_text().trim().is_empty(),
+        "ClearBuffer must clear active viewport, got: {:?}",
+        after.grid.plain_text()
+    );
+
+    drop(tx_pty_out);
+    worker.join();
+}

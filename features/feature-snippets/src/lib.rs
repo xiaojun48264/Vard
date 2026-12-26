@@ -73,6 +73,7 @@ pub enum SnippetsAction {
     DispatchSingle,
     DispatchBroadcast,
     OpenNewEditor,
+    OpenNewEditorWithBody(String),
     OpenEditEditor(SnippetId),
     CloseEditor,
     FocusEditorField(SnippetEditorField),
@@ -599,6 +600,18 @@ impl SnippetsState {
                 self.editor_name_edit.replace_text("");
                 self.editor_tags_edit.replace_text("");
                 self.editor_body_edit.replace_text("");
+                self.editor_error = None;
+                true
+            }
+            SnippetsAction::OpenNewEditorWithBody(body) => {
+                self.panel_open = true;
+                self.editor_open = true;
+                self.input_focused = true;
+                self.editing_id = None;
+                self.editor_field = SnippetEditorField::Name;
+                self.editor_name_edit.replace_text("");
+                self.editor_tags_edit.replace_text("");
+                self.editor_body_edit.replace_text(&body);
                 self.editor_error = None;
                 true
             }

@@ -214,6 +214,9 @@ impl fmt::Debug for RedactedString {
     }
 }
 
+/// Default threshold (seconds) for notifying when a background **Tab**'s command finishes.
+pub const DEFAULT_COMMAND_ALERT_THRESHOLD_SECS: u64 = 10;
+
 /// Narrow non-generic host interface for **Vault** status, **Host**/group CRUD, and dirty
 /// signaling (`ADR-0002`, `ADR-0003`).
 pub trait VaultHost {
@@ -223,6 +226,9 @@ pub trait VaultHost {
     }
     fn terminal_appearance(&self) -> TerminalAppearanceSettings {
         TerminalAppearanceSettings::default()
+    }
+    fn command_alert_threshold_secs(&self) -> u64 {
+        DEFAULT_COMMAND_ALERT_THRESHOLD_SECS
     }
     fn host_summaries(&self) -> Vec<HostSummary>;
     fn group_summaries(&self) -> Vec<HostGroupSummary> {

@@ -1,18 +1,23 @@
 //! Exclusive VT Worker OS thread owning `!Send + !Sync` `GhosttyTerminal` (ADR-0001).
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 use std::thread::{self, Thread};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use crossbeam_channel::{Receiver, Sender, TryRecvError};
 use parking_lot::FairMutex;
 use tokio::sync::mpsc;
 
-use crate::ffi::{GhosttyTerminal, GhosttyTerminalRaw, TerminalCallbacks};
+use crate::ffi::{
+    GHOSTTY_SEMANTIC_PROMPT_COMMAND_END, GHOSTTY_SEMANTIC_PROMPT_OUTPUT_START,
+    GHOSTTY_SEMANTIC_PROMPT_PROMPT_START, GhosttyTerminal, GhosttyTerminalRaw,
+    GhosttyTerminalSemanticPrompt, TerminalCallbacks,
+};
 use crate::search::ScrollbackSearchState;
 use crate::{
     PtyOutbound, RenderSnapshot, TerminalBridge, VtControl, VtEffectEvent, VtWorkerConfig,
@@ -173,9 +178,18 @@ impl Wake for ThreadUnparker {
     }
 }
 
+#[derive(Default)]
+struct CommandLifecycleState {
+    last_observed_command_line: Option<String>,
+    active_command_start: Option<Instant>,
+    active_command_line: Option<String>,
+    emitted_command_finished: bool,
+}
+
 struct CallbackState {
     tx_pty_input: mpsc::Sender<PtyOutbound>,
     tx_vt_events: Sender<VtEffectEvent>,
+    cmd: RefCell<CommandLifecycleState>,
 }
 
 struct WorkerEndpoints {
@@ -236,6 +250,64 @@ unsafe extern "C" fn on_pwd_changed(terminal: GhosttyTerminalRaw, userdata: *mut
         let cwd = decode_osc7_pwd(&raw_pwd);
         let _ = state.tx_vt_events.try_send(VtEffectEvent::CwdChanged(cwd));
     }
+}
+
+unsafe extern "C" fn on_semantic_prompt(
+    _terminal: GhosttyTerminalRaw,
+    userdata: *mut c_void,
+    event: *const GhosttyTerminalSemanticPrompt,
+) {
+    if userdata.is_null() || event.is_null() {
+        return;
+    }
+    // SAFETY: `userdata` and `event` belong exclusively to this VT Worker thread during `vt_write`.
+    let state = unsafe { &*(userdata.cast::<CallbackState>()) };
+    let ev = unsafe { &*event };
+    let mut cmd = state.cmd.borrow_mut();
+
+    match ev.kind {
+        GHOSTTY_SEMANTIC_PROMPT_PROMPT_START => {
+            cmd.last_observed_command_line = None;
+        }
+        GHOSTTY_SEMANTIC_PROMPT_OUTPUT_START => {
+            cmd.active_command_start = Some(Instant::now());
+            let from_event = if !ev.command.ptr.is_null() && ev.command.len > 0 {
+                // SAFETY: `ev.command` points to `ev.command.len` bytes valid during callback.
+                let slice = unsafe { std::slice::from_raw_parts(ev.command.ptr, ev.command.len) };
+                let s = String::from_utf8_lossy(slice).trim().to_owned();
+                (!s.is_empty()).then_some(s)
+            } else {
+                None
+            };
+            cmd.active_command_line = from_event.or_else(|| cmd.last_observed_command_line.take());
+        }
+        GHOSTTY_SEMANTIC_PROMPT_COMMAND_END => {
+            let duration_ms = cmd.active_command_start.take().map_or(0, |start| {
+                start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+            });
+            let command_line = cmd.active_command_line.take();
+            let exit_code = ev.has_exit_code.then_some(ev.exit_code);
+            let _ = state.tx_vt_events.try_send(VtEffectEvent::CommandFinished {
+                exit_code,
+                duration_ms,
+                command_line,
+            });
+            cmd.emitted_command_finished = true;
+        }
+        _ => {}
+    }
+}
+
+unsafe extern "C" fn on_reset(_terminal: GhosttyTerminalRaw, userdata: *mut c_void) {
+    if userdata.is_null() {
+        return;
+    }
+    // SAFETY: `userdata` belongs exclusively to this VT Worker thread.
+    let state = unsafe { &*(userdata.cast::<CallbackState>()) };
+    let mut cmd = state.cmd.borrow_mut();
+    cmd.last_observed_command_line = None;
+    cmd.active_command_start = None;
+    cmd.active_command_line = None;
 }
 
 /// Decodes an OSC 7 `file://host/path` URI into a plain path, preserving bare paths unchanged.
@@ -336,6 +408,7 @@ where
     let mut cb_state = Box::new(CallbackState {
         tx_pty_input: endpoints.tx_pty_input,
         tx_vt_events: endpoints.tx_vt_events,
+        cmd: RefCell::new(CommandLifecycleState::default()),
     });
     // SAFETY: `cb_state` is heap-allocated and stays alive & unmoved until after `terminal`
     // clears callbacks and drops at the end of this function.
@@ -346,6 +419,8 @@ where
             bell: on_bell,
             title_changed: on_title_changed,
             pwd_changed: on_pwd_changed,
+            semantic_prompt: on_semantic_prompt,
+            reset: on_reset,
         });
     }
 
@@ -450,6 +525,13 @@ where
                             force_full_snapshot = true;
                             visual_change = true;
                         }
+                        VtControl::ClearBuffer => {
+                            terminal.clear_buffer();
+                            search_state.clear();
+                            force_full_snapshot = true;
+                            visual_change = true;
+                            content_changed = false;
+                        }
                     }
                 }
                 Err(TryRecvError::Empty) => break,
@@ -502,7 +584,11 @@ where
                 emitted_output_line = true;
             }
         }
-        if emitted_output_line && !visible {
+        let emitted_command_finished = {
+            let mut cmd = cb_state.cmd.borrow_mut();
+            std::mem::replace(&mut cmd.emitted_command_finished, false)
+        };
+        if (emitted_output_line || emitted_command_finished) && !visible {
             wake();
         }
 
@@ -510,6 +596,13 @@ where
         if visible && (visual_change || force_full_snapshot) {
             if let Some(mut snap) = terminal.extract_snapshot(force_full_snapshot) {
                 force_full_snapshot = false;
+                if let Some(cmd_line) = snap.current_command_line.as_ref() {
+                    let trimmed = cmd_line.trim();
+                    if !trimmed.is_empty() {
+                        cb_state.cmd.borrow_mut().last_observed_command_line =
+                            Some(trimmed.to_owned());
+                    }
+                }
                 snap.search = search_state.build_snapshot(
                     &snap.grid.rows,
                     snap.scrollback_len,

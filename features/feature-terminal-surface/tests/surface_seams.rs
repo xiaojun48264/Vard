@@ -1189,3 +1189,205 @@ fn dark_terminal_preset_in_light_chrome_preserves_legibility_cursor_shape_and_pr
     );
     assert!(find_by_key(&frame, &pane_env_badge_key(pane)).is_some());
 }
+
+#[test]
+fn double_click_word_and_triple_click_wrapped_line_selection_with_cjk_and_drag() {
+    use app_kernel::SelectionExtractPurpose;
+
+    let pane = PaneId(11);
+    let mut surface = TerminalSurfaceState::new(pane);
+    let mut host = FakeTerminalHost::default();
+    let (cell_w, cell_h) = surface.cell_size();
+
+    // Row 0: "cat /var/log/nginx.log | grep" (unwrapped)
+    // Row 1 (wrapped = true):  "alpha-beta-01234"
+    // Row 2 (wrapped = false): "56789 end"  -> logical line spans rows 1..=2
+    // Row 3 (wrapped = false): "日志 测试" (wide CJK cells)
+    let row0 = make_row("cat /var/log/nginx.log | grep");
+    let mut row1 = make_row("alpha-beta-01234");
+    row1.wrapped = true;
+    let row2 = make_row("56789 end");
+    let row3 = make_row("日志 测试");
+
+    host.dirty_snapshot = Some(RenderSnapshot {
+        cols: 32,
+        rows: 4,
+        grid: ViewportGrid {
+            rows: vec![row0, row1, row2, row3],
+            ..ViewportGrid::default()
+        },
+        ..RenderSnapshot::default()
+    });
+    assert!(surface.ingest(&mut host));
+
+    let x_for_col = |col: usize| 14.0 + (col as f32 + 0.5) * cell_w;
+    let y_for_row = |row: usize| 10.0 + (row as f32 + 0.5) * cell_h;
+
+    // 1. Double-click inside `/var/log/nginx.log` (cols 4..=21) selects the full path token.
+    assert!(surface.react_pointer_down_clicks(
+        x_for_col(10),
+        y_for_row(0),
+        MouseButton::Left,
+        TerminalModifiers::NONE,
+        2,
+        &mut host,
+    ));
+    assert_eq!(
+        surface.selection_range(),
+        Some((GridPos { row: 0, col: 4 }, GridPos { row: 0, col: 21 }))
+    );
+
+    // Extending word drag over `grep` (cols 25..=28) snaps to word boundary at col 28.
+    assert!(surface.react_pointer_drag(
+        x_for_col(26),
+        y_for_row(0),
+        MouseButton::Left,
+        TerminalModifiers::NONE,
+        &mut host,
+    ));
+    assert_eq!(
+        surface.selection_range(),
+        Some((GridPos { row: 0, col: 4 }, GridPos { row: 0, col: 28 }))
+    );
+    assert!(surface.react_pointer_up(
+        x_for_col(26),
+        y_for_row(0),
+        MouseButton::Left,
+        TerminalModifiers::NONE,
+        false,
+        &mut host,
+    ));
+    assert!(surface.has_selection());
+
+    // ExtractSelection emits purpose-tagged command.
+    assert!(surface.react_extract_selection(SelectionExtractPurpose::SearchInFind, &mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::ExtractSelection {
+            pane_id: pane,
+            start: GridPos { row: 0, col: 4 },
+            end: GridPos { row: 0, col: 28 },
+            purpose: SelectionExtractPurpose::SearchInFind,
+        })
+    );
+
+    // 2. Double-click on wide CJK cell tail (col 1 of `日`, cols 0..=3 = `日志`) selects full CJK word including trailing WideTail!
+    assert!(surface.react_pointer_down_clicks(
+        x_for_col(1),
+        y_for_row(3),
+        MouseButton::Left,
+        TerminalModifiers::NONE,
+        2,
+        &mut host,
+    ));
+    assert_eq!(
+        surface.selection_range(),
+        Some((GridPos { row: 3, col: 0 }, GridPos { row: 3, col: 3 }))
+    );
+
+    // 3. Triple-click on wrapped continuation row 2 selects the entire soft-wrapped logical line (rows 1..=2).
+    assert!(surface.react_pointer_down_clicks(
+        x_for_col(3),
+        y_for_row(2),
+        MouseButton::Left,
+        TerminalModifiers::NONE,
+        3,
+        &mut host,
+    ));
+    assert_eq!(
+        surface.selection_range(),
+        Some((GridPos { row: 1, col: 0 }, GridPos { row: 2, col: 31 }))
+    );
+    assert!(surface.react_pointer_up(
+        x_for_col(3),
+        y_for_row(2),
+        MouseButton::Left,
+        TerminalModifiers::NONE,
+        false,
+        &mut host,
+    ));
+    assert_eq!(
+        surface.selection_range(),
+        Some((GridPos { row: 1, col: 0 }, GridPos { row: 2, col: 31 }))
+    );
+}
+
+#[test]
+fn mouse_tracking_suppresses_word_line_selection_unless_shift_held_and_right_click_keeps_selection()
+{
+    let pane = PaneId(12);
+    let mut surface = TerminalSurfaceState::new(pane);
+    let mut host = FakeTerminalHost::default();
+    let (cell_w, cell_h) = surface.cell_size();
+
+    host.dirty_snapshot = Some(RenderSnapshot {
+        cols: 30,
+        rows: 2,
+        grid: ViewportGrid {
+            rows: vec![make_row("hello world"), make_row("second line")],
+            ..ViewportGrid::default()
+        },
+        mouse_mode: MouseModeState {
+            tracking: MouseTrackingMode::Normal,
+            format: MouseEncodingFormat::Sgr,
+            alternate_scroll: false,
+        },
+        ..RenderSnapshot::default()
+    });
+    assert!(surface.ingest(&mut host));
+
+    let x_pt = 14.0 + 2.5 * cell_w;
+    let y_pt = 10.0 + 0.5 * cell_h;
+
+    // 1. Without Shift, remote mouse tracking intercepts double-click & forwards to PTY (no local selection).
+    assert!(surface.should_forward_mouse_event(TerminalModifiers::NONE));
+    assert!(surface.react_pointer_down_clicks(
+        x_pt,
+        y_pt,
+        MouseButton::Left,
+        TerminalModifiers::NONE,
+        2,
+        &mut host,
+    ));
+    assert!(!surface.has_selection());
+    assert!(
+        matches!(host.commands.pop(), Some(AppCommand::SendPtyBytes { .. })),
+        "remote MouseTrackingMode must receive mouse press bytes"
+    );
+    let _ = surface.react_pointer_up(
+        x_pt,
+        y_pt,
+        MouseButton::Left,
+        TerminalModifiers::NONE,
+        false,
+        &mut host,
+    );
+    host.commands.clear();
+
+    // 2. Holding Shift overrides mouse tracking and performs local word selection with zero PTY bytes.
+    let shift = TerminalModifiers {
+        shift: true,
+        ..TerminalModifiers::NONE
+    };
+    assert!(!surface.should_forward_mouse_event(shift));
+    assert!(surface.react_pointer_down_clicks(x_pt, y_pt, MouseButton::Left, shift, 2, &mut host));
+    assert!(host.commands.is_empty());
+    assert_eq!(
+        surface.selection_range(),
+        Some((GridPos { row: 0, col: 0 }, GridPos { row: 0, col: 4 }))
+    );
+
+    // 3. Right-click with Shift (or when mouse tracking is off) preserves existing selection.
+    assert!(!surface.react_pointer_down_clicks(
+        x_pt,
+        y_pt,
+        MouseButton::Right,
+        shift,
+        1,
+        &mut host,
+    ));
+    assert_eq!(
+        surface.selection_range(),
+        Some((GridPos { row: 0, col: 0 }, GridPos { row: 0, col: 4 }))
+    );
+}

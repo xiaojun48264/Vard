@@ -33,6 +33,13 @@ pub const GHOSTTY_TERMINAL_OPT_COLOR_PALETTE: c_int = 15;
 pub const GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_STYLE: c_int = 23;
 pub const GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_BLINK: c_int = 24;
 pub const GHOSTTY_TERMINAL_OPT_PWD_CHANGED: c_int = 26;
+pub const GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT: c_int = 43;
+pub const GHOSTTY_TERMINAL_OPT_RESET: c_int = 44;
+
+// ---- Semantic prompt kinds (terminal.h) ----
+pub const GHOSTTY_SEMANTIC_PROMPT_PROMPT_START: c_int = 1;
+pub const GHOSTTY_SEMANTIC_PROMPT_OUTPUT_START: c_int = 3;
+pub const GHOSTTY_SEMANTIC_PROMPT_COMMAND_END: c_int = 4;
 
 // ---- Terminal data queries (terminal.h) ----
 pub const GHOSTTY_TERMINAL_DATA_COLS: c_int = 1;
@@ -244,6 +251,29 @@ pub struct GhosttyString {
     pub ptr: *const u8,
     pub len: usize,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GhosttyTerminalSemanticPrompt {
+    pub kind: c_int,
+    pub prompt_kind: c_int,
+    pub has_exit_code: bool,
+    pub exit_code: i32,
+    pub command: GhosttyString,
+    pub error: GhosttyString,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<GhosttyTerminalSemanticPrompt>() == 48);
+
+pub type GhosttyTerminalSemanticPromptFn = unsafe extern "C" fn(
+    terminal: GhosttyTerminalRaw,
+    userdata: *mut c_void,
+    event: *const GhosttyTerminalSemanticPrompt,
+);
+
+pub type GhosttyTerminalResetFn =
+    unsafe extern "C" fn(terminal: GhosttyTerminalRaw, userdata: *mut c_void);
 
 #[repr(C)]
 pub struct GhosttyBuffer {
@@ -575,6 +605,8 @@ pub struct TerminalCallbacks {
     pub bell: GhosttyTerminalBellFn,
     pub title_changed: GhosttyTerminalTitleChangedFn,
     pub pwd_changed: GhosttyTerminalPwdChangedFn,
+    pub semantic_prompt: GhosttyTerminalSemanticPromptFn,
+    pub reset: GhosttyTerminalResetFn,
 }
 
 /// `!Send + !Sync` RAII wrapper around `GhosttyTerminal` and its reusable render state handles.
@@ -868,6 +900,16 @@ impl GhosttyTerminal {
                 GHOSTTY_TERMINAL_OPT_PWD_CHANGED,
                 callbacks.pwd_changed as *const c_void,
             );
+            let _ = ghostty_terminal_set(
+                self.raw,
+                GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT,
+                callbacks.semantic_prompt as *const c_void,
+            );
+            let _ = ghostty_terminal_set(
+                self.raw,
+                GHOSTTY_TERMINAL_OPT_RESET,
+                callbacks.reset as *const c_void,
+            );
         }
     }
 
@@ -878,8 +920,16 @@ impl GhosttyTerminal {
             let _ = ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_BELL, ptr::null());
             let _ = ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_TITLE_CHANGED, ptr::null());
             let _ = ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_PWD_CHANGED, ptr::null());
+            let _ =
+                ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT, ptr::null());
+            let _ = ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_RESET, ptr::null());
             let _ = ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_USERDATA, ptr::null());
         }
+    }
+
+    /// Clears both scrollback history and active viewport (`ED 3` + `ED 2` + `CUP`).
+    pub fn clear_buffer(&mut self) {
+        self.vt_write(b"\x1b[3J\x1b[2J\x1b[H");
     }
 
     pub fn vt_write(&mut self, bytes: &[u8]) {

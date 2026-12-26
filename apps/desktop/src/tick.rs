@@ -8,10 +8,10 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use app_kernel::{
     AppCommand, AppEvent, BindAction, CommandBatchSource, DEFAULT_BINDS, Environment,
     HostExplorerHost, HostId, KeyRouteOutcome, MetricsHost, OpenHostTarget, PaneId, PersistTarget,
-    PluginKind, PluginSettings, PtySendResult, RedactedString, SftpHost, SftpTargetContext,
-    SnippetsHost, SplitAxis, SplitId, TabId, TerminalAppearanceSettings, TerminalHost, TunnelHost,
-    VaultHost, VaultLockState, VaultStatusProjection, VaultUnlockMode, WorkspaceHost,
-    WorkspaceLayout, WorkspaceVisibilityDiff, resolve_bind, route_key_layered,
+    PluginKind, PluginSettings, PtySendResult, RedactedString, SelectionExtractPurpose, SftpHost,
+    SftpTargetContext, SnippetsHost, SplitAxis, SplitId, TabId, TerminalAppearanceSettings,
+    TerminalHost, TunnelHost, VaultHost, VaultLockState, VaultStatusProjection, VaultUnlockMode,
+    WorkspaceHost, WorkspaceLayout, WorkspaceVisibilityDiff, resolve_bind, route_key_layered,
 };
 use app_kit::EnvironmentTokens;
 use bytes::Bytes;
@@ -58,6 +58,7 @@ pub enum TerminalFindAction {
     Close,
     SyncFromEdit,
     SetQuery(String),
+    SearchText(String),
     ToggleCaseSensitive,
     ToggleRegex,
     Step(i32),
@@ -137,6 +138,7 @@ pub enum TickInput {
         y_pt: f32,
         button: MouseButton,
         mods: TerminalModifiers,
+        clicks: u32,
     },
     PanePointerDrag {
         pane_id: PaneId,
@@ -202,6 +204,9 @@ pub enum TickInput {
     HostExplorer(HostExplorerAction),
     PortForward(PortForwardAction),
     Snippets(SnippetsAction),
+    SaveSelectionAsSnippet {
+        text: String,
+    },
     Command(AppCommand),
 }
 
@@ -236,6 +241,22 @@ pub trait TickHost:
     fn try_send_pty(&mut self, pane_id: PaneId, outbound: PtyOutbound) -> PtySendResult;
     fn request_copy_selection(&mut self, pane_id: PaneId, start: GridPos, end: GridPos) -> bool;
     fn drain_completed_copies(&mut self) -> Vec<(PaneId, String)>;
+    fn request_extract_selection(
+        &mut self,
+        pane_id: PaneId,
+        start: GridPos,
+        end: GridPos,
+        purpose: SelectionExtractPurpose,
+    ) -> bool {
+        let _ = purpose;
+        self.request_copy_selection(pane_id, start, end)
+    }
+    fn drain_completed_extracts(&mut self) -> Vec<(PaneId, SelectionExtractPurpose, String)> {
+        self.drain_completed_copies()
+            .into_iter()
+            .map(|(pane_id, text)| (pane_id, SelectionExtractPurpose::Clipboard, text))
+            .collect()
+    }
     fn pop_command(&mut self) -> Option<AppCommand>;
     fn take_layout_dirty(&mut self) -> bool;
     /// Schedules asynchronous background persistence (never performs sync I/O on the UI thread).
@@ -388,6 +409,51 @@ pub struct AutoExpectNotice {
     pub triggered_at_secs: f64,
 }
 
+/// Background-**Tab** OSC 133 command completion or failure indicator shown in the `TabStrip`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TabCommandAlert {
+    pub pane_id: PaneId,
+    pub exit_code: Option<i32>,
+    pub duration_ms: u64,
+    pub command_line: Option<String>,
+    pub pulse_seq: u32,
+}
+
+impl TabCommandAlert {
+    pub fn is_error(&self) -> bool {
+        self.exit_code.is_some_and(|code| code != 0)
+    }
+}
+
+/// Formats a concise Simplified Chinese hover tooltip describing duration, exit status, and
+/// command line for a background-**Tab** OSC 133 completion indicator.
+pub fn format_command_alert_tooltip(alert: &TabCommandAlert) -> String {
+    let duration = if alert.duration_ms >= 60_000 {
+        let total_secs = alert.duration_ms / 1_000;
+        let mins = total_secs / 60;
+        let secs = total_secs % 60;
+        format!("{mins}分{secs}秒")
+    } else if alert.duration_ms >= 1_000 {
+        format!("{:.1}秒", alert.duration_ms as f64 / 1_000.0)
+    } else {
+        format!("{}毫秒", alert.duration_ms)
+    };
+    let status = match alert.exit_code {
+        Some(0) => "命令已完成（退出码 0）".to_owned(),
+        Some(code) => format!("命令执行失败（退出码 {code}）"),
+        None => "命令已完成".to_owned(),
+    };
+    match alert
+        .command_line
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(cmd) => format!("{status} · 耗时 {duration}\n{cmd}"),
+        None => format!("{status} · 耗时 {duration}"),
+    }
+}
+
 /// Root desktop state aggregating `app-kernel` derived state and Tier-2 feature slices across
 /// multiple **Tabs** and nested **Pane** splits.
 #[derive(Debug)]
@@ -416,8 +482,10 @@ pub struct AppState {
     pub snippets: SnippetsState,
     pub shell_ui: DesktopShellUi,
     pub terminal_appearance: TerminalAppearanceSettings,
+    pub tab_command_alerts: BTreeMap<TabId, TabCommandAlert>,
     pub manual_reconnect_count: u64,
     active_tab_id: TabId,
+    tab_alert_pulse_seq: u32,
     focused_pane_id: Option<PaneId>,
     pending_inputs: VecDeque<TickInput>,
     pending_pty_outbound: VecDeque<(PaneId, PtyOutbound)>,
@@ -497,8 +565,10 @@ impl AppState {
             snippets: SnippetsState::new(),
             shell_ui: DesktopShellUi::new(),
             terminal_appearance: TerminalAppearanceSettings::default(),
+            tab_command_alerts: BTreeMap::new(),
             manual_reconnect_count: 0,
             active_tab_id: layout.active_tab_id,
+            tab_alert_pulse_seq: 0,
             focused_pane_id: layout.focused_pane_id,
             pending_inputs: VecDeque::new(),
             pending_pty_outbound: VecDeque::new(),
@@ -593,6 +663,10 @@ impl AppState {
         self.active_tab_id
     }
 
+    pub fn tab_command_alert(&self, tab_id: TabId) -> Option<&TabCommandAlert> {
+        self.tab_command_alerts.get(&tab_id)
+    }
+
     pub fn focused_pane_id(&self) -> Option<PaneId> {
         self.focused_pane_id
     }
@@ -683,11 +757,30 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
     // Non-blocking drain of SFTP directory listings, transfer progress, and error events.
     changed |= state.sftp.ingest(host);
 
-    for (pane_id, text) in host.drain_completed_copies() {
-        if !text.is_empty() {
-            TerminalHost::emit_event(host, AppEvent::ClipboardCopyReady { pane_id, text });
-            changed = true;
+    for (pane_id, purpose, text) in host.drain_completed_extracts() {
+        if text.is_empty() {
+            continue;
         }
+        match purpose {
+            SelectionExtractPurpose::Clipboard => {
+                TerminalHost::emit_event(host, AppEvent::ClipboardCopyReady { pane_id, text });
+            }
+            SelectionExtractPurpose::SearchInFind => {
+                state
+                    .pending_inputs
+                    .push_back(TickInput::Command(AppCommand::FocusPane(pane_id)));
+                state.pending_inputs.push_back(TickInput::PaneFind {
+                    pane_id,
+                    action: TerminalFindAction::SearchText(text),
+                });
+            }
+            SelectionExtractPurpose::SaveAsSnippet => {
+                state
+                    .pending_inputs
+                    .push_back(TickInput::SaveSelectionAsSnippet { text });
+            }
+        }
+        changed = true;
     }
 
     for challenge in host.drain_auth_challenges() {
@@ -914,6 +1007,7 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
     if state.workspace_layout != latest_layout {
         state.workspace_layout = latest_layout;
         state.active_tab_id = state.workspace_layout.active_tab_id;
+        state.tab_command_alerts.remove(&state.active_tab_id);
         changed = true;
     }
     let host_focused = host.focused_pane();
@@ -1014,6 +1108,16 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                         TerminalFindAction::SyncFromEdit => surface.react_sync_find_from_edit(host),
                         TerminalFindAction::SetQuery(query) => {
                             surface.react_set_find_query(query, host)
+                        }
+                        TerminalFindAction::SearchText(raw) => {
+                            let cleaned = raw.trim_end_matches(['\r', '\n']).to_owned();
+                            let opened = surface.react_open_find(host);
+                            let updated = if cleaned.is_empty() {
+                                false
+                            } else {
+                                surface.react_set_find_query(cleaned, host)
+                            };
+                            opened || updated
                         }
                         TerminalFindAction::ToggleCaseSensitive => {
                             surface.react_toggle_find_case_sensitive(host)
@@ -1357,6 +1461,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 y_pt,
                 button,
                 mods,
+                clicks,
             } => {
                 if vault_unlocked && !state.has_blocking_modal() {
                     if !state.snippets.is_editor_open() && state.snippets.captures_input() {
@@ -1369,7 +1474,8 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                         changed |= drain_commands(state, host, frame);
                     }
                     if let Some(surface) = state.terminal_mut(pane_id) {
-                        changed |= surface.react_pointer_down(x_pt, y_pt, button, mods, host);
+                        changed |= surface
+                            .react_pointer_down_clicks(x_pt, y_pt, button, mods, clicks, host);
                     }
                 }
             }
@@ -1553,6 +1659,17 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.snippets.react_action(action, host);
+                }
+            }
+            TickInput::SaveSelectionAsSnippet { text } => {
+                if vault_unlocked && !state.danger_dialog.is_open() && !state.auth_dialog.is_open()
+                {
+                    host.record_vault_activity(frame.now_secs);
+                    set_active_right_drawer_tab(state, host, Some(RightDrawerTab::Snippets));
+                    let _ = state
+                        .snippets
+                        .react_action(SnippetsAction::OpenNewEditorWithBody(text), host);
+                    changed = true;
                 }
             }
             TickInput::Command(cmd) => {
@@ -1807,6 +1924,7 @@ fn reconcile_metrics_collection(state: &mut AppState, host: &mut dyn TickHost) -
 fn sync_layout_projection(state: &mut AppState, host: &dyn TickHost) {
     state.workspace_layout = host.workspace_layout();
     state.active_tab_id = state.workspace_layout.active_tab_id;
+    state.tab_command_alerts.remove(&state.active_tab_id);
 }
 
 fn apply_visibility_diff(
@@ -2159,6 +2277,7 @@ fn route_command(
                 return false;
             };
             state.shell_ui.per_tab_right_drawer.remove(&tab_id);
+            state.tab_command_alerts.remove(&tab_id);
             for closed_pid in &out.closed_pane_ids {
                 state.terminals.remove(closed_pid);
                 cleanup_closed_pane_plugin_state(state, *closed_pid);
@@ -2296,6 +2415,7 @@ fn route_command(
             );
             if let Some(closed_tab) = out.closed_tab_id {
                 state.shell_ui.per_tab_right_drawer.remove(&closed_tab);
+                state.tab_command_alerts.remove(&closed_tab);
                 sync_right_drawer_for_active_tab(state, host);
                 TerminalHost::emit_event(host, AppEvent::TabClosed { tab_id: closed_tab });
             }
@@ -2417,6 +2537,64 @@ fn route_command(
             start,
             end,
         } => host.request_copy_selection(pane_id, start, end),
+        AppCommand::ExtractSelection {
+            pane_id,
+            start,
+            end,
+            purpose,
+        } => host.request_extract_selection(pane_id, start, end, purpose),
+        AppCommand::ClearPaneBuffer { pane_id } => {
+            if let Some(surface) = state.terminals.get_mut(&pane_id) {
+                surface.clear_selection();
+            }
+            host.send_vt_control(pane_id, VtControl::ClearBuffer)
+        }
+        AppCommand::NotifyPaneCommandFinished {
+            pane_id,
+            exit_code,
+            duration_ms,
+            command_line,
+        } => {
+            let owning_tab = state.workspace_layout.tab_for_pane(pane_id);
+            let mut alerted = false;
+            if let Some(tab_id) = owning_tab
+                && tab_id != state.active_tab_id
+            {
+                let threshold_ms = host.command_alert_threshold_secs().saturating_mul(1_000);
+                let failed = exit_code.is_some_and(|code| code != 0);
+                let long_running = duration_ms >= threshold_ms;
+                if failed || long_running {
+                    state.tab_alert_pulse_seq = state.tab_alert_pulse_seq.wrapping_add(1).max(1);
+                    state.tab_command_alerts.insert(
+                        tab_id,
+                        TabCommandAlert {
+                            pane_id,
+                            exit_code,
+                            duration_ms,
+                            command_line: command_line.clone(),
+                            pulse_seq: state.tab_alert_pulse_seq,
+                        },
+                    );
+                    alerted = true;
+                }
+            }
+            TerminalHost::emit_event(
+                host,
+                AppEvent::PaneCommandFinished {
+                    pane_id,
+                    tab_id: owning_tab,
+                    exit_code,
+                    duration_ms,
+                    command_line,
+                    alerted,
+                },
+            );
+            true
+        }
+        AppCommand::SetCommandAlertThreshold { threshold_secs } => host.handle_vault_command(
+            AppCommand::SetCommandAlertThreshold { threshold_secs },
+            now_secs,
+        ),
         AppCommand::CopyText { pane_id, text } => {
             TerminalHost::emit_event(host, AppEvent::ClipboardCopyReady { pane_id, text });
             true

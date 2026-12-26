@@ -269,6 +269,8 @@ pub enum VtControl {
     /// Applies updated terminal foreground/background/cursor/palette colors and default cursor
     /// style/blink live without recreating the VT Worker or losing scrollback.
     ApplyAppearance(Box<VtAppearanceConfig>),
+    /// Clears both scrollback history and the active viewport screen (`ED 3` + `ED 2` + `CUP`).
+    ClearBuffer,
 }
 
 /// Live terminal appearance configuration applied to a VT Worker (`ADR-0001`, zero `russh` deps).
@@ -327,6 +329,12 @@ pub enum VtEffectEvent {
     Bell,
     /// Plain output line emitted only when explicitly enabled (e.g. `auto-expect` in M4).
     OutputLine(String),
+    /// Emitted when OSC 133 `D` reports a command finished running.
+    CommandFinished {
+        exit_code: Option<i32>,
+        duration_ms: u64,
+        command_line: Option<String>,
+    },
 }
 
 /// Bridge held by the UI thread for one terminal Pane.
