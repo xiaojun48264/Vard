@@ -2,7 +2,7 @@
 
 > **文档定位**：本架构文档面向自动化工程实现（如 Antigravity）。文中定义的目录结构、依赖红线、线程模型、接口契约与分阶段验收标准均为**强制约束**，实现过程中应严格遵循，禁止破坏分层边界。
 >
-> **配套文档**：领域术语定义见根目录 [GLOSSARY.md](../GLOSSARY.md)；关键架构权衡见 [docs/adr/](./adr/)（`0001`–`0005`）。
+> **配套文档**：领域术语定义见根目录 [GLOSSARY.md](../GLOSSARY.md)；关键架构权衡见 [docs/adr/](./adr/)（`0001`–`0005`）；UI 与品牌视觉规范见 [docs/ui-design-spec.md](./ui-design-spec.md)；评审期判断规范见 [CODING_STANDARDS.md](../CODING_STANDARDS.md)。
 
 ---
 
@@ -78,8 +78,9 @@ Vard/
     └── web/                          # [远期，暂不纳入 Workspace] wasm32 + WebGPU 浏览器入口
 ```
 
-### 编译 Profile 规范（`Cargo.toml`）
-- `dev` 模式下，仅对 `vt-core` 及字形/渲染热路径依赖开启 `opt-level = 3`，业务 crate 保持 `opt-level = 0` 以维持极速增量编译。
+### 编译 Profile 与本地加速规范（`Cargo.toml` / `.cargo/config.toml`）
+- `dev` 模式下，仅对 `vt-core` 及字形/渲染热路径依赖（`rune`、`rune-paint`、`rune-text`、`rune-image`）开启 `opt-level = 3`，业务 crate 保持 `opt-level = 0` 与 `debug = "line-tables-only"`（外部依赖 `debug = false`），以维持极速增量编译；需要断点调试局部变量时按需使用 `[profile.dev-full]`（`debug = 2`）。
+- 根目录 `.cargo/config.toml` 启用 `rust-lld` 多线程链接器并将构建产物目录定向至独立 NVMe SSD；日常预览使用 `scripts/dev.ps1`（仅编 `vard-desktop --lib` 并通过 `vard-desktop-thin.exe` 启动，避免双链）。
 - 提供 `release-quick`（关闭全量 LTO）用于日常本地打包验证。
 
 ---
@@ -298,8 +299,8 @@ pub fn run_tick(state: &mut AppState, host: &mut DesktopHost, frame: &FrameCtx) 
 
 ## 8. 自动化自测与验证指引（供 Antigravity 使用）
 
-在每次代码修改后，请按以下顺序执行自我验证闭环：
-1. **静态检查与边界校验**：`cargo check --workspace` 与 `cargo clippy --workspace -- -D warnings`，并确认 `features/*` 的 `Cargo.toml` 无横向依赖、`vt-core` 无 `russh` 依赖。
+日常开发使用 `scripts/dev.ps1`（`check` / `test` / `ssh-test` / `headless` / `run`）保持秒级内循环；新增 `vard-desktop` 或 `ssh-core` 集成测试一律放入 `tests/suites/` 子模块（由 `apps/desktop/tests/architecture_boundaries_seams.rs` 强制守护）。在每次任务收尾前，按以下顺序执行完整验证闭环（里程碑验收执行 `scripts/verify-v1.ps1`）：
+1. **静态检查与边界校验**：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`，并通过 `architecture_boundaries_seams` 确认 15-crate 边界、Tier-2 零横向依赖、`vt-core` 零 `russh` 依赖、零无界通道、UI 线程零阻塞调用与 UI 开关/文案一致性。
 2. **核心接缝单元测试（Seams）**：
    - `ssh-core`：使用进程内 `russh::server` 运行真实 SSH2 协议集成测试（覆盖有界通道背压 `WINDOW_ADJUST`、ProxyJump、`known_hosts` 校验与断线重连状态机）。
    - `vt-core`：输入原始字节流（ANSI / TrueColor / OSC 7 / OSC 133 / Alternate Screen），断言 `RenderSnapshot`、`dirty_rows`、`current_command_line` 与 `VtEffectEvent`。

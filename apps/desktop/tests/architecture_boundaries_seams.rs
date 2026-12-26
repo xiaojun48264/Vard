@@ -317,3 +317,262 @@ fn unsafe_code_is_forbidden_in_ui_and_feature_crates_and_confined_to_ffi_boundar
         "apps/desktop-thin/src/lib.rs must deny unsafe_code outside the dedicated loader module"
     );
 }
+
+fn find_unexpected_top_level_rs_files(names: &[String], allowed: &[&str]) -> Vec<String> {
+    let allowed_set: BTreeSet<&str> = allowed.iter().copied().collect();
+    let mut unexpected: Vec<String> = names
+        .iter()
+        .filter(|name| name.ends_with(".rs") && !allowed_set.contains(name.as_str()))
+        .cloned()
+        .collect();
+    unexpected.sort();
+    unexpected
+}
+
+fn find_forbidden_code_patterns<'a>(raw_src: &str, forbidden: &'a [&'a str]) -> Vec<&'a str> {
+    let prod_code = code_without_line_comments(strip_cfg_test_tail(raw_src));
+    forbidden
+        .iter()
+        .copied()
+        .filter(|pattern| prod_code.contains(pattern))
+        .collect()
+}
+
+fn find_internal_jargon_in_string_literals<'a>(
+    raw_src: &str,
+    forbidden_literals: &'a [&'a str],
+) -> Vec<(usize, &'a str)> {
+    let prod_code = code_without_line_comments(strip_cfg_test_tail(raw_src));
+    let mut hits = Vec::new();
+    for (idx, line) in prod_code.lines().enumerate() {
+        let mut rest = line;
+        while let Some((_, after_open)) = rest.split_once('"') {
+            if let Some((literal, after_close)) = after_open.split_once('"') {
+                for &token in forbidden_literals {
+                    if literal.contains(token) {
+                        hits.push((idx + 1, token));
+                    }
+                }
+                rest = after_close;
+            } else {
+                break;
+            }
+        }
+    }
+    hits
+}
+
+const FORBIDDEN_UNBOUNDED_PATTERNS: &[&str] =
+    &["unbounded_channel(", "crossbeam_channel::unbounded("];
+const FORBIDDEN_RAW_SWITCH_PATTERNS: &[&str] =
+    &["rune_kit::Switch::", "Switch::new(", "Switch::web("];
+const FORBIDDEN_UI_JARGON_LITERALS: &[&str] = &[
+    "ADR-000",
+    "libghostty-vt",
+    "RenderSnapshot",
+    "takes_from_pane",
+    "SessionPool",
+];
+
+#[test]
+fn integration_tests_stay_consolidated_under_suites() {
+    let root = workspace_root();
+
+    let checks: &[(&str, &[&str], &str)] = &[
+        (
+            "apps/desktop/tests",
+            &[
+                "architecture_boundaries_seams.rs",
+                "integration.rs",
+                "v1_headless_regression_seams.rs",
+            ],
+            "apps/desktop/tests/suites/",
+        ),
+        (
+            "crates/ssh-core/tests",
+            &["integration.rs"],
+            "crates/ssh-core/tests/suites/",
+        ),
+    ];
+
+    for (rel_dir, allowed, suites_hint) in checks {
+        let dir = root.join(rel_dir);
+        let names: Vec<String> = fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("failed to read `{}`: {e}", dir.display()))
+            .filter_map(Result::ok)
+            .filter(|entry| entry.path().is_file())
+            .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
+            .collect();
+        let unexpected = find_unexpected_top_level_rs_files(&names, allowed);
+        assert!(
+            unexpected.is_empty(),
+            "Fragmented integration test binaries found in `{rel_dir}`: {unexpected:?}. \
+             Add new integration test modules under `{suites_hint}` and register them in `suites/mod.rs` \
+             to avoid duplicate heavy linking."
+        );
+    }
+}
+
+#[test]
+fn zero_unbounded_channels_in_production_sources() {
+    let root = workspace_root();
+    let src_roots = [
+        root.join("crates"),
+        root.join("features"),
+        root.join("apps"),
+    ];
+    let mut files = Vec::new();
+    for base in &src_roots {
+        for entry in fs::read_dir(base)
+            .unwrap_or_else(|e| panic!("failed to read `{}`: {e}", base.display()))
+            .filter_map(Result::ok)
+        {
+            let src_dir = entry.path().join("src");
+            if src_dir.is_dir() {
+                collect_rs_files(&src_dir, &mut files);
+            }
+        }
+    }
+    assert!(!files.is_empty(), "expected workspace production sources");
+
+    let mut violations = Vec::new();
+    for path in files {
+        let raw = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read `{}`: {e}", path.display()));
+        for pattern in find_forbidden_code_patterns(&raw, FORBIDDEN_UNBOUNDED_PATTERNS) {
+            violations.push(format!("{}: contains `{pattern}`", path.display()));
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "Red Line #3 violated: unbounded channels found in production sources (use bounded channels instead):\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn desktop_entry_points_use_windows_gui_subsystem() {
+    let root = workspace_root();
+    let entry_points = ["apps/desktop/src/main.rs", "apps/desktop-thin/src/main.rs"];
+    for rel in entry_points {
+        let path = root.join(rel);
+        let src = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read `{}`: {e}", path.display()));
+        assert!(
+            src.contains(r#"windows_subsystem = "windows""#),
+            "Desktop entry point `{rel}` must declare `#![cfg_attr(target_os = \"windows\", windows_subsystem = \"windows\")]` \
+             so launching on Windows does not open a console window."
+        );
+    }
+}
+
+#[test]
+fn ui_switches_use_app_kit_square_switch() {
+    let root = workspace_root();
+    let ui_src_dirs = [
+        root.join("apps/desktop/src"),
+        root.join("features/feature-host-explorer/src"),
+        root.join("features/feature-metrics-bar/src"),
+        root.join("features/feature-port-forward/src"),
+        root.join("features/feature-sftp-browser/src"),
+        root.join("features/feature-snippets/src"),
+        root.join("features/feature-terminal-surface/src"),
+    ];
+    let mut files = Vec::new();
+    for dir in &ui_src_dirs {
+        collect_rs_files(dir, &mut files);
+    }
+
+    let mut violations = Vec::new();
+    for path in files {
+        let raw = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read `{}`: {e}", path.display()));
+        for pattern in find_forbidden_code_patterns(&raw, FORBIDDEN_RAW_SWITCH_PATTERNS) {
+            violations.push(format!("{}: contains `{pattern}`", path.display()));
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "UI toggle consistency violated: use `app_kit::square_switch` instead of raw `rune_kit::Switch` (see docs/ui-design-spec.md):\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn ui_copy_contains_no_internal_architecture_jargon() {
+    let root = workspace_root();
+    let ui_src_dirs = [
+        root.join("apps/desktop/src"),
+        root.join("features/feature-host-explorer/src"),
+        root.join("features/feature-metrics-bar/src"),
+        root.join("features/feature-port-forward/src"),
+        root.join("features/feature-sftp-browser/src"),
+        root.join("features/feature-snippets/src"),
+        root.join("features/feature-terminal-surface/src"),
+    ];
+    let mut files = Vec::new();
+    for dir in &ui_src_dirs {
+        collect_rs_files(dir, &mut files);
+    }
+
+    let mut violations = Vec::new();
+    for path in files {
+        let raw = fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("failed to read `{}`: {e}", path.display()));
+        for (line_no, token) in
+            find_internal_jargon_in_string_literals(&raw, FORBIDDEN_UI_JARGON_LITERALS)
+        {
+            violations.push(format!(
+                "{}:{}: string literal contains internal term `{token}`",
+                path.display(),
+                line_no
+            ));
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "UI copy standard violated (see docs/ui-design-spec.md): remove internal architecture terms from user-facing strings:\n{}",
+        violations.join("\n")
+    );
+}
+
+#[test]
+fn boundary_scanners_catch_real_historical_regressions() {
+    // Past mistake (pre-17632d7): adding a top-level test file directly under apps/desktop/tests/.
+    let unexpected = find_unexpected_top_level_rs_files(
+        &[
+            "integration.rs".to_owned(),
+            "host_explorer_seams.rs".to_owned(),
+        ],
+        &[
+            "architecture_boundaries_seams.rs",
+            "integration.rs",
+            "v1_headless_regression_seams.rs",
+        ],
+    );
+    assert_eq!(unexpected, vec!["host_explorer_seams.rs"]);
+
+    // Past mistake (f624454 before 47bf826): instantiating raw rune_kit::Switch instead of app_kit::square_switch.
+    let switch_hits = find_forbidden_code_patterns(
+        "let sw = rune_kit::Switch::new(enabled).on_toggle(|_, _| {});",
+        FORBIDDEN_RAW_SWITCH_PATTERNS,
+    );
+    assert!(switch_hits.contains(&"rune_kit::Switch::"));
+
+    // Past mistake (pre-5e6206d unslop): leaking ADR-0005 and SessionPool in UI string literals.
+    let jargon_hits = find_internal_jargon_in_string_literals(
+        "let subtitle = \"AES-256-GCM · ADR-0005 · SessionPool\";",
+        FORBIDDEN_UI_JARGON_LITERALS,
+    );
+    assert_eq!(jargon_hits, vec![(1, "ADR-000"), (1, "SessionPool")]);
+
+    // Red Line #3 regression: introducing an unbounded channel in production code.
+    let channel_hits = find_forbidden_code_patterns(
+        "let (tx, rx) = tokio::sync::mpsc::unbounded_channel();",
+        FORBIDDEN_UNBOUNDED_PATTERNS,
+    );
+    assert_eq!(channel_hits, vec!["unbounded_channel("]);
+}
