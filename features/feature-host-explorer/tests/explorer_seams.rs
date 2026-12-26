@@ -185,6 +185,8 @@ impl VaultHost for FakeHostExplorerHost {
             has_saved_password: draft.password.as_ref().is_some_and(|p| !p.is_empty()),
             has_saved_totp,
             identity_file: draft.identity_file,
+            fido2_application: None,
+            fido2_require_pin: false,
             forward_agent: draft.forward_agent.unwrap_or(false),
             export_to_ssh_config: draft.export_to_ssh_config,
             strict_danger_guard: draft.strict_danger_guard,
@@ -283,6 +285,8 @@ fn merged_tree_displays_nested_groups_vault_precedence_and_routes_crud_strictly_
         has_saved_password: false,
         has_saved_totp: false,
         identity_file: None,
+        fido2_application: None,
+        fido2_require_pin: false,
         forward_agent: false,
         export_to_ssh_config: true,
         strict_danger_guard: false,
@@ -308,6 +312,8 @@ fn merged_tree_displays_nested_groups_vault_precedence_and_routes_crud_strictly_
         has_saved_password: false,
         has_saved_totp: false,
         identity_file: None,
+        fido2_application: None,
+        fido2_require_pin: false,
         forward_agent: false,
         export_to_ssh_config: true,
         strict_danger_guard: false,
@@ -331,6 +337,8 @@ fn merged_tree_displays_nested_groups_vault_precedence_and_routes_crud_strictly_
         has_saved_password: false,
         has_saved_totp: false,
         identity_file: None,
+        fido2_application: None,
+        fido2_require_pin: false,
         forward_agent: false,
         export_to_ssh_config: true,
         strict_danger_guard: false,
@@ -419,6 +427,8 @@ fn merged_tree_displays_nested_groups_vault_precedence_and_routes_crud_strictly_
             jump_chain: None,
             auth_mode: app_kernel::HostAuthMode::Agent,
             identity_file: None,
+            fido2_application: None,
+            fido2_require_pin: false,
             password: None,
             passphrase: None,
             totp_secret: None,
@@ -464,6 +474,8 @@ fn merged_tree_displays_nested_groups_vault_precedence_and_routes_crud_strictly_
             jump_chain: Some(vec!["bastion-1".to_owned()]),
             auth_mode: app_kernel::HostAuthMode::Agent,
             identity_file: None,
+            fido2_application: None,
+            fido2_require_pin: false,
             password: None,
             passphrase: None,
             totp_secret: None,
@@ -536,6 +548,8 @@ fn quick_connect_fuzzy_matches_and_filters_by_prod_and_jump_pills_and_emits_open
             has_saved_password: false,
             has_saved_totp: false,
             identity_file: None,
+            fido2_application: None,
+            fido2_require_pin: false,
             forward_agent: false,
             export_to_ssh_config: true,
             strict_danger_guard: false,
@@ -559,6 +573,8 @@ fn quick_connect_fuzzy_matches_and_filters_by_prod_and_jump_pills_and_emits_open
             has_saved_password: false,
             has_saved_totp: false,
             identity_file: None,
+            fido2_application: None,
+            fido2_require_pin: false,
             forward_agent: false,
             export_to_ssh_config: true,
             strict_danger_guard: false,
@@ -582,6 +598,8 @@ fn quick_connect_fuzzy_matches_and_filters_by_prod_and_jump_pills_and_emits_open
             has_saved_password: false,
             has_saved_totp: false,
             identity_file: None,
+            fido2_application: None,
+            fido2_require_pin: false,
             forward_agent: false,
             export_to_ssh_config: true,
             strict_danger_guard: false,
@@ -693,6 +711,8 @@ fn host_editor_keyboard_flow_creates_vault_override_for_readonly_ssh_host_withou
         has_saved_password: false,
         has_saved_totp: false,
         identity_file: None,
+        fido2_application: None,
+        fido2_require_pin: false,
         forward_agent: false,
         export_to_ssh_config: true,
         strict_danger_guard: false,
@@ -782,6 +802,8 @@ fn group_management_creates_nested_groups_updates_quick_connect_paths_and_ungrou
             jump_chain: None,
             auth_mode: app_kernel::HostAuthMode::Agent,
             identity_file: None,
+            fido2_application: None,
+            fido2_require_pin: false,
             password: None,
             passphrase: None,
             totp_secret: None,
@@ -871,6 +893,8 @@ fn ungrouped_vault_hosts_render_above_groups_while_ssh_readonly_keeps_section() 
         has_saved_password: false,
         has_saved_totp: false,
         identity_file: None,
+        fido2_application: None,
+        fido2_require_pin: false,
         forward_agent: false,
         export_to_ssh_config: true,
         strict_danger_guard: false,
@@ -894,6 +918,8 @@ fn ungrouped_vault_hosts_render_above_groups_while_ssh_readonly_keeps_section() 
         has_saved_password: false,
         has_saved_totp: false,
         identity_file: None,
+        fido2_application: None,
+        fido2_require_pin: false,
         forward_agent: false,
         export_to_ssh_config: true,
         strict_danger_guard: false,
@@ -917,6 +943,8 @@ fn ungrouped_vault_hosts_render_above_groups_while_ssh_readonly_keeps_section() 
         has_saved_password: false,
         has_saved_totp: false,
         identity_file: None,
+        fido2_application: None,
+        fido2_require_pin: false,
         forward_agent: false,
         export_to_ssh_config: false,
         strict_danger_guard: false,
@@ -977,6 +1005,8 @@ fn host_editor_open_existing_preserves_identity_file_and_export_to_ssh_config() 
         has_saved_password: false,
         has_saved_totp: false,
         identity_file: Some("~/.ssh/id_priv_db".to_owned()),
+        fido2_application: None,
+        fido2_require_pin: false,
         forward_agent: false,
         export_to_ssh_config: false,
         strict_danger_guard: true,
@@ -1024,6 +1054,8 @@ fn react_quick_connect_never_calls_derive_inside_react_phase() {
         has_saved_password: false,
         has_saved_totp: false,
         identity_file: None,
+        fido2_application: None,
+        fido2_require_pin: false,
         forward_agent: false,
         export_to_ssh_config: true,
         strict_danger_guard: false,
@@ -1105,6 +1137,8 @@ fn sidebar_select_host_highlights_and_emits_focus_command_without_opening_connec
         has_saved_password: false,
         has_saved_totp: false,
         identity_file: None,
+        fido2_application: None,
+        fido2_require_pin: false,
         forward_agent: false,
         export_to_ssh_config: true,
         strict_danger_guard: false,
@@ -1467,4 +1501,55 @@ fn host_editor_proxy_mode_validation_save_and_clear_roundtrip() {
     assert!(direct_draft.proxy_port.is_none());
     assert!(direct_draft.proxy_command.is_none());
     assert!(direct_draft.clear_proxy_password);
+}
+
+#[test]
+fn host_editor_fido2_mode_validates_and_saves_sk_handle_application_and_pin_flag() {
+    let mut host = FakeHostExplorerHost::new();
+    let mut explorer = HostExplorerState::new();
+    explorer.derive(&host);
+
+    assert!(explorer.react_action(
+        HostExplorerAction::OpenNewHostEditor { group_id: None },
+        &mut host,
+    ));
+    explorer.editor_mut().alias_edit.replace_text("prod-sk");
+    explorer
+        .editor_mut()
+        .hostname_edit
+        .replace_text("10.90.0.1");
+    assert!(explorer.react_action(HostExplorerAction::SyncEditorFromEdits, &mut host));
+    assert!(explorer.react_action(
+        HostExplorerAction::SetEditorAuthMode(HostAuthMode::Fido2),
+        &mut host,
+    ));
+
+    // Missing sk-* key handle path must fail validation with localized Simplified Chinese error.
+    assert!(explorer.react_action(HostExplorerAction::SaveHostEditor, &mut host));
+    assert!(explorer.editor().open);
+    assert!(
+        explorer
+            .editor()
+            .validation_error
+            .as_deref()
+            .is_some_and(|e| e.contains("硬件安全密钥"))
+    );
+
+    // Providing sk-* path, application override, and PIN flag produces exact HostDraft.
+    assert!(explorer.react_action(
+        HostExplorerAction::SetEditorIdentityFile(Some("~/.ssh/id_ed25519_sk".to_owned())),
+        &mut host,
+    ));
+    explorer
+        .editor_mut()
+        .fido2_application_edit
+        .replace_text("ssh:prod");
+    assert!(explorer.react_action(HostExplorerAction::SyncEditorFromEdits, &mut host));
+    assert!(explorer.react_action(HostExplorerAction::ToggleEditorFido2RequirePin, &mut host));
+
+    let draft = explorer.editor().to_draft().expect("valid FIDO2 draft");
+    assert_eq!(draft.auth_mode, HostAuthMode::Fido2);
+    assert_eq!(draft.identity_file.as_deref(), Some("~/.ssh/id_ed25519_sk"));
+    assert_eq!(draft.fido2_application.as_deref(), Some("ssh:prod"));
+    assert!(draft.fido2_require_pin);
 }

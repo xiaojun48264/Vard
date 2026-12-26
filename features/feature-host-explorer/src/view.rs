@@ -52,7 +52,10 @@ pub const HOST_EDITOR_AUTH_INDICATOR_KEY: &str = "host-editor-auth-indicator";
 pub const HOST_EDITOR_AUTH_PASSWORD_BTN_KEY: &str = "host-editor-auth-password";
 pub const HOST_EDITOR_AUTH_PRIVATE_KEY_BTN_KEY: &str = "host-editor-auth-private-key";
 pub const HOST_EDITOR_AUTH_PROMPT_BTN_KEY: &str = "host-editor-auth-prompt";
+pub const HOST_EDITOR_AUTH_FIDO2_BTN_KEY: &str = "host-editor-auth-fido2";
 pub const HOST_EDITOR_AUTH_AGENT_BTN_KEY: &str = "host-editor-auth-agent";
+pub const HOST_EDITOR_FIDO2_APP_FIELD_KEY: &str = "host-editor-field-Fido2Application";
+pub const HOST_EDITOR_FIDO2_PIN_TOGGLE_KEY: &str = "host-editor-fido2-pin-toggle";
 pub const HOST_EDITOR_ENV_ROW_KEY: &str = "host-editor-env-row";
 pub const HOST_EDITOR_ENV_INDICATOR_KEY: &str = "host-editor-env-indicator";
 pub const HOST_EDITOR_GROUP_ROW_KEY: &str = "host-editor-group-row";
@@ -1253,7 +1256,8 @@ pub fn build_host_editor_overlay<S: 'static>(
         HostAuthMode::Password => 0usize,
         HostAuthMode::PrivateKey => 1usize,
         HostAuthMode::PasswordPrompt => 2usize,
-        HostAuthMode::Agent => 3usize,
+        HostAuthMode::Fido2 => 3usize,
+        HostAuthMode::Agent => 4usize,
     };
     let auth_indicator = el()
         .key(HOST_EDITOR_AUTH_INDICATOR_KEY)
@@ -1307,7 +1311,7 @@ pub fn build_host_editor_overlay<S: 'static>(
         .fill(tokens.chrome_bg)
         .border(1.0, tokens.border_hairline)
         .items_center()
-        .equal_columns(4)
+        .equal_columns(5)
         .child(auth_indicator)
         .child(auth_seg_btn(
             0,
@@ -1329,6 +1333,12 @@ pub fn build_host_editor_overlay<S: 'static>(
         ))
         .child(auth_seg_btn(
             3,
+            HostAuthMode::Fido2,
+            HOST_EDITOR_AUTH_FIDO2_BTN_KEY,
+            "硬件密钥",
+        ))
+        .child(auth_seg_btn(
+            4,
             HostAuthMode::Agent,
             HOST_EDITOR_AUTH_AGENT_BTN_KEY,
             "SSH Agent",
@@ -1851,6 +1861,195 @@ pub fn build_host_editor_overlay<S: 'static>(
                     .font(TextStyle::new(11.0, 400.0))
                     .color(tokens.fg_secondary),
             ),
+        HostAuthMode::Fido2 => {
+            let key_path = editor.identity_file.trim();
+            let has_key = !key_path.is_empty();
+            let default_dir = explorer.default_ssh_key_dir().map(Path::to_path_buf);
+
+            let open_key_picker = Rc::new({
+                let d_pick = Rc::clone(&dispatch);
+                move |tx: &mut Tx| {
+                    let options = FileDialogOptions {
+                        title: "选择 OpenSSH FIDO2/U2F 硬件密钥句柄文件 (sk-*)".to_owned(),
+                        directory: default_dir.clone(),
+                        ..Default::default()
+                    }
+                    .add_to_recent(false);
+                    let d_ans = Rc::clone(&d_pick);
+                    tx.open_file::<S>(options, move |s: &mut S, result, tx| {
+                        if let Ok(Some(path)) = result {
+                            d_ans(
+                                s,
+                                HostExplorerAction::SetEditorIdentityFile(Some(
+                                    path.to_string_lossy().into_owned(),
+                                )),
+                                tx,
+                            );
+                        }
+                    });
+                }
+            });
+
+            let open_from_display = Rc::clone(&open_key_picker);
+            let path_display = row()
+                .key(HOST_EDITOR_KEY_PATH_DISPLAY_KEY)
+                .role("button")
+                .label("选择硬件密钥句柄文件")
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .h(30.0)
+                .px(8.0)
+                .gap(6.0)
+                .radius(6.0)
+                .items_center()
+                .fill(tokens.surface_bg)
+                .border(1.0, tokens.border_hairline)
+                .hover_fill(tokens.hover_bg)
+                .on_press(move |_s: &mut S, tx: &mut Tx| {
+                    open_from_display(tx);
+                })
+                .child(icon(&icons::LOCK, 12.0).color(tokens.fg_muted))
+                .child(
+                    text(if has_key {
+                        key_path.to_owned()
+                    } else {
+                        "请选择 OpenSSH sk-* 密钥句柄文件（例如 ~/.ssh/id_ed25519_sk）".to_owned()
+                    })
+                    .font(TextStyle::new(11.0, 400.0).mono())
+                    .color(if has_key {
+                        tokens.terminal_fg
+                    } else {
+                        tokens.fg_muted
+                    })
+                    .truncate()
+                    .shrink(),
+                );
+
+            let open_from_btn = Rc::clone(&open_key_picker);
+            let mut picker_row = row()
+                .w_full()
+                .gap(6.0)
+                .items_center()
+                .child(path_display)
+                .child(
+                    el().key(HOST_EDITOR_KEY_PICKER_BTN_KEY)
+                        .role("button")
+                        .label("浏览密钥文件")
+                        .h(30.0)
+                        .px(10.0)
+                        .radius(6.0)
+                        .items_center()
+                        .justify_center()
+                        .fill(tokens.surface_bg)
+                        .border(1.0, tokens.border_strong)
+                        .hover_fill(tokens.hover_bg)
+                        .on_press(move |_s: &mut S, tx: &mut Tx| {
+                            open_from_btn(tx);
+                        })
+                        .child(
+                            text("选择文件...")
+                                .font(TextStyle::new(11.0, 500.0))
+                                .color(tokens.terminal_fg),
+                        ),
+                );
+            if has_key {
+                let d_clear = Rc::clone(&dispatch);
+                picker_row = picker_row.child(
+                    el().key(HOST_EDITOR_KEY_CLEAR_BTN_KEY)
+                        .role("button")
+                        .label("清除已选密钥文件")
+                        .size(30.0, 30.0)
+                        .radius(6.0)
+                        .items_center()
+                        .justify_center()
+                        .hover_fill(tokens.hover_bg)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            d_clear(s, HostExplorerAction::SetEditorIdentityFile(None), tx);
+                        })
+                        .child(icon(&icons::CLOSE, 11.0).color(tokens.fg_muted)),
+                );
+            }
+
+            let d_pin = Rc::clone(&dispatch);
+            let pin_row = row()
+                .w_full()
+                .px(10.0)
+                .py(7.0)
+                .gap(8.0)
+                .radius(6.0)
+                .items_center()
+                .fill(tokens.surface_bg)
+                .border(1.0, tokens.border_hairline)
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(
+                            text("要求硬件 PIN / 生物验证 (UV)")
+                                .font(TextStyle::new(11.5, 500.0))
+                                .color(tokens.terminal_fg),
+                        )
+                        .child(
+                            text("连接时要求安全密钥验证 PIN 码或生物特征。")
+                                .font(TextStyle::new(10.5, 400.0))
+                                .color(tokens.fg_muted)
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    app_kit::square_switch(editor.fido2_require_pin, tokens)
+                        .key(HOST_EDITOR_FIDO2_PIN_TOGGLE_KEY)
+                        .label("要求硬件 PIN 验证")
+                        .hide_label()
+                        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                            d_pin(s, HostExplorerAction::ToggleEditorFido2RequirePin, tx);
+                        })
+                        .build(&tokens.kit),
+                );
+
+            col()
+                .key("host-editor-auth-detail-fido2")
+                .w_full()
+                .gap(8.0)
+                .child(
+                    col()
+                        .key(HOST_EDITOR_IDENTITY_FIELD_KEY)
+                        .w_full()
+                        .gap(4.0)
+                        .child(
+                            text("硬件密钥句柄文件 (sk-*)")
+                                .font(TextStyle::new(11.0, 500.0))
+                                .color(tokens.fg_secondary),
+                        )
+                        .child(picker_row),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .child(el().w(0.0).grow(1.0).min_w(0.0).child(field_box_opts(
+                            "应用标识 (可选)",
+                            "Application",
+                            HostEditorField::Fido2Application,
+                            "默认使用密钥内 ssh:",
+                            false,
+                            false,
+                        )))
+                        .child(el().w(0.0).grow(1.0).min_w(0.0).child(field_box_opts(
+                            "句柄口令 (可选)",
+                            "Passphrase",
+                            HostEditorField::Passphrase,
+                            "无口令可留空",
+                            false,
+                            true,
+                        ))),
+                )
+                .child(pin_row)
+        }
         HostAuthMode::Agent => row()
             .key("host-editor-auth-detail-agent")
             .w_full()

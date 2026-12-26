@@ -405,6 +405,8 @@ fn lock_and_unlock_preserve_tabs_panes_tunnels_and_flush_dirty_vault_edits() {
             jump_chain: None,
             auth_mode: HostAuthMode::Agent,
             identity_file: None,
+            fido2_application: None,
+            fido2_require_pin: false,
             password: None,
             passphrase: None,
             totp_secret: None,

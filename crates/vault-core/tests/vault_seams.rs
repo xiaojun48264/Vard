@@ -22,6 +22,8 @@ fn sample_host() -> VaultHostEntry {
         jump_chain: Some(vec!["bastion-eu".to_owned(), "jump-internal".to_owned()]),
         auth_mode: None,
         identity_file: Some("~/.ssh/prod_ed25519".to_owned()),
+        fido2_application: None,
+        fido2_require_pin: false,
         password: Some(SecretString::new("super-secret-prod-password")),
         passphrase: Some(SecretString::new("key-passphrase-999")),
         totp_secret: Some(SecretString::new("JBSWY3DPEHPK3PXP")),

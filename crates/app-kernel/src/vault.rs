@@ -71,6 +71,8 @@ pub enum HostAuthMode {
     PasswordPrompt,
     /// Private key file (`-i <path>`) with optional encrypted passphrase in Vault.
     PrivateKey,
+    /// OpenSSH FIDO2 / U2F hardware security key (`sk-*` key handle file + native OS WebAuthn/CTAP2).
+    Fido2,
     /// System SSH Agent (`SSH_AUTH_SOCK` / Windows OpenSSH Agent / Pageant).
     #[default]
     Agent,
@@ -144,6 +146,8 @@ pub struct HostSummary {
     pub has_saved_password: bool,
     pub has_saved_totp: bool,
     pub identity_file: Option<String>,
+    pub fido2_application: Option<String>,
+    pub fido2_require_pin: bool,
     pub forward_agent: bool,
     pub export_to_ssh_config: bool,
     pub strict_danger_guard: bool,
@@ -173,6 +177,8 @@ pub struct HostDraft {
     pub jump_chain: Option<Vec<String>>,
     pub auth_mode: HostAuthMode,
     pub identity_file: Option<String>,
+    pub fido2_application: Option<String>,
+    pub fido2_require_pin: bool,
     pub password: Option<RedactedString>,
     pub passphrase: Option<RedactedString>,
     /// Optional Base32 TOTP secret to set/replace (`None` or blank preserves existing secret on
