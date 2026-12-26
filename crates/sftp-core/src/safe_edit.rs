@@ -625,8 +625,22 @@ impl SafeEditManager {
         ids
     }
 
+    /// Non-blockingly closes and cleans up all active edit sessions.
+    ///
+    /// The active-session map is drained synchronously in memory, while directory deletion and
+    /// event publication run on Tokio or a detached cleanup thread. This keeps UI-thread callers
+    /// free of filesystem I/O.
+    pub fn close_all_nonblocking(&self, rt: Option<&tokio::runtime::Handle>) -> Vec<SftpEditId> {
+        let removed = self.take_sessions_matching(|_| true);
+        let ids = removed.iter().map(|session| session.edit_id).collect();
+        for session in removed {
+            self.finish_close_nonblocking(rt, session);
+        }
+        ids
+    }
+
     /// Synchronously closes and cleans up all active edit sessions (intended for app shutdown /
-    /// `DesktopHost::drop`).
+    /// `DesktopHost::drop` when the caller is already off the UI thread).
     pub fn close_all_blocking(&self) {
         self.inner.cleanup_all_blocking();
     }

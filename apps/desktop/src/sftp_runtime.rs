@@ -157,7 +157,13 @@ impl DesktopSftpRuntime {
             .close_sessions_for_pane_nonblocking(self.tokio_handle.as_ref(), pane_id);
     }
 
-    /// Synchronously closes and cleans up all active safe-edit sessions during app shutdown.
+    /// Non-blockingly closes and cleans up all safe-edit sessions during app shutdown.
+    pub fn close_all_edit_sessions_nonblocking(&self) {
+        self.safe_edit
+            .close_all_nonblocking(self.tokio_handle.as_ref());
+    }
+
+    /// Synchronously closes and cleans up all active safe-edit sessions for an off-UI caller.
     pub fn close_all_edit_sessions_blocking(&self) {
         self.safe_edit.close_all_blocking();
     }

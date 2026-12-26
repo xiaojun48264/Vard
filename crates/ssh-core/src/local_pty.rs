@@ -138,7 +138,12 @@ impl LocalShellPty {
 impl Drop for LocalShellPty {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.take() {
-            inner.shutdown();
+            // A `LocalShellPty` may be dropped while the Rune UI object graph is being torn down.
+            // Keep the platform shutdown and thread joins off that thread, matching the normal
+            // `PaneRuntime::shutdown_nonblocking` lifecycle.
+            let _ = thread::Builder::new()
+                .name("vard-local-pty-reaper".to_owned())
+                .spawn(move || inner.shutdown());
         }
     }
 }
@@ -745,6 +750,7 @@ mod platform {
     #[cfg(not(target_os = "macos"))]
     const TIOCSCTTY: c_ulong = 0x540E;
 
+    const SIGHUP: c_int = 1;
     const SIGKILL: c_int = 9;
     const SIGTERM: c_int = 15;
     const WNOHANG: c_int = 1;
@@ -790,9 +796,30 @@ mod platform {
             if let Some(tx) = self.tx_wake_writer.take() {
                 let _ = tx.try_send(PtyOutbound::Signal(PtySignal::Kill));
             }
+            // Interactive Unix shells ignore SIGTERM; signal SIGHUP + SIGTERM to both the child
+            // process group and PID, close master_fd, then escalate to SIGKILL if still alive so
+            // `reader_thread` is guaranteed to observe EOF and exit promptly.
             unsafe {
+                let _ = kill(-self.child_pid, SIGHUP);
+                let _ = kill(self.child_pid, SIGHUP);
+                let _ = kill(-self.child_pid, SIGTERM);
                 let _ = kill(self.child_pid, SIGTERM);
                 let _ = close(self.master_fd);
+            }
+            let mut exited = false;
+            for _ in 0..10 {
+                let mut status: c_int = 0;
+                if unsafe { waitpid(self.child_pid, &mut status, WNOHANG) } != 0 {
+                    exited = true;
+                    break;
+                }
+                thread::sleep(std::time::Duration::from_millis(5));
+            }
+            if !exited {
+                unsafe {
+                    let _ = kill(-self.child_pid, SIGKILL);
+                    let _ = kill(self.child_pid, SIGKILL);
+                }
             }
             if let Some(writer) = self.writer_thread.take() {
                 let _ = writer.join();
@@ -800,10 +827,9 @@ mod platform {
             if let Some(reader) = self.reader_thread.take() {
                 let _ = reader.join();
             }
-            unsafe {
-                let mut status: c_int = 0;
-                if waitpid(self.child_pid, &mut status, WNOHANG) == 0 {
-                    let _ = kill(self.child_pid, SIGKILL);
+            if !exited {
+                unsafe {
+                    let mut status: c_int = 0;
                     let _ = waitpid(self.child_pid, &mut status, 0);
                 }
             }

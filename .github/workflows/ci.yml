@@ -1,0 +1,135 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  # Override local developer `.cargo/config.toml` NVMe target path in CI runners.
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+
+jobs:
+  verify:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows (x86_64-pc-windows-msvc)
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+          - name: macOS (aarch64-apple-darwin)
+            os: macos-latest
+            target: aarch64-apple-darwin
+          - name: Linux (x86_64-unknown-linux-gnu)
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Configure Windows CI linker
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          # Avoid assuming `rust-lld` is on PATH on fresh GitHub-hosted Windows runners.
+          echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=link.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install Linux desktop & GPU development libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libvulkan-dev \
+            libdbus-1-dev \
+            libgtk-3-dev \
+            libfontconfig1-dev \
+            mesa-vulkan-drivers
+
+      - name: Cache libghostty-vt 1.1.0 (Linux)
+        if: runner.os == 'Linux'
+        id: cache-ghostty-vt
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/vard/ghostty-vt/1.1.0/linux-x86_64
+          key: libghostty-vt-1.1.0-linux-x86_64-v1
+
+      - name: Build libghostty-vt 1.1.0 from source (Linux)
+        if: runner.os == 'Linux' && steps.cache-ghostty-vt.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          ZIG_VERSION="0.14.0"
+          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz" -o /tmp/zig.tar.xz
+          tar -xf /tmp/zig.tar.xz -C /tmp
+          export PATH="/tmp/zig-linux-x86_64-${ZIG_VERSION}:$PATH"
+          git clone --depth 1 --branch v1.1.0 https://github.com/ghostty-org/ghostty.git /tmp/ghostty-src
+          cd /tmp/ghostty-src
+          zig build lib-vt -Doptimize=ReleaseFast -Dpic=true
+          OUT_DIR="$HOME/.cache/vard/ghostty-vt/1.1.0/linux-x86_64"
+          mkdir -p "$OUT_DIR/lib"
+          cp -a zig-out/lib/libghostty-vt* "$OUT_DIR/lib/"
+          rm -rf /tmp/ghostty-src /tmp/zig.tar.xz "/tmp/zig-linux-x86_64-${ZIG_VERSION}"
+
+      - name: Export Linux libghostty-vt paths
+        if: runner.os == 'Linux'
+        run: |
+          LIB_ROOT="$HOME/.cache/vard/ghostty-vt/1.1.0/linux-x86_64"
+          echo "GHOSTTY_VT_LIB_DIR=$LIB_ROOT" >> "$GITHUB_ENV"
+          echo "GHOSTTY_VT_PREFER_SHARED=1" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$LIB_ROOT/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Workspace check (all targets)
+        run: cargo check --workspace --all-targets
+
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run workspace test suite (including architecture boundaries)
+        run: cargo test --workspace
+
+      - name: Build release-quick desktop + thin launcher
+        run: cargo build --profile release-quick -p vard-desktop -p vard-desktop-thin
+
+      - name: Verify vard-desktop-thin dynamic loading (--list-scenes)
+        shell: bash
+        run: |
+          set -euo pipefail
+          PROFILE_DIR="${CARGO_TARGET_DIR}/release-quick"
+          if [[ "${RUNNER_OS}" == "Windows" ]]; then
+            "${PROFILE_DIR}/vard-desktop-thin.exe" --list-scenes
+          else
+            export LD_LIBRARY_PATH="${PROFILE_DIR}:${LD_LIBRARY_PATH:-}"
+            export DYLD_LIBRARY_PATH="${PROFILE_DIR}:${DYLD_LIBRARY_PATH:-}"
+            "${PROFILE_DIR}/vard-desktop-thin" --list-scenes
+          fi

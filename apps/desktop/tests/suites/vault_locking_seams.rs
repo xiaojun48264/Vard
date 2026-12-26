@@ -780,7 +780,9 @@ fn ctrl_shift_l_and_cmd_shift_l_lock_vault_while_pane_focused_bare_ctrl_l_stays_
     click_key(&mut rt, SETTINGS_TRIGGER_BUTTON_KEY, &mut t);
     click_key(&mut rt, "settings-nav-binds", &mut t);
     assert!(
-        tree_contains_text(&rt, "锁定 Vault") && tree_contains_text(&rt, "Ctrl / ⌘ + Shift + L"),
+        tree_contains_text(&rt, "锁定 Vault")
+            && (tree_contains_text(&rt, "Ctrl + Shift + L")
+                || tree_contains_text(&rt, "Ctrl / ⌘ + Shift + L")),
         "Settings -> Keybinds must document the Ctrl / ⌘ + Shift + L Vault lock shortcut"
     );
     // Close Settings with Escape.

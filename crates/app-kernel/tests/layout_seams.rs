@@ -261,3 +261,90 @@ fn workspace_host_is_object_safe_and_binds_preserve_lossless_ctrl_keys() {
         );
     }
 }
+
+#[test]
+fn detached_window_focus_split_and_close_preserve_main_window_isolation() {
+    let mut layout = WorkspaceLayout::single_pane(TabId(1), PaneId(1), "dev-main");
+    let main_split = layout
+        .split_pane(PaneId(1), SplitAxis::Horizontal)
+        .expect("split main tab");
+    let main_pane2 = main_split.new_pane_id;
+    let _ = layout.focus_pane(PaneId(1));
+
+    let t2 = layout.create_tab(Some("prod-detached".to_owned()));
+    let prod_pane = t2.pane_id;
+    let torn = layout
+        .tear_off_tab(t2.tab_id, Some([420.0, 240.0]))
+        .expect("tear off prod tab");
+
+    assert_eq!(layout.active_tab_id, TabId(1));
+    assert_eq!(layout.main_focused_pane_id(), Some(PaneId(1)));
+    assert_eq!(
+        layout.detached_window_for_pane(prod_pane),
+        Some(torn.window_id)
+    );
+    assert_eq!(layout.tab_for_pane(prod_pane), Some(t2.tab_id));
+
+    // Focusing a Pane inside the detached window routes global focus there WITHOUT changing main_focused_pane_id!
+    let diff = layout.focus_pane(prod_pane).expect("focus detached pane");
+    assert!(diff.hidden.is_empty());
+    assert!(diff.shown.is_empty());
+    assert_eq!(layout.focused_pane_id, Some(prod_pane));
+    assert_eq!(layout.main_focused_pane_id(), Some(PaneId(1)));
+    assert_eq!(layout.active_tab_id, TabId(1));
+
+    // Cycling focus in a single-pane detached window must NOT jump focus back into the multi-pane main window.
+    assert_eq!(layout.focus_next_pane_in_active_tab(false), None);
+    assert_eq!(layout.focused_pane_id, Some(prod_pane));
+    assert_eq!(layout.main_focused_pane_id(), Some(PaneId(1)));
+
+    // Splitting inside the detached window creates a sibling Pane inside the same detached window.
+    let split = layout
+        .split_pane(prod_pane, SplitAxis::Horizontal)
+        .expect("split detached pane");
+    let prod_sibling = split.new_pane_id;
+    assert_eq!(
+        layout.detached_window_for_pane(prod_sibling),
+        Some(torn.window_id)
+    );
+    assert_eq!(
+        layout
+            .detached_window(torn.window_id)
+            .and_then(|w| w.focused_pane_id()),
+        Some(prod_sibling)
+    );
+    assert_eq!(layout.main_focused_pane_id(), Some(PaneId(1)));
+
+    // FocusNext/FocusPreviousPane inside the split detached window cycles strictly between detached panes.
+    assert_eq!(
+        layout.focus_next_pane_in_active_tab(false),
+        Some(prod_pane),
+        "forward cycle in detached window must stay in detached window"
+    );
+    assert_eq!(
+        layout
+            .detached_window(torn.window_id)
+            .and_then(|w| w.focused_pane_id()),
+        Some(prod_pane)
+    );
+    assert_eq!(layout.main_focused_pane_id(), Some(PaneId(1)));
+    assert_eq!(
+        layout.focus_next_pane_in_active_tab(true),
+        Some(prod_sibling),
+        "reverse cycle in detached window must stay in detached window"
+    );
+    assert_eq!(layout.main_focused_pane_id(), Some(PaneId(1)));
+
+    // Closing both panes in the detached window removes the detached window cleanly and returns focus to main.
+    let close1 = layout.close_pane(prod_sibling).expect("close sibling");
+    assert_eq!(close1.closed_tab_id, None);
+    assert_eq!(layout.detached_windows.len(), 1);
+
+    let close2 = layout
+        .close_pane(prod_pane)
+        .expect("close last detached pane");
+    assert_eq!(close2.closed_tab_id, Some(t2.tab_id));
+    assert!(layout.detached_windows.is_empty());
+    assert_eq!(layout.focused_pane_id, Some(PaneId(1)));
+    assert_eq!(layout.visible_pane_ids(), vec![PaneId(1), main_pane2]);
+}

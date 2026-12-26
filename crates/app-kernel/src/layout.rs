@@ -297,6 +297,19 @@ pub struct DetachedWindowLayout {
     pub drop_position: Option<[f32; 2]>,
 }
 
+impl DetachedWindowLayout {
+    pub fn active_tab(&self) -> Option<&TabLayout> {
+        self.tabs
+            .iter()
+            .find(|t| t.id == self.active_tab_id)
+            .or_else(|| self.tabs.first())
+    }
+
+    pub fn focused_pane_id(&self) -> Option<PaneId> {
+        self.active_tab().map(|t| t.focused_pane_id)
+    }
+}
+
 /// Visibility delta produced by workspace mutations (switching, closing, or tearing off a **Tab**).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkspaceVisibilityDiff {
@@ -425,7 +438,31 @@ impl WorkspaceLayout {
     }
 
     pub fn tab(&self, tab_id: TabId) -> Option<&TabLayout> {
-        self.tabs.iter().find(|t| t.id == tab_id)
+        self.tabs.iter().find(|t| t.id == tab_id).or_else(|| {
+            self.detached_windows
+                .iter()
+                .flat_map(|w| w.tabs.iter())
+                .find(|t| t.id == tab_id)
+        })
+    }
+
+    /// Returns a detached window layout by its identifier.
+    pub fn detached_window(&self, id: DetachedWindowId) -> Option<&DetachedWindowLayout> {
+        self.detached_windows.iter().find(|w| w.id == id)
+    }
+
+    /// Returns the detached window ID owning `pane_id`, if the pane lives in a secondary window.
+    pub fn detached_window_for_pane(&self, pane_id: PaneId) -> Option<DetachedWindowId> {
+        self.detached_windows
+            .iter()
+            .find(|w| w.tabs.iter().any(|t| t.root.contains_pane(pane_id)))
+            .map(|w| w.id)
+    }
+
+    /// Returns the focused **Pane** ID of the main window's active **Tab**, independent of
+    /// whether the global focus currently targets a detached secondary window.
+    pub fn main_focused_pane_id(&self) -> Option<PaneId> {
+        self.active_tab().map(|t| t.focused_pane_id)
     }
 
     pub fn tab_summaries(&self) -> Vec<TabSummary> {
@@ -462,12 +499,19 @@ impl WorkspaceLayout {
         out
     }
 
-    /// Returns the **Tab** ID owning `pane_id` in the main workspace, if present.
+    /// Returns the **Tab** ID owning `pane_id` across the main workspace and detached windows.
     pub fn tab_for_pane(&self, pane_id: PaneId) -> Option<TabId> {
         self.tabs
             .iter()
             .find(|t| t.root.contains_pane(pane_id))
             .map(|t| t.id)
+            .or_else(|| {
+                self.detached_windows
+                    .iter()
+                    .flat_map(|w| w.tabs.iter())
+                    .find(|t| t.root.contains_pane(pane_id))
+                    .map(|t| t.id)
+            })
     }
 
     fn alloc_tab_id(&mut self) -> TabId {
@@ -587,13 +631,45 @@ impl WorkspaceLayout {
         target_pane_id: PaneId,
         axis: SplitAxis,
     ) -> Option<SplitPaneOutcome> {
-        let tab_idx = self
+        if let Some(tab_idx) = self
             .tabs
             .iter()
-            .position(|t| t.root.contains_pane(target_pane_id))?;
+            .position(|t| t.root.contains_pane(target_pane_id))
+        {
+            let split_id = self.alloc_split_id();
+            let new_pane_id = self.alloc_pane_id();
+            let tab = &mut self.tabs[tab_idx];
+            if !tab
+                .root
+                .split_leaf(target_pane_id, split_id, axis, new_pane_id)
+            {
+                return None;
+            }
+            tab.focused_pane_id = new_pane_id;
+            let tab_id = tab.id;
+            if self.active_tab_id == tab_id {
+                self.focused_pane_id = Some(new_pane_id);
+            }
+            return Some(SplitPaneOutcome {
+                tab_id,
+                split_id,
+                new_pane_id,
+            });
+        }
+
+        let (win_idx, tab_idx) = self
+            .detached_windows
+            .iter()
+            .enumerate()
+            .find_map(|(wi, w)| {
+                w.tabs
+                    .iter()
+                    .position(|t| t.root.contains_pane(target_pane_id))
+                    .map(|ti| (wi, ti))
+            })?;
         let split_id = self.alloc_split_id();
         let new_pane_id = self.alloc_pane_id();
-        let tab = &mut self.tabs[tab_idx];
+        let tab = &mut self.detached_windows[win_idx].tabs[tab_idx];
         if !tab
             .root
             .split_leaf(target_pane_id, split_id, axis, new_pane_id)
@@ -602,9 +678,8 @@ impl WorkspaceLayout {
         }
         tab.focused_pane_id = new_pane_id;
         let tab_id = tab.id;
-        if self.active_tab_id == tab_id {
-            self.focused_pane_id = Some(new_pane_id);
-        }
+        self.detached_windows[win_idx].active_tab_id = tab_id;
+        self.focused_pane_id = Some(new_pane_id);
         Some(SplitPaneOutcome {
             tab_id,
             split_id,
@@ -614,62 +689,142 @@ impl WorkspaceLayout {
 
     /// Closes `pane_id`, collapsing its parent split into its sibling and falling back focus.
     /// If `pane_id` is the sole **Pane** in its **Tab** and other **Tabs** exist, closes the **Tab**.
-    /// Refuses closing the last remaining **Pane** in the last remaining **Tab**.
+    /// Refuses closing the last remaining **Pane** in the last remaining **Tab** of the main
+    /// workspace; closing the last **Pane** of a detached window closes that detached window cleanly.
     pub fn close_pane(&mut self, pane_id: PaneId) -> Option<ClosePaneOutcome> {
-        let tab_idx = self
-            .tabs
-            .iter()
-            .position(|t| t.root.contains_pane(pane_id))?;
-        let tab_id = self.tabs[tab_idx].id;
+        if let Some(tab_idx) = self.tabs.iter().position(|t| t.root.contains_pane(pane_id)) {
+            let tab_id = self.tabs[tab_idx].id;
 
-        match remove_pane_from_node(&mut self.tabs[tab_idx].root, pane_id) {
+            return match remove_pane_from_node(&mut self.tabs[tab_idx].root, pane_id) {
+                RemovePaneStep::NotFound => None,
+                RemovePaneStep::RemovedRootLeaf => {
+                    let closed = self.close_tab(tab_id)?;
+                    Some(ClosePaneOutcome {
+                        closed_pane_id: pane_id,
+                        closed_tab_id: Some(tab_id),
+                        new_focused_pane_id: Some(closed.new_focused_pane_id),
+                        visibility: closed.visibility,
+                    })
+                }
+                RemovePaneStep::Collapsed {
+                    replacement,
+                    fallback_focus,
+                } => {
+                    let tab = &mut self.tabs[tab_idx];
+                    tab.root = replacement;
+                    if tab.focused_pane_id == pane_id
+                        || !tab.root.contains_pane(tab.focused_pane_id)
+                    {
+                        tab.focused_pane_id = fallback_focus;
+                    }
+                    let next_focus = if self.active_tab_id == tab_id {
+                        self.focused_pane_id = Some(tab.focused_pane_id);
+                        Some(tab.focused_pane_id)
+                    } else {
+                        self.focused_pane_id
+                    };
+                    Some(ClosePaneOutcome {
+                        closed_pane_id: pane_id,
+                        closed_tab_id: None,
+                        new_focused_pane_id: next_focus,
+                        visibility: WorkspaceVisibilityDiff::default(),
+                    })
+                }
+                RemovePaneStep::Updated { fallback_focus } => {
+                    let tab = &mut self.tabs[tab_idx];
+                    if tab.focused_pane_id == pane_id
+                        || !tab.root.contains_pane(tab.focused_pane_id)
+                    {
+                        tab.focused_pane_id = fallback_focus;
+                    }
+                    let next_focus = if self.active_tab_id == tab_id {
+                        self.focused_pane_id = Some(tab.focused_pane_id);
+                        Some(tab.focused_pane_id)
+                    } else {
+                        self.focused_pane_id
+                    };
+                    Some(ClosePaneOutcome {
+                        closed_pane_id: pane_id,
+                        closed_tab_id: None,
+                        new_focused_pane_id: next_focus,
+                        visibility: WorkspaceVisibilityDiff::default(),
+                    })
+                }
+            };
+        }
+
+        let (win_idx, tab_idx) = self
+            .detached_windows
+            .iter()
+            .enumerate()
+            .find_map(|(wi, w)| {
+                w.tabs
+                    .iter()
+                    .position(|t| t.root.contains_pane(pane_id))
+                    .map(|ti| (wi, ti))
+            })?;
+        let tab_id = self.detached_windows[win_idx].tabs[tab_idx].id;
+
+        match remove_pane_from_node(
+            &mut self.detached_windows[win_idx].tabs[tab_idx].root,
+            pane_id,
+        ) {
             RemovePaneStep::NotFound => None,
             RemovePaneStep::RemovedRootLeaf => {
-                let closed = self.close_tab(tab_id)?;
+                self.detached_windows[win_idx].tabs.remove(tab_idx);
+                let next_focus = if self.detached_windows[win_idx].tabs.is_empty() {
+                    self.detached_windows.remove(win_idx);
+                    self.main_focused_pane_id()
+                } else {
+                    let next_tab_idx = tab_idx.min(self.detached_windows[win_idx].tabs.len() - 1);
+                    let (next_tab_id, next_tab_focus) = {
+                        let next_tab = &self.detached_windows[win_idx].tabs[next_tab_idx];
+                        (next_tab.id, next_tab.focused_pane_id)
+                    };
+                    self.detached_windows[win_idx].active_tab_id = next_tab_id;
+                    Some(next_tab_focus)
+                };
+                if self.focused_pane_id == Some(pane_id) {
+                    self.focused_pane_id = next_focus;
+                }
                 Some(ClosePaneOutcome {
                     closed_pane_id: pane_id,
                     closed_tab_id: Some(tab_id),
-                    new_focused_pane_id: Some(closed.new_focused_pane_id),
-                    visibility: closed.visibility,
+                    new_focused_pane_id: self.focused_pane_id,
+                    visibility: WorkspaceVisibilityDiff::default(),
                 })
             }
             RemovePaneStep::Collapsed {
                 replacement,
                 fallback_focus,
             } => {
-                let tab = &mut self.tabs[tab_idx];
+                let tab = &mut self.detached_windows[win_idx].tabs[tab_idx];
                 tab.root = replacement;
                 if tab.focused_pane_id == pane_id || !tab.root.contains_pane(tab.focused_pane_id) {
                     tab.focused_pane_id = fallback_focus;
                 }
-                let next_focus = if self.active_tab_id == tab_id {
+                if self.focused_pane_id == Some(pane_id) {
                     self.focused_pane_id = Some(tab.focused_pane_id);
-                    Some(tab.focused_pane_id)
-                } else {
-                    self.focused_pane_id
-                };
+                }
                 Some(ClosePaneOutcome {
                     closed_pane_id: pane_id,
                     closed_tab_id: None,
-                    new_focused_pane_id: next_focus,
+                    new_focused_pane_id: self.focused_pane_id,
                     visibility: WorkspaceVisibilityDiff::default(),
                 })
             }
             RemovePaneStep::Updated { fallback_focus } => {
-                let tab = &mut self.tabs[tab_idx];
+                let tab = &mut self.detached_windows[win_idx].tabs[tab_idx];
                 if tab.focused_pane_id == pane_id || !tab.root.contains_pane(tab.focused_pane_id) {
                     tab.focused_pane_id = fallback_focus;
                 }
-                let next_focus = if self.active_tab_id == tab_id {
+                if self.focused_pane_id == Some(pane_id) {
                     self.focused_pane_id = Some(tab.focused_pane_id);
-                    Some(tab.focused_pane_id)
-                } else {
-                    self.focused_pane_id
-                };
+                }
                 Some(ClosePaneOutcome {
                     closed_pane_id: pane_id,
                     closed_tab_id: None,
-                    new_focused_pane_id: next_focus,
+                    new_focused_pane_id: self.focused_pane_id,
                     visibility: WorkspaceVisibilityDiff::default(),
                 })
             }
@@ -685,32 +840,82 @@ impl WorkspaceLayout {
                 return Some(affected);
             }
         }
+        for win in &mut self.detached_windows {
+            for tab in &mut win.tabs {
+                if let Some(affected) = tab.root.set_ratio(split_id, clamped) {
+                    return Some(affected);
+                }
+            }
+        }
         None
     }
 
     /// Focuses `pane_id`, switching to its owning **Tab** if needed and returning any visibility diff.
+    /// Focusing a **Pane** in a detached secondary window updates that window's focus and the
+    /// global keyboard focus without mutating the main window's active **Tab** or focus.
     pub fn focus_pane(&mut self, pane_id: PaneId) -> Option<WorkspaceVisibilityDiff> {
-        let tab_idx = self
-            .tabs
-            .iter()
-            .position(|t| t.root.contains_pane(pane_id))?;
-        let target_tab_id = self.tabs[tab_idx].id;
-        self.tabs[tab_idx].focused_pane_id = pane_id;
+        if let Some(tab_idx) = self.tabs.iter().position(|t| t.root.contains_pane(pane_id)) {
+            let target_tab_id = self.tabs[tab_idx].id;
+            self.tabs[tab_idx].focused_pane_id = pane_id;
 
-        if self.active_tab_id != target_tab_id {
-            let hidden = self.visible_pane_ids();
-            let shown = self.tabs[tab_idx].pane_ids();
-            self.active_tab_id = target_tab_id;
-            self.focused_pane_id = Some(pane_id);
-            Some(WorkspaceVisibilityDiff { hidden, shown })
-        } else {
-            self.focused_pane_id = Some(pane_id);
-            Some(WorkspaceVisibilityDiff::default())
+            if self.active_tab_id != target_tab_id {
+                let hidden = self.visible_pane_ids();
+                let shown = self.tabs[tab_idx].pane_ids();
+                self.active_tab_id = target_tab_id;
+                self.focused_pane_id = Some(pane_id);
+                return Some(WorkspaceVisibilityDiff { hidden, shown });
+            } else {
+                self.focused_pane_id = Some(pane_id);
+                return Some(WorkspaceVisibilityDiff::default());
+            }
         }
+
+        let (win_idx, tab_idx) = self
+            .detached_windows
+            .iter()
+            .enumerate()
+            .find_map(|(wi, w)| {
+                w.tabs
+                    .iter()
+                    .position(|t| t.root.contains_pane(pane_id))
+                    .map(|ti| (wi, ti))
+            })?;
+        let win = &mut self.detached_windows[win_idx];
+        win.active_tab_id = win.tabs[tab_idx].id;
+        win.tabs[tab_idx].focused_pane_id = pane_id;
+        self.focused_pane_id = Some(pane_id);
+        Some(WorkspaceVisibilityDiff::default())
     }
 
-    /// Cycles focus across **Panes** in the active **Tab** in deterministic DFS order.
+    /// Cycles focus across **Panes** in the currently focused window's active **Tab** (including
+    /// detached secondary windows) in deterministic DFS order.
     pub fn focus_next_pane_in_active_tab(&mut self, reverse: bool) -> Option<PaneId> {
+        if let Some(focused_id) = self.focused_pane_id {
+            for win in &mut self.detached_windows {
+                if let Some(tab) = win
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.root.contains_pane(focused_id))
+                {
+                    let panes = tab.pane_ids();
+                    if panes.len() <= 1 {
+                        return None;
+                    }
+                    let current_idx = panes.iter().position(|&id| id == focused_id).unwrap_or(0);
+                    let next_idx = if reverse {
+                        (current_idx + panes.len() - 1) % panes.len()
+                    } else {
+                        (current_idx + 1) % panes.len()
+                    };
+                    let next_pane = panes[next_idx];
+                    tab.focused_pane_id = next_pane;
+                    win.active_tab_id = tab.id;
+                    self.focused_pane_id = Some(next_pane);
+                    return Some(next_pane);
+                }
+            }
+        }
+
         let tab = self.tabs.iter_mut().find(|t| t.id == self.active_tab_id)?;
         let panes = tab.pane_ids();
         if panes.len() <= 1 {
@@ -835,7 +1040,7 @@ impl WorkspaceLayout {
         })
     }
 
-    /// Updates a **Tab**'s display title.
+    /// Updates a **Tab**'s display title across the main workspace and detached windows.
     pub fn rename_tab(&mut self, tab_id: TabId, title: String) -> bool {
         if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) {
             if tab.title == title {
@@ -843,6 +1048,15 @@ impl WorkspaceLayout {
             }
             tab.title = title;
             return true;
+        }
+        for win in &mut self.detached_windows {
+            if let Some(tab) = win.tabs.iter_mut().find(|t| t.id == tab_id) {
+                if tab.title == title {
+                    return false;
+                }
+                tab.title = title;
+                return true;
+            }
         }
         false
     }

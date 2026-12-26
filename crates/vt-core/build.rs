@@ -30,6 +30,7 @@ const MACOS_XCFRAMEWORK_SHA256: &str =
 fn main() {
     println!("cargo:rerun-if-env-changed=GHOSTTY_VT_LIB_DIR");
     println!("cargo:rerun-if-env-changed=GHOSTTY_VT_DIR");
+    println!("cargo:rerun-if-env-changed=GHOSTTY_VT_PREFER_SHARED");
     println!("cargo:rerun-if-env-changed=VARD_GHOSTTY_VT_CACHE_DIR");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").expect("CARGO_CFG_TARGET_OS not set");
@@ -112,10 +113,49 @@ fn link_from_dir(dir: &Path, target_os: &str) {
             dir.to_path_buf()
         };
         println!("cargo:rustc-link-search=native={}", lib_dir.display());
-        if lib_dir.join("libghostty-vt.a").is_file() {
+        let prefer_shared = env::var("GHOSTTY_VT_PREFER_SHARED")
+            .ok()
+            .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "TRUE"));
+        if !prefer_shared && lib_dir.join("libghostty-vt.a").is_file() {
             println!("cargo:rustc-link-lib=static=ghostty-vt");
         } else {
             println!("cargo:rustc-link-lib=dylib=ghostty-vt");
+            stage_unix_runtime_libs(&lib_dir, target_os);
+        }
+    }
+}
+
+fn stage_unix_runtime_libs(lib_dir: &Path, target_os: &str) {
+    let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
+    let Some(profile_dir) = out_dir
+        .ancestors()
+        .find(|p| p.file_name().is_some_and(|n| n == "build"))
+        .and_then(Path::parent)
+    else {
+        return;
+    };
+
+    let targets = [profile_dir.to_path_buf(), profile_dir.join("deps")];
+    if let Ok(entries) = fs::read_dir(lib_dir) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let is_shared = (target_os == "macos"
+                && name.starts_with("libghostty-vt")
+                && name.ends_with(".dylib"))
+                || (target_os != "macos" && name.starts_with("libghostty-vt.so"));
+            if is_shared {
+                for target_dir in &targets {
+                    if target_dir.is_dir() || fs::create_dir_all(target_dir).is_ok() {
+                        copy_if_changed(&path, &target_dir.join(name));
+                    }
+                }
+            }
         }
     }
 }

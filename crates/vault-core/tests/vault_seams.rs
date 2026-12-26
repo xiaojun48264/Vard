@@ -1227,3 +1227,48 @@ fn command_alert_threshold_defaults_and_round_trips_encrypted_vault() {
         30
     );
 }
+
+#[test]
+fn vault_persists_keybind_overrides_across_encrypted_reopen() {
+    use app_kernel::{BindAction, KeyChord, KeySpec};
+
+    let dir = TempDir::new().expect("tempdir");
+    let vault_path = dir.path().join("vault.vard");
+    let store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+
+    let mut session =
+        VaultSession::init_default(&vault_path, Arc::clone(&store), 0.0).expect("init vault");
+    assert!(
+        session
+            .data()
+            .expect("unlocked")
+            .settings
+            .keybind_overrides
+            .is_empty()
+    );
+    let custom = KeyChord {
+        key: KeySpec::Char('p'),
+        mods: BindAction::CopySelection.default_primary_chord().mods,
+    };
+    session
+        .data_mut()
+        .expect("unlocked")
+        .settings
+        .keybind_overrides
+        .insert(BindAction::QuickConnect, custom);
+    session.save().expect("save vault with keybind overrides");
+    drop(session);
+
+    let reopened =
+        VaultSession::open(&vault_path, store, 10.0).expect("reopen vault with keybind overrides");
+    assert_eq!(
+        reopened
+            .data()
+            .expect("unlocked")
+            .settings
+            .keybind_overrides
+            .get(&BindAction::QuickConnect)
+            .copied(),
+        Some(custom)
+    );
+}

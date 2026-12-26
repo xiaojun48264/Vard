@@ -5,8 +5,9 @@ mod binds;
 pub mod layout;
 
 pub use binds::{
-    Bind, BindAction, BindLayer, DEFAULT_BINDS, KeyChord, KeyRouteOutcome, KeySpec, resolve_bind,
-    route_key_layered,
+    Bind, BindAction, BindLayer, DEFAULT_BINDS, KeyChord, KeyRouteOutcome, KeySpec,
+    KeybindOverrides, effective_binds, resolve_bind, resolve_bind_with, route_key_layered,
+    validate_keybind_override,
 };
 pub use layout::{
     ClosePaneOutcome, CloseTabOutcome, CreateTabOutcome, DetachedWindowId, DetachedWindowLayout,
@@ -559,6 +560,17 @@ pub enum AppCommand {
         host_id: HostId,
         policy: Option<bool>,
     },
+    /// Validates and persists a custom PTY-safe keybind override in `VaultSettings`.
+    SetKeybindOverride {
+        action: BindAction,
+        chord: KeyChord,
+    },
+    /// Resets a single [`BindAction`] back to its default shortcut(s).
+    ResetKeybindOverride {
+        action: BindAction,
+    },
+    /// Resets all customized shortcuts back to `DEFAULT_BINDS`.
+    ResetAllKeybindOverrides,
 }
 
 /// Observable events produced during a tick cycle for telemetry, UI feedback, and deterministic tests.
@@ -856,6 +868,11 @@ pub enum AppEvent {
     },
     SessionRecordingFailed {
         pane_id: Option<PaneId>,
+        reason: String,
+    },
+    KeybindsUpdated,
+    KeybindValidationFailed {
+        action: BindAction,
         reason: String,
     },
 }

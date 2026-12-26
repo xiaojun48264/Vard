@@ -852,6 +852,13 @@ impl VaultRuntime {
             .and_then(|h| h.auto_record_session)
     }
 
+    /// Returns persisted user keybind overrides overlaid onto `DEFAULT_BINDS`.
+    pub fn keybind_overrides(&self) -> app_kernel::KeybindOverrides {
+        self.current_data()
+            .map(|d| d.settings.keybind_overrides.clone())
+            .unwrap_or_default()
+    }
+
     fn merged_hosts(&self) -> Vec<MergedHost> {
         let vault_hosts: &[VaultHostEntry] = self
             .current_data()
@@ -2136,6 +2143,66 @@ impl VaultRuntime {
                         {
                             entry.auto_record_session = policy;
                             self.mark_vault_dirty();
+                        }
+                        self.last_error = None;
+                    }
+                    Err(reason) => {
+                        self.last_error = Some(reason);
+                    }
+                }
+                true
+            }
+            AppCommand::SetKeybindOverride { action, chord } => {
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        match app_kernel::validate_keybind_override(
+                            action,
+                            chord,
+                            &data.settings.keybind_overrides,
+                        ) {
+                            Ok(validated) => {
+                                if data.settings.keybind_overrides.get(&action) != Some(&validated)
+                                {
+                                    data.settings.keybind_overrides.insert(action, validated);
+                                    self.mark_vault_dirty();
+                                }
+                                self.last_error = None;
+                                out_events.push(AppEvent::KeybindsUpdated);
+                            }
+                            Err(reason) => {
+                                out_events
+                                    .push(AppEvent::KeybindValidationFailed { action, reason });
+                            }
+                        }
+                    }
+                    Err(reason) => {
+                        self.last_error = Some(reason);
+                    }
+                }
+                true
+            }
+            AppCommand::ResetKeybindOverride { action } => {
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        if data.settings.keybind_overrides.remove(&action).is_some() {
+                            self.mark_vault_dirty();
+                            out_events.push(AppEvent::KeybindsUpdated);
+                        }
+                        self.last_error = None;
+                    }
+                    Err(reason) => {
+                        self.last_error = Some(reason);
+                    }
+                }
+                true
+            }
+            AppCommand::ResetAllKeybindOverrides => {
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        if !data.settings.keybind_overrides.is_empty() {
+                            data.settings.keybind_overrides.clear();
+                            self.mark_vault_dirty();
+                            out_events.push(AppEvent::KeybindsUpdated);
                         }
                         self.last_error = None;
                     }

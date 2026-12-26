@@ -337,6 +337,10 @@ pub trait VaultHost {
     fn host_auto_record_session(&self, _host_id: HostId) -> Option<bool> {
         None
     }
+    /// Persisted user keybind overrides overlaid onto `DEFAULT_BINDS`.
+    fn keybind_overrides(&self) -> crate::KeybindOverrides {
+        crate::KeybindOverrides::new()
+    }
     fn host_summaries(&self) -> Vec<HostSummary>;
     fn group_summaries(&self) -> Vec<HostGroupSummary> {
         Vec::new()
