@@ -13,6 +13,7 @@ use vt_core::{TerminalKey, TerminalModifiers};
 
 struct FakeHostExplorerHost {
     vault_hosts: Vec<HostSummary>,
+    saved_totp_secrets: HashMap<HostId, String>,
     ssh_readonly_hosts: Vec<HostSummary>,
     groups: Vec<HostGroupSummary>,
     next_host_id: u64,
@@ -30,6 +31,7 @@ impl FakeHostExplorerHost {
     fn new() -> Self {
         Self {
             vault_hosts: Vec::new(),
+            saved_totp_secrets: HashMap::new(),
             ssh_readonly_hosts: Vec::new(),
             groups: Vec::new(),
             next_host_id: 100,
@@ -113,6 +115,11 @@ impl VaultHost for FakeHostExplorerHost {
         self.default_ssh_key_dir.clone()
     }
 
+    fn totp_preview_for_host(&self, host_id: HostId) -> Option<(String, u64)> {
+        let secret = self.saved_totp_secrets.get(&host_id)?;
+        app_kernel::totp_preview_now(secret).ok()
+    }
+
     fn upsert_host(&mut self, draft: HostDraft) -> Result<HostId, String> {
         if draft.alias.trim().is_empty() {
             return Err("alias cannot be empty".to_owned());
@@ -132,6 +139,17 @@ impl VaultHost for FakeHostExplorerHost {
             existing.group_id = draft.group_id;
             existing.jump_chain = draft.jump_chain.unwrap_or_default();
             existing.identity_file = draft.identity_file;
+            if draft.clear_totp_secret {
+                self.saved_totp_secrets.remove(&existing_id);
+                existing.has_saved_totp = false;
+            } else if let Some(secret) = draft.totp_secret {
+                self.saved_totp_secrets
+                    .insert(existing_id, secret.expose().to_owned());
+                existing.has_saved_totp = true;
+            }
+            if let Some(fa) = draft.forward_agent {
+                existing.forward_agent = fa;
+            }
             existing.export_to_ssh_config = draft.export_to_ssh_config;
             existing.strict_danger_guard = draft.strict_danger_guard;
             existing.auto_expect = draft.auto_expect;
@@ -144,6 +162,15 @@ impl VaultHost for FakeHostExplorerHost {
         self.next_host_id += 1;
         let alias = draft.alias;
         let label = draft.label.unwrap_or_else(|| alias.clone());
+        let has_saved_totp = if draft.clear_totp_secret {
+            false
+        } else if let Some(secret) = draft.totp_secret {
+            self.saved_totp_secrets
+                .insert(id, secret.expose().to_owned());
+            true
+        } else {
+            false
+        };
         self.vault_hosts.push(HostSummary {
             host_id: id,
             alias,
@@ -156,7 +183,9 @@ impl VaultHost for FakeHostExplorerHost {
             jump_chain: draft.jump_chain.unwrap_or_default(),
             auth_mode: draft.auth_mode,
             has_saved_password: draft.password.as_ref().is_some_and(|p| !p.is_empty()),
+            has_saved_totp,
             identity_file: draft.identity_file,
+            forward_agent: draft.forward_agent.unwrap_or(false),
             export_to_ssh_config: draft.export_to_ssh_config,
             strict_danger_guard: draft.strict_danger_guard,
             auto_expect: draft.auto_expect,
@@ -251,7 +280,9 @@ fn merged_tree_displays_nested_groups_vault_precedence_and_routes_crud_strictly_
         jump_chain: vec!["bastion-eu".to_owned()],
         auth_mode: app_kernel::HostAuthMode::Agent,
         has_saved_password: false,
+        has_saved_totp: false,
         identity_file: None,
+        forward_agent: false,
         export_to_ssh_config: true,
         strict_danger_guard: false,
         auto_expect: false,
@@ -273,7 +304,9 @@ fn merged_tree_displays_nested_groups_vault_precedence_and_routes_crud_strictly_
         jump_chain: Vec::new(),
         auth_mode: app_kernel::HostAuthMode::Agent,
         has_saved_password: false,
+        has_saved_totp: false,
         identity_file: None,
+        forward_agent: false,
         export_to_ssh_config: true,
         strict_danger_guard: false,
         auto_expect: false,
@@ -293,7 +326,9 @@ fn merged_tree_displays_nested_groups_vault_precedence_and_routes_crud_strictly_
         jump_chain: Vec::new(),
         auth_mode: app_kernel::HostAuthMode::Agent,
         has_saved_password: false,
+        has_saved_totp: false,
         identity_file: None,
+        forward_agent: false,
         export_to_ssh_config: true,
         strict_danger_guard: false,
         auto_expect: false,
@@ -382,6 +417,9 @@ fn merged_tree_displays_nested_groups_vault_precedence_and_routes_crud_strictly_
             identity_file: None,
             password: None,
             passphrase: None,
+            totp_secret: None,
+            clear_totp_secret: false,
+            forward_agent: None,
             export_to_ssh_config: true,
             strict_danger_guard: false,
             auto_expect: false,
@@ -417,6 +455,9 @@ fn merged_tree_displays_nested_groups_vault_precedence_and_routes_crud_strictly_
             identity_file: None,
             password: None,
             passphrase: None,
+            totp_secret: None,
+            clear_totp_secret: false,
+            forward_agent: None,
             export_to_ssh_config: false,
             strict_danger_guard: false,
             auto_expect: false,
@@ -475,7 +516,9 @@ fn quick_connect_fuzzy_matches_and_filters_by_prod_and_jump_pills_and_emits_open
             jump_chain: vec!["bastion-us".to_owned()],
             auth_mode: app_kernel::HostAuthMode::Agent,
             has_saved_password: false,
+            has_saved_totp: false,
             identity_file: None,
+            forward_agent: false,
             export_to_ssh_config: true,
             strict_danger_guard: false,
             auto_expect: false,
@@ -495,7 +538,9 @@ fn quick_connect_fuzzy_matches_and_filters_by_prod_and_jump_pills_and_emits_open
             jump_chain: Vec::new(),
             auth_mode: app_kernel::HostAuthMode::Agent,
             has_saved_password: false,
+            has_saved_totp: false,
             identity_file: None,
+            forward_agent: false,
             export_to_ssh_config: true,
             strict_danger_guard: false,
             auto_expect: false,
@@ -515,7 +560,9 @@ fn quick_connect_fuzzy_matches_and_filters_by_prod_and_jump_pills_and_emits_open
             jump_chain: vec!["bastion-dev".to_owned()],
             auth_mode: app_kernel::HostAuthMode::Agent,
             has_saved_password: false,
+            has_saved_totp: false,
             identity_file: None,
+            forward_agent: false,
             export_to_ssh_config: true,
             strict_danger_guard: false,
             auto_expect: false,
@@ -623,7 +670,9 @@ fn host_editor_keyboard_flow_creates_vault_override_for_readonly_ssh_host_withou
         jump_chain: vec!["bastion-eu".to_owned()],
         auth_mode: app_kernel::HostAuthMode::Agent,
         has_saved_password: false,
+        has_saved_totp: false,
         identity_file: None,
+        forward_agent: false,
         export_to_ssh_config: true,
         strict_danger_guard: false,
         auto_expect: false,
@@ -713,6 +762,9 @@ fn group_management_creates_nested_groups_updates_quick_connect_paths_and_ungrou
             identity_file: None,
             password: None,
             passphrase: None,
+            totp_secret: None,
+            clear_totp_secret: false,
+            forward_agent: None,
             export_to_ssh_config: false,
             strict_danger_guard: false,
             auto_expect: false,
@@ -788,7 +840,9 @@ fn ungrouped_vault_hosts_render_above_groups_while_ssh_readonly_keeps_section() 
         jump_chain: Vec::new(),
         auth_mode: app_kernel::HostAuthMode::Agent,
         has_saved_password: false,
+        has_saved_totp: false,
         identity_file: None,
+        forward_agent: false,
         export_to_ssh_config: true,
         strict_danger_guard: false,
         auto_expect: false,
@@ -808,7 +862,9 @@ fn ungrouped_vault_hosts_render_above_groups_while_ssh_readonly_keeps_section() 
         jump_chain: Vec::new(),
         auth_mode: app_kernel::HostAuthMode::Agent,
         has_saved_password: false,
+        has_saved_totp: false,
         identity_file: None,
+        forward_agent: false,
         export_to_ssh_config: true,
         strict_danger_guard: false,
         auto_expect: false,
@@ -828,7 +884,9 @@ fn ungrouped_vault_hosts_render_above_groups_while_ssh_readonly_keeps_section() 
         jump_chain: Vec::new(),
         auth_mode: app_kernel::HostAuthMode::Agent,
         has_saved_password: false,
+        has_saved_totp: false,
         identity_file: None,
+        forward_agent: false,
         export_to_ssh_config: false,
         strict_danger_guard: false,
         auto_expect: false,
@@ -847,7 +905,10 @@ fn ungrouped_vault_hosts_render_above_groups_while_ssh_readonly_keeps_section() 
     ));
     assert!(matches!(
         &rows[1],
-        ExplorerTreeRow::Group { group_id: GroupId(1), .. }
+        ExplorerTreeRow::Group {
+            group_id: GroupId(1),
+            ..
+        }
     ));
     assert!(matches!(
         &rows[2],
@@ -882,7 +943,9 @@ fn host_editor_open_existing_preserves_identity_file_and_export_to_ssh_config() 
         jump_chain: Vec::new(),
         auth_mode: app_kernel::HostAuthMode::PrivateKey,
         has_saved_password: false,
+        has_saved_totp: false,
         identity_file: Some("~/.ssh/id_priv_db".to_owned()),
+        forward_agent: false,
         export_to_ssh_config: false,
         strict_danger_guard: true,
         auto_expect: true,
@@ -926,7 +989,9 @@ fn react_quick_connect_never_calls_derive_inside_react_phase() {
         jump_chain: Vec::new(),
         auth_mode: app_kernel::HostAuthMode::Agent,
         has_saved_password: false,
+        has_saved_totp: false,
         identity_file: None,
+        forward_agent: false,
         export_to_ssh_config: true,
         strict_danger_guard: false,
         auto_expect: false,
@@ -1004,7 +1069,9 @@ fn sidebar_select_host_highlights_and_emits_focus_command_without_opening_connec
         jump_chain: Vec::new(),
         auth_mode: app_kernel::HostAuthMode::Agent,
         has_saved_password: false,
+        has_saved_totp: false,
         identity_file: None,
+        forward_agent: false,
         export_to_ssh_config: true,
         strict_danger_guard: false,
         auto_expect: false,
@@ -1081,7 +1148,9 @@ fn host_editor_identity_file_action_sets_clears_and_persists_without_clobbering_
         &mut host,
     ));
     assert!(explorer.react_action(
-        HostExplorerAction::SetEditorIdentityFile(Some("/tmp/vard-home/.ssh/id_ed25519".to_owned())),
+        HostExplorerAction::SetEditorIdentityFile(Some(
+            "/tmp/vard-home/.ssh/id_ed25519".to_owned()
+        )),
         &mut host,
     ));
     assert_eq!(
@@ -1103,7 +1172,9 @@ fn host_editor_identity_file_action_sets_clears_and_persists_without_clobbering_
     assert_eq!(explorer.editor().identity_file, "");
     assert!(!explorer.react_action(HostExplorerAction::SetEditorIdentityFile(None), &mut host));
     assert!(explorer.react_action(
-        HostExplorerAction::SetEditorIdentityFile(Some("/tmp/vard-home/.ssh/id_ed25519".to_owned())),
+        HostExplorerAction::SetEditorIdentityFile(Some(
+            "/tmp/vard-home/.ssh/id_ed25519".to_owned()
+        )),
         &mut host,
     ));
     assert!(explorer.react_action(HostExplorerAction::SaveHostEditor, &mut host));
@@ -1125,4 +1196,141 @@ fn host_editor_identity_file_action_sets_clears_and_persists_without_clobbering_
     assert_eq!(explorer.editor().identity_file, "");
     assert!(explorer.react_action(HostExplorerAction::SaveHostEditor, &mut host));
     assert_eq!(host.vault_hosts[0].identity_file, None);
+}
+
+#[test]
+fn host_editor_advanced_options_totp_validation_preview_preserve_clear_and_toggles() {
+    use feature_host_explorer::TotpPreviewState;
+
+    let mut host = FakeHostExplorerHost::new();
+    let mut explorer = HostExplorerState::new();
+    explorer.derive(&host);
+
+    // 1. Open new Host Editor: advanced section starts collapsed, all advanced toggles default off.
+    assert!(explorer.react_action(
+        HostExplorerAction::OpenNewHostEditor { group_id: None },
+        &mut host,
+    ));
+    assert!(!explorer.editor().advanced_expanded);
+    assert!(!explorer.editor().forward_agent);
+    assert!(!explorer.editor().strict_danger_guard);
+    assert!(!explorer.editor().auto_expect);
+    assert_eq!(explorer.editor().auto_tmux_session, None);
+
+    // Fill basic required fields (Agent auth so password is not required).
+    assert!(explorer.react_action(
+        HostExplorerAction::SetEditorAuthMode(HostAuthMode::Agent),
+        &mut host,
+    ));
+    explorer.editor_mut().alias_edit.replace_text("prod-adv");
+    explorer
+        .editor_mut()
+        .hostname_edit
+        .replace_text("10.88.0.1");
+    assert!(explorer.react_action(HostExplorerAction::SyncEditorFromEdits, &mut host));
+
+    // Expand "高级选项"
+    assert!(explorer.react_action(HostExplorerAction::ToggleEditorAdvanced, &mut host));
+    assert!(explorer.editor().advanced_expanded);
+
+    // 2. Invalid Base32 TOTP secret surfaces Invalid preview and blocks saving with Chinese error.
+    explorer
+        .editor_mut()
+        .totp_secret_edit
+        .replace_text("!!!not-valid-base32!!!");
+    assert!(explorer.react_action(HostExplorerAction::SyncEditorFromEdits, &mut host));
+    assert!(matches!(
+        explorer.editor().totp_preview_state(59),
+        TotpPreviewState::Invalid(_)
+    ));
+    assert!(explorer.react_action(HostExplorerAction::SaveHostEditor, &mut host));
+    assert!(
+        explorer.is_editor_open(),
+        "invalid Base32 TOTP secret must keep editor open"
+    );
+    assert!(explorer.editor().validation_error.is_some());
+    assert!(host.vault_hosts.is_empty());
+
+    // 3. Valid RFC 6238 Base32 secret shows live 6-digit code + countdown and persists with all advanced toggles.
+    explorer
+        .editor_mut()
+        .totp_secret_edit
+        .replace_text("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+    explorer
+        .editor_mut()
+        .auto_tmux_session_edit
+        .replace_text("ops-main");
+    assert!(explorer.react_action(HostExplorerAction::SyncEditorFromEdits, &mut host));
+    assert_eq!(
+        explorer.editor().totp_preview_state(59),
+        TotpPreviewState::Ready {
+            code: "287082".to_owned(),
+            remaining_secs: 1,
+            from_saved: false,
+        }
+    );
+    assert!(explorer.react_action(HostExplorerAction::ToggleEditorForwardAgent, &mut host));
+    assert!(explorer.react_action(HostExplorerAction::ToggleEditorStrictDangerGuard, &mut host));
+    assert!(explorer.react_action(HostExplorerAction::ToggleEditorAutoExpect, &mut host));
+
+    assert!(explorer.react_action(HostExplorerAction::SaveHostEditor, &mut host));
+    assert!(!explorer.is_editor_open());
+    // Closing after save must wipe plaintext TOTP secret from editor state.
+    assert!(explorer.editor().totp_secret.is_empty());
+    assert!(explorer.editor().totp_secret_edit.text.is_empty());
+
+    assert_eq!(host.vault_hosts.len(), 1);
+    let saved = &host.vault_hosts[0];
+    let saved_id = saved.host_id;
+    assert!(saved.has_saved_totp);
+    assert!(saved.forward_agent);
+    assert!(saved.strict_danger_guard);
+    assert!(saved.auto_expect);
+    assert_eq!(saved.auto_tmux_session.as_deref(), Some("ops-main"));
+    assert_eq!(
+        host.saved_totp_secrets.get(&saved_id).map(String::as_str),
+        Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+    );
+
+    // 4. Reopen saved host: plaintext secret is NOT loaded into the input, but live preview works via VaultHost.
+    explorer.derive(&host);
+    assert!(explorer.react_action(HostExplorerAction::OpenEditHostEditor(saved_id), &mut host));
+    assert!(explorer.editor().has_saved_totp);
+    assert!(explorer.editor().totp_secret.is_empty());
+    assert!(explorer.editor().forward_agent);
+    assert!(explorer.editor().strict_danger_guard);
+    assert!(explorer.editor().auto_expect);
+    assert_eq!(
+        explorer.editor().auto_tmux_session.as_deref(),
+        Some("ops-main")
+    );
+    assert!(matches!(
+        explorer.editor().totp_preview_state(59),
+        TotpPreviewState::Ready {
+            from_saved: true,
+            ..
+        }
+    ));
+
+    // Saving with blank TOTP input preserves the saved secret.
+    assert!(explorer.react_action(HostExplorerAction::SaveHostEditor, &mut host));
+    assert!(host.vault_hosts[0].has_saved_totp);
+    assert_eq!(
+        host.saved_totp_secrets.get(&saved_id).map(String::as_str),
+        Some("GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ")
+    );
+
+    // 5. Reopen and explicitly clear TOTP secret -> removes saved secret on save.
+    explorer.derive(&host);
+    assert!(explorer.react_action(HostExplorerAction::OpenEditHostEditor(saved_id), &mut host));
+    assert!(explorer.react_action(HostExplorerAction::ClearEditorTotpSecret, &mut host));
+    assert_eq!(
+        explorer.editor().totp_preview_state(59),
+        TotpPreviewState::NotConfigured {
+            pending_clear: true
+        }
+    );
+    assert!(explorer.react_action(HostExplorerAction::SaveHostEditor, &mut host));
+    assert!(!host.vault_hosts[0].has_saved_totp);
+    assert!(!host.saved_totp_secrets.contains_key(&saved_id));
 }

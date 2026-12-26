@@ -8,6 +8,7 @@
 use std::borrow::Cow;
 use std::path::Path;
 use std::rc::Rc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use app_kernel::{
     Environment, GroupId, HostAuthMode, HostId, HostSource, HostSummary, OpenHostTarget,
@@ -27,7 +28,7 @@ use rune_kit::{Combobox, ComboboxOption, PopupItem, PopupList, TextInput};
 use crate::tree::build_group_paths;
 use crate::{
     ExplorerTreeRow, FilterPill, HostEditorField, HostExplorerAction, HostExplorerState,
-    TreeSectionKind,
+    TotpPreviewState, TreeSectionKind,
 };
 
 pub const HOST_SIDEBAR_ROOT_KEY: &str = "host-explorer-sidebar";
@@ -60,6 +61,16 @@ pub const HOST_EDITOR_KEY_PATH_DISPLAY_KEY: &str = "host-editor-key-path-display
 pub const HOST_EDITOR_KEY_PICKER_BTN_KEY: &str = "host-editor-key-picker-btn";
 pub const HOST_EDITOR_KEY_CLEAR_BTN_KEY: &str = "host-editor-key-clear-btn";
 pub const HOST_EDITOR_EXPORT_TOGGLE_KEY: &str = "host-editor-export-toggle";
+pub const HOST_EDITOR_ADVANCED_TOGGLE_KEY: &str = "host-editor-advanced-toggle";
+pub const HOST_EDITOR_ADVANCED_BODY_KEY: &str = "host-editor-advanced-body";
+pub const HOST_EDITOR_TOTP_FIELD_KEY: &str = "host-editor-field-TotpSecret";
+pub const HOST_EDITOR_TOTP_CLEAR_BTN_KEY: &str = "host-editor-totp-clear-btn";
+pub const HOST_EDITOR_TOTP_PREVIEW_KEY: &str = "host-editor-totp-preview";
+pub const HOST_EDITOR_TOTP_ERROR_KEY: &str = "host-editor-totp-error";
+pub const HOST_EDITOR_AUTO_TMUX_FIELD_KEY: &str = "host-editor-field-AutoTmuxSession";
+pub const HOST_EDITOR_FORWARD_AGENT_TOGGLE_KEY: &str = "host-editor-forward-agent-toggle";
+pub const HOST_EDITOR_STRICT_DANGER_TOGGLE_KEY: &str = "host-editor-strict-danger-toggle";
+pub const HOST_EDITOR_AUTO_EXPECT_TOGGLE_KEY: &str = "host-editor-auto-expect-toggle";
 pub const HOST_GROUP_EDITOR_PANEL_KEY: &str = "host-group-editor-panel";
 
 pub fn host_group_delete_btn_key(group_id: GroupId) -> String {
@@ -467,9 +478,15 @@ fn build_tree_row_el<S: 'static>(
             let is_collapsed = *collapsed;
             let count = *host_count;
             let (folder_icon, icon_state_key) = if is_collapsed {
-                (&icons::FOLDER, format!("host-tree-group-icon-{}-closed", gid.0))
+                (
+                    &icons::FOLDER,
+                    format!("host-tree-group-icon-{}-closed", gid.0),
+                )
             } else {
-                (&icons::FOLDER_OPEN, format!("host-tree-group-icon-{}-open", gid.0))
+                (
+                    &icons::FOLDER_OPEN,
+                    format!("host-tree-group-icon-{}-open", gid.0),
+                )
             };
             let indent = f32::from(*depth) * 10.0;
 
@@ -1116,8 +1133,11 @@ pub fn build_host_editor_overlay<S: 'static>(
         None => "新建 SSH 连接".to_owned(),
     };
 
-    // Build live SSH command preview (`$ ssh -J ... -i ... -p ... user@host`).
+    // Build live SSH command preview (`$ ssh -A -J ... -i ... -p ... user@host`).
     let mut ssh_parts = vec!["ssh".to_owned()];
+    if editor.forward_agent {
+        ssh_parts.push("-A".to_owned());
+    }
     let jc = editor.jump_chain.trim();
     if !jc.is_empty() {
         ssh_parts.push(format!("-J {jc}"));
@@ -1389,7 +1409,10 @@ pub fn build_host_editor_overlay<S: 'static>(
     let mut group_options = Vec::with_capacity(sorted_groups.len() + 1);
     group_options.push(ComboboxOption::new("group:none", "无分组"));
     for (gid, path) in &sorted_groups {
-        group_options.push(ComboboxOption::new(format!("group:{}", gid.0), path.clone()));
+        group_options.push(ComboboxOption::new(
+            format!("group:{}", gid.0),
+            path.clone(),
+        ));
     }
 
     let current_group_id = editor.group_id.map(|gid| format!("group:{}", gid.0));
@@ -1698,13 +1721,11 @@ pub fn build_host_editor_overlay<S: 'static>(
                 .on_press(move |_s: &mut S, tx: &mut Tx| {
                     open_from_display(tx);
                 })
-                .child(
-                    icon(&icons::FILE_KEY, 12.0).color(if has_key {
-                        tokens.fg_secondary
-                    } else {
-                        tokens.fg_muted
-                    }),
-                )
+                .child(icon(&icons::FILE_KEY, 12.0).color(if has_key {
+                    tokens.fg_secondary
+                } else {
+                    tokens.fg_muted
+                }))
                 .child(
                     text(if has_key {
                         key_path.to_owned()
@@ -1995,6 +2016,401 @@ pub fn build_host_editor_overlay<S: 'static>(
                 .child(group_chips),
         )
         .child(export_card);
+
+    let now_unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let totp_preview_state = editor.totp_preview_state(now_unix_secs);
+
+    let mut collapsed_badges: Vec<&'static str> = Vec::new();
+    if editor.has_active_totp() {
+        collapsed_badges.push("TOTP");
+    }
+    if editor
+        .auto_tmux_session
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        collapsed_badges.push("tmux");
+    }
+    if editor.forward_agent {
+        collapsed_badges.push("Agent 转发");
+    }
+    if editor.strict_danger_guard {
+        collapsed_badges.push("严格保护");
+    }
+    if editor.auto_expect {
+        collapsed_badges.push("自动应答");
+    }
+
+    let d_adv_toggle = Rc::clone(&dispatch);
+    let mut adv_header = row()
+        .key(HOST_EDITOR_ADVANCED_TOGGLE_KEY)
+        .role("button")
+        .label("高级选项")
+        .w_full()
+        .px(10.0)
+        .py(8.0)
+        .gap(6.0)
+        .items_center()
+        .hover_fill(tokens.hover_bg)
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            d_adv_toggle(s, HostExplorerAction::ToggleEditorAdvanced, tx);
+        })
+        .child(
+            icon(
+                if editor.advanced_expanded {
+                    &icons::CHEVRON_DOWN
+                } else {
+                    &icons::CHEVRON_RIGHT
+                },
+                12.0,
+            )
+            .color(tokens.fg_muted),
+        )
+        .child(
+            text("高级选项")
+                .font(TextStyle::new(11.5, 600.0))
+                .color(tokens.terminal_fg)
+                .single_line(),
+        )
+        .child(spacer());
+
+    if !editor.advanced_expanded && !collapsed_badges.is_empty() {
+        adv_header = adv_header.child(
+            text(collapsed_badges.join(" · "))
+                .font(TextStyle::new(10.5, 400.0))
+                .color(tokens.fg_muted)
+                .truncate()
+                .shrink(),
+        );
+    }
+
+    let mut adv_card = col()
+        .key("host-editor-section-advanced")
+        .w_full()
+        .radius(7.0)
+        .fill(tokens.surface_bg)
+        .border(
+            1.0,
+            if editor.advanced_expanded {
+                tokens.border_strong
+            } else {
+                tokens.border_hairline
+            },
+        )
+        .clip_soft(7.0)
+        .child(adv_header);
+
+    if editor.advanced_expanded {
+        let totp_placeholder = if editor.has_saved_totp && !editor.clear_totp_secret {
+            "已保存（留空不变）"
+        } else if editor.has_saved_totp && editor.clear_totp_secret {
+            "保存后将清除已存密钥"
+        } else {
+            "输入 Base32 密钥（可选）"
+        };
+        let show_totp_clear =
+            (editor.has_saved_totp && !editor.clear_totp_secret) || !editor.totp_secret.is_empty();
+
+        let rm_totp = Rc::clone(&read_mut);
+        let d_totp_ch = Rc::clone(&dispatch);
+        let d_totp_f = Rc::clone(&dispatch);
+        let d_totp_s = Rc::clone(&dispatch);
+        let d_totp_e = Rc::clone(&dispatch);
+        let totp_input = TextInput::new(editor.edit_for(HostEditorField::TotpSecret))
+            .label("内置 TOTP 密钥")
+            .placeholder(totp_placeholder)
+            .secure()
+            .width(None)
+            .height(30.0)
+            .text_style(TextStyle::new(11.5, 400.0).mono().lh(17.0))
+            .on_edit(move |s: &mut S| {
+                rm_totp(s)
+                    .editor_mut()
+                    .edit_for_mut(HostEditorField::TotpSecret)
+            })
+            .on_change(move |s: &mut S, tx: &mut Tx| {
+                d_totp_ch(s, HostExplorerAction::SyncEditorFromEdits, tx);
+            })
+            .on_focus_change(move |s: &mut S, focused: bool, tx: &mut Tx| {
+                if focused {
+                    d_totp_f(
+                        s,
+                        HostExplorerAction::FocusEditorField(HostEditorField::TotpSecret),
+                        tx,
+                    );
+                }
+            })
+            .on_submit(move |s: &mut S, tx: &mut Tx| {
+                d_totp_s(s, HostExplorerAction::SaveHostEditor, tx);
+            })
+            .on_key_preview(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+                if ev.key == Key::Escape {
+                    d_totp_e(s, HostExplorerAction::CloseHostEditor, tx);
+                    return true;
+                }
+                false
+            })
+            .build(&tokens.kit);
+
+        let mut totp_input_row = row()
+            .w_full()
+            .gap(6.0)
+            .items_center()
+            .child(el().w(0.0).grow(1.0).min_w(0.0).child(totp_input));
+        if show_totp_clear {
+            let d_totp_clear = Rc::clone(&dispatch);
+            totp_input_row = totp_input_row.child(
+                el().key(HOST_EDITOR_TOTP_CLEAR_BTN_KEY)
+                    .role("button")
+                    .label("清除 TOTP 密钥")
+                    .h(30.0)
+                    .px(10.0)
+                    .radius(6.0)
+                    .items_center()
+                    .justify_center()
+                    .fill(tokens.chrome_bg)
+                    .border(1.0, tokens.border_hairline)
+                    .hover_fill(tokens.hover_bg)
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        d_totp_clear(s, HostExplorerAction::ClearEditorTotpSecret, tx);
+                    })
+                    .child(
+                        text("清除")
+                            .font(TextStyle::new(11.0, 500.0))
+                            .color(tokens.fg_secondary)
+                            .single_line(),
+                    ),
+            );
+        }
+
+        let mut totp_col = col()
+            .key(HOST_EDITOR_TOTP_FIELD_KEY)
+            .w_full()
+            .gap(4.0)
+            .child(
+                row().w_full().items_center().gap(6.0).child(
+                    text("内置 TOTP 密钥")
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(tokens.fg_secondary),
+                ),
+            )
+            .child(totp_input_row);
+
+        match totp_preview_state {
+            TotpPreviewState::Ready {
+                code,
+                remaining_secs,
+                ..
+            } => {
+                let dev_badge = EnvironmentTokens::badge_for(Environment::Dev, tokens.dark);
+                totp_col = totp_col.child(
+                    row()
+                        .key(HOST_EDITOR_TOTP_PREVIEW_KEY)
+                        .w_full()
+                        .px(8.0)
+                        .py(5.0)
+                        .gap(8.0)
+                        .radius(5.0)
+                        .items_center()
+                        .fill(tokens.chrome_bg)
+                        .border(1.0, tokens.border_hairline)
+                        .child(
+                            text("当前动态码")
+                                .font(TextStyle::new(10.5, 400.0))
+                                .color(tokens.fg_muted)
+                                .single_line(),
+                        )
+                        .child(
+                            text(code)
+                                .font(TextStyle::new(12.5, 600.0).mono())
+                                .color(dev_badge.fg)
+                                .single_line(),
+                        )
+                        .child(spacer())
+                        .child(
+                            text(format!("剩余 {remaining_secs}s"))
+                                .font(TextStyle::new(10.5, 500.0).mono())
+                                .color(tokens.fg_secondary)
+                                .single_line(),
+                        ),
+                );
+            }
+            TotpPreviewState::Invalid(err_msg) => {
+                totp_col = totp_col.child(
+                    text(err_msg)
+                        .key(HOST_EDITOR_TOTP_ERROR_KEY)
+                        .w_full()
+                        .wrap()
+                        .font(TextStyle::new(10.5, 500.0))
+                        .color(tokens.err_fg),
+                );
+            }
+            TotpPreviewState::NotConfigured { pending_clear } => {
+                if pending_clear {
+                    totp_col = totp_col.child(
+                        text("已标记清除，点击保存后生效。")
+                            .key("host-editor-totp-pending-clear")
+                            .w_full()
+                            .wrap()
+                            .font(TextStyle::new(10.5, 400.0))
+                            .color(tokens.fg_muted),
+                    );
+                }
+            }
+        }
+
+        let rm_tmux = Rc::clone(&read_mut);
+        let d_tmux_ch = Rc::clone(&dispatch);
+        let d_tmux_f = Rc::clone(&dispatch);
+        let d_tmux_s = Rc::clone(&dispatch);
+        let d_tmux_e = Rc::clone(&dispatch);
+        let tmux_col = col()
+            .key(HOST_EDITOR_AUTO_TMUX_FIELD_KEY)
+            .w_full()
+            .gap(4.0)
+            .child(
+                text("断线自动连接 tmux 会话")
+                    .font(TextStyle::new(11.0, 500.0))
+                    .color(tokens.fg_secondary),
+            )
+            .child(
+                TextInput::new(editor.edit_for(HostEditorField::AutoTmuxSession))
+                    .label("断线自动连接 tmux 会话")
+                    .placeholder("会话名称，例如 main（可选）")
+                    .width(None)
+                    .height(30.0)
+                    .text_style(TextStyle::new(11.5, 400.0).mono().lh(17.0))
+                    .on_edit(move |s: &mut S| {
+                        rm_tmux(s)
+                            .editor_mut()
+                            .edit_for_mut(HostEditorField::AutoTmuxSession)
+                    })
+                    .on_change(move |s: &mut S, tx: &mut Tx| {
+                        d_tmux_ch(s, HostExplorerAction::SyncEditorFromEdits, tx);
+                    })
+                    .on_focus_change(move |s: &mut S, focused: bool, tx: &mut Tx| {
+                        if focused {
+                            d_tmux_f(
+                                s,
+                                HostExplorerAction::FocusEditorField(
+                                    HostEditorField::AutoTmuxSession,
+                                ),
+                                tx,
+                            );
+                        }
+                    })
+                    .on_submit(move |s: &mut S, tx: &mut Tx| {
+                        d_tmux_s(s, HostExplorerAction::SaveHostEditor, tx);
+                    })
+                    .on_key_preview(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+                        if ev.key == Key::Escape {
+                            d_tmux_e(s, HostExplorerAction::CloseHostEditor, tx);
+                            return true;
+                        }
+                        false
+                    })
+                    .build(&tokens.kit),
+            );
+
+        let toggle_row = |row_key: &'static str,
+                          switch_key: &'static str,
+                          title_str: &'static str,
+                          caption_str: &'static str,
+                          caption_color: Color,
+                          checked: bool,
+                          action: HostExplorerAction| {
+            let d_sw = Rc::clone(&dispatch);
+            let sw = app_kit::square_switch(checked, tokens)
+                .key(switch_key)
+                .label(title_str)
+                .hide_label()
+                .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                    d_sw(s, action.clone(), tx);
+                })
+                .build(&tokens.kit);
+            row()
+                .key(row_key)
+                .w_full()
+                .py(3.0)
+                .gap(10.0)
+                .items_center()
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(
+                            text(title_str)
+                                .font(TextStyle::new(11.5, 500.0))
+                                .color(tokens.terminal_fg)
+                                .w_full()
+                                .wrap(),
+                        )
+                        .child(
+                            text(caption_str)
+                                .font(TextStyle::new(10.5, 400.0))
+                                .color(caption_color)
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(sw)
+        };
+
+        let warn_badge = EnvironmentTokens::badge_for(Environment::Staging, tokens.dark);
+        let forward_agent_caption_color = if editor.forward_agent {
+            warn_badge.fg
+        } else {
+            tokens.fg_muted
+        };
+
+        let adv_body = col()
+            .key(HOST_EDITOR_ADVANCED_BODY_KEY)
+            .w_full()
+            .px(10.0)
+            .py(10.0)
+            .gap(10.0)
+            .child(totp_col)
+            .child(tmux_col)
+            .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+            .child(toggle_row(
+                "host-editor-row-forward-agent",
+                HOST_EDITOR_FORWARD_AGENT_TOGGLE_KEY,
+                "SSH Agent 转发",
+                "仅在可信主机上启用，开启后远端可请求使用本地 SSH Agent 密钥。",
+                forward_agent_caption_color,
+                editor.forward_agent,
+                HostExplorerAction::ToggleEditorForwardAgent,
+            ))
+            .child(toggle_row(
+                "host-editor-row-strict-danger",
+                HOST_EDITOR_STRICT_DANGER_TOGGLE_KEY,
+                "严格高危命令保护",
+                "在全屏交互界面中继续启用高危命令拦截保护。",
+                tokens.fg_muted,
+                editor.strict_danger_guard,
+                HostExplorerAction::ToggleEditorStrictDangerGuard,
+            ))
+            .child(toggle_row(
+                "host-editor-row-auto-expect",
+                HOST_EDITOR_AUTO_EXPECT_TOGGLE_KEY,
+                "启用受控自动应答",
+                "连接该主机时允许执行受控自动应答规则。",
+                tokens.fg_muted,
+                editor.auto_expect,
+                HostExplorerAction::ToggleEditorAutoExpect,
+            ));
+
+        adv_card = adv_card
+            .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+            .child(adv_body);
+    }
+
+    form_body = form_body.child(adv_card);
 
     if let Some(err) = &editor.validation_error {
         form_body = form_body.child(

@@ -24,10 +24,7 @@ use vault_core::{
     Argon2Params, InMemorySecretStore, SecretStore, SecretStoreError, VaultSession, Zeroizing,
 };
 
-fn make_vault_config(
-    dir: &TempDir,
-    store: Arc<InMemorySecretStore>,
-) -> VaultBootstrapConfig {
+fn make_vault_config(dir: &TempDir, store: Arc<InMemorySecretStore>) -> VaultBootstrapConfig {
     let home_dir = dir.path().join("home");
     std::fs::create_dir_all(home_dir.join(".ssh")).expect("create .ssh");
     VaultBootstrapConfig {
@@ -86,7 +83,7 @@ fn tree_contains_text(rt: &Runtime<DesktopApp>, needle: &str) -> bool {
 
 #[test]
 fn keyring_mode_lock_screen_hides_password_field_unlocks_via_button_and_enter_and_shows_dynamic_badge()
-{
+ {
     let dir = TempDir::new().expect("tempdir");
     let store = Arc::new(InMemorySecretStore::new());
     let config = make_vault_config(&dir, store);
@@ -204,7 +201,7 @@ fn keyring_mode_lock_screen_hides_password_field_unlocks_via_button_and_enter_an
 
 #[test]
 fn argon2_mode_lock_screen_unifies_enter_and_button_clears_inputs_surfaces_errors_and_shows_dynamic_badge()
-{
+ {
     let dir = TempDir::new().expect("tempdir");
     let store = Arc::new(InMemorySecretStore::new());
     let config = make_vault_config(&dir, store.clone());
@@ -350,8 +347,7 @@ fn lock_and_unlock_preserve_tabs_panes_tunnels_and_flush_dirty_vault_edits() {
     let vault_path = config.vault_path.clone();
 
     let mut state = AppState::new(PaneId(1));
-    let mut host =
-        DesktopHost::new_with_vault(PaneId(1), "local-dev", Environment::Dev, config);
+    let mut host = DesktopHost::new_with_vault(PaneId(1), "local-dev", Environment::Dev, config);
 
     run_tick(
         &mut state,
@@ -411,6 +407,9 @@ fn lock_and_unlock_preserve_tabs_panes_tunnels_and_flush_dirty_vault_edits() {
             identity_file: None,
             password: None,
             passphrase: None,
+            totp_secret: None,
+            clear_totp_secret: false,
+            forward_agent: None,
             export_to_ssh_config: true,
             strict_danger_guard: false,
             auto_expect: false,
@@ -473,7 +472,10 @@ fn lock_and_unlock_preserve_tabs_panes_tunnels_and_flush_dirty_vault_edits() {
         t += 0.02;
         std::thread::sleep(Duration::from_millis(10));
     }
-    assert!(persisted, "dirty edits must flush to disk before DEK zeroization");
+    assert!(
+        persisted,
+        "dirty edits must flush to disk before DEK zeroization"
+    );
 
     let disk_check = VaultSession::open(&vault_path, store, 1.0).expect("reopen from disk");
     assert!(
@@ -525,8 +527,7 @@ fn auto_lock_works_in_keyring_and_argon2_modes_and_switch_to_argon2_defaults_to_
     let vault_path = config.vault_path.clone();
 
     let mut state = AppState::new(PaneId(1));
-    let mut host =
-        DesktopHost::new_with_vault(PaneId(1), "local-dev", Environment::Dev, config);
+    let mut host = DesktopHost::new_with_vault(PaneId(1), "local-dev", Environment::Dev, config);
 
     run_tick(
         &mut state,
@@ -747,7 +748,7 @@ fn auto_lock_works_in_keyring_and_argon2_modes_and_switch_to_argon2_defaults_to_
 
 #[test]
 fn ctrl_shift_l_and_cmd_shift_l_lock_vault_while_pane_focused_bare_ctrl_l_stays_unlocked_and_settings_lists_shortcut()
-{
+ {
     let dir = TempDir::new().expect("tempdir");
     let store = Arc::new(InMemorySecretStore::new());
     let config = make_vault_config(&dir, store);
@@ -770,8 +771,7 @@ fn ctrl_shift_l_and_cmd_shift_l_lock_vault_while_pane_focused_bare_ctrl_l_stays_
     click_key(&mut rt, SETTINGS_TRIGGER_BUTTON_KEY, &mut t);
     click_key(&mut rt, "settings-nav-binds", &mut t);
     assert!(
-        tree_contains_text(&rt, "锁定 Vault")
-            && tree_contains_text(&rt, "Ctrl / ⌘ + Shift + L"),
+        tree_contains_text(&rt, "锁定 Vault") && tree_contains_text(&rt, "Ctrl / ⌘ + Shift + L"),
         "Settings -> Keybinds must document the Ctrl / ⌘ + Shift + L Vault lock shortcut"
     );
     // Close Settings with Escape.
@@ -1039,7 +1039,8 @@ fn vault_unlock_shows_spinner_loading_state_while_in_flight_and_chinese_validati
 
     // Lock the Keyring vault.
     rt.update(|app, _| {
-        app.app_state.push_input(TickInput::Command(AppCommand::LockVault));
+        app.app_state
+            .push_input(TickInput::Command(AppCommand::LockVault));
         app.step_tick_for_test(t);
     });
     t += 0.05;
@@ -1071,8 +1072,7 @@ fn vault_unlock_shows_spinner_loading_state_while_in_flight_and_chinese_validati
         cv.notify_all();
     }
     assert!(wait_until_runtime(&mut rt, &mut t, |app| {
-        app.app_state.vault_status.lock_state.is_unlocked()
-            && !app.app_state.vault_unlock_in_flight
+        app.app_state.vault_status.lock_state.is_unlocked() && !app.app_state.vault_unlock_in_flight
     }));
     assert!(
         rt.presented(VAULT_UNLOCK_SPINNER_KEY).is_none(),

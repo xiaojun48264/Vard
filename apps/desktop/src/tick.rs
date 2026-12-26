@@ -1431,7 +1431,19 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 if vault_unlocked && !state.danger_dialog.is_open() && !state.auth_dialog.is_open()
                 {
                     host.record_vault_activity(frame.now_secs);
-                    changed |= state.host_explorer.react_action(action, host);
+                    let is_save = matches!(
+                        action,
+                        HostExplorerAction::SaveHostEditor | HostExplorerAction::SaveHostDraft(_)
+                    );
+                    let reacted = state.host_explorer.react_action(action, host);
+                    changed |= reacted;
+                    if is_save && reacted {
+                        if let Some(saved_id) = state.host_explorer.selected_host_id() {
+                            state.strict_danger_guard_hosts.remove(&saved_id);
+                            state.auto_expect_hosts.remove(&saved_id);
+                        }
+                        changed |= reconcile_auto_expect_output_streaming(state, host);
+                    }
                 }
             }
             TickInput::PortForward(action) => {
