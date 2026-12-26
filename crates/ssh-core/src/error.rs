@@ -56,4 +56,7 @@ pub enum SshError {
 
     #[error("SSH key management error: {0}")]
     KeyManagement(String),
+
+    #[error("local PTY error: {0}")]
+    LocalPty(String),
 }

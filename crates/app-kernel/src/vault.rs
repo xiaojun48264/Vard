@@ -323,6 +323,20 @@ pub trait VaultHost {
     fn command_alert_threshold_secs(&self) -> u64 {
         DEFAULT_COMMAND_ALERT_THRESHOLD_SECS
     }
+    /// Whether newly opened `prod` **Panes** automatically start `.cast` session recording
+    /// (opt-in; defaults to `false` so recording is manual by default).
+    fn prod_auto_record_sessions(&self) -> bool {
+        false
+    }
+    /// Optional configured directory for asciinema v2 `.cast` session recordings.
+    fn session_log_dir(&self) -> Option<String> {
+        None
+    }
+    /// Optional per-**Host** auto-recording override (`Some(true)` always auto-record,
+    /// `Some(false)` never auto-record, `None` inherit global policy).
+    fn host_auto_record_session(&self, _host_id: HostId) -> Option<bool> {
+        None
+    }
     fn host_summaries(&self) -> Vec<HostSummary>;
     fn group_summaries(&self) -> Vec<HostGroupSummary> {
         Vec::new()

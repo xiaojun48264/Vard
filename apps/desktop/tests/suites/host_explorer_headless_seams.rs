@@ -146,6 +146,7 @@ fn headless_sidebar_virtual_rows_and_cmdk_popup_list_render_within_bounds_withou
                 auto_expect: false,
                 auto_tmux_session: None,
                 proxy: None,
+                auto_record_session: None,
             });
         }
         session.save().expect("save vault");
@@ -586,6 +587,7 @@ fn build_two_host_vault_config(
             auto_expect: false,
             auto_tmux_session: None,
             proxy: None,
+            auto_record_session: None,
         });
         data.hosts.push(VaultHostEntry {
             id: HostId(2),
@@ -611,6 +613,7 @@ fn build_two_host_vault_config(
             auto_expect: false,
             auto_tmux_session: None,
             proxy: None,
+            auto_record_session: None,
         });
         session.save().expect("save vault");
     }

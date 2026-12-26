@@ -181,8 +181,13 @@ pub struct FindBarActions {
 pub struct PaneHeaderActions {
     pub is_split: bool,
     pub is_zoomed: bool,
+    pub broadcast_selected: bool,
+    pub broadcast_has_prod: bool,
+    pub recording_elapsed_secs: Option<u64>,
     pub rtt_label: Option<String>,
     pub jump_label: Option<String>,
+    pub on_toggle_broadcast: Option<TxHandler>,
+    pub on_toggle_recording: Option<TxHandler>,
     pub on_find: Option<TxHandler>,
     pub on_clear: Option<TxHandler>,
     pub on_split: Option<TxHandler>,
@@ -1640,17 +1645,18 @@ impl TerminalSurfaceState {
             .truncate()
             .shrink();
 
+        let (badge_text, badge_bg, badge_fg) = if summary.is_local_shell() {
+            ("本地终端", tokens.active_bg, tokens.terminal_fg)
+        } else {
+            (pane_badge.label, pane_badge.bg, pane_badge.fg)
+        };
         let environment_badge = el()
             .key(pane_env_badge_key(self.pane_id))
             .px(5.0)
             .py(1.5)
             .radius(3.0)
-            .fill(pane_badge.bg)
-            .child(
-                text(pane_badge.label)
-                    .font(badge_style)
-                    .color(pane_badge.fg),
-            );
+            .fill(badge_bg)
+            .child(text(badge_text).font(badge_style).color(badge_fg));
 
         let mut left_group = row()
             .gap(6.0)
@@ -1661,6 +1667,22 @@ impl TerminalSurfaceState {
             .child(env_dot)
             .child(title_label)
             .child(environment_badge);
+
+        if actions.broadcast_selected {
+            let (bc_bg, bc_fg) = if actions.broadcast_has_prod {
+                (tokens.err_bg, tokens.err_fg)
+            } else {
+                (tokens.switch_on_bg.alpha(0.18), tokens.switch_on_bg)
+            };
+            left_group = left_group.child(
+                el().key(format!("pane-{}-broadcast-pill", self.pane_id.0))
+                    .px(5.0)
+                    .py(1.5)
+                    .radius(3.0)
+                    .fill(bc_bg)
+                    .child(text("广播").font(badge_style).color(bc_fg)),
+            );
+        }
 
         if let Some(jump) = actions.jump_label.as_deref().filter(|j| !j.is_empty()) {
             left_group = left_group.child(
@@ -1723,6 +1745,92 @@ impl TerminalSurfaceState {
 
         let mut right_group = row().gap(3.0).items_center().child(meta_label);
 
+        if let Some(on_rec) = actions.on_toggle_recording {
+            let is_rec = actions.recording_elapsed_secs.is_some();
+            let rec_label = match actions.recording_elapsed_secs {
+                Some(secs) => format!("REC {:02}:{:02}", secs / 60, secs % 60),
+                None => "录制".to_owned(),
+            };
+            let rec_btn = el()
+                .key(format!("pane-{}-record-btn", self.pane_id.0))
+                .role("button")
+                .label(if is_rec {
+                    "停止会话录制 (.cast)"
+                } else {
+                    "开始会话录制 (.cast)"
+                })
+                .h(20.0)
+                .px(6.0)
+                .radius(4.0)
+                .gap(4.0)
+                .items_center()
+                .justify_center()
+                .fill(if is_rec {
+                    tokens.err_bg
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(if is_rec {
+                    tokens.err_bg
+                } else {
+                    tokens.hover_bg
+                })
+                .on_press(on_rec)
+                .child(el().size(6.0, 6.0).radius(3.0).fill(if is_rec {
+                    Color::srgb(0xEF4444)
+                } else {
+                    tokens.fg_muted
+                }))
+                .child(
+                    text(rec_label)
+                        .font(TextStyle::new(9.5, if is_rec { 600.0 } else { 500.0 }).mono())
+                        .color(if is_rec {
+                            tokens.err_fg
+                        } else {
+                            tokens.fg_muted
+                        })
+                        .single_line(),
+                );
+            right_group = right_group.child(rec_btn);
+        }
+        if let Some(on_bc) = actions.on_toggle_broadcast {
+            let bc_active = actions.broadcast_selected;
+            let bc_btn = el()
+                .key(format!("pane-{}-broadcast-btn", self.pane_id.0))
+                .role("button")
+                .label("切换多窗格广播输入")
+                .h(20.0)
+                .px(6.0)
+                .radius(4.0)
+                .items_center()
+                .justify_center()
+                .fill(if bc_active {
+                    if actions.broadcast_has_prod {
+                        tokens.err_bg
+                    } else {
+                        tokens.switch_on_bg.alpha(0.18)
+                    }
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_fill(tokens.hover_bg)
+                .on_press(on_bc)
+                .child(
+                    text("广播")
+                        .font(TextStyle::new(9.5, if bc_active { 600.0 } else { 500.0 }))
+                        .color(if bc_active {
+                            if actions.broadcast_has_prod {
+                                tokens.err_fg
+                            } else {
+                                tokens.switch_on_bg
+                            }
+                        } else {
+                            tokens.fg_muted
+                        })
+                        .single_line(),
+                );
+            right_group = right_group.child(bc_btn);
+        }
         if actions.on_find.is_some() {
             right_group = right_group.child(ghost_icon_btn(
                 format!("pane-{}-find-btn", self.pane_id.0),
@@ -2209,7 +2317,13 @@ impl TerminalSurfaceState {
         };
 
         let pane_badge = EnvironmentTokens::badge_for(summary.environment, tokens.dark);
-        let (border_w, border_color) = if self.focused {
+        let (border_w, border_color) = if actions.broadcast_selected {
+            if actions.broadcast_has_prod {
+                (2.0, Color::srgb(0xEF4444))
+            } else {
+                (2.0, tokens.switch_on_bg)
+            }
+        } else if self.focused {
             match summary.environment {
                 Environment::Prod => (tokens.focused_pane_border_width, tokens.focused_pane_border),
                 Environment::Staging => {
@@ -2222,11 +2336,12 @@ impl TerminalSurfaceState {
             (1.0, tokens.unfocused_pane_border)
         };
 
-        let highlight_focus_ring = self.focused
-            && matches!(
-                summary.environment,
-                Environment::Prod | Environment::Staging
-            );
+        let highlight_focus_ring = actions.broadcast_selected
+            || (self.focused
+                && matches!(
+                    summary.environment,
+                    Environment::Prod | Environment::Staging
+                ));
 
         let mut frame = col()
             .key(pane_frame_key(self.pane_id))

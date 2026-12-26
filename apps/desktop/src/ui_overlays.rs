@@ -145,6 +145,18 @@ pub const SETTINGS_PLUGIN_RELOAD_CARD_KEY: &str = "settings-plugin-reload-card";
 pub const SETTINGS_PLUGIN_RELOAD_BTN_KEY: &str = "settings-plugin-reload-btn";
 pub const SETTINGS_PLUGIN_RELOAD_ERROR_KEY: &str = "settings-plugin-reload-error";
 pub const SETTINGS_PLUGIN_RELOAD_NOTICE_KEY: &str = "settings-plugin-reload-notice";
+pub const SETTINGS_RECORDING_CARD_KEY: &str = "settings-session-recording-card";
+pub const SETTINGS_PROD_AUTO_RECORD_TOGGLE_KEY: &str = "settings-prod-auto-record-toggle";
+pub const SETTINGS_SESSION_LOG_DIR_INPUT_KEY: &str = "settings-session-log-dir-input";
+pub const SETTINGS_SESSION_LOG_DIR_SAVE_BTN_KEY: &str = "settings-session-log-dir-save-btn";
+pub const LAUNCH_LOCAL_SHELL_BTN_KEY: &str = "vard-launch-local-shell-btn";
+pub const BROADCAST_BANNER_KEY: &str = "vard-broadcast-banner";
+pub const BROADCAST_SELECT_ALL_BTN_KEY: &str = "vard-broadcast-select-all-btn";
+pub const BROADCAST_EXIT_BTN_KEY: &str = "vard-broadcast-exit-btn";
+
+pub fn broadcast_pane_chip_key(pane_id: PaneId) -> String {
+    format!("vard-broadcast-pane-chip-{}", pane_id.0)
+}
 
 /// Minimum required character length for a Vault master password.
 pub const MIN_MASTER_PASSWORD_CHARS: usize = 6;
@@ -471,6 +483,8 @@ pub enum ContextMenuAction {
         axis: app_kernel::SplitAxis,
     },
     PaneOpenTransportInspector,
+    PaneToggleBroadcast,
+    PaneToggleRecording(PaneId),
     PaneClose(PaneId),
     SftpOpenDir {
         host_id: HostId,
@@ -650,6 +664,8 @@ pub struct PluginSettingsFormState {
     pub log_case_sensitive: bool,
     pub log_error: Option<String>,
     pub reload_notice: Option<String>,
+    pub session_log_dir_edit: TextEdit,
+    pub recording_notice: Option<String>,
 }
 
 impl PluginSettingsFormState {
@@ -660,6 +676,7 @@ impl PluginSettingsFormState {
         self.log_keyword_edit.replace_text("");
         self.log_error = None;
         self.reload_notice = None;
+        self.recording_notice = None;
     }
 }
 
@@ -749,6 +766,7 @@ impl DesktopShellUi {
 }
 
 /// Builds the OpenCode-style centered cold-start / New Tab Launch canvas (`ref_01_launch_dark.png`).
+#[allow(clippy::too_many_arguments)]
 pub fn build_launch_canvas(
     hosts: &[HostSummary],
     launch_input_edit: &TextEdit,
@@ -756,6 +774,7 @@ pub fn build_launch_canvas(
     on_connect_host: impl Fn(&mut DesktopApp, HostId, &mut Tx) + Copy + 'static,
     on_new_host: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
     on_open_palette: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    on_open_local_shell: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
 ) -> El {
     let brand_header = row()
         .w_full()
@@ -1002,6 +1021,23 @@ pub fn build_launch_canvas(
                     text("⌘K 搜索主机")
                         .font(TextStyle::new(12.0, 400.0))
                         .color(tokens.fg_secondary),
+                ),
+        )
+        .child(
+            el().key(LAUNCH_LOCAL_SHELL_BTN_KEY)
+                .role("button")
+                .label("新建本地终端")
+                .px(6.0)
+                .py(2.0)
+                .radius(4.0)
+                .hover_fill(tokens.hover_bg)
+                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    on_open_local_shell(app, tx);
+                })
+                .child(
+                    text(">_ 新建本地终端")
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(tokens.switch_on_bg),
                 ),
         );
 
@@ -2010,6 +2046,7 @@ pub struct SettingsModalProps<'a> {
     pub plugin_settings: &'a PluginSettings,
     pub plugin_status: &'a PluginRuntimeStatusProjection,
     pub plugin_ui: &'a PluginSettingsFormState,
+    pub prod_auto_record_sessions: bool,
 }
 
 /// Bundled action callbacks dispatched from the 4-tab Settings modal.
@@ -2057,6 +2094,7 @@ pub fn build_settings_modal(
         plugin_settings,
         plugin_status,
         plugin_ui,
+        prod_auto_record_sessions,
     } = props;
     let SettingsModalCallbacks {
         on_select_tab,
@@ -2392,6 +2430,7 @@ pub fn build_settings_modal(
             plugin_settings,
             plugin_status,
             plugin_ui,
+            prod_auto_record_sessions,
             tokens,
             on_plugin_command,
         ),
@@ -4478,6 +4517,7 @@ fn build_plugins_settings_tab(
     plugin_settings: &PluginSettings,
     plugin_status: &PluginRuntimeStatusProjection,
     plugin_ui: &PluginSettingsFormState,
+    prod_auto_record_sessions: bool,
     tokens: &EnvironmentTokens,
     on_plugin_command: impl Fn(&mut DesktopApp, AppCommand, &mut Tx) + Copy + 'static,
 ) -> El {
@@ -5364,7 +5404,151 @@ fn build_plugins_settings_tab(
         );
     }
 
-    tab_col.child(reload_card)
+    let mut recording_card = col()
+        .key(SETTINGS_RECORDING_CARD_KEY)
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(10.0)
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("prod 环境自动记录")
+                                .font(TextStyle::new(12.0, 600.0))
+                                .color(tokens.terminal_fg),
+                        )
+                        .child(
+                            text("默认仅通过窗格标题栏或右键菜单手动开始/停止 .cast 会话录制；启用后，新打开的生产环境窗格将自动后台写入 asciinema v2 录像。")
+                                .font(TextStyle::new(11.0, 400.0).lh(15.0))
+                                .color(tokens.fg_muted)
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    app_kit::square_switch(prod_auto_record_sessions, tokens)
+                        .key(SETTINGS_PROD_AUTO_RECORD_TOGGLE_KEY)
+                        .label("prod 环境自动记录")
+                        .hide_label()
+                        .on_toggle_tx(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            let next = !app.host.prod_auto_record_sessions();
+                            on_plugin_command(
+                                app,
+                                AppCommand::SetProdAutoRecordSessions { enabled: next },
+                                tx,
+                            );
+                        })
+                        .build(&tokens.kit),
+                ),
+        )
+        .child(
+            row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    row()
+                        .key(SETTINGS_SESSION_LOG_DIR_INPUT_KEY)
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .h(28.0)
+                        .px(8.0)
+                        .items_center()
+                        .radius(6.0)
+                        .fill(tokens.chrome_bg)
+                        .border(1.0, tokens.border_strong)
+                        .child(
+                            el().w(0.0).grow(1.0).min_w(0.0).child(
+                                TextInput::new(&plugin_ui.session_log_dir_edit)
+                                    .label("录像输出目录")
+                                    .placeholder("录像目录（默认 ~/.vard/recordings）")
+                                    .plain()
+                                    .width(None)
+                                    .height(22.0)
+                                    .text_style(TextStyle::new(11.5, 400.0).mono().lh(16.0))
+                                    .on_edit(|app: &mut DesktopApp| {
+                                        &mut app
+                                            .app_state
+                                            .shell_ui
+                                            .plugin_settings_ui
+                                            .session_log_dir_edit
+                                    })
+                                    .on_change(|app: &mut DesktopApp, _tx: &mut Tx| {
+                                        app.app_state.shell_ui.plugin_settings_ui.recording_notice =
+                                            None;
+                                    })
+                                    .build(&tokens.kit),
+                            ),
+                        ),
+                )
+                .child(
+                    el().key(SETTINGS_SESSION_LOG_DIR_SAVE_BTN_KEY)
+                        .role("button")
+                        .label("保存录像目录")
+                        .h(28.0)
+                        .px(10.0)
+                        .radius(6.0)
+                        .items_center()
+                        .justify_center()
+                        .fill(tokens.chrome_bg)
+                        .border(1.0, tokens.border_strong)
+                        .hover_fill(tokens.hover_bg)
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            let dir = app
+                                .app_state
+                                .shell_ui
+                                .plugin_settings_ui
+                                .session_log_dir_edit
+                                .text
+                                .trim()
+                                .to_owned();
+                            let opt = (!dir.is_empty()).then_some(dir);
+                            on_plugin_command(app, AppCommand::SetSessionLogDir { dir: opt }, tx);
+                            app.app_state.shell_ui.plugin_settings_ui.recording_notice =
+                                Some("已保存会话录像目录设置。".to_owned());
+                        })
+                        .child(
+                            text("保存目录")
+                                .font(TextStyle::new(11.0, 500.0))
+                                .color(tokens.terminal_fg)
+                                .single_line(),
+                        ),
+                ),
+        );
+
+    if let Some(notice) = plugin_ui.recording_notice.as_deref() {
+        recording_card = recording_card.child(
+            el().key("settings-session-recording-notice")
+                .w_full()
+                .px(10.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(tokens.ok_bg)
+                .child(
+                    text(notice)
+                        .font(TextStyle::new(11.0, 500.0).lh(15.0))
+                        .color(tokens.ok_fg)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    }
+
+    tab_col.child(reload_card).child(recording_card)
 }
 
 fn format_utc_hms(unix_secs: u64) -> String {

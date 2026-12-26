@@ -136,6 +136,9 @@ pub struct VaultHostEntry {
     /// `None` inherits read-only `ProxyCommand` from `~/.ssh/config` if present.
     #[serde(default)]
     pub proxy: Option<VaultProxyConfig>,
+    /// Optional per-**Host** `.cast` session recording override (`None` inherits global policy).
+    #[serde(default)]
+    pub auto_record_session: Option<bool>,
 }
 
 impl Zeroize for VaultHostEntry {
@@ -230,6 +233,14 @@ pub struct VaultSettings {
     /// Minimum command duration (seconds) before a background **Tab** alerts on exit 0.
     #[serde(default = "default_command_alert_threshold_secs")]
     pub command_alert_threshold_secs: u64,
+    /// Opt-in automatic `.cast` session recording for newly opened `prod` **Panes**
+    /// (defaults to `false`: manual start/stop by default).
+    #[serde(default)]
+    pub prod_auto_record_sessions: bool,
+    /// Optional custom directory for `.cast` session recordings (`None` defaults to
+    /// `~/.vard/recordings`).
+    #[serde(default)]
+    pub session_log_dir: Option<String>,
 }
 
 impl Default for VaultSettings {
@@ -241,6 +252,8 @@ impl Default for VaultSettings {
             plugins: PluginSettings::default(),
             terminal_appearance: TerminalAppearanceSettings::default(),
             command_alert_threshold_secs: DEFAULT_COMMAND_ALERT_THRESHOLD_SECS,
+            prod_auto_record_sessions: false,
+            session_log_dir: None,
         }
     }
 }
