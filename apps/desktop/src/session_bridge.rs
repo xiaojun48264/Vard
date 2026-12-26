@@ -258,6 +258,22 @@ impl DesktopSessionBridge {
         rebound
     }
 
+    /// Updates `auto_tmux_session` and `forward_agent` on all currently open Panes for `host_id`
+    /// so subsequent reconnects pick up edits saved through Host Editor.
+    pub fn update_host_pane_settings(
+        &mut self,
+        host_id: HostId,
+        auto_tmux_session: Option<String>,
+        forward_agent: bool,
+    ) {
+        for entry in self.panes.values_mut() {
+            if entry.summary.host_id == host_id {
+                entry.auto_tmux_session = auto_tmux_session.clone();
+                entry.pty_config.forward_agent = forward_agent;
+            }
+        }
+    }
+
     /// Synchronously wakes any active reconnect backoff sleep for `host_id` (non-blocking, Red
     /// Line #4).
     pub fn trigger_manual_reconnect_host(&self, host_id: HostId) -> bool {

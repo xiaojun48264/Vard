@@ -35,6 +35,7 @@ use crate::known_hosts::{
 use crate::pool::PtyChannelConfig;
 use crate::reconnect::{
     DEFAULT_KEEPALIVE_INTERVAL, DEFAULT_KEEPALIVE_MAX, DisconnectNotice, ReconnectPolicy,
+    build_tmux_attach_command,
 };
 use crate::totp::TotpAuthMode;
 use crate::{AuthChallenge, AuthChallengeKind, AuthResponse, TransportKey, TransportSessionState};
@@ -65,7 +66,7 @@ pub fn map_pty_signal(signal: PtySignal) -> Sig {
 }
 
 /// How `ssh-core` connects to an SSH Agent.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum AgentConnector {
     /// Platform default SSH Agent (`SSH_AUTH_SOCK` on Unix; OpenSSH named pipe / Pageant on Windows).
     System,
@@ -210,8 +211,15 @@ pub struct SshConnectConfig {
     pub keepalive_max: usize,
     /// Automatic exponential-backoff reconnect policy for established **Transport Sessions**.
     pub reconnect_policy: ReconnectPolicy,
-    /// Optional `tmux` session name to automatically attach on fresh PTY channels after reconnect.
+    /// Optional `tmux` session name to automatically attach on newly opened and reconnected PTY channels.
     pub auto_tmux_session: Option<String>,
+    /// Whether to request OpenSSH SSH Agent forwarding (`auth-agent-req@openssh.com`) and proxy
+    /// server-opened `auth-agent@openssh.com` channels to `forward_agent_connector`.
+    /// Defaults to `false` for least-privilege security.
+    pub forward_agent: bool,
+    /// Local SSH Agent connector used when `forward_agent` is enabled (defaults to
+    /// [`AgentConnector::System`]).
+    pub forward_agent_connector: AgentConnector,
 }
 
 impl fmt::Debug for SshConnectConfig {
@@ -236,6 +244,8 @@ impl fmt::Debug for SshConnectConfig {
             .field("keepalive_max", &self.keepalive_max)
             .field("reconnect_policy", &self.reconnect_policy)
             .field("auto_tmux_session", &self.auto_tmux_session)
+            .field("forward_agent", &self.forward_agent)
+            .field("forward_agent_connector", &self.forward_agent_connector)
             .finish()
     }
 }
@@ -268,6 +278,8 @@ impl SshConnectConfig {
             keepalive_max: DEFAULT_KEEPALIVE_MAX,
             reconnect_policy: ReconnectPolicy::default(),
             auto_tmux_session: None,
+            forward_agent: false,
+            forward_agent_connector: AgentConnector::System,
         }
     }
 
@@ -461,6 +473,13 @@ pub(crate) fn validate_jump_chain(
     Ok(())
 }
 
+pub(crate) fn initial_tmux_command(auto_tmux_session: Option<&str>) -> Option<String> {
+    auto_tmux_session
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(build_tmux_attach_command)
+}
+
 /// Notification context passed to `run_pty_channel_io` to emit `SshEvent::ChannelOpened`
 /// once `request_pty` and `request_shell` succeed.
 pub(crate) struct ChannelOpenedNotifier<'a> {
@@ -507,6 +526,9 @@ pub(crate) async fn run_pty_channel_io(
             &[],
         )
         .await?;
+    if pty.forward_agent {
+        write_half.agent_forward(true).await?;
+    }
     write_half.request_shell(true).await?;
 
     if let Some(cmd) = initial_command
@@ -698,12 +720,27 @@ pub(crate) struct VardClientHandler {
     pub(crate) wake: Arc<dyn Fn() + Send + Sync>,
     pub(crate) forwarded_tcpip: Arc<ForwardedTcpipRegistry>,
     pub(crate) tx_disconnect: Option<oneshot::Sender<DisconnectNotice>>,
+    pub(crate) forward_agent: bool,
+    pub(crate) forward_agent_connector: AgentConnector,
+    pub(crate) agent_forward_cancel: tokio::sync::watch::Sender<bool>,
 }
 
 impl Drop for VardClientHandler {
     fn drop(&mut self) {
+        let _ = self.agent_forward_cancel.send(true);
         if let Some(tx) = self.tx_disconnect.take() {
             let _ = tx.send(DisconnectNotice::transport_closed());
+        }
+    }
+}
+
+async fn wait_for_agent_forward_cancel(cancel_rx: &mut tokio::sync::watch::Receiver<bool>) {
+    if *cancel_rx.borrow() {
+        return;
+    }
+    while cancel_rx.changed().await.is_ok() {
+        if *cancel_rx.borrow() {
+            return;
         }
     }
 }
@@ -843,10 +880,41 @@ impl client::Handler for VardClientHandler {
         Ok(())
     }
 
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        channel: russh::Channel<client::Msg>,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        if !self.forward_agent {
+            reply
+                .reject(russh::ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
+        let Ok(agent) = connect_agent(&self.forward_agent_connector).await else {
+            reply.reject(russh::ChannelOpenFailure::ConnectFailed).await;
+            return Ok(());
+        };
+        reply.accept().await;
+        let mut agent_stream = agent.into_inner();
+        let mut channel_stream = channel.into_stream();
+        let mut cancel_rx = self.agent_forward_cancel.subscribe();
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = wait_for_agent_forward_cancel(&mut cancel_rx) => {}
+                _ = tokio::io::copy_bidirectional(&mut channel_stream, &mut agent_stream) => {}
+            }
+        });
+        Ok(())
+    }
+
     async fn disconnected(
         &mut self,
         reason: client::DisconnectReason<Self::Error>,
     ) -> Result<(), Self::Error> {
+        let _ = self.agent_forward_cancel.send(true);
         let notice = match &reason {
             client::DisconnectReason::ReceivedDisconnect(info) => DisconnectNotice {
                 reason: if info.message.is_empty() {
@@ -968,6 +1036,9 @@ async fn run_ssh_session_inner(
             wake: Arc::clone(wake),
             forwarded_tcpip: Arc::new(ForwardedTcpipRegistry::new()),
             tx_disconnect: None,
+            forward_agent: false,
+            forward_agent_connector: AgentConnector::System,
+            agent_forward_cancel: tokio::sync::watch::channel(false).0,
         };
 
         let mut hop_handle = if let Some(prev) = hop_handles.last() {
@@ -1015,6 +1086,9 @@ async fn run_ssh_session_inner(
         wake: Arc::clone(wake),
         forwarded_tcpip: Arc::new(ForwardedTcpipRegistry::new()),
         tx_disconnect: None,
+        forward_agent: config.forward_agent,
+        forward_agent_connector: config.forward_agent_connector.clone(),
+        agent_forward_cancel: tokio::sync::watch::channel(false).0,
     };
 
     let mut handle = match if let Some(last_hop) = hop_handles.last() {
@@ -1057,8 +1131,17 @@ async fn run_ssh_session_inner(
     .await;
 
     let pty = PtyChannelConfig::from_connect_config(config);
-    let exit_status =
-        run_pty_channel_io(channel, &pty, tx_pty_output, rx_pty_input, None, None, None).await?;
+    let initial_command = initial_tmux_command(config.auto_tmux_session.as_deref());
+    let exit_status = run_pty_channel_io(
+        channel,
+        &pty,
+        tx_pty_output,
+        rx_pty_input,
+        None,
+        None,
+        initial_command,
+    )
+    .await?;
 
     let _ = handle
         .disconnect(Disconnect::ByApplication, "session ended", "en")

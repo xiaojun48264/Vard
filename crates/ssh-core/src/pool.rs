@@ -30,10 +30,10 @@ use vt_core::{PTY_OUTPUT_CHANNEL_CAPACITY, PtyOutbound};
 use crate::error::SshError;
 use crate::reconnect::DisconnectNotice;
 use crate::session::{
-    ChannelOpenedNotifier, ForwardedTcpipChannel, ForwardedTcpipRegistry, JumpHopConfig,
-    SshConnectConfig, SshEvent, VardClientHandler, authenticate_credentials,
-    build_russh_client_config, emit_event, resolve_known_hosts_path, run_pty_channel_io,
-    validate_jump_chain,
+    AgentConnector, ChannelOpenedNotifier, ForwardedTcpipChannel, ForwardedTcpipRegistry,
+    JumpHopConfig, SshConnectConfig, SshEvent, VardClientHandler, authenticate_credentials,
+    build_russh_client_config, emit_event, initial_tmux_command, resolve_known_hosts_path,
+    run_pty_channel_io, validate_jump_chain,
 };
 use crate::{AuthChallenge, TransportKey, TransportSessionState};
 
@@ -61,6 +61,7 @@ pub struct PtyChannelConfig {
     pub rows: u16,
     pub pixel_w: u16,
     pub pixel_h: u16,
+    pub forward_agent: bool,
 }
 
 impl PtyChannelConfig {
@@ -71,6 +72,7 @@ impl PtyChannelConfig {
             rows: cfg.initial_rows,
             pixel_w: cfg.initial_pixel_w,
             pixel_h: cfg.initial_pixel_h,
+            forward_agent: cfg.forward_agent,
         }
     }
 }
@@ -83,6 +85,7 @@ impl Default for PtyChannelConfig {
             rows: 24,
             pixel_w: 0,
             pixel_h: 0,
+            forward_agent: false,
         }
     }
 }
@@ -135,6 +138,8 @@ pub struct PendingPooledPty {
 struct PoolSlotKey {
     transport_key: TransportKey,
     jump_endpoints: Vec<(HostId, String, String, u16)>,
+    forward_agent: bool,
+    forward_agent_connector: Option<AgentConnector>,
 }
 
 impl PoolSlotKey {
@@ -142,6 +147,10 @@ impl PoolSlotKey {
         Self {
             transport_key: config.transport_key(),
             jump_endpoints: config.jump_endpoints(),
+            forward_agent: config.forward_agent,
+            forward_agent_connector: config
+                .forward_agent
+                .then(|| config.forward_agent_connector.clone()),
         }
     }
 }
@@ -361,6 +370,14 @@ impl PooledTransportHandle {
         &self,
         pty: PtyChannelConfig,
     ) -> Result<MultiplexedPtyChannel, SshError> {
+        self.open_pty_channel_with_initial_command(pty, None).await
+    }
+
+    async fn open_pty_channel_with_initial_command(
+        &self,
+        pty: PtyChannelConfig,
+        initial_command: Option<String>,
+    ) -> Result<MultiplexedPtyChannel, SshError> {
         let channel = self.open_session_channel().await?;
         let (tx_pty_output, rx_pty_output) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
         let (tx_pty_input, rx_pty_input) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
@@ -385,7 +402,7 @@ impl PooledTransportHandle {
                     pane_id: None,
                 }),
                 None,
-                None,
+                initial_command,
             )
             .await
             {
@@ -664,8 +681,12 @@ impl SessionPool {
         config: &SshConnectConfig,
     ) -> Result<MultiplexedPtyChannel, SshError> {
         let transport = self.acquire_session(config).await?;
+        let initial_command = initial_tmux_command(config.auto_tmux_session.as_deref());
         transport
-            .open_pty_channel(PtyChannelConfig::from_connect_config(config))
+            .open_pty_channel_with_initial_command(
+                PtyChannelConfig::from_connect_config(config),
+                initial_command,
+            )
             .await
     }
 
@@ -748,6 +769,7 @@ impl SessionPool {
             };
 
             let _keepalive = transport.inner;
+            let initial_command = initial_tmux_command(config.auto_tmux_session.as_deref());
             match run_pty_channel_io(
                 channel,
                 &pty,
@@ -760,7 +782,7 @@ impl SessionPool {
                     pane_id,
                 }),
                 None,
-                None,
+                initial_command,
             )
             .await
             {
@@ -1268,6 +1290,9 @@ impl SessionPool {
             wake: Arc::clone(&self.inner.wake),
             forwarded_tcpip: Arc::clone(&forwarded_tcpip),
             tx_disconnect: Some(tx_disconnect),
+            forward_agent: config.forward_agent,
+            forward_agent_connector: config.forward_agent_connector.clone(),
+            agent_forward_cancel: watch::channel(false).0,
         };
 
         let mut handle = if let Some(ref bastion) = parent {
