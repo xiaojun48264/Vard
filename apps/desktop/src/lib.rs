@@ -635,17 +635,26 @@ impl DesktopApp {
             ContextMenuAction::SftpDownload {
                 host_id,
                 remote_path,
+                is_dir,
             } => {
-                let filename = remote_path.rsplit('/').next().unwrap_or("download");
-                let local_path = std::env::temp_dir().join(filename);
-                self.dispatch_input(
-                    TickInput::Command(AppCommand::SftpDownloadFile {
+                let local_target = self
+                    .app_state
+                    .sftp
+                    .download_path_for_remote_path(&remote_path);
+                let cmd = if is_dir {
+                    AppCommand::SftpDownloadDir {
                         host_id,
                         remote_path,
-                        local_path,
-                    }),
-                    tx,
-                );
+                        local_dir: local_target,
+                    }
+                } else {
+                    AppCommand::SftpDownloadFile {
+                        host_id,
+                        remote_path,
+                        local_path: local_target,
+                    }
+                };
+                self.dispatch_input(TickInput::Command(cmd), tx);
             }
             ContextMenuAction::SftpRename(path) => {
                 if self.app_state.sftp.open_rename_prompt_for(&path) {
@@ -672,25 +681,9 @@ impl DesktopApp {
                 host_label,
                 env,
             } => {
-                let kind = if is_dir { "目录" } else { "文件" };
-                self.app_state.shell_ui.delete_confirm = Some(DeleteConfirmState {
-                    badge: if env == Environment::Prod {
-                        "远端删除 · 生产环境"
-                    } else {
-                        "远端删除"
-                    }
-                    .to_owned(),
-                    env: Some(env),
-                    host_name: Some(host_label),
-                    title: format!("确认永久删除远端{kind}？"),
-                    desc: "将直接删除远端文件，无法撤销。".to_owned(),
-                    target_text: path.clone(),
-                    target: PendingDeleteTarget::SftpEntry {
-                        host_id,
-                        path,
-                        is_dir,
-                    },
-                });
+                self.app_state.shell_ui.delete_confirm = Some(
+                    ui_overlays::sftp_delete_confirm_state(host_id, path, is_dir, host_label, env),
+                );
             }
         }
     }
@@ -723,6 +716,7 @@ impl DesktopApp {
                         host_id,
                         path,
                         is_dir,
+                        recursive: is_dir,
                     }),
                     tx,
                 );
@@ -2044,6 +2038,17 @@ fn build_unified_right_drawer(app: &DesktopApp, tokens: &EnvironmentTokens) -> E
                                         path: entry.path.clone(),
                                     },
                                 });
+                                v.push(ContextMenuEntry::Action {
+                                    label: "下载目录到本地".to_owned(),
+                                    kbd: None,
+                                    danger: false,
+                                    disabled: false,
+                                    action: ContextMenuAction::SftpDownload {
+                                        host_id,
+                                        remote_path: entry.path.clone(),
+                                        is_dir: true,
+                                    },
+                                });
                             } else {
                                 v.push(ContextMenuEntry::Action {
                                     label: "安全编辑（Diff 预览）".to_owned(),
@@ -2063,6 +2068,7 @@ fn build_unified_right_drawer(app: &DesktopApp, tokens: &EnvironmentTokens) -> E
                                     action: ContextMenuAction::SftpDownload {
                                         host_id,
                                         remote_path: entry.path.clone(),
+                                        is_dir: false,
                                     },
                                 });
                             }

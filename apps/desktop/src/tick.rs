@@ -2646,6 +2646,28 @@ fn route_command(
             true
         }
         AppCommand::SftpSetFollowCwd(enabled) => state.sftp.react_set_follow_cwd(enabled, host),
+        AppCommand::SftpRequestDelete {
+            host_id,
+            path,
+            is_dir,
+        } => {
+            let summary = host.focused_pane().and_then(|pid| host.pane_summary(pid));
+            let host_label = summary
+                .as_ref()
+                .map(|s| s.host_label.clone())
+                .or_else(|| {
+                    let lbl = state.sftp.active_host_label();
+                    (!lbl.is_empty()).then(|| lbl.to_owned())
+                })
+                .unwrap_or_else(|| "远程主机".to_owned());
+            let env = summary
+                .map(|s| s.environment)
+                .unwrap_or(state.active_tokens.environment);
+            state.shell_ui.delete_confirm = Some(crate::ui_overlays::sftp_delete_confirm_state(
+                host_id, path, is_dir, host_label, env,
+            ));
+            true
+        }
         cmd @ (AppCommand::SftpNavigate { .. }
         | AppCommand::SftpRefresh { .. }
         | AppCommand::SftpCreateDir { .. }
@@ -2653,6 +2675,7 @@ fn route_command(
         | AppCommand::SftpDelete { .. }
         | AppCommand::SftpUploadFiles { .. }
         | AppCommand::SftpDownloadFile { .. }
+        | AppCommand::SftpDownloadDir { .. }
         | AppCommand::SftpResumeTransfer { .. }
         | AppCommand::SftpCancelTransfer { .. }
         | AppCommand::SftpOpenRemoteEdit { .. }

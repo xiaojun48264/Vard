@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 use app_kernel::{
     HostId, SftpEvent, SftpTransferDirection, SftpTransferId, SftpTransferItem, SftpTransferStatus,
@@ -14,12 +15,23 @@ use parking_lot::Mutex;
 use tokio::sync::{Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
-use crate::client::{SftpClient, TransferOptions};
+use crate::client::{RecursiveTransferProgress, SftpClient, TransferOptions, TransferProgress};
 use crate::error::SftpError;
 
 /// Default maximum concurrent SFTP file transfers per manager.
 pub const DEFAULT_MAX_CONCURRENT_TRANSFERS: usize = 4;
 const EVENT_CHANNEL_CAPACITY: usize = 256;
+/// Minimum interval between non-terminal chunk progress events on the bounded channel so rapid
+/// chunks never starve terminal `Completed` / `Cancelled` / `Failed` events.
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(40);
+
+struct EnqueueRequest {
+    direction: SftpTransferDirection,
+    local_path: PathBuf,
+    remote_path: String,
+    options: TransferOptions,
+    is_recursive: bool,
+}
 
 struct TrackedTransfer {
     item: SftpTransferItem,
@@ -120,10 +132,35 @@ impl SftpTransferManager {
         self.enqueue_transfer(
             rt,
             client,
-            SftpTransferDirection::Upload,
-            local_path,
-            normalize_remote_path(&remote_path),
-            options,
+            EnqueueRequest {
+                direction: SftpTransferDirection::Upload,
+                local_path,
+                remote_path: normalize_remote_path(&remote_path),
+                options,
+                is_recursive: false,
+            },
+        )
+    }
+
+    /// Non-blocking enqueue of a recursive directory upload task onto `rt`.
+    pub fn enqueue_upload_dir(
+        &self,
+        rt: &tokio::runtime::Handle,
+        client: SftpClient,
+        local_dir: PathBuf,
+        remote_dir: String,
+        options: TransferOptions,
+    ) -> SftpTransferId {
+        self.enqueue_transfer(
+            rt,
+            client,
+            EnqueueRequest {
+                direction: SftpTransferDirection::Upload,
+                local_path: local_dir,
+                remote_path: normalize_remote_path(&remote_dir),
+                options,
+                is_recursive: true,
+            },
         )
     }
 
@@ -139,10 +176,35 @@ impl SftpTransferManager {
         self.enqueue_transfer(
             rt,
             client,
-            SftpTransferDirection::Download,
-            local_path,
-            normalize_remote_path(&remote_path),
-            options,
+            EnqueueRequest {
+                direction: SftpTransferDirection::Download,
+                local_path,
+                remote_path: normalize_remote_path(&remote_path),
+                options,
+                is_recursive: false,
+            },
+        )
+    }
+
+    /// Non-blocking enqueue of a recursive directory download task onto `rt`.
+    pub fn enqueue_download_dir(
+        &self,
+        rt: &tokio::runtime::Handle,
+        client: SftpClient,
+        remote_dir: String,
+        local_dir: PathBuf,
+        options: TransferOptions,
+    ) -> SftpTransferId {
+        self.enqueue_transfer(
+            rt,
+            client,
+            EnqueueRequest {
+                direction: SftpTransferDirection::Download,
+                local_path: local_dir,
+                remote_path: normalize_remote_path(&remote_dir),
+                options,
+                is_recursive: true,
+            },
         )
     }
 
@@ -298,23 +360,24 @@ impl SftpTransferManager {
         &self,
         rt: &tokio::runtime::Handle,
         client: SftpClient,
-        direction: SftpTransferDirection,
-        local_path: PathBuf,
-        remote_path: String,
-        options: TransferOptions,
+        req: EnqueueRequest,
     ) -> SftpTransferId {
         let id = SftpTransferId(self.inner.next_id.fetch_add(1, Ordering::Relaxed));
         let cancel = Arc::new(AtomicBool::new(false));
         let item = SftpTransferItem {
             id,
             host_id: client.host_id(),
-            direction,
-            local_path,
-            remote_path,
+            direction: req.direction,
+            local_path: req.local_path,
+            remote_path: req.remote_path,
             bytes_transferred: 0,
             total_bytes: None,
             resumed_from_offset: 0,
             status: SftpTransferStatus::Queued,
+            is_recursive: req.is_recursive,
+            files_completed: 0,
+            total_files: None,
+            current_file: None,
         };
 
         {
@@ -323,7 +386,7 @@ impl SftpTransferManager {
                 id,
                 TrackedTransfer {
                     item: item.clone(),
-                    options: options.clone(),
+                    options: req.options.clone(),
                     cancel: Arc::clone(&cancel),
                     user_cancelled: false,
                     task: None,
@@ -333,7 +396,7 @@ impl SftpTransferManager {
 
         self.inner
             .emit_event_nonblocking(SftpEvent::TransferUpdated(item.clone()));
-        let handle = self.spawn_transfer_task(rt, client, item, options, Arc::clone(&cancel));
+        let handle = self.spawn_transfer_task(rt, client, item, req.options, Arc::clone(&cancel));
         self.store_task_if_current(id, &cancel, handle);
         id
     }
@@ -395,66 +458,165 @@ impl SftpTransferManager {
                     .await;
             }
 
-            let inner_for_progress = Arc::clone(&inner);
-            let cancel_for_progress = Arc::clone(&cancel);
             let id = initial_item.id;
-            let on_progress = move |progress: crate::client::TransferProgress| {
-                if let Some(updated) =
-                    update_status_if_current(&inner_for_progress, id, &cancel_for_progress, |it| {
+            let final_item = if initial_item.is_recursive {
+                let inner_for_progress = Arc::clone(&inner);
+                let cancel_for_progress = Arc::clone(&cancel);
+                let mut last_emit: Option<Instant> = None;
+                let mut last_files_completed: u64 = u64::MAX;
+                let mut last_current_file: Option<String> = None;
+                let on_recursive_progress = move |progress: RecursiveTransferProgress| {
+                    let should_emit = last_emit
+                        .is_none_or(|t| t.elapsed() >= PROGRESS_EMIT_INTERVAL)
+                        || progress.files_completed != last_files_completed
+                        || progress.current_file != last_current_file
+                        || progress.bytes_transferred >= progress.total_bytes;
+                    if let Some(updated) = update_status_if_current(
+                        &inner_for_progress,
+                        id,
+                        &cancel_for_progress,
+                        |it| {
+                            it.bytes_transferred = progress.bytes_transferred;
+                            it.total_bytes = Some(progress.total_bytes);
+                            it.files_completed = progress.files_completed;
+                            it.total_files = Some(progress.total_files);
+                            it.current_file = progress.current_file.clone();
+                            it.status = SftpTransferStatus::Running;
+                            true
+                        },
+                    ) && should_emit
+                    {
+                        last_emit = Some(Instant::now());
+                        last_files_completed = progress.files_completed;
+                        last_current_file = progress.current_file;
+                        inner_for_progress
+                            .emit_event_nonblocking(SftpEvent::TransferUpdated(updated));
+                    }
+                };
+
+                let result = match initial_item.direction {
+                    SftpTransferDirection::Upload => {
+                        client
+                            .upload_dir_recursive(
+                                &initial_item.local_path,
+                                &initial_item.remote_path,
+                                options,
+                                &cancel,
+                                on_recursive_progress,
+                            )
+                            .await
+                    }
+                    SftpTransferDirection::Download => {
+                        client
+                            .download_dir_recursive(
+                                &initial_item.remote_path,
+                                &initial_item.local_path,
+                                options,
+                                &cancel,
+                                on_recursive_progress,
+                            )
+                            .await
+                    }
+                };
+
+                drop(_active_guard);
+
+                match result {
+                    Ok(progress) => update_status_if_current(&inner, id, &cancel, |it| {
+                        it.bytes_transferred = progress.bytes_transferred;
+                        it.total_bytes = Some(progress.total_bytes);
+                        it.files_completed = progress.files_completed;
+                        it.total_files = Some(progress.total_files);
+                        it.current_file = None;
+                        it.status = SftpTransferStatus::Completed;
+                        true
+                    }),
+                    Err(SftpError::Cancelled) => {
+                        update_status_if_current(&inner, id, &cancel, |it| {
+                            it.current_file = None;
+                            it.status = SftpTransferStatus::Cancelled;
+                            true
+                        })
+                    }
+                    Err(err) => update_status_if_current(&inner, id, &cancel, |it| {
+                        it.current_file = None;
+                        it.status = SftpTransferStatus::Failed(err.to_string());
+                        true
+                    }),
+                }
+            } else {
+                let inner_for_progress = Arc::clone(&inner);
+                let cancel_for_progress = Arc::clone(&cancel);
+                let mut last_emit: Option<Instant> = None;
+                let on_progress = move |progress: TransferProgress| {
+                    let should_emit = last_emit
+                        .is_none_or(|t| t.elapsed() >= PROGRESS_EMIT_INTERVAL)
+                        || progress.bytes_transferred >= progress.total_bytes;
+                    if let Some(updated) = update_status_if_current(
+                        &inner_for_progress,
+                        id,
+                        &cancel_for_progress,
+                        |it| {
+                            it.bytes_transferred = progress.bytes_transferred;
+                            it.total_bytes = Some(progress.total_bytes);
+                            it.resumed_from_offset = progress.resumed_from_offset;
+                            it.status = SftpTransferStatus::Running;
+                            true
+                        },
+                    ) && should_emit
+                    {
+                        last_emit = Some(Instant::now());
+                        inner_for_progress
+                            .emit_event_nonblocking(SftpEvent::TransferUpdated(updated));
+                    }
+                };
+
+                let result = match initial_item.direction {
+                    SftpTransferDirection::Upload => {
+                        client
+                            .upload_file_resumable(
+                                &initial_item.local_path,
+                                &initial_item.remote_path,
+                                options,
+                                &cancel,
+                                on_progress,
+                            )
+                            .await
+                    }
+                    SftpTransferDirection::Download => {
+                        client
+                            .download_file_resumable(
+                                &initial_item.remote_path,
+                                &initial_item.local_path,
+                                options,
+                                &cancel,
+                                on_progress,
+                            )
+                            .await
+                    }
+                };
+
+                drop(_active_guard);
+
+                match result {
+                    Ok(progress) => update_status_if_current(&inner, id, &cancel, |it| {
                         it.bytes_transferred = progress.bytes_transferred;
                         it.total_bytes = Some(progress.total_bytes);
                         it.resumed_from_offset = progress.resumed_from_offset;
-                        it.status = SftpTransferStatus::Running;
+                        it.status = SftpTransferStatus::Completed;
                         true
-                    })
-                {
-                    inner_for_progress.emit_event_nonblocking(SftpEvent::TransferUpdated(updated));
+                    }),
+                    Err(SftpError::Cancelled) => {
+                        update_status_if_current(&inner, id, &cancel, |it| {
+                            it.status = SftpTransferStatus::Cancelled;
+                            true
+                        })
+                    }
+                    Err(err) => update_status_if_current(&inner, id, &cancel, |it| {
+                        it.status = SftpTransferStatus::Failed(err.to_string());
+                        true
+                    }),
                 }
-            };
-
-            let result = match initial_item.direction {
-                SftpTransferDirection::Upload => {
-                    client
-                        .upload_file_resumable(
-                            &initial_item.local_path,
-                            &initial_item.remote_path,
-                            options,
-                            &cancel,
-                            on_progress,
-                        )
-                        .await
-                }
-                SftpTransferDirection::Download => {
-                    client
-                        .download_file_resumable(
-                            &initial_item.remote_path,
-                            &initial_item.local_path,
-                            options,
-                            &cancel,
-                            on_progress,
-                        )
-                        .await
-                }
-            };
-
-            drop(_active_guard);
-
-            let final_item = match result {
-                Ok(progress) => update_status_if_current(&inner, id, &cancel, |it| {
-                    it.bytes_transferred = progress.bytes_transferred;
-                    it.total_bytes = Some(progress.total_bytes);
-                    it.resumed_from_offset = progress.resumed_from_offset;
-                    it.status = SftpTransferStatus::Completed;
-                    true
-                }),
-                Err(SftpError::Cancelled) => update_status_if_current(&inner, id, &cancel, |it| {
-                    it.status = SftpTransferStatus::Cancelled;
-                    true
-                }),
-                Err(err) => update_status_if_current(&inner, id, &cancel, |it| {
-                    it.status = SftpTransferStatus::Failed(err.to_string());
-                    true
-                }),
             };
 
             if let Some(item) = final_item {

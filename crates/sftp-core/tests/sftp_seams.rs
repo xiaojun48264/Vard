@@ -29,6 +29,9 @@ struct SftpServerMetrics {
     sftp_subsystem_count: AtomicUsize,
 }
 
+type SyntheticSymlinksMap = Arc<std::sync::Mutex<HashMap<String, String>>>;
+type VirtualFilesMap = Arc<std::sync::Mutex<HashMap<String, Vec<(String, PathBuf)>>>>;
+
 /// Real local-filesystem SFTP v3 server handler rooted at a temporary directory.
 struct LocalFsSftpHandler {
     root: PathBuf,
@@ -41,6 +44,12 @@ struct LocalFsSftpHandler {
     /// Optional fault injection: fail reads once cumulative read bytes exceed this limit.
     fail_reads_after: Option<Arc<AtomicUsize>>,
     read_bytes: usize,
+    /// Optional synthetic SFTP symlinks (remote symlink path -> target remote path) so symlink
+    /// safety tests run deterministically even on unprivileged Windows without Developer Mode.
+    synthetic_symlinks: SyntheticSymlinksMap,
+    /// Optional virtual filename aliases (parent remote dir -> (virtual name, backing real relative path))
+    /// so Windows tests can verify sanitization of filenames illegal on NTFS (e.g. `CON.txt`, `a:b`).
+    virtual_files: VirtualFilesMap,
 }
 
 impl LocalFsSftpHandler {
@@ -48,6 +57,8 @@ impl LocalFsSftpHandler {
         root: PathBuf,
         fail_writes_after: Option<Arc<AtomicUsize>>,
         fail_reads_after: Option<Arc<AtomicUsize>>,
+        synthetic_symlinks: SyntheticSymlinksMap,
+        virtual_files: VirtualFilesMap,
     ) -> Self {
         Self {
             root,
@@ -58,6 +69,8 @@ impl LocalFsSftpHandler {
             written_bytes: 0,
             fail_reads_after,
             read_bytes: 0,
+            synthetic_symlinks,
+            virtual_files,
         }
     }
 
@@ -97,7 +110,10 @@ impl LocalFsSftpHandler {
     fn metadata_to_attrs(meta: &fs::Metadata) -> FileAttributes {
         let mut attrs = FileAttributes::empty();
         attrs.size = Some(meta.len());
-        if meta.is_dir() {
+        if meta.file_type().is_symlink() {
+            attrs.set_symlink(true);
+            attrs.permissions = Some(attrs.permissions.unwrap_or(0) | 0o777);
+        } else if meta.is_dir() {
             attrs.set_dir(true);
             attrs.permissions = Some(attrs.permissions.unwrap_or(0) | 0o755);
         } else if meta.is_file() {
@@ -110,6 +126,27 @@ impl LocalFsSftpHandler {
             attrs.mtime = Some(dur.as_secs().min(u32::MAX as u64) as u32);
         }
         attrs
+    }
+
+    fn symlink_attrs() -> FileAttributes {
+        let mut attrs = FileAttributes::empty();
+        attrs.size = Some(0);
+        attrs.set_symlink(true);
+        attrs.permissions = Some(attrs.permissions.unwrap_or(0) | 0o777);
+        attrs
+    }
+
+    fn lookup_virtual_file(&self, canonical_remote: &str) -> Option<PathBuf> {
+        let (parent, name) = match canonical_remote.rfind('/') {
+            Some(0) => ("/", &canonical_remote[1..]),
+            Some(idx) => (&canonical_remote[..idx], &canonical_remote[idx + 1..]),
+            None => return None,
+        };
+        let guard = self.virtual_files.lock().expect("virtual_files lock");
+        let list = guard.get(parent)?;
+        list.iter()
+            .find(|(vname, _)| vname == name)
+            .map(|(_, backing)| self.root.join(backing))
     }
 
     fn map_io_err(err: std::io::Error) -> StatusCode {
@@ -152,7 +189,28 @@ impl russh_sftp::server::Handler for LocalFsSftpHandler {
     }
 
     async fn stat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-        let (host_path, _) = self.resolve_path(&path)?;
+        let (host_path, canonical) = self.resolve_path(&path)?;
+        if let Some(target) = self
+            .synthetic_symlinks
+            .lock()
+            .expect("symlinks lock")
+            .get(&canonical)
+            .cloned()
+        {
+            let (target_host, _) = self.resolve_path(&target)?;
+            let meta = fs::metadata(&target_host).map_err(Self::map_io_err)?;
+            return Ok(Attrs {
+                id,
+                attrs: Self::metadata_to_attrs(&meta),
+            });
+        }
+        if let Some(backing) = self.lookup_virtual_file(&canonical) {
+            let meta = fs::metadata(&backing).map_err(Self::map_io_err)?;
+            return Ok(Attrs {
+                id,
+                attrs: Self::metadata_to_attrs(&meta),
+            });
+        }
         let meta = fs::metadata(&host_path).map_err(Self::map_io_err)?;
         Ok(Attrs {
             id,
@@ -161,7 +219,25 @@ impl russh_sftp::server::Handler for LocalFsSftpHandler {
     }
 
     async fn lstat(&mut self, id: u32, path: String) -> Result<Attrs, Self::Error> {
-        let (host_path, _) = self.resolve_path(&path)?;
+        let (host_path, canonical) = self.resolve_path(&path)?;
+        if self
+            .synthetic_symlinks
+            .lock()
+            .expect("symlinks lock")
+            .contains_key(&canonical)
+        {
+            return Ok(Attrs {
+                id,
+                attrs: Self::symlink_attrs(),
+            });
+        }
+        if let Some(backing) = self.lookup_virtual_file(&canonical) {
+            let meta = fs::symlink_metadata(&backing).map_err(Self::map_io_err)?;
+            return Ok(Attrs {
+                id,
+                attrs: Self::metadata_to_attrs(&meta),
+            });
+        }
         let meta = fs::symlink_metadata(&host_path).map_err(Self::map_io_err)?;
         Ok(Attrs {
             id,
@@ -179,13 +255,37 @@ impl russh_sftp::server::Handler for LocalFsSftpHandler {
     }
 
     async fn opendir(&mut self, id: u32, path: String) -> Result<Handle, Self::Error> {
-        let (host_path, _) = self.resolve_path(&path)?;
+        let (host_path, canonical) = self.resolve_path(&path)?;
         let mut entries = Vec::new();
         for entry in fs::read_dir(&host_path).map_err(Self::map_io_err)? {
             let entry = entry.map_err(Self::map_io_err)?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            let meta = entry.metadata().map_err(Self::map_io_err)?;
+            // Mirror OpenSSH `sftp-server`: report lstat metadata so symlinks have FileType::Symlink.
+            let meta = fs::symlink_metadata(entry.path()).map_err(Self::map_io_err)?;
             entries.push(File::new(name, Self::metadata_to_attrs(&meta)));
+        }
+        {
+            let symlinks = self.synthetic_symlinks.lock().expect("symlinks lock");
+            for link_path in symlinks.keys() {
+                let (parent, name) = match link_path.rfind('/') {
+                    Some(0) => ("/", &link_path[1..]),
+                    Some(idx) => (&link_path[..idx], &link_path[idx + 1..]),
+                    None => continue,
+                };
+                if parent == canonical {
+                    entries.push(File::new(name.to_owned(), Self::symlink_attrs()));
+                }
+            }
+        }
+        {
+            let vfiles = self.virtual_files.lock().expect("virtual_files lock");
+            if let Some(list) = vfiles.get(&canonical) {
+                for (vname, backing) in list {
+                    let meta =
+                        fs::symlink_metadata(self.root.join(backing)).map_err(Self::map_io_err)?;
+                    entries.push(File::new(vname.clone(), Self::metadata_to_attrs(&meta)));
+                }
+            }
         }
         let handle = self.alloc_handle();
         self.open_dirs.insert(handle.clone(), Some(entries));
@@ -228,8 +328,28 @@ impl russh_sftp::server::Handler for LocalFsSftpHandler {
     }
 
     async fn remove(&mut self, id: u32, filename: String) -> Result<Status, Self::Error> {
-        let (host_path, _) = self.resolve_path(&filename)?;
-        fs::remove_file(&host_path).map_err(Self::map_io_err)?;
+        let (host_path, canonical) = self.resolve_path(&filename)?;
+        if self
+            .synthetic_symlinks
+            .lock()
+            .expect("symlinks lock")
+            .remove(&canonical)
+            .is_some()
+        {
+            return Ok(Status {
+                id,
+                status_code: StatusCode::Ok,
+                error_message: "Ok".to_owned(),
+                language_tag: "en-US".to_owned(),
+            });
+        }
+        let res = match fs::symlink_metadata(&host_path) {
+            Ok(meta) if meta.file_type().is_symlink() && host_path.is_dir() => {
+                fs::remove_dir(&host_path)
+            }
+            _ => fs::remove_file(&host_path),
+        };
+        res.map_err(Self::map_io_err)?;
         Ok(Status {
             id,
             status_code: StatusCode::Ok,
@@ -262,9 +382,10 @@ impl russh_sftp::server::Handler for LocalFsSftpHandler {
         pflags: OpenFlags,
         _attrs: FileAttributes,
     ) -> Result<Handle, Self::Error> {
-        let (host_path, _) = self.resolve_path(&filename)?;
+        let (host_path, canonical) = self.resolve_path(&filename)?;
+        let effective_path = self.lookup_virtual_file(&canonical).unwrap_or(host_path);
         let opts: fs::OpenOptions = pflags.into();
-        let file = opts.open(&host_path).map_err(Self::map_io_err)?;
+        let file = opts.open(&effective_path).map_err(Self::map_io_err)?;
         let handle = self.alloc_handle();
         self.open_files.insert(handle.clone(), file);
         Ok(Handle { id, handle })
@@ -349,6 +470,8 @@ struct SftpTestServer {
     channels: Arc<Mutex<HashMap<ChannelId, Channel<Msg>>>>,
     fail_writes_after: Option<Arc<AtomicUsize>>,
     fail_reads_after: Option<Arc<AtomicUsize>>,
+    synthetic_symlinks: SyntheticSymlinksMap,
+    virtual_files: VirtualFilesMap,
 }
 
 impl russh::server::Server for SftpTestServer {
@@ -364,6 +487,8 @@ impl russh::server::Server for SftpTestServer {
             channels: Arc::new(Mutex::new(HashMap::new())),
             fail_writes_after: self.fail_writes_after.clone(),
             fail_reads_after: self.fail_reads_after.clone(),
+            synthetic_symlinks: Arc::clone(&self.synthetic_symlinks),
+            virtual_files: Arc::clone(&self.virtual_files),
         }
     }
 }
@@ -438,6 +563,8 @@ impl russh::server::Handler for SftpTestServer {
                     self.root.clone(),
                     self.fail_writes_after.clone(),
                     self.fail_reads_after.clone(),
+                    Arc::clone(&self.synthetic_symlinks),
+                    Arc::clone(&self.virtual_files),
                 ),
             )
             .await;
@@ -467,6 +594,27 @@ async fn start_sftp_server_with_faults(
     Arc<SftpServerMetrics>,
     tokio::task::JoinHandle<()>,
 ) {
+    start_sftp_server_with_options(
+        root,
+        fail_writes_after,
+        fail_reads_after,
+        Arc::new(std::sync::Mutex::new(HashMap::new())),
+        Arc::new(std::sync::Mutex::new(HashMap::new())),
+    )
+    .await
+}
+
+async fn start_sftp_server_with_options(
+    root: &Path,
+    fail_writes_after: Option<Arc<AtomicUsize>>,
+    fail_reads_after: Option<Arc<AtomicUsize>>,
+    synthetic_symlinks: SyntheticSymlinksMap,
+    virtual_files: VirtualFilesMap,
+) -> (
+    SocketAddr,
+    Arc<SftpServerMetrics>,
+    tokio::task::JoinHandle<()>,
+) {
     let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("host key");
     let metrics = Arc::new(SftpServerMetrics::default());
     let mut server = SftpTestServer {
@@ -477,6 +625,8 @@ async fn start_sftp_server_with_faults(
         channels: Arc::new(Mutex::new(HashMap::new())),
         fail_writes_after,
         fail_reads_after,
+        synthetic_symlinks,
+        virtual_files,
     };
     let config = Arc::new(russh::server::Config {
         keys: vec![host_key],
@@ -1606,5 +1756,598 @@ async fn resume_interrupted_for_host_resumes_failed_transfers_and_skips_user_can
     sftp1.close().await.expect("close sftp1");
     pool.disconnect_all().await;
     tofu_task.abort();
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recursive_delete_removes_nested_tree_depth_first_and_unlinks_symlinks_without_following_targets()
+ {
+    let remote_root = TempDir::new().expect("remote tempdir");
+    fs::create_dir_all(remote_root.path().join("victim/sub/deep")).expect("mkdir victim");
+    fs::create_dir_all(remote_root.path().join("victim/empty")).expect("mkdir empty");
+    fs::write(remote_root.path().join("victim/root.txt"), b"root").expect("write root.txt");
+    fs::write(
+        remote_root.path().join("victim/sub/deep/leaf.txt"),
+        b"leaf-bytes",
+    )
+    .expect("write leaf.txt");
+
+    fs::create_dir_all(remote_root.path().join("protected")).expect("mkdir protected");
+    fs::write(
+        remote_root.path().join("protected/precious.txt"),
+        b"must-survive",
+    )
+    .expect("write precious.txt");
+
+    // Register a synthetic symlink inside /victim pointing to /protected (works even on
+    // unprivileged Windows without Developer Mode). Also create a real OS symlink if permitted.
+    let symlinks = Arc::new(std::sync::Mutex::new(HashMap::from([(
+        "/victim/link-to-protected".to_owned(),
+        "/protected".to_owned(),
+    )])));
+    #[cfg(unix)]
+    let _ = std::os::unix::fs::symlink(
+        remote_root.path().join("protected"),
+        remote_root.path().join("victim/os-link"),
+    );
+    #[cfg(windows)]
+    let _ = std::os::windows::fs::symlink_dir(
+        remote_root.path().join("protected"),
+        remote_root.path().join("victim/os-link"),
+    );
+
+    let (addr, _metrics, server_task) = start_sftp_server_with_options(
+        remote_root.path(),
+        None,
+        None,
+        Arc::clone(&symlinks),
+        Arc::new(std::sync::Mutex::new(HashMap::new())),
+    )
+    .await;
+
+    let kh_dir = TempDir::new().expect("kh tempdir");
+    let mut cfg = SshConnectConfig::new(
+        HostId(910),
+        addr.ip().to_string(),
+        addr.port(),
+        "ops",
+        SshAuthMethod::Password("secret".to_owned()),
+    );
+    cfg.known_hosts_path = Some(kh_dir.path().join("known_hosts"));
+
+    let (pool, feed) = SessionPool::new(|| {});
+    spawn_auto_tofu(feed.rx_auth_challenges);
+
+    let transport = pool.acquire_session(&cfg).await.expect("acquire transport");
+    let sftp = SftpClient::open_from_transport(&transport)
+        .await
+        .expect("open sftp");
+
+    // Verify `symlink_metadata` reports Symlink without dereferencing.
+    let link_meta = sftp
+        .symlink_metadata("/victim/link-to-protected")
+        .await
+        .expect("lstat symlink");
+    assert_eq!(link_meta.kind, SftpEntryKind::Symlink);
+
+    // Refuses to recursively delete root `/`.
+    assert!(matches!(
+        sftp.remove_dir_recursive("/").await,
+        Err(sftp_core::SftpError::InvalidPath(_))
+    ));
+
+    // Depth-first recursive delete removes /victim and all nested entries.
+    let removed = sftp
+        .remove_dir_recursive("/victim")
+        .await
+        .expect("remove_dir_recursive /victim");
+    assert!(
+        removed >= 6,
+        "expected at least 6 removed items, got {removed}"
+    );
+    assert!(
+        !remote_root.path().join("victim").exists(),
+        "/victim directory must be completely removed"
+    );
+    assert!(
+        !symlinks
+            .lock()
+            .expect("symlinks lock")
+            .contains_key("/victim/link-to-protected"),
+        "symlink entry itself must be unlinked"
+    );
+    assert_eq!(
+        fs::read(remote_root.path().join("protected/precious.txt"))
+            .expect("protected file must survive recursive delete"),
+        b"must-survive"
+    );
+
+    sftp.close().await.expect("close sftp");
+    pool.disconnect_all().await;
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recursive_upload_creates_nested_dirs_is_idempotent_skips_symlinks_and_supports_cancel() {
+    let remote_root = TempDir::new().expect("remote tempdir");
+    let local_root = TempDir::new().expect("local tempdir");
+
+    // Pre-create part of the remote hierarchy to verify idempotent directory creation.
+    fs::create_dir_all(remote_root.path().join("deploy/app/nested"))
+        .expect("pre-create remote dir");
+
+    let local_app = local_root.path().join("app");
+    fs::create_dir_all(local_app.join("nested/sub")).expect("mkdir local nested");
+    fs::create_dir_all(local_app.join("empty_dir")).expect("mkdir local empty");
+    let sibling_secret = local_root.path().join("outside_secret");
+    fs::create_dir_all(&sibling_secret).expect("mkdir sibling");
+    fs::write(sibling_secret.join("nope.txt"), b"must-not-upload").expect("write sibling secret");
+
+    let root_bytes = b"root-manifest-v1".to_vec();
+    let nested_bytes = deterministic_payload(77, 96 * 1024 + 333);
+    fs::write(local_app.join("manifest.txt"), &root_bytes).expect("write manifest");
+    fs::write(local_app.join("nested/sub/payload.bin"), &nested_bytes).expect("write payload");
+
+    // Attempt to create both a cyclic dir symlink and an external dir symlink (succeeds on Unix
+    // and Windows Developer Mode; harmlessly skipped on unprivileged Windows).
+    #[cfg(unix)]
+    {
+        let _ = std::os::unix::fs::symlink(&local_app, local_app.join("self_loop"));
+        let _ = std::os::unix::fs::symlink(&sibling_secret, local_app.join("escape_link"));
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::os::windows::fs::symlink_dir(&local_app, local_app.join("self_loop"));
+        let _ = std::os::windows::fs::symlink_dir(&sibling_secret, local_app.join("escape_link"));
+    }
+
+    let (addr, _metrics, server_task) = start_sftp_server(remote_root.path()).await;
+    let kh_dir = TempDir::new().expect("kh tempdir");
+    let mut cfg = SshConnectConfig::new(
+        HostId(911),
+        addr.ip().to_string(),
+        addr.port(),
+        "ops",
+        SshAuthMethod::Password("secret".to_owned()),
+    );
+    cfg.known_hosts_path = Some(kh_dir.path().join("known_hosts"));
+
+    let (pool, feed) = SessionPool::new(|| {});
+    spawn_auto_tofu(feed.rx_auth_challenges);
+
+    let transport = pool.acquire_session(&cfg).await.expect("acquire transport");
+    let sftp = SftpClient::open_from_transport(&transport)
+        .await
+        .expect("open sftp");
+
+    let cancel = AtomicBool::new(false);
+    let mut snapshots = Vec::new();
+    let final_progress = sftp
+        .upload_dir_recursive(
+            &local_app,
+            "/deploy/app",
+            TransferOptions {
+                chunk_size: 16 * 1024,
+                resume: false,
+            },
+            &cancel,
+            |p| snapshots.push(p),
+        )
+        .await
+        .expect("recursive upload must succeed");
+
+    let expected_total = (root_bytes.len() + nested_bytes.len()) as u64;
+    assert_eq!(final_progress.files_completed, 2);
+    assert_eq!(final_progress.total_files, 2);
+    assert_eq!(final_progress.bytes_transferred, expected_total);
+    assert_eq!(final_progress.total_bytes, expected_total);
+    assert!(
+        snapshots.iter().any(|s| s.current_file.is_some()),
+        "expected progress callbacks to report current_file"
+    );
+
+    assert_eq!(
+        fs::read(remote_root.path().join("deploy/app/manifest.txt")).expect("read remote manifest"),
+        root_bytes
+    );
+    assert_eq!(
+        fs::read(remote_root.path().join("deploy/app/nested/sub/payload.bin"))
+            .expect("read remote payload"),
+        nested_bytes
+    );
+    assert!(
+        remote_root.path().join("deploy/app/empty_dir").is_dir(),
+        "empty subdirectories must be preserved remotely"
+    );
+    assert!(
+        !remote_root.path().join("deploy/app/self_loop").exists()
+            && !remote_root.path().join("deploy/app/escape_link").exists(),
+        "symlinks must never be followed or uploaded during recursive upload"
+    );
+
+    // Mid-transfer cancellation aborts remaining queued child files cleanly.
+    let cancel_mid = AtomicBool::new(false);
+    let cancel_res = sftp
+        .upload_dir_recursive(
+            &local_app,
+            "/deploy/cancelled_app",
+            TransferOptions {
+                chunk_size: 16 * 1024,
+                resume: false,
+            },
+            &cancel_mid,
+            |p| {
+                if p.files_completed >= 1 {
+                    cancel_mid.store(true, Ordering::Release);
+                }
+            },
+        )
+        .await;
+    assert!(
+        matches!(cancel_res, Err(sftp_core::SftpError::Cancelled)),
+        "expected Cancelled after first file, got {cancel_res:?}"
+    );
+    assert!(
+        !remote_root
+            .path()
+            .join("deploy/cancelled_app/nested/sub/payload.bin")
+            .exists(),
+        "remaining child file must not be uploaded after cancellation"
+    );
+
+    sftp.close().await.expect("close sftp");
+    pool.disconnect_all().await;
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn recursive_download_mirrors_tree_sanitizes_segments_skips_symlinks_and_resumes() {
+    let remote_root = TempDir::new().expect("remote tempdir");
+    let local_root = TempDir::new().expect("local tempdir");
+
+    fs::create_dir_all(remote_root.path().join("bundle/sub/deep")).expect("mkdir bundle");
+    fs::create_dir_all(remote_root.path().join("bundle/empty_sub")).expect("mkdir empty_sub");
+    fs::create_dir_all(remote_root.path().join("outside")).expect("mkdir outside");
+    fs::create_dir_all(remote_root.path().join("_virtual_backing")).expect("mkdir backing");
+
+    let a_bytes = b"alpha-config".to_vec();
+    let b_bytes = deterministic_payload(88, 192 * 1024 + 77);
+    let con_bytes = b"reserved-device-content".to_vec();
+    let bad_bytes = b"metachar-content".to_vec();
+
+    fs::write(remote_root.path().join("bundle/a.txt"), &a_bytes).expect("write a.txt");
+    fs::write(remote_root.path().join("bundle/sub/deep/b.bin"), &b_bytes).expect("write b.bin");
+    fs::write(
+        remote_root.path().join("outside/secret.txt"),
+        b"do-not-touch",
+    )
+    .expect("write outside secret");
+    fs::write(
+        remote_root.path().join("_virtual_backing/con_backing"),
+        &con_bytes,
+    )
+    .expect("write con backing");
+    fs::write(
+        remote_root.path().join("_virtual_backing/bad_backing"),
+        &bad_bytes,
+    )
+    .expect("write bad backing");
+
+    let symlinks = Arc::new(std::sync::Mutex::new(HashMap::from([
+        ("/bundle/loop_link".to_owned(), "/bundle".to_owned()),
+        ("/bundle/escape_link".to_owned(), "/outside".to_owned()),
+    ])));
+    let virtual_files = Arc::new(std::sync::Mutex::new(HashMap::from([(
+        "/bundle/sub".to_owned(),
+        vec![
+            (
+                "CON.txt".to_owned(),
+                PathBuf::from("_virtual_backing/con_backing"),
+            ),
+            (
+                "bad:name&1.log".to_owned(),
+                PathBuf::from("_virtual_backing/bad_backing"),
+            ),
+        ],
+    )])));
+
+    let (addr, _metrics, server_task) =
+        start_sftp_server_with_options(remote_root.path(), None, None, symlinks, virtual_files)
+            .await;
+
+    let kh_dir = TempDir::new().expect("kh tempdir");
+    let mut cfg = SshConnectConfig::new(
+        HostId(912),
+        addr.ip().to_string(),
+        addr.port(),
+        "ops",
+        SshAuthMethod::Password("secret".to_owned()),
+    );
+    cfg.known_hosts_path = Some(kh_dir.path().join("known_hosts"));
+
+    let (pool, feed) = SessionPool::new(|| {});
+    spawn_auto_tofu(feed.rx_auth_challenges);
+
+    let transport = pool.acquire_session(&cfg).await.expect("acquire transport");
+    let sftp = SftpClient::open_from_transport(&transport)
+        .await
+        .expect("open sftp");
+
+    let local_bundle = local_root.path().join("bundle");
+    let cancel = AtomicBool::new(false);
+    let final_prog = sftp
+        .download_dir_recursive(
+            "/bundle",
+            &local_bundle,
+            TransferOptions {
+                chunk_size: 16 * 1024,
+                resume: false,
+            },
+            &cancel,
+            |_| {},
+        )
+        .await
+        .expect("recursive download must succeed");
+
+    let expected_total = (a_bytes.len() + b_bytes.len() + con_bytes.len() + bad_bytes.len()) as u64;
+    assert_eq!(final_prog.files_completed, 4);
+    assert_eq!(final_prog.total_files, 4);
+    assert_eq!(final_prog.bytes_transferred, expected_total);
+    assert_eq!(final_prog.total_bytes, expected_total);
+
+    assert_eq!(
+        fs::read(local_bundle.join("a.txt")).expect("read a.txt"),
+        a_bytes
+    );
+    assert_eq!(
+        fs::read(local_bundle.join("sub/deep/b.bin")).expect("read b.bin"),
+        b_bytes
+    );
+    assert!(local_bundle.join("empty_sub").is_dir());
+    assert_eq!(
+        fs::read(local_bundle.join("sub/_CON.txt")).expect("sanitized reserved device name"),
+        con_bytes
+    );
+    assert_eq!(
+        fs::read(local_bundle.join("sub/bad_name_1.log")).expect("sanitized metachar filename"),
+        bad_bytes
+    );
+    assert!(
+        !local_bundle.join("loop_link").exists()
+            && !local_bundle.join("escape_link").exists()
+            && !local_bundle.join("secret.txt").exists(),
+        "symlinks and targets outside subtree must never be downloaded"
+    );
+
+    // Interrupt mid-download and resume cleanly.
+    let local_resumed = local_root.path().join("bundle_resumed");
+    let cancel_mid = AtomicBool::new(false);
+    let mid_res = sftp
+        .download_dir_recursive(
+            "/bundle",
+            &local_resumed,
+            TransferOptions {
+                chunk_size: 16 * 1024,
+                resume: false,
+            },
+            &cancel_mid,
+            |p| {
+                if p.bytes_transferred >= 64 * 1024 {
+                    cancel_mid.store(true, Ordering::Release);
+                }
+            },
+        )
+        .await;
+    assert!(matches!(mid_res, Err(sftp_core::SftpError::Cancelled)));
+
+    let no_cancel = AtomicBool::new(false);
+    let resumed_prog = sftp
+        .download_dir_recursive(
+            "/bundle",
+            &local_resumed,
+            TransferOptions {
+                chunk_size: 16 * 1024,
+                resume: true,
+            },
+            &no_cancel,
+            |_| {},
+        )
+        .await
+        .expect("resumed recursive download must succeed");
+    assert_eq!(resumed_prog.files_completed, 4);
+    assert_eq!(
+        fs::read(local_resumed.join("sub/deep/b.bin")).expect("read resumed b.bin"),
+        b_bytes
+    );
+
+    sftp.close().await.expect("close sftp");
+    pool.disconnect_all().await;
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn transfer_manager_recursive_upload_and_download_emit_aggregated_progress_and_cancel_cleanly()
+ {
+    let remote_root = TempDir::new().expect("remote tempdir");
+    let local_root = TempDir::new().expect("local tempdir");
+
+    let src_dir = local_root.path().join("release_pkg");
+    fs::create_dir_all(src_dir.join("bin")).expect("mkdir bin");
+    fs::create_dir_all(src_dir.join("cfg")).expect("mkdir cfg");
+
+    let f1 = deterministic_payload(11, 160 * 1024);
+    let f2 = deterministic_payload(22, 160 * 1024);
+    let f3 = deterministic_payload(33, 160 * 1024);
+    fs::write(src_dir.join("bin/app1.bin"), &f1).expect("write app1");
+    fs::write(src_dir.join("bin/app2.bin"), &f2).expect("write app2");
+    fs::write(src_dir.join("cfg/settings.bin"), &f3).expect("write settings");
+
+    let (addr, _metrics, server_task) = start_sftp_server(remote_root.path()).await;
+    let kh_dir = TempDir::new().expect("kh tempdir");
+    let mut cfg = SshConnectConfig::new(
+        HostId(913),
+        addr.ip().to_string(),
+        addr.port(),
+        "ops",
+        SshAuthMethod::Password("secret".to_owned()),
+    );
+    cfg.known_hosts_path = Some(kh_dir.path().join("known_hosts"));
+
+    let (pool, feed) = SessionPool::new(|| {});
+    spawn_auto_tofu(feed.rx_auth_challenges);
+
+    let transport = pool.acquire_session(&cfg).await.expect("acquire transport");
+    let sftp = SftpClient::open_from_transport(&transport)
+        .await
+        .expect("open sftp");
+
+    let (manager, mut rx_events) = SftpTransferManager::new(2, || {});
+    let rt = tokio::runtime::Handle::current();
+
+    // 1. Recursive upload via SftpTransferManager.
+    let up_id = manager.enqueue_upload_dir(
+        &rt,
+        sftp.clone(),
+        src_dir.clone(),
+        "/release_pkg".to_owned(),
+        TransferOptions {
+            chunk_size: 16 * 1024,
+            resume: false,
+        },
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    let mut saw_running_recursive = false;
+    let mut saw_mutation_refresh = false;
+    let completed_upload = loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let ev = tokio::time::timeout(rem, rx_events.recv())
+            .await
+            .expect("upload event timeout")
+            .expect("channel open");
+        match ev {
+            SftpEvent::TransferUpdated(item) if item.id == up_id => {
+                assert!(item.is_recursive);
+                if item.status == SftpTransferStatus::Running && item.total_files == Some(3) {
+                    saw_running_recursive = true;
+                }
+                if item.status == SftpTransferStatus::Completed {
+                    break item;
+                }
+                if let SftpTransferStatus::Failed(reason) = item.status {
+                    panic!("recursive upload failed: {reason}");
+                }
+            }
+            SftpEvent::MutationCompleted { refresh_path, .. } if refresh_path == "/" => {
+                saw_mutation_refresh = true;
+            }
+            _ => {}
+        }
+    };
+
+    // Wait briefly for MutationCompleted if it arrived right after Completed.
+    if !saw_mutation_refresh {
+        let rem = Duration::from_secs(1);
+        if let Ok(Some(SftpEvent::MutationCompleted { refresh_path, .. })) =
+            tokio::time::timeout(rem, rx_events.recv()).await
+        {
+            saw_mutation_refresh = refresh_path == "/";
+        }
+    }
+
+    let expected_total = (f1.len() + f2.len() + f3.len()) as u64;
+    assert!(saw_running_recursive, "expected running progress update");
+    assert!(
+        saw_mutation_refresh,
+        "completed recursive upload must trigger directory refresh"
+    );
+    assert_eq!(completed_upload.files_completed, 3);
+    assert_eq!(completed_upload.total_files, Some(3));
+    assert_eq!(completed_upload.bytes_transferred, expected_total);
+    assert_eq!(completed_upload.total_bytes, Some(expected_total));
+    assert_eq!(
+        fs::read(remote_root.path().join("release_pkg/cfg/settings.bin")).expect("read remote"),
+        f3
+    );
+
+    // 2. Recursive download via SftpTransferManager with mid-transfer cancel -> then resume!
+    let dl_dest = local_root.path().join("downloaded_pkg");
+    let dl_id = manager.enqueue_download_dir(
+        &rt,
+        sftp.clone(),
+        "/release_pkg".to_owned(),
+        dl_dest.clone(),
+        TransferOptions {
+            chunk_size: 8 * 1024,
+            resume: false,
+        },
+    );
+
+    let mut cancelled_requested = false;
+    let terminal_dl = loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let ev = tokio::time::timeout(rem, rx_events.recv())
+            .await
+            .expect("download event timeout")
+            .expect("channel open");
+        if let SftpEvent::TransferUpdated(item) = ev
+            && item.id == dl_id
+        {
+            if !cancelled_requested
+                && item.status == SftpTransferStatus::Running
+                && (item.bytes_transferred > 0 || item.total_files.is_some())
+            {
+                assert!(manager.cancel_transfer(dl_id));
+                cancelled_requested = true;
+            }
+            if matches!(
+                item.status,
+                SftpTransferStatus::Cancelled | SftpTransferStatus::Completed
+            ) {
+                break item;
+            }
+            if let SftpTransferStatus::Failed(reason) = item.status {
+                panic!("recursive download failed unexpectedly: {reason}");
+            }
+        }
+    };
+    assert_eq!(manager.active_transfer_count(), 0);
+
+    // If it was cancelled (typical) resume it to completion; either way final state must match.
+    if terminal_dl.status == SftpTransferStatus::Cancelled {
+        manager
+            .resume_transfer(&rt, dl_id, sftp.clone())
+            .expect("resume cancelled recursive download");
+        let resumed_done = loop {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            let ev = tokio::time::timeout(rem, rx_events.recv())
+                .await
+                .expect("resumed download timeout")
+                .expect("channel open");
+            if let SftpEvent::TransferUpdated(item) = ev
+                && item.id == dl_id
+            {
+                if item.status == SftpTransferStatus::Completed {
+                    break item;
+                }
+                if let SftpTransferStatus::Failed(reason) = item.status {
+                    panic!("resumed recursive download failed: {reason}");
+                }
+            }
+        };
+        assert_eq!(resumed_done.files_completed, 3);
+        assert_eq!(resumed_done.total_files, Some(3));
+        assert_eq!(resumed_done.bytes_transferred, expected_total);
+    }
+
+    assert_eq!(fs::read(dl_dest.join("bin/app1.bin")).expect("app1"), f1);
+    assert_eq!(fs::read(dl_dest.join("bin/app2.bin")).expect("app2"), f2);
+    assert_eq!(
+        fs::read(dl_dest.join("cfg/settings.bin")).expect("settings"),
+        f3
+    );
+
+    sftp.close().await.expect("close sftp");
+    pool.disconnect_all().await;
     server_task.abort();
 }

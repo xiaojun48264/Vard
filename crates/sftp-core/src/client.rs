@@ -1,13 +1,15 @@
 //! Multiplexed `SftpClient` opening an SFTP subsystem **Channel** over an existing authenticated
 //! `ssh_core::PooledTransportHandle` (zero repeat authentication).
 
+use std::collections::{HashSet, VecDeque};
 use std::io::SeekFrom;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use app_kernel::{
     HostId, SessionId, SftpEntry, SftpEntryKind, join_remote_path, normalize_remote_path,
+    sanitize_local_filename,
 };
 use russh_sftp::client::SftpSession;
 use russh_sftp::client::error::Error as RawSftpError;
@@ -58,6 +60,16 @@ pub struct TransferProgress {
     pub bytes_transferred: u64,
     pub total_bytes: u64,
     pub resumed_from_offset: u64,
+}
+
+/// Real-time aggregated progress snapshot emitted during recursive directory uploads/downloads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecursiveTransferProgress {
+    pub bytes_transferred: u64,
+    pub total_bytes: u64,
+    pub files_completed: u64,
+    pub total_files: u64,
+    pub current_file: Option<String>,
 }
 
 /// Multiplexed SFTP subsystem client reusing an existing authenticated **Transport Session**.
@@ -132,10 +144,41 @@ impl SftpClient {
         Ok(entry_from_metadata(name, normalized, &meta))
     }
 
+    /// Queries remote metadata via SFTP `lstat` without following symbolic links.
+    pub async fn symlink_metadata(&self, path: &str) -> Result<SftpEntry, SftpError> {
+        let normalized = normalize_remote_path(path);
+        let meta = self.session.symlink_metadata(normalized.as_str()).await?;
+        let name = normalized
+            .rsplit('/')
+            .find(|s| !s.is_empty())
+            .unwrap_or("/")
+            .to_owned();
+        Ok(entry_from_metadata(name, normalized, &meta))
+    }
+
     pub async fn create_dir(&self, path: &str) -> Result<(), SftpError> {
         let normalized = normalize_remote_path(path);
         self.session.create_dir(normalized.as_str()).await?;
         Ok(())
+    }
+
+    /// Creates `path` remotely if it does not already exist as a real directory.
+    ///
+    /// Idempotent when `path` already exists as a directory (OpenSSH returns `SSH_FX_FAILURE` on
+    /// `mkdir` for existing directories), while still failing if a non-directory or symlink
+    /// occupies `path`.
+    pub async fn ensure_dir(&self, path: &str) -> Result<(), SftpError> {
+        let normalized = normalize_remote_path(path);
+        if normalized == "/" || normalized == "." {
+            return Ok(());
+        }
+        match self.session.create_dir(normalized.as_str()).await {
+            Ok(()) => Ok(()),
+            Err(err) => match self.session.symlink_metadata(normalized.as_str()).await {
+                Ok(meta) if meta.file_type().is_dir() => Ok(()),
+                _ => Err(SftpError::Protocol(err)),
+            },
+        }
     }
 
     pub async fn rename(&self, old_path: &str, new_path: &str) -> Result<(), SftpError> {
@@ -165,6 +208,61 @@ impl SftpClient {
         } else {
             self.remove_file(path).await
         }
+    }
+
+    /// Depth-first recursive removal of a non-empty remote directory.
+    ///
+    /// Symlink safety: inspects `lstat` (`symlink_metadata`) on the target and every nested
+    /// directory candidate so symbolic links are unlinked directly via `remove_file` and NEVER
+    /// recursed into. Refuses to delete `/` or `.`.
+    pub async fn remove_dir_recursive(&self, path: &str) -> Result<u64, SftpError> {
+        let normalized = normalize_remote_path(path);
+        if normalized == "/" || normalized == "." || normalized.is_empty() {
+            return Err(SftpError::InvalidPath(format!(
+                "refusing to recursively delete root or relative path `{normalized}`"
+            )));
+        }
+
+        let root_meta = self.symlink_metadata(&normalized).await?;
+        if root_meta.kind != SftpEntryKind::Directory {
+            self.remove_file(&normalized).await?;
+            return Ok(1);
+        }
+
+        let mut stack: Vec<(String, bool)> = vec![(normalized, false)];
+        let mut removed_count: u64 = 0;
+
+        while let Some((dir_path, visited)) = stack.pop() {
+            if visited {
+                self.remove_dir(&dir_path).await?;
+                removed_count = removed_count.saturating_add(1);
+                continue;
+            }
+
+            stack.push((dir_path.clone(), true));
+            let entries = self.list_dir(&dir_path).await?;
+            for entry in entries {
+                match entry.kind {
+                    SftpEntryKind::Symlink | SftpEntryKind::File => {
+                        self.remove_file(&entry.path).await?;
+                        removed_count = removed_count.saturating_add(1);
+                    }
+                    SftpEntryKind::Directory | SftpEntryKind::Other => {
+                        // Defense-in-depth: confirm via `lstat` that the entry is a real
+                        // directory and not a symlink dereferenced by a non-standard server.
+                        let lstat = self.symlink_metadata(&entry.path).await?;
+                        if lstat.kind == SftpEntryKind::Directory {
+                            stack.push((entry.path, false));
+                        } else {
+                            self.remove_file(&entry.path).await?;
+                            removed_count = removed_count.saturating_add(1);
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(removed_count)
     }
 
     /// Reads the entire contents of `remote_path` into memory over the multiplexed SFTP channel.
@@ -422,6 +520,329 @@ impl SftpClient {
             total_bytes,
             resumed_from_offset: start_offset,
         })
+    }
+
+    /// Recursively uploads a local directory tree to `remote_dir` asynchronously.
+    ///
+    /// - Inspects all local entries via `tokio::fs::symlink_metadata` and skips symbolic links
+    ///   (preventing symlink loops and escaping the source tree).
+    /// - Creates missing remote directories idempotently (including empty subdirectories).
+    /// - Streams each nested file through `upload_file_resumable`, emitting aggregated
+    ///   `files_completed / total_files`, `bytes_transferred / total_bytes`, and `current_file`.
+    /// - Aborts cleanly across remaining queued child files when `cancel` is set.
+    pub async fn upload_dir_recursive<F>(
+        &self,
+        local_dir: &Path,
+        remote_dir: &str,
+        options: TransferOptions,
+        cancel: &AtomicBool,
+        mut on_progress: F,
+    ) -> Result<RecursiveTransferProgress, SftpError>
+    where
+        F: FnMut(RecursiveTransferProgress),
+    {
+        if cancel.load(Ordering::Acquire) {
+            return Err(SftpError::Cancelled);
+        }
+
+        let root_meta = tokio::fs::symlink_metadata(local_dir).await?;
+        if root_meta.file_type().is_symlink() {
+            return Err(SftpError::InvalidPath(format!(
+                "refusing to recursively upload symbolic link `{}`",
+                local_dir.display()
+            )));
+        }
+        if !root_meta.is_dir() {
+            return Err(SftpError::InvalidPath(format!(
+                "local path is not a directory: `{}`",
+                local_dir.display()
+            )));
+        }
+
+        let normalized_remote = normalize_remote_path(remote_dir);
+        let mut dirs_to_create: Vec<String> = vec![normalized_remote.clone()];
+        let mut files_to_upload: Vec<(PathBuf, String, String, u64)> = Vec::new();
+        let mut total_bytes: u64 = 0;
+
+        let mut queue: VecDeque<(PathBuf, String, String)> =
+            VecDeque::from([(local_dir.to_path_buf(), normalized_remote, String::new())]);
+
+        while let Some((cur_local, cur_remote, cur_rel)) = queue.pop_front() {
+            if cancel.load(Ordering::Acquire) {
+                return Err(SftpError::Cancelled);
+            }
+            let mut rd = tokio::fs::read_dir(&cur_local).await?;
+            let mut children = Vec::new();
+            while let Some(entry) = rd.next_entry().await? {
+                children.push(entry);
+            }
+            children.sort_by_key(|e| e.file_name());
+
+            for entry in children {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(SftpError::Cancelled);
+                }
+                let child_path = entry.path();
+                let meta = tokio::fs::symlink_metadata(&child_path).await?;
+                if meta.file_type().is_symlink() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if is_unsafe_remote_entry_name(&name) {
+                    continue;
+                }
+                let child_remote = join_remote_path(&cur_remote, &name);
+                let child_rel = if cur_rel.is_empty() {
+                    name
+                } else {
+                    format!("{cur_rel}/{name}")
+                };
+
+                if meta.is_dir() {
+                    dirs_to_create.push(child_remote.clone());
+                    queue.push_back((child_path, child_remote, child_rel));
+                } else if meta.is_file() {
+                    let size = meta.len();
+                    total_bytes = total_bytes.saturating_add(size);
+                    files_to_upload.push((child_path, child_remote, child_rel, size));
+                }
+            }
+        }
+
+        let total_files = files_to_upload.len() as u64;
+        on_progress(RecursiveTransferProgress {
+            bytes_transferred: 0,
+            total_bytes,
+            files_completed: 0,
+            total_files,
+            current_file: None,
+        });
+
+        for dir_path in &dirs_to_create {
+            if cancel.load(Ordering::Acquire) {
+                return Err(SftpError::Cancelled);
+            }
+            self.ensure_dir(dir_path).await?;
+        }
+
+        let mut completed_bytes_base: u64 = 0;
+        let mut files_completed: u64 = 0;
+
+        for (local_file, remote_file, rel_name, file_size) in files_to_upload {
+            if cancel.load(Ordering::Acquire) {
+                return Err(SftpError::Cancelled);
+            }
+            on_progress(RecursiveTransferProgress {
+                bytes_transferred: completed_bytes_base,
+                total_bytes,
+                files_completed,
+                total_files,
+                current_file: Some(rel_name.clone()),
+            });
+
+            let progress = self
+                .upload_file_resumable(&local_file, &remote_file, options.clone(), cancel, |p| {
+                    let agg =
+                        completed_bytes_base.saturating_add(p.bytes_transferred.min(p.total_bytes));
+                    on_progress(RecursiveTransferProgress {
+                        bytes_transferred: agg.min(total_bytes),
+                        total_bytes,
+                        files_completed,
+                        total_files,
+                        current_file: Some(rel_name.clone()),
+                    });
+                })
+                .await?;
+
+            completed_bytes_base =
+                completed_bytes_base.saturating_add(progress.total_bytes.max(file_size));
+            files_completed = files_completed.saturating_add(1);
+            on_progress(RecursiveTransferProgress {
+                bytes_transferred: completed_bytes_base.min(total_bytes),
+                total_bytes,
+                files_completed,
+                total_files,
+                current_file: Some(rel_name),
+            });
+        }
+
+        let done = RecursiveTransferProgress {
+            bytes_transferred: completed_bytes_base.min(total_bytes),
+            total_bytes,
+            files_completed,
+            total_files,
+            current_file: None,
+        };
+        on_progress(done.clone());
+        Ok(done)
+    }
+
+    /// Recursively downloads a remote directory tree into `local_dir`.
+    ///
+    /// - Never follows symbolic links (checks `lstat` via `symlink_metadata` on root and every
+    ///   candidate subdirectory, plus tracks visited remote paths against loops).
+    /// - Sanitizes EVERY relative path segment via `sanitize_local_filename` to prevent `../`
+    ///   path traversal, illegal characters, and Windows reserved device names (`CON`, `NUL`, etc.).
+    /// - Streams each nested file through `download_file_resumable`, emitting aggregated
+    ///   `files_completed / total_files`, `bytes_transferred / total_bytes`, and `current_file`.
+    /// - Aborts cleanly across remaining queued child files when `cancel` is set.
+    pub async fn download_dir_recursive<F>(
+        &self,
+        remote_dir: &str,
+        local_dir: &Path,
+        options: TransferOptions,
+        cancel: &AtomicBool,
+        mut on_progress: F,
+    ) -> Result<RecursiveTransferProgress, SftpError>
+    where
+        F: FnMut(RecursiveTransferProgress),
+    {
+        if cancel.load(Ordering::Acquire) {
+            return Err(SftpError::Cancelled);
+        }
+
+        let normalized_remote = normalize_remote_path(remote_dir);
+        let root_meta = self.symlink_metadata(&normalized_remote).await?;
+        if root_meta.kind != SftpEntryKind::Directory {
+            return Err(SftpError::InvalidPath(format!(
+                "remote path is not a directory: `{normalized_remote}`"
+            )));
+        }
+
+        let mut local_dirs_to_create: Vec<PathBuf> = vec![local_dir.to_path_buf()];
+        let mut files_to_download: Vec<(String, PathBuf, String, u64)> = Vec::new();
+        let mut total_bytes: u64 = 0;
+        let mut visited_remote_dirs: HashSet<String> = HashSet::new();
+
+        let mut queue: VecDeque<(String, PathBuf, String)> =
+            VecDeque::from([(normalized_remote, local_dir.to_path_buf(), String::new())]);
+
+        while let Some((cur_remote, cur_local, cur_rel)) = queue.pop_front() {
+            if cancel.load(Ordering::Acquire) {
+                return Err(SftpError::Cancelled);
+            }
+            if !visited_remote_dirs.insert(cur_remote.clone()) {
+                continue;
+            }
+
+            let mut entries = self.list_dir(&cur_remote).await?;
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+
+            for entry in entries {
+                if cancel.load(Ordering::Acquire) {
+                    return Err(SftpError::Cancelled);
+                }
+                let (effective_kind, effective_size) = match entry.kind {
+                    SftpEntryKind::Symlink => continue,
+                    SftpEntryKind::File => (SftpEntryKind::File, entry.size),
+                    SftpEntryKind::Directory | SftpEntryKind::Other => {
+                        let lstat = self.symlink_metadata(&entry.path).await?;
+                        if lstat.kind == SftpEntryKind::Symlink {
+                            continue;
+                        }
+                        (lstat.kind, lstat.size)
+                    }
+                };
+
+                let safe_segment = sanitize_local_filename(&entry.name);
+                let child_local = cur_local.join(&safe_segment);
+                if !child_local.starts_with(local_dir) {
+                    return Err(SftpError::InvalidPath(format!(
+                        "sanitized path escaped destination root: `{}`",
+                        entry.path
+                    )));
+                }
+                let child_rel = if cur_rel.is_empty() {
+                    safe_segment
+                } else {
+                    format!("{cur_rel}/{safe_segment}")
+                };
+
+                match effective_kind {
+                    SftpEntryKind::Directory => {
+                        local_dirs_to_create.push(child_local.clone());
+                        queue.push_back((entry.path, child_local, child_rel));
+                    }
+                    SftpEntryKind::File => {
+                        total_bytes = total_bytes.saturating_add(effective_size);
+                        files_to_download.push((
+                            entry.path,
+                            child_local,
+                            child_rel,
+                            effective_size,
+                        ));
+                    }
+                    SftpEntryKind::Symlink | SftpEntryKind::Other => {}
+                }
+            }
+        }
+
+        let total_files = files_to_download.len() as u64;
+        on_progress(RecursiveTransferProgress {
+            bytes_transferred: 0,
+            total_bytes,
+            files_completed: 0,
+            total_files,
+            current_file: None,
+        });
+
+        for dir_path in &local_dirs_to_create {
+            if cancel.load(Ordering::Acquire) {
+                return Err(SftpError::Cancelled);
+            }
+            tokio::fs::create_dir_all(dir_path).await?;
+        }
+
+        let mut completed_bytes_base: u64 = 0;
+        let mut files_completed: u64 = 0;
+
+        for (remote_file, local_file, rel_name, file_size) in files_to_download {
+            if cancel.load(Ordering::Acquire) {
+                return Err(SftpError::Cancelled);
+            }
+            on_progress(RecursiveTransferProgress {
+                bytes_transferred: completed_bytes_base,
+                total_bytes,
+                files_completed,
+                total_files,
+                current_file: Some(rel_name.clone()),
+            });
+
+            let progress = self
+                .download_file_resumable(&remote_file, &local_file, options.clone(), cancel, |p| {
+                    let agg =
+                        completed_bytes_base.saturating_add(p.bytes_transferred.min(p.total_bytes));
+                    on_progress(RecursiveTransferProgress {
+                        bytes_transferred: agg.min(total_bytes),
+                        total_bytes,
+                        files_completed,
+                        total_files,
+                        current_file: Some(rel_name.clone()),
+                    });
+                })
+                .await?;
+
+            completed_bytes_base =
+                completed_bytes_base.saturating_add(progress.total_bytes.max(file_size));
+            files_completed = files_completed.saturating_add(1);
+            on_progress(RecursiveTransferProgress {
+                bytes_transferred: completed_bytes_base.min(total_bytes),
+                total_bytes,
+                files_completed,
+                total_files,
+                current_file: Some(rel_name),
+            });
+        }
+
+        let done = RecursiveTransferProgress {
+            bytes_transferred: completed_bytes_base.min(total_bytes),
+            total_bytes,
+            files_completed,
+            total_files,
+            current_file: None,
+        };
+        on_progress(done.clone());
+        Ok(done)
     }
 
     pub async fn close(&self) -> Result<(), SftpError> {

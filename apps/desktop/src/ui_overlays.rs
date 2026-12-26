@@ -442,6 +442,7 @@ pub enum ContextMenuAction {
     SftpDownload {
         host_id: HostId,
         remote_path: String,
+        is_dir: bool,
     },
     SftpRename(String),
     SftpRenameSelected,
@@ -5399,6 +5400,46 @@ pub fn build_context_menu_overlay(
             .h_full()
             .child(box_col),
     );
+}
+
+/// Builds the secondary delete confirmation modal state for an SFTP file or directory entry.
+pub fn sftp_delete_confirm_state(
+    host_id: HostId,
+    path: String,
+    is_dir: bool,
+    host_label: String,
+    env: Environment,
+) -> DeleteConfirmState {
+    let badge = if env == Environment::Prod {
+        "远端删除 · 生产环境"
+    } else {
+        "远端删除"
+    }
+    .to_owned();
+    let (title, desc) = if is_dir {
+        (
+            "确认递归删除远端目录？".to_owned(),
+            "将递归删除该目录及其包含的所有子目录和文件（软链接仅移除链接本身，不删除指向目标），此操作无法撤销。".to_owned(),
+        )
+    } else {
+        (
+            "确认永久删除远端文件？".to_owned(),
+            "将直接删除远端文件，无法撤销。".to_owned(),
+        )
+    };
+    DeleteConfirmState {
+        badge,
+        env: Some(env),
+        host_name: Some(host_label),
+        title,
+        desc,
+        target_text: path.clone(),
+        target: PendingDeleteTarget::SftpEntry {
+            host_id,
+            path,
+            is_dir,
+        },
+    }
 }
 
 /// Builds the Universal Secondary Delete Confirmation Modal (2px red top bar, Host/Env pill,
