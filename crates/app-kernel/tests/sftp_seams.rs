@@ -92,3 +92,29 @@ fn recursive_transfer_item_computes_progress_from_bytes_or_file_counts() {
     item.status = SftpTransferStatus::Completed;
     assert!((item.progress_fraction() - 1.0).abs() < 0.001);
 }
+
+#[test]
+fn resolve_symlink_target_path_resolves_relative_and_absolute_targets() {
+    use app_kernel::resolve_symlink_target_path;
+
+    assert_eq!(
+        resolve_symlink_target_path("/srv/app/current", "../releases/v2"),
+        "/srv/releases/v2"
+    );
+    assert_eq!(
+        resolve_symlink_target_path("/srv/app/current", "releases/v2"),
+        "/srv/app/releases/v2"
+    );
+    assert_eq!(
+        resolve_symlink_target_path("/srv/app/current", "/opt/shared/v2/"),
+        "/opt/shared/v2"
+    );
+    assert_eq!(resolve_symlink_target_path("/bin", "usr/bin"), "/usr/bin");
+    assert_eq!(
+        resolve_symlink_target_path(
+            "/etc/nginx/sites-enabled/default",
+            "../sites-available/app.conf"
+        ),
+        "/etc/nginx/sites-available/app.conf"
+    );
+}

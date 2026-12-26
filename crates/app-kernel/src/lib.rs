@@ -26,7 +26,8 @@ pub use sftp::{
     SftpConnectionStatus, SftpEditConflict, SftpEditId, SftpEditStatus, SftpEntry, SftpEntryKind,
     SftpEvent, SftpHost, SftpTargetContext, SftpTransferDirection, SftpTransferId,
     SftpTransferItem, SftpTransferStatus, join_remote_path, normalize_remote_path,
-    parent_remote_path, sanitize_filename_with_fallback, sanitize_local_filename,
+    parent_remote_path, resolve_symlink_target_path, sanitize_filename_with_fallback,
+    sanitize_local_filename,
 };
 
 pub mod totp;
@@ -325,6 +326,12 @@ pub enum AppCommand {
         host_id: HostId,
         path: String,
         is_dir: bool,
+        recursive: bool,
+    },
+    SftpChmod {
+        host_id: HostId,
+        path: String,
+        mode: u32,
         recursive: bool,
     },
     SftpUploadFiles {

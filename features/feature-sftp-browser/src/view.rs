@@ -13,13 +13,13 @@ use app_kernel::{
 };
 use app_kit::{EnvironmentTokens, icons};
 use rune::{
-    Align, Color, DragItem, El, Key, KeyEvent, PointerPress, TextStyle, Tx, col, el, icon, row,
-    spacer, text,
+    Align, Color, DragItem, El, Key, KeyEvent, PointerPress, ScrollSpec, TextStyle, Transition, Tx,
+    col, el, icon, row, spacer, text,
 };
 use rune_kit::diff::{DiffMode, DiffView};
 use rune_kit::{Button, ButtonVariant, Cell, Dialog, Table, TableColumn, TextInput};
 
-use crate::{SftpBrowserState, SftpEditSessionUi, SftpNamePromptKind};
+use crate::{SftpBrowserState, SftpEditSessionUi, SftpNamePromptKind, format_symbolic_mode};
 
 type CommandCallback<S> = Rc<dyn Fn(&mut S, AppCommand, &mut Tx)>;
 
@@ -27,7 +27,35 @@ type CommandCallback<S> = Rc<dyn Fn(&mut S, AppCommand, &mut Tx)>;
 pub type SftpContextHandler<S> = Rc<dyn Fn(&mut S, SftpContextTarget, [f32; 2], &mut Tx)>;
 
 pub const SFTP_PANEL_KEY: &str = "vard-sftp-panel";
+pub const SFTP_PATH_BAR_KEY: &str = "vard-sftp-path-bar";
+pub const SFTP_PATH_INPUT_KEY: &str = "vard-sftp-path-input";
+pub const SFTP_PATH_CANCEL_BTN_KEY: &str = "vard-sftp-path-cancel-btn";
+pub const SFTP_FILTER_BAR_KEY: &str = "vard-sftp-filter-bar";
+pub const SFTP_FILTER_INPUT_KEY: &str = "vard-sftp-filter-input";
+pub const SFTP_FILTER_CLEAR_BTN_KEY: &str = "vard-sftp-filter-clear-btn";
+pub const SFTP_CHMOD_MODAL_KEY: &str = "vard-sftp-chmod-modal";
+pub const SFTP_CHMOD_OCTAL_INPUT_KEY: &str = "vard-sftp-chmod-octal-input";
+pub const SFTP_CHMOD_RECURSIVE_SWITCH_KEY: &str = "vard-sftp-chmod-recursive-switch";
+pub const SFTP_CHMOD_CONFIRM_BTN_KEY: &str = "vard-sftp-chmod-confirm-btn";
+pub const SFTP_CHMOD_CANCEL_BTN_KEY: &str = "vard-sftp-chmod-cancel-btn";
+pub const SFTP_CHMOD_ERROR_KEY: &str = "vard-sftp-chmod-error";
 pub const SFTP_UP_BTN_KEY: &str = "vard-sftp-up-btn";
+
+/// Returns the deterministic element key for one of the 9 `r/w/x` checkboxes in the `chmod` modal.
+pub fn sftp_chmod_bit_key(bit: u32) -> &'static str {
+    match bit {
+        0o400 => "vard-sftp-chmod-bit-owner-r",
+        0o200 => "vard-sftp-chmod-bit-owner-w",
+        0o100 => "vard-sftp-chmod-bit-owner-x",
+        0o040 => "vard-sftp-chmod-bit-group-r",
+        0o020 => "vard-sftp-chmod-bit-group-w",
+        0o010 => "vard-sftp-chmod-bit-group-x",
+        0o004 => "vard-sftp-chmod-bit-other-r",
+        0o002 => "vard-sftp-chmod-bit-other-w",
+        0o001 => "vard-sftp-chmod-bit-other-x",
+        _ => "vard-sftp-chmod-bit-unknown",
+    }
+}
 pub const SFTP_REFRESH_BTN_KEY: &str = "vard-sftp-refresh-btn";
 pub const SFTP_SHOW_HIDDEN_BTN_KEY: &str = "vard-sftp-show-hidden-btn";
 pub const SFTP_FOLLOW_CWD_BTN_KEY: &str = "vard-sftp-follow-cwd-btn";
@@ -62,6 +90,10 @@ pub enum SftpContextTarget {
 }
 
 fn sftp_entry_icon(entry: &SftpEntry, tokens: &EnvironmentTokens) -> (&'static rune::Icon, Color) {
+    if entry.kind == SftpEntryKind::Symlink {
+        let dev = EnvironmentTokens::badge_for(Environment::Dev, tokens.dark);
+        return (&icons::FILE_SYMLINK, dev.fg);
+    }
     if entry.kind == SftpEntryKind::Directory {
         let dev = EnvironmentTokens::badge_for(Environment::Dev, tokens.dark);
         return (&icons::FOLDER, dev.dot);
@@ -137,46 +169,146 @@ pub fn build_sftp_panel_with_context<S: 'static>(
         }
     };
 
-    // ---- Row 1: Clickable Breadcrumb Path Bar + OSC 7 Follow Toggle ----
-    let mut breadcrumb_row = row()
-        .w(0.0)
-        .grow(1.0)
-        .min_w(0.0)
-        .h(26.0)
-        .px(8.0)
-        .gap(3.0)
-        .items_center()
-        .radius(6.0)
-        .fill(tokens.surface_bg)
-        .border(1.0, tokens.border_hairline)
-        .clip_soft(6.0)
-        .child(el().size(6.0, 6.0).radius(3.0).fill(status_dot_color));
+    // ---- Row 1: Editable Breadcrumb Path Bar + OSC 7 Follow Toggle ----
+    let breadcrumb_row = if sftp.is_path_editing() {
+        let get_mut_edit = Rc::clone(&get_mut);
+        let get_mut_change = Rc::clone(&get_mut);
+        let get_mut_focus = Rc::clone(&get_mut);
+        let get_mut_submit = Rc::clone(&get_mut);
+        let on_cmd_submit = Rc::clone(&on_command);
+        let get_mut_esc = Rc::clone(&get_mut);
+        let path_input = TextInput::new(sftp.path_edit())
+            .label("远端路径")
+            .placeholder("/path/to/directory")
+            .plain()
+            .width(None)
+            .height(22.0)
+            .text_style(TextStyle::new(11.0, 400.0).mono().lh(16.0))
+            .on_edit(move |s: &mut S| get_mut_edit(s).path_edit_mut())
+            .on_change(move |s: &mut S, _tx: &mut Tx| {
+                get_mut_change(s).sync_path_edit();
+            })
+            .on_focus_change(move |s: &mut S, focused: bool, _tx: &mut Tx| {
+                get_mut_focus(s).set_path_edit_focused(focused);
+            })
+            .on_submit(move |s: &mut S, tx: &mut Tx| {
+                let st = get_mut_submit(s);
+                if let Some(cmd) = st.take_path_edit_command() {
+                    on_cmd_submit(s, cmd, tx);
+                }
+            })
+            .on_key_preview(move |s: &mut S, ev: &KeyEvent, _tx: &mut Tx| {
+                if ev.key == Key::Escape {
+                    get_mut_esc(s).cancel_path_edit();
+                    return true;
+                }
+                false
+            })
+            .build(&tokens.kit);
 
-    let segs: Vec<&str> = current_path.split('/').filter(|s| !s.is_empty()).collect();
-    if segs.is_empty() {
-        breadcrumb_row = breadcrumb_row.child(
-            text("/")
-                .font(TextStyle::new(11.0, 500.0).mono())
-                .color(tokens.terminal_fg),
-        );
+        let get_mut_cancel = Rc::clone(&get_mut);
+        let cancel_btn = el()
+            .key(SFTP_PATH_CANCEL_BTN_KEY)
+            .role("button")
+            .label("取消路径编辑")
+            .size(18.0, 18.0)
+            .radius(4.0)
+            .items_center()
+            .justify_center()
+            .hover_fill(tokens.hover_bg)
+            .on_press(move |s: &mut S, _tx: &mut Tx| {
+                get_mut_cancel(s).cancel_path_edit();
+            })
+            .child(icon(&icons::CLOSE, 10.0).color(tokens.fg_muted));
+
+        row()
+            .key(SFTP_PATH_BAR_KEY)
+            .w(0.0)
+            .grow(1.0)
+            .min_w(0.0)
+            .h(26.0)
+            .px(8.0)
+            .gap(5.0)
+            .items_center()
+            .radius(6.0)
+            .fill(tokens.surface_bg)
+            .border(1.0, tokens.border_strong)
+            .clip_soft(6.0)
+            .child(el().size(6.0, 6.0).radius(3.0).fill(status_dot_color))
+            .child(
+                el().key(SFTP_PATH_INPUT_KEY)
+                    .w(0.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .child(path_input),
+            )
+            .child(cancel_btn)
     } else {
-        for (idx, seg) in segs.iter().enumerate() {
-            let full_target = format!("/{}", segs[..=idx].join("/"));
-            let is_last = idx + 1 == segs.len();
-            let on_cmd_crumb = Rc::clone(&on_command);
-            breadcrumb_row = breadcrumb_row
-                .child(
-                    text("/")
-                        .font(TextStyle::new(10.5, 400.0).mono())
-                        .color(tokens.fg_muted),
-                )
-                .child(
+        let get_mut_bar_edit = Rc::clone(&get_mut);
+        let mut bar = row()
+            .key(SFTP_PATH_BAR_KEY)
+            .role("button")
+            .label("编辑远端路径")
+            .w(0.0)
+            .grow(1.0)
+            .min_w(0.0)
+            .h(26.0)
+            .px(8.0)
+            .gap(3.0)
+            .items_center()
+            .radius(6.0)
+            .fill(tokens.surface_bg)
+            .border(1.0, tokens.border_hairline)
+            .hover_fill(tokens.hover_bg)
+            .clip_soft(6.0)
+            .on_press(move |s: &mut S, tx: &mut Tx| {
+                tx.instant();
+                if get_mut_bar_edit(s).begin_path_edit() {
+                    tx.focus_when_shown_in(SFTP_PATH_INPUT_KEY, "input", false);
+                }
+            })
+            .child(el().size(6.0, 6.0).radius(3.0).fill(status_dot_color));
+
+        let segs: Vec<&str> = current_path.split('/').filter(|s| !s.is_empty()).collect();
+        if segs.is_empty() {
+            bar = bar.child(
+                text("/")
+                    .font(TextStyle::new(11.0, 500.0).mono())
+                    .color(tokens.terminal_fg),
+            );
+        } else {
+            for (idx, seg) in segs.iter().enumerate() {
+                let full_target = format!("/{}", segs[..=idx].join("/"));
+                let is_last = idx + 1 == segs.len();
+                let seg_el = if is_last {
+                    // Clicking the current (last) segment enters direct path edit mode.
+                    let get_mut_last = Rc::clone(&get_mut);
+                    el().role("button")
+                        .label("编辑当前路径")
+                        .px(2.0)
+                        .py(1.0)
+                        .radius(3.0)
+                        .hover_fill(tokens.active_bg)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            tx.instant();
+                            if get_mut_last(s).begin_path_edit() {
+                                tx.focus_when_shown_in(SFTP_PATH_INPUT_KEY, "input", false);
+                            }
+                        })
+                        .child(
+                            text((*seg).to_owned())
+                                .font(TextStyle::new(11.0, 600.0).mono())
+                                .color(tokens.terminal_fg)
+                                .truncate(),
+                        )
+                } else {
+                    let on_cmd_crumb = Rc::clone(&on_command);
                     el().role("button")
                         .label(format!("Navigate to {full_target}"))
                         .px(2.0)
                         .py(1.0)
                         .radius(3.0)
-                        .hover_fill(tokens.hover_bg)
+                        .hover_fill(tokens.active_bg)
                         .on_press(move |s: &mut S, tx: &mut Tx| {
                             if let Some(hid) = host_id {
                                 on_cmd_crumb(
@@ -191,20 +323,22 @@ pub fn build_sftp_panel_with_context<S: 'static>(
                         })
                         .child(
                             text((*seg).to_owned())
-                                .font(
-                                    TextStyle::new(11.0, if is_last { 600.0 } else { 400.0 })
-                                        .mono(),
-                                )
-                                .color(if is_last {
-                                    tokens.terminal_fg
-                                } else {
-                                    tokens.fg_secondary
-                                })
+                                .font(TextStyle::new(11.0, 400.0).mono())
+                                .color(tokens.fg_secondary)
                                 .truncate(),
-                        ),
-                );
+                        )
+                };
+                bar = bar
+                    .child(
+                        text("/")
+                            .font(TextStyle::new(10.5, 400.0).mono())
+                            .color(tokens.fg_muted),
+                    )
+                    .child(seg_el);
+            }
         }
-    }
+        bar.child(spacer())
+    };
 
     let on_cmd_follow = Rc::clone(&on_command);
     let follow_switch = app_kit::square_switch(follow_cwd, tokens)
@@ -428,13 +562,89 @@ pub fn build_sftp_panel_with_context<S: 'static>(
         .child(download_btn)
         .child(delete_btn);
 
+    // ---- Row 3: Compact Inline Directory Filter (`TextInput`, zero remote RPCs) ----
+    let filter_has_text = !sftp.filter_query().is_empty();
+    let get_mut_fedit = Rc::clone(&get_mut);
+    let get_mut_fchange = Rc::clone(&get_mut);
+    let get_mut_ffocus = Rc::clone(&get_mut);
+    let get_mut_fesc = Rc::clone(&get_mut);
+    let filter_input = TextInput::new(sftp.filter_edit())
+        .label("筛选当前目录")
+        .placeholder("筛选当前目录...")
+        .plain()
+        .width(None)
+        .height(20.0)
+        .text_style(TextStyle::new(11.0, 400.0).lh(15.0))
+        .on_edit(move |s: &mut S| get_mut_fedit(s).filter_edit_mut())
+        .on_change(move |s: &mut S, _tx: &mut Tx| {
+            get_mut_fchange(s).sync_filter_from_edit();
+        })
+        .on_focus_change(move |s: &mut S, focused: bool, _tx: &mut Tx| {
+            get_mut_ffocus(s).set_filter_focused(focused);
+        })
+        .on_key_preview(move |s: &mut S, ev: &KeyEvent, _tx: &mut Tx| {
+            if ev.key == Key::Escape {
+                let st = get_mut_fesc(s);
+                st.clear_filter();
+                st.set_filter_focused(false);
+                return true;
+            }
+            false
+        })
+        .build(&tokens.kit);
+
+    let mut filter_bar = row()
+        .key(SFTP_FILTER_BAR_KEY)
+        .w_full()
+        .h(26.0)
+        .px(8.0)
+        .gap(6.0)
+        .items_center()
+        .radius(6.0)
+        .fill(tokens.surface_bg)
+        .border(
+            1.0,
+            if sftp.is_filter_focused() {
+                tokens.border_strong
+            } else {
+                tokens.border_hairline
+            },
+        )
+        .child(icon(&icons::SEARCH, 12.0).color(tokens.fg_muted))
+        .child(
+            el().key(SFTP_FILTER_INPUT_KEY)
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .child(filter_input),
+        );
+
+    if filter_has_text {
+        let get_mut_clear = Rc::clone(&get_mut);
+        filter_bar = filter_bar.child(
+            el().key(SFTP_FILTER_CLEAR_BTN_KEY)
+                .role("button")
+                .label("清空筛选")
+                .size(18.0, 18.0)
+                .radius(4.0)
+                .items_center()
+                .justify_center()
+                .hover_fill(tokens.hover_bg)
+                .on_press(move |s: &mut S, _tx: &mut Tx| {
+                    get_mut_clear(s).clear_filter();
+                })
+                .child(icon(&icons::CLOSE, 10.0).color(tokens.fg_muted)),
+        );
+    }
+
     let top_section = col()
         .w_full()
         .px(10.0)
         .py(8.0)
         .gap(6.0)
         .child(path_header)
-        .child(toolbar);
+        .child(toolbar)
+        .child(filter_bar);
 
     // ---- Virtualized File Table (`rune-kit` `Table` + semantic SVG icons) ----
     let get_table = Rc::clone(&get);
@@ -489,27 +699,34 @@ pub fn build_sftp_panel_with_context<S: 'static>(
                 } else {
                     tokens_for_cell.terminal_fg
                 };
-                Cell::el(
-                    row()
-                        .w_full()
-                        .gap(7.0)
-                        .items_center()
-                        .min_w(0.0)
-                        .child(icon(ic, 14.0).color(ic_color))
-                        .child(
-                            text(entry.name.clone())
-                                .font(
-                                    TextStyle::new(
-                                        11.5,
-                                        if entry.is_dir() { 500.0 } else { 400.0 },
-                                    )
+                let mut name_row = row()
+                    .w_full()
+                    .gap(6.0)
+                    .items_center()
+                    .min_w(0.0)
+                    .child(icon(ic, 14.0).color(ic_color))
+                    .child(
+                        text(entry.name.clone())
+                            .font(
+                                TextStyle::new(11.5, if entry.is_dir() { 500.0 } else { 400.0 })
                                     .mono(),
-                                )
-                                .color(name_color)
-                                .truncate()
-                                .shrink(),
-                        ),
-                )
+                            )
+                            .color(name_color)
+                            .truncate()
+                            .shrink(),
+                    );
+                if entry.kind == SftpEntryKind::Symlink
+                    && let Some(target) = entry.symlink_target.as_deref()
+                {
+                    name_row = name_row.child(
+                        text(format!("-> {target}"))
+                            .font(TextStyle::new(10.5, 400.0).mono())
+                            .color(tokens_for_cell.fg_muted)
+                            .truncate()
+                            .shrink(),
+                    );
+                }
+                Cell::el(name_row)
             }
             "mode" => Cell::text(format_permissions(entry.permissions))
                 .muted()
@@ -539,6 +756,17 @@ pub fn build_sftp_panel_with_context<S: 'static>(
             if entry.is_dir() {
                 let path = entry.path.clone();
                 on_cmd_open(s, AppCommand::SftpNavigate { host_id: hid, path }, tx);
+            } else if entry.kind == SftpEntryKind::Symlink
+                && let Some(dest) = SftpBrowserState::symlink_jump_destination(entry)
+            {
+                on_cmd_open(
+                    s,
+                    AppCommand::SftpNavigate {
+                        host_id: hid,
+                        path: dest,
+                    },
+                    tx,
+                );
             } else {
                 let remote_path = entry.path.clone();
                 let local_path = sftp_ref.download_path_for_entry(entry);
@@ -1069,6 +1297,393 @@ pub fn build_sftp_diff_overlay<S: 'static>(
             get_mut_on_close(s).react_cancel_diff_preview();
         })
         .build(kit, overlays);
+}
+
+/// Mounts the centered SFTP POSIX permissions (`chmod`) modal overlay (`click_outside = false`,
+/// `12px` radius, `.clip_soft(12.0)`, scrollable body for short viewports).
+pub fn build_sftp_chmod_overlay<S: 'static>(
+    state: &S,
+    tokens: &EnvironmentTokens,
+    get: impl Fn(&S) -> &SftpBrowserState + 'static,
+    get_mut: impl Fn(&mut S) -> &mut SftpBrowserState + 'static,
+    on_command: impl Fn(&mut S, AppCommand, &mut Tx) + 'static,
+    overlays: &mut Vec<El>,
+) {
+    let get = Rc::new(get);
+    let get_mut = Rc::new(get_mut);
+    let on_command = Rc::new(on_command);
+
+    let sftp = get(state);
+    let Some(modal) = sftp.chmod_modal().cloned() else {
+        return;
+    };
+
+    let kit = &tokens.kit;
+    let symbolic = format_symbolic_mode(modal.mode);
+    let octal_preview = format!("{:04o}", modal.mode & 0o7777);
+    let has_error = modal.validation_error.is_some();
+
+    // ---- 3×3 Owner / Group / Other r/w/x Matrix ----
+    let matrix_header = row()
+        .w_full()
+        .items_center()
+        .pb(4.0)
+        .child(
+            text("权限主体")
+                .font(TextStyle::new(11.0, 500.0))
+                .color(tokens.fg_muted)
+                .w(116.0),
+        )
+        .child(
+            el().w(0.0).grow(1.0).items_center().justify_center().child(
+                text("读取 (r)")
+                    .font(TextStyle::new(11.0, 500.0))
+                    .color(tokens.fg_secondary),
+            ),
+        )
+        .child(
+            el().w(0.0).grow(1.0).items_center().justify_center().child(
+                text("写入 (w)")
+                    .font(TextStyle::new(11.0, 500.0))
+                    .color(tokens.fg_secondary),
+            ),
+        )
+        .child(
+            el().w(0.0).grow(1.0).items_center().justify_center().child(
+                text("执行 (x)")
+                    .font(TextStyle::new(11.0, 500.0))
+                    .color(tokens.fg_secondary),
+            ),
+        );
+
+    let rows_spec: [(&str, [u32; 3]); 3] = [
+        ("所有者", [0o400, 0o200, 0o100]),
+        ("所属组", [0o040, 0o020, 0o010]),
+        ("其他用户", [0o004, 0o002, 0o001]),
+    ];
+
+    let mut matrix_col = col()
+        .w_full()
+        .px(12.0)
+        .py(12.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .child(matrix_header)
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline));
+
+    for (row_label, bits) in rows_spec {
+        let mut r = row().w_full().items_center().py(2.0).child(
+            text(row_label)
+                .font(TextStyle::new(11.5, 500.0))
+                .color(tokens.terminal_fg)
+                .w(116.0),
+        );
+        for bit in bits {
+            let checked = (modal.mode & bit) != 0;
+            let get_mut_bit = Rc::clone(&get_mut);
+            let mut box_el = el()
+                .key(sftp_chmod_bit_key(bit))
+                .role("checkbox")
+                .label(format!("{row_label} {:04o}", bit))
+                .size(18.0, 18.0)
+                .radius(4.0)
+                .items_center()
+                .justify_center()
+                .fill(if checked {
+                    tokens.switch_on_bg
+                } else {
+                    tokens.chrome_bg
+                })
+                .border(
+                    1.0,
+                    if checked {
+                        tokens.switch_on_bg
+                    } else {
+                        tokens.border_strong
+                    },
+                )
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    tx.instant();
+                    get_mut_bit(s).toggle_chmod_bit(bit);
+                });
+            if checked {
+                box_el = box_el.child(icon(&icons::CHECK, 12.0).color(Color::srgb(0xFFFFFF)));
+            }
+            r = r.child(
+                el().w(0.0)
+                    .grow(1.0)
+                    .items_center()
+                    .justify_center()
+                    .child(box_el),
+            );
+        }
+        matrix_col = matrix_col.child(r);
+    }
+
+    // ---- Synchronized Octal Input Row ----
+    let get_mut_oct_edit = Rc::clone(&get_mut);
+    let get_mut_oct_change = Rc::clone(&get_mut);
+    let get_mut_oct_focus = Rc::clone(&get_mut);
+    let get_mut_oct_submit = Rc::clone(&get_mut);
+    let on_cmd_oct_submit = Rc::clone(&on_command);
+    let get_mut_oct_esc = Rc::clone(&get_mut);
+    let octal_input = TextInput::new(sftp.chmod_octal_edit())
+        .label("八进制权限值")
+        .placeholder("0755")
+        .plain()
+        .width(Some(96.0))
+        .height(26.0)
+        .text_style(TextStyle::new(12.5, 600.0).mono().lh(18.0))
+        .on_edit(move |s: &mut S| get_mut_oct_edit(s).chmod_octal_edit_mut())
+        .on_change(move |s: &mut S, _tx: &mut Tx| {
+            get_mut_oct_change(s).sync_chmod_octal_from_edit();
+        })
+        .on_focus_change(move |s: &mut S, focused: bool, _tx: &mut Tx| {
+            get_mut_oct_focus(s).set_chmod_octal_focused(focused);
+        })
+        .on_submit(move |s: &mut S, tx: &mut Tx| {
+            let st = get_mut_oct_submit(s);
+            st.sync_chmod_octal_from_edit();
+            if let Some(cmd) = st.confirm_chmod_modal() {
+                tx.instant();
+                on_cmd_oct_submit(s, cmd, tx);
+            }
+        })
+        .on_key_preview(move |s: &mut S, ev: &KeyEvent, tx: &mut Tx| {
+            if ev.key == Key::Escape {
+                tx.instant();
+                get_mut_oct_esc(s).close_chmod_modal();
+                return true;
+            }
+            false
+        })
+        .build(kit);
+
+    let octal_row = row()
+        .w_full()
+        .items_center()
+        .gap(10.0)
+        .px(12.0)
+        .py(8.0)
+        .radius(8.0)
+        .fill(tokens.surface_bg)
+        .border(
+            1.0,
+            if has_error {
+                Color::srgb(0xEF4444).alpha(0.55)
+            } else {
+                tokens.border_hairline
+            },
+        )
+        .child(
+            text("八进制权限")
+                .font(TextStyle::new(11.5, 500.0))
+                .color(tokens.fg_secondary),
+        )
+        .child(
+            el().key(SFTP_CHMOD_OCTAL_INPUT_KEY)
+                .px(8.0)
+                .py(2.0)
+                .radius(5.0)
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_strong)
+                .child(octal_input),
+        )
+        .child(spacer())
+        .child(
+            text(format!("{symbolic} · {octal_preview}"))
+                .font(TextStyle::new(11.5, 500.0).mono())
+                .color(tokens.fg_muted),
+        );
+
+    let mut body_content = col()
+        .w_full()
+        .px(20.0)
+        .pt(18.0)
+        .pb(14.0)
+        .gap(12.0)
+        .child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(
+                    text("修改权限")
+                        .font(TextStyle::new(14.0, 600.0))
+                        .color(tokens.terminal_fg),
+                )
+                .child(
+                    col().w(0.0).grow(1.0).min_w(0.0).w_full().child(
+                        text(modal.path.clone())
+                            .font(TextStyle::new(11.0, 500.0).mono())
+                            .color(tokens.fg_secondary)
+                            .w_full()
+                            .wrap(),
+                    ),
+                ),
+        )
+        .child(matrix_col)
+        .child(octal_row);
+
+    if let Some(err) = modal.validation_error.as_deref() {
+        body_content = body_content.child(
+            el().key(SFTP_CHMOD_ERROR_KEY)
+                .w_full()
+                .px(10.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(tokens.err_bg)
+                .border(1.0, Color::srgb(0xEF4444).alpha(0.35))
+                .child(
+                    text(err.to_owned())
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(tokens.err_fg),
+                ),
+        );
+    }
+
+    if modal.is_dir {
+        let recursive = modal.recursive;
+        let get_mut_rec = Rc::clone(&get_mut);
+        let rec_switch = app_kit::square_switch(recursive, tokens)
+            .key(SFTP_CHMOD_RECURSIVE_SWITCH_KEY)
+            .label("递归应用到子目录和文件")
+            .hide_label()
+            .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                tx.instant();
+                get_mut_rec(s).set_chmod_recursive(!recursive);
+            })
+            .build(kit);
+
+        let rec_row = row()
+            .w_full()
+            .items_center()
+            .gap(10.0)
+            .px(12.0)
+            .py(9.0)
+            .radius(8.0)
+            .fill(tokens.surface_bg)
+            .border(1.0, tokens.border_hairline)
+            .child(
+                col()
+                    .w(0.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        text("递归应用到所有子目录和文件")
+                            .font(TextStyle::new(11.5, 500.0))
+                            .color(tokens.terminal_fg)
+                            .w_full()
+                            .wrap(),
+                    )
+                    .child(
+                        text("符号链接将被自动跳过，不会修改链接指向目标。")
+                            .font(TextStyle::new(10.5, 400.0))
+                            .color(tokens.fg_muted)
+                            .w_full()
+                            .wrap(),
+                    ),
+            )
+            .child(rec_switch);
+        body_content = body_content.child(rec_row);
+    }
+
+    let scroll_body = col()
+        .key("vard-sftp-chmod-body-scroll")
+        .w_full()
+        .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(body_content);
+
+    let get_mut_cancel = Rc::clone(&get_mut);
+    let cancel_btn = Button::new("取消")
+        .variant(ButtonVariant::Neutral)
+        .build(kit)
+        .key(SFTP_CHMOD_CANCEL_BTN_KEY)
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            tx.instant();
+            get_mut_cancel(s).close_chmod_modal();
+        });
+
+    let mut confirm_btn = Button::new("应用权限")
+        .variant(ButtonVariant::Contrast)
+        .disabled(has_error)
+        .build(kit)
+        .key(SFTP_CHMOD_CONFIRM_BTN_KEY);
+    if !has_error {
+        let get_mut_confirm = Rc::clone(&get_mut);
+        let on_cmd_confirm = Rc::clone(&on_command);
+        confirm_btn = confirm_btn.on_press(move |s: &mut S, tx: &mut Tx| {
+            let st = get_mut_confirm(s);
+            st.sync_chmod_octal_from_edit();
+            if let Some(cmd) = st.confirm_chmod_modal() {
+                tx.instant();
+                on_cmd_confirm(s, cmd, tx);
+            }
+        });
+    }
+
+    let footer = row()
+        .w_full()
+        .px(20.0)
+        .py(12.0)
+        .gap(8.0)
+        .items_center()
+        .fill(tokens.chrome_bg)
+        .child(spacer())
+        .child(cancel_btn)
+        .child(confirm_btn);
+
+    let overlay_motion = kit.motion.overlay;
+    let get_mut_dismiss = Rc::clone(&get_mut);
+    let card = col()
+        .key(SFTP_CHMOD_MODAL_KEY)
+        .w_full()
+        .max_w(440.0)
+        .shrink()
+        .min_h(0.0)
+        .radius(12.0)
+        .fill(tokens.elevated_bg)
+        .border(1.0, tokens.border_strong)
+        .clip_soft(12.0)
+        .child(scroll_body)
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(footer)
+        .transition(Transition::scale(0.96))
+        .motion(overlay_motion)
+        .modal_tx(false, move |s: &mut S, tx: &mut Tx| {
+            tx.instant();
+            get_mut_dismiss(s).close_chmod_modal();
+        });
+
+    let scrim = el()
+        .key("vard-sftp-chmod-scrim")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .fill(Color::srgb(0x000000).alpha(if tokens.dark { 0.62 } else { 0.38 }))
+        .transition(Transition::opacity())
+        .motion(overlay_motion)
+        .a11y_hidden();
+
+    let layer = col()
+        .key("vard-sftp-chmod-layer")
+        .absolute(0.0, 0.0)
+        .w_full()
+        .h_full()
+        .items_center()
+        .justify_center()
+        .py(16.0)
+        .px(16.0)
+        .child(card);
+
+    overlays.push(scrim);
+    overlays.push(layer);
 }
 
 fn build_active_edits_banner<S: 'static>(

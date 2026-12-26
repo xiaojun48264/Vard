@@ -634,6 +634,7 @@ impl AppState {
         self.danger_dialog.is_open()
             || self.auth_dialog.is_open()
             || self.sftp.is_diff_modal_open()
+            || self.sftp.is_chmod_modal_open()
             || self.host_explorer.is_modal_open()
             || self.shell_ui.delete_confirm.is_some()
             || self.shell_ui.vault_backup.is_open()
@@ -1063,10 +1064,13 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     } else {
                         true
                     }
+                } else if state.sftp.is_chmod_modal_open() {
+                    host.record_vault_activity(frame.now_secs);
+                    state.sftp.react_key(&key, mods, host)
                 } else if state.host_explorer.is_modal_open() {
                     host.record_vault_activity(frame.now_secs);
                     state.host_explorer.react_key(&key, mods, host)
-                } else if state.sftp.is_name_prompt_capturing() {
+                } else if state.sftp.is_inline_input_capturing() {
                     host.record_vault_activity(frame.now_secs);
                     state.sftp.react_key(&key, mods, host)
                 } else if state.port_forward.is_form_open() {
@@ -1186,10 +1190,13 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     changed |= state.auth_dialog.handle_paste(&text);
                 } else if state.sftp.is_diff_modal_open() {
                     host.record_vault_activity(frame.now_secs);
+                } else if state.sftp.is_chmod_modal_open() {
+                    host.record_vault_activity(frame.now_secs);
+                    changed |= state.sftp.react_paste(&text);
                 } else if state.host_explorer.is_modal_open() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.host_explorer.react_paste(&text, host);
-                } else if state.sftp.is_name_prompt_capturing() {
+                } else if state.sftp.is_inline_input_capturing() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.sftp.react_paste(&text);
                 } else if state.port_forward.is_form_open() {
@@ -1248,10 +1255,13 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     changed |= state.auth_dialog.handle_ime_commit(&text);
                 } else if state.sftp.is_diff_modal_open() {
                     host.record_vault_activity(frame.now_secs);
+                } else if state.sftp.is_chmod_modal_open() {
+                    host.record_vault_activity(frame.now_secs);
+                    changed |= state.sftp.react_ime_commit(&text);
                 } else if state.host_explorer.is_modal_open() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.host_explorer.react_ime_commit(&text, host);
-                } else if state.sftp.is_name_prompt_capturing() {
+                } else if state.sftp.is_inline_input_capturing() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.sftp.react_ime_commit(&text);
                 } else if state.port_forward.is_form_open() {
@@ -1285,7 +1295,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     if !state.snippets.is_editor_open() && state.snippets.captures_input() {
                         state.snippets.set_input_focused(false);
                     }
-                    state.sftp.set_name_prompt_focused(false);
+                    state.sftp.blur_inline_inputs();
                     if let Some(surface) = state.focused_terminal_mut() {
                         host.record_vault_activity(frame.now_secs);
                         changed |= surface.react_pointer_down(x_pt, y_pt, button, mods, host);
@@ -1352,7 +1362,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     if !state.snippets.is_editor_open() && state.snippets.captures_input() {
                         state.snippets.set_input_focused(false);
                     }
-                    state.sftp.set_name_prompt_focused(false);
+                    state.sftp.blur_inline_inputs();
                     host.record_vault_activity(frame.now_secs);
                     if state.focused_pane_id != Some(pane_id) {
                         TerminalHost::push_command(host, AppCommand::FocusPane(pane_id));
@@ -2673,6 +2683,7 @@ fn route_command(
         | AppCommand::SftpCreateDir { .. }
         | AppCommand::SftpRename { .. }
         | AppCommand::SftpDelete { .. }
+        | AppCommand::SftpChmod { .. }
         | AppCommand::SftpUploadFiles { .. }
         | AppCommand::SftpDownloadFile { .. }
         | AppCommand::SftpDownloadDir { .. }

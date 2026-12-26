@@ -14,7 +14,7 @@ use app_kernel::{
 use russh_sftp::client::SftpSession;
 use russh_sftp::client::error::Error as RawSftpError;
 use russh_sftp::client::fs::Metadata;
-use russh_sftp::protocol::{FileType, OpenFlags, StatusCode};
+use russh_sftp::protocol::{FileAttributes, FileType, OpenFlags, StatusCode};
 use ssh_core::PooledTransportHandle;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 
@@ -22,6 +22,10 @@ use crate::error::SftpError;
 
 /// Default streaming chunk size (64 KiB) for resumable uploads and downloads.
 pub const DEFAULT_TRANSFER_CHUNK_SIZE: usize = 64 * 1024;
+
+/// Maximum number of symbolic links eagerly resolved via SFTP `readlink` + `stat` in a single
+/// `list_dir` call so large system directories (e.g. `/usr/bin`) never stall the listing.
+pub const MAX_LIST_DIR_SYMLINK_RESOLUTIONS: usize = 128;
 
 /// Configuration for a single resumable file upload or download.
 #[derive(Clone, Debug)]
@@ -117,7 +121,7 @@ impl SftpClient {
         Ok(normalize_remote_path(&canonical))
     }
 
-    pub async fn list_dir(&self, path: &str) -> Result<Vec<SftpEntry>, SftpError> {
+    async fn list_dir_raw(&self, path: &str) -> Result<Vec<SftpEntry>, SftpError> {
         let normalized_dir = normalize_remote_path(path);
         let read_dir = self.session.read_dir(normalized_dir.as_str()).await?;
         let mut entries = Vec::new();
@@ -131,6 +135,125 @@ impl SftpClient {
             entries.push(entry_from_metadata(name, full_path, &meta));
         }
         Ok(entries)
+    }
+
+    pub async fn list_dir(&self, path: &str) -> Result<Vec<SftpEntry>, SftpError> {
+        let mut entries = self.list_dir_raw(path).await?;
+        let mut resolved = 0usize;
+        for entry in &mut entries {
+            if entry.kind != SftpEntryKind::Symlink {
+                continue;
+            }
+            if resolved >= MAX_LIST_DIR_SYMLINK_RESOLUTIONS {
+                break;
+            }
+            resolved += 1;
+            match self.session.read_link(entry.path.as_str()).await {
+                Ok(target) if !target.is_empty() => {
+                    entry.symlink_target = Some(target);
+                    entry.symlink_target_is_dir = self
+                        .session
+                        .metadata(entry.path.as_str())
+                        .await
+                        .ok()
+                        .map(|meta| meta.file_type().is_dir());
+                }
+                Err(RawSftpError::Status(status))
+                    if status.status_code == StatusCode::OpUnsupported =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+        }
+        Ok(entries)
+    }
+
+    /// Reads the raw target path of a remote symbolic link via SFTP `readlink`.
+    pub async fn read_link(&self, path: &str) -> Result<String, SftpError> {
+        let normalized = normalize_remote_path(path);
+        let target = self.session.read_link(normalized.as_str()).await?;
+        Ok(target)
+    }
+
+    /// Updates POSIX permission bits (`mode & 0o7777`) on `path` via SFTP `setstat`.
+    ///
+    /// Sends a clean `FileAttributes::empty()` containing ONLY `permissions` (never file-type
+    /// bits or unrelated attributes) so remote servers preserve ownership and timestamps.
+    pub async fn chmod(&self, path: &str, mode: u32) -> Result<(), SftpError> {
+        let normalized = normalize_remote_path(path);
+        let mut attrs = FileAttributes::empty();
+        attrs.permissions = Some(mode & 0o7777);
+        self.session
+            .set_metadata(normalized.as_str(), attrs)
+            .await?;
+        Ok(())
+    }
+
+    /// Alias for [`Self::chmod`] setting POSIX permission bits (`mode & 0o7777`) via `setstat`.
+    pub async fn set_permissions(&self, path: &str, mode: u32) -> Result<(), SftpError> {
+        self.chmod(path, mode).await
+    }
+
+    /// Recursively applies POSIX permission bits (`mode & 0o7777`) across a remote directory tree.
+    ///
+    /// Symlink safety: inspects `lstat` (`symlink_metadata`) on the root and every child entry so
+    /// symbolic links are NEVER followed or modified. Refuses to run on `/` or `.`.
+    pub async fn chmod_recursive(&self, path: &str, mode: u32) -> Result<u64, SftpError> {
+        let normalized = normalize_remote_path(path);
+        if normalized == "/" || normalized == "." || normalized.is_empty() {
+            return Err(SftpError::InvalidPath(format!(
+                "refusing to recursively chmod root or relative path `{normalized}`"
+            )));
+        }
+
+        let masked_mode = mode & 0o7777;
+        let root_meta = self.symlink_metadata(&normalized).await?;
+        match root_meta.kind {
+            SftpEntryKind::Symlink => return Ok(0),
+            SftpEntryKind::Directory => {}
+            _ => {
+                self.chmod(&normalized, masked_mode).await?;
+                return Ok(1);
+            }
+        }
+
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut queue: VecDeque<String> = VecDeque::from([normalized]);
+        let mut updated: u64 = 0;
+
+        while let Some(dir_path) = queue.pop_front() {
+            if !visited.insert(dir_path.clone()) {
+                continue;
+            }
+            self.chmod(&dir_path, masked_mode).await?;
+            updated = updated.saturating_add(1);
+
+            let entries = self.list_dir_raw(&dir_path).await?;
+            for entry in entries {
+                match entry.kind {
+                    SftpEntryKind::Symlink => continue,
+                    SftpEntryKind::File => {
+                        self.chmod(&entry.path, masked_mode).await?;
+                        updated = updated.saturating_add(1);
+                    }
+                    SftpEntryKind::Directory | SftpEntryKind::Other => {
+                        let lstat = self.symlink_metadata(&entry.path).await?;
+                        match lstat.kind {
+                            SftpEntryKind::Symlink => continue,
+                            SftpEntryKind::Directory => queue.push_back(entry.path),
+                            SftpEntryKind::File => {
+                                self.chmod(&entry.path, masked_mode).await?;
+                                updated = updated.saturating_add(1);
+                            }
+                            SftpEntryKind::Other => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(updated)
     }
 
     pub async fn stat(&self, path: &str) -> Result<SftpEntry, SftpError> {
@@ -240,7 +363,7 @@ impl SftpClient {
             }
 
             stack.push((dir_path.clone(), true));
-            let entries = self.list_dir(&dir_path).await?;
+            let entries = self.list_dir_raw(&dir_path).await?;
             for entry in entries {
                 match entry.kind {
                     SftpEntryKind::Symlink | SftpEntryKind::File => {
@@ -725,7 +848,7 @@ impl SftpClient {
                 continue;
             }
 
-            let mut entries = self.list_dir(&cur_remote).await?;
+            let mut entries = self.list_dir_raw(&cur_remote).await?;
             entries.sort_by(|a, b| a.name.cmp(&b.name));
 
             for entry in entries {
@@ -874,5 +997,7 @@ fn entry_from_metadata(name: String, path: String, meta: &Metadata) -> SftpEntry
         size: meta.size.unwrap_or(0),
         modified_epoch_secs: meta.mtime.map(u64::from),
         permissions: meta.permissions,
+        symlink_target: None,
+        symlink_target_is_dir: None,
     }
 }
