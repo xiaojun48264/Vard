@@ -27,7 +27,8 @@ use vt_core::{PTY_OUTPUT_CHANNEL_CAPACITY, PTY_OUTPUT_CHUNK_MAX_BYTES, PtyOutbou
 use zeroize::Zeroizing;
 
 use crate::error::SshError;
-use crate::fido2::{Fido2AuthConfig, authenticate_fido2};
+use crate::fido2::{Fido2AuthConfig, Fido2Authenticator, authenticate_fido2};
+use crate::fido2_platform::PlatformFido2Authenticator;
 use crate::known_hosts::{
     KnownHostStatus, append_known_host, check_known_host, default_known_hosts_path,
     replace_known_host,
@@ -76,7 +77,7 @@ pub enum AgentConnector {
 }
 
 /// Supported authentication methods for SSH connections.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum SshAuthMethod {
     Password(String),
     /// Prompts the user interactively for the SSH password via `AuthChallenge` and authenticates
@@ -95,7 +96,80 @@ pub enum SshAuthMethod {
     KeyboardInteractive,
     Totp(TotpAuthMode),
     Fido2(Fido2AuthConfig),
+    /// Loads an OpenSSH `sk-*` hardware key handle file off the UI thread and authenticates via
+    /// the supplied authenticator (or [`PlatformFido2Authenticator::new()`] when `None`).
+    Fido2File {
+        path: PathBuf,
+        passphrase: Option<String>,
+        application_override: Option<String>,
+        user_verification_required: bool,
+        authenticator: Option<Arc<dyn Fido2Authenticator>>,
+    },
 }
+
+impl PartialEq for SshAuthMethod {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Password(a), Self::Password(b)) => a == b,
+            (Self::PasswordPrompt, Self::PasswordPrompt) => true,
+            (
+                Self::PrivateKeyPem {
+                    pem: p1,
+                    passphrase: pp1,
+                    key_label: l1,
+                },
+                Self::PrivateKeyPem {
+                    pem: p2,
+                    passphrase: pp2,
+                    key_label: l2,
+                },
+            ) => p1 == p2 && pp1 == pp2 && l1 == l2,
+            (
+                Self::PrivateKeyFile {
+                    path: p1,
+                    passphrase: pp1,
+                },
+                Self::PrivateKeyFile {
+                    path: p2,
+                    passphrase: pp2,
+                },
+            ) => p1 == p2 && pp1 == pp2,
+            (Self::Agent(a), Self::Agent(b)) => a == b,
+            (Self::KeyboardInteractive, Self::KeyboardInteractive) => true,
+            (Self::Totp(a), Self::Totp(b)) => a == b,
+            (Self::Fido2(a), Self::Fido2(b)) => a == b,
+            (
+                Self::Fido2File {
+                    path: p1,
+                    passphrase: pp1,
+                    application_override: ao1,
+                    user_verification_required: uv1,
+                    authenticator: a1,
+                },
+                Self::Fido2File {
+                    path: p2,
+                    passphrase: pp2,
+                    application_override: ao2,
+                    user_verification_required: uv2,
+                    authenticator: a2,
+                },
+            ) => {
+                p1 == p2
+                    && pp1 == pp2
+                    && ao1 == ao2
+                    && uv1 == uv2
+                    && match (a1, a2) {
+                        (Some(x), Some(y)) => Arc::ptr_eq(x, y),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for SshAuthMethod {}
 
 impl fmt::Debug for SshAuthMethod {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -121,6 +195,20 @@ impl fmt::Debug for SshAuthMethod {
             Self::KeyboardInteractive => f.write_str("KeyboardInteractive"),
             Self::Totp(mode) => f.debug_tuple("Totp").field(mode).finish(),
             Self::Fido2(cfg) => f.debug_tuple("Fido2").field(cfg).finish(),
+            Self::Fido2File {
+                path,
+                passphrase,
+                application_override,
+                user_verification_required,
+                authenticator,
+            } => f
+                .debug_struct("Fido2File")
+                .field("path", path)
+                .field("passphrase", &passphrase.as_ref().map(|_| "<redacted>"))
+                .field("application_override", application_override)
+                .field("user_verification_required", user_verification_required)
+                .field("authenticator", &authenticator.as_ref().map(|a| a.label()))
+                .finish(),
         }
     }
 }
@@ -1297,6 +1385,46 @@ pub(crate) async fn authenticate_credentials(
         SshAuthMethod::Fido2(fido_cfg) => {
             let res =
                 authenticate_fido2(handle, host_id, user, fido_cfg, tx_challenges, wake).await?;
+            eval_auth_result(res, "FIDO2 hardware key authentication rejected")?
+        }
+        SshAuthMethod::Fido2File {
+            path,
+            passphrase,
+            application_override,
+            user_verification_required,
+            authenticator,
+        } => {
+            let path_clone = path.clone();
+            let pem = Zeroizing::new(
+                tokio::task::spawn_blocking(move || std::fs::read_to_string(&path_clone))
+                    .await
+                    .map_err(|e| SshError::Io(std::io::Error::other(e.to_string())))??,
+            );
+            let key_label = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("sk-key")
+                .to_owned();
+            let key = load_private_key_with_challenge(
+                host_id,
+                &pem,
+                passphrase.as_deref(),
+                &key_label,
+                tx_challenges,
+                wake,
+            )
+            .await?;
+            let dev: Arc<dyn Fido2Authenticator> = authenticator
+                .clone()
+                .unwrap_or_else(|| Arc::new(PlatformFido2Authenticator::new()));
+            let fido_cfg = Fido2AuthConfig::from_sk_private_key(
+                &key,
+                application_override.as_deref(),
+                *user_verification_required,
+                dev,
+            )?;
+            let res =
+                authenticate_fido2(handle, host_id, user, &fido_cfg, tx_challenges, wake).await?;
             eval_auth_result(res, "FIDO2 hardware key authentication rejected")?
         }
     };

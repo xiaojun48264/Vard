@@ -3,6 +3,7 @@
 
 pub mod error;
 pub mod fido2;
+pub mod fido2_platform;
 pub mod known_hosts;
 pub mod metrics;
 pub mod pool;
@@ -17,6 +18,7 @@ pub use fido2::{
     Fido2Assertion, Fido2AuthConfig, Fido2Authenticator, Fido2Pin, Fido2SignRequest,
     SSH_SK_USER_PRESENCE_REQD, SSH_SK_USER_VERIFICATION_REQD, SoftwareSkEd25519Authenticator,
 };
+pub use fido2_platform::PlatformFido2Authenticator;
 pub use metrics::{
     CpuTimes, DEFAULT_METRICS_POLL_INTERVAL, DEFAULT_METRICS_SAMPLE_TIMEOUT,
     MAX_METRICS_EXEC_BYTES, MAX_PROCESS_ROWS, METRICS_EXEC_COMMAND,
@@ -82,11 +84,27 @@ pub struct AuthChallenge {
 /// Supported interactive handshake challenge kinds (`docs/architecture.md` §4.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthChallengeKind {
-    HostKeyTofu { fingerprint: String },
-    HostKeyMismatch { expected: String, actual: String },
-    Passphrase { key_label: String },
-    KeyboardInteractive { prompt: String },
+    HostKeyTofu {
+        fingerprint: String,
+    },
+    HostKeyMismatch {
+        expected: String,
+        actual: String,
+    },
+    Passphrase {
+        key_label: String,
+    },
+    KeyboardInteractive {
+        prompt: String,
+    },
     Totp,
+    Fido2Touch {
+        device_label: String,
+        application: String,
+    },
+    Fido2Pin {
+        device_label: String,
+    },
 }
 
 /// User response to an `AuthChallenge`.

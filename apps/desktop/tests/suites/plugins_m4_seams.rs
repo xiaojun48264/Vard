@@ -938,6 +938,8 @@ fn vault_host_policies_persist_strict_danger_guard_auto_expect_auto_tmux_and_liv
             jump_chain: None,
             auth_mode: None,
             identity_file: None,
+            fido2_application: None,
+            fido2_require_pin: false,
             password: None,
             passphrase: None,
             totp_secret: Some(SecretString::new("JBSWY3DPEHPK3PXP")),

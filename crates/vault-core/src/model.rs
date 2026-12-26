@@ -107,6 +107,12 @@ pub struct VaultHostEntry {
     pub auth_mode: Option<HostAuthMode>,
     /// Path to private key identity file (path only; passphrase is stored separately).
     pub identity_file: Option<String>,
+    /// Optional FIDO2/U2F OpenSSH application override (e.g. `ssh:prod`; `None` uses key file's default).
+    #[serde(default)]
+    pub fido2_application: Option<String>,
+    /// Whether to require hardware User Verification (PIN / biometric) during FIDO2 signing.
+    #[serde(default)]
+    pub fido2_require_pin: bool,
     /// Sensitive password (NEVER exported to plaintext SSH config).
     pub password: Option<SecretString>,
     /// Sensitive private key passphrase (NEVER exported to plaintext SSH config).

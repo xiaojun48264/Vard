@@ -83,6 +83,8 @@ pub struct Fido2SignRequest {
     pub message_hash: [u8; 32],
     /// Raw SSH `userauth` sign-data buffer.
     pub message: Vec<u8>,
+    /// Optional OpenSSH `sk-*` credential key handle bytes (from the private key handle file).
+    pub key_handle: Option<Vec<u8>>,
     pub pin: Option<Fido2Pin>,
     pub user_presence_required: bool,
     pub user_verification_required: bool,
@@ -120,6 +122,16 @@ pub trait Fido2Authenticator: Send + Sync {
         false
     }
 
+    /// Returns `true` when this authenticator triggers its own native OS dialog (e.g., Windows
+    /// WebAuthn) so the Vard UI touch modal runs concurrently and acts as a non-blocking status
+    /// + cancel bridge rather than gating `sign_assertion`.
+    fn manages_os_prompt(&self) -> bool {
+        false
+    }
+
+    /// Best-effort cancellation of any active hardware assertion (e.g., `WebAuthNCancelCurrentOperation`).
+    fn cancel_pending(&self) {}
+
     /// Produces a FIDO2 assertion for `request`.
     fn sign_assertion(
         &self,
@@ -132,6 +144,7 @@ pub trait Fido2Authenticator: Send + Sync {
 pub struct Fido2AuthConfig {
     pub public_key: PublicKey,
     pub application: String,
+    pub key_handle: Option<Vec<u8>>,
     pub user_presence_required: bool,
     pub user_verification_required: bool,
     pub pin: Option<Fido2Pin>,
@@ -159,8 +172,58 @@ impl Fido2AuthConfig {
         Ok(Self {
             public_key,
             application,
+            key_handle: None,
             user_presence_required: true,
             user_verification_required: false,
+            pin: None,
+            authenticator,
+        })
+    }
+
+    /// Builds a `Fido2AuthConfig` from a decoded OpenSSH `sk-*` [`PrivateKey`] handle file,
+    /// extracting its public key, application string, flags, and hardware key handle bytes.
+    pub fn from_sk_private_key(
+        private_key: &PrivateKey,
+        application_override: Option<&str>,
+        force_user_verification: bool,
+        authenticator: Arc<dyn Fido2Authenticator>,
+    ) -> Result<Self, SshError> {
+        use russh::keys::ssh_key::private::KeypairData;
+        let (public_key, default_app, key_handle, flags) = match private_key.key_data() {
+            KeypairData::SkEd25519(sk) => (
+                private_key.public_key().clone(),
+                sk.public().application().to_owned(),
+                sk.key_handle().to_vec(),
+                sk.flags(),
+            ),
+            KeypairData::SkEcdsaSha2NistP256(sk) => (
+                private_key.public_key().clone(),
+                sk.public().application().to_owned(),
+                sk.key_handle().to_vec(),
+                sk.flags(),
+            ),
+            _ => {
+                return Err(SshError::Fido2(format!(
+                    "所选密钥不是 OpenSSH FIDO2/U2F (sk-*) 硬件密钥句柄（实际类型：{}）",
+                    private_key.algorithm()
+                )));
+            }
+        };
+        let application = application_override
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or(default_app);
+        let user_presence_required = (flags & SSH_SK_USER_PRESENCE_REQD) != 0 || flags == 0;
+        let user_verification_required =
+            force_user_verification || (flags & SSH_SK_USER_VERIFICATION_REQD) != 0;
+
+        Ok(Self {
+            public_key,
+            application,
+            key_handle: Some(key_handle),
+            user_presence_required,
+            user_verification_required,
             pin: None,
             authenticator,
         })
@@ -171,6 +234,7 @@ impl PartialEq for Fido2AuthConfig {
     fn eq(&self, other: &Self) -> bool {
         self.public_key == other.public_key
             && self.application == other.application
+            && self.key_handle == other.key_handle
             && self.user_presence_required == other.user_presence_required
             && self.user_verification_required == other.user_verification_required
             && self.pin == other.pin
@@ -368,15 +432,16 @@ impl RusshSigner for Fido2RusshSigner<'_> {
             ))));
         }
 
-        // Collect PIN via `AuthChallengeKind::Passphrase` if required and not pre-supplied.
-        let need_pin = self.cfg.user_verification_required || self.cfg.authenticator.requires_pin();
+        // Collect PIN via dedicated `AuthChallengeKind::Fido2Pin` if required and not managed by OS WebAuthn.
+        let need_pin = !self.cfg.authenticator.manages_os_prompt()
+            && (self.cfg.user_verification_required || self.cfg.authenticator.requires_pin());
         let pin = match (&self.cfg.pin, need_pin) {
             (Some(pre), _) => Some(pre.clone()),
             (None, true) => {
                 let answer = request_challenge(
                     self.host_id,
-                    AuthChallengeKind::Passphrase {
-                        key_label: format!("FIDO2 PIN ({})", self.cfg.authenticator.label()),
+                    AuthChallengeKind::Fido2Pin {
+                        device_label: self.cfg.authenticator.label().to_owned(),
                     },
                     self.tx_challenges,
                     self.wake,
@@ -395,29 +460,6 @@ impl RusshSigner for Fido2RusshSigner<'_> {
             (None, false) => None,
         };
 
-        // Optional interactive touch-confirmation prompt via `AuthChallenge`.
-        if self.cfg.authenticator.requires_touch_prompt() {
-            let answer = request_challenge(
-                self.host_id,
-                AuthChallengeKind::KeyboardInteractive {
-                    prompt: format!(
-                        "Touch FIDO2 security key ({}) to confirm SSH authentication",
-                        self.cfg.authenticator.label()
-                    ),
-                },
-                self.tx_challenges,
-                self.wake,
-            )
-            .await
-            .map_err(Fido2SignerError::Ssh)?;
-            match answer {
-                AuthResponse::Accept | AuthResponse::Secret(_) => {}
-                AuthResponse::Reject | AuthResponse::ConfirmHostKeyOverride => {
-                    return Err(Fido2SignerError::Ssh(SshError::HandshakeCancelled));
-                }
-            }
-        }
-
         let application_hash: [u8; 32] = Sha256::digest(self.cfg.application.as_bytes()).into();
         let message_hash: [u8; 32] = Sha256::digest(&to_sign).into();
 
@@ -427,17 +469,69 @@ impl RusshSigner for Fido2RusshSigner<'_> {
             application_hash,
             message_hash,
             message: to_sign.clone(),
+            key_handle: self.cfg.key_handle.clone(),
             pin,
             user_presence_required: self.cfg.user_presence_required,
             user_verification_required: self.cfg.user_verification_required,
         };
 
-        let assertion = self
-            .cfg
-            .authenticator
-            .sign_assertion(request)
-            .await
-            .map_err(Fido2SignerError::Ssh)?;
+        let assertion = if self.cfg.authenticator.manages_os_prompt() {
+            // Run the Vard non-blocking FIDO2 touch modal concurrently with the native OS prompt
+            // so clicking Cancel in Vard immediately cancels `WebAuthNCancelCurrentOperation`.
+            let cancel_fut = request_challenge(
+                self.host_id,
+                AuthChallengeKind::Fido2Touch {
+                    device_label: self.cfg.authenticator.label().to_owned(),
+                    application: self.cfg.application.clone(),
+                },
+                self.tx_challenges,
+                self.wake,
+            );
+            let sign_fut = self.cfg.authenticator.sign_assertion(request);
+            tokio::select! {
+                res = sign_fut => res.map_err(Fido2SignerError::Ssh)?,
+                challenge_res = cancel_fut => {
+                    match challenge_res {
+                        Ok(AuthResponse::Accept) => {
+                            // User confirmed in UI while OS prompt is finishing; wait for OS prompt.
+                            return Err(Fido2SignerError::Ssh(SshError::HandshakeCancelled));
+                        }
+                        _ => {
+                            self.cfg.authenticator.cancel_pending();
+                            return Err(Fido2SignerError::Ssh(SshError::HandshakeCancelled));
+                        }
+                    }
+                }
+            }
+        } else {
+            // Interactive touch-confirmation prompt via `AuthChallengeKind::Fido2Touch`.
+            if self.cfg.authenticator.requires_touch_prompt() {
+                let answer = request_challenge(
+                    self.host_id,
+                    AuthChallengeKind::Fido2Touch {
+                        device_label: self.cfg.authenticator.label().to_owned(),
+                        application: self.cfg.application.clone(),
+                    },
+                    self.tx_challenges,
+                    self.wake,
+                )
+                .await
+                .map_err(Fido2SignerError::Ssh)?;
+                match answer {
+                    AuthResponse::Accept | AuthResponse::Secret(_) => {}
+                    AuthResponse::Reject | AuthResponse::ConfirmHostKeyOverride => {
+                        self.cfg.authenticator.cancel_pending();
+                        return Err(Fido2SignerError::Ssh(SshError::HandshakeCancelled));
+                    }
+                }
+            }
+
+            self.cfg
+                .authenticator
+                .sign_assertion(request)
+                .await
+                .map_err(Fido2SignerError::Ssh)?
+        };
 
         if self.cfg.user_presence_required && (assertion.flags & SSH_SK_USER_PRESENCE_REQD) == 0 {
             return Err(Fido2SignerError::Ssh(SshError::Fido2(

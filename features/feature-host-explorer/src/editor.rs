@@ -48,6 +48,8 @@ pub struct HostEditorState {
     pub has_saved_totp: bool,
     pub clear_totp_secret: bool,
     pub identity_file: String,
+    pub fido2_application: String,
+    pub fido2_require_pin: bool,
     pub password: String,
     pub passphrase: String,
     pub totp_secret: String,
@@ -85,6 +87,7 @@ pub struct HostEditorState {
     pub proxy_username_edit: TextEdit,
     pub proxy_password_edit: TextEdit,
     pub proxy_command_edit: TextEdit,
+    pub fido2_application_edit: TextEdit,
 }
 
 impl fmt::Debug for HostEditorState {
@@ -153,6 +156,8 @@ impl HostEditorState {
             has_saved_totp: false,
             clear_totp_secret: false,
             identity_file: String::new(),
+            fido2_application: String::new(),
+            fido2_require_pin: false,
             password: String::new(),
             passphrase: String::new(),
             totp_secret: String::new(),
@@ -190,6 +195,7 @@ impl HostEditorState {
             proxy_username_edit: TextEdit::default(),
             proxy_password_edit: TextEdit::default(),
             proxy_command_edit: TextEdit::default(),
+            fido2_application_edit: TextEdit::default(),
         };
         self.sync_edits_from_strings();
     }
@@ -221,6 +227,8 @@ impl HostEditorState {
             has_saved_totp: host.has_saved_totp,
             clear_totp_secret: false,
             identity_file: host.identity_file.clone().unwrap_or_default(),
+            fido2_application: host.fido2_application.clone().unwrap_or_default(),
+            fido2_require_pin: host.fido2_require_pin,
             password: String::new(),
             passphrase: String::new(),
             totp_secret: String::new(),
@@ -258,6 +266,7 @@ impl HostEditorState {
             proxy_username_edit: TextEdit::default(),
             proxy_password_edit: TextEdit::default(),
             proxy_command_edit: TextEdit::default(),
+            fido2_application_edit: TextEdit::default(),
         };
         self.sync_edits_from_strings();
     }
@@ -312,6 +321,10 @@ impl HostEditorState {
         if self.proxy_command_edit.text != self.proxy_command {
             self.proxy_command_edit.replace_text(&self.proxy_command);
         }
+        if self.fido2_application_edit.text != self.fido2_application {
+            self.fido2_application_edit
+                .replace_text(&self.fido2_application);
+        }
     }
 
     pub fn sync_strings_from_edits(&mut self) {
@@ -356,6 +369,7 @@ impl HostEditorState {
             self.clear_proxy_password = false;
         }
         self.proxy_command = self.proxy_command_edit.text.clone();
+        self.fido2_application = self.fido2_application_edit.text.clone();
         self.validation_error = None;
     }
 
@@ -377,6 +391,7 @@ impl HostEditorState {
             HostEditorField::ProxyUsername => &self.proxy_username_edit,
             HostEditorField::ProxyPassword => &self.proxy_password_edit,
             HostEditorField::ProxyCommand => &self.proxy_command_edit,
+            HostEditorField::Fido2Application => &self.fido2_application_edit,
         }
     }
 
@@ -398,6 +413,7 @@ impl HostEditorState {
             HostEditorField::ProxyUsername => &mut self.proxy_username_edit,
             HostEditorField::ProxyPassword => &mut self.proxy_password_edit,
             HostEditorField::ProxyCommand => &mut self.proxy_command_edit,
+            HostEditorField::Fido2Application => &mut self.fido2_application_edit,
         }
     }
 
@@ -503,6 +519,8 @@ impl HostEditorState {
         self.proxy_port_edit.clear();
         self.proxy_username_edit.clear();
         self.proxy_command_edit.clear();
+        self.fido2_application_edit.clear();
+        self.fido2_require_pin = false;
     }
 
     pub fn active_text_mut(&mut self) -> &mut String {
@@ -525,6 +543,7 @@ impl HostEditorState {
             HostEditorField::ProxyUsername => &mut self.proxy_username,
             HostEditorField::ProxyPassword => &mut self.proxy_password,
             HostEditorField::ProxyCommand => &mut self.proxy_command,
+            HostEditorField::Fido2Application => &mut self.fido2_application,
         }
     }
 
@@ -621,14 +640,16 @@ impl HostEditorState {
             let trimmed = self.user.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         };
-        let (identity_file, password, passphrase) = match self.auth_mode {
+        let (identity_file, fido2_application, fido2_require_pin, password, passphrase) = match self
+            .auth_mode
+        {
             HostAuthMode::Password => {
                 if self.password.is_empty() && !self.has_saved_password {
                     return Err("请输入登录密码，或切换为「询问密码」认证方式".to_owned());
                 }
                 let pw =
                     (!self.password.is_empty()).then(|| RedactedString::new(self.password.clone()));
-                (None, pw, None)
+                (None, None, false, pw, None)
             }
             HostAuthMode::PrivateKey => {
                 let idf = {
@@ -637,9 +658,24 @@ impl HostEditorState {
                 };
                 let pp = (!self.passphrase.is_empty())
                     .then(|| RedactedString::new(self.passphrase.clone()));
-                (idf, None, pp)
+                (idf, None, false, None, pp)
             }
-            HostAuthMode::PasswordPrompt | HostAuthMode::Agent => (None, None, None),
+            HostAuthMode::Fido2 => {
+                let idf = self.identity_file.trim().to_owned();
+                if idf.is_empty() {
+                    return Err(
+                        "请选择 OpenSSH 硬件安全密钥句柄文件（例如 id_ed25519_sk）".to_owned()
+                    );
+                }
+                let app = {
+                    let trimmed = self.fido2_application.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                };
+                let pp = (!self.passphrase.is_empty())
+                    .then(|| RedactedString::new(self.passphrase.clone()));
+                (Some(idf), app, self.fido2_require_pin, None, pp)
+            }
+            HostAuthMode::PasswordPrompt | HostAuthMode::Agent => (None, None, false, None, None),
         };
         let jump_hops: Vec<String> = self
             .jump_chain
@@ -723,6 +759,8 @@ impl HostEditorState {
             jump_chain,
             auth_mode: self.auth_mode,
             identity_file,
+            fido2_application,
+            fido2_require_pin,
             password,
             passphrase,
             totp_secret,

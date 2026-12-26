@@ -14,19 +14,24 @@ use std::fmt;
 use app_kernel::HostId;
 use app_kit::EnvironmentTokens;
 use rune::{El, Key, KeyEvent, TextEdit, TextStyle, Tx, col, el, row, spacer, text};
-use rune_kit::{Button, ButtonVariant, Dialog, TextInput};
+use rune_kit::{Button, ButtonVariant, Dialog, Spinner, TextInput};
 use ssh_core::{AuthChallenge, AuthChallengeKind, AuthResponse};
 use tokio::sync::oneshot;
 use vt_core::{TerminalKey, TerminalModifiers};
 
 pub const AUTH_DIALOG_KEY: &str = "auth-challenge";
 pub const AUTH_DIALOG_PANEL_KEY: &str = "auth-challenge-dialog";
+pub const AUTH_FIDO2_TOUCH_BOX_KEY: &str = "auth-fido2-touch-box";
+pub const AUTH_FIDO2_TOUCH_CANCEL_BTN_KEY: &str = "auth-fido2-touch-cancel-btn";
+pub const AUTH_FIDO2_TOUCH_CONFIRM_BTN_KEY: &str = "auth-fido2-touch-confirm-btn";
 
 /// User actions dispatched from the `AuthChallenge` modal dialog during `React`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthDialogAction {
     /// Accepts an active `HostKeyTofu` challenge (ignored for `HostKeyMismatch`).
     AcceptTofu,
+    /// Confirms an interactive `Fido2Touch` prompt (software/HID authenticator).
+    AcceptFido2Touch,
     /// Step 1 of overriding a `HostKeyMismatch` warning.
     ArmMismatchOverride,
     /// Step 2 of overriding a `HostKeyMismatch` warning (only effective once armed).
@@ -140,6 +145,17 @@ impl AuthDialogState {
                 self.finish_active(AuthResponse::Accept);
                 true
             }
+            AuthDialogAction::AcceptFido2Touch => {
+                let is_fido2_touch = matches!(
+                    self.active.as_ref().map(|a| &a.kind),
+                    Some(AuthChallengeKind::Fido2Touch { .. })
+                );
+                if !is_fido2_touch {
+                    return false;
+                }
+                self.finish_active(AuthResponse::Accept);
+                true
+            }
             AuthDialogAction::ArmMismatchOverride => {
                 let is_mismatch = matches!(
                     self.active.as_ref().map(|a| &a.kind),
@@ -212,13 +228,19 @@ impl AuthDialogState {
                 AuthChallengeKind::HostKeyTofu { .. } => {
                     self.apply_action(AuthDialogAction::AcceptTofu)
                 }
+                AuthChallengeKind::Fido2Touch { .. } => {
+                    self.apply_action(AuthDialogAction::AcceptFido2Touch)
+                }
                 // Safe default on MITM warning: Enter disconnects rather than overriding!
                 AuthChallengeKind::HostKeyMismatch { .. } => {
                     self.apply_action(AuthDialogAction::Reject)
                 }
                 AuthChallengeKind::Passphrase { .. }
                 | AuthChallengeKind::KeyboardInteractive { .. }
-                | AuthChallengeKind::Totp => self.apply_action(AuthDialogAction::SubmitSecret),
+                | AuthChallengeKind::Totp
+                | AuthChallengeKind::Fido2Pin { .. } => {
+                    self.apply_action(AuthDialogAction::SubmitSecret)
+                }
             },
             TerminalKey::Backspace => {
                 if self.accepts_secret_text() {
@@ -276,6 +298,7 @@ impl AuthDialogState {
                 AuthChallengeKind::Passphrase { .. }
                     | AuthChallengeKind::KeyboardInteractive { .. }
                     | AuthChallengeKind::Totp
+                    | AuthChallengeKind::Fido2Pin { .. }
             )
         )
     }
@@ -539,6 +562,103 @@ pub fn build_auth_dialog<S: 'static>(
                 format!("双因素认证 (2FA) — {host_label}"),
                 "请输入 6 位 TOTP 动态验证码。".to_owned(),
                 "TOTP 验证码",
+                tokens,
+                get_mut,
+                on_action,
+                layer,
+            );
+        }
+        AuthChallengeKind::Fido2Touch {
+            device_label,
+            application,
+        } => {
+            let touch_box = col()
+                .key(AUTH_FIDO2_TOUCH_BOX_KEY)
+                .w_full()
+                .px(12.0)
+                .py(12.0)
+                .gap(8.0)
+                .radius(8.0)
+                .fill(tokens.surface_bg)
+                .border(1.0, tokens.border_hairline)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .items_center()
+                        .child(Spinner::new().size(16.0).build(kit))
+                        .child(
+                            text("请轻触硬件安全密钥以完成身份验证…")
+                                .font(TextStyle::new(12.5, 600.0).lh(18.0))
+                                .color(tokens.terminal_fg)
+                                .wrap(),
+                        ),
+                )
+                .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+                .child(
+                    row()
+                        .w_full()
+                        .child(text("安全密钥").font(label_style).color(tokens.fg_muted))
+                        .child(spacer())
+                        .child(
+                            text(device_label.clone())
+                                .font(mono_style)
+                                .color(tokens.terminal_fg),
+                        ),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .child(text("应用标识").font(label_style).color(tokens.fg_muted))
+                        .child(spacer())
+                        .child(
+                            text(application.clone())
+                                .font(mono_style)
+                                .color(tokens.fg_secondary),
+                        ),
+                );
+
+            let footer = row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(spacer())
+                .child(
+                    Button::new("取消验证")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(move |s: &mut S| on_action(s, AuthDialogAction::Reject))
+                        .build(kit)
+                        .key(AUTH_FIDO2_TOUCH_CANCEL_BTN_KEY),
+                )
+                .child(
+                    Button::new("确认已轻触")
+                        .variant(ButtonVariant::Contrast)
+                        .on_press(move |s: &mut S| on_action(s, AuthDialogAction::AcceptFido2Touch))
+                        .build(kit)
+                        .key(AUTH_FIDO2_TOUCH_CONFIRM_BTN_KEY),
+                );
+
+            Dialog::new(AUTH_DIALOG_KEY, format!("硬件安全密钥验证 — {host_label}"))
+                .open(true)
+                .click_outside(false)
+                .fit()
+                .width(500.0)
+                .body_padded(true)
+                .body_scrollable(true)
+                .description(format!(
+                    "正在使用 FIDO2/U2F 硬件密钥认证 {host_label}，请在设备上完成物理触控。"
+                ))
+                .child(touch_box)
+                .footer(footer)
+                .on_close(move |s: &mut S| on_action(s, AuthDialogAction::Reject))
+                .build(kit, layer);
+        }
+        AuthChallengeKind::Fido2Pin { device_label } => {
+            build_secret_dialog(
+                state,
+                format!("硬件安全密钥 PIN — {host_label}"),
+                format!("请输入安全密钥 {device_label} 的 FIDO2 PIN 码以解锁签名权限。"),
+                "安全密钥 PIN",
                 tokens,
                 get_mut,
                 on_action,

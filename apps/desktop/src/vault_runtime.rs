@@ -728,6 +728,18 @@ impl VaultRuntime {
             entry.jump_chain = draft.jump_chain;
             entry.auth_mode = Some(draft.auth_mode);
             entry.identity_file = draft.identity_file;
+            entry.fido2_application = if draft.auth_mode == HostAuthMode::Fido2 {
+                draft
+                    .fido2_application
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            } else {
+                None
+            };
+            entry.fido2_require_pin =
+                draft.auth_mode == HostAuthMode::Fido2 && draft.fido2_require_pin;
             if draft.auth_mode == HostAuthMode::Password {
                 if let Some(pw) = draft.password {
                     entry.password = (!pw.is_empty()).then(|| SecretString::new(pw.expose()));
@@ -735,7 +747,10 @@ impl VaultRuntime {
             } else {
                 entry.password = None;
             }
-            if draft.auth_mode == HostAuthMode::PrivateKey {
+            if matches!(
+                draft.auth_mode,
+                HostAuthMode::PrivateKey | HostAuthMode::Fido2
+            ) {
                 if let Some(pp) = draft.passphrase {
                     entry.passphrase = (!pp.is_empty()).then(|| SecretString::new(pp.expose()));
                 }
@@ -787,6 +802,17 @@ impl VaultRuntime {
             jump_chain: draft.jump_chain,
             auth_mode: Some(draft.auth_mode),
             identity_file: draft.identity_file,
+            fido2_application: if draft.auth_mode == HostAuthMode::Fido2 {
+                draft
+                    .fido2_application
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            } else {
+                None
+            },
+            fido2_require_pin: draft.auth_mode == HostAuthMode::Fido2 && draft.fido2_require_pin,
             password: if draft.auth_mode == HostAuthMode::Password {
                 draft
                     .password
@@ -795,7 +821,10 @@ impl VaultRuntime {
             } else {
                 None
             },
-            passphrase: if draft.auth_mode == HostAuthMode::PrivateKey {
+            passphrase: if matches!(
+                draft.auth_mode,
+                HostAuthMode::PrivateKey | HostAuthMode::Fido2
+            ) {
                 draft
                     .passphrase
                     .filter(|pp| !pp.is_empty())
@@ -2337,6 +2366,31 @@ fn resolve_auth_for_host(
                     SshAuthMethod::PrivateKeyFile {
                         path: expand_tilde(identity, home_dir),
                         passphrase,
+                    },
+                    totp_mode,
+                )
+            } else {
+                (SshAuthMethod::Agent(AgentConnector::System), totp_mode)
+            }
+        }
+        HostAuthMode::Fido2 => {
+            if let Some(identity) = merged.identity_file.as_deref().filter(|s| !s.is_empty()) {
+                let passphrase = vault_entry
+                    .and_then(|e| e.passphrase.as_ref())
+                    .filter(|p| !p.is_empty())
+                    .map(|p| p.expose().to_owned());
+                (
+                    SshAuthMethod::Fido2File {
+                        path: expand_tilde(identity, home_dir),
+                        passphrase,
+                        application_override: merged
+                            .fido2_application
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                        user_verification_required: merged.fido2_require_pin,
+                        authenticator: None,
                     },
                     totp_mode,
                 )
