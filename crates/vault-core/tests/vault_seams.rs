@@ -1161,3 +1161,65 @@ fn terminal_appearance_settings_round_trip_and_legacy_vault_defaults() {
         custom
     );
 }
+
+#[test]
+fn command_alert_threshold_defaults_and_round_trips_encrypted_vault() {
+    use app_kernel::DEFAULT_COMMAND_ALERT_THRESHOLD_SECS;
+    use vault_core::VaultData;
+
+    // 1. Legacy VaultData JSON without `command_alert_threshold_secs` defaults to 10 seconds.
+    let legacy_json = r#"{
+        "schema_version": 1,
+        "groups": [],
+        "hosts": [],
+        "snippets": [],
+        "tunnels": [],
+        "settings": {
+            "auto_lock_timeout_secs": 900,
+            "managed_ssh_config_export_enabled": false,
+            "sync_right_drawer_across_tabs": false
+        }
+    }"#;
+    let decoded: VaultData =
+        serde_json::from_str(legacy_json).expect("legacy VaultData JSON must deserialize");
+    assert_eq!(
+        decoded.settings.command_alert_threshold_secs,
+        DEFAULT_COMMAND_ALERT_THRESHOLD_SECS
+    );
+    assert_eq!(decoded.settings.command_alert_threshold_secs, 10);
+
+    // 2. Custom threshold persists cleanly across encrypted Vault save/reopen.
+    let dir = TempDir::new().expect("tempdir");
+    let vault_path = dir.path().join("cmd-alert-vault.vard");
+    let store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+    let mut session =
+        VaultSession::init_default(&vault_path, Arc::clone(&store), 0.0).expect("init vault");
+    assert_eq!(
+        session
+            .data()
+            .expect("unlocked")
+            .settings
+            .command_alert_threshold_secs,
+        10
+    );
+    session
+        .data_mut()
+        .expect("unlocked")
+        .settings
+        .command_alert_threshold_secs = 30;
+    session
+        .save()
+        .expect("save vault with command alert threshold");
+    drop(session);
+
+    let reopened =
+        VaultSession::open(&vault_path, store, 10.0).expect("reopen vault with threshold");
+    assert_eq!(
+        reopened
+            .data()
+            .expect("unlocked")
+            .settings
+            .command_alert_threshold_secs,
+        30
+    );
+}

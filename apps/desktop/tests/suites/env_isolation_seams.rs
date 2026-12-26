@@ -507,6 +507,7 @@ fn mixed_split_tab_derives_tokens_from_focused_pane_and_restores_immediately_on_
         y_pt: 24.0,
         button: MouseButton::Left,
         mods: TerminalModifiers::NONE,
+        clicks: 1,
     });
     run_tick(&mut state, &mut host, &frame);
     assert_eq!(state.focused_pane_id(), Some(prod_pane));

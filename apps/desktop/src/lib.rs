@@ -35,8 +35,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use app_kernel::{
-    AppCommand, AppEvent, Environment, OpenHostTarget, PaneId, SftpEntryKind, SplitAxis, SplitNode,
-    TabId, TabLayout, VaultHost, VaultLockState, WorkspaceHost,
+    AppCommand, AppEvent, Environment, OpenHostTarget, PaneId, SelectionExtractPurpose,
+    SftpEntryKind, SplitAxis, SplitNode, TabId, TabLayout, VaultHost, VaultLockState,
+    WorkspaceHost,
 };
 use app_kit::{EnvironmentTokens, icons};
 use feature_host_explorer::{
@@ -53,7 +54,8 @@ use rune::{
     Waker, col, el, icon, row, spacer, text,
 };
 use rune_kit::shell::{
-    SplitView, TabItem, TabOrientation, TabReorder, TabStrip, TabTearOut, TearOutSpec,
+    SplitView, TabItem, TabItemStatus, TabOrientation, TabReorder, TabStrip, TabTearOut,
+    TearOutSpec,
 };
 use rune_kit::{Spinner, SplitAxis as KitSplitAxis, SplitPane, TextInput};
 use ssh_core::TransportSessionState;
@@ -316,6 +318,7 @@ impl DesktopApp {
                 | AppEvent::PaneTitleChanged { .. }
                 | AppEvent::PaneCwdChanged { .. }
                 | AppEvent::PaneBell { .. }
+                | AppEvent::PaneCommandFinished { .. }
                 | AppEvent::PtyBackpressure { .. }
                 | AppEvent::PtyDisconnected { .. }
                 | AppEvent::QuickConnectRequested
@@ -559,6 +562,84 @@ impl DesktopApp {
                     target: PendingDeleteTarget::Group(group_id),
                 });
             }
+            ContextMenuAction::PaneCopy(pane_id) => {
+                self.dispatch_input(TickInput::Command(AppCommand::FocusPane(pane_id)), tx);
+                if let Some((start, end)) = self
+                    .app_state
+                    .terminal(pane_id)
+                    .and_then(feature_terminal_surface::TerminalSurfaceState::selection_range)
+                {
+                    self.dispatch_input(
+                        TickInput::Command(AppCommand::ExtractSelection {
+                            pane_id,
+                            start,
+                            end,
+                            purpose: SelectionExtractPurpose::Clipboard,
+                        }),
+                        tx,
+                    );
+                }
+            }
+            ContextMenuAction::PanePaste(pane_id) => {
+                self.dispatch_input(TickInput::Command(AppCommand::FocusPane(pane_id)), tx);
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::RequestClipboardPaste { pane_id }),
+                    tx,
+                );
+            }
+            ContextMenuAction::PaneSearchSelection(pane_id) => {
+                self.dispatch_input(TickInput::Command(AppCommand::FocusPane(pane_id)), tx);
+                if let Some((start, end)) = self
+                    .app_state
+                    .terminal(pane_id)
+                    .and_then(feature_terminal_surface::TerminalSurfaceState::selection_range)
+                {
+                    self.dispatch_input(
+                        TickInput::Command(AppCommand::ExtractSelection {
+                            pane_id,
+                            start,
+                            end,
+                            purpose: SelectionExtractPurpose::SearchInFind,
+                        }),
+                        tx,
+                    );
+                    tx.focus_when_shown_in(
+                        feature_terminal_surface::TERMINAL_FIND_INPUT_KEY,
+                        "input",
+                        false,
+                    );
+                }
+            }
+            ContextMenuAction::PaneSaveSelectionAsSnippet(pane_id) => {
+                self.dispatch_input(TickInput::Command(AppCommand::FocusPane(pane_id)), tx);
+                if let Some((start, end)) = self
+                    .app_state
+                    .terminal(pane_id)
+                    .and_then(feature_terminal_surface::TerminalSurfaceState::selection_range)
+                {
+                    self.dispatch_input(
+                        TickInput::Command(AppCommand::ExtractSelection {
+                            pane_id,
+                            start,
+                            end,
+                            purpose: SelectionExtractPurpose::SaveAsSnippet,
+                        }),
+                        tx,
+                    );
+                    tx.focus_when_shown_in(
+                        feature_snippets::SNIPPETS_EDITOR_NAME_INPUT_KEY,
+                        "input",
+                        false,
+                    );
+                }
+            }
+            ContextMenuAction::PaneClearBuffer(pane_id) => {
+                self.dispatch_input(TickInput::Command(AppCommand::FocusPane(pane_id)), tx);
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::ClearPaneBuffer { pane_id }),
+                    tx,
+                );
+            }
             ContextMenuAction::PaneFind(pane_id) => {
                 self.dispatch_input(TickInput::Command(AppCommand::FocusPane(pane_id)), tx);
                 self.dispatch_input(
@@ -587,6 +668,12 @@ impl DesktopApp {
                         pane_id,
                         axis: SplitAxis::Horizontal,
                     }),
+                    tx,
+                );
+            }
+            ContextMenuAction::PaneSplitAxis { pane_id, axis } => {
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::SplitPane { pane_id, axis }),
                     tx,
                 );
             }
@@ -768,11 +855,34 @@ fn setup(app: &mut DesktopApp, waker: Waker) {
 fn poll(app: &mut DesktopApp, now: f64, tx: &mut Tx) -> bool {
     let prev_env = app.app_state.active_tokens.environment;
     let prev_dark = app.app_state.active_tokens.dark;
+    let was_find_capturing = app
+        .app_state
+        .focused_terminal()
+        .is_some_and(feature_terminal_surface::TerminalSurfaceState::is_find_capturing);
+    let was_snippet_editor_open = app.app_state.snippets.is_editor_open();
     let changed = app.step_tick(now, app.last_dark);
     if app.app_state.active_tokens.environment != prev_env
         || app.app_state.active_tokens.dark != prev_dark
     {
         tx.instant();
+    }
+    let now_find_capturing = app
+        .app_state
+        .focused_terminal()
+        .is_some_and(feature_terminal_surface::TerminalSurfaceState::is_find_capturing);
+    if now_find_capturing && !was_find_capturing {
+        tx.focus_when_shown_in(
+            feature_terminal_surface::TERMINAL_FIND_INPUT_KEY,
+            "input",
+            false,
+        );
+    }
+    if app.app_state.snippets.is_editor_open() && !was_snippet_editor_open {
+        tx.focus_when_shown_in(
+            feature_snippets::SNIPPETS_EDITOR_NAME_INPUT_KEY,
+            "input",
+            false,
+        );
     }
     app.flush_platform_effects(tx);
     changed
@@ -880,75 +990,89 @@ fn build_workspace_tab_bar(
             let has_right_tabs = tab_idx + 1 < tab_count;
             let has_other_tabs = tab_count > 1;
             let can_close_all = !allows_loopback || tab_count > 1;
-            TabItem::new(tab_item_id(tab_id), label)
+            let cmd_alert = app.app_state.tab_command_alert(tab_id);
+            let tab_status = cmd_alert.map(|alert| {
+                if alert.is_error() {
+                    TabItemStatus::Failed
+                } else {
+                    TabItemStatus::Saved
+                }
+            });
+            let mut item = TabItem::new(tab_item_id(tab_id), label)
                 .avatar(dot)
+                .status(tab_status)
                 .closable(can_close)
-                .marked(ctx_menu_tab == Some(tab_id))
-                .decorate(move |tab_el, _density| {
-                    tab_el.on_secondary_press(
-                        move |app: &mut DesktopApp, p: PointerPress, tx: &mut Tx| {
-                            app.app_state.shell_ui.close_all_popovers();
-                            app.app_state.shell_ui.context_menu_tab = Some(tab_id);
-                            app.app_state.shell_ui.context_menu = Some(ContextMenuState {
-                                x: p.x,
-                                y: p.y,
-                                items: vec![
-                                    ContextMenuEntry::Action {
-                                        label: "复制标签（复用会话）".to_owned(),
-                                        kbd: None,
-                                        danger: false,
-                                        disabled: !has_host && !allows_loopback,
-                                        action: ContextMenuAction::DuplicateTabMux(tab_id),
-                                    },
-                                    ContextMenuEntry::Action {
-                                        label: "重新连接".to_owned(),
-                                        kbd: None,
-                                        danger: false,
-                                        disabled: !has_host,
-                                        action: ContextMenuAction::ReconnectTabHost(tab_id),
-                                    },
-                                    ContextMenuEntry::Action {
-                                        label: "拆分为独立窗口".to_owned(),
-                                        kbd: None,
-                                        danger: false,
-                                        disabled: !has_other_tabs,
-                                        action: ContextMenuAction::TearOffTab(tab_id),
-                                    },
-                                    ContextMenuEntry::Divider,
-                                    ContextMenuEntry::Action {
-                                        label: "关闭当前标签".to_owned(),
-                                        kbd: None,
-                                        danger: false,
-                                        disabled: !can_close,
-                                        action: ContextMenuAction::CloseTab(tab_id),
-                                    },
-                                    ContextMenuEntry::Action {
-                                        label: "关闭其他标签".to_owned(),
-                                        kbd: None,
-                                        danger: false,
-                                        disabled: !has_other_tabs,
-                                        action: ContextMenuAction::CloseOtherTabs(tab_id),
-                                    },
-                                    ContextMenuEntry::Action {
-                                        label: "关闭右侧标签".to_owned(),
-                                        kbd: None,
-                                        danger: false,
-                                        disabled: !has_right_tabs,
-                                        action: ContextMenuAction::CloseTabsToRight(tab_id),
-                                    },
-                                    ContextMenuEntry::Action {
-                                        label: "关闭所有标签".to_owned(),
-                                        kbd: None,
-                                        danger: true,
-                                        disabled: !can_close_all,
-                                        action: ContextMenuAction::CloseAllTabs,
-                                    },
-                                ],
-                            });
-                            tx.instant();
-                        },
-                    )
-                })
+                .marked(ctx_menu_tab == Some(tab_id));
+            if let Some(alert) = cmd_alert {
+                item = item
+                    .pulse(alert.pulse_seq)
+                    .help_detail(crate::tick::format_command_alert_tooltip(alert));
+            }
+            item.decorate(move |tab_el, _density| {
+                tab_el.on_secondary_press(
+                    move |app: &mut DesktopApp, p: PointerPress, tx: &mut Tx| {
+                        app.app_state.shell_ui.close_all_popovers();
+                        app.app_state.shell_ui.context_menu_tab = Some(tab_id);
+                        app.app_state.shell_ui.context_menu = Some(ContextMenuState {
+                            x: p.x,
+                            y: p.y,
+                            items: vec![
+                                ContextMenuEntry::Action {
+                                    label: "复制标签（复用会话）".to_owned(),
+                                    kbd: None,
+                                    danger: false,
+                                    disabled: !has_host && !allows_loopback,
+                                    action: ContextMenuAction::DuplicateTabMux(tab_id),
+                                },
+                                ContextMenuEntry::Action {
+                                    label: "重新连接".to_owned(),
+                                    kbd: None,
+                                    danger: false,
+                                    disabled: !has_host,
+                                    action: ContextMenuAction::ReconnectTabHost(tab_id),
+                                },
+                                ContextMenuEntry::Action {
+                                    label: "拆分为独立窗口".to_owned(),
+                                    kbd: None,
+                                    danger: false,
+                                    disabled: !has_other_tabs,
+                                    action: ContextMenuAction::TearOffTab(tab_id),
+                                },
+                                ContextMenuEntry::Divider,
+                                ContextMenuEntry::Action {
+                                    label: "关闭当前标签".to_owned(),
+                                    kbd: None,
+                                    danger: false,
+                                    disabled: !can_close,
+                                    action: ContextMenuAction::CloseTab(tab_id),
+                                },
+                                ContextMenuEntry::Action {
+                                    label: "关闭其他标签".to_owned(),
+                                    kbd: None,
+                                    danger: false,
+                                    disabled: !has_other_tabs,
+                                    action: ContextMenuAction::CloseOtherTabs(tab_id),
+                                },
+                                ContextMenuEntry::Action {
+                                    label: "关闭右侧标签".to_owned(),
+                                    kbd: None,
+                                    danger: false,
+                                    disabled: !has_right_tabs,
+                                    action: ContextMenuAction::CloseTabsToRight(tab_id),
+                                },
+                                ContextMenuEntry::Action {
+                                    label: "关闭所有标签".to_owned(),
+                                    kbd: None,
+                                    danger: true,
+                                    disabled: !can_close_all,
+                                    action: ContextMenuAction::CloseAllTabs,
+                                },
+                            ],
+                        });
+                        tx.instant();
+                    },
+                )
+            })
         })
         .collect();
 
@@ -1766,6 +1890,7 @@ fn build_pane_element(
                         y_pt: drag.y,
                         button,
                         mods: translate_rune_mods(drag.press_mods()),
+                        clicks: drag.clicks,
                     }
                 }
                 Phase::Move => TickInput::PanePointerDrag {
@@ -1785,6 +1910,91 @@ fn build_pane_element(
                 },
             };
             app.dispatch_input(input, tx);
+        })
+        .on_secondary_press(move |app: &mut DesktopApp, p: PointerPress, tx: &mut Tx| {
+            if !app.app_state.vault_status.lock_state.is_unlocked()
+                || app.app_state.has_blocking_modal()
+            {
+                return;
+            }
+            let mods = translate_rune_mods(tx.mods());
+            let should_forward = app
+                .app_state
+                .terminal(pane_id)
+                .is_some_and(|s| s.should_forward_mouse_event(mods));
+            if should_forward {
+                return;
+            }
+            let has_selection = app
+                .app_state
+                .terminal(pane_id)
+                .is_some_and(feature_terminal_surface::TerminalSurfaceState::has_selection);
+            app.app_state.shell_ui.close_all_popovers();
+            app.app_state.shell_ui.context_menu_tab = None;
+            app.app_state.shell_ui.context_menu = Some(ContextMenuState {
+                x: p.x,
+                y: p.y,
+                items: vec![
+                    ContextMenuEntry::Action {
+                        label: "复制".to_owned(),
+                        kbd: Some("Ctrl+Shift+C".to_owned()),
+                        danger: false,
+                        disabled: !has_selection,
+                        action: ContextMenuAction::PaneCopy(pane_id),
+                    },
+                    ContextMenuEntry::Action {
+                        label: "粘贴".to_owned(),
+                        kbd: Some("Ctrl+Shift+V".to_owned()),
+                        danger: false,
+                        disabled: false,
+                        action: ContextMenuAction::PanePaste(pane_id),
+                    },
+                    ContextMenuEntry::Action {
+                        label: "在终端中查找选中文本".to_owned(),
+                        kbd: None,
+                        danger: false,
+                        disabled: !has_selection,
+                        action: ContextMenuAction::PaneSearchSelection(pane_id),
+                    },
+                    ContextMenuEntry::Action {
+                        label: "保存选中内容为命令片段".to_owned(),
+                        kbd: None,
+                        danger: false,
+                        disabled: !has_selection,
+                        action: ContextMenuAction::PaneSaveSelectionAsSnippet(pane_id),
+                    },
+                    ContextMenuEntry::Divider,
+                    ContextMenuEntry::Action {
+                        label: "清空终端缓冲".to_owned(),
+                        kbd: None,
+                        danger: false,
+                        disabled: false,
+                        action: ContextMenuAction::PaneClearBuffer(pane_id),
+                    },
+                    ContextMenuEntry::Divider,
+                    ContextMenuEntry::Action {
+                        label: "水平分屏".to_owned(),
+                        kbd: Some("Ctrl+Shift+D".to_owned()),
+                        danger: false,
+                        disabled: false,
+                        action: ContextMenuAction::PaneSplitAxis {
+                            pane_id,
+                            axis: SplitAxis::Horizontal,
+                        },
+                    },
+                    ContextMenuEntry::Action {
+                        label: "垂直分屏".to_owned(),
+                        kbd: Some("Ctrl+Shift+E".to_owned()),
+                        danger: false,
+                        disabled: false,
+                        action: ContextMenuAction::PaneSplitAxis {
+                            pane_id,
+                            axis: SplitAxis::Vertical,
+                        },
+                    },
+                ],
+            });
+            tx.instant();
         })
         .on_pointer_move_local(move |app: &mut DesktopApp, ev, tx: &mut Tx| {
             app.dispatch_input(
@@ -2889,6 +3099,7 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                 system_dark,
                 terminal_appearance: &app.app_state.terminal_appearance,
                 terminal_font_family_edit: &app.app_state.shell_ui.terminal_font_family_edit,
+                command_alert_threshold_secs: app.host.command_alert_threshold_secs(),
                 vault_status: &app.app_state.vault_status,
                 vault_security: &app.app_state.shell_ui.vault_security,
                 plugin_settings: app.app_state.plugin_runtime.settings(),
@@ -2921,6 +3132,15 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                      tx: &mut Tx| {
                         app.dispatch_input(
                             TickInput::Command(AppCommand::SetTerminalAppearance(settings)),
+                            tx,
+                        );
+                    },
+                on_set_command_alert_threshold:
+                    |app: &mut DesktopApp, threshold_secs: u64, tx: &mut Tx| {
+                        app.dispatch_input(
+                            TickInput::Command(AppCommand::SetCommandAlertThreshold {
+                                threshold_secs,
+                            }),
                             tx,
                         );
                     },

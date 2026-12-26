@@ -72,6 +72,12 @@ pub const SETTINGS_TERM_LINE_HEIGHT_RESET_KEY: &str = "settings-term-line-height
 pub const SETTINGS_TERM_CURSOR_STYLE_SEGMENT_KEY: &str = "settings-term-cursor-style-segment";
 pub const SETTINGS_TERM_CURSOR_STYLE_INDICATOR_KEY: &str = "settings-term-cursor-style-indicator";
 pub const SETTINGS_TERM_CURSOR_BLINK_TOGGLE_KEY: &str = "settings-term-cursor-blink-toggle";
+pub const SETTINGS_CMD_ALERT_THRESHOLD_SEGMENT_KEY: &str = "settings-cmd-alert-threshold-segment";
+
+/// Returns the deterministic element key for a background command alert threshold option.
+pub fn settings_cmd_alert_threshold_btn_key(secs: u64) -> String {
+    format!("settings-cmd-alert-{secs}s")
+}
 
 /// Returns the deterministic element key for a terminal cursor style button in Settings -> 外观.
 pub const fn settings_cursor_style_btn_key(style: TerminalCursorStyle) -> &'static str {
@@ -424,9 +430,18 @@ pub enum ContextMenuAction {
         group_id: GroupId,
         name: String,
     },
+    PaneCopy(PaneId),
+    PanePaste(PaneId),
+    PaneSearchSelection(PaneId),
+    PaneSaveSelectionAsSnippet(PaneId),
+    PaneClearBuffer(PaneId),
     PaneFind(PaneId),
     PaneToggleZoom(PaneId),
     PaneSplit(PaneId),
+    PaneSplitAxis {
+        pane_id: PaneId,
+        axis: app_kernel::SplitAxis,
+    },
     PaneOpenTransportInspector,
     PaneClose(PaneId),
     SftpOpenDir {
@@ -1822,6 +1837,7 @@ pub struct SettingsModalProps<'a> {
     pub system_dark: bool,
     pub terminal_appearance: &'a TerminalAppearanceSettings,
     pub terminal_font_family_edit: &'a TextEdit,
+    pub command_alert_threshold_secs: u64,
     pub vault_status: &'a app_kernel::VaultStatusProjection,
     pub vault_security: &'a VaultSecurityFormState,
     pub plugin_settings: &'a PluginSettings,
@@ -1835,6 +1851,7 @@ pub struct SettingsModalCallbacks {
     pub on_select_tab: fn(&mut DesktopApp, SettingsTab, &mut Tx),
     pub on_select_theme: fn(&mut DesktopApp, ThemeMode, bool, &mut Tx),
     pub on_set_terminal_appearance: fn(&mut DesktopApp, TerminalAppearanceSettings, &mut Tx),
+    pub on_set_command_alert_threshold: fn(&mut DesktopApp, u64, &mut Tx),
     pub on_toggle_sync_right_drawer: fn(&mut DesktopApp, bool, &mut Tx),
     pub on_plugin_command: fn(&mut DesktopApp, AppCommand, &mut Tx),
     pub on_submit_master_password: fn(&mut DesktopApp, &mut Tx),
@@ -1859,6 +1876,7 @@ pub fn build_settings_modal(
         system_dark,
         terminal_appearance,
         terminal_font_family_edit,
+        command_alert_threshold_secs,
         vault_status,
         vault_security,
         plugin_settings,
@@ -1869,6 +1887,7 @@ pub fn build_settings_modal(
         on_select_tab,
         on_select_theme: on_select_theme_raw,
         on_set_terminal_appearance,
+        on_set_command_alert_threshold,
         on_toggle_sync_right_drawer,
         on_plugin_command,
         on_submit_master_password,
@@ -2182,6 +2201,11 @@ pub fn build_settings_modal(
                 terminal_appearance,
                 tokens,
                 on_set_terminal_appearance,
+            ))
+            .child(build_command_alert_threshold_card(
+                command_alert_threshold_secs,
+                tokens,
+                on_set_command_alert_threshold,
             )),
         SettingsTab::Plugins => build_plugins_settings_tab(
             plugin_settings,
@@ -4584,6 +4608,84 @@ fn severity_chip(
                 })
                 .single_line(),
         )
+}
+
+fn build_command_alert_threshold_card(
+    threshold_secs: u64,
+    tokens: &EnvironmentTokens,
+    on_set_command_alert_threshold: fn(&mut DesktopApp, u64, &mut Tx),
+) -> El {
+    let presets: [(u64, &str); 4] = [(5, "5 秒"), (10, "10 秒"), (30, "30 秒"), (60, "60 秒")];
+    let mut seg_row = row()
+        .key(SETTINGS_CMD_ALERT_THRESHOLD_SEGMENT_KEY)
+        .h(28.0)
+        .px(2.0)
+        .py(2.0)
+        .gap(2.0)
+        .radius(6.0)
+        .fill(tokens.chrome_bg)
+        .border(1.0, tokens.border_hairline);
+    for (secs, label) in presets {
+        let active = threshold_secs == secs;
+        let btn = el()
+            .key(settings_cmd_alert_threshold_btn_key(secs))
+            .role("button")
+            .label(format!("长耗时命令提醒阈值：{label}"))
+            .px(10.0)
+            .h(22.0)
+            .radius(4.0)
+            .items_center()
+            .justify_center()
+            .fill(if active {
+                tokens.active_bg
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover_fill(tokens.hover_bg)
+            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                on_set_command_alert_threshold(app, secs, tx);
+            })
+            .child(
+                text(label)
+                    .font(TextStyle::new(11.0, if active { 600.0 } else { 400.0 }))
+                    .color(if active {
+                        tokens.terminal_fg
+                    } else {
+                        tokens.fg_secondary
+                    }),
+            );
+        seg_row = seg_row.child(btn);
+    }
+    row()
+        .w_full()
+        .min_w(0.0)
+        .px(14.0)
+        .py(11.0)
+        .gap(12.0)
+        .radius(8.0)
+        .items_center()
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .child(
+            col()
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(3.0)
+                .child(
+                    text("后台长耗时命令完成提醒")
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(tokens.terminal_fg),
+                )
+                .child(
+                    text("后台标签页命令耗时达到阈值或非零退出时，在标签栏显示完成/错误状态提示。")
+                        .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                        .color(tokens.fg_muted)
+                        .w_full()
+                        .wrap(),
+                ),
+        )
+        .child(seg_row)
 }
 
 fn build_terminal_font_card(

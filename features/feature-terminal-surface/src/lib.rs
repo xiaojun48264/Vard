@@ -15,8 +15,8 @@ pub use render::{HOVER_CARD_KEY, HoverCardHandlers, IME_PREEDIT_KEY};
 
 use app_kernel::{
     AppCommand, AppEvent, BindAction, DEFAULT_BINDS, Environment, KeyRouteOutcome, PaneId,
-    PaneSummary, RowHighlightSpan, SplitAxis, TerminalAppearanceSettings, TerminalColorScheme,
-    TerminalHost, TerminalZoomOp, route_key_layered,
+    PaneSummary, RowHighlightSpan, SelectionExtractPurpose, SplitAxis, TerminalAppearanceSettings,
+    TerminalColorScheme, TerminalHost, TerminalZoomOp, route_key_layered,
 };
 use app_kit::{EnvironmentTokens, icons};
 use bytes::Bytes;
@@ -24,9 +24,9 @@ use rune::{
     Color, El, Family, PointerButton, TextEdit, TextStyle, TxHandler, col, el, icon, row, text,
 };
 use vt_core::{
-    GridPos, KeyEncoder, MouseButton, MouseEncoder, MouseEvent, MouseEventKind, MouseTrackingMode,
-    RenderSnapshot, Rgb, SearchSnapshot, TerminalKey, TerminalModifiers, VtEffectEvent,
-    encode_paste,
+    CellWidth, GridPos, KeyEncoder, MouseButton, MouseEncoder, MouseEvent, MouseEventKind,
+    MouseTrackingMode, RenderSnapshot, Rgb, SearchSnapshot, TerminalKey, TerminalModifiers,
+    VtEffectEvent, encode_paste,
 };
 
 use crate::render::{
@@ -143,6 +143,21 @@ impl TerminalSelection {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SelectionGranularity {
+    #[default]
+    Char,
+    Word,
+    Line,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WordCellClass {
+    Whitespace,
+    Word,
+    Punctuation,
+}
+
 /// Active OS input method (IME) preedit composition state.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImeComposition {
@@ -202,6 +217,8 @@ pub struct TerminalSurfaceState {
     viewport_origin: [f32; 2],
     scroll_offset: usize,
     selection: Option<TerminalSelection>,
+    selection_granularity: SelectionGranularity,
+    selection_base_range: Option<(GridPos, GridPos)>,
     drag_moved: bool,
     remote_mouse_button: Option<MouseButton>,
     last_reported_mouse_cell: Option<(usize, u16)>,
@@ -266,6 +283,8 @@ impl TerminalSurfaceState {
             viewport_origin: [0.0, 0.0],
             scroll_offset: 0,
             selection: None,
+            selection_granularity: SelectionGranularity::Char,
+            selection_base_range: None,
             drag_moved: false,
             remote_mouse_button: None,
             last_reported_mouse_cell: None,
@@ -615,7 +634,23 @@ impl TerminalSurfaceState {
 
     pub fn clear_selection(&mut self) -> bool {
         self.drag_moved = false;
+        self.selection_granularity = SelectionGranularity::Char;
+        self.selection_base_range = None;
         self.selection.take().is_some()
+    }
+
+    pub fn has_selection(&self) -> bool {
+        self.selection.is_some()
+    }
+
+    pub fn selection_range(&self) -> Option<(GridPos, GridPos)> {
+        self.selection.map(|sel| (sel.start(), sel.end()))
+    }
+
+    /// Returns `true` when mouse events should be forwarded to the remote PTY rather than handled
+    /// as local selection or context-menu triggers.
+    pub fn should_forward_mouse_event(&self, mods: TerminalModifiers) -> bool {
+        self.should_forward_mouse(mods)
     }
 
     pub fn ime_preedit(&self) -> Option<&ImeComposition> {
@@ -727,6 +762,18 @@ impl TerminalSurfaceState {
                     host.push_command(AppCommand::ProcessPaneOutputLine {
                         pane_id: self.pane_id,
                         line,
+                    });
+                }
+                VtEffectEvent::CommandFinished {
+                    exit_code,
+                    duration_ms,
+                    command_line,
+                } => {
+                    host.push_command(AppCommand::NotifyPaneCommandFinished {
+                        pane_id: self.pane_id,
+                        exit_code,
+                        duration_ms,
+                        command_line,
                     });
                 }
             }
@@ -930,6 +977,20 @@ impl TerminalSurfaceState {
         mods: TerminalModifiers,
         host: &mut dyn TerminalHost,
     ) -> bool {
+        self.react_pointer_down_clicks(x_pt, y_pt, button, mods, 1, host)
+    }
+
+    /// Phase 3 (`React`): handles pointer press with click count (`1` char, `2` word, `3+` wrapped
+    /// logical line), preserving remote `MouseTrackingMode` unless `Shift` override is held.
+    pub fn react_pointer_down_clicks(
+        &mut self,
+        x_pt: f32,
+        y_pt: f32,
+        button: MouseButton,
+        mods: TerminalModifiers,
+        clicks: u32,
+        host: &mut dyn TerminalHost,
+    ) -> bool {
         if self.should_forward_mouse(mods) {
             let (vrow, col) = self.point_to_viewport_cell(x_pt, y_pt);
             self.hovered_link = None;
@@ -956,7 +1017,11 @@ impl TerminalSurfaceState {
         self.remote_mouse_button = None;
         self.last_reported_mouse_cell = None;
         if button == MouseButton::Left {
-            self.react_pointer_select_start(x_pt, y_pt)
+            match clicks {
+                0 | 1 => self.react_pointer_select_start(x_pt, y_pt),
+                2 => self.react_pointer_select_word_start(x_pt, y_pt),
+                _ => self.react_pointer_select_line_start(x_pt, y_pt),
+            }
         } else {
             false
         }
@@ -1143,10 +1208,132 @@ impl TerminalSurfaceState {
         self.react_scroll_lines(delta_lines, host)
     }
 
+    fn classify_cell_for_word(text: &str) -> WordCellClass {
+        let Some(first) = text.chars().next() else {
+            return WordCellClass::Whitespace;
+        };
+        if first.is_whitespace() {
+            WordCellClass::Whitespace
+        } else if first.is_alphanumeric() || matches!(first, '_' | '-' | '.' | '/' | '~') {
+            WordCellClass::Word
+        } else {
+            WordCellClass::Punctuation
+        }
+    }
+
+    fn word_range_at_viewport_cell(&self, vrow: usize, col: u16) -> (GridPos, GridPos) {
+        let top = self.viewport_top_screen_row();
+        let screen_row = top + vrow;
+        let Some(row) = self.snapshot.grid.rows.get(vrow) else {
+            let pos = GridPos {
+                row: screen_row,
+                col,
+            };
+            return (pos, pos);
+        };
+        if row.cells.is_empty() {
+            let pos = GridPos {
+                row: screen_row,
+                col,
+            };
+            return (pos, pos);
+        }
+        let mut idx = usize::from(col).min(row.cells.len() - 1);
+        if row.cells[idx].width == CellWidth::WideTail && idx > 0 {
+            idx -= 1;
+        }
+        let target_class = Self::classify_cell_for_word(&row.cells[idx].text);
+
+        let mut start_idx = idx;
+        while start_idx > 0 {
+            let mut prev = start_idx - 1;
+            if row.cells[prev].width == CellWidth::WideTail && prev > 0 {
+                prev -= 1;
+            }
+            if Self::classify_cell_for_word(&row.cells[prev].text) == target_class {
+                start_idx = prev;
+            } else {
+                break;
+            }
+        }
+
+        let mut end_idx = idx;
+        if row.cells[end_idx].width == CellWidth::Wide && end_idx + 1 < row.cells.len() {
+            end_idx += 1;
+        }
+        while end_idx + 1 < row.cells.len() {
+            let next = end_idx + 1;
+            if Self::classify_cell_for_word(&row.cells[next].text) == target_class {
+                end_idx = next;
+                if row.cells[end_idx].width == CellWidth::Wide && end_idx + 1 < row.cells.len() {
+                    end_idx += 1;
+                }
+            } else {
+                break;
+            }
+        }
+
+        (
+            GridPos {
+                row: screen_row,
+                col: start_idx.min(usize::from(u16::MAX)) as u16,
+            },
+            GridPos {
+                row: screen_row,
+                col: end_idx.min(usize::from(u16::MAX)) as u16,
+            },
+        )
+    }
+
+    fn logical_line_range_at_viewport_row(&self, vrow: usize) -> (GridPos, GridPos) {
+        let top = self.viewport_top_screen_row();
+        let rows = &self.snapshot.grid.rows;
+        if rows.is_empty() {
+            let max_col = self.snapshot.cols.saturating_sub(1);
+            return (
+                GridPos {
+                    row: top + vrow,
+                    col: 0,
+                },
+                GridPos {
+                    row: top + vrow,
+                    col: max_col,
+                },
+            );
+        }
+        let clamped_vrow = vrow.min(rows.len() - 1);
+        let mut start_vrow = clamped_vrow;
+        while start_vrow > 0 && rows[start_vrow - 1].wrapped {
+            start_vrow -= 1;
+        }
+        let mut end_vrow = clamped_vrow;
+        while end_vrow + 1 < rows.len() && rows[end_vrow].wrapped {
+            end_vrow += 1;
+        }
+        let end_col = rows[end_vrow]
+            .cells
+            .len()
+            .saturating_sub(1)
+            .max(usize::from(self.snapshot.cols.saturating_sub(1)))
+            .min(usize::from(u16::MAX)) as u16;
+        (
+            GridPos {
+                row: top + start_vrow,
+                col: 0,
+            },
+            GridPos {
+                row: top + end_vrow,
+                col: end_col,
+            },
+        )
+    }
+
     /// Phase 3 (`React`): starts a pointer drag selection in full-screen coordinates.
     pub fn react_pointer_select_start(&mut self, x_pt: f32, y_pt: f32) -> bool {
         let pos = self.point_to_screen_pos(x_pt, y_pt);
         self.drag_moved = false;
+        self.selection_granularity = SelectionGranularity::Char;
+        self.selection_base_range = None;
         self.selection = Some(TerminalSelection {
             anchor: pos,
             focus: pos,
@@ -1155,18 +1342,62 @@ impl TerminalSurfaceState {
         true
     }
 
+    fn react_pointer_select_word_start(&mut self, x_pt: f32, y_pt: f32) -> bool {
+        let (vrow, col) = self.point_to_viewport_cell(x_pt, y_pt);
+        let (start, end) = self.word_range_at_viewport_cell(vrow, col);
+        self.drag_moved = true;
+        self.selection_granularity = SelectionGranularity::Word;
+        self.selection_base_range = Some((start, end));
+        self.selection = Some(TerminalSelection {
+            anchor: start,
+            focus: end,
+            active_drag: true,
+        });
+        true
+    }
+
+    fn react_pointer_select_line_start(&mut self, x_pt: f32, y_pt: f32) -> bool {
+        let (vrow, _) = self.point_to_viewport_cell(x_pt, y_pt);
+        let (start, end) = self.logical_line_range_at_viewport_row(vrow);
+        self.drag_moved = true;
+        self.selection_granularity = SelectionGranularity::Line;
+        self.selection_base_range = Some((start, end));
+        self.selection = Some(TerminalSelection {
+            anchor: start,
+            focus: end,
+            active_drag: true,
+        });
+        true
+    }
+
     /// Phase 3 (`React`): extends an active drag selection (survives mid-drag scrolling because
     /// `anchor` is stored in absolute screen coordinates).
     pub fn react_pointer_select_move(&mut self, x_pt: f32, y_pt: f32) -> bool {
-        let pos = self.point_to_screen_pos(x_pt, y_pt);
-        let Some(sel) = self.selection.as_mut() else {
+        let Some(sel) = self.selection else {
             return false;
         };
         if !sel.active_drag {
             return false;
         }
-        if sel.focus != pos {
-            sel.focus = pos;
+        let (next_anchor, next_focus) =
+            match (self.selection_granularity, self.selection_base_range) {
+                (SelectionGranularity::Word, Some((base_start, base_end))) => {
+                    let (vrow, col) = self.point_to_viewport_cell(x_pt, y_pt);
+                    let (cur_start, cur_end) = self.word_range_at_viewport_cell(vrow, col);
+                    (base_start.min(cur_start), base_end.max(cur_end))
+                }
+                (SelectionGranularity::Line, Some((base_start, base_end))) => {
+                    let (vrow, _) = self.point_to_viewport_cell(x_pt, y_pt);
+                    let (cur_start, cur_end) = self.logical_line_range_at_viewport_row(vrow);
+                    (base_start.min(cur_start), base_end.max(cur_end))
+                }
+                _ => (sel.anchor, self.point_to_screen_pos(x_pt, y_pt)),
+            };
+        if sel.anchor != next_anchor || sel.focus != next_focus {
+            if let Some(active) = self.selection.as_mut() {
+                active.anchor = next_anchor;
+                active.focus = next_focus;
+            }
             self.drag_moved = true;
             true
         } else {
@@ -1178,6 +1409,14 @@ impl TerminalSurfaceState {
     pub fn react_pointer_select_end(&mut self, x_pt: f32, y_pt: f32, cancelled: bool) -> bool {
         if cancelled {
             return self.clear_selection();
+        }
+        if self.selection_granularity != SelectionGranularity::Char {
+            let _ = self.react_pointer_select_move(x_pt, y_pt);
+            if let Some(sel) = self.selection.as_mut() {
+                sel.active_drag = false;
+                return true;
+            }
+            return false;
         }
         let pos = self.point_to_screen_pos(x_pt, y_pt);
         let Some(mut sel) = self.selection else {
@@ -1205,6 +1444,25 @@ impl TerminalSurfaceState {
             pane_id: self.pane_id,
             start: sel.start(),
             end: sel.end(),
+        });
+        true
+    }
+
+    /// Phase 3 (`React`): emits `AppCommand::ExtractSelection` for a specific destination
+    /// (`Clipboard`, `SearchInFind`, or `SaveAsSnippet`).
+    pub fn react_extract_selection(
+        &mut self,
+        purpose: SelectionExtractPurpose,
+        host: &mut dyn TerminalHost,
+    ) -> bool {
+        let Some(sel) = self.selection else {
+            return false;
+        };
+        host.push_command(AppCommand::ExtractSelection {
+            pane_id: self.pane_id,
+            start: sel.start(),
+            end: sel.end(),
+            purpose,
         });
         true
     }

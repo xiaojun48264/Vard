@@ -634,6 +634,13 @@ impl VaultRuntime {
             .unwrap_or_default()
     }
 
+    /// Returns the persisted background-Tab command completion alert threshold (seconds).
+    pub fn command_alert_threshold_secs(&self) -> u64 {
+        self.current_data()
+            .map(|d| d.settings.command_alert_threshold_secs)
+            .unwrap_or(app_kernel::DEFAULT_COMMAND_ALERT_THRESHOLD_SECS)
+    }
+
     fn merged_hosts(&self) -> Vec<MergedHost> {
         let vault_hosts: &[VaultHostEntry] = self
             .current_data()
@@ -1730,6 +1737,22 @@ impl VaultRuntime {
                         }
                         self.last_error = None;
                         out_events.push(AppEvent::TerminalAppearanceUpdated(normalized));
+                    }
+                    Err(reason) => {
+                        self.last_error = Some(reason);
+                    }
+                }
+                true
+            }
+            AppCommand::SetCommandAlertThreshold { threshold_secs } => {
+                let clamped = threshold_secs.min(3600);
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        if data.settings.command_alert_threshold_secs != clamped {
+                            data.settings.command_alert_threshold_secs = clamped;
+                            self.mark_vault_dirty();
+                        }
+                        self.last_error = None;
                     }
                     Err(reason) => {
                         self.last_error = Some(reason);

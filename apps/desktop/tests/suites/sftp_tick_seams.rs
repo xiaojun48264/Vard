@@ -521,6 +521,7 @@ fn sftp_diff_modal_traps_paste_ime_and_pointer_events_without_leaking_to_termina
         y_pt: 10.0,
         button: MouseButton::Left,
         mods: no_mods,
+        clicks: 1,
     });
     state.push_input(TickInput::PaneWheel {
         pane_id: PaneId(2),
@@ -755,6 +756,7 @@ fn sftp_chmod_modal_blocks_prod_pane_input_and_routes_sftp_chmod_command() {
         y_pt: 10.0,
         button: MouseButton::Left,
         mods: no_mods,
+        clicks: 1,
     });
     state.push_input(TickInput::Wheel {
         x_pt: 20.0,
@@ -874,6 +876,7 @@ fn sftp_inline_path_edit_and_filter_trap_input_and_blur_cleanly_on_terminal_clic
         y_pt: 24.0,
         button: MouseButton::Left,
         mods: no_mods,
+        clicks: 1,
     });
     state.push_input(TickInput::Key {
         key: TerminalKey::Text("ls".to_owned()),

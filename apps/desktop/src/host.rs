@@ -11,10 +11,10 @@ use app_kernel::{
     AppCommand, AppEvent, ClosePaneOutcome, CloseTabOutcome, CreateTabOutcome, DetachedWindowId,
     Environment, GroupId, HostDraft, HostExplorerHost, HostGroupSummary, HostId, HostSummary,
     MetricsHost, MetricsSample, MetricsTarget, OpenHostTarget, PaneId, PaneSummary, PersistTarget,
-    PtySendResult, ReattachTabOutcome, SftpEvent, SftpHost, SnippetDraft, SnippetId,
-    SnippetSummary, SnippetsHost, SplitAxis, SplitId, SplitPaneOutcome, TabId, TabSummary,
-    TearOffTabOutcome, TerminalAppearanceSettings, TerminalHost, TunnelDraft, TunnelEvent,
-    TunnelHost, TunnelId, TunnelSpec, VaultHost, VaultStatusProjection, WorkspaceHost,
+    PtySendResult, ReattachTabOutcome, SelectionExtractPurpose, SftpEvent, SftpHost, SnippetDraft,
+    SnippetId, SnippetSummary, SnippetsHost, SplitAxis, SplitId, SplitPaneOutcome, TabId,
+    TabSummary, TearOffTabOutcome, TerminalAppearanceSettings, TerminalHost, TunnelDraft,
+    TunnelEvent, TunnelHost, TunnelId, TunnelSpec, VaultHost, VaultStatusProjection, WorkspaceHost,
     WorkspaceLayout, WorkspaceSummary, WorkspaceVisibilityDiff,
 };
 use crossbeam_channel::{Receiver, TryRecvError};
@@ -81,7 +81,7 @@ pub struct DesktopHost {
     waker_slot: Arc<Mutex<Option<Waker>>>,
     commands: VecDeque<AppCommand>,
     events: Vec<AppEvent>,
-    pending_copy_replies: VecDeque<(PaneId, Receiver<String>)>,
+    pending_copy_replies: VecDeque<(PaneId, SelectionExtractPurpose, Receiver<String>)>,
     layout_dirty: bool,
     persist_scheduled_count: Arc<AtomicU64>,
     vault: VaultRuntime,
@@ -1034,6 +1034,10 @@ impl VaultHost for DesktopHost {
         self.vault.terminal_appearance()
     }
 
+    fn command_alert_threshold_secs(&self) -> u64 {
+        self.vault.command_alert_threshold_secs()
+    }
+
     fn host_summaries(&self) -> Vec<HostSummary> {
         self.vault.host_summaries()
     }
@@ -1239,6 +1243,16 @@ impl TickHost for DesktopHost {
     }
 
     fn request_copy_selection(&mut self, pane_id: PaneId, start: GridPos, end: GridPos) -> bool {
+        self.request_extract_selection(pane_id, start, end, SelectionExtractPurpose::Clipboard)
+    }
+
+    fn request_extract_selection(
+        &mut self,
+        pane_id: PaneId,
+        start: GridPos,
+        end: GridPos,
+        purpose: SelectionExtractPurpose,
+    ) -> bool {
         if !self.panes.contains_key(&pane_id) {
             return false;
         }
@@ -1251,7 +1265,7 @@ impl TickHost for DesktopHost {
                 reply: tx,
             },
         ) {
-            self.pending_copy_replies.push_back((pane_id, rx));
+            self.pending_copy_replies.push_back((pane_id, purpose, rx));
             true
         } else {
             false
@@ -1261,10 +1275,28 @@ impl TickHost for DesktopHost {
     fn drain_completed_copies(&mut self) -> Vec<(PaneId, String)> {
         let mut completed = Vec::new();
         let mut remaining = VecDeque::with_capacity(self.pending_copy_replies.len());
-        while let Some((pane_id, rx)) = self.pending_copy_replies.pop_front() {
+        while let Some((pane_id, purpose, rx)) = self.pending_copy_replies.pop_front() {
+            if purpose == SelectionExtractPurpose::Clipboard {
+                match rx.try_recv() {
+                    Ok(text) => completed.push((pane_id, text)),
+                    Err(TryRecvError::Empty) => remaining.push_back((pane_id, purpose, rx)),
+                    Err(TryRecvError::Disconnected) => {}
+                }
+            } else {
+                remaining.push_back((pane_id, purpose, rx));
+            }
+        }
+        self.pending_copy_replies = remaining;
+        completed
+    }
+
+    fn drain_completed_extracts(&mut self) -> Vec<(PaneId, SelectionExtractPurpose, String)> {
+        let mut completed = Vec::new();
+        let mut remaining = VecDeque::with_capacity(self.pending_copy_replies.len());
+        while let Some((pane_id, purpose, rx)) = self.pending_copy_replies.pop_front() {
             match rx.try_recv() {
-                Ok(text) => completed.push((pane_id, text)),
-                Err(TryRecvError::Empty) => remaining.push_back((pane_id, rx)),
+                Ok(text) => completed.push((pane_id, purpose, text)),
+                Err(TryRecvError::Empty) => remaining.push_back((pane_id, purpose, rx)),
                 Err(TryRecvError::Disconnected) => {}
             }
         }

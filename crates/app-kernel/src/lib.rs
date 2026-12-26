@@ -38,9 +38,9 @@ pub use totp::{
 
 pub mod vault;
 pub use vault::{
-    BackupImportMode, HostAuthMode, HostDraft, HostExplorerHost, HostGroupSummary, HostSource,
-    HostSummary, PersistTarget, RedactedString, VaultHost, VaultLockState, VaultStatusProjection,
-    VaultUnlockMode,
+    BackupImportMode, DEFAULT_COMMAND_ALERT_THRESHOLD_SECS, HostAuthMode, HostDraft,
+    HostExplorerHost, HostGroupSummary, HostSource, HostSummary, PersistTarget, RedactedString,
+    VaultHost, VaultLockState, VaultStatusProjection, VaultUnlockMode,
 };
 
 pub mod metrics;
@@ -160,6 +160,18 @@ pub enum OpenHostTarget {
     NewTab,
 }
 
+/// Purpose for asynchronously extracting selected terminal text from a VT Worker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SelectionExtractPurpose {
+    /// Copy extracted text to the OS clipboard.
+    #[default]
+    Clipboard,
+    /// Open the Pane's find bar and search for the extracted text (without modifying clipboard).
+    SearchInFind,
+    /// Open the Snippets editor pre-filled with the extracted text (without modifying clipboard).
+    SaveAsSnippet,
+}
+
 /// Commands emitted by Tier-2 features and routed centrally by `apps/desktop` during `React`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AppCommand {
@@ -215,6 +227,29 @@ pub enum AppCommand {
         pane_id: PaneId,
         start: GridPos,
         end: GridPos,
+    },
+    /// Extracts selected text from a VT Worker for a specific destination without clobbering the
+    /// clipboard unless `purpose == SelectionExtractPurpose::Clipboard`.
+    ExtractSelection {
+        pane_id: PaneId,
+        start: GridPos,
+        end: GridPos,
+        purpose: SelectionExtractPurpose,
+    },
+    /// Clears a Pane's scrollback and active viewport buffer via `VtControl::ClearBuffer`.
+    ClearPaneBuffer {
+        pane_id: PaneId,
+    },
+    /// Reports that a command finished in `pane_id` (from OSC 133 `D`) for background Tab alerts.
+    NotifyPaneCommandFinished {
+        pane_id: PaneId,
+        exit_code: Option<i32>,
+        duration_ms: u64,
+        command_line: Option<String>,
+    },
+    /// Updates and persists the background-Tab long-running command alert threshold (seconds).
+    SetCommandAlertThreshold {
+        threshold_secs: u64,
     },
     CopyText {
         pane_id: PaneId,
@@ -713,6 +748,14 @@ pub enum AppEvent {
         reason: String,
     },
     TerminalAppearanceUpdated(TerminalAppearanceSettings),
+    PaneCommandFinished {
+        pane_id: PaneId,
+        tab_id: Option<TabId>,
+        exit_code: Option<i32>,
+        duration_ms: u64,
+        command_line: Option<String>,
+        alerted: bool,
+    },
 }
 
 // ---- Narrow Dynamic Host Seams (ADR-0003) ----
