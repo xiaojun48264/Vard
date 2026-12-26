@@ -173,6 +173,10 @@ pub struct UpdateSettings {
     pub skipped_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub custom_manifest_url: Option<String>,
+    /// Optional explicit outbound HTTP/HTTPS/SOCKS5 proxy URL for update downloads
+    /// (e.g. `http://127.0.0.1:8080` or `socks5h://127.0.0.1:1080`). `None` uses system/env proxy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_url: Option<String>,
 }
 
 impl Default for UpdateSettings {
@@ -183,6 +187,7 @@ impl Default for UpdateSettings {
             check_interval_hours: DEFAULT_UPDATE_CHECK_INTERVAL_HOURS,
             skipped_version: None,
             custom_manifest_url: None,
+            proxy_url: None,
         }
     }
 }
@@ -239,6 +244,94 @@ impl Default for UpdateStatusProjection {
             last_checked_epoch_secs: None,
             last_error: None,
             rolled_back_from_version: None,
+        }
+    }
+}
+
+impl UpdateStatusProjection {
+    /// Applies a non-blocking [`UpdateEvent`] emitted by the background updater runtime onto this
+    /// UI projection.
+    pub fn apply_event(&mut self, event: &UpdateEvent) {
+        match event {
+            UpdateEvent::CheckStarted => {
+                self.phase = UpdatePhase::Checking;
+                self.last_error = None;
+            }
+            UpdateEvent::UpToDate {
+                checked_at_epoch_secs,
+            } => {
+                self.phase = UpdatePhase::UpToDate;
+                self.available_version = None;
+                self.release_notes_md = None;
+                self.published_at = None;
+                self.update_kind = None;
+                self.installer_url = None;
+                self.downloaded_bytes = 0;
+                self.total_bytes = None;
+                self.last_checked_epoch_secs = Some(*checked_at_epoch_secs);
+                self.last_error = None;
+            }
+            UpdateEvent::UpdateAvailable {
+                version,
+                channel: _,
+                published_at,
+                release_notes_md,
+                update_kind,
+                payload_size,
+                installer_url,
+                requires_launcher_upgrade,
+                checked_at_epoch_secs,
+            } => {
+                self.phase = if *requires_launcher_upgrade || *update_kind == UpdateKind::Installer
+                {
+                    UpdatePhase::InstallerRequired
+                } else {
+                    UpdatePhase::Available
+                };
+                self.available_version = Some(version.clone());
+                self.published_at = Some(published_at.clone());
+                self.release_notes_md = Some(release_notes_md.clone());
+                self.update_kind = Some(*update_kind);
+                self.installer_url = installer_url.clone();
+                self.downloaded_bytes = 0;
+                self.total_bytes = Some(*payload_size);
+                self.last_checked_epoch_secs = Some(*checked_at_epoch_secs);
+                self.last_error = None;
+            }
+            UpdateEvent::DownloadProgress {
+                version,
+                downloaded_bytes,
+                total_bytes,
+            } => {
+                self.phase = UpdatePhase::Downloading;
+                self.available_version = Some(version.clone());
+                self.downloaded_bytes = *downloaded_bytes;
+                if total_bytes.is_some() {
+                    self.total_bytes = *total_bytes;
+                }
+                self.last_error = None;
+            }
+            UpdateEvent::Verifying { version } => {
+                self.phase = UpdatePhase::Verifying;
+                self.available_version = Some(version.clone());
+                self.last_error = None;
+            }
+            UpdateEvent::StagedReady { version } => {
+                self.phase = UpdatePhase::ReadyToRestart;
+                self.available_version = Some(version.clone());
+                self.staged_version = Some(version.clone());
+                self.last_error = None;
+            }
+            UpdateEvent::Failed { message } => {
+                self.phase = UpdatePhase::Error;
+                self.last_error = Some(message.clone());
+            }
+            UpdateEvent::RollbackDetected {
+                failed_version,
+                active_version: _,
+            } => {
+                self.rolled_back_from_version = Some(failed_version.clone());
+            }
         }
     }
 }
@@ -742,6 +835,53 @@ mod tests {
         assert!(empty_settings.auto_check_enabled);
         assert_eq!(empty_settings.channel, UpdateChannel::Stable);
         assert_eq!(empty_settings.check_interval_hours, 24);
+        assert_eq!(empty_settings.proxy_url, None);
+
+        let mut projection = UpdateStatusProjection::default();
+        projection.apply_event(&UpdateEvent::CheckStarted);
+        assert_eq!(projection.phase, UpdatePhase::Checking);
+        projection.apply_event(&UpdateEvent::UpdateAvailable {
+            version: "0.2.0".to_owned(),
+            channel: UpdateChannel::Stable,
+            published_at: "2026-04-01T12:00:00Z".to_owned(),
+            release_notes_md: "Notes".to_owned(),
+            update_kind: UpdateKind::ThinRuntime,
+            payload_size: 4096,
+            installer_url: None,
+            requires_launcher_upgrade: false,
+            checked_at_epoch_secs: 100,
+        });
+        assert_eq!(projection.phase, UpdatePhase::Available);
+        assert_eq!(projection.available_version.as_deref(), Some("0.2.0"));
+        assert_eq!(projection.total_bytes, Some(4096));
+
+        projection.apply_event(&UpdateEvent::DownloadProgress {
+            version: "0.2.0".to_owned(),
+            downloaded_bytes: 2048,
+            total_bytes: Some(4096),
+        });
+        assert_eq!(projection.phase, UpdatePhase::Downloading);
+        assert_eq!(projection.downloaded_bytes, 2048);
+
+        projection.apply_event(&UpdateEvent::Verifying {
+            version: "0.2.0".to_owned(),
+        });
+        assert_eq!(projection.phase, UpdatePhase::Verifying);
+
+        projection.apply_event(&UpdateEvent::StagedReady {
+            version: "0.2.0".to_owned(),
+        });
+        assert_eq!(projection.phase, UpdatePhase::ReadyToRestart);
+        assert_eq!(projection.staged_version.as_deref(), Some("0.2.0"));
+
+        projection.apply_event(&UpdateEvent::RollbackDetected {
+            failed_version: "0.2.0".to_owned(),
+            active_version: Some("0.1.0".to_owned()),
+        });
+        assert_eq!(
+            projection.rolled_back_from_version.as_deref(),
+            Some("0.2.0")
+        );
 
         let populated = ActiveReleaseState {
             schema_version: 1,

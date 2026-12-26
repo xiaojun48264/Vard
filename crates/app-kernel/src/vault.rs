@@ -341,6 +341,15 @@ pub trait VaultHost {
     fn keybind_overrides(&self) -> crate::KeybindOverrides {
         crate::KeybindOverrides::new()
     }
+    /// Persisted in-app online updater preferences (`auto_check_enabled`, `channel`,
+    /// `skipped_version`, optional custom manifest URL and proxy override).
+    fn update_settings(&self) -> crate::UpdateSettings {
+        crate::UpdateSettings::default()
+    }
+    /// Persists updated online updater preferences in the **Vault**.
+    fn set_update_settings(&mut self, _settings: crate::UpdateSettings) -> Result<(), String> {
+        Err("vault update settings editing is not supported by this host".to_owned())
+    }
     fn host_summaries(&self) -> Vec<HostSummary>;
     fn group_summaries(&self) -> Vec<HostGroupSummary> {
         Vec::new()

@@ -10,10 +10,10 @@ use app_kernel::{
     HostExplorerHost, HostId, KeyChord, KeyRouteOutcome, KeybindOverrides, MetricsHost,
     OpenHostTarget, PaneId, PersistTarget, PluginKind, PluginSettings, PtySendResult,
     RedactedString, SelectionExtractPurpose, SftpHost, SftpTargetContext, SnippetsHost, SplitAxis,
-    SplitId, TabId, TerminalAppearanceSettings, TerminalHost, TunnelHost, VaultHost,
-    VaultLockState, VaultStatusProjection, VaultUnlockMode, WorkspaceHost, WorkspaceLayout,
-    WorkspaceVisibilityDiff, effective_binds, resolve_bind_with, route_key_layered,
-    validate_keybind_override,
+    SplitId, TabId, TerminalAppearanceSettings, TerminalHost, TunnelHost, UpdateEvent, UpdatePhase,
+    UpdateSettings, UpdateStatusProjection, VaultHost, VaultLockState, VaultStatusProjection,
+    VaultUnlockMode, WorkspaceHost, WorkspaceLayout, WorkspaceVisibilityDiff, effective_binds,
+    resolve_bind_with, route_key_layered, validate_keybind_override,
 };
 use app_kit::EnvironmentTokens;
 use bytes::Bytes;
@@ -459,6 +459,22 @@ pub trait TickHost:
     fn is_pane_bastion_interaction(&self, _pane_id: PaneId) -> bool {
         false
     }
+
+    /// Non-blocking drain of off-UI-thread updater runtime events (`Ingest`).
+    fn drain_update_events(&mut self) -> Vec<UpdateEvent> {
+        Vec::new()
+    }
+
+    /// Dispatches an updater command (`CheckForUpdates`, `DownloadAvailableUpdate`,
+    /// `SkipUpdateVersion`, `ApplyStagedUpdateAndRestart`) off the UI thread (`React`).
+    fn handle_update_command(&mut self, _cmd: AppCommand) -> bool {
+        false
+    }
+
+    /// Returns the running thin-launcher version (`VARD_LAUNCHER_VERSION`), if present.
+    fn updater_launcher_version(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Visible UI trigger notice emitted when `auto-expect` fires or rate-limits on a **Pane**.
@@ -546,6 +562,9 @@ pub struct AppState {
     pub terminal_appearance: TerminalAppearanceSettings,
     pub keybind_overrides: KeybindOverrides,
     pub effective_binds: Vec<Bind>,
+    pub update_settings: UpdateSettings,
+    pub update_status: UpdateStatusProjection,
+    pub pending_update_restart: Option<String>,
     pub tab_command_alerts: BTreeMap<TabId, TabCommandAlert>,
     /// Per-**Tab** interactive multi-**Pane** broadcast targets (presence = broadcast active).
     pub broadcast_tabs: HashMap<TabId, std::collections::BTreeSet<PaneId>>,
@@ -566,6 +585,7 @@ pub struct AppState {
     last_host_plugin_settings: Option<PluginSettings>,
     last_host_terminal_appearance: Option<TerminalAppearanceSettings>,
     last_host_keybind_overrides: Option<KeybindOverrides>,
+    last_host_update_settings: Option<UpdateSettings>,
     pending_terminal_appearance_sync: bool,
     auto_expect_hosts: HashMap<HostId, bool>,
     bastion_interaction_panes: HashSet<PaneId>,
@@ -634,6 +654,9 @@ impl AppState {
             terminal_appearance: TerminalAppearanceSettings::default(),
             keybind_overrides: KeybindOverrides::new(),
             effective_binds: DEFAULT_BINDS.to_vec(),
+            update_settings: UpdateSettings::default(),
+            update_status: UpdateStatusProjection::default(),
+            pending_update_restart: None,
             tab_command_alerts: BTreeMap::new(),
             broadcast_tabs: HashMap::new(),
             manual_reconnect_count: 0,
@@ -653,6 +676,7 @@ impl AppState {
             last_host_plugin_settings: None,
             last_host_terminal_appearance: None,
             last_host_keybind_overrides: None,
+            last_host_update_settings: None,
             pending_terminal_appearance_sync: false,
             auto_expect_hosts: HashMap::new(),
             bastion_interaction_panes: HashSet::new(),
@@ -1200,6 +1224,25 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
                 changed = true;
             }
         }
+        let host_update_settings = host.update_settings();
+        if state.last_host_update_settings.as_ref() != Some(&host_update_settings) {
+            state.last_host_update_settings = Some(host_update_settings.clone());
+            if state.update_settings != host_update_settings {
+                state.update_settings = host_update_settings.clone();
+                state.update_status.channel = host_update_settings.channel;
+                changed = true;
+            }
+        }
+    }
+    let launcher_version = host.updater_launcher_version();
+    if state.update_status.launcher_version != launcher_version {
+        state.update_status.launcher_version = launcher_version;
+        changed = true;
+    }
+    for update_ev in host.drain_update_events() {
+        state.update_status.apply_event(&update_ev);
+        TerminalHost::emit_event(host, AppEvent::UpdateEvent(update_ev));
+        changed = true;
     }
     // Non-blocking drain of background `--plugin-hot` / manual reloaded JS sources (zero UI disk I/O).
     if state.plugin_runtime.ingest_hot_reloads() {
@@ -3624,6 +3667,81 @@ fn route_command(
         AppCommand::ZoomTerminal(op) => {
             let next = state.terminal_appearance.apply_zoom(op);
             apply_terminal_appearance_command(state, host, next, now_secs)
+        }
+        AppCommand::CheckForUpdates => host.handle_update_command(AppCommand::CheckForUpdates),
+        AppCommand::DownloadAvailableUpdate => {
+            host.handle_update_command(AppCommand::DownloadAvailableUpdate)
+        }
+        AppCommand::SkipUpdateVersion { version } => {
+            let trimmed = version.trim().to_owned();
+            if trimmed.is_empty() {
+                return false;
+            }
+            let handled_by_vault = host.handle_vault_command(
+                AppCommand::SkipUpdateVersion {
+                    version: trimmed.clone(),
+                },
+                now_secs,
+            );
+            let effective = if handled_by_vault {
+                host.update_settings()
+            } else {
+                let mut next = state.update_settings.clone();
+                next.skipped_version = Some(trimmed.clone());
+                let _ = host.set_update_settings(next.clone());
+                TerminalHost::emit_event(host, AppEvent::UpdateSettingsUpdated(next.clone()));
+                next
+            };
+            state.update_settings = effective.clone();
+            state.last_host_update_settings = Some(effective.clone());
+            state.update_status.channel = effective.channel;
+            let _ = host.handle_update_command(AppCommand::SkipUpdateVersion {
+                version: trimmed.clone(),
+            });
+            if state
+                .update_status
+                .available_version
+                .as_deref()
+                .is_some_and(|v| v.trim() == trimmed)
+            {
+                state.update_status.available_version = None;
+                state.update_status.release_notes_md = None;
+                state.update_status.published_at = None;
+                state.update_status.update_kind = None;
+                state.update_status.installer_url = None;
+                state.update_status.downloaded_bytes = 0;
+                state.update_status.total_bytes = None;
+                if state.update_status.staged_version.is_none() {
+                    state.update_status.phase = UpdatePhase::UpToDate;
+                }
+            }
+            true
+        }
+        AppCommand::ApplyStagedUpdateAndRestart => {
+            let Some(staged_version) = state.update_status.staged_version.clone() else {
+                return false;
+            };
+            state.pending_update_restart = Some(staged_version.clone());
+            let _ = host.handle_update_command(AppCommand::ApplyStagedUpdateAndRestart);
+            TerminalHost::emit_event(host, AppEvent::UpdateRestartRequested { staged_version });
+            true
+        }
+        AppCommand::UpdateSettingsChanged(settings) => {
+            let handled_by_vault = host.handle_vault_command(
+                AppCommand::UpdateSettingsChanged(settings.clone()),
+                now_secs,
+            );
+            let effective = if handled_by_vault {
+                host.update_settings()
+            } else {
+                let _ = host.set_update_settings(settings.clone());
+                TerminalHost::emit_event(host, AppEvent::UpdateSettingsUpdated(settings.clone()));
+                settings
+            };
+            state.update_settings = effective.clone();
+            state.last_host_update_settings = Some(effective.clone());
+            state.update_status.channel = effective.channel;
+            true
         }
     }
 }

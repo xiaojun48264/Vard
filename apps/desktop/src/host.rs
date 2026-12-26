@@ -15,8 +15,9 @@ use app_kernel::{
     SelectionExtractPurpose, SftpEvent, SftpHost, SnippetDraft, SnippetId, SnippetSummary,
     SnippetsHost, SplitAxis, SplitId, SplitPaneOutcome, SshKeySummary, TabId, TabSummary,
     TearOffTabOutcome, TerminalAppearanceSettings, TerminalHost, TunnelDraft, TunnelEvent,
-    TunnelHost, TunnelId, TunnelSpec, VaultHost, VaultStatusProjection, WorkspaceHost,
-    WorkspaceLayout, WorkspaceSummary, WorkspaceVisibilityDiff,
+    TunnelHost, TunnelId, TunnelSpec, UpdateEvent, UpdateSettings, VaultHost,
+    VaultStatusProjection, WorkspaceHost, WorkspaceLayout, WorkspaceSummary,
+    WorkspaceVisibilityDiff,
 };
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use parking_lot::Mutex;
@@ -42,6 +43,7 @@ use crate::sftp_runtime::DesktopSftpRuntime;
 use crate::ssh_launch::SshLaunchConfig;
 use crate::tick::{OpenHostPaneOutcome, TickHost};
 use crate::tunnel_runtime::DesktopTunnelRuntime;
+use crate::updater_runtime::{DesktopUpdaterRuntime, UpdaterConfig};
 use crate::vault_runtime::{VaultBootstrapConfig, VaultRuntime};
 
 enum TransportBackend {
@@ -133,6 +135,7 @@ pub struct DesktopHost {
     sftp: DesktopSftpRuntime,
     metrics: DesktopMetricsRuntime,
     tunnel: DesktopTunnelRuntime,
+    updater: DesktopUpdaterRuntime,
     strict_danger_guard_overrides: HashMap<HostId, bool>,
     auto_expect_overrides: HashMap<HostId, bool>,
     scene_snapshots: BTreeMap<PaneId, RenderSnapshot>,
@@ -153,6 +156,7 @@ impl DesktopHost {
         let waker_for_metrics = Arc::clone(&waker_slot);
         let waker_for_sftp = Arc::clone(&waker_slot);
         let waker_for_tunnel = Arc::clone(&waker_slot);
+        let waker_for_updater = Arc::clone(&waker_slot);
         let (tx_key_deploy_done, rx_key_deploy_done) = bounded(8);
 
         let vault = VaultRuntime::bootstrap(vault_config, waker_for_vault, 0.0);
@@ -177,6 +181,7 @@ impl DesktopHost {
             sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
             metrics,
             tunnel: DesktopTunnelRuntime::new_disconnected(waker_for_tunnel),
+            updater: DesktopUpdaterRuntime::new(waker_for_updater),
             strict_danger_guard_overrides: HashMap::new(),
             auto_expect_overrides: HashMap::new(),
             scene_snapshots: BTreeMap::new(),
@@ -284,6 +289,7 @@ impl DesktopHost {
 
         let waker_for_sftp = Arc::clone(&waker_slot);
         let waker_for_tunnel = Arc::clone(&waker_slot);
+        let waker_for_updater = Arc::clone(&waker_slot);
         let (tx_key_deploy_done, rx_key_deploy_done) = bounded(8);
         Self {
             layout,
@@ -304,6 +310,7 @@ impl DesktopHost {
             sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
             metrics,
             tunnel: DesktopTunnelRuntime::new_disconnected(waker_for_tunnel),
+            updater: DesktopUpdaterRuntime::new(waker_for_updater),
             strict_danger_guard_overrides: HashMap::new(),
             auto_expect_overrides: HashMap::new(),
             scene_snapshots: BTreeMap::new(),
@@ -459,6 +466,7 @@ impl DesktopHost {
         let layout = WorkspaceLayout::single_pane(TabId(1), pane_id, host_label.clone());
         let waker_for_sftp = Arc::clone(&waker_slot);
         let waker_for_tunnel = Arc::clone(&waker_slot);
+        let waker_for_updater = Arc::clone(&waker_slot);
         let (tx_key_deploy_done, rx_key_deploy_done) = bounded(8);
 
         Self {
@@ -480,6 +488,7 @@ impl DesktopHost {
             sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
             metrics,
             tunnel: DesktopTunnelRuntime::new_disconnected(waker_for_tunnel),
+            updater: DesktopUpdaterRuntime::new(waker_for_updater),
             strict_danger_guard_overrides: HashMap::new(),
             auto_expect_overrides: HashMap::new(),
             scene_snapshots: BTreeMap::new(),
@@ -517,6 +526,7 @@ impl DesktopHost {
         let waker_for_sftp = Arc::clone(&waker_slot);
         let waker_for_metrics = Arc::clone(&waker_slot);
         let waker_for_tunnel = Arc::clone(&waker_slot);
+        let waker_for_updater = Arc::clone(&waker_slot);
         let (tx_key_deploy_done, rx_key_deploy_done) = bounded(8);
 
         let mut extra_host_labels = HashMap::new();
@@ -590,6 +600,7 @@ impl DesktopHost {
             sftp,
             metrics,
             tunnel,
+            updater: DesktopUpdaterRuntime::new(waker_for_updater),
             strict_danger_guard_overrides: HashMap::new(),
             auto_expect_overrides: HashMap::new(),
             scene_snapshots: BTreeMap::new(),
@@ -632,6 +643,17 @@ impl DesktopHost {
     /// disabled in real-server native launches).
     pub fn allows_loopback_tabs(&self) -> bool {
         self.allow_loopback_tabs
+    }
+
+    /// Configures the off-UI-thread updater runtime (used by deterministic integration tests and
+    /// enterprise mirror overrides).
+    pub fn set_updater_config(&mut self, config: UpdaterConfig) {
+        self.updater.set_config(config);
+    }
+
+    /// Mutable reference to the off-UI-thread updater runtime.
+    pub fn updater_mut(&mut self) -> &mut DesktopUpdaterRuntime {
+        &mut self.updater
     }
 
     /// Returns the summary for the currently focused **Pane** (or first available **Pane**), or
@@ -1305,6 +1327,14 @@ impl VaultHost for DesktopHost {
 
     fn keybind_overrides(&self) -> app_kernel::KeybindOverrides {
         self.vault.keybind_overrides()
+    }
+
+    fn update_settings(&self) -> UpdateSettings {
+        self.vault.update_settings()
+    }
+
+    fn set_update_settings(&mut self, settings: UpdateSettings) -> Result<(), String> {
+        self.vault.set_update_settings(settings)
     }
 
     fn host_summaries(&self) -> Vec<HostSummary> {
@@ -1992,5 +2022,29 @@ impl TickHost for DesktopHost {
 
     fn current_totp_for_host(&self, host_id: HostId) -> Option<String> {
         self.vault.current_totp_for_host(host_id)
+    }
+
+    fn drain_update_events(&mut self) -> Vec<UpdateEvent> {
+        self.updater.drain_events()
+    }
+
+    fn handle_update_command(&mut self, cmd: AppCommand) -> bool {
+        match cmd {
+            AppCommand::CheckForUpdates => {
+                let settings = self.vault.update_settings();
+                self.updater.trigger_check(settings)
+            }
+            AppCommand::DownloadAvailableUpdate => self.updater.trigger_download(),
+            AppCommand::SkipUpdateVersion { version } => {
+                self.updater.clear_candidate_if_version(&version);
+                true
+            }
+            AppCommand::ApplyStagedUpdateAndRestart => true,
+            _ => false,
+        }
+    }
+
+    fn updater_launcher_version(&self) -> Option<String> {
+        self.updater.launcher_version()
     }
 }

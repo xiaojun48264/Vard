@@ -1272,3 +1272,46 @@ fn vault_persists_keybind_overrides_across_encrypted_reopen() {
         Some(custom)
     );
 }
+
+#[test]
+fn vault_settings_update_defaults_deserializes_legacy_and_round_trips() {
+    use app_kernel::{UpdateChannel, UpdateSettings};
+
+    // 1. Default values match canonical UpdateSettings::default().
+    let defaults = vault_core::VaultSettings::default();
+    assert_eq!(defaults.update, UpdateSettings::default());
+    assert!(defaults.update.auto_check_enabled);
+    assert_eq!(defaults.update.channel, UpdateChannel::Stable);
+
+    // 2. Legacy VaultSettings JSON without `update` deserializes cleanly to defaults.
+    let legacy_json = r#"{
+        "auto_lock_timeout_secs": 300,
+        "managed_ssh_config_export_enabled": false
+    }"#;
+    let legacy: vault_core::VaultSettings =
+        serde_json::from_str(legacy_json).expect("legacy VaultSettings JSON must deserialize");
+    assert_eq!(legacy.update, UpdateSettings::default());
+
+    // 3. Encrypted save -> reopen round-trips customized UpdateSettings.
+    let dir = TempDir::new().expect("tempdir");
+    let vault_path = dir.path().join("vault-update-settings.vard");
+    let store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+
+    let custom = UpdateSettings {
+        auto_check_enabled: false,
+        channel: UpdateChannel::Beta,
+        check_interval_hours: 12,
+        skipped_version: Some("0.2.0-beta.1".to_owned()),
+        custom_manifest_url: Some("https://mirror.internal/vard/latest.json".to_owned()),
+        proxy_url: Some("socks5h://127.0.0.1:1080".to_owned()),
+    };
+
+    let mut session =
+        VaultSession::init_default(&vault_path, Arc::clone(&store), 0.0).expect("init vault");
+    session.data_mut().expect("unlocked").settings.update = custom.clone();
+    session.save().expect("save vault with update settings");
+    drop(session);
+
+    let reopened = VaultSession::open(&vault_path, store, 5.0).expect("reopen vault");
+    assert_eq!(reopened.data().expect("unlocked").settings.update, custom);
+}

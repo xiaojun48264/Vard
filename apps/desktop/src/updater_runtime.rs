@@ -1,0 +1,1170 @@
+//! Off-UI-thread async online updater runtime for Vard Desktop.
+//!
+//! Architecture invariants:
+//! - Red Line #3: Emits progress and lifecycle events over a bounded `crossbeam_channel::bounded`
+//!   channel (`64`); never uses unbounded channels.
+//! - Red Line #4: Zero sync network/disk I/O, zero `blocking_send`/`blocking_recv`, and zero
+//!   `block_on` on the Rune GPU UI thread. All HTTP/TLS fetches, Ed25519 verification, streaming
+//!   downloads, SHA-256 verification, zip-slip inspection, archive extraction, and atomic
+//!   `active-release.json` updates run exclusively on the Tokio domain.
+//! - Cryptographic fail-closed pipeline: `latest.json` raw bytes MUST verify against the embedded
+//!   (or test-configured) Ed25519 public key before parsing JSON or trusting any download URL or
+//!   checksum, and downloaded archives MUST match exact `payload_sha256` and `payload_size` and
+//!   pass strict path-traversal checks before modifying `versions/` or `active-release.json`.
+
+use std::cmp::Ordering;
+use std::fs::{self, File};
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering as AtomicOrdering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use app_kernel::{
+    ACTIVE_RELEASE_SCHEMA_VERSION, ActiveReleaseState, DEFAULT_UPDATE_MANIFEST_URL,
+    UpdateEligibility, UpdateEvent, UpdateKind, UpdateManifest, UpdateSettings, UpdateTargetEntry,
+    compare_versions, current_target_id,
+};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use crossbeam_channel::{Receiver, Sender, bounded};
+use futures_util::StreamExt;
+use parking_lot::Mutex;
+use ring::signature::{ED25519, UnparsedPublicKey};
+use rune::Waker;
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
+use tokio::task::JoinHandle;
+use vault_core::atomic_write_private;
+use zip::ZipArchive;
+
+const UPDATE_EVENT_QUEUE_CAPACITY: usize = 64;
+const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+const MAX_SIGNATURE_BYTES: usize = 4096;
+const MAX_UNCOMPRESSED_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+const PROGRESS_EMIT_BYTES_STEP: u64 = 64 * 1024;
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(50);
+const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const MANIFEST_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const PAYLOAD_READ_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// ASN.1 DER SubjectPublicKeyInfo prefix for raw 32-byte Ed25519 public keys.
+const ED25519_SPKI_PREFIX: [u8; 12] = [
+    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+];
+
+/// Embedded fallback 32-byte Ed25519 public key (raw base64) used to verify `latest.json.sig`.
+///
+/// Release builds may override this at compile time via `VARD_UPDATE_PUBLIC_KEY`, and tests or
+/// enterprise deployments may override it via `UpdaterConfig::public_key` or the runtime
+/// `VARD_UPDATE_PUBLIC_KEY` environment variable.
+pub const DEFAULT_UPDATE_PUBLIC_KEY_B64: &str = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo=";
+
+/// Environment variable overriding the updates root directory (`~/.vard/updates` by default).
+pub const VARD_UPDATES_DIR_ENV: &str = "VARD_UPDATES_DIR";
+/// Environment variable exported by `vard-desktop-thin` indicating the running launcher version.
+pub const VARD_LAUNCHER_VERSION_ENV: &str = "VARD_LAUNCHER_VERSION";
+/// Optional environment variable overriding the trusted Ed25519 update public key.
+pub const VARD_UPDATE_PUBLIC_KEY_ENV: &str = "VARD_UPDATE_PUBLIC_KEY";
+
+static STAGING_NONCE: AtomicU64 = AtomicU64::new(1);
+
+/// Configuration for [`DesktopUpdaterRuntime`].
+#[derive(Clone, Debug)]
+pub struct UpdaterConfig {
+    /// Currently running application semver version (`env!("CARGO_PKG_VERSION")` by default).
+    pub current_version: String,
+    /// Running thin-launcher semver version (`VARD_LAUNCHER_VERSION` env var when launched via
+    /// `vard-desktop-thin`, or `None` when running standalone).
+    pub launcher_version: Option<String>,
+    /// Target triple key in `latest.json` (defaults to [`current_target_id`]).
+    pub target_id: Option<String>,
+    /// Default manifest URL used when `UpdateSettings::custom_manifest_url` is `None`.
+    pub default_manifest_url: String,
+    /// Trusted raw 32-byte Ed25519 public key used to verify `latest.json.sig`.
+    pub public_key: [u8; 32],
+    /// Optional explicit updates root directory (defaults to `VARD_UPDATES_DIR` or
+    /// `~/.vard/updates`).
+    pub updates_dir: Option<PathBuf>,
+    /// Optional explicit outbound HTTP/HTTPS/SOCKS5 proxy URL overriding `UpdateSettings::proxy_url`.
+    pub proxy_url: Option<String>,
+}
+
+impl Default for UpdaterConfig {
+    fn default() -> Self {
+        let public_key = resolve_default_public_key();
+        let launcher_version = std::env::var(VARD_LAUNCHER_VERSION_ENV)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        Self {
+            current_version: env!("CARGO_PKG_VERSION").to_owned(),
+            launcher_version,
+            target_id: current_target_id().map(str::to_owned),
+            default_manifest_url: DEFAULT_UPDATE_MANIFEST_URL.to_owned(),
+            public_key,
+            updates_dir: None,
+            proxy_url: None,
+        }
+    }
+}
+
+impl UpdaterConfig {
+    /// Resolves the effective updates root directory (`config.updates_dir` -> `VARD_UPDATES_DIR`
+    /// -> `~/.vard/updates`).
+    pub fn resolve_updates_dir(&self) -> PathBuf {
+        if let Some(dir) = &self.updates_dir {
+            return dir.clone();
+        }
+        if let Some(env_dir) = std::env::var_os(VARD_UPDATES_DIR_ENV)
+            && !env_dir.is_empty()
+        {
+            return PathBuf::from(env_dir);
+        }
+        default_home_dir().join(".vard").join("updates")
+    }
+
+    /// Effective launcher version used when checking `min_launcher_version`.
+    pub fn effective_launcher_version(&self) -> &str {
+        self.launcher_version
+            .as_deref()
+            .unwrap_or(&self.current_version)
+    }
+}
+
+/// Verified update candidate cached in memory after `latest.json` passes Ed25519 signature check
+/// and client eligibility evaluation.
+#[derive(Clone, Debug)]
+struct VerifiedUpdateCandidate {
+    manifest: UpdateManifest,
+    target: UpdateTargetEntry,
+    effective_kind: UpdateKind,
+    proxy_url: Option<String>,
+}
+
+/// Non-blocking desktop updater runtime owning bounded event reporting and off-UI-thread Tokio
+/// tasks.
+pub struct DesktopUpdaterRuntime {
+    config: UpdaterConfig,
+    waker_slot: Arc<Mutex<Option<Waker>>>,
+    tx_events: Sender<UpdateEvent>,
+    rx_events: Receiver<UpdateEvent>,
+    candidate: Arc<Mutex<Option<VerifiedUpdateCandidate>>>,
+    in_flight: Arc<AtomicBool>,
+    in_flight_task: Option<JoinHandle<()>>,
+    external_rt: Option<tokio::runtime::Handle>,
+    owned_rt: Option<tokio::runtime::Runtime>,
+}
+
+impl DesktopUpdaterRuntime {
+    /// Creates an updater runtime that lazily spins up a lightweight background Tokio runtime when
+    /// the first check/download is requested (zero threads/I/O at startup).
+    pub fn new(waker_slot: Arc<Mutex<Option<Waker>>>) -> Self {
+        Self::with_config(UpdaterConfig::default(), waker_slot)
+    }
+
+    /// Creates an updater runtime with explicit [`UpdaterConfig`].
+    pub fn with_config(config: UpdaterConfig, waker_slot: Arc<Mutex<Option<Waker>>>) -> Self {
+        let (tx_events, rx_events) = bounded(UPDATE_EVENT_QUEUE_CAPACITY);
+        Self {
+            config,
+            waker_slot,
+            tx_events,
+            rx_events,
+            candidate: Arc::new(Mutex::new(None)),
+            in_flight: Arc::new(AtomicBool::new(false)),
+            in_flight_task: None,
+            external_rt: None,
+            owned_rt: None,
+        }
+    }
+
+    /// Creates an updater runtime executing tasks on a caller-provided Tokio runtime handle.
+    pub fn with_handle(
+        config: UpdaterConfig,
+        rt_handle: tokio::runtime::Handle,
+        waker_slot: Arc<Mutex<Option<Waker>>>,
+    ) -> Self {
+        let mut runtime = Self::with_config(config, waker_slot);
+        runtime.external_rt = Some(rt_handle);
+        runtime
+    }
+
+    /// Replaces runtime configuration (useful in tests before triggering checks).
+    pub fn set_config(&mut self, config: UpdaterConfig) {
+        self.config = config;
+        *self.candidate.lock() = None;
+    }
+
+    pub fn config(&self) -> &UpdaterConfig {
+        &self.config
+    }
+
+    pub fn launcher_version(&self) -> Option<String> {
+        self.config.launcher_version.clone()
+    }
+
+    pub fn is_in_flight(&self) -> bool {
+        self.in_flight.load(AtomicOrdering::Acquire)
+    }
+
+    /// Clears the cached verified candidate when the user skips `version`.
+    pub fn clear_candidate_if_version(&mut self, version: &str) {
+        let mut guard = self.candidate.lock();
+        if guard
+            .as_ref()
+            .is_some_and(|c| versions_match(&c.manifest.version, version))
+        {
+            *guard = None;
+        }
+    }
+
+    /// Non-blocking drain of all queued [`UpdateEvent`]s during `phase_ingest`.
+    pub fn drain_events(&mut self) -> Vec<UpdateEvent> {
+        let mut events = Vec::new();
+        while let Ok(ev) = self.rx_events.try_recv() {
+            events.push(ev);
+        }
+        events
+    }
+
+    /// Starts an asynchronous update check off the UI thread.
+    ///
+    /// Returns `false` immediately if another check or download is already in flight.
+    pub fn trigger_check(&mut self, settings: UpdateSettings) -> bool {
+        if self
+            .in_flight
+            .compare_exchange(false, true, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+
+        let Some(rt_handle) = self.ensure_runtime_handle() else {
+            self.in_flight.store(false, AtomicOrdering::Release);
+            emit_event(
+                &self.tx_events,
+                &self.waker_slot,
+                UpdateEvent::Failed {
+                    message: "更新后台服务初始化失败。".to_owned(),
+                },
+            );
+            return true;
+        };
+
+        let config = self.config.clone();
+        let tx_events = self.tx_events.clone();
+        let waker_slot = Arc::clone(&self.waker_slot);
+        let candidate_slot = Arc::clone(&self.candidate);
+        let in_flight = Arc::clone(&self.in_flight);
+
+        emit_event(&tx_events, &waker_slot, UpdateEvent::CheckStarted);
+
+        self.in_flight_task = Some(rt_handle.spawn(async move {
+            let result = execute_check_for_updates(&config, &settings).await;
+            match result {
+                Ok(CheckOutcome::UpToDate {
+                    checked_at_epoch_secs,
+                }) => {
+                    *candidate_slot.lock() = None;
+                    emit_event(
+                        &tx_events,
+                        &waker_slot,
+                        UpdateEvent::UpToDate {
+                            checked_at_epoch_secs,
+                        },
+                    );
+                }
+                Ok(CheckOutcome::Available {
+                    candidate,
+                    requires_launcher_upgrade,
+                    checked_at_epoch_secs,
+                }) => {
+                    let event = UpdateEvent::UpdateAvailable {
+                        version: candidate.manifest.version.clone(),
+                        channel: candidate.manifest.channel,
+                        published_at: candidate.manifest.published_at.clone(),
+                        release_notes_md: candidate.manifest.release_notes_md.clone(),
+                        update_kind: candidate.effective_kind,
+                        payload_size: candidate.target.payload_size,
+                        installer_url: candidate.target.installer_url.clone(),
+                        requires_launcher_upgrade,
+                        checked_at_epoch_secs,
+                    };
+                    *candidate_slot.lock() = Some(*candidate);
+                    emit_event(&tx_events, &waker_slot, event);
+                }
+                Err(message) => {
+                    *candidate_slot.lock() = None;
+                    emit_event(&tx_events, &waker_slot, UpdateEvent::Failed { message });
+                }
+            }
+            in_flight.store(false, AtomicOrdering::Release);
+        }));
+
+        true
+    }
+
+    /// Starts streaming download, SHA-256 verification, zip-slip inspection, atomic extraction,
+    /// and atomic `active-release.json` staging for the currently cached verified update candidate.
+    pub fn trigger_download(&mut self) -> bool {
+        if self
+            .in_flight
+            .compare_exchange(false, true, AtomicOrdering::AcqRel, AtomicOrdering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+
+        let candidate = { self.candidate.lock().clone() };
+        let Some(candidate) = candidate else {
+            self.in_flight.store(false, AtomicOrdering::Release);
+            emit_event(
+                &self.tx_events,
+                &self.waker_slot,
+                UpdateEvent::Failed {
+                    message: "当前没有可下载的已验证更新版本。".to_owned(),
+                },
+            );
+            return true;
+        };
+
+        if candidate.effective_kind == UpdateKind::Installer {
+            self.in_flight.store(false, AtomicOrdering::Release);
+            emit_event(
+                &self.tx_events,
+                &self.waker_slot,
+                UpdateEvent::Failed {
+                    message: "该版本需要通过完整安装包升级，请前往下载安装程序。".to_owned(),
+                },
+            );
+            return true;
+        }
+
+        let Some(rt_handle) = self.ensure_runtime_handle() else {
+            self.in_flight.store(false, AtomicOrdering::Release);
+            emit_event(
+                &self.tx_events,
+                &self.waker_slot,
+                UpdateEvent::Failed {
+                    message: "更新后台服务初始化失败。".to_owned(),
+                },
+            );
+            return true;
+        };
+
+        let config = self.config.clone();
+        let tx_events = self.tx_events.clone();
+        let waker_slot = Arc::clone(&self.waker_slot);
+        let in_flight = Arc::clone(&self.in_flight);
+
+        self.in_flight_task = Some(rt_handle.spawn(async move {
+            match execute_download_and_stage(&config, &candidate, &tx_events, &waker_slot).await {
+                Ok(version) => {
+                    emit_event(
+                        &tx_events,
+                        &waker_slot,
+                        UpdateEvent::StagedReady { version },
+                    );
+                }
+                Err(message) => {
+                    emit_event(&tx_events, &waker_slot, UpdateEvent::Failed { message });
+                }
+            }
+            in_flight.store(false, AtomicOrdering::Release);
+        }));
+
+        true
+    }
+
+    /// Cancels any currently running background update task without blocking the UI thread.
+    pub fn cancel_in_flight(&mut self) {
+        if let Some(handle) = self.in_flight_task.take() {
+            handle.abort();
+        }
+        self.in_flight.store(false, AtomicOrdering::Release);
+    }
+
+    fn ensure_runtime_handle(&mut self) -> Option<tokio::runtime::Handle> {
+        if let Some(handle) = &self.external_rt {
+            return Some(handle.clone());
+        }
+        if self.owned_rt.is_none() {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .thread_name("vard-updater-tokio")
+                .enable_all()
+                .build()
+                .ok()?;
+            self.owned_rt = Some(rt);
+        }
+        self.owned_rt.as_ref().map(|rt| rt.handle().clone())
+    }
+}
+
+impl Drop for DesktopUpdaterRuntime {
+    fn drop(&mut self) {
+        self.cancel_in_flight();
+        if let Some(rt) = self.owned_rt.take() {
+            // Red Line #4: never block the Rune GPU UI thread on Drop.
+            rt.shutdown_background();
+        }
+    }
+}
+
+enum CheckOutcome {
+    UpToDate {
+        checked_at_epoch_secs: u64,
+    },
+    Available {
+        candidate: Box<VerifiedUpdateCandidate>,
+        requires_launcher_upgrade: bool,
+        checked_at_epoch_secs: u64,
+    },
+}
+
+/// Verifies a raw 64-byte base64-encoded Ed25519 signature (`latest.json.sig`) against the exact
+/// manifest bytes (`latest.json`) and a 32-byte Ed25519 public key.
+///
+/// Compatible with `scripts/release-manifest.mjs sign`.
+pub fn verify_manifest_signature(
+    manifest_bytes: &[u8],
+    sig_b64: &str,
+    pubkey_bytes: &[u8; 32],
+) -> Result<(), String> {
+    let trimmed = sig_b64.trim();
+    if trimmed.is_empty() {
+        return Err("更新清单签名文件为空，已中止更新。".to_owned());
+    }
+    let sig_bytes = BASE64_STANDARD
+        .decode(trimmed)
+        .map_err(|_| "更新清单签名格式无效，已中止更新。".to_owned())?;
+    if sig_bytes.len() != 64 {
+        return Err("更新清单签名长度无效，已中止更新。".to_owned());
+    }
+    let public_key = UnparsedPublicKey::new(&ED25519, pubkey_bytes);
+    public_key
+        .verify(manifest_bytes, &sig_bytes)
+        .map_err(|_| "更新清单 Ed25519 签名校验失败，已中止更新。".to_owned())
+}
+
+/// Decodes an Ed25519 public key from raw 32-byte base64, 64-char hex, SPKI DER base64, or SPKI
+/// PEM text (matching `scripts/release-manifest.mjs`).
+pub fn decode_ed25519_public_key(raw: &str) -> Result<[u8; 32], String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Ed25519 公钥不能为空。".to_owned());
+    }
+
+    if trimmed.contains("BEGIN PUBLIC KEY") {
+        let b64_body: String = trimmed
+            .lines()
+            .filter(|line| !line.trim_start().starts_with("-----"))
+            .map(str::trim)
+            .collect();
+        let der = BASE64_STANDARD
+            .decode(b64_body)
+            .map_err(|_| "无法解析 PEM 格式的 Ed25519 公钥。".to_owned())?;
+        return extract_raw_pubkey_from_spki(&der);
+    }
+
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let bytes =
+            hex::decode(trimmed).map_err(|_| "无法解析十六进制 Ed25519 公钥。".to_owned())?;
+        return bytes
+            .try_into()
+            .map_err(|_| "十六进制 Ed25519 公钥长度必须为 32 字节。".to_owned());
+    }
+
+    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    let decoded = BASE64_STANDARD
+        .decode(compact)
+        .map_err(|_| "无法解析 Base64 格式的 Ed25519 公钥。".to_owned())?;
+    if decoded.len() == 32 {
+        let mut out = [0u8; 32];
+        out.copy_from_slice(&decoded);
+        return Ok(out);
+    }
+    if decoded.len() == 44 {
+        return extract_raw_pubkey_from_spki(&decoded);
+    }
+    if let Ok(as_utf8) = std::str::from_utf8(&decoded)
+        && as_utf8.contains("BEGIN PUBLIC KEY")
+    {
+        return decode_ed25519_public_key(as_utf8);
+    }
+    Err("不支持的 Ed25519 公钥格式。".to_owned())
+}
+
+fn extract_raw_pubkey_from_spki(der: &[u8]) -> Result<[u8; 32], String> {
+    if der.len() != 44 || der[..12] != ED25519_SPKI_PREFIX {
+        return Err("Ed25519 SPKI 公钥结构无效。".to_owned());
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&der[12..]);
+    Ok(out)
+}
+
+fn resolve_default_public_key() -> [u8; 32] {
+    if let Ok(env_key) = std::env::var(VARD_UPDATE_PUBLIC_KEY_ENV)
+        && let Ok(decoded) = decode_ed25519_public_key(&env_key)
+    {
+        return decoded;
+    }
+    if let Some(compile_key) = option_env!("VARD_UPDATE_PUBLIC_KEY")
+        && let Ok(decoded) = decode_ed25519_public_key(compile_key)
+    {
+        return decoded;
+    }
+    decode_ed25519_public_key(DEFAULT_UPDATE_PUBLIC_KEY_B64)
+        .expect("embedded DEFAULT_UPDATE_PUBLIC_KEY_B64 must be a valid 32-byte Ed25519 key")
+}
+
+/// Derives the companion signature URL (`<manifest_url>.sig`) preserving any query string.
+pub fn derive_signature_url(manifest_url: &str) -> String {
+    let trimmed = manifest_url.trim();
+    if let Some((base, query)) = trimmed.split_once('?') {
+        format!("{base}.sig?{query}")
+    } else {
+        format!("{trimmed}.sig")
+    }
+}
+
+async fn execute_check_for_updates(
+    config: &UpdaterConfig,
+    settings: &UpdateSettings,
+) -> Result<CheckOutcome, String> {
+    let manifest_url = settings
+        .custom_manifest_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&config.default_manifest_url)
+        .to_owned();
+    let sig_url = derive_signature_url(&manifest_url);
+
+    let effective_proxy = config
+        .proxy_url
+        .as_deref()
+        .or(settings.proxy_url.as_deref())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let client = build_http_client(
+        &config.current_version,
+        effective_proxy.as_deref(),
+        &manifest_url,
+        MANIFEST_REQUEST_TIMEOUT,
+    )?;
+
+    // Fetch both raw manifest bytes and detached signature text before parsing any JSON.
+    let manifest_bytes = fetch_bounded_bytes(&client, &manifest_url, MAX_MANIFEST_BYTES)
+        .await
+        .map_err(|err| format!("获取更新清单失败：{err}"))?;
+    let sig_bytes = fetch_bounded_bytes(&client, &sig_url, MAX_SIGNATURE_BYTES)
+        .await
+        .map_err(|err| format!("获取更新清单签名失败：{err}"))?;
+    let sig_text = std::str::from_utf8(&sig_bytes)
+        .map_err(|_| "更新清单签名文件编码无效，已中止更新。".to_owned())?;
+
+    // CRITICAL: verify Ed25519 signature on exact raw manifest bytes BEFORE trusting JSON.
+    verify_manifest_signature(&manifest_bytes, sig_text, &config.public_key)?;
+
+    let manifest_str = std::str::from_utf8(&manifest_bytes)
+        .map_err(|_| "更新清单不是有效的 UTF-8 文本。".to_owned())?;
+    let manifest = UpdateManifest::parse_json(manifest_str)
+        .map_err(|err| format!("更新清单校验失败：{err}"))?;
+
+    let checked_at_epoch_secs = now_unix_secs();
+    let Some(target_id) = config.target_id.as_deref() else {
+        return Ok(CheckOutcome::UpToDate {
+            checked_at_epoch_secs,
+        });
+    };
+
+    let eligibility = manifest
+        .evaluate_for_client(
+            &config.current_version,
+            config.effective_launcher_version(),
+            settings.channel,
+            target_id,
+        )
+        .map_err(|err| format!("版本号评估失败：{err}"))?;
+
+    match eligibility {
+        UpdateEligibility::UpToDate
+        | UpdateEligibility::ChannelFiltered
+        | UpdateEligibility::TargetUnavailable { .. } => Ok(CheckOutcome::UpToDate {
+            checked_at_epoch_secs,
+        }),
+        UpdateEligibility::Available {
+            target,
+            effective_kind,
+            requires_launcher_upgrade,
+        } => {
+            if settings
+                .skipped_version
+                .as_deref()
+                .is_some_and(|skipped| versions_match(skipped, &manifest.version))
+            {
+                return Ok(CheckOutcome::UpToDate {
+                    checked_at_epoch_secs,
+                });
+            }
+            Ok(CheckOutcome::Available {
+                candidate: Box::new(VerifiedUpdateCandidate {
+                    manifest,
+                    target,
+                    effective_kind,
+                    proxy_url: effective_proxy,
+                }),
+                requires_launcher_upgrade,
+                checked_at_epoch_secs,
+            })
+        }
+    }
+}
+
+async fn execute_download_and_stage(
+    config: &UpdaterConfig,
+    candidate: &VerifiedUpdateCandidate,
+    tx_events: &Sender<UpdateEvent>,
+    waker_slot: &Arc<Mutex<Option<Waker>>>,
+) -> Result<String, String> {
+    let version = candidate.manifest.version.clone();
+    let updates_dir = config.resolve_updates_dir();
+    let downloads_dir = updates_dir.join("downloads");
+    tokio::fs::create_dir_all(&downloads_dir)
+        .await
+        .map_err(|err| format!("创建更新缓存目录失败：{err}"))?;
+
+    let nonce = STAGING_NONCE.fetch_add(1, AtomicOrdering::Relaxed);
+    let safe_ver = sanitize_version_for_path(&version)?;
+    let part_path = downloads_dir.join(format!(
+        ".payload-{safe_ver}-{}-{nonce}.zip.part",
+        std::process::id()
+    ));
+
+    let client = build_http_client(
+        &config.current_version,
+        candidate.proxy_url.as_deref(),
+        &candidate.target.payload_url,
+        PAYLOAD_READ_TIMEOUT,
+    )?;
+
+    let response = client
+        .get(&candidate.target.payload_url)
+        .send()
+        .await
+        .map_err(|err| format!("下载更新包失败：{err}"))?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "下载更新包失败：服务器返回状态码 {}",
+            response.status().as_u16()
+        ));
+    }
+
+    let expected_size = candidate.target.payload_size;
+    let total_bytes = response.content_length().or(Some(expected_size));
+    let mut part_file = tokio::fs::File::create(&part_path)
+        .await
+        .map_err(|err| format!("创建临时下载文件失败：{err}"))?;
+
+    let mut hasher = Sha256::new();
+    let mut downloaded_bytes: u64 = 0;
+    let mut last_emitted_bytes: u64 = 0;
+    let mut last_emitted_at = Instant::now();
+    let mut emitted_once = false;
+
+    let mut stream = response.bytes_stream();
+    let download_res: Result<(), String> = async {
+        while let Some(chunk_res) = stream.next().await {
+            let chunk = chunk_res.map_err(|err| format!("读取更新包数据流失败：{err}"))?;
+            downloaded_bytes = downloaded_bytes
+                .checked_add(chunk.len() as u64)
+                .ok_or_else(|| "更新包大小溢出，已中止下载。".to_owned())?;
+            if downloaded_bytes > expected_size {
+                return Err(format!(
+                    "更新包大小超出清单声明（实际超过 {expected_size} 字节），已中止下载。"
+                ));
+            }
+            hasher.update(&chunk);
+            part_file
+                .write_all(&chunk)
+                .await
+                .map_err(|err| format!("写入临时更新包失败：{err}"))?;
+
+            let should_emit = !emitted_once
+                || downloaded_bytes.saturating_sub(last_emitted_bytes) >= PROGRESS_EMIT_BYTES_STEP
+                || last_emitted_at.elapsed() >= PROGRESS_EMIT_INTERVAL;
+            if should_emit {
+                emitted_once = true;
+                last_emitted_bytes = downloaded_bytes;
+                last_emitted_at = Instant::now();
+                emit_event(
+                    tx_events,
+                    waker_slot,
+                    UpdateEvent::DownloadProgress {
+                        version: version.clone(),
+                        downloaded_bytes,
+                        total_bytes,
+                    },
+                );
+            }
+        }
+        part_file
+            .flush()
+            .await
+            .map_err(|err| format!("刷新临时更新包失败：{err}"))?;
+        part_file
+            .sync_all()
+            .await
+            .map_err(|err| format!("同步临时更新包到磁盘失败：{err}"))?;
+        Ok(())
+    }
+    .await;
+
+    drop(part_file);
+    if let Err(err) = download_res {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(err);
+    }
+
+    if downloaded_bytes != last_emitted_bytes {
+        emit_event(
+            tx_events,
+            waker_slot,
+            UpdateEvent::DownloadProgress {
+                version: version.clone(),
+                downloaded_bytes,
+                total_bytes,
+            },
+        );
+    }
+
+    emit_event(
+        tx_events,
+        waker_slot,
+        UpdateEvent::Verifying {
+            version: version.clone(),
+        },
+    );
+
+    if downloaded_bytes != expected_size {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err(format!(
+            "更新包大小校验失败（期望 {expected_size} 字节，实际 {downloaded_bytes} 字节），已中止更新。"
+        ));
+    }
+
+    let actual_sha = hex::encode(hasher.finalize());
+    let expected_sha = candidate.target.payload_sha256.to_ascii_lowercase();
+    if actual_sha != expected_sha {
+        let _ = tokio::fs::remove_file(&part_path).await;
+        return Err("更新包 SHA-256 完整性校验失败，已中止更新。".to_owned());
+    }
+
+    // Perform zip-slip validation, atomic staging extraction, and atomic active-release.json
+    // update inside `spawn_blocking` so Tokio async workers are never stalled by sync disk I/O.
+    let stage_version = version.clone();
+    let stage_updates_dir = updates_dir.clone();
+    let stage_part_path = part_path.clone();
+    let stage_res = tokio::task::spawn_blocking(move || {
+        extract_and_activate_release(&stage_part_path, &stage_updates_dir, &stage_version)
+    })
+    .await
+    .map_err(|err| format!("后台解压任务异常终止：{err}"))?;
+
+    let _ = tokio::fs::remove_file(&part_path).await;
+    stage_res?;
+    Ok(version)
+}
+
+/// Validates every entry in `zip_path` for path traversal / symlinks, extracts atomically into
+/// `<updates_dir>/versions/<version>/`, and atomically writes `<updates_dir>/active-release.json`
+/// preserving `previous_version` and setting `pending_health_check = true`, `boot_attempts = 0`.
+pub fn extract_and_activate_release(
+    zip_path: &Path,
+    updates_dir: &Path,
+    version: &str,
+) -> Result<PathBuf, String> {
+    let safe_ver = sanitize_version_for_path(version)?;
+    let versions_dir = updates_dir.join("versions");
+    fs::create_dir_all(&versions_dir).map_err(|err| format!("创建版本目录失败：{err}"))?;
+
+    let file = File::open(zip_path).map_err(|err| format!("打开更新压缩包失败：{err}"))?;
+    let mut archive =
+        ZipArchive::new(file).map_err(|err| format!("更新压缩包格式无效或已损坏：{err}"))?;
+
+    // Pass 1: strictly inspect EVERY entry before creating any staging files.
+    let mut total_uncompressed: u64 = 0;
+    let mut regular_file_count: usize = 0;
+    for idx in 0..archive.len() {
+        let entry = archive
+            .by_index(idx)
+            .map_err(|err| format!("读取压缩包条目失败：{err}"))?;
+        validate_zip_entry_safe(&entry)?;
+        if !entry.is_dir() {
+            regular_file_count += 1;
+            total_uncompressed = total_uncompressed
+                .checked_add(entry.size())
+                .ok_or_else(|| "更新压缩包解压体积异常，已拒绝解压。".to_owned())?;
+            if total_uncompressed > MAX_UNCOMPRESSED_ARCHIVE_BYTES {
+                return Err("更新压缩包解压体积超出安全上限，已拒绝解压。".to_owned());
+            }
+        }
+    }
+    if regular_file_count == 0 {
+        return Err("更新压缩包为空，已拒绝更新。".to_owned());
+    }
+
+    // Pass 2: extract cleanly into a private sibling staging directory.
+    let nonce = STAGING_NONCE.fetch_add(1, AtomicOrdering::Relaxed);
+    let staging_dir = versions_dir.join(format!(
+        ".staging-{safe_ver}-{}-{nonce}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&staging_dir).map_err(|err| format!("创建暂存目录失败：{err}"))?;
+
+    let extract_result = (|| -> Result<(), String> {
+        for idx in 0..archive.len() {
+            let mut entry = archive
+                .by_index(idx)
+                .map_err(|err| format!("读取压缩包条目失败：{err}"))?;
+            let rel_path = validate_zip_entry_safe(&entry)?;
+            let dest_path = staging_dir.join(&rel_path);
+            if entry.is_dir() {
+                fs::create_dir_all(&dest_path)
+                    .map_err(|err| format!("创建解压子目录失败：{err}"))?;
+                continue;
+            }
+            if let Some(parent) = dest_path.parent() {
+                fs::create_dir_all(parent).map_err(|err| format!("创建解压父目录失败：{err}"))?;
+            }
+            let mut out_file =
+                File::create(&dest_path).map_err(|err| format!("写入解压文件失败：{err}"))?;
+            io::copy(&mut entry, &mut out_file)
+                .map_err(|err| format!("解压文件内容失败：{err}"))?;
+            out_file
+                .sync_all()
+                .map_err(|err| format!("同步解压文件失败：{err}"))?;
+
+            #[cfg(unix)]
+            apply_unix_extracted_permissions(&dest_path, entry.unix_mode())?;
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = extract_result {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return Err(err);
+    }
+
+    // Pass 3: atomically promote `.staging-<ver>-...` -> `versions/<ver>/`.
+    let target_dir = versions_dir.join(&safe_ver);
+    let backup_dir = if target_dir.exists() {
+        let old_dir = versions_dir.join(format!(".old-{safe_ver}-{}-{nonce}", std::process::id()));
+        fs::rename(&target_dir, &old_dir).map_err(|err| {
+            let _ = fs::remove_dir_all(&staging_dir);
+            format!("备份已有版本目录失败：{err}")
+        })?;
+        Some(old_dir)
+    } else {
+        None
+    };
+
+    if let Err(err) = fs::rename(&staging_dir, &target_dir) {
+        let _ = fs::remove_dir_all(&staging_dir);
+        if let Some(old_dir) = backup_dir {
+            let _ = fs::rename(&old_dir, &target_dir);
+        }
+        return Err(format!("提交新版本目录失败：{err}"));
+    }
+
+    if let Some(old_dir) = backup_dir {
+        let _ = fs::remove_dir_all(&old_dir);
+    }
+
+    // Pass 4: atomically update `<updates_dir>/active-release.json`.
+    write_active_release_atomic(updates_dir, version)?;
+
+    Ok(target_dir)
+}
+
+fn validate_zip_entry_safe<R: io::Read>(
+    entry: &zip::read::ZipFile<'_, R>,
+) -> Result<PathBuf, String> {
+    if entry.is_symlink() {
+        return Err("更新压缩包包含符号链接条目，已拒绝解压。".to_owned());
+    }
+    if let Some(mode) = entry.unix_mode()
+        && (mode & 0o170000) == 0o120000
+    {
+        return Err("更新压缩包包含符号链接条目，已拒绝解压。".to_owned());
+    }
+
+    let raw_name = entry.name();
+    if raw_name.is_empty()
+        || raw_name.starts_with('/')
+        || raw_name.starts_with('\\')
+        || raw_name.contains('\0')
+        || raw_name.contains(':')
+    {
+        return Err("更新压缩包包含非法绝对路径或保留字符，已拒绝解压。".to_owned());
+    }
+
+    for segment in raw_name.split(['/', '\\']) {
+        if segment == ".." {
+            return Err("更新压缩包包含上级目录越界路径，已拒绝解压。".to_owned());
+        }
+    }
+
+    let Some(enclosed) = entry.enclosed_name() else {
+        return Err("更新压缩包包含路径越界条目，已拒绝解压。".to_owned());
+    };
+    if enclosed.as_os_str().is_empty() {
+        return Err("更新压缩包包含空路径条目，已拒绝解压。".to_owned());
+    }
+    for comp in enclosed.components() {
+        match comp {
+            Component::Normal(_) => {}
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err("更新压缩包包含路径越界条目，已拒绝解压。".to_owned());
+            }
+        }
+    }
+    Ok(enclosed)
+}
+
+#[cfg(unix)]
+fn apply_unix_extracted_permissions(path: &Path, unix_mode: Option<u32>) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let is_shared_lib = path
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("so") || ext.eq_ignore_ascii_case("dylib"));
+    let is_exec = unix_mode.is_some_and(|mode| (mode & 0o111) != 0);
+    if is_shared_lib || is_exec {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+            .map_err(|err| format!("设置动态库可执行权限失败：{err}"))?;
+    }
+    Ok(())
+}
+
+/// Atomically updates `<updates_dir>/active-release.json` preserving `previous_version`, setting
+/// `active_version = Some(new_version)`, `pending_health_check = true`, and `boot_attempts = 0`.
+pub fn write_active_release_atomic(
+    updates_dir: &Path,
+    new_version: &str,
+) -> Result<ActiveReleaseState, String> {
+    let active_path = updates_dir.join("active-release.json");
+    let mut state = match fs::read_to_string(&active_path) {
+        Ok(raw) => serde_json::from_str::<ActiveReleaseState>(&raw).unwrap_or_default(),
+        Err(_) => ActiveReleaseState::default(),
+    };
+
+    if let Some(current_active) = state.active_version.as_deref()
+        && !versions_match(current_active, new_version)
+    {
+        state.previous_version = Some(current_active.to_owned());
+    }
+    state.schema_version = ACTIVE_RELEASE_SCHEMA_VERSION;
+    state.active_version = Some(new_version.to_owned());
+    state.pending_health_check = true;
+    state.boot_attempts = 0;
+    state
+        .failed_versions
+        .retain(|failed| !versions_match(failed, new_version));
+    state.updated_at_epoch_secs = now_unix_secs();
+
+    let mut json = serde_json::to_vec_pretty(&state)
+        .map_err(|err| format!("序列化更新状态文件失败：{err}"))?;
+    json.push(b'\n');
+    atomic_write_private(&active_path, &json)
+        .map_err(|err| format!("原子写入更新状态文件失败：{err}"))?;
+
+    Ok(state)
+}
+
+fn sanitize_version_for_path(version: &str) -> Result<String, String> {
+    let trimmed = version.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains("..")
+        || trimmed.contains('\0')
+        || trimmed.contains(':')
+    {
+        return Err("更新版本号包含非法路径字符。".to_owned());
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn build_http_client(
+    current_version: &str,
+    proxy_url: Option<&str>,
+    target_url: &str,
+    read_timeout: Duration,
+) -> Result<reqwest::Client, String> {
+    let mut builder = reqwest::Client::builder()
+        .user_agent(format!("Vard/{current_version}"))
+        .connect_timeout(HTTP_CONNECT_TIMEOUT)
+        .read_timeout(read_timeout);
+
+    if let Some(proxy_str) = proxy_url {
+        let proxy = reqwest::Proxy::all(proxy_str)
+            .map_err(|err| format!("无效的代理地址「{proxy_str}」：{err}"))?;
+        builder = builder.no_proxy().proxy(proxy);
+    } else if is_loopback_http_url(target_url) {
+        // Bypass host environment proxies for local loopback test endpoints when no explicit
+        // proxy override is configured.
+        builder = builder.no_proxy();
+    }
+
+    builder
+        .build()
+        .map_err(|err| format!("初始化网络客户端失败：{err}"))
+}
+
+fn is_loopback_http_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+        .unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    if host_port.starts_with("[::1]") {
+        return true;
+    }
+    let host = host_port.split(':').next().unwrap_or("");
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1"
+}
+
+async fn fetch_bounded_bytes(
+    client: &reqwest::Client,
+    url: &str,
+    max_bytes: usize,
+) -> Result<Vec<u8>, String> {
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|err| format!("网络请求失败：{err}"))?;
+    if !response.status().is_success() {
+        return Err(format!("服务器返回状态码 {}", response.status().as_u16()));
+    }
+    if let Some(len) = response.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(format!("响应内容超出大小上限（{max_bytes} 字节）"));
+    }
+    let mut out = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|err| format!("读取响应流失败：{err}"))?;
+        if out.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("响应内容超出大小上限（{max_bytes} 字节）"));
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+fn emit_event(
+    tx: &Sender<UpdateEvent>,
+    waker_slot: &Arc<Mutex<Option<Waker>>>,
+    event: UpdateEvent,
+) {
+    // Red Line #3 & #4: strictly non-blocking bounded try_send.
+    let _ = tx.try_send(event);
+    if let Some(waker) = waker_slot.lock().as_ref() {
+        waker();
+    }
+}
+
+fn versions_match(a: &str, b: &str) -> bool {
+    match compare_versions(a, b) {
+        Ok(Ordering::Equal) => true,
+        _ => a.trim() == b.trim(),
+    }
+}
+
+fn default_home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ring::rand::SystemRandom;
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+
+    #[test]
+    fn ed25519_verify_accepts_valid_signature_and_rejects_tampering() {
+        let rng = SystemRandom::new();
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).expect("generate keypair");
+        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).expect("parse keypair");
+        let pubkey: [u8; 32] = pair.public_key().as_ref().try_into().expect("32-byte pub");
+
+        let manifest = br#"{"schema_version":1,"version":"0.2.0"}"#;
+        let sig = pair.sign(manifest);
+        let sig_b64 = format!("{}\n", BASE64_STANDARD.encode(sig.as_ref()));
+
+        assert!(verify_manifest_signature(manifest, &sig_b64, &pubkey).is_ok());
+
+        // Tamper 1 byte -> must fail
+        let tampered = br#"{"schema_version":1,"version":"0.2.1"}"#;
+        assert!(verify_manifest_signature(tampered, &sig_b64, &pubkey).is_err());
+
+        // Bad base64 / wrong length -> must fail
+        assert!(verify_manifest_signature(manifest, "not-valid-base64!!!", &pubkey).is_err());
+        assert!(
+            verify_manifest_signature(manifest, &BASE64_STANDARD.encode([0u8; 32]), &pubkey)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn derive_signature_url_preserves_query_string() {
+        assert_eq!(
+            derive_signature_url("https://example.com/releases/latest.json"),
+            "https://example.com/releases/latest.json.sig"
+        );
+        assert_eq!(
+            derive_signature_url("https://example.com/latest.json?token=abc"),
+            "https://example.com/latest.json.sig?token=abc"
+        );
+    }
+
+    #[test]
+    fn decode_ed25519_public_key_supports_raw_base64_hex_and_spki_pem() {
+        let raw = [0x42u8; 32];
+        let b64 = BASE64_STANDARD.encode(raw);
+        let hex_str = hex::encode(raw);
+        let mut spki = Vec::with_capacity(44);
+        spki.extend_from_slice(&ED25519_SPKI_PREFIX);
+        spki.extend_from_slice(&raw);
+        let pem = format!(
+            "-----BEGIN PUBLIC KEY-----\n{}\n-----END PUBLIC KEY-----\n",
+            BASE64_STANDARD.encode(&spki)
+        );
+
+        assert_eq!(decode_ed25519_public_key(&b64).unwrap(), raw);
+        assert_eq!(decode_ed25519_public_key(&hex_str).unwrap(), raw);
+        assert_eq!(decode_ed25519_public_key(&pem).unwrap(), raw);
+    }
+}
