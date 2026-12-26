@@ -374,7 +374,8 @@ impl DesktopApp {
                 | AppEvent::PluginValidationFailed { .. }
                 | AppEvent::PluginReloadRequested
                 | AppEvent::PluginReloaded { .. }
-                | AppEvent::PluginReloadFailed { .. } => {}
+                | AppEvent::PluginReloadFailed { .. }
+                | AppEvent::TerminalAppearanceUpdated(_) => {}
             }
         }
     }
@@ -2835,6 +2836,8 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                 active_tab: app.app_state.shell_ui.settings_tab,
                 theme_mode: app.app_state.shell_ui.theme_mode,
                 system_dark,
+                terminal_appearance: &app.app_state.terminal_appearance,
+                terminal_font_family_edit: &app.app_state.shell_ui.terminal_font_family_edit,
                 vault_status: &app.app_state.vault_status,
                 vault_security: &app.app_state.shell_ui.vault_security,
                 plugin_settings: app.app_state.plugin_runtime.settings(),
@@ -2861,6 +2864,15 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                         tx.instant();
                     }
                 },
+                on_set_terminal_appearance:
+                    |app: &mut DesktopApp,
+                     settings: app_kernel::TerminalAppearanceSettings,
+                     tx: &mut Tx| {
+                        app.dispatch_input(
+                            TickInput::Command(AppCommand::SetTerminalAppearance(settings)),
+                            tx,
+                        );
+                    },
                 on_toggle_sync_right_drawer: |app: &mut DesktopApp, enabled: bool, tx: &mut Tx| {
                     app.dispatch_input(
                         TickInput::Command(AppCommand::SetSyncRightDrawerAcrossTabs { enabled }),

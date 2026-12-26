@@ -9,9 +9,9 @@ use app_kernel::{
     AppCommand, AppEvent, BindAction, CommandBatchSource, DEFAULT_BINDS, Environment,
     HostExplorerHost, HostId, KeyRouteOutcome, MetricsHost, OpenHostTarget, PaneId, PersistTarget,
     PluginKind, PluginSettings, PtySendResult, RedactedString, SftpHost, SftpTargetContext,
-    SnippetsHost, SplitAxis, SplitId, TabId, TerminalHost, TunnelHost, VaultHost, VaultLockState,
-    VaultStatusProjection, VaultUnlockMode, WorkspaceHost, WorkspaceLayout,
-    WorkspaceVisibilityDiff, resolve_bind, route_key_layered,
+    SnippetsHost, SplitAxis, SplitId, TabId, TerminalAppearanceSettings, TerminalHost, TunnelHost,
+    VaultHost, VaultLockState, VaultStatusProjection, VaultUnlockMode, WorkspaceHost,
+    WorkspaceLayout, WorkspaceVisibilityDiff, resolve_bind, route_key_layered,
 };
 use app_kit::EnvironmentTokens;
 use bytes::Bytes;
@@ -28,8 +28,8 @@ use plugin_runtime::{
 use rune_kit::shell::{PaneState, TabDragState};
 use ssh_core::{AuthChallenge, SshEvent, TransportKey, TransportSessionState};
 use vt_core::{
-    GridPos, KeyEncoder, MouseButton, PtyOutbound, TerminalKey, TerminalModifiers, VtControl,
-    encode_paste,
+    GridPos, KeyEncoder, MouseButton, PtyOutbound, TerminalKey, TerminalModifiers,
+    VtAppearanceConfig, VtControl, encode_paste,
 };
 
 use crate::auth_dialog::{AuthDialogAction, AuthDialogState};
@@ -415,6 +415,7 @@ pub struct AppState {
     pub port_forward: PortForwardState,
     pub snippets: SnippetsState,
     pub shell_ui: DesktopShellUi,
+    pub terminal_appearance: TerminalAppearanceSettings,
     pub manual_reconnect_count: u64,
     active_tab_id: TabId,
     focused_pane_id: Option<PaneId>,
@@ -429,6 +430,8 @@ pub struct AppState {
     highlight_caches: BTreeMap<PaneId, PaneHighlightCache>,
     plugin_derive_dirty: bool,
     last_host_plugin_settings: Option<PluginSettings>,
+    last_host_terminal_appearance: Option<TerminalAppearanceSettings>,
+    pending_terminal_appearance_sync: bool,
     auto_expect_hosts: HashMap<HostId, bool>,
     bastion_interaction_panes: HashSet<PaneId>,
     post_connect_bastion_panes: HashSet<PaneId>,
@@ -493,6 +496,7 @@ impl AppState {
             port_forward: PortForwardState::new(),
             snippets: SnippetsState::new(),
             shell_ui: DesktopShellUi::new(),
+            terminal_appearance: TerminalAppearanceSettings::default(),
             manual_reconnect_count: 0,
             active_tab_id: layout.active_tab_id,
             focused_pane_id: layout.focused_pane_id,
@@ -507,6 +511,8 @@ impl AppState {
             highlight_caches: BTreeMap::new(),
             plugin_derive_dirty: false,
             last_host_plugin_settings: None,
+            last_host_terminal_appearance: None,
+            pending_terminal_appearance_sync: false,
             auto_expect_hosts: HashMap::new(),
             bastion_interaction_panes: HashSet::new(),
             post_connect_bastion_panes: HashSet::new(),
@@ -834,14 +840,29 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
 
     changed |= state.metrics_bar.ingest(host);
     changed |= state.port_forward.ingest(host);
-    // Sync persisted Vault plugin settings whenever the unlocked host snapshot changes (initial
-    // bootstrap, Vault unlock, or backup restore) without clobbering FakeHost local mutations.
+    // Sync persisted Vault plugin & terminal appearance settings whenever the unlocked host
+    // snapshot changes (initial bootstrap, Vault unlock, or backup restore) without clobbering
+    // FakeHost local mutations or performing side effects during Ingest.
     if state.vault_status.lock_state.is_unlocked() {
         let host_plugin_settings = host.plugin_settings();
         if state.last_host_plugin_settings.as_ref() != Some(&host_plugin_settings) {
             state.last_host_plugin_settings = Some(host_plugin_settings.clone());
             state.plugin_runtime.apply_settings(host_plugin_settings);
             changed = true;
+        }
+        let host_appearance = host.terminal_appearance().normalized();
+        if state.last_host_terminal_appearance.as_ref() != Some(&host_appearance) {
+            state.last_host_terminal_appearance = Some(host_appearance.clone());
+            if state.terminal_appearance != host_appearance {
+                state.terminal_appearance = host_appearance.clone();
+                state.shell_ui.term_font_size = f32::from(host_appearance.font_size);
+                state
+                    .shell_ui
+                    .terminal_font_family_edit
+                    .replace_text(&host_appearance.font_family);
+                state.pending_terminal_appearance_sync = true;
+                changed = true;
+            }
         }
     }
     // Non-blocking drain of background `--plugin-hot` / manual reloaded JS sources (zero UI disk I/O).
@@ -960,6 +981,12 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
     // Apply any metrics target derived purely in Phase 2 (`Derive`) via side-effecting React sync.
     changed |= reconcile_metrics_collection(state, host);
     changed |= reconcile_auto_expect_output_streaming(state, host);
+    if state.pending_terminal_appearance_sync {
+        state.pending_terminal_appearance_sync = false;
+        let current = state.terminal_appearance.clone();
+        fan_out_terminal_appearance(state, host, &current);
+        changed = true;
+    }
 
     // First drain any commands produced during Phase 1 (`Ingest`), e.g. title/CWD/bell updates.
     changed |= drain_commands(state, host, frame);
@@ -1865,6 +1892,8 @@ fn reset_ui_on_vault_lock(state: &mut AppState) {
     state.vault_password_edit.replace_text("");
     state.vault_dirty_since = None;
     state.last_host_plugin_settings = None;
+    state.last_host_terminal_appearance = None;
+    state.pending_terminal_appearance_sync = false;
     state.shell_ui.close_all_popovers();
     state.shell_ui.vault_security.reset_all();
     state.shell_ui.vault_backup.reset_all();
@@ -2066,9 +2095,19 @@ fn route_command(
             let Some(out) = host.create_tab(title) else {
                 return false;
             };
+            let appearance = state.terminal_appearance.clone();
             state.terminals.insert(
                 out.pane_id,
-                TerminalSurfaceState::with_initial_state(out.pane_id, true, true),
+                TerminalSurfaceState::with_initial_state_and_appearance(
+                    out.pane_id,
+                    true,
+                    true,
+                    appearance.clone(),
+                ),
+            );
+            let _ = host.send_vt_control(
+                out.pane_id,
+                VtControl::ApplyAppearance(Box::new(vt_appearance_config_from(&appearance))),
             );
             apply_visibility_diff(state, host, &out.visibility);
             sync_layout_projection(state, host);
@@ -2192,9 +2231,19 @@ fn route_command(
                 return false;
             };
             let visible = host.workspace_summary().active_tab_id == out.tab_id;
+            let appearance = state.terminal_appearance.clone();
             state.terminals.insert(
                 out.new_pane_id,
-                TerminalSurfaceState::with_initial_state(out.new_pane_id, visible, visible),
+                TerminalSurfaceState::with_initial_state_and_appearance(
+                    out.new_pane_id,
+                    visible,
+                    visible,
+                    appearance.clone(),
+                ),
+            );
+            let _ = host.send_vt_control(
+                out.new_pane_id,
+                VtControl::ApplyAppearance(Box::new(vt_appearance_config_from(&appearance))),
             );
             sync_layout_projection(state, host);
             sync_focus_flags(state, host.focused_pane());
@@ -2431,9 +2480,21 @@ fn route_command(
             match host.open_host_pane(host_id, target) {
                 Ok(out) => {
                     let visible = host.workspace_summary().active_tab_id == out.tab_id;
+                    let appearance = state.terminal_appearance.clone();
                     state.terminals.insert(
                         out.pane_id,
-                        TerminalSurfaceState::with_initial_state(out.pane_id, visible, visible),
+                        TerminalSurfaceState::with_initial_state_and_appearance(
+                            out.pane_id,
+                            visible,
+                            visible,
+                            appearance.clone(),
+                        ),
+                    );
+                    let _ = host.send_vt_control(
+                        out.pane_id,
+                        VtControl::ApplyAppearance(Box::new(vt_appearance_config_from(
+                            &appearance,
+                        ))),
                     );
                     apply_visibility_diff(state, host, &out.visibility);
                     sync_layout_projection(state, host);
@@ -2913,7 +2974,76 @@ fn route_command(
             }
             triggered
         }
+        AppCommand::SetTerminalAppearance(settings) => {
+            apply_terminal_appearance_command(state, host, settings, now_secs)
+        }
+        AppCommand::ZoomTerminal(op) => {
+            let next = state.terminal_appearance.apply_zoom(op);
+            apply_terminal_appearance_command(state, host, next, now_secs)
+        }
     }
+}
+
+fn vt_appearance_config_from(settings: &TerminalAppearanceSettings) -> VtAppearanceConfig {
+    let palette = settings.color_scheme.palette();
+    VtAppearanceConfig {
+        default_fg: palette.fg,
+        default_bg: palette.bg,
+        cursor_color: Some(palette.cursor),
+        palette: Some(palette.to_256_palette()),
+        cursor_style: settings.cursor_style.to_vt_cursor_shape(),
+        cursor_blink: settings.cursor_blink,
+    }
+}
+
+fn fan_out_terminal_appearance(
+    state: &mut AppState,
+    host: &mut dyn TickHost,
+    settings: &TerminalAppearanceSettings,
+) {
+    let vt_cfg = vt_appearance_config_from(settings);
+    let pane_ids: Vec<PaneId> = state.terminals.keys().copied().collect();
+    for pane_id in pane_ids {
+        let _ = host.send_vt_control(pane_id, VtControl::ApplyAppearance(Box::new(vt_cfg)));
+        if let Some(surface) = state.terminals.get_mut(&pane_id) {
+            let _ = surface.react_apply_appearance(settings.clone(), host);
+        }
+    }
+}
+
+fn apply_terminal_appearance_command(
+    state: &mut AppState,
+    host: &mut dyn TickHost,
+    settings: TerminalAppearanceSettings,
+    now_secs: f64,
+) -> bool {
+    let next = settings.normalized();
+    if state.terminal_appearance == next
+        && state.last_host_terminal_appearance.as_ref() == Some(&next)
+    {
+        return false;
+    }
+    let handled_by_vault =
+        host.handle_vault_command(AppCommand::SetTerminalAppearance(next.clone()), now_secs);
+    let effective = if handled_by_vault {
+        host.terminal_appearance().normalized()
+    } else {
+        next
+    };
+    state.terminal_appearance = effective.clone();
+    state.last_host_terminal_appearance = Some(effective.clone());
+    state.shell_ui.term_font_size = f32::from(effective.font_size);
+    if state.shell_ui.terminal_font_family_edit.text != effective.font_family {
+        state
+            .shell_ui
+            .terminal_font_family_edit
+            .replace_text(&effective.font_family);
+    }
+    fan_out_terminal_appearance(state, host, &effective);
+    if !handled_by_vault {
+        TerminalHost::emit_event(host, AppEvent::TerminalAppearanceUpdated(effective));
+    }
+    true
 }
 
 fn apply_right_drawer_tab(

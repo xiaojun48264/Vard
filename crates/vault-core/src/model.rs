@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use app_kernel::{Environment, HostAuthMode, HostId, PluginSettings};
+use app_kernel::{Environment, HostAuthMode, HostId, PluginSettings, TerminalAppearanceSettings};
 pub use app_kernel::{GroupId, SnippetId, TunnelId};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -165,6 +165,9 @@ pub struct VaultSettings {
     /// Persisted per-plugin enablement flags and user-defined rules.
     #[serde(default)]
     pub plugins: PluginSettings,
+    /// Persisted terminal typography, cursor shape/blink, and color scheme preset.
+    #[serde(default)]
+    pub terminal_appearance: TerminalAppearanceSettings,
 }
 
 /// Full decrypted **Vault** payload persisted inside the AES-256-GCM ciphertext.

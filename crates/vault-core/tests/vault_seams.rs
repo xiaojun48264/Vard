@@ -1042,3 +1042,122 @@ fn vault_plugin_settings_deserialize_backward_compatibly_and_roundtrip_encrypted
         custom_settings
     );
 }
+
+#[test]
+fn terminal_appearance_settings_round_trip_and_legacy_vault_defaults() {
+    use app_kernel::{
+        DEFAULT_TERMINAL_FONT_SIZE, DEFAULT_TERMINAL_LINE_HEIGHT_PCT, MAX_TERMINAL_FONT_SIZE,
+        MAX_TERMINAL_LINE_HEIGHT_PCT, MIN_TERMINAL_FONT_SIZE, MIN_TERMINAL_LINE_HEIGHT_PCT,
+        TerminalAppearanceSettings, TerminalColorScheme, TerminalCursorStyle,
+    };
+    use vault_core::VaultData;
+
+    // 1. Legacy VaultData JSON without `settings.terminal_appearance` must deserialize with defaults.
+    let legacy_json = r#"{
+        "schema_version": 1,
+        "groups": [],
+        "hosts": [],
+        "snippets": [],
+        "tunnels": [],
+        "settings": {
+            "auto_lock_timeout_secs": 900,
+            "managed_ssh_config_export_enabled": false,
+            "sync_right_drawer_across_tabs": false
+        }
+    }"#;
+    let decoded: VaultData =
+        serde_json::from_str(legacy_json).expect("legacy VaultData JSON must deserialize");
+    assert_eq!(
+        decoded.settings.terminal_appearance,
+        TerminalAppearanceSettings::default()
+    );
+    assert_eq!(
+        decoded.settings.terminal_appearance.font_size,
+        DEFAULT_TERMINAL_FONT_SIZE
+    );
+    assert_eq!(
+        decoded.settings.terminal_appearance.line_height_pct,
+        DEFAULT_TERMINAL_LINE_HEIGHT_PCT
+    );
+    assert_eq!(
+        decoded.settings.terminal_appearance.cursor_style,
+        TerminalCursorStyle::Block
+    );
+    assert!(!decoded.settings.terminal_appearance.cursor_blink);
+    assert_eq!(
+        decoded.settings.terminal_appearance.color_scheme,
+        TerminalColorScheme::DefaultDark
+    );
+
+    // 2. Normalization clamps out-of-range font_size and line_height_pct and trims font_family.
+    let clamped_low = TerminalAppearanceSettings {
+        font_family: "  JetBrains Mono  ".to_owned(),
+        font_size: 4,
+        line_height_pct: 80,
+        cursor_style: TerminalCursorStyle::Bar,
+        cursor_blink: true,
+        color_scheme: TerminalColorScheme::Nord,
+    }
+    .normalized();
+    assert_eq!(clamped_low.font_family, "JetBrains Mono");
+    assert_eq!(clamped_low.font_size, MIN_TERMINAL_FONT_SIZE);
+    assert_eq!(clamped_low.line_height_pct, MIN_TERMINAL_LINE_HEIGHT_PCT);
+
+    let clamped_high = TerminalAppearanceSettings {
+        font_family: String::new(),
+        font_size: 99,
+        line_height_pct: 300,
+        cursor_style: TerminalCursorStyle::Underline,
+        cursor_blink: false,
+        color_scheme: TerminalColorScheme::TokyoNight,
+    }
+    .normalized();
+    assert_eq!(clamped_high.font_size, MAX_TERMINAL_FONT_SIZE);
+    assert_eq!(clamped_high.line_height_pct, MAX_TERMINAL_LINE_HEIGHT_PCT);
+
+    // 3. Zoom helpers clamp strictly within 10..=24 and reset to default 13.
+    let mut zoomed = TerminalAppearanceSettings::default();
+    for _ in 0..30 {
+        zoomed = zoomed.zoom_in();
+    }
+    assert_eq!(zoomed.font_size, MAX_TERMINAL_FONT_SIZE);
+    for _ in 0..30 {
+        zoomed = zoomed.zoom_out();
+    }
+    assert_eq!(zoomed.font_size, MIN_TERMINAL_FONT_SIZE);
+    assert_eq!(zoomed.zoom_reset().font_size, DEFAULT_TERMINAL_FONT_SIZE);
+
+    // 4. Persisted terminal appearance survives encrypted Vault save/reopen cleanly.
+    let dir = TempDir::new().expect("tempdir");
+    let vault_path = dir.path().join("appearance-vault.vard");
+    let store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+    let mut session =
+        VaultSession::init_default(&vault_path, Arc::clone(&store), 0.0).expect("init vault");
+
+    let custom = TerminalAppearanceSettings {
+        font_family: "Cascadia Mono".to_owned(),
+        font_size: 16,
+        line_height_pct: 150,
+        cursor_style: TerminalCursorStyle::Underline,
+        cursor_blink: true,
+        color_scheme: TerminalColorScheme::SolarizedDark,
+    };
+    session
+        .data_mut()
+        .expect("unlocked")
+        .settings
+        .terminal_appearance = custom.clone();
+    session.save().expect("save vault with terminal appearance");
+    drop(session);
+
+    let reopened =
+        VaultSession::open(&vault_path, store, 10.0).expect("reopen vault with appearance");
+    assert_eq!(
+        reopened
+            .data()
+            .expect("unlocked")
+            .settings
+            .terminal_appearance,
+        custom
+    );
+}

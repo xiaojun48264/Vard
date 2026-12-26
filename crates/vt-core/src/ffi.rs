@@ -28,6 +28,10 @@ pub const GHOSTTY_TERMINAL_OPT_TITLE_CHANGED: c_int = 6;
 pub const GHOSTTY_TERMINAL_OPT_DEVICE_ATTRIBUTES: c_int = 9;
 pub const GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND: c_int = 12;
 pub const GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND: c_int = 13;
+pub const GHOSTTY_TERMINAL_OPT_COLOR_CURSOR: c_int = 14;
+pub const GHOSTTY_TERMINAL_OPT_COLOR_PALETTE: c_int = 15;
+pub const GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_STYLE: c_int = 23;
+pub const GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_BLINK: c_int = 24;
 pub const GHOSTTY_TERMINAL_OPT_PWD_CHANGED: c_int = 26;
 
 // ---- Terminal data queries (terminal.h) ----
@@ -581,6 +585,7 @@ pub struct GhosttyTerminal {
     row_cells: GhosttyRowCellsRaw,
     last_bracketed_paste_mode: bool,
     last_mouse_mode: MouseModeState,
+    last_cursor: CursorSnapshot,
     alt_osc133_tracker: AltScreenOsc133Tracker,
     // Statically prevents `Send` and `Sync` (ADR-0001).
     _not_send_sync: PhantomData<*const ()>,
@@ -752,34 +757,85 @@ impl GhosttyTerminal {
             row_cells,
             last_bracketed_paste_mode: false,
             last_mouse_mode: MouseModeState::default(),
+            last_cursor: CursorSnapshot::default(),
             alt_osc133_tracker: AltScreenOsc133Tracker::default(),
             _not_send_sync: PhantomData,
         };
 
-        let fg: GhosttyColorRgb = config.default_fg.into();
-        let bg: GhosttyColorRgb = config.default_bg.into();
-        // SAFETY: `raw` is valid and `fg`/`bg` point to `GhosttyColorRgb`.
+        // SAFETY: `raw` is valid and `default_device_attributes` matches the C callback ABI.
         unsafe {
-            let _ = ghostty_terminal_set(
-                term.raw,
-                GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND,
-                (&raw const fg).cast(),
-            );
-            let _ = ghostty_terminal_set(
-                term.raw,
-                GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND,
-                (&raw const bg).cast(),
-            );
             let _ = ghostty_terminal_set(
                 term.raw,
                 GHOSTTY_TERMINAL_OPT_DEVICE_ATTRIBUTES,
                 default_device_attributes as *const c_void,
             );
         }
+        term.apply_appearance(&crate::VtAppearanceConfig {
+            default_fg: config.default_fg,
+            default_bg: config.default_bg,
+            cursor_color: config.cursor_color,
+            palette: config.palette,
+            cursor_style: config.cursor_style,
+            cursor_blink: config.cursor_blink,
+        });
         term.resize(cols, rows, config.cell_width_px, config.cell_height_px);
         term.last_bracketed_paste_mode = term.is_bracketed_paste_mode();
         term.last_mouse_mode = term.mouse_mode();
         Ok(term)
+    }
+
+    /// Applies foreground/background/cursor colors, 256-color palette, and default cursor style
+    /// and blink to the active Ghostty terminal instance.
+    pub fn apply_appearance(&mut self, cfg: &crate::VtAppearanceConfig) {
+        let fg: GhosttyColorRgb = cfg.default_fg.into();
+        let bg: GhosttyColorRgb = cfg.default_bg.into();
+        let cursor_rgb: Option<GhosttyColorRgb> = cfg.cursor_color.map(Into::into);
+        let palette_raw: Option<[GhosttyColorRgb; 256]> =
+            cfg.palette.map(|pal| pal.map(GhosttyColorRgb::from));
+        let cursor_style_raw: c_int = match cfg.cursor_style {
+            CursorShape::Bar => GHOSTTY_CURSOR_STYLE_BAR,
+            CursorShape::Block => GHOSTTY_CURSOR_STYLE_BLOCK,
+            CursorShape::Underline => GHOSTTY_CURSOR_STYLE_UNDERLINE,
+            CursorShape::HollowBlock => GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW,
+        };
+        let cursor_blink = cfg.cursor_blink;
+
+        // SAFETY: `self.raw` is valid on this exclusive VT Worker thread, and every option pointer
+        // matches the exact C ABI type documented in `terminal.h`.
+        unsafe {
+            let _ = ghostty_terminal_set(
+                self.raw,
+                GHOSTTY_TERMINAL_OPT_COLOR_FOREGROUND,
+                (&raw const fg).cast(),
+            );
+            let _ = ghostty_terminal_set(
+                self.raw,
+                GHOSTTY_TERMINAL_OPT_COLOR_BACKGROUND,
+                (&raw const bg).cast(),
+            );
+            let cursor_ptr = cursor_rgb
+                .as_ref()
+                .map_or(ptr::null(), |c| (c as *const GhosttyColorRgb).cast());
+            let _ = ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_COLOR_CURSOR, cursor_ptr);
+            let palette_ptr = palette_raw
+                .as_ref()
+                .map_or(ptr::null(), |p| (p as *const [GhosttyColorRgb; 256]).cast());
+            let _ = ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_COLOR_PALETTE, palette_ptr);
+            let _ = ghostty_terminal_set(
+                self.raw,
+                GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_STYLE,
+                (&raw const cursor_style_raw).cast(),
+            );
+            let _ = ghostty_terminal_set(
+                self.raw,
+                GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_BLINK,
+                (&raw const cursor_blink).cast(),
+            );
+            // Apply DECSCUSR 0 (`CSI 0 SP q`) so the active cursor immediately adopts the newly
+            // configured default shape and blinking state without affecting screen contents.
+            let decscusr_reset = b"\x1b[0 q";
+            ghostty_terminal_vt_write(self.raw, decscusr_reset.as_ptr(), decscusr_reset.len());
+        }
     }
 
     /// Registers synchronous VT callbacks. The caller guarantees `callbacks.userdata` stays alive
@@ -1201,29 +1257,59 @@ impl GhosttyTerminal {
         }
 
         let mut dirty_kind: c_int = GHOSTTY_RENDER_STATE_DIRTY_FALSE;
+        let mut cursor_raw = GhosttyRenderStateCursor::default();
         unsafe {
             let _ = ghostty_render_state_get(
                 self.render_state,
                 GHOSTTY_RENDER_STATE_DATA_DIRTY,
                 (&raw mut dirty_kind).cast(),
             );
+            let _ = ghostty_render_state_get(
+                self.render_state,
+                GHOSTTY_RENDER_STATE_DATA_CURSOR,
+                (&raw mut cursor_raw).cast(),
+            );
         }
+
+        let cursor = CursorSnapshot {
+            col: if cursor_raw.viewport_has_value {
+                cursor_raw.viewport_x
+            } else {
+                0
+            },
+            row: if cursor_raw.viewport_has_value {
+                cursor_raw.viewport_y
+            } else {
+                0
+            },
+            visible: cursor_raw.visible,
+            blinking: cursor_raw.blinking,
+            in_viewport: cursor_raw.viewport_has_value,
+            wide_tail: cursor_raw.viewport_has_value && cursor_raw.wide_tail,
+            shape: match cursor_raw.visual_style {
+                GHOSTTY_CURSOR_STYLE_BAR => CursorShape::Bar,
+                GHOSTTY_CURSOR_STYLE_UNDERLINE => CursorShape::Underline,
+                GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW => CursorShape::HollowBlock,
+                _ => CursorShape::Block,
+            },
+        };
 
         let bracketed_paste_mode = self.is_bracketed_paste_mode();
         let mouse_mode = self.mouse_mode();
         let mode_changed = bracketed_paste_mode != self.last_bracketed_paste_mode
-            || mouse_mode != self.last_mouse_mode;
+            || mouse_mode != self.last_mouse_mode
+            || cursor != self.last_cursor;
 
         if dirty_kind == GHOSTTY_RENDER_STATE_DIRTY_FALSE && !force_full && !mode_changed {
             return None;
         }
         self.last_bracketed_paste_mode = bracketed_paste_mode;
         self.last_mouse_mode = mouse_mode;
+        self.last_cursor = cursor;
 
         let mut cols: u16 = 0;
         let mut rows: u16 = 0;
         let mut colors = GhosttyRenderStateColors::default();
-        let mut cursor_raw = GhosttyRenderStateCursor::default();
         unsafe {
             let _ = ghostty_render_state_get(
                 self.render_state,
@@ -1239,11 +1325,6 @@ impl GhosttyTerminal {
                 self.render_state,
                 GHOSTTY_RENDER_STATE_DATA_COLORS,
                 (&raw mut colors).cast(),
-            );
-            let _ = ghostty_render_state_get(
-                self.render_state,
-                GHOSTTY_RENDER_STATE_DATA_CURSOR,
-                (&raw mut cursor_raw).cast(),
             );
             let _ = ghostty_render_state_get(
                 self.render_state,
@@ -1402,29 +1483,6 @@ impl GhosttyTerminal {
         unsafe {
             let _ = ghostty_render_state_clean(self.render_state);
         }
-
-        let cursor = CursorSnapshot {
-            col: if cursor_raw.viewport_has_value {
-                cursor_raw.viewport_x
-            } else {
-                0
-            },
-            row: if cursor_raw.viewport_has_value {
-                cursor_raw.viewport_y
-            } else {
-                0
-            },
-            visible: cursor_raw.visible,
-            blinking: cursor_raw.blinking,
-            in_viewport: cursor_raw.viewport_has_value,
-            wide_tail: cursor_raw.viewport_has_value && cursor_raw.wide_tail,
-            shape: match cursor_raw.visual_style {
-                GHOSTTY_CURSOR_STYLE_BAR => CursorShape::Bar,
-                GHOSTTY_CURSOR_STYLE_UNDERLINE => CursorShape::Underline,
-                GHOSTTY_CURSOR_STYLE_BLOCK_HOLLOW => CursorShape::HollowBlock,
-                _ => CursorShape::Block,
-            },
-        };
 
         let is_alt_screen = self.is_alt_screen();
         self.alt_osc133_tracker.sync_alt_screen(is_alt_screen);

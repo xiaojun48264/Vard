@@ -445,6 +445,11 @@ where
                                 visual_change = true;
                             }
                         }
+                        VtControl::ApplyAppearance(appearance) => {
+                            terminal.apply_appearance(&appearance);
+                            force_full_snapshot = true;
+                            visual_change = true;
+                        }
                     }
                 }
                 Err(TryRecvError::Empty) => break,

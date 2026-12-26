@@ -16,8 +16,8 @@ use std::thread::{self, JoinHandle};
 use app_kernel::{
     AppCommand, AppEvent, BackupImportMode, GroupId, HostAuthMode, HostDraft, HostGroupSummary,
     HostId, HostSummary, PersistTarget, PluginKind, PluginSettings, RedactedString, SnippetDraft,
-    SnippetId, SnippetSummary, TunnelDraft, TunnelId, TunnelKind, TunnelSpec, VaultLockState,
-    VaultStatusProjection, VaultUnlockMode,
+    SnippetId, SnippetSummary, TerminalAppearanceSettings, TunnelDraft, TunnelId, TunnelKind,
+    TunnelSpec, VaultLockState, VaultStatusProjection, VaultUnlockMode,
 };
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use parking_lot::Mutex;
@@ -623,6 +623,14 @@ impl VaultRuntime {
     pub fn plugin_settings(&self) -> PluginSettings {
         self.current_data()
             .map(|d| d.settings.plugins.clone())
+            .unwrap_or_default()
+    }
+
+    /// Returns the persisted terminal typography, cursor, and color preset settings from the
+    /// unlocked **Vault** (falling back to defaults while locked).
+    pub fn terminal_appearance(&self) -> TerminalAppearanceSettings {
+        self.current_data()
+            .map(|d| d.settings.terminal_appearance.clone().normalized())
             .unwrap_or_default()
     }
 
@@ -1705,6 +1713,23 @@ impl VaultRuntime {
                         data.settings.sync_right_drawer_across_tabs = enabled;
                         self.mark_vault_dirty();
                         self.last_error = None;
+                    }
+                    Err(reason) => {
+                        self.last_error = Some(reason);
+                    }
+                }
+                true
+            }
+            AppCommand::SetTerminalAppearance(settings) => {
+                let normalized = settings.normalized();
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        if data.settings.terminal_appearance != normalized {
+                            data.settings.terminal_appearance = normalized.clone();
+                            self.mark_vault_dirty();
+                        }
+                        self.last_error = None;
+                        out_events.push(AppEvent::TerminalAppearanceUpdated(normalized));
                     }
                     Err(reason) => {
                         self.last_error = Some(reason);
