@@ -378,7 +378,12 @@ impl DesktopApp {
                 | AppEvent::PluginReloadRequested
                 | AppEvent::PluginReloaded { .. }
                 | AppEvent::PluginReloadFailed { .. }
-                | AppEvent::TerminalAppearanceUpdated(_) => {}
+                | AppEvent::TerminalAppearanceUpdated(_)
+                | AppEvent::SshKeyManagerRefreshed { .. }
+                | AppEvent::SshKeyGenerated { .. }
+                | AppEvent::SshKeyDeployed { .. }
+                | AppEvent::KnownHostDeleted { .. }
+                | AppEvent::SshKeyManagerFailed { .. } => {}
             }
         }
     }
@@ -823,6 +828,18 @@ impl DesktopApp {
             PendingDeleteTarget::Snippet(snippet_id) => {
                 self.dispatch_input(
                     TickInput::Snippets(SnippetsAction::DeleteSnippet(snippet_id)),
+                    tx,
+                );
+            }
+            PendingDeleteTarget::KnownHostEntry {
+                line_number,
+                expected_fingerprint,
+            } => {
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::DeleteKnownHostEntry {
+                        line_number,
+                        expected_fingerprint,
+                    }),
                     tx,
                 );
             }
@@ -1438,9 +1455,12 @@ fn build_workspace_tab_bar(
             Color::TRANSPARENT
         })
         .hover_fill(tokens.hover_bg)
-        .on_press(|app: &mut DesktopApp, _tx: &mut Tx| {
+        .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
             app.app_state.shell_ui.close_all_popovers();
             app.app_state.shell_ui.settings_open = true;
+            if app.app_state.shell_ui.settings_tab == SettingsTab::VaultSecurity {
+                app.dispatch_input(TickInput::Command(AppCommand::RefreshSshKeyManager), tx);
+            }
         })
         .child(icon(&icons::SETTINGS, 14.0).color(tokens.fg_secondary));
 
@@ -2948,11 +2968,12 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                     tx,
                 );
             },
-            |app: &mut DesktopApp, _tx: &mut Tx| {
+            |app: &mut DesktopApp, tx: &mut Tx| {
                 app.app_state.shell_ui.vault_popover_open = false;
                 app.app_state.shell_ui.vault_security.clear_form();
                 app.app_state.shell_ui.settings_tab = SettingsTab::VaultSecurity;
                 app.app_state.shell_ui.settings_open = true;
+                app.dispatch_input(TickInput::Command(AppCommand::RefreshSshKeyManager), tx);
             },
             |app: &mut DesktopApp, tx: &mut Tx| {
                 app.app_state.shell_ui.vault_popover_open = false;
@@ -3065,6 +3086,7 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     // Overlay layer 6: Settings Modal & ~/.ssh/config Diagnostics Modal.
     if app.app_state.shell_ui.settings_open {
         let plugin_status = app.app_state.plugin_runtime.status_projection();
+        let hosts = app.host.host_summaries();
         ui_overlays::build_settings_modal(
             ui_overlays::SettingsModalProps {
                 active_tab: app.app_state.shell_ui.settings_tab,
@@ -3075,17 +3097,26 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                 command_alert_threshold_secs: app.host.command_alert_threshold_secs(),
                 vault_status: &app.app_state.vault_status,
                 vault_security: &app.app_state.shell_ui.vault_security,
+                ssh_key_manager: &app.app_state.shell_ui.ssh_key_manager,
+                hosts: &hosts,
                 plugin_settings: app.app_state.plugin_runtime.settings(),
                 plugin_status: &plugin_status,
                 plugin_ui: &app.app_state.shell_ui.plugin_settings_ui,
             },
             ui_overlays::SettingsModalCallbacks {
-                on_select_tab: |app: &mut DesktopApp, tab: SettingsTab, _tx: &mut Tx| {
+                on_select_tab: |app: &mut DesktopApp, tab: SettingsTab, tx: &mut Tx| {
                     if app.app_state.shell_ui.settings_tab != tab {
                         app.app_state.shell_ui.vault_security.clear_form();
+                        app.app_state.shell_ui.ssh_key_manager.clear_transient();
                         app.app_state.shell_ui.plugin_settings_ui.clear_transient();
                     }
                     app.app_state.shell_ui.settings_tab = tab;
+                    if tab == SettingsTab::VaultSecurity {
+                        app.dispatch_input(
+                            TickInput::Command(AppCommand::RefreshSshKeyManager),
+                            tx,
+                        );
+                    }
                 },
                 on_select_theme: |app: &mut DesktopApp,
                                   mode: ThemeMode,
@@ -3139,6 +3170,12 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                     },
                 on_open_backup_export: open_vault_backup_export_modal,
                 on_open_backup_import: open_vault_backup_import_picker,
+                on_refresh_ssh_key_manager: refresh_ssh_key_manager,
+                on_generate_ed25519_key: submit_generate_ed25519_key,
+                on_copy_ssh_public_key: copy_ssh_public_key,
+                on_deploy_ssh_public_key: deploy_ssh_public_key,
+                on_cycle_deploy_host: cycle_ssh_key_deploy_host,
+                on_request_delete_known_host: request_delete_known_host,
                 on_close: |app: &mut DesktopApp, _tx: &mut Tx| {
                     app.app_state.shell_ui.close_settings();
                 },
@@ -3595,6 +3632,138 @@ fn disable_settings_master_password(app: &mut DesktopApp, tx: &mut Tx) {
     }
     app.app_state.shell_ui.vault_security.clear_form();
     app.dispatch_input(TickInput::Command(AppCommand::SwitchVaultToKeyring), tx);
+}
+
+fn refresh_ssh_key_manager(app: &mut DesktopApp, tx: &mut Tx) {
+    app.app_state.shell_ui.ssh_key_manager.key_error = None;
+    app.app_state.shell_ui.ssh_key_manager.known_hosts_error = None;
+    app.dispatch_input(TickInput::Command(AppCommand::RefreshSshKeyManager), tx);
+}
+
+fn submit_generate_ed25519_key(app: &mut DesktopApp, tx: &mut Tx) {
+    if app.app_state.shell_ui.ssh_key_manager.keygen_in_flight {
+        return;
+    }
+    let filename = app
+        .app_state
+        .shell_ui
+        .ssh_key_manager
+        .key_filename_edit
+        .text
+        .trim()
+        .to_owned();
+    let filename = if filename.is_empty() {
+        "id_ed25519_vard".to_owned()
+    } else {
+        filename
+    };
+    let comment = {
+        let c = app
+            .app_state
+            .shell_ui
+            .ssh_key_manager
+            .key_comment_edit
+            .text
+            .trim()
+            .to_owned();
+        (!c.is_empty()).then_some(c)
+    };
+    let passphrase = {
+        let p = app
+            .app_state
+            .shell_ui
+            .ssh_key_manager
+            .key_passphrase_edit
+            .text
+            .clone();
+        (!p.is_empty()).then(|| app_kernel::RedactedString::new(p))
+    };
+    app.app_state
+        .shell_ui
+        .ssh_key_manager
+        .clear_sensitive_inputs();
+    app.app_state.shell_ui.ssh_key_manager.key_notice = None;
+    app.app_state.shell_ui.ssh_key_manager.key_error = None;
+    app.dispatch_input(
+        TickInput::Command(AppCommand::GenerateEd25519Key {
+            filename,
+            comment,
+            passphrase,
+        }),
+        tx,
+    );
+}
+
+fn copy_ssh_public_key(
+    app: &mut DesktopApp,
+    key_name: String,
+    public_key_openssh: String,
+    tx: &mut Tx,
+) {
+    tx.copy(public_key_openssh);
+    app.app_state.shell_ui.ssh_key_manager.key_error = None;
+    app.app_state.shell_ui.ssh_key_manager.key_notice =
+        Some(format!("已复制公钥「{key_name}」到剪贴板。"));
+}
+
+fn deploy_ssh_public_key(
+    app: &mut DesktopApp,
+    host_id: app_kernel::HostId,
+    public_key_openssh: String,
+    tx: &mut Tx,
+) {
+    if app.app_state.shell_ui.ssh_key_manager.deploy_in_flight {
+        return;
+    }
+    app.app_state.shell_ui.ssh_key_manager.key_notice = None;
+    app.app_state.shell_ui.ssh_key_manager.key_error = None;
+    app.dispatch_input(
+        TickInput::Command(AppCommand::DeployPublicKeyToHost {
+            host_id,
+            public_key_openssh,
+        }),
+        tx,
+    );
+}
+
+fn cycle_ssh_key_deploy_host(app: &mut DesktopApp, _tx: &mut Tx) {
+    let hosts = app.host.host_summaries();
+    if hosts.is_empty() {
+        app.app_state
+            .shell_ui
+            .ssh_key_manager
+            .selected_deploy_host_id = None;
+        return;
+    }
+    let next_idx = app
+        .app_state
+        .shell_ui
+        .ssh_key_manager
+        .selected_deploy_host_id
+        .and_then(|id| hosts.iter().position(|h| h.host_id == id))
+        .map(|idx| (idx + 1) % hosts.len())
+        .unwrap_or(0);
+    app.app_state
+        .shell_ui
+        .ssh_key_manager
+        .selected_deploy_host_id = Some(hosts[next_idx].host_id);
+}
+
+fn request_delete_known_host(
+    app: &mut DesktopApp,
+    line_number: usize,
+    host_pattern: String,
+    fingerprint: String,
+    is_hashed: bool,
+    tx: &mut Tx,
+) {
+    tx.instant();
+    app.app_state.shell_ui.delete_confirm = Some(ui_overlays::known_host_delete_confirm_state(
+        line_number,
+        host_pattern,
+        fingerprint,
+        is_hashed,
+    ));
 }
 
 fn open_vault_backup_export_modal(app: &mut DesktopApp, tx: &mut Tx) {

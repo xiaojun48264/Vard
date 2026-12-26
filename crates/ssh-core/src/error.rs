@@ -53,4 +53,7 @@ pub enum SshError {
 
     #[error("outbound proxy error: {0}")]
     Proxy(String),
+
+    #[error("SSH key management error: {0}")]
+    KeyManagement(String),
 }

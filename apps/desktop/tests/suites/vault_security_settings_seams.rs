@@ -2354,3 +2354,163 @@ fn vault_backup_modal_traps_paste_and_ime_even_when_settings_closed() {
         "vault_backup modal must never leak pasted or IME text to a background prod Pane"
     );
 }
+
+#[test]
+fn ssh_key_manager_generates_ed25519_and_known_hosts_deletes_atomically_with_confirm_modal() {
+    use vard_desktop::ui_overlays::{
+        CONFIRM_DELETE_MODAL_KEY, SETTINGS_KNOWN_HOSTS_CARD_KEY, SETTINGS_SSH_KEY_GENERATE_BTN_KEY,
+        SETTINGS_SSH_KEY_MANAGER_CARD_KEY, SETTINGS_SSH_KEY_NOTICE_KEY,
+        SETTINGS_VAULT_SUBTAB_KNOWN_HOSTS_KEY, SETTINGS_VAULT_SUBTAB_SSH_KEYS_KEY,
+        settings_known_host_delete_btn_key, settings_ssh_key_copy_btn_key,
+    };
+
+    let dir = TempDir::new().expect("tempdir");
+    let store = Arc::new(InMemorySecretStore::new());
+    let config = make_vault_config(&dir, store);
+    let ssh_dir = config.home_dir.join(".ssh");
+    std::fs::create_dir_all(&ssh_dir).expect("mkdir .ssh");
+
+    // Seed known_hosts with a comment, a hashed entry, and a plain host entry.
+    let kh_path = ssh_dir.join("known_hosts");
+    let hashed_line = "|1|O33ESRMWPVkMYIwJ1Uw+n877jTo=|nuuC5vEqXlEZ/8BXQR7m619W6Ak= ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILIG2T/B0l0gaqj3puu510tu9N1OkQ4znY3LYuEm5zCF";
+    let plain_line = "db-01.prod.internal ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAILIG2T/B0l0gaqj3puu510tu9N1OkQ4znY3LYuEm5zCF prod-db";
+    std::fs::write(
+        &kh_path,
+        format!("# Keep this header comment\n{hashed_line}\n{plain_line}\n"),
+    )
+    .expect("seed known_hosts");
+
+    let mut rt = Runtime::new(
+        DesktopApp::new_with_vault(config),
+        view,
+        (1280.0, 960.0),
+        Env::new(true, 1.0),
+    );
+    rt.on_key = Some(on_key);
+    let mut t = 0.0;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+
+    // Open Settings -> Vault & Security via Vault popover shortcut, then switch to SSH 密钥管理.
+    click_key(&mut rt, VAULT_TRIGGER_BUTTON_KEY, &mut t);
+    click_key(&mut rt, VAULT_POPOVER_SECURITY_SETTINGS_BTN_KEY, &mut t);
+    click_key(&mut rt, SETTINGS_VAULT_SUBTAB_SSH_KEYS_KEY, &mut t);
+
+    // Wait for background refresh of keys & known_hosts off the UI thread.
+    assert!(wait_until_runtime(&mut rt, &mut t, |app| {
+        app.app_state.shell_ui.ssh_key_manager.known_hosts.len() >= 2
+    }));
+
+    assert!(rt.presented(SETTINGS_SSH_KEY_MANAGER_CARD_KEY).is_some());
+    assert_eq!(
+        rt.state
+            .app_state
+            .shell_ui
+            .ssh_key_manager
+            .known_hosts
+            .len(),
+        2
+    );
+
+    // 1. Generate a new Ed25519 keypair off the UI thread with comment & passphrase.
+    rt.update(|app, _| {
+        app.app_state
+            .shell_ui
+            .ssh_key_manager
+            .key_filename_edit
+            .replace_text("id_ed25519_wave3");
+        app.app_state
+            .shell_ui
+            .ssh_key_manager
+            .key_comment_edit
+            .replace_text("ops@wave3");
+        app.app_state
+            .shell_ui
+            .ssh_key_manager
+            .key_passphrase_edit
+            .replace_text("pass-wave3");
+    });
+    t += 0.05;
+    rt.frame(t);
+    click_key(&mut rt, SETTINGS_SSH_KEY_GENERATE_BTN_KEY, &mut t);
+
+    // Sensitive passphrase input must be cleared immediately on submit.
+    assert!(
+        rt.state
+            .app_state
+            .shell_ui
+            .ssh_key_manager
+            .key_passphrase_edit
+            .text
+            .is_empty(),
+        "passphrase edit must be cleared immediately after submission"
+    );
+
+    assert!(wait_until_runtime(&mut rt, &mut t, |app| {
+        !app.app_state.shell_ui.ssh_key_manager.keys.is_empty()
+    }));
+
+    assert_eq!(rt.state.app_state.shell_ui.ssh_key_manager.keys.len(), 1);
+    assert_eq!(
+        rt.state.app_state.shell_ui.ssh_key_manager.keys[0].name,
+        "id_ed25519_wave3"
+    );
+    assert!(ssh_dir.join("id_ed25519_wave3").is_file());
+    assert!(ssh_dir.join("id_ed25519_wave3.pub").is_file());
+    assert!(rt.presented(SETTINGS_SSH_KEY_NOTICE_KEY).is_some());
+
+    // Clicking Copy Public Key succeeds and updates notice.
+    let copy_btn = settings_ssh_key_copy_btn_key("id_ed25519_wave3");
+    click_key(&mut rt, &copy_btn, &mut t);
+    assert!(
+        rt.state
+            .app_state
+            .shell_ui
+            .ssh_key_manager
+            .key_notice
+            .as_deref()
+            .is_some_and(|n| n.contains("已复制公钥"))
+    );
+
+    // 2. Switch to 已知主机 (known_hosts), filter to db-01.prod.internal (line 3), and click Delete.
+    click_key(&mut rt, SETTINGS_VAULT_SUBTAB_KNOWN_HOSTS_KEY, &mut t);
+    assert!(rt.presented(SETTINGS_KNOWN_HOSTS_CARD_KEY).is_some());
+    rt.update(|app, _| {
+        app.app_state
+            .shell_ui
+            .ssh_key_manager
+            .known_hosts_filter_edit
+            .replace_text("db-01.prod");
+    });
+    t += 0.05;
+    rt.frame(t);
+
+    let del_btn = settings_known_host_delete_btn_key(3);
+    click_key(&mut rt, &del_btn, &mut t);
+    assert!(
+        rt.presented(CONFIRM_DELETE_MODAL_KEY).is_some(),
+        "deleting a known_hosts entry must open the Universal Secondary Delete Confirmation modal"
+    );
+
+    // Confirm deletion -> atomic write removes line 3 while preserving comment & hashed entry.
+    click_key(&mut rt, "vard-confirm-delete-ok", &mut t);
+    assert!(rt.presented(CONFIRM_DELETE_MODAL_KEY).is_none());
+
+    assert!(wait_until_runtime(&mut rt, &mut t, |app| {
+        app.app_state.shell_ui.ssh_key_manager.known_hosts.len() <= 1
+    }));
+
+    assert_eq!(
+        rt.state
+            .app_state
+            .shell_ui
+            .ssh_key_manager
+            .known_hosts
+            .len(),
+        1
+    );
+    let final_kh = std::fs::read_to_string(&kh_path).expect("read final known_hosts");
+    assert!(final_kh.contains("# Keep this header comment"));
+    assert!(final_kh.contains(hashed_line));
+    assert!(!final_kh.contains("db-01.prod.internal"));
+}

@@ -4,6 +4,7 @@
 pub mod error;
 pub mod fido2;
 pub mod fido2_platform;
+pub mod keygen;
 pub mod known_hosts;
 pub mod metrics;
 pub mod pool;
@@ -19,6 +20,12 @@ pub use fido2::{
     SSH_SK_USER_PRESENCE_REQD, SSH_SK_USER_VERIFICATION_REQD, SoftwareSkEd25519Authenticator,
 };
 pub use fido2_platform::PlatformFido2Authenticator;
+pub use keygen::{
+    DeployKeyOutcome, LocalSshKeyInfo, default_ssh_dir, deploy_public_key_over_transport,
+    generate_ed25519_keypair, list_local_ssh_keys, validate_key_filename,
+    validate_openssh_public_key,
+};
+pub use known_hosts::{KnownHostEntry, delete_known_host_line, list_known_hosts};
 pub use metrics::{
     CpuTimes, DEFAULT_METRICS_POLL_INTERVAL, DEFAULT_METRICS_SAMPLE_TIMEOUT,
     MAX_METRICS_EXEC_BYTES, MAX_PROCESS_ROWS, METRICS_EXEC_COMMAND,

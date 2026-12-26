@@ -229,6 +229,30 @@ pub enum BackupImportMode {
     Replace,
 }
 
+/// Read-only projection of a local SSH key for `Settings → Vault 与安全`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshKeySummary {
+    pub name: String,
+    pub private_key_path: Option<String>,
+    pub public_key_path: String,
+    pub algorithm: String,
+    pub fingerprint: String,
+    pub comment: Option<String>,
+    pub public_key_openssh: String,
+}
+
+/// Read-only projection of a `~/.ssh/known_hosts` entry for `Settings → Vault 与安全`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KnownHostEntrySummary {
+    pub line_number: usize,
+    pub host_pattern: String,
+    pub is_hashed: bool,
+    pub marker: Option<String>,
+    pub algorithm: String,
+    pub fingerprint: String,
+    pub comment: Option<String>,
+}
+
 /// Background persistence targets debounced during Phase 4 (`Persist`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum PersistTarget {

@@ -334,6 +334,46 @@ pub trait TickHost:
         None
     }
 
+    fn ssh_keys(&self) -> Vec<app_kernel::SshKeySummary> {
+        Vec::new()
+    }
+
+    fn known_hosts(&self) -> Vec<app_kernel::KnownHostEntrySummary> {
+        Vec::new()
+    }
+
+    fn ssh_keygen_in_flight(&self) -> bool {
+        false
+    }
+
+    fn ssh_key_deploy_in_flight(&self) -> bool {
+        false
+    }
+
+    fn ssh_known_hosts_in_flight(&self) -> bool {
+        false
+    }
+
+    fn last_ssh_key_notice(&self) -> Option<String> {
+        None
+    }
+
+    fn last_ssh_key_error(&self) -> Option<String> {
+        None
+    }
+
+    fn last_known_hosts_notice(&self) -> Option<String> {
+        None
+    }
+
+    fn last_known_hosts_error(&self) -> Option<String> {
+        None
+    }
+
+    fn handle_deploy_public_key(&mut self, _host_id: HostId, _public_key_openssh: String) -> bool {
+        false
+    }
+
     /// Dispatches an SFTP I/O `AppCommand` non-blockingly off the UI thread during `React`.
     fn handle_sftp_command(&mut self, _cmd: AppCommand) -> bool {
         false
@@ -929,6 +969,58 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
             state.shell_ui.vault_security.backup_error = None;
             state.shell_ui.vault_security.backup_notice = Some(notice);
         }
+        changed = true;
+    }
+
+    // Sync non-blocking SSH Key Manager and known_hosts projections from the background worker.
+    let host_keys = host.ssh_keys();
+    if state.shell_ui.ssh_key_manager.keys != host_keys {
+        state.shell_ui.ssh_key_manager.keys = host_keys;
+        changed = true;
+    }
+    let host_known_hosts = host.known_hosts();
+    if state.shell_ui.ssh_key_manager.known_hosts != host_known_hosts {
+        state.shell_ui.ssh_key_manager.known_hosts = host_known_hosts;
+        changed = true;
+    }
+    let keygen_in_flight = host.ssh_keygen_in_flight();
+    if state.shell_ui.ssh_key_manager.keygen_in_flight != keygen_in_flight {
+        state.shell_ui.ssh_key_manager.keygen_in_flight = keygen_in_flight;
+        if !keygen_in_flight {
+            state.shell_ui.ssh_key_manager.clear_sensitive_inputs();
+        }
+        changed = true;
+    }
+    let deploy_in_flight = host.ssh_key_deploy_in_flight();
+    if state.shell_ui.ssh_key_manager.deploy_in_flight != deploy_in_flight {
+        state.shell_ui.ssh_key_manager.deploy_in_flight = deploy_in_flight;
+        changed = true;
+    }
+    let known_hosts_in_flight = host.ssh_known_hosts_in_flight();
+    if state.shell_ui.ssh_key_manager.known_hosts_in_flight != known_hosts_in_flight {
+        state.shell_ui.ssh_key_manager.known_hosts_in_flight = known_hosts_in_flight;
+        changed = true;
+    }
+    let host_key_notice = host.last_ssh_key_notice();
+    if host_key_notice.is_some() && state.shell_ui.ssh_key_manager.key_notice != host_key_notice {
+        state.shell_ui.ssh_key_manager.key_notice = host_key_notice;
+        changed = true;
+    }
+    let host_key_error = host.last_ssh_key_error();
+    if state.shell_ui.ssh_key_manager.key_error != host_key_error {
+        state.shell_ui.ssh_key_manager.key_error = host_key_error;
+        changed = true;
+    }
+    let host_kh_notice = host.last_known_hosts_notice();
+    if host_kh_notice.is_some()
+        && state.shell_ui.ssh_key_manager.known_hosts_notice != host_kh_notice
+    {
+        state.shell_ui.ssh_key_manager.known_hosts_notice = host_kh_notice;
+        changed = true;
+    }
+    let host_kh_error = host.last_known_hosts_error();
+    if state.shell_ui.ssh_key_manager.known_hosts_error != host_kh_error {
+        state.shell_ui.ssh_key_manager.known_hosts_error = host_kh_error;
         changed = true;
     }
 
@@ -2025,6 +2117,7 @@ fn reset_ui_on_vault_lock(state: &mut AppState) {
     state.shell_ui.close_all_popovers();
     state.shell_ui.vault_security.reset_all();
     state.shell_ui.vault_backup.reset_all();
+    state.shell_ui.ssh_key_manager.clear_transient();
     state.shell_ui.plugin_settings_ui.clear_transient();
 }
 
@@ -2749,7 +2842,10 @@ fn route_command(
         | AppCommand::SetManagedSshConfigExport { .. }
         | AppCommand::SetSyncRightDrawerAcrossTabs { .. }
         | AppCommand::ExportEncryptedBackup { .. }
-        | AppCommand::ImportEncryptedBackup { .. }) => {
+        | AppCommand::ImportEncryptedBackup { .. }
+        | AppCommand::RefreshSshKeyManager
+        | AppCommand::GenerateEd25519Key { .. }
+        | AppCommand::DeleteKnownHostEntry { .. }) => {
             let was_synced = state.vault_status.sync_right_drawer_across_tabs;
             let pending_switch_op = match &cmd {
                 AppCommand::SwitchVaultToArgon2 { .. } => {
@@ -2822,6 +2918,19 @@ fn route_command(
                 for tab in &state.workspace_layout.tabs {
                     state.shell_ui.per_tab_right_drawer.insert(tab.id, current);
                 }
+            }
+            handled
+        }
+        AppCommand::DeployPublicKeyToHost {
+            host_id,
+            public_key_openssh,
+        } => {
+            state.shell_ui.ssh_key_manager.key_notice = None;
+            state.shell_ui.ssh_key_manager.key_error = None;
+            let handled = host.handle_deploy_public_key(host_id, public_key_openssh);
+            state.shell_ui.ssh_key_manager.deploy_in_flight = host.ssh_key_deploy_in_flight();
+            if let Some(err) = host.last_ssh_key_error() {
+                state.shell_ui.ssh_key_manager.key_error = Some(err);
             }
             handled
         }
