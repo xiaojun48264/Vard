@@ -26,7 +26,8 @@ pub use sftp::{
     SftpConnectionStatus, SftpEditConflict, SftpEditId, SftpEditStatus, SftpEntry, SftpEntryKind,
     SftpEvent, SftpHost, SftpTargetContext, SftpTransferDirection, SftpTransferId,
     SftpTransferItem, SftpTransferStatus, join_remote_path, normalize_remote_path,
-    parent_remote_path, sanitize_filename_with_fallback, sanitize_local_filename,
+    parent_remote_path, resolve_symlink_target_path, sanitize_filename_with_fallback,
+    sanitize_local_filename,
 };
 
 pub mod totp;
@@ -37,9 +38,9 @@ pub use totp::{
 
 pub mod vault;
 pub use vault::{
-    BackupImportMode, HostAuthMode, HostDraft, HostExplorerHost, HostGroupSummary, HostSource,
-    HostSummary, PersistTarget, RedactedString, VaultHost, VaultLockState, VaultStatusProjection,
-    VaultUnlockMode,
+    BackupImportMode, DEFAULT_COMMAND_ALERT_THRESHOLD_SECS, HostAuthMode, HostDraft,
+    HostExplorerHost, HostGroupSummary, HostSource, HostSummary, PersistTarget, RedactedString,
+    VaultHost, VaultLockState, VaultStatusProjection, VaultUnlockMode,
 };
 
 pub mod metrics;
@@ -60,6 +61,14 @@ pub mod plugins;
 pub use plugins::{
     BuiltInRuleSummary, CustomDangerRule, CustomLogHighlightRule, DangerSeverity,
     HighlightColorPreset, PluginKind, PluginRuntimeStatusProjection, PluginSettings,
+};
+
+pub mod terminal_appearance;
+pub use terminal_appearance::{
+    DEFAULT_TERMINAL_FONT_SIZE, DEFAULT_TERMINAL_LINE_HEIGHT_PCT, MAX_TERMINAL_FONT_SIZE,
+    MAX_TERMINAL_LINE_HEIGHT_PCT, MIN_TERMINAL_FONT_SIZE, MIN_TERMINAL_LINE_HEIGHT_PCT,
+    TerminalAppearanceSettings, TerminalColorPalette, TerminalColorScheme, TerminalCursorStyle,
+    TerminalZoomOp, is_light_rgb,
 };
 
 // ---- Canonical Domain IDs (GLOSSARY.md) ----
@@ -151,6 +160,18 @@ pub enum OpenHostTarget {
     NewTab,
 }
 
+/// Purpose for asynchronously extracting selected terminal text from a VT Worker.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SelectionExtractPurpose {
+    /// Copy extracted text to the OS clipboard.
+    #[default]
+    Clipboard,
+    /// Open the Pane's find bar and search for the extracted text (without modifying clipboard).
+    SearchInFind,
+    /// Open the Snippets editor pre-filled with the extracted text (without modifying clipboard).
+    SaveAsSnippet,
+}
+
 /// Commands emitted by Tier-2 features and routed centrally by `apps/desktop` during `React`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AppCommand {
@@ -206,6 +227,29 @@ pub enum AppCommand {
         pane_id: PaneId,
         start: GridPos,
         end: GridPos,
+    },
+    /// Extracts selected text from a VT Worker for a specific destination without clobbering the
+    /// clipboard unless `purpose == SelectionExtractPurpose::Clipboard`.
+    ExtractSelection {
+        pane_id: PaneId,
+        start: GridPos,
+        end: GridPos,
+        purpose: SelectionExtractPurpose,
+    },
+    /// Clears a Pane's scrollback and active viewport buffer via `VtControl::ClearBuffer`.
+    ClearPaneBuffer {
+        pane_id: PaneId,
+    },
+    /// Reports that a command finished in `pane_id` (from OSC 133 `D`) for background Tab alerts.
+    NotifyPaneCommandFinished {
+        pane_id: PaneId,
+        exit_code: Option<i32>,
+        duration_ms: u64,
+        command_line: Option<String>,
+    },
+    /// Updates and persists the background-Tab long-running command alert threshold (seconds).
+    SetCommandAlertThreshold {
+        threshold_secs: u64,
     },
     CopyText {
         pane_id: PaneId,
@@ -308,10 +352,22 @@ pub enum AppCommand {
         old_path: String,
         new_path: String,
     },
+    SftpRequestDelete {
+        host_id: HostId,
+        path: String,
+        is_dir: bool,
+    },
     SftpDelete {
         host_id: HostId,
         path: String,
         is_dir: bool,
+        recursive: bool,
+    },
+    SftpChmod {
+        host_id: HostId,
+        path: String,
+        mode: u32,
+        recursive: bool,
     },
     SftpUploadFiles {
         host_id: HostId,
@@ -322,6 +378,11 @@ pub enum AppCommand {
         host_id: HostId,
         remote_path: String,
         local_path: PathBuf,
+    },
+    SftpDownloadDir {
+        host_id: HostId,
+        remote_path: String,
+        local_dir: PathBuf,
     },
     SftpResumeTransfer {
         transfer_id: SftpTransferId,
@@ -431,6 +492,10 @@ pub enum AppCommand {
     },
     /// Signals the background plugin loader thread to re-read local plugin scripts non-blockingly.
     TriggerPluginReload,
+    /// Applies and persists updated terminal typography, cursor, and color preset settings.
+    SetTerminalAppearance(TerminalAppearanceSettings),
+    /// Adjusts or resets live terminal font zoom (`Ctrl/Cmd + = / - / 0`) and persists it.
+    ZoomTerminal(TerminalZoomOp),
 }
 
 /// Observable events produced during a tick cycle for telemetry, UI feedback, and deterministic tests.
@@ -681,6 +746,15 @@ pub enum AppEvent {
     },
     PluginReloadFailed {
         reason: String,
+    },
+    TerminalAppearanceUpdated(TerminalAppearanceSettings),
+    PaneCommandFinished {
+        pane_id: PaneId,
+        tab_id: Option<TabId>,
+        exit_code: Option<i32>,
+        duration_ms: u64,
+        command_line: Option<String>,
+        alerted: bool,
     },
 }
 

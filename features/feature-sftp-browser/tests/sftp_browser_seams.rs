@@ -114,6 +114,8 @@ fn switching_focused_pane_switches_sftp_host_and_directory_context() {
             size: 1200,
             modified_epoch_secs: Some(1_700_000_000),
             permissions: Some(0o644),
+            symlink_target: None,
+            symlink_target_is_dir: None,
         }],
     });
     assert!(state.ingest(&mut host));
@@ -163,6 +165,8 @@ fn ingest_updates_directory_entries_and_transfer_progress_non_blockingly() {
                 size: 512,
                 modified_epoch_secs: Some(100),
                 permissions: Some(0o644),
+                symlink_target: None,
+                symlink_target_is_dir: None,
             },
             SftpEntry {
                 name: "bin".to_owned(),
@@ -171,6 +175,8 @@ fn ingest_updates_directory_entries_and_transfer_progress_non_blockingly() {
                 size: 4096,
                 modified_epoch_secs: Some(200),
                 permissions: Some(0o755),
+                symlink_target: None,
+                symlink_target_is_dir: None,
             },
             SftpEntry {
                 name: "alpha.conf".to_owned(),
@@ -179,6 +185,8 @@ fn ingest_updates_directory_entries_and_transfer_progress_non_blockingly() {
                 size: 1024,
                 modified_epoch_secs: Some(300),
                 permissions: Some(0o600),
+                symlink_target: None,
+                symlink_target_is_dir: None,
             },
         ],
     });
@@ -193,6 +201,10 @@ fn ingest_updates_directory_entries_and_transfer_progress_non_blockingly() {
             total_bytes: Some(131_072),
             resumed_from_offset: 32_768,
             status: SftpTransferStatus::Running,
+            is_recursive: false,
+            files_completed: 0,
+            total_files: None,
+            current_file: None,
         }));
 
     assert!(state.ingest(&mut host));
@@ -419,6 +431,8 @@ fn download_destination_sanitizes_malicious_traversal_names_within_download_dir(
         size: 16,
         modified_epoch_secs: None,
         permissions: Some(0o644),
+        symlink_target: None,
+        symlink_target_is_dir: None,
     };
     let dest = state.download_path_for_entry(&evil_entry);
     assert_eq!(dest.parent(), Some(dl_dir.as_path()));
@@ -442,6 +456,8 @@ fn inline_name_prompt_supports_create_dir_and_rename_with_keyboard_and_paste_cap
         size: 100,
         modified_epoch_secs: None,
         permissions: Some(0o644),
+        symlink_target: None,
+        symlink_target_is_dir: None,
     }]);
 
     // 1. +Dir inline prompt -> type + paste -> Enter emits SftpCreateDir.
@@ -493,4 +509,385 @@ fn inline_name_prompt_supports_create_dir_and_rename_with_keyboard_and_paste_cap
     assert!(state.react_key(&TerminalKey::Escape, no_mods, &mut host));
     assert!(!state.is_name_prompt_open());
     assert!(host.commands.is_empty());
+}
+
+#[test]
+fn selected_directory_download_and_delete_emit_recursive_download_and_confirmation_request() {
+    let mut state = SftpBrowserState::new();
+    let dl_dir = PathBuf::from("/local/downloads");
+    state.set_default_download_dir(dl_dir.clone());
+    let mut host = FakeSftpHost::default();
+    let ctx = target_ctx(1, 92, "prod", Some("/srv/app"));
+    state.derive_focused_pane(Some(&ctx), &mut host);
+    host.commands.clear();
+
+    state.set_entries_for_test(vec![
+        SftpEntry {
+            name: "releases".to_owned(),
+            path: "/srv/app/releases".to_owned(),
+            kind: SftpEntryKind::Directory,
+            size: 4096,
+            modified_epoch_secs: None,
+            permissions: Some(0o755),
+            symlink_target: None,
+            symlink_target_is_dir: None,
+        },
+        SftpEntry {
+            name: "config.toml".to_owned(),
+            path: "/srv/app/config.toml".to_owned(),
+            kind: SftpEntryKind::File,
+            size: 256,
+            modified_epoch_secs: None,
+            permissions: Some(0o644),
+            symlink_target: None,
+            symlink_target_is_dir: None,
+        },
+    ]);
+
+    // 1. Selecting a directory and downloading emits SftpDownloadDir into sanitized download_dir.
+    state.file_table.select("/srv/app/releases");
+    assert!(state.react_download_selected(&mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SftpDownloadDir {
+            host_id: HostId(92),
+            remote_path: "/srv/app/releases".to_owned(),
+            local_dir: dl_dir.join("releases"),
+        })
+    );
+
+    // 2. Malicious folder name is sanitized inside download_dir.
+    assert!(state.react_download_dir("/srv/app/..\\..\\CON", None, &mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SftpDownloadDir {
+            host_id: HostId(92),
+            remote_path: "/srv/app/..\\..\\CON".to_owned(),
+            local_dir: dl_dir.join("_CON"),
+        })
+    );
+
+    // 3. Deleting a selected directory routes through SftpRequestDelete (secondary confirmation).
+    assert!(state.react_delete_selected(&mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SftpRequestDelete {
+            host_id: HostId(92),
+            path: "/srv/app/releases".to_owned(),
+            is_dir: true,
+        })
+    );
+
+    // 4. Ingesting recursive transfer updates preserves aggregated file count and current_file.
+    host.incoming
+        .push(SftpEvent::TransferUpdated(SftpTransferItem {
+            id: SftpTransferId(15),
+            host_id: HostId(92),
+            direction: SftpTransferDirection::Download,
+            local_path: dl_dir.join("releases"),
+            remote_path: "/srv/app/releases".to_owned(),
+            bytes_transferred: 128_000,
+            total_bytes: Some(256_000),
+            resumed_from_offset: 0,
+            status: SftpTransferStatus::Running,
+            is_recursive: true,
+            files_completed: 3,
+            total_files: Some(8),
+            current_file: Some("v2/app.bin".to_owned()),
+        }));
+    assert!(state.ingest(&mut host));
+    let item = &state.transfers()[0];
+    assert!(item.is_recursive);
+    assert_eq!(item.files_completed, 3);
+    assert_eq!(item.total_files, Some(8));
+    assert_eq!(item.current_file.as_deref(), Some("v2/app.bin"));
+}
+
+#[test]
+fn chmod_modal_synchronizes_rwx_bits_octal_input_special_bits_and_recursive_flag() {
+    let mut state = SftpBrowserState::new();
+    let mut host = FakeSftpHost::default();
+    let ctx = target_ctx(1, 94, "prod", Some("/srv/app"));
+    state.derive_focused_pane(Some(&ctx), &mut host);
+    host.commands.clear();
+
+    state.set_entries_for_test(vec![
+        SftpEntry {
+            name: "deploy.sh".to_owned(),
+            path: "/srv/app/deploy.sh".to_owned(),
+            kind: SftpEntryKind::File,
+            size: 512,
+            modified_epoch_secs: None,
+            permissions: Some(0o104644),
+            symlink_target: None,
+            symlink_target_is_dir: None,
+        },
+        SftpEntry {
+            name: "releases".to_owned(),
+            path: "/srv/app/releases".to_owned(),
+            kind: SftpEntryKind::Directory,
+            size: 4096,
+            modified_epoch_secs: None,
+            permissions: Some(0o040755),
+            symlink_target: None,
+            symlink_target_is_dir: None,
+        },
+    ]);
+
+    // 1. Open chmod modal on file with setuid bit (0o4644) -> strips file-type bits, keeps special bits.
+    assert!(state.open_chmod_modal_for("/srv/app/deploy.sh"));
+    assert!(state.is_chmod_modal_open());
+    assert!(state.captures_input());
+    {
+        let m = state.chmod_modal().expect("chmod modal");
+        assert_eq!(m.mode, 0o4644);
+        assert_eq!(m.octal_input, "4644");
+        assert!(!m.is_dir);
+        assert!(!m.recursive);
+        assert!(m.validation_error.is_none());
+    }
+
+    // 2. Toggle Owner Execute (0o100) -> updates mode + octal input while preserving setuid bit 4!
+    assert!(state.toggle_chmod_bit(0o100));
+    {
+        let m = state.chmod_modal().expect("chmod modal");
+        assert_eq!(m.mode, 0o4744);
+        assert_eq!(m.octal_input, "4744");
+    }
+
+    // 3. Edit octal input to 3-digit "755" -> syncs bits cleanly.
+    assert!(state.set_chmod_octal_input("755"));
+    {
+        let m = state.chmod_modal().expect("chmod modal");
+        assert_eq!(m.mode, 0o0755);
+        assert!(m.validation_error.is_none());
+    }
+
+    // 4. Edit octal input to 4-digit "2750" -> syncs setgid + rwx bits.
+    assert!(state.set_chmod_octal_input("2750"));
+    {
+        let m = state.chmod_modal().expect("chmod modal");
+        assert_eq!(m.mode, 0o2750);
+        assert!(m.validation_error.is_none());
+    }
+
+    // 5. Invalid octal sets validation error and blocks confirm.
+    assert!(state.set_chmod_octal_input("0899"));
+    assert!(
+        state
+            .chmod_modal()
+            .expect("modal")
+            .validation_error
+            .is_some()
+    );
+    assert!(state.confirm_chmod_modal().is_none());
+    assert!(state.is_chmod_modal_open());
+
+    // 6. Recursive toggle is rejected on files.
+    assert!(!state.set_chmod_recursive(true));
+    assert!(!state.chmod_modal().expect("modal").recursive);
+
+    // 7. Valid octal confirms and emits AppCommand::SftpChmod { recursive: false }.
+    assert!(state.set_chmod_octal_input("0640"));
+    assert_eq!(
+        state.confirm_chmod_modal(),
+        Some(AppCommand::SftpChmod {
+            host_id: HostId(94),
+            path: "/srv/app/deploy.sh".to_owned(),
+            mode: 0o0640,
+            recursive: false,
+        })
+    );
+    assert!(!state.is_chmod_modal_open());
+
+    // 8. Directory chmod allows recursive toggle and emits AppCommand::SftpChmod { recursive: true }.
+    assert!(state.open_chmod_modal_for("/srv/app/releases"));
+    assert!(state.set_chmod_recursive(true));
+    assert!(state.toggle_chmod_bit(0o001)); // 0755 -> 0754
+    assert_eq!(
+        state.confirm_chmod_modal(),
+        Some(AppCommand::SftpChmod {
+            host_id: HostId(94),
+            path: "/srv/app/releases".to_owned(),
+            mode: 0o0754,
+            recursive: true,
+        })
+    );
+    assert!(!state.is_chmod_modal_open());
+}
+
+#[test]
+fn editable_breadcrumb_address_bar_navigates_on_enter_and_cancels_on_escape() {
+    use vt_core::{TerminalKey, TerminalModifiers};
+
+    let mut state = SftpBrowserState::new();
+    let mut host = FakeSftpHost::default();
+    let ctx = target_ctx(1, 95, "staging", Some("/var/log"));
+    state.derive_focused_pane(Some(&ctx), &mut host);
+    host.commands.clear();
+
+    assert!(!state.is_path_editing());
+    assert!(state.begin_path_edit());
+    assert!(state.is_path_editing());
+    assert!(state.captures_input());
+    assert_eq!(state.path_edit().text, "/var/log");
+
+    // Edit path to non-normalized input and press Enter -> navigates to normalized path.
+    state.set_path_edit_text("/var/log/../../etc/nginx/");
+    let no_mods = TerminalModifiers::default();
+    assert!(state.react_key(&TerminalKey::Enter, no_mods, &mut host));
+    assert!(!state.is_path_editing());
+    assert!(!state.captures_input());
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SftpNavigate {
+            host_id: HostId(95),
+            path: "/etc/nginx".to_owned(),
+        })
+    );
+
+    // Re-enter edit mode and press Escape -> restores breadcrumbs without issuing RPC.
+    assert!(state.begin_path_edit());
+    state.set_path_edit_text("/tmp/discard");
+    assert!(state.react_key(&TerminalKey::Escape, no_mods, &mut host));
+    assert!(!state.is_path_editing());
+    assert!(host.commands.is_empty());
+}
+
+#[test]
+fn inline_directory_filter_filters_live_case_insensitively_with_show_hidden_and_clears_on_dir_change()
+ {
+    let mut state = SftpBrowserState::new();
+    let mut host = FakeSftpHost::default();
+    let ctx = target_ctx(1, 96, "dev", Some("/etc/nginx"));
+    state.derive_focused_pane(Some(&ctx), &mut host);
+    host.commands.clear();
+
+    state.set_entries_for_test(vec![
+        SftpEntry {
+            name: "nginx.conf".to_owned(),
+            path: "/etc/nginx/nginx.conf".to_owned(),
+            kind: SftpEntryKind::File,
+            size: 1024,
+            modified_epoch_secs: None,
+            permissions: Some(0o644),
+            symlink_target: None,
+            symlink_target_is_dir: None,
+        },
+        SftpEntry {
+            name: "Sites-Enabled".to_owned(),
+            path: "/etc/nginx/Sites-Enabled".to_owned(),
+            kind: SftpEntryKind::Directory,
+            size: 4096,
+            modified_epoch_secs: None,
+            permissions: Some(0o755),
+            symlink_target: None,
+            symlink_target_is_dir: None,
+        },
+        SftpEntry {
+            name: ".env.nginx".to_owned(),
+            path: "/etc/nginx/.env.nginx".to_owned(),
+            kind: SftpEntryKind::File,
+            size: 64,
+            modified_epoch_secs: None,
+            permissions: Some(0o600),
+            symlink_target: None,
+            symlink_target_is_dir: None,
+        },
+    ]);
+
+    // 1. Live case-insensitive filter issues zero remote RPCs and composes with show_hidden=false.
+    assert!(state.set_filter_query("NGINX"));
+    assert!(
+        host.commands.is_empty(),
+        "filtering must issue zero remote RPCs"
+    );
+    let visible: Vec<&str> = state
+        .visible_entries()
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(visible, vec!["nginx.conf"]);
+
+    // 2. Enabling show_hidden includes matching dotfiles.
+    state.set_show_hidden(true);
+    let visible_with_hidden: Vec<&str> = state
+        .visible_entries()
+        .iter()
+        .map(|e| e.name.as_str())
+        .collect();
+    assert_eq!(visible_with_hidden, vec![".env.nginx", "nginx.conf"]);
+
+    // 3. Focusing filter captures input; blur_inline_inputs releases capture without clearing query.
+    state.set_filter_focused(true);
+    assert!(state.captures_input());
+    state.blur_inline_inputs();
+    assert!(!state.captures_input());
+    assert_eq!(state.filter_query(), "NGINX");
+
+    // 4. Navigating to another directory clears the filter cleanly.
+    state.react_navigate("/var/log", &mut host);
+    assert!(state.filter_query().is_empty());
+}
+
+#[test]
+fn symlink_target_jump_resolves_relative_and_absolute_dir_and_file_targets() {
+    let mut state = SftpBrowserState::new();
+    let mut host = FakeSftpHost::default();
+    let ctx = target_ctx(1, 97, "prod", Some("/srv/app"));
+    state.derive_focused_pane(Some(&ctx), &mut host);
+    host.commands.clear();
+
+    let dir_link = SftpEntry {
+        name: "current".to_owned(),
+        path: "/srv/app/current".to_owned(),
+        kind: SftpEntryKind::Symlink,
+        size: 0,
+        modified_epoch_secs: None,
+        permissions: Some(0o777),
+        symlink_target: Some("../releases/v2".to_owned()),
+        symlink_target_is_dir: Some(true),
+    };
+    let file_link = SftpEntry {
+        name: "active.conf".to_owned(),
+        path: "/srv/app/active.conf".to_owned(),
+        kind: SftpEntryKind::Symlink,
+        size: 0,
+        modified_epoch_secs: None,
+        permissions: Some(0o777),
+        symlink_target: Some("/etc/nginx/sites-available/prod.conf".to_owned()),
+        symlink_target_is_dir: Some(false),
+    };
+    let unknown_link = SftpEntry {
+        name: "dangling".to_owned(),
+        path: "/srv/app/dangling".to_owned(),
+        kind: SftpEntryKind::Symlink,
+        size: 0,
+        modified_epoch_secs: None,
+        permissions: Some(0o777),
+        symlink_target: Some("../shared/missing.txt".to_owned()),
+        symlink_target_is_dir: None,
+    };
+
+    assert_eq!(
+        SftpBrowserState::symlink_jump_destination(&dir_link).as_deref(),
+        Some("/srv/releases/v2")
+    );
+    assert_eq!(
+        SftpBrowserState::symlink_jump_destination(&file_link).as_deref(),
+        Some("/etc/nginx/sites-available")
+    );
+    assert_eq!(
+        SftpBrowserState::symlink_jump_destination(&unknown_link).as_deref(),
+        Some("/srv/shared")
+    );
+
+    assert!(state.react_jump_to_symlink_target(&dir_link, &mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SftpNavigate {
+            host_id: HostId(97),
+            path: "/srv/releases/v2".to_owned(),
+        })
+    );
 }

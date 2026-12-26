@@ -954,3 +954,440 @@ fn terminal_find_renders_counter_error_badge_and_distinct_active_inactive_highli
     assert!(find_by_key(&cleared_vp, "p1-vt-find-0-0").is_none());
     assert!(find_by_key(&cleared_vp, "p1-vt-find-active-0-1").is_none());
 }
+
+#[test]
+fn font_family_resolution_maps_empty_to_mono_and_keeps_monospace_fallback() {
+    use feature_terminal_surface::resolve_terminal_font_family;
+
+    assert_eq!(resolve_terminal_font_family(""), rune::Family::Mono);
+    assert_eq!(resolve_terminal_font_family("   "), rune::Family::Mono);
+    match resolve_terminal_font_family("JetBrains Mono") {
+        rune::Family::Named(spec) => {
+            assert!(
+                spec.contains("JetBrains Mono"),
+                "expected custom font name in spec, got `{spec}`"
+            );
+            assert!(
+                spec.to_ascii_lowercase().contains("monospace"),
+                "expected monospace fallback in spec, got `{spec}`"
+            );
+        }
+        other => panic!("expected Family::Named with monospace fallback, got {other:?}"),
+    }
+}
+
+#[test]
+fn appearance_change_recalculates_metrics_guards_prelayout_resize_and_emits_zoom_commands() {
+    use app_kernel::{
+        TerminalAppearanceSettings, TerminalColorScheme, TerminalCursorStyle, TerminalZoomOp,
+    };
+
+    let pane = PaneId(7);
+    let mut surface = TerminalSurfaceState::new(pane);
+    let mut host = FakeTerminalHost::default();
+    let (default_w, default_h) = surface.cell_size();
+    assert_eq!(default_h, 18.0);
+
+    // Before initial layout (`last_viewport_size == None`), applying larger font updates metrics
+    // without emitting a bogus pre-layout `1x1` ResizePane.
+    let large = TerminalAppearanceSettings {
+        font_family: String::new(),
+        font_size: 20,
+        line_height_pct: 150,
+        cursor_style: TerminalCursorStyle::Bar,
+        cursor_blink: true,
+        color_scheme: TerminalColorScheme::TokyoNight,
+    };
+    assert!(surface.react_apply_appearance(large.clone(), &mut host));
+    let (large_w, large_h) = surface.cell_size();
+    assert!(large_w > default_w, "larger font must increase cell width");
+    assert_eq!(large_h, 30.0);
+    assert!(
+        host.commands.is_empty(),
+        "must not emit pre-layout ResizePane before viewport bounds are known"
+    );
+
+    // Establish real viewport size (824x420) -> ResizePane emitted for large font.
+    assert!(surface.react_viewport_resize(824.0, 420.0, &mut host));
+    let (cols_large, rows_large) = match host.commands.pop() {
+        Some(AppCommand::ResizePane {
+            pane_id,
+            cols,
+            rows,
+            ..
+        }) => {
+            assert_eq!(pane_id, pane);
+            (cols, rows)
+        }
+        other => panic!("expected ResizePane on initial viewport layout, got {other:?}"),
+    };
+
+    // Returning to default 13px / 138% must immediately recalculate grid and emit larger (cols, rows).
+    assert!(surface.react_apply_appearance(TerminalAppearanceSettings::default(), &mut host));
+    let (cols_default, rows_default) = match host.commands.pop() {
+        Some(AppCommand::ResizePane {
+            pane_id,
+            cols,
+            rows,
+            ..
+        }) => {
+            assert_eq!(pane_id, pane);
+            (cols, rows)
+        }
+        other => panic!("expected ResizePane on font size change, got {other:?}"),
+    };
+    assert!(cols_default > cols_large);
+    assert!(rows_default > rows_large);
+
+    // Zoom shortcuts on focused terminal Pane emit AppCommand::ZoomTerminal.
+    assert!(surface.react_key(
+        &TerminalKey::Text("=".into()),
+        TerminalModifiers::CTRL,
+        &mut host
+    ));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::ZoomTerminal(TerminalZoomOp::In))
+    );
+    assert!(surface.react_key(
+        &TerminalKey::Text("-".into()),
+        TerminalModifiers::CTRL,
+        &mut host
+    ));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::ZoomTerminal(TerminalZoomOp::Out))
+    );
+    assert!(surface.react_key(
+        &TerminalKey::Text("0".into()),
+        TerminalModifiers::CTRL,
+        &mut host
+    ));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::ZoomTerminal(TerminalZoomOp::Reset))
+    );
+}
+
+#[test]
+fn dark_terminal_preset_in_light_chrome_preserves_legibility_cursor_shape_and_prod_isolation() {
+    use app_kernel::{
+        Environment, HostId, PaneSummary, RowHighlightSpan, TabId, TerminalAppearanceSettings,
+        TerminalColorScheme, TerminalCursorStyle,
+    };
+    use app_kit::EnvironmentTokens;
+    use feature_terminal_surface::{PaneHeaderActions, pane_env_badge_key, pane_frame_key};
+    use vt_core::{CursorShape, CursorSnapshot, Rgb};
+
+    let pane = PaneId(9);
+    let mut surface = TerminalSurfaceState::new(pane);
+    let mut host = FakeTerminalHost::default();
+
+    let nord = TerminalAppearanceSettings {
+        font_family: String::new(),
+        font_size: 14,
+        line_height_pct: 140,
+        cursor_style: TerminalCursorStyle::Bar,
+        cursor_blink: false,
+        color_scheme: TerminalColorScheme::Nord,
+    };
+    surface.react_apply_appearance(nord.clone(), &mut host);
+
+    let nord_pal = TerminalColorScheme::Nord.palette();
+    host.dirty_snapshot = Some(RenderSnapshot {
+        cols: 40,
+        rows: 2,
+        grid: ViewportGrid {
+            rows: vec![make_row("ERROR disk full")],
+            cursor: CursorSnapshot {
+                col: 5,
+                row: 0,
+                visible: true,
+                blinking: false,
+                in_viewport: true,
+                wide_tail: false,
+                shape: CursorShape::Bar,
+            },
+            default_fg: nord_pal.fg,
+            default_bg: nord_pal.bg,
+            cursor_color: Some(nord_pal.cursor),
+        },
+        ..RenderSnapshot::default()
+    });
+    assert!(surface.ingest(&mut host));
+    surface.set_row_highlights(vec![vec![RowHighlightSpan {
+        start_col: 0,
+        end_col: 5,
+        fg: Some(Rgb::new(248, 113, 113)),
+        bg: Some(Rgb::new(239, 68, 68)),
+        bold: true,
+        kind: "error".to_owned(),
+    }]]);
+
+    // Light chrome with Prod environment tokens.
+    let light_prod_tokens = EnvironmentTokens::for_environment(Environment::Prod, false);
+    let summary = PaneSummary {
+        pane_id: pane,
+        tab_id: TabId(1),
+        host_id: HostId(1),
+        host_label: "prod-db-01".to_owned(),
+        environment: Environment::Prod,
+        title: "prod-db-01".to_owned(),
+        cwd: Some("/var/lib/pg".to_owned()),
+        connected: true,
+    };
+
+    fn find_by_key<'a>(el: &'a rune::El, target: &str) -> Option<&'a rune::El> {
+        if el.key.as_deref() == Some(target) {
+            return Some(el);
+        }
+        for child in &el.children {
+            if let Some(found) = find_by_key(child, target) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    let vp = surface.build_viewport(&light_prod_tokens);
+    // Viewport background must reflect the dark Nord preset, NOT white light chrome.
+    assert_eq!(
+        vp.vis.fill,
+        rune::Color::srgb_u8(nord_pal.bg.r, nord_pal.bg.g, nord_pal.bg.b)
+    );
+    // Highlight overlay must use dark-surface alpha (0.36) rather than light-surface alpha (0.22).
+    let hl_el = find_by_key(&vp, "p9-vt-hl-0-0").expect("highlight overlay element");
+    let hl_alpha = hl_el.vis.fill.a;
+    assert!(
+        (hl_alpha - 0.36).abs() < 0.02,
+        "dark terminal preset inside light chrome must keep dark-surface highlight alpha (~0.36), got {hl_alpha}"
+    );
+    // Bar cursor must be mounted on the focused viewport canvas.
+    let cursor_el = find_by_key(&vp, "p9-terminal-cursor").expect("terminal cursor");
+    assert_eq!(
+        cursor_el.cold.get().and_then(|c| c.label.as_deref()),
+        Some("terminal-cursor-bar")
+    );
+
+    // Prod isolation border & badge remain intact regardless of terminal preset.
+    let frame = surface.build_pane_frame_with_chrome(
+        &summary,
+        &light_prod_tokens,
+        vp,
+        PaneHeaderActions::default(),
+        None,
+    );
+    let frame_el = find_by_key(&frame, &pane_frame_key(pane)).expect("pane frame");
+    assert_eq!(
+        frame_el.vis.border_width(),
+        light_prod_tokens.focused_pane_border_width
+    );
+    assert_eq!(
+        frame_el.vis.border(),
+        light_prod_tokens.focused_pane_border,
+        "Prod focused pane border must stay red regardless of terminal color scheme"
+    );
+    assert!(find_by_key(&frame, &pane_env_badge_key(pane)).is_some());
+}
+
+#[test]
+fn double_click_word_and_triple_click_wrapped_line_selection_with_cjk_and_drag() {
+    use app_kernel::SelectionExtractPurpose;
+
+    let pane = PaneId(11);
+    let mut surface = TerminalSurfaceState::new(pane);
+    let mut host = FakeTerminalHost::default();
+    let (cell_w, cell_h) = surface.cell_size();
+
+    // Row 0: "cat /var/log/nginx.log | grep" (unwrapped)
+    // Row 1 (wrapped = true):  "alpha-beta-01234"
+    // Row 2 (wrapped = false): "56789 end"  -> logical line spans rows 1..=2
+    // Row 3 (wrapped = false): "日志 测试" (wide CJK cells)
+    let row0 = make_row("cat /var/log/nginx.log | grep");
+    let mut row1 = make_row("alpha-beta-01234");
+    row1.wrapped = true;
+    let row2 = make_row("56789 end");
+    let row3 = make_row("日志 测试");
+
+    host.dirty_snapshot = Some(RenderSnapshot {
+        cols: 32,
+        rows: 4,
+        grid: ViewportGrid {
+            rows: vec![row0, row1, row2, row3],
+            ..ViewportGrid::default()
+        },
+        ..RenderSnapshot::default()
+    });
+    assert!(surface.ingest(&mut host));
+
+    let x_for_col = |col: usize| 14.0 + (col as f32 + 0.5) * cell_w;
+    let y_for_row = |row: usize| 10.0 + (row as f32 + 0.5) * cell_h;
+
+    // 1. Double-click inside `/var/log/nginx.log` (cols 4..=21) selects the full path token.
+    assert!(surface.react_pointer_down_clicks(
+        x_for_col(10),
+        y_for_row(0),
+        MouseButton::Left,
+        TerminalModifiers::NONE,
+        2,
+        &mut host,
+    ));
+    assert_eq!(
+        surface.selection_range(),
+        Some((GridPos { row: 0, col: 4 }, GridPos { row: 0, col: 21 }))
+    );
+
+    // Extending word drag over `grep` (cols 25..=28) snaps to word boundary at col 28.
+    assert!(surface.react_pointer_drag(
+        x_for_col(26),
+        y_for_row(0),
+        MouseButton::Left,
+        TerminalModifiers::NONE,
+        &mut host,
+    ));
+    assert_eq!(
+        surface.selection_range(),
+        Some((GridPos { row: 0, col: 4 }, GridPos { row: 0, col: 28 }))
+    );
+    assert!(surface.react_pointer_up(
+        x_for_col(26),
+        y_for_row(0),
+        MouseButton::Left,
+        TerminalModifiers::NONE,
+        false,
+        &mut host,
+    ));
+    assert!(surface.has_selection());
+
+    // ExtractSelection emits purpose-tagged command.
+    assert!(surface.react_extract_selection(SelectionExtractPurpose::SearchInFind, &mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::ExtractSelection {
+            pane_id: pane,
+            start: GridPos { row: 0, col: 4 },
+            end: GridPos { row: 0, col: 28 },
+            purpose: SelectionExtractPurpose::SearchInFind,
+        })
+    );
+
+    // 2. Double-click on wide CJK cell tail (col 1 of `日`, cols 0..=3 = `日志`) selects full CJK word including trailing WideTail!
+    assert!(surface.react_pointer_down_clicks(
+        x_for_col(1),
+        y_for_row(3),
+        MouseButton::Left,
+        TerminalModifiers::NONE,
+        2,
+        &mut host,
+    ));
+    assert_eq!(
+        surface.selection_range(),
+        Some((GridPos { row: 3, col: 0 }, GridPos { row: 3, col: 3 }))
+    );
+
+    // 3. Triple-click on wrapped continuation row 2 selects the entire soft-wrapped logical line (rows 1..=2).
+    assert!(surface.react_pointer_down_clicks(
+        x_for_col(3),
+        y_for_row(2),
+        MouseButton::Left,
+        TerminalModifiers::NONE,
+        3,
+        &mut host,
+    ));
+    assert_eq!(
+        surface.selection_range(),
+        Some((GridPos { row: 1, col: 0 }, GridPos { row: 2, col: 31 }))
+    );
+    assert!(surface.react_pointer_up(
+        x_for_col(3),
+        y_for_row(2),
+        MouseButton::Left,
+        TerminalModifiers::NONE,
+        false,
+        &mut host,
+    ));
+    assert_eq!(
+        surface.selection_range(),
+        Some((GridPos { row: 1, col: 0 }, GridPos { row: 2, col: 31 }))
+    );
+}
+
+#[test]
+fn mouse_tracking_suppresses_word_line_selection_unless_shift_held_and_right_click_keeps_selection()
+{
+    let pane = PaneId(12);
+    let mut surface = TerminalSurfaceState::new(pane);
+    let mut host = FakeTerminalHost::default();
+    let (cell_w, cell_h) = surface.cell_size();
+
+    host.dirty_snapshot = Some(RenderSnapshot {
+        cols: 30,
+        rows: 2,
+        grid: ViewportGrid {
+            rows: vec![make_row("hello world"), make_row("second line")],
+            ..ViewportGrid::default()
+        },
+        mouse_mode: MouseModeState {
+            tracking: MouseTrackingMode::Normal,
+            format: MouseEncodingFormat::Sgr,
+            alternate_scroll: false,
+        },
+        ..RenderSnapshot::default()
+    });
+    assert!(surface.ingest(&mut host));
+
+    let x_pt = 14.0 + 2.5 * cell_w;
+    let y_pt = 10.0 + 0.5 * cell_h;
+
+    // 1. Without Shift, remote mouse tracking intercepts double-click & forwards to PTY (no local selection).
+    assert!(surface.should_forward_mouse_event(TerminalModifiers::NONE));
+    assert!(surface.react_pointer_down_clicks(
+        x_pt,
+        y_pt,
+        MouseButton::Left,
+        TerminalModifiers::NONE,
+        2,
+        &mut host,
+    ));
+    assert!(!surface.has_selection());
+    assert!(
+        matches!(host.commands.pop(), Some(AppCommand::SendPtyBytes { .. })),
+        "remote MouseTrackingMode must receive mouse press bytes"
+    );
+    let _ = surface.react_pointer_up(
+        x_pt,
+        y_pt,
+        MouseButton::Left,
+        TerminalModifiers::NONE,
+        false,
+        &mut host,
+    );
+    host.commands.clear();
+
+    // 2. Holding Shift overrides mouse tracking and performs local word selection with zero PTY bytes.
+    let shift = TerminalModifiers {
+        shift: true,
+        ..TerminalModifiers::NONE
+    };
+    assert!(!surface.should_forward_mouse_event(shift));
+    assert!(surface.react_pointer_down_clicks(x_pt, y_pt, MouseButton::Left, shift, 2, &mut host));
+    assert!(host.commands.is_empty());
+    assert_eq!(
+        surface.selection_range(),
+        Some((GridPos { row: 0, col: 0 }, GridPos { row: 0, col: 4 }))
+    );
+
+    // 3. Right-click with Shift (or when mouse tracking is off) preserves existing selection.
+    assert!(!surface.react_pointer_down_clicks(
+        x_pt,
+        y_pt,
+        MouseButton::Right,
+        shift,
+        1,
+        &mut host,
+    ));
+    assert_eq!(
+        surface.selection_range(),
+        Some((GridPos { row: 0, col: 0 }, GridPos { row: 0, col: 4 }))
+    );
+}

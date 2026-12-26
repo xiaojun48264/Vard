@@ -58,3 +58,63 @@ fn sanitize_local_filename_blocks_path_traversal_drive_prefixes_and_shell_metach
         );
     }
 }
+
+#[test]
+fn recursive_transfer_item_computes_progress_from_bytes_or_file_counts() {
+    use app_kernel::{
+        HostId, SftpTransferDirection, SftpTransferId, SftpTransferItem, SftpTransferStatus,
+    };
+
+    let mut item = SftpTransferItem {
+        id: SftpTransferId(1),
+        host_id: HostId(1),
+        direction: SftpTransferDirection::Upload,
+        local_path: PathBuf::from("/local/dir"),
+        remote_path: "/remote/dir".to_owned(),
+        bytes_transferred: 500,
+        total_bytes: Some(1000),
+        resumed_from_offset: 0,
+        status: SftpTransferStatus::Running,
+        is_recursive: true,
+        files_completed: 2,
+        total_files: Some(4),
+        current_file: Some("sub/a.txt".to_owned()),
+    };
+    assert!((item.progress_fraction() - 0.5).abs() < 0.001);
+
+    // Zero-byte multi-file recursive transfer falls back to file-count ratio while running.
+    item.bytes_transferred = 0;
+    item.total_bytes = Some(0);
+    item.files_completed = 1;
+    item.total_files = Some(4);
+    assert!((item.progress_fraction() - 0.25).abs() < 0.001);
+
+    item.status = SftpTransferStatus::Completed;
+    assert!((item.progress_fraction() - 1.0).abs() < 0.001);
+}
+
+#[test]
+fn resolve_symlink_target_path_resolves_relative_and_absolute_targets() {
+    use app_kernel::resolve_symlink_target_path;
+
+    assert_eq!(
+        resolve_symlink_target_path("/srv/app/current", "../releases/v2"),
+        "/srv/releases/v2"
+    );
+    assert_eq!(
+        resolve_symlink_target_path("/srv/app/current", "releases/v2"),
+        "/srv/app/releases/v2"
+    );
+    assert_eq!(
+        resolve_symlink_target_path("/srv/app/current", "/opt/shared/v2/"),
+        "/opt/shared/v2"
+    );
+    assert_eq!(resolve_symlink_target_path("/bin", "usr/bin"), "/usr/bin");
+    assert_eq!(
+        resolve_symlink_target_path(
+            "/etc/nginx/sites-enabled/default",
+            "../sites-available/app.conf"
+        ),
+        "/etc/nginx/sites-available/app.conf"
+    );
+}

@@ -409,6 +409,8 @@ fn switching_focused_pane_updates_sftp_host_and_cwd_and_ingest_streams_transfer_
             size: 2048,
             modified_epoch_secs: Some(1_700_000_123),
             permissions: Some(0o640),
+            symlink_target: None,
+            symlink_target_is_dir: None,
         }],
     });
     host.sftp_events
@@ -422,6 +424,10 @@ fn switching_focused_pane_updates_sftp_host_and_cwd_and_ingest_streams_transfer_
             total_bytes: Some(2048),
             resumed_from_offset: 512,
             status: SftpTransferStatus::Running,
+            is_recursive: false,
+            files_completed: 0,
+            total_files: None,
+            current_file: None,
         }));
     host.events.clear();
 
@@ -515,6 +521,7 @@ fn sftp_diff_modal_traps_paste_ime_and_pointer_events_without_leaking_to_termina
         y_pt: 10.0,
         button: MouseButton::Left,
         mods: no_mods,
+        clicks: 1,
     });
     state.push_input(TickInput::PaneWheel {
         pane_id: PaneId(2),
@@ -604,5 +611,283 @@ fn sftp_inline_name_prompt_traps_keys_paste_and_ime_without_leaking_to_terminal(
             parent_path: "/home/dev".to_owned(),
             name: "logs-2026-prod".to_owned(),
         }]
+    );
+}
+
+#[test]
+fn sftp_request_delete_directory_opens_recursive_confirm_modal_blocks_enter_and_routes_download_dir()
+ {
+    let mut host = MultiPaneSftpFakeHost::two_pane_split();
+    let mut state = AppState::from_layout(&host.layout);
+    let frame = FrameCtx {
+        now_secs: 0.0,
+        dark: true,
+    };
+
+    run_tick(&mut state, &mut host, &frame);
+    host.handled_sftp_commands.clear();
+    host.pty_outbound.clear();
+
+    // 1. SftpRequestDelete on a directory opens delete_confirm with recursive warning copy and
+    // does NOT execute SftpDelete until explicitly confirmed.
+    state.push_input(TickInput::Command(AppCommand::SftpRequestDelete {
+        host_id: HostId(101),
+        path: "/home/dev/releases".to_owned(),
+        is_dir: true,
+    }));
+    run_tick(&mut state, &mut host, &frame);
+
+    assert!(
+        host.handled_sftp_commands.is_empty(),
+        "SftpRequestDelete must NEVER execute deletion without explicit confirmation"
+    );
+    let confirm = state
+        .shell_ui
+        .delete_confirm
+        .as_ref()
+        .expect("secondary delete confirmation modal must open");
+    assert!(
+        confirm.title.contains("递归删除"),
+        "directory delete title must state recursive deletion: {}",
+        confirm.title
+    );
+    assert!(
+        confirm.desc.contains("所有子目录和文件"),
+        "directory delete description must state nested deletion: {}",
+        confirm.desc
+    );
+    assert_eq!(confirm.target_text, "/home/dev/releases");
+    assert!(state.has_blocking_modal());
+
+    // 2. Pressing Enter MUST NOT confirm or close the delete confirmation modal!
+    let no_mods = TerminalModifiers::default();
+    state.push_input(TickInput::Key {
+        key: TerminalKey::Enter,
+        mods: no_mods,
+    });
+    run_tick(&mut state, &mut host, &frame);
+    assert!(
+        state.shell_ui.delete_confirm.is_some(),
+        "Enter must NEVER confirm or dismiss recursive directory delete modal"
+    );
+    assert!(host.handled_sftp_commands.is_empty());
+    assert!(host.pty_outbound.is_empty());
+
+    // 3. Pressing Escape cancels safely.
+    state.push_input(TickInput::Key {
+        key: TerminalKey::Escape,
+        mods: no_mods,
+    });
+    run_tick(&mut state, &mut host, &frame);
+    assert!(state.shell_ui.delete_confirm.is_none());
+    assert!(host.handled_sftp_commands.is_empty());
+
+    // 4. SftpDownloadDir routes cleanly through tick to SftpHost.
+    state.push_input(TickInput::Command(AppCommand::SftpDownloadDir {
+        host_id: HostId(101),
+        remote_path: "/home/dev/releases".to_owned(),
+        local_dir: PathBuf::from("/local/downloads/releases"),
+    }));
+    run_tick(&mut state, &mut host, &frame);
+    assert_eq!(
+        host.handled_sftp_commands,
+        vec![AppCommand::SftpDownloadDir {
+            host_id: HostId(101),
+            remote_path: "/home/dev/releases".to_owned(),
+            local_dir: PathBuf::from("/local/downloads/releases"),
+        }]
+    );
+}
+
+#[test]
+fn sftp_chmod_modal_blocks_prod_pane_input_and_routes_sftp_chmod_command() {
+    let mut host = MultiPaneSftpFakeHost::two_pane_split();
+    let mut state = AppState::from_layout(&host.layout);
+    let frame = FrameCtx {
+        now_secs: 0.0,
+        dark: true,
+    };
+
+    // Focus Pane 2 (prod-api, HostId(202)).
+    state.push_input(TickInput::Command(AppCommand::FocusPane(PaneId(2))));
+    run_tick(&mut state, &mut host, &frame);
+    host.handled_sftp_commands.clear();
+    host.pty_outbound.clear();
+    host.vt_controls.clear();
+
+    state.sftp.set_entries_for_test(vec![SftpEntry {
+        name: "service.toml".to_owned(),
+        path: "/srv/prod-api/service.toml".to_owned(),
+        kind: SftpEntryKind::File,
+        size: 1024,
+        modified_epoch_secs: None,
+        permissions: Some(0o644),
+        symlink_target: None,
+        symlink_target_is_dir: None,
+    }]);
+
+    assert!(
+        state
+            .sftp
+            .open_chmod_modal_for("/srv/prod-api/service.toml")
+    );
+    assert!(state.sftp.is_chmod_modal_open());
+    assert!(
+        state.has_blocking_modal(),
+        "chmod modal MUST be registered in AppState::has_blocking_modal()"
+    );
+
+    let no_mods = TerminalModifiers::default();
+    state.push_input(TickInput::Paste("rm -rf /\n".to_owned()));
+    state.push_input(TickInput::ImePreedit {
+        text: "nihao".to_owned(),
+        cursor_range: Some((0, 5)),
+    });
+    state.push_input(TickInput::ImeCommit("reboot\n".to_owned()));
+    state.push_input(TickInput::PointerDown {
+        x_pt: 20.0,
+        y_pt: 20.0,
+        button: MouseButton::Left,
+        mods: no_mods,
+    });
+    state.push_input(TickInput::PanePointerDown {
+        pane_id: PaneId(1),
+        x_pt: 10.0,
+        y_pt: 10.0,
+        button: MouseButton::Left,
+        mods: no_mods,
+        clicks: 1,
+    });
+    state.push_input(TickInput::Wheel {
+        x_pt: 20.0,
+        y_pt: 20.0,
+        delta_lines: 3,
+        mods: no_mods,
+    });
+    run_tick(&mut state, &mut host, &frame);
+
+    assert!(
+        host.pty_outbound.is_empty(),
+        "ZERO Paste/IME/pointer bytes may leak to prod PTY while chmod modal is open: {:?}",
+        host.pty_outbound
+    );
+    assert!(host.vt_controls.is_empty());
+    assert_eq!(
+        state.focused_pane_id(),
+        Some(PaneId(2)),
+        "clicking background Pane 1 while chmod modal is open must not steal focus"
+    );
+
+    // Set valid octal and press Enter -> routes AppCommand::SftpChmod cleanly.
+    assert!(state.sftp.set_chmod_octal_input("0600"));
+    state.push_input(TickInput::Key {
+        key: TerminalKey::Enter,
+        mods: no_mods,
+    });
+    run_tick(&mut state, &mut host, &frame);
+
+    assert!(!state.sftp.is_chmod_modal_open());
+    assert!(!state.has_blocking_modal());
+    assert_eq!(
+        host.handled_sftp_commands,
+        vec![AppCommand::SftpChmod {
+            host_id: HostId(202),
+            path: "/srv/prod-api/service.toml".to_owned(),
+            mode: 0o0600,
+            recursive: false,
+        }]
+    );
+    assert!(host.pty_outbound.is_empty());
+}
+
+#[test]
+fn sftp_inline_path_edit_and_filter_trap_input_and_blur_cleanly_on_terminal_click() {
+    let mut host = MultiPaneSftpFakeHost::two_pane_split();
+    let mut state = AppState::from_layout(&host.layout);
+    let frame = FrameCtx {
+        now_secs: 0.0,
+        dark: true,
+    };
+
+    run_tick(&mut state, &mut host, &frame);
+    host.handled_sftp_commands.clear();
+    host.pty_outbound.clear();
+
+    // 1. Editable address bar captures typing/paste/IME and submits SftpNavigate on Enter.
+    assert!(state.sftp.begin_path_edit());
+    state.sftp.set_path_edit_text("/etc");
+    let no_mods = TerminalModifiers::default();
+    state.push_input(TickInput::Paste("/nginx".to_owned()));
+    state.push_input(TickInput::Key {
+        key: TerminalKey::Enter,
+        mods: no_mods,
+    });
+    run_tick(&mut state, &mut host, &frame);
+
+    assert!(host.pty_outbound.is_empty());
+    assert_eq!(
+        host.handled_sftp_commands,
+        vec![AppCommand::SftpNavigate {
+            host_id: HostId(101),
+            path: "/etc/nginx".to_owned(),
+        }]
+    );
+    host.handled_sftp_commands.clear();
+
+    // 2. Focused filter captures typing without leaking to PTY; clicking terminal returns focus.
+    state.sftp.set_entries_for_test(vec![
+        SftpEntry {
+            name: "nginx.conf".to_owned(),
+            path: "/etc/nginx/nginx.conf".to_owned(),
+            kind: SftpEntryKind::File,
+            size: 128,
+            modified_epoch_secs: None,
+            permissions: Some(0o644),
+            symlink_target: None,
+            symlink_target_is_dir: None,
+        },
+        SftpEntry {
+            name: "mime.types".to_owned(),
+            path: "/etc/nginx/mime.types".to_owned(),
+            kind: SftpEntryKind::File,
+            size: 256,
+            modified_epoch_secs: None,
+            permissions: Some(0o644),
+            symlink_target: None,
+            symlink_target_is_dir: None,
+        },
+    ]);
+    state.sftp.set_filter_focused(true);
+    state.push_input(TickInput::Key {
+        key: TerminalKey::Text("nginx".to_owned()),
+        mods: no_mods,
+    });
+    run_tick(&mut state, &mut host, &frame);
+
+    assert!(host.pty_outbound.is_empty());
+    assert!(host.handled_sftp_commands.is_empty());
+    assert_eq!(state.sftp.visible_entries().len(), 1);
+    assert_eq!(state.sftp.visible_entries()[0].name, "nginx.conf");
+
+    // Click terminal viewport -> blurs SFTP filter so subsequent typing reaches PTY losslessly!
+    state.push_input(TickInput::PanePointerDown {
+        pane_id: PaneId(1),
+        x_pt: 24.0,
+        y_pt: 24.0,
+        button: MouseButton::Left,
+        mods: no_mods,
+        clicks: 1,
+    });
+    state.push_input(TickInput::Key {
+        key: TerminalKey::Text("ls".to_owned()),
+        mods: no_mods,
+    });
+    run_tick(&mut state, &mut host, &frame);
+
+    assert!(!state.sftp.is_filter_focused());
+    assert_eq!(state.sftp.filter_query(), "nginx");
+    assert!(
+        !host.pty_outbound.is_empty(),
+        "typing after clicking terminal viewport must reach PTY losslessly"
     );
 }

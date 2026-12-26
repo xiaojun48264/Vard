@@ -13,7 +13,7 @@ use app_kernel::{
     AppCommand, AppEvent, HostId, PaneId, SftpConnectionStatus, SftpEditConflict, SftpEditId,
     SftpEditStatus, SftpEntry, SftpEntryKind, SftpEvent, SftpHost, SftpTargetContext,
     SftpTransferId, SftpTransferItem, TabId, join_remote_path, normalize_remote_path,
-    parent_remote_path, sanitize_local_filename,
+    parent_remote_path, resolve_symlink_target_path, sanitize_local_filename,
 };
 use rune::TextEdit;
 use rune_kit::diff::{DiffMode, DiffState, FileDiff};
@@ -21,16 +21,38 @@ use rune_kit::{SortDir, TableState};
 use vt_core::{TerminalKey, TerminalModifiers};
 
 pub use view::{
+    SFTP_CHMOD_CANCEL_BTN_KEY, SFTP_CHMOD_CONFIRM_BTN_KEY, SFTP_CHMOD_ERROR_KEY,
+    SFTP_CHMOD_MODAL_KEY, SFTP_CHMOD_OCTAL_INPUT_KEY, SFTP_CHMOD_RECURSIVE_SWITCH_KEY,
     SFTP_DELETE_BTN_KEY, SFTP_DIFF_CANCEL_BTN_KEY, SFTP_DIFF_CLOSE_SESSION_BTN_KEY,
     SFTP_DIFF_CONFIRM_BTN_KEY, SFTP_DIFF_CONFLICT_BANNER_KEY, SFTP_DIFF_DIALOG_KEY,
     SFTP_DIFF_DIALOG_PANEL_KEY, SFTP_DIFF_FORCE_BTN_KEY, SFTP_DIFF_MODE_BTN_KEY,
     SFTP_DIFF_RELOAD_BTN_KEY, SFTP_DIFF_VIEW_KEY, SFTP_DOWNLOAD_BTN_KEY, SFTP_EDIT_BANNER_KEY,
-    SFTP_EDIT_BTN_KEY, SFTP_FILE_TABLE_KEY, SFTP_FOLLOW_CWD_BTN_KEY, SFTP_MKDIR_BTN_KEY,
+    SFTP_EDIT_BTN_KEY, SFTP_FILE_TABLE_KEY, SFTP_FILTER_BAR_KEY, SFTP_FILTER_CLEAR_BTN_KEY,
+    SFTP_FILTER_INPUT_KEY, SFTP_FOLLOW_CWD_BTN_KEY, SFTP_MKDIR_BTN_KEY,
     SFTP_NAME_PROMPT_CANCEL_BTN_KEY, SFTP_NAME_PROMPT_CONFIRM_BTN_KEY, SFTP_NAME_PROMPT_INPUT_KEY,
-    SFTP_NAME_PROMPT_KEY, SFTP_PANEL_KEY, SFTP_REFRESH_BTN_KEY, SFTP_RENAME_BTN_KEY,
-    SFTP_SHOW_HIDDEN_BTN_KEY, SFTP_TRANSFER_QUEUE_KEY, SFTP_UP_BTN_KEY, SftpContextHandler,
-    SftpContextTarget, build_sftp_diff_overlay, build_sftp_panel, build_sftp_panel_with_context,
+    SFTP_NAME_PROMPT_KEY, SFTP_PANEL_KEY, SFTP_PATH_BAR_KEY, SFTP_PATH_CANCEL_BTN_KEY,
+    SFTP_PATH_INPUT_KEY, SFTP_REFRESH_BTN_KEY, SFTP_RENAME_BTN_KEY, SFTP_SHOW_HIDDEN_BTN_KEY,
+    SFTP_TRANSFER_QUEUE_KEY, SFTP_UP_BTN_KEY, SftpContextHandler, SftpContextTarget,
+    build_sftp_chmod_overlay, build_sftp_diff_overlay, build_sftp_panel,
+    build_sftp_panel_with_context, sftp_chmod_bit_key,
 };
+
+/// Active `chmod` POSIX permissions modal state (`click_outside = false`, `12px` radius).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SftpChmodModalState {
+    pub host_id: HostId,
+    pub path: String,
+    pub name: String,
+    pub is_dir: bool,
+    /// Full 12-bit POSIX mode (`0..=0o7777`, preserving setuid/setgid/sticky special bits).
+    pub mode: u32,
+    /// Editable 3- or 4-digit octal string synchronized with the 3×3 `r/w/x` checkboxes.
+    pub octal_input: String,
+    /// Whether to apply permissions recursively across subdirectories/files (`is_dir == true`).
+    pub recursive: bool,
+    /// Validation message when `octal_input` is not a valid 3- or 4-digit octal value.
+    pub validation_error: Option<String>,
+}
 
 /// Active inline name prompt kind in the SFTP browser panel (`+Dir` or `Rename`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -96,6 +118,15 @@ pub struct SftpBrowserState {
     name_prompt: Option<SftpNamePrompt>,
     name_prompt_edit: TextEdit,
     name_prompt_focused: bool,
+    path_editing: bool,
+    path_edit: TextEdit,
+    path_edit_focused: bool,
+    filter_query: String,
+    filter_edit: TextEdit,
+    filter_focused: bool,
+    chmod_modal: Option<SftpChmodModalState>,
+    chmod_octal_edit: TextEdit,
+    chmod_octal_focused: bool,
 }
 
 impl fmt::Debug for SftpBrowserState {
@@ -164,6 +195,15 @@ impl SftpBrowserState {
             name_prompt: None,
             name_prompt_edit: TextEdit::default(),
             name_prompt_focused: false,
+            path_editing: false,
+            path_edit: TextEdit::default(),
+            path_edit_focused: false,
+            filter_query: String::new(),
+            filter_edit: TextEdit::default(),
+            filter_focused: false,
+            chmod_modal: None,
+            chmod_octal_edit: TextEdit::default(),
+            chmod_octal_focused: false,
         }
     }
 
@@ -248,6 +288,335 @@ impl SftpBrowserState {
         self.active_diff_session().is_some()
     }
 
+    pub fn is_chmod_modal_open(&self) -> bool {
+        self.chmod_modal.is_some()
+    }
+
+    pub fn chmod_modal(&self) -> Option<&SftpChmodModalState> {
+        self.chmod_modal.as_ref()
+    }
+
+    pub fn chmod_octal_edit(&self) -> &TextEdit {
+        &self.chmod_octal_edit
+    }
+
+    pub fn chmod_octal_edit_mut(&mut self) -> &mut TextEdit {
+        &mut self.chmod_octal_edit
+    }
+
+    pub fn set_chmod_octal_focused(&mut self, focused: bool) {
+        self.chmod_octal_focused = focused && self.chmod_modal.is_some();
+    }
+
+    /// Opens the POSIX permissions (`chmod`) modal for the entry matching `path`.
+    pub fn open_chmod_modal_for(&mut self, path: &str) -> bool {
+        let Some(host_id) = self.active_host_id else {
+            return false;
+        };
+        let Some(entry) = self.entries.iter().find(|e| e.path == path).cloned() else {
+            return false;
+        };
+        if entry.kind == SftpEntryKind::Symlink {
+            return false;
+        }
+        let is_dir = entry.is_dir();
+        let mode =
+            entry
+                .permissions
+                .map(|p| p & 0o7777)
+                .unwrap_or(if is_dir { 0o755 } else { 0o644 });
+        let octal_input = format!("{mode:04o}");
+        self.chmod_octal_edit.replace_text(&octal_input);
+        self.chmod_modal = Some(SftpChmodModalState {
+            host_id,
+            path: entry.path,
+            name: entry.name,
+            is_dir,
+            mode,
+            octal_input,
+            recursive: false,
+            validation_error: None,
+        });
+        self.chmod_octal_focused = false;
+        true
+    }
+
+    /// Toggles one of the 9 `r/w/x` permission bits (`0o001..=0o400`), preserving existing special
+    /// mode bits (`0o7000`) and keeping the octal `TextInput` strictly synchronized.
+    pub fn toggle_chmod_bit(&mut self, bit: u32) -> bool {
+        let masked_bit = bit & 0o0777;
+        if masked_bit == 0 {
+            return false;
+        }
+        let Some(modal) = self.chmod_modal.as_mut() else {
+            return false;
+        };
+        modal.mode ^= masked_bit;
+        modal.octal_input = format!("{:04o}", modal.mode & 0o7777);
+        modal.validation_error = None;
+        self.chmod_octal_edit.replace_text(&modal.octal_input);
+        true
+    }
+
+    /// Updates the octal text input and synchronizes the 3×3 `r/w/x` checkboxes when valid.
+    pub fn set_chmod_octal_input(&mut self, raw: &str) -> bool {
+        let Some(modal) = self.chmod_modal.as_mut() else {
+            return false;
+        };
+        let cleaned: String = raw
+            .chars()
+            .filter(|ch| !ch.is_control() && !ch.is_whitespace())
+            .take(6)
+            .collect();
+        if self.chmod_octal_edit.text != cleaned {
+            self.chmod_octal_edit.replace_text(&cleaned);
+        }
+        modal.octal_input = cleaned;
+        match parse_octal_mode(&modal.octal_input) {
+            Some(mode) => {
+                modal.mode = mode;
+                modal.validation_error = None;
+            }
+            None => {
+                modal.validation_error =
+                    Some("请输入 3 或 4 位八进制权限值（0000–7777）".to_owned());
+            }
+        }
+        true
+    }
+
+    pub fn sync_chmod_octal_from_edit(&mut self) {
+        let text = self.chmod_octal_edit.text.clone();
+        let _ = self.set_chmod_octal_input(&text);
+    }
+
+    /// Enables or disables recursive application (only permitted when targeting a directory).
+    pub fn set_chmod_recursive(&mut self, recursive: bool) -> bool {
+        let Some(modal) = self.chmod_modal.as_mut() else {
+            return false;
+        };
+        if !modal.is_dir {
+            modal.recursive = false;
+            return false;
+        }
+        if modal.recursive == recursive {
+            return false;
+        }
+        modal.recursive = recursive;
+        true
+    }
+
+    /// Validates and consumes the active `chmod` modal, returning `AppCommand::SftpChmod`.
+    pub fn confirm_chmod_modal(&mut self) -> Option<AppCommand> {
+        let modal = self.chmod_modal.as_mut()?;
+        let Some(mode) = parse_octal_mode(&modal.octal_input) else {
+            modal.validation_error = Some("请输入 3 或 4 位八进制权限值（0000–7777）".to_owned());
+            return None;
+        };
+        modal.mode = mode;
+        modal.validation_error = None;
+        let finished = self.chmod_modal.take()?;
+        self.chmod_octal_focused = false;
+        self.chmod_octal_edit.replace_text("");
+        Some(AppCommand::SftpChmod {
+            host_id: finished.host_id,
+            path: finished.path,
+            mode: finished.mode & 0o7777,
+            recursive: finished.is_dir && finished.recursive,
+        })
+    }
+
+    pub fn close_chmod_modal(&mut self) -> bool {
+        self.chmod_octal_focused = false;
+        self.chmod_octal_edit.replace_text("");
+        self.chmod_modal.take().is_some()
+    }
+
+    // ---- Editable Breadcrumb Address Bar ----
+
+    pub fn is_path_editing(&self) -> bool {
+        self.path_editing
+    }
+
+    pub fn is_path_edit_focused(&self) -> bool {
+        self.path_edit_focused
+    }
+
+    pub fn set_path_edit_focused(&mut self, focused: bool) {
+        self.path_edit_focused = focused && self.path_editing;
+    }
+
+    pub fn is_path_edit_capturing(&self) -> bool {
+        self.path_editing && self.path_edit_focused
+    }
+
+    pub fn path_edit(&self) -> &TextEdit {
+        &self.path_edit
+    }
+
+    pub fn path_edit_mut(&mut self) -> &mut TextEdit {
+        &mut self.path_edit
+    }
+
+    pub fn begin_path_edit(&mut self) -> bool {
+        if self.active_host_id.is_none() {
+            return false;
+        }
+        self.path_editing = true;
+        self.path_edit.replace_text(&self.current_path);
+        self.path_edit_focused = true;
+        self.name_prompt_focused = false;
+        self.filter_focused = false;
+        true
+    }
+
+    pub fn cancel_path_edit(&mut self) -> bool {
+        let was_editing = self.path_editing;
+        self.path_editing = false;
+        self.path_edit_focused = false;
+        was_editing
+    }
+
+    pub fn set_path_edit_text(&mut self, text: &str) {
+        let cleaned: String = text.chars().filter(|ch| !ch.is_control()).collect();
+        self.path_edit.replace_text(&cleaned);
+    }
+
+    pub fn sync_path_edit(&mut self) {
+        let cleaned: String = self
+            .path_edit
+            .text
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .collect();
+        if cleaned != self.path_edit.text {
+            self.path_edit.replace_text(&cleaned);
+        }
+    }
+
+    pub fn take_path_edit_command(&mut self) -> Option<AppCommand> {
+        if !self.path_editing {
+            return None;
+        }
+        let host_id = self.active_host_id?;
+        self.sync_path_edit();
+        let raw = self.path_edit.text.trim();
+        let target = if raw.is_empty() {
+            "/".to_owned()
+        } else {
+            normalize_remote_path(raw)
+        };
+        self.path_editing = false;
+        self.path_edit_focused = false;
+        Some(AppCommand::SftpNavigate {
+            host_id,
+            path: target,
+        })
+    }
+
+    // ---- Inline Live Directory Filter ----
+
+    pub fn filter_query(&self) -> &str {
+        &self.filter_query
+    }
+
+    pub fn filter_edit(&self) -> &TextEdit {
+        &self.filter_edit
+    }
+
+    pub fn filter_edit_mut(&mut self) -> &mut TextEdit {
+        &mut self.filter_edit
+    }
+
+    pub fn is_filter_focused(&self) -> bool {
+        self.filter_focused
+    }
+
+    pub fn set_filter_focused(&mut self, focused: bool) {
+        self.filter_focused = focused;
+        if focused {
+            self.name_prompt_focused = false;
+            self.path_edit_focused = false;
+        }
+    }
+
+    pub fn is_filter_capturing(&self) -> bool {
+        self.filter_focused
+    }
+
+    pub fn set_filter_query(&mut self, query: impl Into<String>) -> bool {
+        let cleaned: String = query.into().chars().filter(|ch| !ch.is_control()).collect();
+        if self.filter_query == cleaned {
+            if self.filter_edit.text != cleaned {
+                self.filter_edit.replace_text(&cleaned);
+            }
+            return false;
+        }
+        self.filter_query = cleaned.clone();
+        self.filter_edit.replace_text(&cleaned);
+        self.rebuild_visible_entries();
+        true
+    }
+
+    pub fn sync_filter_from_edit(&mut self) {
+        let cleaned: String = self
+            .filter_edit
+            .text
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .collect();
+        if cleaned != self.filter_edit.text {
+            self.filter_edit.replace_text(&cleaned);
+        }
+        if self.filter_query != cleaned {
+            self.filter_query = cleaned;
+            self.rebuild_visible_entries();
+        }
+    }
+
+    pub fn clear_filter(&mut self) -> bool {
+        if self.filter_query.is_empty() && self.filter_edit.text.is_empty() {
+            return false;
+        }
+        self.filter_query.clear();
+        self.filter_edit.replace_text("");
+        self.rebuild_visible_entries();
+        true
+    }
+
+    // ---- Symlink Target Jump ----
+
+    /// Computes the navigation directory for jumping to a symbolic link's target:
+    /// - Resolves relative targets against `parent_remote_path(&entry.path)`
+    /// - Navigates into the target directory if `symlink_target_is_dir == Some(true)`
+    /// - Navigates to the target's parent directory if the target is a file or unresolved
+    pub fn symlink_jump_destination(entry: &SftpEntry) -> Option<String> {
+        if entry.kind != SftpEntryKind::Symlink {
+            return None;
+        }
+        let target = entry.symlink_target.as_deref()?.trim();
+        if target.is_empty() {
+            return None;
+        }
+        let resolved = resolve_symlink_target_path(&entry.path, target);
+        if entry.symlink_target_is_dir == Some(true) {
+            Some(resolved)
+        } else {
+            Some(parent_remote_path(&resolved))
+        }
+    }
+
+    pub fn react_jump_to_symlink_target(
+        &mut self,
+        entry: &SftpEntry,
+        host: &mut dyn SftpHost,
+    ) -> bool {
+        let Some(dest) = Self::symlink_jump_destination(entry) else {
+            return false;
+        };
+        self.react_navigate(&dest, host)
+    }
+
     pub fn is_name_prompt_open(&self) -> bool {
         self.name_prompt.is_some()
     }
@@ -260,17 +629,33 @@ impl SftpBrowserState {
         self.name_prompt_focused = focused && self.name_prompt.is_some();
     }
 
+    /// Releases keyboard capture on all inline SFTP inputs (Rename/`+Dir`, editable address bar,
+    /// and directory filter) when the user clicks back into a terminal viewport, without clearing
+    /// any active directory filter text.
+    pub fn blur_inline_inputs(&mut self) {
+        self.name_prompt_focused = false;
+        self.path_edit_focused = false;
+        self.filter_focused = false;
+    }
+
     /// Returns `true` only when the inline Rename / `+Dir` prompt is both open AND actively
     /// focused, so clicking back on the terminal restores terminal typing immediately.
     pub fn is_name_prompt_capturing(&self) -> bool {
         self.is_name_prompt_open() && self.name_prompt_focused
     }
 
+    /// Returns `true` when any inline SFTP text field (`+Dir`/Rename, editable breadcrumb address
+    /// bar, or live directory filter) currently owns keyboard focus.
+    pub fn is_inline_input_capturing(&self) -> bool {
+        self.is_name_prompt_capturing()
+            || self.is_path_edit_capturing()
+            || self.is_filter_capturing()
+    }
+
     /// Returns `true` when the SFTP browser is actively capturing keyboard/paste/IME input
-    /// (either via the pre-upload `DiffView` modal or an actively focused inline Rename / `+Dir`
-    /// prompt).
+    /// (via `DiffView` modal, `chmod` modal, or an actively focused inline input).
     pub fn captures_input(&self) -> bool {
-        self.is_diff_modal_open() || self.is_name_prompt_capturing()
+        self.is_diff_modal_open() || self.is_chmod_modal_open() || self.is_inline_input_capturing()
     }
 
     pub fn name_prompt(&self) -> Option<&SftpNamePrompt> {
@@ -398,61 +783,174 @@ impl SftpBrowserState {
         Some(cmd)
     }
 
-    /// Handles a key event while the inline Rename / `+Dir` prompt is active.
+    /// Handles a key event while the `chmod` modal or an inline SFTP input is active.
     pub fn react_key(
         &mut self,
         key: &TerminalKey,
         mods: TerminalModifiers,
         host: &mut dyn SftpHost,
     ) -> bool {
-        if !self.is_name_prompt_open() {
-            return false;
-        }
-        if mods.ctrl || mods.alt || mods.super_key {
+        if self.is_chmod_modal_open() {
+            if mods.ctrl || mods.alt || mods.super_key {
+                return true;
+            }
+            match key {
+                TerminalKey::Escape => {
+                    self.close_chmod_modal();
+                }
+                TerminalKey::Enter => {
+                    if let Some(cmd) = self.confirm_chmod_modal() {
+                        host.push_sftp_command(cmd);
+                    }
+                }
+                TerminalKey::Backspace => {
+                    if let Some(modal) = self.chmod_modal.as_ref() {
+                        let mut next = modal.octal_input.clone();
+                        next.pop();
+                        let _ = self.set_chmod_octal_input(&next);
+                    }
+                }
+                TerminalKey::Text(s) => {
+                    if let Some(modal) = self.chmod_modal.as_ref() {
+                        let next = format!("{}{s}", modal.octal_input);
+                        let _ = self.set_chmod_octal_input(&next);
+                    }
+                }
+                _ => {}
+            }
             return true;
         }
-        match key {
-            TerminalKey::Escape => {
-                self.cancel_name_prompt();
-                true
+        if self.is_name_prompt_capturing() {
+            if mods.ctrl || mods.alt || mods.super_key {
+                return true;
             }
-            TerminalKey::Enter => {
-                if let Some(cmd) = self.take_name_prompt_command() {
-                    host.push_sftp_command(cmd);
+            match key {
+                TerminalKey::Escape => {
+                    self.cancel_name_prompt();
+                    return true;
                 }
-                true
-            }
-            TerminalKey::Backspace => {
-                if let Some(prompt) = self.name_prompt.as_mut() {
-                    prompt.input.pop();
-                    self.name_prompt_edit.replace_text(&prompt.input);
+                TerminalKey::Enter => {
+                    if let Some(cmd) = self.take_name_prompt_command() {
+                        host.push_sftp_command(cmd);
+                    }
+                    return true;
                 }
-                true
+                TerminalKey::Backspace => {
+                    if let Some(prompt) = self.name_prompt.as_mut() {
+                        prompt.input.pop();
+                        self.name_prompt_edit.replace_text(&prompt.input);
+                    }
+                    return true;
+                }
+                TerminalKey::Text(s) => {
+                    self.append_prompt_text(s);
+                    return true;
+                }
+                _ => return true,
             }
-            TerminalKey::Text(s) => {
-                self.append_prompt_text(s);
-                true
-            }
-            _ => true,
         }
+        if self.is_path_edit_capturing() {
+            if mods.ctrl || mods.alt || mods.super_key {
+                return true;
+            }
+            match key {
+                TerminalKey::Escape => {
+                    self.cancel_path_edit();
+                    return true;
+                }
+                TerminalKey::Enter => {
+                    if let Some(cmd) = self.take_path_edit_command() {
+                        host.push_sftp_command(cmd);
+                    }
+                    return true;
+                }
+                TerminalKey::Backspace => {
+                    let mut next = self.path_edit.text.clone();
+                    next.pop();
+                    self.set_path_edit_text(&next);
+                    return true;
+                }
+                TerminalKey::Text(s) => {
+                    let next = format!("{}{s}", self.path_edit.text);
+                    self.set_path_edit_text(&next);
+                    return true;
+                }
+                _ => return true,
+            }
+        }
+        if self.is_filter_capturing() {
+            if mods.ctrl || mods.alt || mods.super_key {
+                return true;
+            }
+            match key {
+                TerminalKey::Escape => {
+                    self.clear_filter();
+                    self.filter_focused = false;
+                    return true;
+                }
+                TerminalKey::Backspace => {
+                    let mut next = self.filter_query.clone();
+                    next.pop();
+                    self.set_filter_query(next);
+                    return true;
+                }
+                TerminalKey::Text(s) => {
+                    let next = format!("{}{s}", self.filter_query);
+                    self.set_filter_query(next);
+                    return true;
+                }
+                _ => return true,
+            }
+        }
+        false
     }
 
-    /// Handles pasted text while the inline Rename / `+Dir` prompt is active.
+    /// Handles pasted text while an inline SFTP input or `chmod` modal is active.
     pub fn react_paste(&mut self, text: &str) -> bool {
-        if !self.is_name_prompt_open() {
-            return false;
+        if self.is_chmod_modal_open() {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                let _ = self.set_chmod_octal_input(trimmed);
+            }
+            return true;
         }
-        self.append_prompt_text(text);
-        true
+        if self.is_name_prompt_capturing() {
+            self.append_prompt_text(text);
+            return true;
+        }
+        if self.is_path_edit_capturing() {
+            let next = format!("{}{}", self.path_edit.text, text);
+            self.set_path_edit_text(&next);
+            return true;
+        }
+        if self.is_filter_capturing() {
+            let next = format!("{}{}", self.filter_query, text);
+            self.set_filter_query(next);
+            return true;
+        }
+        false
     }
 
-    /// Handles IME commit text while the inline Rename / `+Dir` prompt is active.
+    /// Handles IME commit text while an inline SFTP input or `chmod` modal is active.
     pub fn react_ime_commit(&mut self, text: &str) -> bool {
-        if !self.is_name_prompt_open() {
-            return false;
+        if self.is_chmod_modal_open() {
+            return true;
         }
-        self.append_prompt_text(text);
-        true
+        if self.is_name_prompt_capturing() {
+            self.append_prompt_text(text);
+            return true;
+        }
+        if self.is_path_edit_capturing() {
+            let next = format!("{}{}", self.path_edit.text, text);
+            self.set_path_edit_text(&next);
+            return true;
+        }
+        if self.is_filter_capturing() {
+            let next = format!("{}{}", self.filter_query, text);
+            self.set_filter_query(next);
+            return true;
+        }
+        false
     }
 
     fn append_prompt_text(&mut self, text: &str) {
@@ -523,6 +1021,18 @@ impl SftpBrowserState {
             .join(sanitize_local_filename(&entry.name))
     }
 
+    /// Computes a traversal-safe local download destination inside `default_download_dir` from a
+    /// remote POSIX path (works for both files and directories).
+    pub fn download_path_for_remote_path(&self, remote_path: &str) -> PathBuf {
+        let normalized = normalize_remote_path(remote_path);
+        let raw_name = normalized
+            .rsplit('/')
+            .find(|seg| !seg.is_empty())
+            .unwrap_or("download");
+        self.default_download_dir
+            .join(sanitize_local_filename(raw_name))
+    }
+
     /// Returns the first currently selected entry in the virtualized `TableState`, if any.
     pub fn selected_entry(&self) -> Option<&SftpEntry> {
         self.visible_entries
@@ -533,7 +1043,13 @@ impl SftpBrowserState {
     /// Records a user-initiated navigation path without re-emitting an `AppCommand`.
     pub fn note_navigated_path(&mut self, host_id: HostId, path: &str) {
         if self.active_host_id == Some(host_id) {
-            self.current_path = normalize_remote_path(path);
+            let normalized = normalize_remote_path(path);
+            if self.current_path != normalized {
+                self.clear_filter_state_only();
+            }
+            self.current_path = normalized;
+            self.path_editing = false;
+            self.path_edit_focused = false;
             self.loading = true;
             self.last_error = None;
         }
@@ -579,6 +1095,9 @@ impl SftpBrowserState {
                     if self.active_host_id.is_none() || self.active_host_id == Some(host_id) {
                         let normalized = normalize_remote_path(&path);
                         let entry_count = entries.len();
+                        if self.current_path != normalized {
+                            self.clear_filter_state_only();
+                        }
                         self.active_host_id = Some(host_id);
                         self.current_path = normalized.clone();
                         self.entries = entries;
@@ -845,10 +1364,18 @@ impl SftpBrowserState {
             self.observed_pane_cwd = normalized_cwd.clone();
 
             let next_path = normalized_cwd.unwrap_or_else(|| "/".to_owned());
+            if self.current_path != next_path || host_changed {
+                self.clear_filter_state_only();
+                self.path_editing = false;
+                self.path_edit_focused = false;
+            }
             self.current_path = next_path.clone();
             if host_changed {
                 self.entries.clear();
+                self.visible_entries.clear();
                 self.file_table.clear_selection();
+                self.chmod_modal = None;
+                self.chmod_octal_focused = false;
                 self.last_error = None;
                 self.status = if ctx.connected {
                     SftpConnectionStatus::Connecting
@@ -889,6 +1416,9 @@ impl SftpBrowserState {
         {
             self.observed_pane_cwd = Some(new_cwd.clone());
             if self.follow_cwd && self.current_path != new_cwd {
+                self.clear_filter_state_only();
+                self.path_editing = false;
+                self.path_edit_focused = false;
                 self.current_path = new_cwd.clone();
                 if ctx.connected {
                     self.loading = true;
@@ -972,7 +1502,12 @@ impl SftpBrowserState {
             return false;
         };
         let normalized = normalize_remote_path(path);
+        if self.current_path != normalized {
+            self.clear_filter_state_only();
+        }
         self.current_path = normalized.clone();
+        self.path_editing = false;
+        self.path_edit_focused = false;
         self.loading = true;
         self.last_error = None;
         host.push_sftp_command(AppCommand::SftpNavigate {
@@ -1078,7 +1613,7 @@ impl SftpBrowserState {
             return false;
         };
         let is_dir = entry.is_dir();
-        host.push_sftp_command(AppCommand::SftpDelete {
+        host.push_sftp_command(AppCommand::SftpRequestDelete {
             host_id,
             path: entry.path,
             is_dir,
@@ -1125,6 +1660,42 @@ impl SftpBrowserState {
             local_path,
         });
         true
+    }
+
+    pub fn react_download_dir(
+        &mut self,
+        remote_path: &str,
+        local_parent_dir: Option<&Path>,
+        host: &mut dyn SftpHost,
+    ) -> bool {
+        let Some(host_id) = self.active_host_id else {
+            return false;
+        };
+        let normalized = normalize_remote_path(remote_path);
+        let raw_name = normalized
+            .rsplit('/')
+            .find(|seg| !seg.is_empty())
+            .unwrap_or("download");
+        let folder_name = sanitize_local_filename(raw_name);
+        let base_dir = local_parent_dir.unwrap_or(&self.default_download_dir);
+        let local_dir = base_dir.join(folder_name);
+        host.push_sftp_command(AppCommand::SftpDownloadDir {
+            host_id,
+            remote_path: normalized,
+            local_dir,
+        });
+        true
+    }
+
+    pub fn react_download_selected(&mut self, host: &mut dyn SftpHost) -> bool {
+        let Some(entry) = self.selected_entry().cloned() else {
+            return false;
+        };
+        if entry.is_dir() {
+            self.react_download_dir(&entry.path, None, host)
+        } else {
+            self.react_download_entry(&entry.path, None, host)
+        }
     }
 
     pub fn react_resume_transfer(
@@ -1321,16 +1892,20 @@ impl SftpBrowserState {
         self.rebuild_visible_entries();
     }
 
+    fn clear_filter_state_only(&mut self) {
+        self.filter_query.clear();
+        self.filter_edit.replace_text("");
+    }
+
     fn rebuild_visible_entries(&mut self) {
-        self.visible_entries = if self.show_hidden {
-            self.entries.clone()
-        } else {
-            self.entries
-                .iter()
-                .filter(|e| !e.name.starts_with('.'))
-                .cloned()
-                .collect()
-        };
+        let query = self.filter_query.trim().to_ascii_lowercase();
+        self.visible_entries = self
+            .entries
+            .iter()
+            .filter(|e| self.show_hidden || !e.name.starts_with('.'))
+            .filter(|e| query.is_empty() || e.name.to_ascii_lowercase().contains(&query))
+            .cloned()
+            .collect();
     }
 
     fn upsert_transfer(&mut self, item: SftpTransferItem) {
@@ -1340,4 +1915,47 @@ impl SftpBrowserState {
             self.transfers.push(item);
         }
     }
+}
+
+/// Parses a strict 3- or 4-digit POSIX octal permission string (`"755"`, `"0755"`, `"4755"`).
+pub fn parse_octal_mode(input: &str) -> Option<u32> {
+    let trimmed = input.trim();
+    if !(trimmed.len() == 3 || trimmed.len() == 4) {
+        return None;
+    }
+    if !trimmed.bytes().all(|b| (b'0'..=b'7').contains(&b)) {
+        return None;
+    }
+    u32::from_str_radix(trimmed, 8).ok().map(|m| m & 0o7777)
+}
+
+/// Formats the lower 9 POSIX permission bits (`0o0777`) as symbolic `rwxr-xr-x` (including
+/// setuid/setgid/sticky indicators when present).
+pub fn format_symbolic_mode(mode: u32) -> String {
+    let mut s = String::with_capacity(9);
+    s.push(if mode & 0o400 != 0 { 'r' } else { '-' });
+    s.push(if mode & 0o200 != 0 { 'w' } else { '-' });
+    s.push(match (mode & 0o100 != 0, mode & 0o4000 != 0) {
+        (true, true) => 's',
+        (false, true) => 'S',
+        (true, false) => 'x',
+        (false, false) => '-',
+    });
+    s.push(if mode & 0o040 != 0 { 'r' } else { '-' });
+    s.push(if mode & 0o020 != 0 { 'w' } else { '-' });
+    s.push(match (mode & 0o010 != 0, mode & 0o2000 != 0) {
+        (true, true) => 's',
+        (false, true) => 'S',
+        (true, false) => 'x',
+        (false, false) => '-',
+    });
+    s.push(if mode & 0o004 != 0 { 'r' } else { '-' });
+    s.push(if mode & 0o002 != 0 { 'w' } else { '-' });
+    s.push(match (mode & 0o001 != 0, mode & 0o1000 != 0) {
+        (true, true) => 't',
+        (false, true) => 'T',
+        (true, false) => 'x',
+        (false, false) => '-',
+    });
+    s
 }

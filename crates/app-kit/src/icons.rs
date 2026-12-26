@@ -252,3 +252,17 @@ pub static THEME_LIGHT: Icon = Icon {
     view: 16.0,
     body: r#"<circle cx="8" cy="8" r="2.8" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="M8 2v1.4M8 12.6V14M2 8h1.4M12.6 8H14M3.76 3.76l1 1M11.24 11.24l1 1M12.24 3.76l-1 1M4.76 11.24l-1 1" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
 };
+
+/// Crisp checkmark icon (checkbox selected state).
+pub static CHECK: Icon = Icon {
+    name: "vard-check",
+    view: 16.0,
+    body: r#"<path d="M3.5 8.2L6.6 11.3L12.6 4.8" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// SFTP symbolic link icon.
+pub static FILE_SYMLINK: Icon = Icon {
+    name: "vard-file-symlink",
+    view: 16.0,
+    body: r#"<path d="M6.8 9.2L9.2 6.8M5.8 6.4L4.3 7.9a2.3 2.3 0 0 0 3.25 3.25l1.5-1.5M10.2 9.6l1.5-1.5A2.3 2.3 0 0 0 8.45 4.85l-1.5 1.5" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};

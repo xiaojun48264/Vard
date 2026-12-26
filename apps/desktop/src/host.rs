@@ -11,11 +11,11 @@ use app_kernel::{
     AppCommand, AppEvent, ClosePaneOutcome, CloseTabOutcome, CreateTabOutcome, DetachedWindowId,
     Environment, GroupId, HostDraft, HostExplorerHost, HostGroupSummary, HostId, HostSummary,
     MetricsHost, MetricsSample, MetricsTarget, OpenHostTarget, PaneId, PaneSummary, PersistTarget,
-    PtySendResult, ReattachTabOutcome, SftpEvent, SftpHost, SnippetDraft, SnippetId,
-    SnippetSummary, SnippetsHost, SplitAxis, SplitId, SplitPaneOutcome, TabId, TabSummary,
-    TearOffTabOutcome, TerminalHost, TunnelDraft, TunnelEvent, TunnelHost, TunnelId, TunnelSpec,
-    VaultHost, VaultStatusProjection, WorkspaceHost, WorkspaceLayout, WorkspaceSummary,
-    WorkspaceVisibilityDiff,
+    PtySendResult, ReattachTabOutcome, SelectionExtractPurpose, SftpEvent, SftpHost, SnippetDraft,
+    SnippetId, SnippetSummary, SnippetsHost, SplitAxis, SplitId, SplitPaneOutcome, TabId,
+    TabSummary, TearOffTabOutcome, TerminalAppearanceSettings, TerminalHost, TunnelDraft,
+    TunnelEvent, TunnelHost, TunnelId, TunnelSpec, VaultHost, VaultStatusProjection, WorkspaceHost,
+    WorkspaceLayout, WorkspaceSummary, WorkspaceVisibilityDiff,
 };
 use crossbeam_channel::{Receiver, TryRecvError};
 use parking_lot::Mutex;
@@ -81,7 +81,7 @@ pub struct DesktopHost {
     waker_slot: Arc<Mutex<Option<Waker>>>,
     commands: VecDeque<AppCommand>,
     events: Vec<AppEvent>,
-    pending_copy_replies: VecDeque<(PaneId, Receiver<String>)>,
+    pending_copy_replies: VecDeque<(PaneId, SelectionExtractPurpose, Receiver<String>)>,
     layout_dirty: bool,
     persist_scheduled_count: Arc<AtomicU64>,
     vault: VaultRuntime,
@@ -192,6 +192,7 @@ impl DesktopHost {
         };
         let metrics = DesktopMetricsRuntime::new(waker_for_metrics);
 
+        let appearance = vault.terminal_appearance();
         let visible_panes: HashSet<PaneId> = layout.visible_pane_ids().into_iter().collect();
         let mut panes = BTreeMap::new();
 
@@ -205,6 +206,7 @@ impl DesktopHost {
                     &host_label,
                     environment,
                     visible,
+                    &appearance,
                 );
                 panes.insert(pane_id, runtime);
             }
@@ -219,6 +221,7 @@ impl DesktopHost {
                         &host_label,
                         environment,
                         false,
+                        &appearance,
                     );
                     panes.insert(pane_id, runtime);
                 }
@@ -259,19 +262,25 @@ impl DesktopHost {
         host_label: &str,
         environment: Environment,
         visible: bool,
+        appearance: &TerminalAppearanceSettings,
     ) -> PaneRuntime {
         let waker_for_worker = Arc::clone(waker_slot);
         let (loopback, rx_pty_out, tx_pty_in) = LocalLoopbackPty::spawn(host_label.to_owned());
-        let worker = spawn_vt_worker(
-            VtWorkerConfig::default(),
-            rx_pty_out,
-            tx_pty_in,
-            move || {
-                if let Some(waker) = waker_for_worker.lock().as_ref() {
-                    waker();
-                }
-            },
-        );
+        let palette = appearance.color_scheme.palette();
+        let vt_cfg = VtWorkerConfig {
+            default_fg: palette.fg,
+            default_bg: palette.bg,
+            cursor_color: Some(palette.cursor),
+            palette: Some(palette.to_256_palette()),
+            cursor_style: appearance.cursor_style.to_vt_cursor_shape(),
+            cursor_blink: appearance.cursor_blink,
+            ..VtWorkerConfig::default()
+        };
+        let worker = spawn_vt_worker(vt_cfg, rx_pty_out, tx_pty_in, move || {
+            if let Some(waker) = waker_for_worker.lock().as_ref() {
+                waker();
+            }
+        });
         if !visible {
             let _ = worker
                 .bridge
@@ -307,6 +316,11 @@ impl DesktopHost {
         let waker_for_vault = Arc::clone(&waker_slot);
         let waker_for_metrics = Arc::clone(&waker_slot);
 
+        let vault = match vault_config {
+            Some(cfg) => VaultRuntime::bootstrap(cfg, waker_for_vault, 0.0),
+            None => VaultRuntime::new_ephemeral(waker_for_vault),
+        };
+        let appearance = vault.terminal_appearance();
         let initial_pane = Self::spawn_loopback_pane(
             &waker_slot,
             TabId(1),
@@ -314,14 +328,11 @@ impl DesktopHost {
             &host_label,
             environment,
             true,
+            &appearance,
         );
         let mut panes = BTreeMap::new();
         panes.insert(pane_id, initial_pane);
 
-        let vault = match vault_config {
-            Some(cfg) => VaultRuntime::bootstrap(cfg, waker_for_vault, 0.0),
-            None => VaultRuntime::new_ephemeral(waker_for_vault),
-        };
         let metrics = DesktopMetricsRuntime::new(waker_for_metrics);
 
         let layout = WorkspaceLayout::single_pane(TabId(1), pane_id, host_label.clone());
@@ -397,10 +408,6 @@ impl DesktopHost {
         );
         tunnel.register_host_config(launch.connect.clone());
 
-        let host_label = launch.host_label.clone();
-        let environment = launch.environment;
-        let summary = bridge.open_pooled_pane(pane_id, TabId(1), launch);
-
         let layout_path = vault_config
             .as_ref()
             .map(VaultBootstrapConfig::default_layout_path);
@@ -408,6 +415,12 @@ impl DesktopHost {
             Some(cfg) => VaultRuntime::bootstrap(cfg, waker_for_vault, 0.0),
             None => VaultRuntime::new_ephemeral(waker_for_vault),
         };
+        let appearance = vault.terminal_appearance();
+
+        let host_label = launch.host_label.clone();
+        let environment = launch.environment;
+        let summary =
+            bridge.open_pooled_pane_with_appearance(pane_id, TabId(1), launch, &appearance);
         let metrics = DesktopMetricsRuntime::new(waker_for_metrics);
 
         let layout = WorkspaceLayout::single_pane(TabId(1), pane_id, host_label.clone());
@@ -692,28 +705,7 @@ impl DesktopHost {
                 }
             };
 
-        Self::record_jump_hop_labels(&mut self.extra_host_labels, &launch);
-
-        let bridge = self
-            .session_bridge
-            .get_or_insert_with(|| DesktopSessionBridge::new(Arc::clone(&self.waker_slot)));
-        self.sftp
-            .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
-        self.sftp.register_host_config(launch.connect.clone());
-        self.tunnel
-            .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
-        self.tunnel.register_host_config(launch.connect.clone());
-        let summary = bridge.open_pooled_pane(pane_id, tab_id, launch);
-
-        self.panes.insert(
-            pane_id,
-            PaneRuntime {
-                summary,
-                worker: None,
-                backend: Some(TransportBackend::Pooled),
-                metrics_transport: None,
-            },
-        );
+        self.attach_pooled_pane(pane_id, tab_id, launch);
 
         Ok(OpenHostPaneOutcome {
             host_id,
@@ -725,6 +717,32 @@ impl DesktopHost {
             created_tab,
             visibility,
         })
+    }
+
+    fn attach_pooled_pane(&mut self, pane_id: PaneId, tab_id: TabId, launch: SshLaunchConfig) {
+        Self::record_jump_hop_labels(&mut self.extra_host_labels, &launch);
+
+        let bridge = self
+            .session_bridge
+            .get_or_insert_with(|| DesktopSessionBridge::new(Arc::clone(&self.waker_slot)));
+        self.sftp
+            .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
+        self.sftp.register_host_config(launch.connect.clone());
+        self.tunnel
+            .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
+        self.tunnel.register_host_config(launch.connect.clone());
+        let appearance = self.vault.terminal_appearance();
+        let summary = bridge.open_pooled_pane_with_appearance(pane_id, tab_id, launch, &appearance);
+
+        self.panes.insert(
+            pane_id,
+            PaneRuntime {
+                summary,
+                worker: None,
+                backend: Some(TransportBackend::Pooled),
+                metrics_transport: None,
+            },
+        );
     }
 
     fn sync_metrics_for_pane(&mut self, pane_id: PaneId) {
@@ -888,6 +906,7 @@ impl WorkspaceHost for DesktopHost {
             return None;
         }
         let out = self.layout.create_tab(title);
+        let appearance = self.vault.terminal_appearance();
         let runtime = Self::spawn_loopback_pane(
             &self.waker_slot,
             out.tab_id,
@@ -895,6 +914,7 @@ impl WorkspaceHost for DesktopHost {
             &self.default_host_label,
             self.default_environment,
             true,
+            &appearance,
         );
         self.panes.insert(out.pane_id, runtime);
         Some(out)
@@ -959,10 +979,16 @@ impl WorkspaceHost for DesktopHost {
 
     fn split_pane(&mut self, pane_id: PaneId, axis: SplitAxis) -> Option<SplitPaneOutcome> {
         if !self.allow_loopback_tabs {
-            return None;
+            let host_id = self.panes.get(&pane_id)?.summary.host_id;
+            let launch = self.vault.resolve_host_launch(host_id).ok()?;
+            let out = self.layout.split_pane(pane_id, axis)?;
+            self.attach_pooled_pane(out.new_pane_id, out.tab_id, launch);
+            self.refresh_focused_metrics_poller();
+            return Some(out);
         }
         let out = self.layout.split_pane(pane_id, axis)?;
         let visible = self.layout.active_tab_id == out.tab_id;
+        let appearance = self.vault.terminal_appearance();
         let runtime = Self::spawn_loopback_pane(
             &self.waker_slot,
             out.tab_id,
@@ -970,6 +996,7 @@ impl WorkspaceHost for DesktopHost {
             &self.default_host_label,
             self.default_environment,
             visible,
+            &appearance,
         );
         self.panes.insert(out.new_pane_id, runtime);
         Some(out)
@@ -1010,6 +1037,14 @@ impl VaultHost for DesktopHost {
 
     fn plugin_settings(&self) -> app_kernel::PluginSettings {
         self.vault.plugin_settings()
+    }
+
+    fn terminal_appearance(&self) -> TerminalAppearanceSettings {
+        self.vault.terminal_appearance()
+    }
+
+    fn command_alert_threshold_secs(&self) -> u64 {
+        self.vault.command_alert_threshold_secs()
     }
 
     fn host_summaries(&self) -> Vec<HostSummary> {
@@ -1217,6 +1252,16 @@ impl TickHost for DesktopHost {
     }
 
     fn request_copy_selection(&mut self, pane_id: PaneId, start: GridPos, end: GridPos) -> bool {
+        self.request_extract_selection(pane_id, start, end, SelectionExtractPurpose::Clipboard)
+    }
+
+    fn request_extract_selection(
+        &mut self,
+        pane_id: PaneId,
+        start: GridPos,
+        end: GridPos,
+        purpose: SelectionExtractPurpose,
+    ) -> bool {
         if !self.panes.contains_key(&pane_id) {
             return false;
         }
@@ -1229,7 +1274,7 @@ impl TickHost for DesktopHost {
                 reply: tx,
             },
         ) {
-            self.pending_copy_replies.push_back((pane_id, rx));
+            self.pending_copy_replies.push_back((pane_id, purpose, rx));
             true
         } else {
             false
@@ -1239,10 +1284,28 @@ impl TickHost for DesktopHost {
     fn drain_completed_copies(&mut self) -> Vec<(PaneId, String)> {
         let mut completed = Vec::new();
         let mut remaining = VecDeque::with_capacity(self.pending_copy_replies.len());
-        while let Some((pane_id, rx)) = self.pending_copy_replies.pop_front() {
+        while let Some((pane_id, purpose, rx)) = self.pending_copy_replies.pop_front() {
+            if purpose == SelectionExtractPurpose::Clipboard {
+                match rx.try_recv() {
+                    Ok(text) => completed.push((pane_id, text)),
+                    Err(TryRecvError::Empty) => remaining.push_back((pane_id, purpose, rx)),
+                    Err(TryRecvError::Disconnected) => {}
+                }
+            } else {
+                remaining.push_back((pane_id, purpose, rx));
+            }
+        }
+        self.pending_copy_replies = remaining;
+        completed
+    }
+
+    fn drain_completed_extracts(&mut self) -> Vec<(PaneId, SelectionExtractPurpose, String)> {
+        let mut completed = Vec::new();
+        let mut remaining = VecDeque::with_capacity(self.pending_copy_replies.len());
+        while let Some((pane_id, purpose, rx)) = self.pending_copy_replies.pop_front() {
             match rx.try_recv() {
-                Ok(text) => completed.push((pane_id, text)),
-                Err(TryRecvError::Empty) => remaining.push_back((pane_id, rx)),
+                Ok(text) => completed.push((pane_id, purpose, text)),
+                Err(TryRecvError::Empty) => remaining.push_back((pane_id, purpose, rx)),
                 Err(TryRecvError::Disconnected) => {}
             }
         }

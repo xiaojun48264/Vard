@@ -3,7 +3,10 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use app_kernel::{Environment, HostAuthMode, HostId, PluginSettings};
+use app_kernel::{
+    DEFAULT_COMMAND_ALERT_THRESHOLD_SECS, Environment, HostAuthMode, HostId, PluginSettings,
+    TerminalAppearanceSettings,
+};
 pub use app_kernel::{GroupId, SnippetId, TunnelId};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -149,7 +152,11 @@ pub struct TunnelRecord {
 /// `Argon2id` master-password **Vault** or switching from OS Keyring to `Argon2id` if unset.
 pub const DEFAULT_ARGON2_AUTO_LOCK_TIMEOUT_SECS: u64 = 900;
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+fn default_command_alert_threshold_secs() -> u64 {
+    DEFAULT_COMMAND_ALERT_THRESHOLD_SECS
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultSettings {
     /// Optional idle auto-lock timeout in seconds (applies to both OS Keyring and Argon2id modes;
     /// `None` disables idle auto-lock).
@@ -165,6 +172,25 @@ pub struct VaultSettings {
     /// Persisted per-plugin enablement flags and user-defined rules.
     #[serde(default)]
     pub plugins: PluginSettings,
+    /// Persisted terminal typography, cursor shape/blink, and color scheme preset.
+    #[serde(default)]
+    pub terminal_appearance: TerminalAppearanceSettings,
+    /// Minimum command duration (seconds) before a background **Tab** alerts on exit 0.
+    #[serde(default = "default_command_alert_threshold_secs")]
+    pub command_alert_threshold_secs: u64,
+}
+
+impl Default for VaultSettings {
+    fn default() -> Self {
+        Self {
+            auto_lock_timeout_secs: None,
+            managed_ssh_config_export_enabled: false,
+            sync_right_drawer_across_tabs: false,
+            plugins: PluginSettings::default(),
+            terminal_appearance: TerminalAppearanceSettings::default(),
+            command_alert_threshold_secs: DEFAULT_COMMAND_ALERT_THRESHOLD_SECS,
+        }
+    }
 }
 
 /// Full decrypted **Vault** payload persisted inside the AES-256-GCM ciphertext.

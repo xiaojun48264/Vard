@@ -46,6 +46,9 @@ pub enum BindAction {
     FocusNextPane,
     FocusPrevPane,
     LockVault,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
 }
 
 /// Compile-time shortcut binding entry.
@@ -168,6 +171,115 @@ pub const DEFAULT_BINDS: &[Bind] = &[
             mods: SUPER_SHIFT,
         },
         action: BindAction::LockVault,
+        layer: BindLayer::WindowAccelerator,
+        takes_from_pane: true,
+    },
+    // Live terminal font zoom accelerators (Ctrl/Cmd + = / + / - / 0)
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Char('='),
+            mods: TerminalModifiers::CTRL,
+        },
+        action: BindAction::ZoomIn,
+        layer: BindLayer::WindowAccelerator,
+        takes_from_pane: true,
+    },
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Char('+'),
+            mods: TerminalModifiers::CTRL,
+        },
+        action: BindAction::ZoomIn,
+        layer: BindLayer::WindowAccelerator,
+        takes_from_pane: true,
+    },
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Char('='),
+            mods: CTRL_SHIFT,
+        },
+        action: BindAction::ZoomIn,
+        layer: BindLayer::WindowAccelerator,
+        takes_from_pane: true,
+    },
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Char('+'),
+            mods: CTRL_SHIFT,
+        },
+        action: BindAction::ZoomIn,
+        layer: BindLayer::WindowAccelerator,
+        takes_from_pane: true,
+    },
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Char('='),
+            mods: SUPER,
+        },
+        action: BindAction::ZoomIn,
+        layer: BindLayer::WindowAccelerator,
+        takes_from_pane: true,
+    },
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Char('+'),
+            mods: SUPER,
+        },
+        action: BindAction::ZoomIn,
+        layer: BindLayer::WindowAccelerator,
+        takes_from_pane: true,
+    },
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Char('='),
+            mods: SUPER_SHIFT,
+        },
+        action: BindAction::ZoomIn,
+        layer: BindLayer::WindowAccelerator,
+        takes_from_pane: true,
+    },
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Char('+'),
+            mods: SUPER_SHIFT,
+        },
+        action: BindAction::ZoomIn,
+        layer: BindLayer::WindowAccelerator,
+        takes_from_pane: true,
+    },
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Char('-'),
+            mods: TerminalModifiers::CTRL,
+        },
+        action: BindAction::ZoomOut,
+        layer: BindLayer::WindowAccelerator,
+        takes_from_pane: true,
+    },
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Char('-'),
+            mods: SUPER,
+        },
+        action: BindAction::ZoomOut,
+        layer: BindLayer::WindowAccelerator,
+        takes_from_pane: true,
+    },
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Char('0'),
+            mods: TerminalModifiers::CTRL,
+        },
+        action: BindAction::ZoomReset,
+        layer: BindLayer::WindowAccelerator,
+        takes_from_pane: true,
+    },
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Char('0'),
+            mods: SUPER,
+        },
+        action: BindAction::ZoomReset,
         layer: BindLayer::WindowAccelerator,
         takes_from_pane: true,
     },

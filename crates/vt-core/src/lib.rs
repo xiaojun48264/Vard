@@ -266,6 +266,35 @@ pub enum VtControl {
     },
     /// Clears the active scrollback search and removes highlight spans.
     ClearSearch,
+    /// Applies updated terminal foreground/background/cursor/palette colors and default cursor
+    /// style/blink live without recreating the VT Worker or losing scrollback.
+    ApplyAppearance(Box<VtAppearanceConfig>),
+    /// Clears both scrollback history and the active viewport screen (`ED 3` + `ED 2` + `CUP`).
+    ClearBuffer,
+}
+
+/// Live terminal appearance configuration applied to a VT Worker (`ADR-0001`, zero `russh` deps).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VtAppearanceConfig {
+    pub default_fg: Rgb,
+    pub default_bg: Rgb,
+    pub cursor_color: Option<Rgb>,
+    pub palette: Option<[Rgb; 256]>,
+    pub cursor_style: CursorShape,
+    pub cursor_blink: bool,
+}
+
+impl Default for VtAppearanceConfig {
+    fn default() -> Self {
+        Self {
+            default_fg: Rgb::new(0xE6, 0xED, 0xF3),
+            default_bg: Rgb::new(0x0D, 0x11, 0x17),
+            cursor_color: None,
+            palette: None,
+            cursor_style: CursorShape::Block,
+            cursor_blink: false,
+        }
+    }
 }
 
 /// Protocol-agnostic outbound traffic sent from UI or VT Worker toward `ssh-core`.
@@ -300,6 +329,12 @@ pub enum VtEffectEvent {
     Bell,
     /// Plain output line emitted only when explicitly enabled (e.g. `auto-expect` in M4).
     OutputLine(String),
+    /// Emitted when OSC 133 `D` reports a command finished running.
+    CommandFinished {
+        exit_code: Option<i32>,
+        duration_ms: u64,
+        command_line: Option<String>,
+    },
 }
 
 /// Bridge held by the UI thread for one terminal Pane.
@@ -326,6 +361,10 @@ pub struct VtWorkerConfig {
     pub cell_height_px: u32,
     pub default_fg: Rgb,
     pub default_bg: Rgb,
+    pub cursor_color: Option<Rgb>,
+    pub palette: Option<[Rgb; 256]>,
+    pub cursor_style: CursorShape,
+    pub cursor_blink: bool,
     pub visible: bool,
 }
 
@@ -338,6 +377,10 @@ impl Default for VtWorkerConfig {
             cell_height_px: 16,
             default_fg: Rgb::new(0xE6, 0xED, 0xF3),
             default_bg: Rgb::new(0x0D, 0x11, 0x17),
+            cursor_color: None,
+            palette: None,
+            cursor_style: CursorShape::Block,
+            cursor_blink: false,
             visible: true,
         }
     }

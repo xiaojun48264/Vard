@@ -35,8 +35,9 @@ use std::path::PathBuf;
 use std::rc::Rc;
 
 use app_kernel::{
-    AppCommand, AppEvent, Environment, OpenHostTarget, PaneId, SftpEntryKind, SplitAxis, SplitNode,
-    TabId, TabLayout, VaultHost, VaultLockState, WorkspaceHost,
+    AppCommand, AppEvent, Environment, OpenHostTarget, PaneId, SelectionExtractPurpose,
+    SftpEntryKind, SplitAxis, SplitNode, TabId, TabLayout, VaultHost, VaultLockState,
+    WorkspaceHost,
 };
 use app_kit::{EnvironmentTokens, icons};
 use feature_host_explorer::{
@@ -53,7 +54,8 @@ use rune::{
     Waker, col, el, icon, row, spacer, text,
 };
 use rune_kit::shell::{
-    SplitView, TabItem, TabOrientation, TabReorder, TabStrip, TabTearOut, TearOutSpec,
+    SplitView, TabItem, TabItemStatus, TabOrientation, TabReorder, TabStrip, TabTearOut,
+    TearOutSpec,
 };
 use rune_kit::{Spinner, SplitAxis as KitSplitAxis, SplitPane, TextInput};
 use ssh_core::TransportSessionState;
@@ -316,6 +318,7 @@ impl DesktopApp {
                 | AppEvent::PaneTitleChanged { .. }
                 | AppEvent::PaneCwdChanged { .. }
                 | AppEvent::PaneBell { .. }
+                | AppEvent::PaneCommandFinished { .. }
                 | AppEvent::PtyBackpressure { .. }
                 | AppEvent::PtyDisconnected { .. }
                 | AppEvent::QuickConnectRequested
@@ -374,7 +377,8 @@ impl DesktopApp {
                 | AppEvent::PluginValidationFailed { .. }
                 | AppEvent::PluginReloadRequested
                 | AppEvent::PluginReloaded { .. }
-                | AppEvent::PluginReloadFailed { .. } => {}
+                | AppEvent::PluginReloadFailed { .. }
+                | AppEvent::TerminalAppearanceUpdated(_) => {}
             }
         }
     }
@@ -558,6 +562,84 @@ impl DesktopApp {
                     target: PendingDeleteTarget::Group(group_id),
                 });
             }
+            ContextMenuAction::PaneCopy(pane_id) => {
+                self.dispatch_input(TickInput::Command(AppCommand::FocusPane(pane_id)), tx);
+                if let Some((start, end)) = self
+                    .app_state
+                    .terminal(pane_id)
+                    .and_then(feature_terminal_surface::TerminalSurfaceState::selection_range)
+                {
+                    self.dispatch_input(
+                        TickInput::Command(AppCommand::ExtractSelection {
+                            pane_id,
+                            start,
+                            end,
+                            purpose: SelectionExtractPurpose::Clipboard,
+                        }),
+                        tx,
+                    );
+                }
+            }
+            ContextMenuAction::PanePaste(pane_id) => {
+                self.dispatch_input(TickInput::Command(AppCommand::FocusPane(pane_id)), tx);
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::RequestClipboardPaste { pane_id }),
+                    tx,
+                );
+            }
+            ContextMenuAction::PaneSearchSelection(pane_id) => {
+                self.dispatch_input(TickInput::Command(AppCommand::FocusPane(pane_id)), tx);
+                if let Some((start, end)) = self
+                    .app_state
+                    .terminal(pane_id)
+                    .and_then(feature_terminal_surface::TerminalSurfaceState::selection_range)
+                {
+                    self.dispatch_input(
+                        TickInput::Command(AppCommand::ExtractSelection {
+                            pane_id,
+                            start,
+                            end,
+                            purpose: SelectionExtractPurpose::SearchInFind,
+                        }),
+                        tx,
+                    );
+                    tx.focus_when_shown_in(
+                        feature_terminal_surface::TERMINAL_FIND_INPUT_KEY,
+                        "input",
+                        false,
+                    );
+                }
+            }
+            ContextMenuAction::PaneSaveSelectionAsSnippet(pane_id) => {
+                self.dispatch_input(TickInput::Command(AppCommand::FocusPane(pane_id)), tx);
+                if let Some((start, end)) = self
+                    .app_state
+                    .terminal(pane_id)
+                    .and_then(feature_terminal_surface::TerminalSurfaceState::selection_range)
+                {
+                    self.dispatch_input(
+                        TickInput::Command(AppCommand::ExtractSelection {
+                            pane_id,
+                            start,
+                            end,
+                            purpose: SelectionExtractPurpose::SaveAsSnippet,
+                        }),
+                        tx,
+                    );
+                    tx.focus_when_shown_in(
+                        feature_snippets::SNIPPETS_EDITOR_NAME_INPUT_KEY,
+                        "input",
+                        false,
+                    );
+                }
+            }
+            ContextMenuAction::PaneClearBuffer(pane_id) => {
+                self.dispatch_input(TickInput::Command(AppCommand::FocusPane(pane_id)), tx);
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::ClearPaneBuffer { pane_id }),
+                    tx,
+                );
+            }
             ContextMenuAction::PaneFind(pane_id) => {
                 self.dispatch_input(TickInput::Command(AppCommand::FocusPane(pane_id)), tx);
                 self.dispatch_input(
@@ -580,12 +662,10 @@ impl DesktopApp {
                     self.app_state.shell_ui.zoomed_pane = Some(pane_id);
                 }
             }
-            ContextMenuAction::PaneSplit(pane_id) => {
+            ContextMenuAction::PaneSplitAxis { pane_id, axis } => {
+                self.app_state.shell_ui.zoomed_pane = None;
                 self.dispatch_input(
-                    TickInput::Command(AppCommand::SplitPane {
-                        pane_id,
-                        axis: SplitAxis::Horizontal,
-                    }),
+                    TickInput::Command(AppCommand::SplitPane { pane_id, axis }),
                     tx,
                 );
             }
@@ -634,17 +714,26 @@ impl DesktopApp {
             ContextMenuAction::SftpDownload {
                 host_id,
                 remote_path,
+                is_dir,
             } => {
-                let filename = remote_path.rsplit('/').next().unwrap_or("download");
-                let local_path = std::env::temp_dir().join(filename);
-                self.dispatch_input(
-                    TickInput::Command(AppCommand::SftpDownloadFile {
+                let local_target = self
+                    .app_state
+                    .sftp
+                    .download_path_for_remote_path(&remote_path);
+                let cmd = if is_dir {
+                    AppCommand::SftpDownloadDir {
                         host_id,
                         remote_path,
-                        local_path,
-                    }),
-                    tx,
-                );
+                        local_dir: local_target,
+                    }
+                } else {
+                    AppCommand::SftpDownloadFile {
+                        host_id,
+                        remote_path,
+                        local_path: local_target,
+                    }
+                };
+                self.dispatch_input(TickInput::Command(cmd), tx);
             }
             ContextMenuAction::SftpRename(path) => {
                 if self.app_state.sftp.open_rename_prompt_for(&path) {
@@ -664,6 +753,20 @@ impl DesktopApp {
                     );
                 }
             }
+            ContextMenuAction::SftpOpenChmod(path) => {
+                if self.app_state.sftp.open_chmod_modal_for(&path) {
+                    tx.instant();
+                }
+            }
+            ContextMenuAction::SftpJumpToSymlinkTarget { host_id, dest_path } => {
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::SftpNavigate {
+                        host_id,
+                        path: dest_path,
+                    }),
+                    tx,
+                );
+            }
             ContextMenuAction::RequestDeleteSftp {
                 host_id,
                 path,
@@ -671,25 +774,9 @@ impl DesktopApp {
                 host_label,
                 env,
             } => {
-                let kind = if is_dir { "目录" } else { "文件" };
-                self.app_state.shell_ui.delete_confirm = Some(DeleteConfirmState {
-                    badge: if env == Environment::Prod {
-                        "远端删除 · 生产环境"
-                    } else {
-                        "远端删除"
-                    }
-                    .to_owned(),
-                    env: Some(env),
-                    host_name: Some(host_label),
-                    title: format!("确认永久删除远端{kind}？"),
-                    desc: "将直接删除远端文件，无法撤销。".to_owned(),
-                    target_text: path.clone(),
-                    target: PendingDeleteTarget::SftpEntry {
-                        host_id,
-                        path,
-                        is_dir,
-                    },
-                });
+                self.app_state.shell_ui.delete_confirm = Some(
+                    ui_overlays::sftp_delete_confirm_state(host_id, path, is_dir, host_label, env),
+                );
             }
         }
     }
@@ -722,6 +809,7 @@ impl DesktopApp {
                         host_id,
                         path,
                         is_dir,
+                        recursive: is_dir,
                     }),
                     tx,
                 );
@@ -759,11 +847,34 @@ fn setup(app: &mut DesktopApp, waker: Waker) {
 fn poll(app: &mut DesktopApp, now: f64, tx: &mut Tx) -> bool {
     let prev_env = app.app_state.active_tokens.environment;
     let prev_dark = app.app_state.active_tokens.dark;
+    let was_find_capturing = app
+        .app_state
+        .focused_terminal()
+        .is_some_and(feature_terminal_surface::TerminalSurfaceState::is_find_capturing);
+    let was_snippet_editor_open = app.app_state.snippets.is_editor_open();
     let changed = app.step_tick(now, app.last_dark);
     if app.app_state.active_tokens.environment != prev_env
         || app.app_state.active_tokens.dark != prev_dark
     {
         tx.instant();
+    }
+    let now_find_capturing = app
+        .app_state
+        .focused_terminal()
+        .is_some_and(feature_terminal_surface::TerminalSurfaceState::is_find_capturing);
+    if now_find_capturing && !was_find_capturing {
+        tx.focus_when_shown_in(
+            feature_terminal_surface::TERMINAL_FIND_INPUT_KEY,
+            "input",
+            false,
+        );
+    }
+    if app.app_state.snippets.is_editor_open() && !was_snippet_editor_open {
+        tx.focus_when_shown_in(
+            feature_snippets::SNIPPETS_EDITOR_NAME_INPUT_KEY,
+            "input",
+            false,
+        );
     }
     app.flush_platform_effects(tx);
     changed
@@ -871,75 +982,89 @@ fn build_workspace_tab_bar(
             let has_right_tabs = tab_idx + 1 < tab_count;
             let has_other_tabs = tab_count > 1;
             let can_close_all = !allows_loopback || tab_count > 1;
-            TabItem::new(tab_item_id(tab_id), label)
+            let cmd_alert = app.app_state.tab_command_alert(tab_id);
+            let tab_status = cmd_alert.map(|alert| {
+                if alert.is_error() {
+                    TabItemStatus::Failed
+                } else {
+                    TabItemStatus::Saved
+                }
+            });
+            let mut item = TabItem::new(tab_item_id(tab_id), label)
                 .avatar(dot)
+                .status(tab_status)
                 .closable(can_close)
-                .marked(ctx_menu_tab == Some(tab_id))
-                .decorate(move |tab_el, _density| {
-                    tab_el.on_secondary_press(
-                        move |app: &mut DesktopApp, p: PointerPress, tx: &mut Tx| {
-                            app.app_state.shell_ui.close_all_popovers();
-                            app.app_state.shell_ui.context_menu_tab = Some(tab_id);
-                            app.app_state.shell_ui.context_menu = Some(ContextMenuState {
-                                x: p.x,
-                                y: p.y,
-                                items: vec![
-                                    ContextMenuEntry::Action {
-                                        label: "复制标签（复用会话）".to_owned(),
-                                        kbd: None,
-                                        danger: false,
-                                        disabled: !has_host && !allows_loopback,
-                                        action: ContextMenuAction::DuplicateTabMux(tab_id),
-                                    },
-                                    ContextMenuEntry::Action {
-                                        label: "重新连接".to_owned(),
-                                        kbd: None,
-                                        danger: false,
-                                        disabled: !has_host,
-                                        action: ContextMenuAction::ReconnectTabHost(tab_id),
-                                    },
-                                    ContextMenuEntry::Action {
-                                        label: "拆分为独立窗口".to_owned(),
-                                        kbd: None,
-                                        danger: false,
-                                        disabled: !has_other_tabs,
-                                        action: ContextMenuAction::TearOffTab(tab_id),
-                                    },
-                                    ContextMenuEntry::Divider,
-                                    ContextMenuEntry::Action {
-                                        label: "关闭当前标签".to_owned(),
-                                        kbd: None,
-                                        danger: false,
-                                        disabled: !can_close,
-                                        action: ContextMenuAction::CloseTab(tab_id),
-                                    },
-                                    ContextMenuEntry::Action {
-                                        label: "关闭其他标签".to_owned(),
-                                        kbd: None,
-                                        danger: false,
-                                        disabled: !has_other_tabs,
-                                        action: ContextMenuAction::CloseOtherTabs(tab_id),
-                                    },
-                                    ContextMenuEntry::Action {
-                                        label: "关闭右侧标签".to_owned(),
-                                        kbd: None,
-                                        danger: false,
-                                        disabled: !has_right_tabs,
-                                        action: ContextMenuAction::CloseTabsToRight(tab_id),
-                                    },
-                                    ContextMenuEntry::Action {
-                                        label: "关闭所有标签".to_owned(),
-                                        kbd: None,
-                                        danger: true,
-                                        disabled: !can_close_all,
-                                        action: ContextMenuAction::CloseAllTabs,
-                                    },
-                                ],
-                            });
-                            tx.instant();
-                        },
-                    )
-                })
+                .marked(ctx_menu_tab == Some(tab_id));
+            if let Some(alert) = cmd_alert {
+                item = item
+                    .pulse(alert.pulse_seq)
+                    .help_detail(crate::tick::format_command_alert_tooltip(alert));
+            }
+            item.decorate(move |tab_el, _density| {
+                tab_el.on_secondary_press(
+                    move |app: &mut DesktopApp, p: PointerPress, tx: &mut Tx| {
+                        app.app_state.shell_ui.close_all_popovers();
+                        app.app_state.shell_ui.context_menu_tab = Some(tab_id);
+                        app.app_state.shell_ui.context_menu = Some(ContextMenuState {
+                            x: p.x,
+                            y: p.y,
+                            items: vec![
+                                ContextMenuEntry::Action {
+                                    label: "复制标签（复用会话）".to_owned(),
+                                    kbd: None,
+                                    danger: false,
+                                    disabled: !has_host && !allows_loopback,
+                                    action: ContextMenuAction::DuplicateTabMux(tab_id),
+                                },
+                                ContextMenuEntry::Action {
+                                    label: "重新连接".to_owned(),
+                                    kbd: None,
+                                    danger: false,
+                                    disabled: !has_host,
+                                    action: ContextMenuAction::ReconnectTabHost(tab_id),
+                                },
+                                ContextMenuEntry::Action {
+                                    label: "拆分为独立窗口".to_owned(),
+                                    kbd: None,
+                                    danger: false,
+                                    disabled: !has_other_tabs,
+                                    action: ContextMenuAction::TearOffTab(tab_id),
+                                },
+                                ContextMenuEntry::Divider,
+                                ContextMenuEntry::Action {
+                                    label: "关闭当前标签".to_owned(),
+                                    kbd: None,
+                                    danger: false,
+                                    disabled: !can_close,
+                                    action: ContextMenuAction::CloseTab(tab_id),
+                                },
+                                ContextMenuEntry::Action {
+                                    label: "关闭其他标签".to_owned(),
+                                    kbd: None,
+                                    danger: false,
+                                    disabled: !has_other_tabs,
+                                    action: ContextMenuAction::CloseOtherTabs(tab_id),
+                                },
+                                ContextMenuEntry::Action {
+                                    label: "关闭右侧标签".to_owned(),
+                                    kbd: None,
+                                    danger: false,
+                                    disabled: !has_right_tabs,
+                                    action: ContextMenuAction::CloseTabsToRight(tab_id),
+                                },
+                                ContextMenuEntry::Action {
+                                    label: "关闭所有标签".to_owned(),
+                                    kbd: None,
+                                    danger: true,
+                                    disabled: !can_close_all,
+                                    action: ContextMenuAction::CloseAllTabs,
+                                },
+                            ],
+                        });
+                        tx.instant();
+                    },
+                )
+            })
         })
         .collect();
 
@@ -1097,30 +1222,13 @@ fn build_workspace_tab_bar(
         .justify_center()
         .hover_fill(tokens.hover_bg)
         .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
-            if !app.host.allows_loopback_tabs() {
-                if let Some(summary) = app
-                    .app_state
-                    .focused_pane_id()
-                    .and_then(|pid| app.host.summary_for_pane(pid))
-                    .or_else(|| app.host.active_summary())
-                {
-                    let host_id = summary.host_id;
-                    app.app_state.shell_ui.launch_mode = false;
-                    app.app_state.shell_ui.zoomed_pane = None;
-                    app.dispatch_input(
-                        TickInput::Command(AppCommand::OpenHostPane {
-                            host_id,
-                            target: OpenHostTarget::CurrentTabSplit,
-                        }),
-                        tx,
-                    );
-                } else {
-                    app.app_state.shell_ui.close_all_popovers();
-                    app.dispatch_input(TickInput::Command(AppCommand::RequestQuickConnect), tx);
-                }
+            let target = app.app_state.focused_pane_id();
+            if !app.host.allows_loopback_tabs() && target.is_none() {
+                app.app_state.shell_ui.close_all_popovers();
+                app.dispatch_input(TickInput::Command(AppCommand::RequestQuickConnect), tx);
                 return;
             }
-            let target = app.app_state.focused_pane_id().unwrap_or(focused_pane);
+            let target = target.unwrap_or(focused_pane);
             app.app_state.shell_ui.launch_mode = false;
             app.app_state.shell_ui.zoomed_pane = None;
             app.dispatch_input(
@@ -1144,30 +1252,13 @@ fn build_workspace_tab_bar(
         .justify_center()
         .hover_fill(tokens.hover_bg)
         .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
-            if !app.host.allows_loopback_tabs() {
-                if let Some(summary) = app
-                    .app_state
-                    .focused_pane_id()
-                    .and_then(|pid| app.host.summary_for_pane(pid))
-                    .or_else(|| app.host.active_summary())
-                {
-                    let host_id = summary.host_id;
-                    app.app_state.shell_ui.launch_mode = false;
-                    app.app_state.shell_ui.zoomed_pane = None;
-                    app.dispatch_input(
-                        TickInput::Command(AppCommand::OpenHostPane {
-                            host_id,
-                            target: OpenHostTarget::CurrentTabSplit,
-                        }),
-                        tx,
-                    );
-                } else {
-                    app.app_state.shell_ui.close_all_popovers();
-                    app.dispatch_input(TickInput::Command(AppCommand::RequestQuickConnect), tx);
-                }
+            let target = app.app_state.focused_pane_id();
+            if !app.host.allows_loopback_tabs() && target.is_none() {
+                app.app_state.shell_ui.close_all_popovers();
+                app.dispatch_input(TickInput::Command(AppCommand::RequestQuickConnect), tx);
                 return;
             }
-            let target = app.app_state.focused_pane_id().unwrap_or(focused_pane);
+            let target = target.unwrap_or(focused_pane);
             app.app_state.shell_ui.launch_mode = false;
             app.app_state.shell_ui.zoomed_pane = None;
             app.dispatch_input(
@@ -1565,7 +1656,10 @@ fn build_pane_element(
                         kbd: None,
                         danger: false,
                         disabled: false,
-                        action: ContextMenuAction::PaneSplit(pane_id),
+                        action: ContextMenuAction::PaneSplitAxis {
+                            pane_id,
+                            axis: SplitAxis::Horizontal,
+                        },
                     },
                     ContextMenuEntry::Divider,
                     ContextMenuEntry::Action {
@@ -1757,6 +1851,7 @@ fn build_pane_element(
                         y_pt: drag.y,
                         button,
                         mods: translate_rune_mods(drag.press_mods()),
+                        clicks: drag.clicks,
                     }
                 }
                 Phase::Move => TickInput::PanePointerDrag {
@@ -1776,6 +1871,91 @@ fn build_pane_element(
                 },
             };
             app.dispatch_input(input, tx);
+        })
+        .on_secondary_press(move |app: &mut DesktopApp, p: PointerPress, tx: &mut Tx| {
+            if !app.app_state.vault_status.lock_state.is_unlocked()
+                || app.app_state.has_blocking_modal()
+            {
+                return;
+            }
+            let mods = translate_rune_mods(tx.mods());
+            let should_forward = app
+                .app_state
+                .terminal(pane_id)
+                .is_some_and(|s| s.should_forward_mouse_event(mods));
+            if should_forward {
+                return;
+            }
+            let has_selection = app
+                .app_state
+                .terminal(pane_id)
+                .is_some_and(feature_terminal_surface::TerminalSurfaceState::has_selection);
+            app.app_state.shell_ui.close_all_popovers();
+            app.app_state.shell_ui.context_menu_tab = None;
+            app.app_state.shell_ui.context_menu = Some(ContextMenuState {
+                x: p.x,
+                y: p.y,
+                items: vec![
+                    ContextMenuEntry::Action {
+                        label: "复制".to_owned(),
+                        kbd: Some("Ctrl+Shift+C".to_owned()),
+                        danger: false,
+                        disabled: !has_selection,
+                        action: ContextMenuAction::PaneCopy(pane_id),
+                    },
+                    ContextMenuEntry::Action {
+                        label: "粘贴".to_owned(),
+                        kbd: Some("Ctrl+Shift+V".to_owned()),
+                        danger: false,
+                        disabled: false,
+                        action: ContextMenuAction::PanePaste(pane_id),
+                    },
+                    ContextMenuEntry::Action {
+                        label: "在终端中查找选中文本".to_owned(),
+                        kbd: None,
+                        danger: false,
+                        disabled: !has_selection,
+                        action: ContextMenuAction::PaneSearchSelection(pane_id),
+                    },
+                    ContextMenuEntry::Action {
+                        label: "保存选中内容为命令片段".to_owned(),
+                        kbd: None,
+                        danger: false,
+                        disabled: !has_selection,
+                        action: ContextMenuAction::PaneSaveSelectionAsSnippet(pane_id),
+                    },
+                    ContextMenuEntry::Divider,
+                    ContextMenuEntry::Action {
+                        label: "清空终端缓冲".to_owned(),
+                        kbd: None,
+                        danger: false,
+                        disabled: false,
+                        action: ContextMenuAction::PaneClearBuffer(pane_id),
+                    },
+                    ContextMenuEntry::Divider,
+                    ContextMenuEntry::Action {
+                        label: "水平分屏".to_owned(),
+                        kbd: Some("Ctrl+Shift+D".to_owned()),
+                        danger: false,
+                        disabled: false,
+                        action: ContextMenuAction::PaneSplitAxis {
+                            pane_id,
+                            axis: SplitAxis::Horizontal,
+                        },
+                    },
+                    ContextMenuEntry::Action {
+                        label: "垂直分屏".to_owned(),
+                        kbd: Some("Ctrl+Shift+E".to_owned()),
+                        danger: false,
+                        disabled: false,
+                        action: ContextMenuAction::PaneSplitAxis {
+                            pane_id,
+                            axis: SplitAxis::Vertical,
+                        },
+                    },
+                ],
+            });
+            tx.instant();
         })
         .on_pointer_move_local(move |app: &mut DesktopApp, ev, tx: &mut Tx| {
             app.dispatch_input(
@@ -2031,8 +2211,26 @@ fn build_unified_right_drawer(app: &DesktopApp, tokens: &EnvironmentTokens) -> E
                     let items = match target {
                         SftpContextTarget::Entry(entry) => {
                             let is_dir = entry.kind == SftpEntryKind::Directory;
+                            let is_symlink = entry.kind == SftpEntryKind::Symlink;
                             let mut v = Vec::new();
-                            if is_dir {
+                            if is_symlink {
+                                if let Some(dest_path) =
+                                    feature_sftp_browser::SftpBrowserState::symlink_jump_destination(
+                                        &entry,
+                                    )
+                                {
+                                    v.push(ContextMenuEntry::Action {
+                                        label: "跳转到目标位置".to_owned(),
+                                        kbd: None,
+                                        danger: false,
+                                        disabled: false,
+                                        action: ContextMenuAction::SftpJumpToSymlinkTarget {
+                                            host_id,
+                                            dest_path,
+                                        },
+                                    });
+                                }
+                            } else if is_dir {
                                 v.push(ContextMenuEntry::Action {
                                     label: "进入目录".to_owned(),
                                     kbd: None,
@@ -2041,6 +2239,17 @@ fn build_unified_right_drawer(app: &DesktopApp, tokens: &EnvironmentTokens) -> E
                                     action: ContextMenuAction::SftpOpenDir {
                                         host_id,
                                         path: entry.path.clone(),
+                                    },
+                                });
+                                v.push(ContextMenuEntry::Action {
+                                    label: "下载目录到本地".to_owned(),
+                                    kbd: None,
+                                    danger: false,
+                                    disabled: false,
+                                    action: ContextMenuAction::SftpDownload {
+                                        host_id,
+                                        remote_path: entry.path.clone(),
+                                        is_dir: true,
                                     },
                                 });
                             } else {
@@ -2062,7 +2271,17 @@ fn build_unified_right_drawer(app: &DesktopApp, tokens: &EnvironmentTokens) -> E
                                     action: ContextMenuAction::SftpDownload {
                                         host_id,
                                         remote_path: entry.path.clone(),
+                                        is_dir: false,
                                     },
+                                });
+                            }
+                            if !is_symlink {
+                                v.push(ContextMenuEntry::Action {
+                                    label: "修改权限".to_owned(),
+                                    kbd: None,
+                                    danger: false,
+                                    disabled: false,
+                                    action: ContextMenuAction::SftpOpenChmod(entry.path.clone()),
                                 });
                             }
                             v.push(ContextMenuEntry::Action {
@@ -2819,6 +3038,16 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             },
             &mut overlays,
         );
+        feature_sftp_browser::build_sftp_chmod_overlay(
+            app,
+            tokens,
+            |app: &DesktopApp| &app.app_state.sftp,
+            |app: &mut DesktopApp| &mut app.app_state.sftp,
+            |app: &mut DesktopApp, cmd: AppCommand, tx: &mut Tx| {
+                app.dispatch_input(TickInput::Command(cmd), tx);
+            },
+            &mut overlays,
+        );
     }
 
     // Overlay layer 6: Settings Modal & ~/.ssh/config Diagnostics Modal.
@@ -2829,6 +3058,9 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                 active_tab: app.app_state.shell_ui.settings_tab,
                 theme_mode: app.app_state.shell_ui.theme_mode,
                 system_dark,
+                terminal_appearance: &app.app_state.terminal_appearance,
+                terminal_font_family_edit: &app.app_state.shell_ui.terminal_font_family_edit,
+                command_alert_threshold_secs: app.host.command_alert_threshold_secs(),
                 vault_status: &app.app_state.vault_status,
                 vault_security: &app.app_state.shell_ui.vault_security,
                 plugin_settings: app.app_state.plugin_runtime.settings(),
@@ -2855,6 +3087,24 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                         tx.instant();
                     }
                 },
+                on_set_terminal_appearance:
+                    |app: &mut DesktopApp,
+                     settings: app_kernel::TerminalAppearanceSettings,
+                     tx: &mut Tx| {
+                        app.dispatch_input(
+                            TickInput::Command(AppCommand::SetTerminalAppearance(settings)),
+                            tx,
+                        );
+                    },
+                on_set_command_alert_threshold:
+                    |app: &mut DesktopApp, threshold_secs: u64, tx: &mut Tx| {
+                        app.dispatch_input(
+                            TickInput::Command(AppCommand::SetCommandAlertThreshold {
+                                threshold_secs,
+                            }),
+                            tx,
+                        );
+                    },
                 on_toggle_sync_right_drawer: |app: &mut DesktopApp, enabled: bool, tx: &mut Tx| {
                     app.dispatch_input(
                         TickInput::Command(AppCommand::SetSyncRightDrawerAcrossTabs { enabled }),
