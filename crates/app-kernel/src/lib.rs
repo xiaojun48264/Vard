@@ -61,8 +61,12 @@ pub use snippets::{CommandBatchSource, SnippetDraft, SnippetId, SnippetSummary, 
 
 pub mod plugins;
 pub use plugins::{
-    BuiltInRuleSummary, CustomDangerRule, CustomLogHighlightRule, DangerSeverity,
-    HighlightColorPreset, PluginKind, PluginRuntimeStatusProjection, PluginSettings,
+    BuiltInRuleSummary, CustomDangerRule, CustomLogHighlightRule, DEFAULT_PLUGIN_ENTRY,
+    DEFAULT_PLUGIN_PRIORITY, DangerSeverity, DiscoveredPluginSummary, HighlightColorPreset,
+    PluginCapability, PluginKind, PluginManifest, PluginManifestValidationError,
+    PluginRuntimeStatusProjection, PluginSettings, PluginTrustRecord, PluginTrustState,
+    RESERVED_BUILTIN_PLUGIN_IDS, SUPPORTED_PLUGIN_API_VERSION, is_reserved_builtin_plugin_id,
+    is_safe_plugin_entry, is_valid_plugin_id, validate_plugin_manifest,
 };
 
 pub mod terminal_appearance;

@@ -976,13 +976,16 @@ fn encrypted_backup_errors_are_localized_without_internal_jargon() {
 
 #[test]
 fn vault_plugin_settings_deserialize_backward_compatibly_and_roundtrip_encrypted_persistence() {
+    use std::collections::BTreeMap;
+
     use app_kernel::{
         CustomDangerRule, CustomLogHighlightRule, DangerSeverity, HighlightColorPreset,
-        PluginSettings,
+        PluginCapability, PluginSettings, PluginTrustRecord,
     };
     use vault_core::VaultData;
 
-    // 1. Legacy VaultData JSON without `settings.plugins` must default all 3 plugins to enabled.
+    // 1. Legacy VaultData JSON without `settings.plugins` must default all 3 plugins to enabled
+    //    and `trusted_plugins` to empty.
     let legacy_json = r#"{
         "schema_version": 1,
         "groups": [],
@@ -1009,13 +1012,57 @@ fn vault_plugin_settings_deserialize_backward_compatibly_and_roundtrip_encrypted
             .custom_log_highlight_rules
             .is_empty()
     );
+    assert!(decoded.settings.plugins.trusted_plugins.is_empty());
 
-    // 2. Modified plugin toggles and custom rules must persist cleanly across encrypted Vault save/open.
+    // 1b. Pre-Wave-6 VaultData JSON WITH `settings.plugins` but WITHOUT `trusted_plugins` must
+    //     remain 100% backwards-compatible.
+    let pre_wave6_json = r#"{
+        "schema_version": 1,
+        "groups": [],
+        "hosts": [],
+        "snippets": [],
+        "tunnels": [],
+        "settings": {
+            "plugins": {
+                "danger_guard_enabled": true,
+                "log_highlighter_enabled": false,
+                "auto_expect_enabled": true,
+                "custom_danger_rules": [],
+                "custom_log_highlight_rules": []
+            }
+        }
+    }"#;
+    let decoded_pre_wave6: VaultData = serde_json::from_str(pre_wave6_json)
+        .expect("pre-Wave-6 VaultData without trusted_plugins must deserialize");
+    assert!(!decoded_pre_wave6.settings.plugins.log_highlighter_enabled);
+    assert!(
+        decoded_pre_wave6
+            .settings
+            .plugins
+            .trusted_plugins
+            .is_empty()
+    );
+
+    // 2. Modified plugin toggles, custom rules, and SHA-256 TOFU trust records must persist
+    //    cleanly across encrypted Vault save/open.
     let dir = TempDir::new().expect("tempdir");
     let vault_path = dir.path().join("plugins-vault.vard");
     let store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
     let mut session =
         VaultSession::init_default(&vault_path, Arc::clone(&store), 0.0).expect("init vault");
+
+    let mut trusted_plugins = BTreeMap::new();
+    trusted_plugins.insert(
+        "acme-prod-guard".to_owned(),
+        PluginTrustRecord {
+            approved_sha256: "a".repeat(64),
+            approved_capabilities: vec![
+                PluginCapability::DangerGuard,
+                PluginCapability::LogHighlighter,
+            ],
+            enabled: true,
+        },
+    );
 
     let custom_settings = PluginSettings {
         danger_guard_enabled: false,
@@ -1034,6 +1081,7 @@ fn vault_plugin_settings_deserialize_backward_compatibly_and_roundtrip_encrypted
             case_sensitive: true,
             bold: true,
         }],
+        trusted_plugins,
     };
     session.data_mut().expect("unlocked").settings.plugins = custom_settings.clone();
     session.save().expect("save vault with plugin settings");

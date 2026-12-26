@@ -2545,8 +2545,12 @@ version = "0.1.0"
 dependencies = [
  "app-kernel",
  "crossbeam-channel",
+ "hex",
  "regex",
  "rune-psychoscript",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
  "tempfile",
  "thiserror",
  "vt-core",

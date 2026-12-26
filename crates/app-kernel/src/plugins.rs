@@ -1,10 +1,22 @@
 //! Persisted plugin configuration, custom rules, built-in rule summaries, and runtime status
 //! projections shared across `vault-core`, `plugin-runtime`, and `apps/desktop` (`ADR-0003`, `ADR-0004`).
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 use vt_core::Rgb;
+
+/// Current supported `plugin.json` schema / runtime API version (`ADR-0006`).
+pub const SUPPORTED_PLUGIN_API_VERSION: u32 = 1;
+/// Default plugin hook execution priority when omitted from `plugin.json` (lower runs earlier).
+pub const DEFAULT_PLUGIN_PRIORITY: i32 = 100;
+/// Default entry script filename inside a plugin directory when omitted from `plugin.json`.
+pub const DEFAULT_PLUGIN_ENTRY: &str = "index.js";
+/// Reserved built-in Tier-1 plugin identifiers that external user plugins may not shadow.
+pub const RESERVED_BUILTIN_PLUGIN_IDS: [&str; 3] =
+    ["danger-guard", "log-highlighter", "auto-expect"];
 
 /// Supported Tier-1 Psychoscript plugin slots hosted by `plugin-runtime`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -25,8 +37,213 @@ impl PluginKind {
         }
     }
 
+    /// Resolves a canonical built-in plugin ID to its [`PluginKind`].
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "danger-guard" => Some(Self::DangerGuard),
+            "log-highlighter" => Some(Self::LogHighlighter),
+            "auto-expect" => Some(Self::AutoExpect),
+            _ => None,
+        }
+    }
+
     /// All built-in Tier-1 plugin kinds watched by `--plugin-hot`.
     pub const ALL: [Self; 3] = [Self::DangerGuard, Self::LogHighlighter, Self::AutoExpect];
+}
+
+/// Capabilities declared in `plugin.json` and locked by the user's SHA-256 TOFU trust record
+/// (`ADR-0006`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum PluginCapability {
+    DangerGuard,
+    LogHighlighter,
+    AutoExpect,
+    Commands,
+    TerminalHover,
+    HostProvider,
+}
+
+impl PluginCapability {
+    pub const ALL: [Self; 6] = [
+        Self::DangerGuard,
+        Self::LogHighlighter,
+        Self::AutoExpect,
+        Self::Commands,
+        Self::TerminalHover,
+        Self::HostProvider,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::DangerGuard => "danger-guard",
+            Self::LogHighlighter => "log-highlighter",
+            Self::AutoExpect => "auto-expect",
+            Self::Commands => "commands",
+            Self::TerminalHover => "terminal-hover",
+            Self::HostProvider => "host-provider",
+        }
+    }
+}
+
+/// Versioned manifest parsed from `<plugin_dir>/plugin.json` (`ADR-0006`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginManifest {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default = "default_plugin_api_version")]
+    pub api_version: u32,
+    #[serde(default = "default_plugin_entry")]
+    pub entry: String,
+    #[serde(default)]
+    pub capabilities: Vec<PluginCapability>,
+    #[serde(default = "default_plugin_priority")]
+    pub priority: i32,
+    #[serde(default)]
+    pub description: String,
+}
+
+/// Validation errors returned by [`validate_plugin_manifest`].
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum PluginManifestValidationError {
+    #[error("invalid plugin id `{0}`: must match [a-z0-9][a-z0-9_-]{{0,63}}")]
+    InvalidId(String),
+    #[error("plugin id `{0}` collides with a reserved built-in plugin")]
+    ReservedBuiltinId(String),
+    #[error("plugin name must not be empty")]
+    EmptyName,
+    #[error("plugin version must not be empty")]
+    EmptyVersion,
+    #[error("unsupported plugin api_version `{found}` (supported: {supported})")]
+    UnsupportedApiVersion { found: u32, supported: u32 },
+    #[error(
+        "invalid plugin entry path `{0}`: must be a safe single filename inside the plugin directory"
+    )]
+    InvalidEntryPath(String),
+    #[error("plugin manifest must declare at least one capability")]
+    EmptyCapabilities,
+}
+
+/// Returns `true` if `id` matches `[a-z0-9][a-z0-9_-]{0,63}`.
+pub fn is_valid_plugin_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
+}
+
+/// Returns `true` if `id` matches one of the reserved built-in Tier-1 plugin IDs.
+pub fn is_reserved_builtin_plugin_id(id: &str) -> bool {
+    RESERVED_BUILTIN_PLUGIN_IDS.contains(&id)
+}
+
+/// Returns `true` if `entry` is a safe single relative filename without path traversal, directory
+/// separators, drive letters, or control characters.
+pub fn is_safe_plugin_entry(entry: &str) -> bool {
+    if entry.is_empty() || entry.len() > 128 || entry != entry.trim() {
+        return false;
+    }
+    if entry == "."
+        || entry == ".."
+        || entry.contains("..")
+        || entry.contains('/')
+        || entry.contains('\\')
+        || entry.contains(':')
+        || entry.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return false;
+    }
+    let mut components = Path::new(entry).components();
+    matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
+}
+
+/// Validates a parsed [`PluginManifest`] against `ADR-0006` security and compatibility rules.
+///
+/// Set `allow_builtin_override = true` ONLY for opt-in `--plugin-hot` / `--plugins-dir` developer
+/// directories; external user plugin directories (`~/.vard/plugins/`) must pass `false`.
+pub fn validate_plugin_manifest(
+    manifest: &PluginManifest,
+    allow_builtin_override: bool,
+) -> Result<(), PluginManifestValidationError> {
+    if !is_valid_plugin_id(&manifest.id) {
+        return Err(PluginManifestValidationError::InvalidId(
+            manifest.id.clone(),
+        ));
+    }
+    if !allow_builtin_override && is_reserved_builtin_plugin_id(&manifest.id) {
+        return Err(PluginManifestValidationError::ReservedBuiltinId(
+            manifest.id.clone(),
+        ));
+    }
+    if manifest.name.trim().is_empty() {
+        return Err(PluginManifestValidationError::EmptyName);
+    }
+    if manifest.version.trim().is_empty() {
+        return Err(PluginManifestValidationError::EmptyVersion);
+    }
+    if manifest.api_version != SUPPORTED_PLUGIN_API_VERSION {
+        return Err(PluginManifestValidationError::UnsupportedApiVersion {
+            found: manifest.api_version,
+            supported: SUPPORTED_PLUGIN_API_VERSION,
+        });
+    }
+    if !is_safe_plugin_entry(&manifest.entry) {
+        return Err(PluginManifestValidationError::InvalidEntryPath(
+            manifest.entry.clone(),
+        ));
+    }
+    if manifest.capabilities.is_empty() {
+        return Err(PluginManifestValidationError::EmptyCapabilities);
+    }
+    Ok(())
+}
+
+/// Persisted SHA-256 TOFU trust approval record stored inside [`PluginSettings`] in the **Vault**
+/// (`ADR-0006`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginTrustRecord {
+    pub approved_sha256: String,
+    #[serde(default)]
+    pub approved_capabilities: Vec<PluginCapability>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+/// Lifecycle trust status computed for each discovered plugin (`ADR-0006`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PluginTrustState {
+    BuiltIn,
+    Trusted,
+    PendingTrust,
+    ModifiedNeedsReapproval,
+    InvalidManifest,
+}
+
+/// Read-only summary of one discovered plugin exposed via [`PluginRuntimeStatusProjection`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredPluginSummary {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub api_version: u32,
+    pub entry: String,
+    pub capabilities: Vec<PluginCapability>,
+    pub priority: i32,
+    pub description: String,
+    pub root_dir: PathBuf,
+    pub sha256: Option<String>,
+    pub trust_state: PluginTrustState,
+    pub enabled: bool,
+    pub error: Option<String>,
 }
 
 /// Severity level reported by a **Danger Guard** match.
@@ -154,7 +371,8 @@ pub struct CustomLogHighlightRule {
     pub bold: bool,
 }
 
-/// Persisted plugin enablement flags and custom rules stored inside `VaultSettings`.
+/// Persisted plugin enablement flags, custom rules, and SHA-256 TOFU trust records stored inside
+/// `VaultSettings` (`ADR-0006`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PluginSettings {
     #[serde(default = "default_true")]
@@ -167,6 +385,8 @@ pub struct PluginSettings {
     pub custom_danger_rules: Vec<CustomDangerRule>,
     #[serde(default)]
     pub custom_log_highlight_rules: Vec<CustomLogHighlightRule>,
+    #[serde(default)]
+    pub trusted_plugins: BTreeMap<String, PluginTrustRecord>,
 }
 
 impl Default for PluginSettings {
@@ -177,6 +397,7 @@ impl Default for PluginSettings {
             auto_expect_enabled: true,
             custom_danger_rules: Vec::new(),
             custom_log_highlight_rules: Vec::new(),
+            trusted_plugins: BTreeMap::new(),
         }
     }
 }
@@ -208,16 +429,30 @@ pub struct BuiltInRuleSummary {
     pub badge: &'static str,
 }
 
-/// Read-only projection of `plugin-runtime` source and hot-reload status for Settings UI.
+/// Read-only projection of `plugin-runtime` source, discovery, and hot-reload status for Settings UI.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PluginRuntimeStatusProjection {
     pub plugins_dir: Option<PathBuf>,
+    pub user_plugins_dir: Option<PathBuf>,
     pub hot_reload_active: bool,
     pub reload_generation: u64,
     pub last_reload_epoch_secs: Option<u64>,
     pub last_reload_error: Option<String>,
+    pub discovered_plugins: Vec<DiscoveredPluginSummary>,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_plugin_api_version() -> u32 {
+    SUPPORTED_PLUGIN_API_VERSION
+}
+
+fn default_plugin_entry() -> String {
+    DEFAULT_PLUGIN_ENTRY.to_owned()
+}
+
+fn default_plugin_priority() -> i32 {
+    DEFAULT_PLUGIN_PRIORITY
 }

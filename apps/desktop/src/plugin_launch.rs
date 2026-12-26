@@ -98,6 +98,7 @@ impl PluginLaunchConfig {
         });
         PluginRuntimeConfig {
             plugins_dir,
+            user_plugins_dir: plugin_runtime::default_user_plugins_dir(),
             hot_reload: self.hot_reload,
             ..PluginRuntimeConfig::default()
         }
