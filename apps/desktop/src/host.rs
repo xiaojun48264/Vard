@@ -639,6 +639,13 @@ impl DesktopHost {
         initial_wake();
     }
 
+    /// Non-blocking UI wake signal (zero I/O, safe to invoke after first live frame render).
+    pub fn wake_ui(&self) {
+        if let Some(waker) = self.waker_slot.lock().as_ref() {
+            waker();
+        }
+    }
+
     /// Whether this host permits spawning local loopback demo tabs (enabled in tests/scenes,
     /// disabled in real-server native launches).
     pub fn allows_loopback_tabs(&self) -> bool {
@@ -654,6 +661,11 @@ impl DesktopHost {
     /// Mutable reference to the off-UI-thread updater runtime.
     pub fn updater_mut(&mut self) -> &mut DesktopUpdaterRuntime {
         &mut self.updater
+    }
+
+    /// Triggers one-shot off-UI-thread post-boot health confirmation and obsolete version pruning.
+    pub fn confirm_updater_boot_health_async(&mut self) -> bool {
+        self.updater.confirm_boot_health_async()
     }
 
     /// Returns the summary for the currently focused **Pane** (or first available **Pane**), or

@@ -64,6 +64,12 @@ pub const DEFAULT_UPDATE_PUBLIC_KEY_B64: &str = "11qYAYKxCrfVS/7TyWQHOg7hcvPapiM
 pub const VARD_UPDATES_DIR_ENV: &str = "VARD_UPDATES_DIR";
 /// Environment variable exported by `vard-desktop-thin` indicating the running launcher version.
 pub const VARD_LAUNCHER_VERSION_ENV: &str = "VARD_LAUNCHER_VERSION";
+/// Environment variable exported by `vard-desktop-thin` indicating the thin launcher executable
+/// path.
+pub const VARD_LAUNCHER_EXE_ENV: &str = "VARD_LAUNCHER_EXE";
+/// Optional environment variable exported by `vard-desktop-thin` when the current launch rolled
+/// back from a failed staged version.
+pub const VARD_ROLLED_BACK_FROM_ENV: &str = "VARD_ROLLED_BACK_FROM";
 /// Optional environment variable overriding the trusted Ed25519 update public key.
 pub const VARD_UPDATE_PUBLIC_KEY_ENV: &str = "VARD_UPDATE_PUBLIC_KEY";
 
@@ -77,6 +83,12 @@ pub struct UpdaterConfig {
     /// Running thin-launcher semver version (`VARD_LAUNCHER_VERSION` env var when launched via
     /// `vard-desktop-thin`, or `None` when running standalone).
     pub launcher_version: Option<String>,
+    /// Running thin-launcher executable path (`VARD_LAUNCHER_EXE` env var when launched via
+    /// `vard-desktop-thin`, or `None` when running standalone).
+    pub launcher_exe: Option<PathBuf>,
+    /// Version that `vard-desktop-thin` rolled back from during this launch
+    /// (`VARD_ROLLED_BACK_FROM`), if any.
+    pub rolled_back_from: Option<String>,
     /// Target triple key in `latest.json` (defaults to [`current_target_id`]).
     pub target_id: Option<String>,
     /// Default manifest URL used when `UpdateSettings::custom_manifest_url` is `None`.
@@ -97,9 +109,18 @@ impl Default for UpdaterConfig {
             .ok()
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
+        let launcher_exe = std::env::var_os(VARD_LAUNCHER_EXE_ENV)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let rolled_back_from = std::env::var(VARD_ROLLED_BACK_FROM_ENV)
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
         Self {
             current_version: env!("CARGO_PKG_VERSION").to_owned(),
             launcher_version,
+            launcher_exe,
+            rolled_back_from,
             target_id: current_target_id().map(str::to_owned),
             default_manifest_url: DEFAULT_UPDATE_MANIFEST_URL.to_owned(),
             public_key,
@@ -124,12 +145,28 @@ impl UpdaterConfig {
         default_home_dir().join(".vard").join("updates")
     }
 
+    /// Returns `true` when the process was launched via `vard-desktop-thin` with a known launcher
+    /// version capable of A/B DLL swapping.
+    pub fn launched_via_thin_launcher(&self) -> bool {
+        self.launcher_version.is_some()
+    }
+
     /// Effective launcher version used when checking `min_launcher_version`.
     pub fn effective_launcher_version(&self) -> &str {
         self.launcher_version
             .as_deref()
             .unwrap_or(&self.current_version)
     }
+}
+
+/// Summary returned by [`confirm_boot_health_and_prune`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BootHealthConfirmOutcome {
+    /// `true` when `active-release.json` had `pending_health_check == true` and was confirmed.
+    pub confirmed: bool,
+    pub active_version: Option<String>,
+    pub previous_version: Option<String>,
+    pub pruned_versions: Vec<String>,
 }
 
 /// Verified update candidate cached in memory after `latest.json` passes Ed25519 signature check
@@ -152,6 +189,9 @@ pub struct DesktopUpdaterRuntime {
     candidate: Arc<Mutex<Option<VerifiedUpdateCandidate>>>,
     in_flight: Arc<AtomicBool>,
     in_flight_task: Option<JoinHandle<()>>,
+    health_confirm_dispatched: bool,
+    health_in_flight: Arc<AtomicBool>,
+    health_task: Option<JoinHandle<()>>,
     external_rt: Option<tokio::runtime::Handle>,
     owned_rt: Option<tokio::runtime::Runtime>,
 }
@@ -174,6 +214,9 @@ impl DesktopUpdaterRuntime {
             candidate: Arc::new(Mutex::new(None)),
             in_flight: Arc::new(AtomicBool::new(false)),
             in_flight_task: None,
+            health_confirm_dispatched: false,
+            health_in_flight: Arc::new(AtomicBool::new(false)),
+            health_task: None,
             external_rt: None,
             owned_rt: None,
         }
@@ -204,8 +247,70 @@ impl DesktopUpdaterRuntime {
         self.config.launcher_version.clone()
     }
 
+    pub fn launcher_exe(&self) -> Option<&Path> {
+        self.config.launcher_exe.as_deref()
+    }
+
+    pub fn launched_via_thin_launcher(&self) -> bool {
+        self.config.launched_via_thin_launcher()
+    }
+
     pub fn is_in_flight(&self) -> bool {
         self.in_flight.load(AtomicOrdering::Acquire)
+    }
+
+    pub fn is_health_check_in_flight(&self) -> bool {
+        self.health_in_flight.load(AtomicOrdering::Acquire)
+    }
+
+    /// Dispatches one-shot post-boot health confirmation off the Rune UI thread after the first
+    /// live frame renders.
+    ///
+    /// Reads `<updates_dir>/active-release.json`; when `pending_health_check == true`, atomically
+    /// clears `pending_health_check = false` and `boot_attempts = 0`, and prunes obsolete
+    /// `versions/<old>/` directories while preserving `active_version` and `previous_version`.
+    /// When `VARD_ROLLED_BACK_FROM` is set, also emits [`UpdateEvent::RollbackDetected`].
+    pub fn confirm_boot_health_async(&mut self) -> bool {
+        if self.health_confirm_dispatched {
+            return false;
+        }
+        let Some(rt_handle) = self.ensure_runtime_handle() else {
+            return false;
+        };
+
+        self.health_confirm_dispatched = true;
+        self.health_in_flight.store(true, AtomicOrdering::Release);
+
+        let updates_dir = self.config.resolve_updates_dir();
+        let rolled_back_from = self.config.rolled_back_from.clone();
+        let tx_events = self.tx_events.clone();
+        let waker_slot = Arc::clone(&self.waker_slot);
+        let health_in_flight = Arc::clone(&self.health_in_flight);
+
+        self.health_task = Some(rt_handle.spawn(async move {
+            let outcome =
+                tokio::task::spawn_blocking(move || confirm_boot_health_and_prune(&updates_dir))
+                    .await;
+
+            if let Some(failed_version) = rolled_back_from {
+                let active_version = match &outcome {
+                    Ok(Ok(res)) => res.active_version.clone(),
+                    _ => None,
+                };
+                emit_event(
+                    &tx_events,
+                    &waker_slot,
+                    UpdateEvent::RollbackDetected {
+                        failed_version,
+                        active_version,
+                    },
+                );
+            }
+
+            health_in_flight.store(false, AtomicOrdering::Release);
+        }));
+
+        true
     }
 
     /// Clears the cached verified candidate when the user skips `version`.
@@ -405,6 +510,10 @@ impl DesktopUpdaterRuntime {
 impl Drop for DesktopUpdaterRuntime {
     fn drop(&mut self) {
         self.cancel_in_flight();
+        if let Some(handle) = self.health_task.take() {
+            handle.abort();
+        }
+        self.health_in_flight.store(false, AtomicOrdering::Release);
         if let Some(rt) = self.owned_rt.take() {
             // Red Line #4: never block the Rune GPU UI thread on Drop.
             rt.shutdown_background();
@@ -612,6 +721,14 @@ async fn execute_check_for_updates(
                     checked_at_epoch_secs,
                 });
             }
+            // If the process was NOT launched via `vard-desktop-thin`, in-place A/B DLL swap is
+            // unavailable; force the installer upgrade path instead.
+            let (effective_kind, requires_launcher_upgrade) =
+                if !config.launched_via_thin_launcher() {
+                    (UpdateKind::Installer, true)
+                } else {
+                    (effective_kind, requires_launcher_upgrade)
+                };
             Ok(CheckOutcome::Available {
                 candidate: Box::new(VerifiedUpdateCandidate {
                     manifest,
@@ -987,6 +1104,92 @@ pub fn write_active_release_atomic(
         .map_err(|err| format!("原子写入更新状态文件失败：{err}"))?;
 
     Ok(state)
+}
+
+/// Confirms a healthy post-boot startup on disk and prunes obsolete `versions/<old>/` directories.
+///
+/// - Reads `<updates_dir>/active-release.json`; returns default outcome if absent.
+/// - When `pending_health_check == true`, atomically clears `pending_health_check = false` and
+///   `boot_attempts = 0` via sibling temp file + atomic `rename`, then deletes stale version
+///   directories under `<updates_dir>/versions/` while retaining `active_version`,
+///   `previous_version`, and dot-prefixed temporary staging entries.
+pub fn confirm_boot_health_and_prune(
+    updates_dir: &Path,
+) -> Result<BootHealthConfirmOutcome, String> {
+    let active_path = updates_dir.join("active-release.json");
+    let raw = match fs::read_to_string(&active_path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(BootHealthConfirmOutcome::default());
+        }
+        Err(err) => return Err(format!("读取更新状态文件失败：{err}")),
+    };
+
+    let mut state = serde_json::from_str::<ActiveReleaseState>(&raw)
+        .map_err(|err| format!("解析更新状态文件失败：{err}"))?;
+
+    if !state.pending_health_check {
+        return Ok(BootHealthConfirmOutcome {
+            confirmed: false,
+            active_version: state.active_version,
+            previous_version: state.previous_version,
+            pruned_versions: Vec::new(),
+        });
+    }
+
+    state.schema_version = ACTIVE_RELEASE_SCHEMA_VERSION;
+    state.pending_health_check = false;
+    state.boot_attempts = 0;
+    state.updated_at_epoch_secs = now_unix_secs();
+
+    let mut json = serde_json::to_vec_pretty(&state)
+        .map_err(|err| format!("序列化更新状态文件失败：{err}"))?;
+    json.push(b'\n');
+    atomic_write_private(&active_path, &json)
+        .map_err(|err| format!("原子写入更新状态文件失败：{err}"))?;
+
+    let pruned_versions = prune_obsolete_version_dirs(
+        &updates_dir.join("versions"),
+        state.active_version.as_deref(),
+        state.previous_version.as_deref(),
+    );
+
+    Ok(BootHealthConfirmOutcome {
+        confirmed: true,
+        active_version: state.active_version,
+        previous_version: state.previous_version,
+        pruned_versions,
+    })
+}
+
+fn prune_obsolete_version_dirs(
+    versions_dir: &Path,
+    active_version: Option<&str>,
+    previous_version: Option<&str>,
+) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(versions_dir) else {
+        return Vec::new();
+    };
+    let mut pruned = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if name.starts_with('.') {
+            continue;
+        }
+        let keep_active = active_version.is_some_and(|v| v.trim() == name);
+        let keep_previous = previous_version.is_some_and(|v| v.trim() == name);
+        if keep_active || keep_previous {
+            continue;
+        }
+        if path.is_dir() && fs::remove_dir_all(&path).is_ok() {
+            pruned.push(name);
+        }
+    }
+    pruned.sort();
+    pruned
 }
 
 fn sanitize_version_for_path(version: &str) -> Result<String, String> {
