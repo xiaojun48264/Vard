@@ -162,11 +162,18 @@ pub static CHEVRON_UP: Icon = Icon {
     body: r#"<path d="M4 10L8 6L12 10" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
-/// Downward chevron icon (next search match).
+/// Downward chevron icon (next search match / expanded disclosure).
 pub static CHEVRON_DOWN: Icon = Icon {
     name: "vard-chevron-down",
     view: 16.0,
     body: r#"<path d="M4 6L8 10L12 6" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Right-pointing chevron icon (collapsed disclosure).
+pub static CHEVRON_RIGHT: Icon = Icon {
+    name: "vard-chevron-right",
+    view: 16.0,
+    body: r#"<path d="M6 4L10 8L6 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
 /// Upload arrow icon.

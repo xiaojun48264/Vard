@@ -1139,17 +1139,21 @@ fn auto_tmux_attach_mode_preserves_scrollback_and_runs_tmux_attach_after_reconne
                 .terminal(PaneId(1))
                 .map(|t| t.snapshot().grid.plain_text())
                 .unwrap_or_default();
-            text.contains("KEEP-TMUX-HISTORY") && text.contains("tmux attach -t 'prod-ops'")
+            text.contains("SHELL-GEN-2")
+                && text.contains("KEEP-TMUX-HISTORY")
+                && text.contains("tmux attach -t 'prod-ops'")
         },
     );
 
     let received_inputs =
         server_rt.block_on(async { metrics.pty_received_inputs.lock().await.clone() });
+    let tmux_count = received_inputs
+        .iter()
+        .filter(|s| s.contains("tmux attach -t 'prod-ops' || tmux new -s 'prod-ops'"))
+        .count();
     assert!(
-        received_inputs
-            .iter()
-            .any(|s| s.contains("tmux attach -t 'prod-ops' || tmux new -s 'prod-ops'")),
-        "expected server PTY to receive automatic tmux attach command, got {received_inputs:?}"
+        tmux_count >= 2,
+        "expected server PTY to receive automatic tmux attach command on both initial open and reconnect, got {received_inputs:?}"
     );
     let final_text = state
         .terminal(PaneId(1))

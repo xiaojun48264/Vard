@@ -33,9 +33,18 @@ use vault_core::{
 
 struct GatedSecretStore {
     inner: InMemorySecretStore,
-    gate_set: parking_lot::Mutex<Option<(crossbeam_channel::Sender<()>, crossbeam_channel::Receiver<()>)>>,
-    gate_delete:
-        parking_lot::Mutex<Option<(crossbeam_channel::Sender<()>, crossbeam_channel::Receiver<()>)>>,
+    gate_set: parking_lot::Mutex<
+        Option<(
+            crossbeam_channel::Sender<()>,
+            crossbeam_channel::Receiver<()>,
+        )>,
+    >,
+    gate_delete: parking_lot::Mutex<
+        Option<(
+            crossbeam_channel::Sender<()>,
+            crossbeam_channel::Receiver<()>,
+        )>,
+    >,
 }
 
 impl GatedSecretStore {
@@ -47,14 +56,24 @@ impl GatedSecretStore {
         }
     }
 
-    fn arm_delete_gate(&self) -> (crossbeam_channel::Receiver<()>, crossbeam_channel::Sender<()>) {
+    fn arm_delete_gate(
+        &self,
+    ) -> (
+        crossbeam_channel::Receiver<()>,
+        crossbeam_channel::Sender<()>,
+    ) {
         let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
         let (release_tx, release_rx) = crossbeam_channel::bounded(1);
         *self.gate_delete.lock() = Some((entered_tx, release_rx));
         (entered_rx, release_tx)
     }
 
-    fn arm_set_gate(&self) -> (crossbeam_channel::Receiver<()>, crossbeam_channel::Sender<()>) {
+    fn arm_set_gate(
+        &self,
+    ) -> (
+        crossbeam_channel::Receiver<()>,
+        crossbeam_channel::Sender<()>,
+    ) {
         let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
         let (release_tx, release_rx) = crossbeam_channel::bounded(1);
         *self.gate_set.lock() = Some((entered_tx, release_rx));
@@ -95,10 +114,7 @@ impl SecretStore for GatedSecretStore {
     }
 }
 
-fn make_vault_config(
-    dir: &TempDir,
-    store: Arc<InMemorySecretStore>,
-) -> VaultBootstrapConfig {
+fn make_vault_config(dir: &TempDir, store: Arc<InMemorySecretStore>) -> VaultBootstrapConfig {
     let home_dir = dir.path().join("home");
     std::fs::create_dir_all(home_dir.join(".ssh")).expect("create .ssh");
     VaultBootstrapConfig {
@@ -275,7 +291,7 @@ fn settings_four_tabs_align_nav_indicator_and_vault_popover_jumps_directly_to_va
 
 #[test]
 fn enable_master_password_validates_inputs_switches_to_argon2_defaults_auto_lock_and_updates_popover_and_lock_screen()
-{
+ {
     let dir = TempDir::new().expect("tempdir");
     let store = Arc::new(InMemorySecretStore::new());
     let config = make_vault_config(&dir, store);
@@ -309,6 +325,9 @@ fn enable_master_password_validates_inputs_switches_to_argon2_defaults_auto_lock
             identity_file: None,
             password: None,
             passphrase: None,
+            totp_secret: None,
+            clear_totp_secret: false,
+            forward_agent: None,
             export_to_ssh_config: false,
             strict_danger_guard: false,
             auto_expect: false,
@@ -325,7 +344,10 @@ fn enable_master_password_validates_inputs_switches_to_argon2_defaults_auto_lock
     click_key(&mut rt, VAULT_POPOVER_SECURITY_SETTINGS_BTN_KEY, &mut t);
     assert!(rt.presented(SETTINGS_VAULT_NEW_PASSWORD_KEY).is_some());
     assert!(rt.presented(SETTINGS_VAULT_CONFIRM_PASSWORD_KEY).is_some());
-    assert!(rt.presented(SETTINGS_VAULT_PASSWORD_SUBMIT_BTN_KEY).is_some());
+    assert!(
+        rt.presented(SETTINGS_VAULT_PASSWORD_SUBMIT_BTN_KEY)
+            .is_some()
+    );
 
     // 1. Short password (< 6 chars) must show inline validation error and NOT switch mode.
     rt.update(|app, _| {
@@ -673,7 +695,12 @@ fn change_and_disable_master_password_work_directly_while_unlocked_and_clear_sen
     assert!(
         wait_until_runtime(&mut rt, &mut t, |app| {
             !app.app_state.shell_ui.vault_security.in_flight
-                && app.app_state.shell_ui.vault_security.status_notice.is_some()
+                && app
+                    .app_state
+                    .shell_ui
+                    .vault_security
+                    .status_notice
+                    .is_some()
         }),
         "off-thread master password rotation must complete cleanly"
     );
@@ -1014,11 +1041,12 @@ fn idle_auto_lock_timeout_selector_updates_and_persists_in_both_keyring_and_argo
     rt.frame(t);
     assert!(
         wait_until_runtime(&mut rt, &mut t, |_app| {
-            let Ok(mut reopened) = VaultSession::open(&vault_path, store.clone(), 0.0)
-            else {
+            let Ok(mut reopened) = VaultSession::open(&vault_path, store.clone(), 0.0) else {
                 return false;
             };
-            reopened.unlock_with_password("AutoLock-Pass-1!", 0.0).is_ok()
+            reopened
+                .unlock_with_password("AutoLock-Pass-1!", 0.0)
+                .is_ok()
                 && reopened
                     .data()
                     .ok()
@@ -1035,11 +1063,12 @@ fn idle_auto_lock_timeout_selector_updates_and_persists_in_both_keyring_and_argo
     rt.frame(t);
     assert!(
         wait_until_runtime(&mut rt, &mut t, |_app| {
-            let Ok(mut reopened) = VaultSession::open(&vault_path, store.clone(), 0.0)
-            else {
+            let Ok(mut reopened) = VaultSession::open(&vault_path, store.clone(), 0.0) else {
                 return false;
             };
-            reopened.unlock_with_password("AutoLock-Pass-1!", 0.0).is_ok()
+            reopened
+                .unlock_with_password("AutoLock-Pass-1!", 0.0)
+                .is_ok()
                 && reopened
                     .data()
                     .ok()

@@ -1020,10 +1020,20 @@ impl VaultHost for DesktopHost {
         self.vault.default_ssh_key_dir()
     }
 
+    fn totp_preview_for_host(&self, host_id: HostId) -> Option<(String, u64)> {
+        self.vault.totp_preview_for_host(host_id)
+    }
+
     fn upsert_host(&mut self, draft: HostDraft) -> Result<HostId, String> {
         let host_id = self.vault.upsert_host(draft)?;
         self.strict_danger_guard_overrides.remove(&host_id);
         self.auto_expect_overrides.remove(&host_id);
+        if let Some(bridge) = self.session_bridge.as_mut()
+            && let Some((auto_tmux, forward_agent)) =
+                self.vault.host_auto_tmux_and_forward_agent(host_id)
+        {
+            bridge.update_host_pane_settings(host_id, auto_tmux, forward_agent);
+        }
         Ok(host_id)
     }
 

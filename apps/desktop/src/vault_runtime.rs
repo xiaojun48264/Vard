@@ -631,6 +631,19 @@ impl VaultRuntime {
         if alias.is_empty() {
             return Err("主机别名不能为空".to_owned());
         }
+        let validated_totp = if draft.clear_totp_secret {
+            None
+        } else if let Some(secret) = draft.totp_secret.as_ref() {
+            let trimmed = secret.expose().trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                app_kernel::validate_totp_base32(trimmed)?;
+                Some(SecretString::new(trimmed))
+            }
+        } else {
+            None
+        };
         let data = self.current_data_mut()?;
 
         // Update by explicit Vault HostId, or by matching existing Vault alias (prevents duplicate overrides).
@@ -680,6 +693,14 @@ impl VaultRuntime {
                 }
             } else {
                 entry.passphrase = None;
+            }
+            if draft.clear_totp_secret {
+                entry.totp_secret = None;
+            } else if let Some(totp) = validated_totp {
+                entry.totp_secret = Some(totp);
+            }
+            if let Some(fa) = draft.forward_agent {
+                entry.forward_agent = Some(fa);
             }
             entry.export_to_ssh_config = draft.export_to_ssh_config;
             entry.strict_danger_guard = draft.strict_danger_guard;
@@ -732,8 +753,8 @@ impl VaultRuntime {
             } else {
                 None
             },
-            totp_secret: None,
-            forward_agent: None,
+            totp_secret: validated_totp,
+            forward_agent: draft.forward_agent,
             export_to_ssh_config: draft.export_to_ssh_config,
             strict_danger_guard: draft.strict_danger_guard,
             auto_expect: draft.auto_expect,
@@ -944,6 +965,7 @@ impl VaultRuntime {
         );
         connect.second_factor = second_factor;
         connect.known_hosts_path = known_hosts_path.clone();
+        connect.forward_agent = target.forward_agent.unwrap_or(false);
         connect.auto_tmux_session = target
             .auto_tmux_session
             .as_deref()
@@ -1086,6 +1108,12 @@ impl VaultRuntime {
     /// Generates the live RFC 6238 TOTP code for `host_id` when a valid Base32 `totp_secret` is
     /// configured on that **Host** in the unlocked **Vault**.
     pub fn current_totp_for_host(&self, host_id: HostId) -> Option<String> {
+        self.totp_preview_for_host(host_id).map(|(code, _)| code)
+    }
+
+    /// Generates `(6-digit code, remaining_secs)` (`1..=30`) for `host_id` when a valid Base32
+    /// `totp_secret` is persisted in the unlocked **Vault**, without exposing the raw secret.
+    pub fn totp_preview_for_host(&self, host_id: HostId) -> Option<(String, u64)> {
         let entry = self
             .current_data()?
             .hosts
@@ -1095,8 +1123,17 @@ impl VaultRuntime {
         if secret_str.is_empty() {
             return None;
         }
-        let secret = TotpSecret::from_base32(secret_str).ok()?;
-        TotpConfig::new_sha1_6digit(secret).generate_now().ok()
+        app_kernel::totp_preview_now(secret_str).ok()
+    }
+
+    /// Returns the effective `(auto_tmux_session, forward_agent)` settings for `host_id`.
+    pub fn host_auto_tmux_and_forward_agent(
+        &self,
+        host_id: HostId,
+    ) -> Option<(Option<String>, bool)> {
+        let merged = self.merged_hosts();
+        let host = merged.into_iter().find(|h| h.host_id == host_id)?;
+        Some((host.auto_tmux_session, host.forward_agent.unwrap_or(false)))
     }
 
     pub fn has_active_dek(&self) -> bool {
@@ -1505,9 +1542,7 @@ impl VaultRuntime {
                         .data()
                         .ok()
                         .is_some_and(|d| d.settings.auto_lock_timeout_secs.is_none());
-                if should_default_auto_lock
-                    && let Ok(data) = session.data_mut()
-                {
+                if should_default_auto_lock && let Ok(data) = session.data_mut() {
                     data.settings.auto_lock_timeout_secs =
                         Some(DEFAULT_ARGON2_AUTO_LOCK_TIMEOUT_SECS);
                 }
@@ -1912,19 +1947,11 @@ fn resolve_auth_for_host(
                     },
                     totp_mode,
                 )
-            } else if let Some(totp) = totp_mode {
-                (SshAuthMethod::Totp(totp), None)
             } else {
-                (SshAuthMethod::Agent(AgentConnector::System), None)
+                (SshAuthMethod::Agent(AgentConnector::System), totp_mode)
             }
         }
-        HostAuthMode::Agent => {
-            if let Some(totp) = totp_mode {
-                (SshAuthMethod::Totp(totp), None)
-            } else {
-                (SshAuthMethod::Agent(AgentConnector::System), None)
-            }
-        }
+        HostAuthMode::Agent => (SshAuthMethod::Agent(AgentConnector::System), totp_mode),
     }
 }
 

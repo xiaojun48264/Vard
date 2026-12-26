@@ -90,7 +90,9 @@ pub struct HostSummary {
     pub jump_chain: Vec<String>,
     pub auth_mode: HostAuthMode,
     pub has_saved_password: bool,
+    pub has_saved_totp: bool,
     pub identity_file: Option<String>,
+    pub forward_agent: bool,
     pub export_to_ssh_config: bool,
     pub strict_danger_guard: bool,
     pub auto_expect: bool,
@@ -120,6 +122,13 @@ pub struct HostDraft {
     pub identity_file: Option<String>,
     pub password: Option<RedactedString>,
     pub passphrase: Option<RedactedString>,
+    /// Optional Base32 TOTP secret to set/replace (`None` or blank preserves existing secret on
+    /// edit unless `clear_totp_secret` is `true`).
+    pub totp_secret: Option<RedactedString>,
+    /// Explicit flag to remove an existing saved TOTP secret on edit.
+    pub clear_totp_secret: bool,
+    /// Optional SSH Agent forwarding override (`None` inherits/keeps default `false`).
+    pub forward_agent: Option<bool>,
     pub export_to_ssh_config: bool,
     pub strict_danger_guard: bool,
     pub auto_expect: bool,
@@ -207,6 +216,11 @@ pub trait VaultHost {
     /// falling back to the user's home directory). Resolved off the UI thread during bootstrap
     /// or reload so UI handlers never perform synchronous filesystem probes.
     fn default_ssh_key_dir(&self) -> Option<PathBuf> {
+        None
+    }
+    /// Returns the live 6-digit RFC 6238 TOTP code and remaining seconds (`1..=30`) for a saved
+    /// **Host** without ever exposing the raw TOTP secret key.
+    fn totp_preview_for_host(&self, _host_id: HostId) -> Option<(String, u64)> {
         None
     }
     fn upsert_host(&mut self, _draft: HostDraft) -> Result<HostId, String> {
