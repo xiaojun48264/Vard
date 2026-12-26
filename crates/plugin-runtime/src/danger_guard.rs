@@ -107,7 +107,7 @@ pub fn validate_custom_danger_pattern(pattern: &str) -> Result<Regex, String> {
             regex::Error::CompiledTooBig(_) => {
                 "无效的正则表达式：表达式过于复杂，超出安全编译大小限制。".to_owned()
             }
-            other => format!("无效的正则表达式：{other}"),
+            _ => "无效的正则表达式：语法不正确，请检查括号与转义字符。".to_owned(),
         })
 }
 

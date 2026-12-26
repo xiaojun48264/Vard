@@ -224,16 +224,33 @@ impl HostExplorerState {
         let filter_changed = self.sidebar_filter_edit.text != self.last_sidebar_filter;
 
         let mut totp_preview_changed = false;
-        if self.editor.open
-            && self.editor.has_saved_totp
-            && !self.editor.clear_totp_secret
-            && self.editor.totp_secret.trim().is_empty()
-            && let Some(host_id) = self.editor.editing_host_id
-        {
-            let latest_preview = host.totp_preview_for_host(host_id);
-            if latest_preview != self.editor.saved_totp_preview {
-                self.editor.saved_totp_preview = latest_preview;
-                totp_preview_changed = true;
+        if self.editor.open {
+            if !self.editor.totp_secret.trim().is_empty() {
+                let now_unix_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let latest_live =
+                    app_kernel::totp_preview_at(&self.editor.totp_secret, now_unix_secs).ok();
+                if latest_live != self.editor.live_totp_preview {
+                    self.editor.live_totp_preview = latest_live;
+                    totp_preview_changed = true;
+                }
+            } else {
+                if self.editor.live_totp_preview.is_some() {
+                    self.editor.live_totp_preview = None;
+                    totp_preview_changed = true;
+                }
+                if self.editor.has_saved_totp
+                    && !self.editor.clear_totp_secret
+                    && let Some(host_id) = self.editor.editing_host_id
+                {
+                    let latest_preview = host.totp_preview_for_host(host_id);
+                    if latest_preview != self.editor.saved_totp_preview {
+                        self.editor.saved_totp_preview = latest_preview;
+                        totp_preview_changed = true;
+                    }
+                }
             }
         }
 

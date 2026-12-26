@@ -117,6 +117,17 @@ pub struct ImeComposition {
     pub cursor_range: Option<(usize, usize)>,
 }
 
+/// Bundled optional callbacks and input element for the in-terminal Find bar.
+#[derive(Default)]
+pub struct FindBarActions {
+    pub on_prev: Option<TxHandler>,
+    pub on_next: Option<TxHandler>,
+    pub on_toggle_case: Option<TxHandler>,
+    pub on_toggle_regex: Option<TxHandler>,
+    pub on_close: Option<TxHandler>,
+    pub find_input_el: Option<El>,
+}
+
 /// Pre-erased optional callbacks for the quiet 27px **Pane** micro-header controls (`ADR-0003`).
 #[derive(Default)]
 pub struct PaneHeaderActions {
@@ -1424,17 +1435,19 @@ impl TerminalSurfaceState {
     }
 
     /// Builds the floating in-terminal Find bar (`Ctrl+Shift+F`) shown beneath the 27px header.
-    #[allow(clippy::too_many_arguments)]
     pub fn build_find_bar(
         &self,
         tokens: &EnvironmentTokens,
-        on_prev: Option<TxHandler>,
-        on_next: Option<TxHandler>,
-        on_toggle_case: Option<TxHandler>,
-        on_toggle_regex: Option<TxHandler>,
-        on_close: Option<TxHandler>,
-        find_input_el: Option<El>,
+        actions: FindBarActions,
     ) -> Option<El> {
+        let FindBarActions {
+            on_prev,
+            on_next,
+            on_toggle_case,
+            on_toggle_regex,
+            on_close,
+            find_input_el,
+        } = actions;
         if !self.focused || !self.find_open {
             return None;
         }
@@ -1801,12 +1814,14 @@ impl TerminalSurfaceState {
         inline_banner: Option<El>,
     ) -> El {
         let is_split = actions.is_split;
-        let on_find_prev = actions.on_find_prev.take();
-        let on_find_next = actions.on_find_next.take();
-        let on_find_case = actions.on_find_toggle_case.take();
-        let on_find_regex = actions.on_find_toggle_regex.take();
-        let on_find_close = actions.on_find_close.take();
-        let find_input_el = actions.find_input_el.take();
+        let find_actions = FindBarActions {
+            on_prev: actions.on_find_prev.take(),
+            on_next: actions.on_find_next.take(),
+            on_toggle_case: actions.on_find_toggle_case.take(),
+            on_toggle_regex: actions.on_find_toggle_regex.take(),
+            on_close: actions.on_find_close.take(),
+            find_input_el: actions.find_input_el.take(),
+        };
 
         let pane_badge = EnvironmentTokens::badge_for(summary.environment, tokens.dark);
         let (border_w, border_color) = if self.focused {
@@ -1869,15 +1884,7 @@ impl TerminalSurfaceState {
 
         inner = inner.child(self.build_header_with_actions(summary, tokens, actions));
 
-        if let Some(find_bar) = self.build_find_bar(
-            tokens,
-            on_find_prev,
-            on_find_next,
-            on_find_case,
-            on_find_regex,
-            on_find_close,
-            find_input_el,
-        ) {
+        if let Some(find_bar) = self.build_find_bar(tokens, find_actions) {
             inner = inner.child(find_bar);
         }
         if let Some(banner) = inline_banner {

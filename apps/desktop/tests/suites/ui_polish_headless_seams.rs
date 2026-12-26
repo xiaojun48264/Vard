@@ -143,10 +143,9 @@ fn all_modals_center_with_safe_margin_and_fit_short_viewport_with_scrolling() {
 
         // 1. Host Editor modal: centered, within 16px safe margin, scrollable body, footer pinned inside panel.
         rt.update(|app, _tx| {
-            app.app_state
-                .push_input(TickInput::HostExplorer(HostExplorerAction::OpenNewHostEditor {
-                    group_id: None,
-                }));
+            app.app_state.push_input(TickInput::HostExplorer(
+                HostExplorerAction::OpenNewHostEditor { group_id: None },
+            ));
             app.step_tick_for_test(t);
         });
         rt.frame(t);
@@ -185,8 +184,9 @@ fn all_modals_center_with_safe_margin_and_fit_short_viewport_with_scrolling() {
         rt.frame(t);
         assert_centered_with_margin(&rt, HOST_GROUP_EDITOR_PANEL_KEY, win_w, win_h, 16.0);
         rt.update(|app, _tx| {
-            app.app_state
-                .push_input(TickInput::HostExplorer(HostExplorerAction::CloseGroupEditor));
+            app.app_state.push_input(TickInput::HostExplorer(
+                HostExplorerAction::CloseGroupEditor,
+            ));
             app.step_tick_for_test(t);
         });
         t += 0.05;
@@ -195,8 +195,9 @@ fn all_modals_center_with_safe_margin_and_fit_short_viewport_with_scrolling() {
 
         // 3. Quick Connect (Cmd/Ctrl+K): vertically & horizontally centered within 16px safe margin.
         rt.update(|app, _tx| {
-            app.app_state
-                .push_input(TickInput::HostExplorer(HostExplorerAction::OpenQuickConnect));
+            app.app_state.push_input(TickInput::HostExplorer(
+                HostExplorerAction::OpenQuickConnect,
+            ));
             app.step_tick_for_test(t);
         });
         t += 0.05;
@@ -206,8 +207,9 @@ fn all_modals_center_with_safe_margin_and_fit_short_viewport_with_scrolling() {
         rt.frame(t);
         assert_centered_with_margin(&rt, QUICK_CONNECT_PANEL_KEY, win_w, win_h, 16.0);
         rt.update(|app, _tx| {
-            app.app_state
-                .push_input(TickInput::HostExplorer(HostExplorerAction::CloseQuickConnect));
+            app.app_state.push_input(TickInput::HostExplorer(
+                HostExplorerAction::CloseQuickConnect,
+            ));
             app.step_tick_for_test(t);
         });
         t += 0.05;
@@ -223,7 +225,8 @@ fn all_modals_center_with_safe_margin_and_fit_short_viewport_with_scrolling() {
         rt.settle_all();
         t += 0.05;
         rt.frame(t);
-        let settings_rect = assert_centered_with_margin(&rt, SETTINGS_MODAL_KEY, win_w, win_h, 16.0);
+        let settings_rect =
+            assert_centered_with_margin(&rt, SETTINGS_MODAL_KEY, win_w, win_h, 16.0);
         let settings_footer = rt
             .presented("settings-modal-footer")
             .expect("settings footer pinned")
@@ -349,10 +352,9 @@ fn host_editor_group_combobox_searches_nested_paths_clears_to_none_and_escapes_s
     let mut t = 0.0;
     rt.update(|app, _tx| {
         app.step_tick_for_test(t);
-        app.app_state
-            .push_input(TickInput::HostExplorer(HostExplorerAction::OpenNewHostEditor {
-                group_id: None,
-            }));
+        app.app_state.push_input(TickInput::HostExplorer(
+            HostExplorerAction::OpenNewHostEditor { group_id: None },
+        ));
         app.step_tick_for_test(t);
     });
     rt.frame(t);
@@ -506,12 +508,14 @@ fn scrim_click_outside_blocks_form_and_safety_modals_but_dismisses_browse_overla
 
     // 1. Host Editor: scrim click must NOT close or lose typed alias; Esc closes cleanly.
     rt.update(|app, _tx| {
-        app.app_state
-            .push_input(TickInput::HostExplorer(HostExplorerAction::OpenNewHostEditor {
-                group_id: None,
-            }));
+        app.app_state.push_input(TickInput::HostExplorer(
+            HostExplorerAction::OpenNewHostEditor { group_id: None },
+        ));
         app.step_tick_for_test(t);
-        app.app_state.host_explorer.editor_mut().push_text("prod-db");
+        app.app_state
+            .host_explorer
+            .editor_mut()
+            .push_text("prod-db");
     });
     t += 0.05;
     rt.frame(t);
@@ -556,7 +560,10 @@ fn scrim_click_outside_blocks_form_and_safety_modals_but_dismisses_browse_overla
         rt.state.app_state.host_explorer.is_group_editor_open(),
         "Group Editor must ignore clicks on backdrop scrim"
     );
-    assert_eq!(rt.state.app_state.host_explorer.group_editor().name, "Infra");
+    assert_eq!(
+        rt.state.app_state.host_explorer.group_editor().name,
+        "Infra"
+    );
     rt.key(KeyEvent {
         key: Key::Escape,
         mods: Mods::NONE,
@@ -665,8 +672,9 @@ fn scrim_click_outside_blocks_form_and_safety_modals_but_dismisses_browse_overla
 
     // 5. Browse / lookup overlays (Quick Connect, Settings, SSH Diagnostics) MUST dismiss on scrim click.
     rt.update(|app, _tx| {
-        app.app_state
-            .push_input(TickInput::HostExplorer(HostExplorerAction::OpenQuickConnect));
+        app.app_state.push_input(TickInput::HostExplorer(
+            HostExplorerAction::OpenQuickConnect,
+        ));
         app.step_tick_for_test(t);
     });
     t += 0.05;
@@ -733,10 +741,9 @@ fn sliding_background_indicators_glide_across_all_segmented_tabs_and_settings_na
 
     // 1. Host Editor: Auth Mode Tabs & Environment segmented sliding indicators.
     rt.update(|app, _tx| {
-        app.app_state
-            .push_input(TickInput::HostExplorer(HostExplorerAction::OpenNewHostEditor {
-                group_id: None,
-            }));
+        app.app_state.push_input(TickInput::HostExplorer(
+            HostExplorerAction::OpenNewHostEditor { group_id: None },
+        ));
         app.step_tick_for_test(t);
     });
     t += 0.05;
@@ -937,8 +944,7 @@ fn context_menu_items_have_consistent_vertical_spacing_and_clamp_to_window() {
         let k1 = format!("ctx-menu-item-{}", idx + 1);
         if let (Some((r0, _)), Some((r1, _))) = (rt.presented(&k0), rt.presented(&k1)) {
             assert!(
-                r0[1] >= menu_rect[1] - 0.5
-                    && r1[1] + r1[3] <= menu_rect[1] + menu_rect[3] + 0.5,
+                r0[1] >= menu_rect[1] - 0.5 && r1[1] + r1[3] <= menu_rect[1] + menu_rect[3] + 0.5,
                 "context menu items must stay inside menu container: r0={r0:?}, r1={r1:?}, menu={menu_rect:?}"
             );
             let gap = r1[1] - (r0[1] + r0[3]);
@@ -1059,10 +1065,9 @@ fn host_editor_combobox_options_have_vertical_spacing_and_preserve_scroll_and_bo
     let mut t = 0.0;
     rt.update(|app, _tx| {
         app.step_tick_for_test(t);
-        app.app_state
-            .push_input(TickInput::HostExplorer(HostExplorerAction::OpenNewHostEditor {
-                group_id: None,
-            }));
+        app.app_state.push_input(TickInput::HostExplorer(
+            HostExplorerAction::OpenNewHostEditor { group_id: None },
+        ));
         app.step_tick_for_test(t);
     });
     rt.frame(t);
@@ -1348,7 +1353,10 @@ fn quick_connect_popup_list_items_have_vertical_spacing_and_preserve_scroll_and_
     rt.frame(t);
 
     assert_eq!(
-        rt.state.app_state.host_explorer.quick_connect_active_index(),
+        rt.state
+            .app_state
+            .host_explorer
+            .quick_connect_active_index(),
         11,
         "pressing Down 11 times must advance active index to final match"
     );
@@ -1427,7 +1435,9 @@ fn appearance_theme_uses_icons_and_on_off_toggles_use_native_switches() {
     rt.frame(t);
     assert_eq!(rt.state.app_state.shell_ui.theme_mode, ThemeMode::Dark);
 
-    let (lx, ly) = rt.find("vard-theme-light").expect("light theme icon button");
+    let (lx, ly) = rt
+        .find("vard-theme-light")
+        .expect("light theme icon button");
     rt.pointer_move(lx, ly);
     rt.pointer_down(lx, ly);
     rt.pointer_up(lx, ly);
@@ -1436,7 +1446,12 @@ fn appearance_theme_uses_icons_and_on_off_toggles_use_native_switches() {
     assert_eq!(rt.state.app_state.shell_ui.theme_mode, ThemeMode::Light);
 
     // Clicking the native sync Switch toggles persisted setting cleanly.
-    assert!(!rt.state.app_state.vault_status.sync_right_drawer_across_tabs);
+    assert!(
+        !rt.state
+            .app_state
+            .vault_status
+            .sync_right_drawer_across_tabs
+    );
     let (sx, sy) = rt
         .find(SETTINGS_SYNC_RIGHT_DRAWER_TOGGLE_KEY)
         .expect("sync right drawer switch");
@@ -1447,7 +1462,10 @@ fn appearance_theme_uses_icons_and_on_off_toggles_use_native_switches() {
     rt.state.step_tick_for_test(t);
     rt.frame(t);
     assert!(
-        rt.state.app_state.vault_status.sync_right_drawer_across_tabs,
+        rt.state
+            .app_state
+            .vault_status
+            .sync_right_drawer_across_tabs,
         "clicking native Switch must enable right-drawer sync"
     );
 
@@ -1480,7 +1498,13 @@ fn appearance_theme_uses_icons_and_on_off_toggles_use_native_switches() {
     });
     t += 0.05;
     rt.frame(t);
-    assert!(rt.state.app_state.host_explorer.editor().export_to_ssh_config);
+    assert!(
+        rt.state
+            .app_state
+            .host_explorer
+            .editor()
+            .export_to_ssh_config
+    );
     let (ex, ey) = rt
         .find(HOST_EDITOR_EXPORT_TOGGLE_KEY)
         .expect("host editor vard.conf Switch");
@@ -1491,7 +1515,11 @@ fn appearance_theme_uses_icons_and_on_off_toggles_use_native_switches() {
     rt.state.step_tick_for_test(t);
     rt.frame(t);
     assert!(
-        !rt.state.app_state.host_explorer.editor().export_to_ssh_config,
+        !rt.state
+            .app_state
+            .host_explorer
+            .editor()
+            .export_to_ssh_config,
         "clicking Host Editor vard.conf Switch must flip export_to_ssh_config"
     );
 }
@@ -1504,9 +1532,10 @@ fn tab_strip_right_click_context_menu_supports_duplicate_and_close_actions() {
     // Create 3 more tabs (total 4 tabs: Tab 1, Tab 2, Tab 3, Tab 4).
     for title in ["Tab 2", "Tab 3", "Tab 4"] {
         rt.update(|app, _| {
-            app.app_state.push_input(TickInput::Command(AppCommand::CreateTab {
-                title: Some(title.to_owned()),
-            }));
+            app.app_state
+                .push_input(TickInput::Command(AppCommand::CreateTab {
+                    title: Some(title.to_owned()),
+                }));
             app.step_tick_for_test(t);
         });
         t += 0.05;
@@ -1553,9 +1582,7 @@ fn tab_strip_right_click_context_menu_supports_duplicate_and_close_actions() {
     }
 
     // Click "关闭右侧标签" (index 6 after divider at index 3 -> ctx-menu-item-6).
-    let (crx, cry) = rt
-        .find("ctx-menu-item-6")
-        .expect("关闭右侧标签 menu item");
+    let (crx, cry) = rt.find("ctx-menu-item-6").expect("关闭右侧标签 menu item");
     rt.pointer_move(crx, cry);
     rt.pointer_down(crx, cry);
     rt.pointer_up(crx, cry);
@@ -1601,9 +1628,7 @@ fn tab_strip_right_click_context_menu_supports_duplicate_and_close_actions() {
     rt.secondary_up(rx, ry);
     t += 0.05;
     rt.frame(t);
-    let (ox, oy) = rt
-        .find("ctx-menu-item-5")
-        .expect("关闭其他标签 menu item");
+    let (ox, oy) = rt.find("ctx-menu-item-5").expect("关闭其他标签 menu item");
     rt.pointer_move(ox, oy);
     rt.pointer_down(ox, oy);
     rt.pointer_up(ox, oy);

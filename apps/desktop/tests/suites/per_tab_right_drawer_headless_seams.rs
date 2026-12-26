@@ -13,7 +13,10 @@ use vard_desktop::{
 };
 use vault_core::{Argon2Params, InMemorySecretStore, VaultHostEntry, VaultSession};
 
-fn build_seeded_runtime(win_w: f32, win_h: f32) -> (TempDir, VaultBootstrapConfig, Runtime<DesktopApp>) {
+fn build_seeded_runtime(
+    win_w: f32,
+    win_h: f32,
+) -> (TempDir, VaultBootstrapConfig, Runtime<DesktopApp>) {
     let tmp = TempDir::new().expect("tempdir");
     let home_dir = tmp.path().join("home");
     fs::create_dir_all(home_dir.join(".ssh")).expect("create .ssh");
@@ -127,7 +130,13 @@ fn per_tab_right_drawer_isolates_tabs_shares_width_and_close_button_works() {
     assert!(!rt.state.app_state.sftp_inspector.is_open());
 
     // Create Tab B, then switch back to Tab A.
-    send_command_and_settle(&mut rt, AppCommand::CreateTab { title: Some("Tab B".to_owned()) }, &mut t);
+    send_command_and_settle(
+        &mut rt,
+        AppCommand::CreateTab {
+            title: Some("Tab B".to_owned()),
+        },
+        &mut t,
+    );
     let tab_b = rt.state.app_state.active_tab_id();
     assert_ne!(tab_a, tab_b);
     send_command_and_settle(&mut rt, AppCommand::SwitchTab(tab_a), &mut t);
@@ -170,7 +179,13 @@ fn per_tab_right_drawer_isolates_tabs_shares_width_and_close_button_works() {
     );
 
     // Create Tab C while Tab B has Tunnels open -> Tab C must start collapsed.
-    send_command_and_settle(&mut rt, AppCommand::CreateTab { title: Some("Tab C".to_owned()) }, &mut t);
+    send_command_and_settle(
+        &mut rt,
+        AppCommand::CreateTab {
+            title: Some("Tab C".to_owned()),
+        },
+        &mut t,
+    );
     let tab_c = rt.state.app_state.active_tab_id();
     assert_ne!(tab_c, tab_a);
     assert_ne!(tab_c, tab_b);
@@ -216,8 +231,7 @@ fn per_tab_right_drawer_isolates_tabs_shares_width_and_close_button_works() {
     );
     click_and_settle(&mut rt, RIGHT_DRAWER_CLOSE_BTN_KEY, &mut t);
     assert_eq!(
-        rt.state.app_state.shell_ui.right_drawer_tab,
-        None,
+        rt.state.app_state.shell_ui.right_drawer_tab, None,
         "clicking right-drawer close button must close drawer instead of re-opening it"
     );
     assert!(!rt.state.app_state.sftp.panel_open());
@@ -305,7 +319,10 @@ fn settings_sync_right_drawer_toggle_propagates_diverges_and_persists_across_res
     let mut t = 0.1;
 
     assert!(
-        !rt.state.app_state.vault_status.sync_right_drawer_across_tabs,
+        !rt.state
+            .app_state
+            .vault_status
+            .sync_right_drawer_across_tabs,
         "cross-Tab right drawer sync must default to false"
     );
 
@@ -330,12 +347,16 @@ fn settings_sync_right_drawer_toggle_propagates_diverges_and_persists_across_res
     // Open Settings -> Appearance and enable "右侧面板跨标签同步".
     click_and_settle(&mut rt, SETTINGS_TRIGGER_BUTTON_KEY, &mut t);
     assert!(
-        rt.presented(SETTINGS_SYNC_RIGHT_DRAWER_TOGGLE_KEY).is_some(),
+        rt.presented(SETTINGS_SYNC_RIGHT_DRAWER_TOGGLE_KEY)
+            .is_some(),
         "Settings -> Appearance must render the right-drawer sync toggle"
     );
     click_and_settle(&mut rt, SETTINGS_SYNC_RIGHT_DRAWER_TOGGLE_KEY, &mut t);
     assert!(
-        rt.state.app_state.vault_status.sync_right_drawer_across_tabs,
+        rt.state
+            .app_state
+            .vault_status
+            .sync_right_drawer_across_tabs,
         "clicking toggle must enable sync_right_drawer_across_tabs"
     );
     rt.update(|app, _tx| {
@@ -382,7 +403,12 @@ fn settings_sync_right_drawer_toggle_propagates_diverges_and_persists_across_res
     // and diverge independently thereafter.
     click_and_settle(&mut rt, SETTINGS_TRIGGER_BUTTON_KEY, &mut t);
     click_and_settle(&mut rt, SETTINGS_SYNC_RIGHT_DRAWER_TOGGLE_KEY, &mut t);
-    assert!(!rt.state.app_state.vault_status.sync_right_drawer_across_tabs);
+    assert!(
+        !rt.state
+            .app_state
+            .vault_status
+            .sync_right_drawer_across_tabs
+    );
     rt.update(|app, _tx| {
         app.app_state.shell_ui.settings_open = false;
     });
@@ -421,7 +447,12 @@ fn settings_sync_right_drawer_toggle_propagates_diverges_and_persists_across_res
     // Re-enable sync, allow Phase 4 debounced Vault persist (0.5s) to flush to disk, and restart.
     click_and_settle(&mut rt, SETTINGS_TRIGGER_BUTTON_KEY, &mut t);
     click_and_settle(&mut rt, SETTINGS_SYNC_RIGHT_DRAWER_TOGGLE_KEY, &mut t);
-    assert!(rt.state.app_state.vault_status.sync_right_drawer_across_tabs);
+    assert!(
+        rt.state
+            .app_state
+            .vault_status
+            .sync_right_drawer_across_tabs
+    );
 
     // Advance past 0.5s debounce and let background PersistWorker complete atomic write.
     t += 1.0;
@@ -448,7 +479,10 @@ fn settings_sync_right_drawer_toggle_propagates_diverges_and_persists_across_res
     let mut rt2 = build_runtime_from_config(cfg, 1360.0, 752.0);
     let mut t2 = 0.1;
     assert!(
-        rt2.state.app_state.vault_status.sync_right_drawer_across_tabs,
+        rt2.state
+            .app_state
+            .vault_status
+            .sync_right_drawer_across_tabs,
         "persisted sync_right_drawer_across_tabs = true must be restored across restart"
     );
 

@@ -427,6 +427,7 @@ pub struct AppState {
     vard_ssh_config_dirty_since: Option<f64>,
     strict_danger_guard_hosts: HashMap<HostId, bool>,
     highlight_caches: BTreeMap<PaneId, PaneHighlightCache>,
+    plugin_derive_dirty: bool,
     last_host_plugin_settings: Option<PluginSettings>,
     auto_expect_hosts: HashMap<HostId, bool>,
     bastion_interaction_panes: HashSet<PaneId>,
@@ -504,6 +505,7 @@ impl AppState {
             vard_ssh_config_dirty_since: None,
             strict_danger_guard_hosts: HashMap::new(),
             highlight_caches: BTreeMap::new(),
+            plugin_derive_dirty: false,
             last_host_plugin_settings: None,
             auto_expect_hosts: HashMap::new(),
             bastion_interaction_panes: HashSet::new(),
@@ -635,7 +637,9 @@ impl AppState {
 
     /// Whether Phase 2 (`Derive`) has pending UI projection updates invalidated by Phase 3 (`React`).
     pub fn needs_derive(&self) -> bool {
-        self.host_explorer.needs_derive() || self.snippets.needs_derive()
+        self.host_explorer.needs_derive()
+            || self.snippets.needs_derive()
+            || self.plugin_derive_dirty
     }
 
     /// Total backpressure drop counter aggregated across all live **Pane**s.
@@ -943,6 +947,7 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
     changed |= state.port_forward.derive(host);
     changed |= state.snippets.derive(host);
     changed |= derive_pane_log_highlights(state);
+    state.plugin_derive_dirty = false;
 
     changed
 }
@@ -1140,10 +1145,11 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                         changed |= append_vault_password_text(state, &text);
                     }
                 } else if state.shell_ui.settings_open
+                    || state.shell_ui.vault_backup.is_open()
                     || state.shell_ui.ssh_diag_open
                     || state.shell_ui.delete_confirm.is_some()
                 {
-                    // Trap IME commits while shell modals are open so sensitive text never leaks to PTY.
+                    // Trap paste while shell/backup modals are open so sensitive text never leaks to PTY.
                     host.record_vault_activity(frame.now_secs);
                 } else if state.danger_dialog.is_open() {
                     // Trap paste while Danger Guard modal is open so nothing leaks to PTY.
@@ -1165,6 +1171,12 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.snippets.captures_input() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.snippets.react_paste(&text, host);
+                } else if state
+                    .focused_terminal()
+                    .is_some_and(TerminalSurfaceState::is_find_capturing)
+                {
+                    // Trap paste when the in-terminal find bar owns input so text never leaks to PTY.
+                    host.record_vault_activity(frame.now_secs);
                 } else {
                     host.record_vault_activity(frame.now_secs);
                     changed |= react_focused_terminal_paste(state, host, &text);
@@ -1176,6 +1188,9 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     && !state.sftp.captures_input()
                     && !state.port_forward.is_form_open()
                     && !state.snippets.captures_input()
+                    && !state
+                        .focused_terminal()
+                        .is_some_and(TerminalSurfaceState::is_find_capturing)
                     && let Some(surface) = state.focused_terminal_mut()
                 {
                     changed |= surface.react_ime_preedit(text, cursor_range);
@@ -1192,10 +1207,11 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                         changed |= append_vault_password_text(state, &text);
                     }
                 } else if state.shell_ui.settings_open
+                    || state.shell_ui.vault_backup.is_open()
                     || state.shell_ui.ssh_diag_open
                     || state.shell_ui.delete_confirm.is_some()
                 {
-                    // Trap IME commits while shell modals are open so sensitive text never leaks to PTY.
+                    // Trap IME commits while shell/backup modals are open so sensitive text never leaks to PTY.
                     host.record_vault_activity(frame.now_secs);
                 } else if state.danger_dialog.is_open() {
                     // Trap IME commits while Danger Guard modal is open so nothing leaks to PTY.
@@ -1217,6 +1233,11 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.snippets.captures_input() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.snippets.react_ime_commit(&text, host);
+                } else if state
+                    .focused_terminal()
+                    .is_some_and(TerminalSurfaceState::is_find_capturing)
+                {
+                    host.record_vault_activity(frame.now_secs);
                 } else {
                     host.record_vault_activity(frame.now_secs);
                     changed |= react_focused_terminal_ime_commit(state, host, &text);
@@ -2707,7 +2728,7 @@ fn route_command(
                 state.plugin_runtime.apply_settings(next);
                 TerminalHost::emit_event(host, AppEvent::PluginSettingsUpdated);
             }
-            let _ = derive_pane_log_highlights(state);
+            state.plugin_derive_dirty = true;
             let _ = reconcile_auto_expect_output_streaming(state, host);
             true
         }
@@ -2833,7 +2854,7 @@ fn route_command(
                         .plugin_settings_ui
                         .log_keyword_edit
                         .replace_text("");
-                    let _ = derive_pane_log_highlights(state);
+                    state.plugin_derive_dirty = true;
                     true
                 }
             }
@@ -2857,7 +2878,7 @@ fn route_command(
                 }
             }
             state.shell_ui.plugin_settings_ui.log_error = None;
-            let _ = derive_pane_log_highlights(state);
+            state.plugin_derive_dirty = true;
             true
         }
         AppCommand::TriggerPluginReload => {

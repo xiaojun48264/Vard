@@ -1084,22 +1084,24 @@ fn plugin_toggles_and_custom_rules_update_runtime_immediately_and_persist_in_vau
     );
     assert_eq!(host.output_line_controls().last(), Some(&(PaneId(1), true)));
 
-    // 1. Disable log-highlighter -> surface row_highlights must clear immediately.
+    // 1. Disable log-highlighter -> next Derive tick clears active Pane row highlights (CODING_STANDARDS §1).
     state.push_input(TickInput::Command(AppCommand::SetPluginEnabled {
         plugin: PluginKind::LogHighlighter,
         enabled: false,
     }));
     run_tick(&mut state, &mut host, &frame(1.1));
+    assert!(state.needs_derive());
+    run_tick(&mut state, &mut host, &frame(1.15));
     assert!(
         state
             .terminal(PaneId(1))
             .unwrap()
             .row_highlights()
             .is_empty(),
-        "disabling log-highlighter must immediately clear active Pane row highlights"
+        "disabling log-highlighter must clear active Pane row highlights on next Derive"
     );
 
-    // 2. Re-enable log-highlighter and add custom keyword `DEPLOY_FAIL` -> updates immediately!
+    // 2. Re-enable log-highlighter and add custom keyword `DEPLOY_FAIL` -> updates on next Derive!
     state.push_input(TickInput::Command(AppCommand::SetPluginEnabled {
         plugin: PluginKind::LogHighlighter,
         enabled: true,
@@ -1110,6 +1112,7 @@ fn plugin_toggles_and_custom_rules_update_runtime_immediately_and_persist_in_vau
         case_sensitive: true,
     }));
     run_tick(&mut state, &mut host, &frame(1.2));
+    run_tick(&mut state, &mut host, &frame(1.25));
     let spans = &state.terminal(PaneId(1)).unwrap().row_highlights()[0];
     assert!(
         spans
@@ -1126,12 +1129,13 @@ fn plugin_toggles_and_custom_rules_update_runtime_immediately_and_persist_in_vau
         },
     ));
     run_tick(&mut state, &mut host, &frame(1.3));
+    run_tick(&mut state, &mut host, &frame(1.35));
     let spans_after_remove = &state.terminal(PaneId(1)).unwrap().row_highlights()[0];
     assert!(
         !spans_after_remove
             .iter()
             .any(|s| s.kind.starts_with("custom:")),
-        "removing custom log highlight rule must immediately remove its highlight span"
+        "removing custom log highlight rule must remove its highlight span on next Derive"
     );
 
     // 3. Disable auto-expect -> VtControl::SetOutputLineEnabled(false) stops output streaming.

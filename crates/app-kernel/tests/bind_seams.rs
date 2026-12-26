@@ -282,7 +282,11 @@ fn ctrl_shift_l_and_cmd_shift_l_bind_to_lock_vault_while_bare_ctrl_l_passes_to_p
         KeyRouteOutcome::PassToTerminal
     );
     assert_eq!(
-        resolve_bind(&TerminalKey::Text("l".into()), TerminalModifiers::CTRL, true),
+        resolve_bind(
+            &TerminalKey::Text("l".into()),
+            TerminalModifiers::CTRL,
+            true
+        ),
         None
     );
 }

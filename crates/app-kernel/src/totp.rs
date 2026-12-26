@@ -137,7 +137,7 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
     let mut h4: u32 = 0xC3D2_E1F0;
 
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(data.len() + 72);
+    let mut padded = Zeroizing::new(Vec::with_capacity(data.len() + 72));
     padded.extend_from_slice(data);
     padded.push(0x80);
     while (padded.len() % 64) != 56 {
@@ -145,7 +145,7 @@ fn sha1_digest(data: &[u8]) -> [u8; 20] {
     }
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
-    let mut w = [0u32; 80];
+    let mut w = Zeroizing::new([0u32; 80]);
     for chunk in padded.as_chunks::<64>().0 {
         for (i, word) in w.iter_mut().take(16).enumerate() {
             let base = i * 4;

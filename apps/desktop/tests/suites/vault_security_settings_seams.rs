@@ -2273,3 +2273,48 @@ fn encrypted_backup_import_modal_supports_merge_replace_wrong_password_recovery_
     click_key(&mut rt, VAULT_BACKUP_CANCEL_BTN_KEY, &mut t);
     assert!(rt.presented(VAULT_BACKUP_IMPORT_MODAL_KEY).is_none());
 }
+
+#[test]
+fn vault_backup_modal_traps_paste_and_ime_even_when_settings_closed() {
+    use app_kernel::{AppEvent, WorkspaceHost};
+    use vard_desktop::tick::FrameCtx;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(home.join(".ssh")).expect("create .ssh");
+    let cfg = VaultBootstrapConfig {
+        vault_path: tmp.path().join("vault.vard"),
+        home_dir: home,
+        secret_store: Arc::new(InMemorySecretStore::new()),
+        argon2_params: Argon2Params::fast_for_tests(),
+    };
+    let mut host = DesktopHost::new_with_vault(PaneId(1), "prod-db", Environment::Prod, cfg);
+    let mut state = AppState::from_layout(&host.workspace_layout());
+    let mk_frame = |now_secs: f64| FrameCtx {
+        now_secs,
+        dark: true,
+    };
+    run_tick(&mut state, &mut host, &mk_frame(0.0));
+
+    // Open backup modal independently with Settings closed (e.g. while an export is in-flight).
+    state.shell_ui.settings_open = false;
+    state.shell_ui.vault_backup.open_export();
+    assert!(state.has_blocking_modal());
+
+    let _ = host.drain_events_for_test();
+    state.push_input(TickInput::Paste("rm -rf /\n".to_owned()));
+    state.push_input(TickInput::ImeCommit("reboot\n".to_owned()));
+    run_tick(&mut state, &mut host, &mk_frame(1.0));
+
+    assert!(
+        !state.danger_dialog.is_open(),
+        "paste/IME while vault_backup modal is open must be trapped before reaching terminal/Danger Guard"
+    );
+    let events = host.drain_events_for_test();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AppEvent::CommandBatchDispatched { .. })),
+        "vault_backup modal must never leak pasted or IME text to a background prod Pane"
+    );
+}

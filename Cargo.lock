@@ -1047,6 +1047,7 @@ dependencies = [
  "rune",
  "rune-kit",
  "vt-core",
+ "zeroize",
 ]
 
 [[package]]
@@ -4520,6 +4521,7 @@ dependencies = [
  "tokio",
  "vault-core",
  "vt-core",
+ "zeroize",
 ]
 
 [[package]]

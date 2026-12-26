@@ -278,22 +278,44 @@ impl PluginRuntime {
         let Some(reloader) = &self.hot_reloader else {
             return false;
         };
-        let pending = reloader.drain_nonblocking();
-        if pending.is_empty() {
+        let batches = reloader.drain_batches_nonblocking();
+        if batches.is_empty() {
             return false;
         }
-        for ev in pending {
-            match ev.kind {
-                PluginKind::DangerGuard => {
-                    let _ = self.reload_danger_guard_source(&ev.source);
-                }
-                PluginKind::LogHighlighter => {
-                    let _ = self.reload_log_highlighter_source(&ev.source);
-                }
-                PluginKind::AutoExpect => {
-                    let _ = self.reload_auto_expect_source(&ev.source);
+        for batch in batches {
+            let mut any_succeeded = false;
+            let mut batch_error = batch.error;
+            for ev in batch.sources {
+                let res = match ev.kind {
+                    PluginKind::DangerGuard => DangerGuardPlugin::load(&ev.source, self.limits)
+                        .map(|next| {
+                            self.danger_guard = next;
+                        }),
+                    PluginKind::LogHighlighter => {
+                        LogHighlighterPlugin::load(&ev.source, self.limits).map(|next| {
+                            self.log_highlighter = next;
+                            self.log_highlighter_generation =
+                                self.log_highlighter_generation.saturating_add(1);
+                        })
+                    }
+                    PluginKind::AutoExpect => {
+                        AutoExpectPlugin::load(&ev.source, self.limits).map(|next| {
+                            self.auto_expect = next;
+                            self.auto_expect_generation =
+                                self.auto_expect_generation.saturating_add(1);
+                        })
+                    }
+                };
+                match res {
+                    Ok(()) => any_succeeded = true,
+                    Err(err) => batch_error = Some(err.to_string()),
                 }
             }
+            if any_succeeded {
+                self.reload_generation = self.reload_generation.saturating_add(1);
+                self.last_reload_epoch_secs = Some(current_unix_epoch_secs());
+            }
+            self.last_reload_error = batch_error;
         }
         true
     }

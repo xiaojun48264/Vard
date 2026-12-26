@@ -559,6 +559,7 @@ impl DesktopApp {
                 });
             }
             ContextMenuAction::PaneFind(pane_id) => {
+                self.dispatch_input(TickInput::Command(AppCommand::FocusPane(pane_id)), tx);
                 self.dispatch_input(
                     TickInput::PaneFind {
                         pane_id,
@@ -1479,6 +1480,7 @@ fn build_pane_element(
         jump_label,
         rtt_label: None,
         on_find: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
+            app.dispatch_input(TickInput::Command(AppCommand::FocusPane(pane_id)), tx);
             app.dispatch_input(
                 TickInput::PaneFind {
                     pane_id,
@@ -2823,53 +2825,63 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     if app.app_state.shell_ui.settings_open {
         let plugin_status = app.app_state.plugin_runtime.status_projection();
         ui_overlays::build_settings_modal(
-            app.app_state.shell_ui.settings_tab,
-            app.app_state.shell_ui.theme_mode,
-            system_dark,
-            &app.app_state.vault_status,
-            &app.app_state.shell_ui.vault_security,
-            app.app_state.plugin_runtime.settings(),
-            &plugin_status,
-            &app.app_state.shell_ui.plugin_settings_ui,
+            ui_overlays::SettingsModalProps {
+                active_tab: app.app_state.shell_ui.settings_tab,
+                theme_mode: app.app_state.shell_ui.theme_mode,
+                system_dark,
+                vault_status: &app.app_state.vault_status,
+                vault_security: &app.app_state.shell_ui.vault_security,
+                plugin_settings: app.app_state.plugin_runtime.settings(),
+                plugin_status: &plugin_status,
+                plugin_ui: &app.app_state.shell_ui.plugin_settings_ui,
+            },
+            ui_overlays::SettingsModalCallbacks {
+                on_select_tab: |app: &mut DesktopApp, tab: SettingsTab, _tx: &mut Tx| {
+                    if app.app_state.shell_ui.settings_tab != tab {
+                        app.app_state.shell_ui.vault_security.clear_form();
+                        app.app_state.shell_ui.plugin_settings_ui.clear_transient();
+                    }
+                    app.app_state.shell_ui.settings_tab = tab;
+                },
+                on_select_theme: |app: &mut DesktopApp,
+                                  mode: ThemeMode,
+                                  sys_dark: bool,
+                                  tx: &mut Tx| {
+                    let prev_dark = app.app_state.shell_ui.theme_mode.resolve(sys_dark);
+                    app.app_state.shell_ui.theme_mode = mode;
+                    tx.set_color_scheme(mode.to_color_scheme());
+                    app.step_tick(app.last_now, sys_dark);
+                    if mode.resolve(sys_dark) != prev_dark {
+                        tx.instant();
+                    }
+                },
+                on_toggle_sync_right_drawer: |app: &mut DesktopApp, enabled: bool, tx: &mut Tx| {
+                    app.dispatch_input(
+                        TickInput::Command(AppCommand::SetSyncRightDrawerAcrossTabs { enabled }),
+                        tx,
+                    );
+                },
+                on_plugin_command: |app: &mut DesktopApp, cmd: AppCommand, tx: &mut Tx| {
+                    app.dispatch_input(TickInput::Command(cmd), tx);
+                },
+                on_submit_master_password: submit_settings_master_password,
+                on_disable_master_password: disable_settings_master_password,
+                on_select_auto_lock_timeout:
+                    |app: &mut DesktopApp, timeout_secs: Option<u64>, tx: &mut Tx| {
+                        app.dispatch_input(
+                            TickInput::Command(AppCommand::SetVaultAutoLockTimeout {
+                                timeout_secs,
+                            }),
+                            tx,
+                        );
+                    },
+                on_open_backup_export: open_vault_backup_export_modal,
+                on_open_backup_import: open_vault_backup_import_picker,
+                on_close: |app: &mut DesktopApp, _tx: &mut Tx| {
+                    app.app_state.shell_ui.close_settings();
+                },
+            },
             tokens,
-            |app: &mut DesktopApp, tab: SettingsTab, _tx: &mut Tx| {
-                if app.app_state.shell_ui.settings_tab != tab {
-                    app.app_state.shell_ui.vault_security.clear_form();
-                    app.app_state.shell_ui.plugin_settings_ui.clear_transient();
-                }
-                app.app_state.shell_ui.settings_tab = tab;
-            },
-            move |app: &mut DesktopApp, mode: ThemeMode, tx: &mut Tx| {
-                let prev_dark = app.app_state.shell_ui.theme_mode.resolve(system_dark);
-                app.app_state.shell_ui.theme_mode = mode;
-                tx.set_color_scheme(mode.to_color_scheme());
-                app.step_tick(app.last_now, system_dark);
-                if mode.resolve(system_dark) != prev_dark {
-                    tx.instant();
-                }
-            },
-            |app: &mut DesktopApp, enabled: bool, tx: &mut Tx| {
-                app.dispatch_input(
-                    TickInput::Command(AppCommand::SetSyncRightDrawerAcrossTabs { enabled }),
-                    tx,
-                );
-            },
-            |app: &mut DesktopApp, cmd: AppCommand, tx: &mut Tx| {
-                app.dispatch_input(TickInput::Command(cmd), tx);
-            },
-            submit_settings_master_password,
-            disable_settings_master_password,
-            |app: &mut DesktopApp, timeout_secs: Option<u64>, tx: &mut Tx| {
-                app.dispatch_input(
-                    TickInput::Command(AppCommand::SetVaultAutoLockTimeout { timeout_secs }),
-                    tx,
-                );
-            },
-            open_vault_backup_export_modal,
-            open_vault_backup_import_picker,
-            |app: &mut DesktopApp, _tx: &mut Tx| {
-                app.app_state.shell_ui.close_settings();
-            },
             &mut overlays,
         );
     }
@@ -3431,24 +3443,17 @@ fn submit_vault_backup_modal(app: &mut DesktopApp, tx: &mut Tx) {
         .path
         .clone()
         .unwrap_or_default();
-    let password = app
-        .app_state
-        .shell_ui
-        .vault_backup
-        .password_edit
-        .text
-        .clone();
 
     match kind {
         ui_overlays::VaultBackupModalKind::Export => {
-            let confirm = app
-                .app_state
-                .shell_ui
-                .vault_backup
-                .confirm_password_edit
-                .text
-                .clone();
-            if let Err(msg) = ui_overlays::validate_backup_export_password(&password, &confirm) {
+            if let Err(msg) = ui_overlays::validate_backup_export_password(
+                &app.app_state.shell_ui.vault_backup.password_edit.text,
+                &app.app_state
+                    .shell_ui
+                    .vault_backup
+                    .confirm_password_edit
+                    .text,
+            ) {
                 app.app_state.shell_ui.vault_backup.error = Some(msg.to_owned());
                 return;
             }
@@ -3457,14 +3462,14 @@ fn submit_vault_backup_modal(app: &mut DesktopApp, tx: &mut Tx) {
                     Some("请先选择备份文件保存路径。".to_owned());
                 return;
             }
+            let password = app_kernel::RedactedString::new(std::mem::take(
+                &mut app.app_state.shell_ui.vault_backup.password_edit.text,
+            ));
             app.app_state.shell_ui.vault_backup.clear_sensitive_inputs();
             app.app_state.shell_ui.vault_backup.error = None;
             tx.instant();
             app.dispatch_input(
-                TickInput::Command(AppCommand::ExportEncryptedBackup {
-                    path,
-                    password: app_kernel::RedactedString::new(password),
-                }),
+                TickInput::Command(AppCommand::ExportEncryptedBackup { path, password }),
                 tx,
             );
         }
@@ -3474,18 +3479,28 @@ fn submit_vault_backup_modal(app: &mut DesktopApp, tx: &mut Tx) {
                     Some("请选择要恢复的备份文件。".to_owned());
                 return;
             }
-            if password.is_empty() {
+            if app
+                .app_state
+                .shell_ui
+                .vault_backup
+                .password_edit
+                .text
+                .is_empty()
+            {
                 app.app_state.shell_ui.vault_backup.error = Some("请输入备份密码。".to_owned());
                 return;
             }
             let mode = app.app_state.shell_ui.vault_backup.import_mode;
+            let password = app_kernel::RedactedString::new(std::mem::take(
+                &mut app.app_state.shell_ui.vault_backup.password_edit.text,
+            ));
             app.app_state.shell_ui.vault_backup.clear_sensitive_inputs();
             app.app_state.shell_ui.vault_backup.error = None;
             tx.instant();
             app.dispatch_input(
                 TickInput::Command(AppCommand::ImportEncryptedBackup {
                     path,
-                    password: app_kernel::RedactedString::new(password),
+                    password,
                     mode,
                 }),
                 tx,

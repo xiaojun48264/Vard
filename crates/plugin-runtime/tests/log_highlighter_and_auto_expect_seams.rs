@@ -853,3 +853,70 @@ module.exports = {
         .expect("v2 highlight");
     assert!(spans.iter().any(|s| s.kind == "v2"));
 }
+
+#[test]
+fn manual_reload_reports_error_on_empty_dir_and_increments_generation_once_per_batch() {
+    // 1. Empty plugin dir must deliver a localized error rather than hanging waiting for reload.
+    let empty_dir = tempfile::tempdir().expect("empty plugins dir");
+    let mut empty_rt = PluginRuntime::new(PluginRuntimeConfig {
+        plugins_dir: Some(empty_dir.path().to_path_buf()),
+        hot_reload: false,
+        ..PluginRuntimeConfig::default()
+    })
+    .expect("boot runtime with empty dir");
+
+    assert!(empty_rt.trigger_manual_reload());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !empty_rt.ingest_hot_reloads() {
+        assert!(
+            Instant::now() < deadline,
+            "manual reload on empty dir must report error instead of hanging"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(empty_rt.reload_generation(), 0);
+    assert!(
+        empty_rt
+            .last_reload_error()
+            .is_some_and(|e| e.contains("未找到可读的插件脚本")),
+        "expected localized missing-scripts error, got {:?}",
+        empty_rt.last_reload_error()
+    );
+
+    // 2. Directory with all 3 scripts bumps reload_generation by +1 per manual click (not +3).
+    let full_dir = tempfile::tempdir().expect("full plugins dir");
+    for (name, src) in [
+        ("danger-guard", plugin_runtime::DEFAULT_DANGER_GUARD_JS),
+        (
+            "log-highlighter",
+            plugin_runtime::DEFAULT_LOG_HIGHLIGHTER_JS,
+        ),
+        ("auto-expect", plugin_runtime::DEFAULT_AUTO_EXPECT_JS),
+    ] {
+        let dir = full_dir.path().join(name);
+        std::fs::create_dir_all(&dir).expect("create plugin dir");
+        std::fs::write(dir.join("index.js"), src).expect("write plugin script");
+    }
+    let mut full_rt = PluginRuntime::new(PluginRuntimeConfig {
+        plugins_dir: Some(full_dir.path().to_path_buf()),
+        hot_reload: false,
+        ..PluginRuntimeConfig::default()
+    })
+    .expect("boot runtime with all 3 plugins");
+
+    assert!(full_rt.trigger_manual_reload());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !full_rt.ingest_hot_reloads() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for batched manual reload"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        full_rt.reload_generation(),
+        1,
+        "one manual reload across 3 scripts must increment reload_generation once"
+    );
+    assert!(full_rt.last_reload_error().is_none());
+}

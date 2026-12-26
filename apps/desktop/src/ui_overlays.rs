@@ -2,6 +2,7 @@
 //! Context Menu, and Universal Secondary Delete Confirmation modal matching `vard_design_final.html`.
 
 use std::collections::HashMap;
+use std::fmt;
 
 use app_kernel::{
     AppCommand, BackupImportMode, BuiltInRuleSummary, DangerSeverity, Environment, GroupId,
@@ -14,6 +15,7 @@ use rune::{
     col, el, icon, row, spacer, text,
 };
 use rune_kit::{Spinner, TextInput};
+use zeroize::Zeroize;
 
 use crate::DesktopApp;
 
@@ -251,8 +253,8 @@ pub enum VaultBackupPendingOp {
 }
 
 /// Transient modal state for encrypted Vault backup export & restore (`click_outside = false`,
-/// sensitive password fields always cleared immediately on submit/cancel/lock).
-#[derive(Debug, Default)]
+/// sensitive password fields always zeroized and cleared immediately on submit/cancel/lock/drop).
+#[derive(Default)]
 pub struct VaultBackupModalState {
     pub open_kind: Option<VaultBackupModalKind>,
     pub path: Option<String>,
@@ -262,6 +264,27 @@ pub struct VaultBackupModalState {
     pub error: Option<String>,
     pub pending_op: Option<VaultBackupPendingOp>,
     pub in_flight: bool,
+}
+
+impl fmt::Debug for VaultBackupModalState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VaultBackupModalState")
+            .field("open_kind", &self.open_kind)
+            .field("path", &self.path)
+            .field("password_edit", &"[REDACTED]")
+            .field("confirm_password_edit", &"[REDACTED]")
+            .field("import_mode", &self.import_mode)
+            .field("error", &self.error)
+            .field("pending_op", &self.pending_op)
+            .field("in_flight", &self.in_flight)
+            .finish()
+    }
+}
+
+impl Drop for VaultBackupModalState {
+    fn drop(&mut self) {
+        self.clear_sensitive_inputs();
+    }
 }
 
 impl VaultBackupModalState {
@@ -291,7 +314,9 @@ impl VaultBackupModalState {
     }
 
     pub fn clear_sensitive_inputs(&mut self) {
+        self.password_edit.text.zeroize();
         self.password_edit.replace_text("");
+        self.confirm_password_edit.text.zeroize();
         self.confirm_password_edit.replace_text("");
     }
 
@@ -1754,31 +1779,66 @@ pub fn build_ssh_diag_modal(
     push_centered_modal(card, tokens, on_close, overlays);
 }
 
+/// Bundled read-only inputs rendered inside the 4-tab Settings modal.
+pub struct SettingsModalProps<'a> {
+    pub active_tab: SettingsTab,
+    pub theme_mode: ThemeMode,
+    pub system_dark: bool,
+    pub vault_status: &'a app_kernel::VaultStatusProjection,
+    pub vault_security: &'a VaultSecurityFormState,
+    pub plugin_settings: &'a PluginSettings,
+    pub plugin_status: &'a PluginRuntimeStatusProjection,
+    pub plugin_ui: &'a PluginSettingsFormState,
+}
+
+/// Bundled action callbacks dispatched from the 4-tab Settings modal.
+#[derive(Clone, Copy)]
+pub struct SettingsModalCallbacks {
+    pub on_select_tab: fn(&mut DesktopApp, SettingsTab, &mut Tx),
+    pub on_select_theme: fn(&mut DesktopApp, ThemeMode, bool, &mut Tx),
+    pub on_toggle_sync_right_drawer: fn(&mut DesktopApp, bool, &mut Tx),
+    pub on_plugin_command: fn(&mut DesktopApp, AppCommand, &mut Tx),
+    pub on_submit_master_password: fn(&mut DesktopApp, &mut Tx),
+    pub on_disable_master_password: fn(&mut DesktopApp, &mut Tx),
+    pub on_select_auto_lock_timeout: fn(&mut DesktopApp, Option<u64>, &mut Tx),
+    pub on_open_backup_export: fn(&mut DesktopApp, &mut Tx),
+    pub on_open_backup_import: fn(&mut DesktopApp, &mut Tx),
+    pub on_close: fn(&mut DesktopApp, &mut Tx),
+}
+
 /// Builds the Settings Modal with a left navigation sidebar and right content panel
 /// (外观 / 插件与安全 / 快捷键 / Vault 与安全).
-#[allow(clippy::too_many_arguments)]
 pub fn build_settings_modal(
-    active_tab: SettingsTab,
-    theme_mode: ThemeMode,
-    system_dark: bool,
-    vault_status: &app_kernel::VaultStatusProjection,
-    vault_security: &VaultSecurityFormState,
-    plugin_settings: &PluginSettings,
-    plugin_status: &PluginRuntimeStatusProjection,
-    plugin_ui: &PluginSettingsFormState,
+    props: SettingsModalProps<'_>,
+    callbacks: SettingsModalCallbacks,
     tokens: &EnvironmentTokens,
-    on_select_tab: impl Fn(&mut DesktopApp, SettingsTab, &mut Tx) + Copy + 'static,
-    on_select_theme: impl Fn(&mut DesktopApp, ThemeMode, &mut Tx) + Copy + 'static,
-    on_toggle_sync_right_drawer: impl Fn(&mut DesktopApp, bool, &mut Tx) + Copy + 'static,
-    on_plugin_command: impl Fn(&mut DesktopApp, AppCommand, &mut Tx) + Copy + 'static,
-    on_submit_master_password: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
-    on_disable_master_password: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
-    on_select_auto_lock_timeout: impl Fn(&mut DesktopApp, Option<u64>, &mut Tx) + Copy + 'static,
-    on_open_backup_export: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
-    on_open_backup_import: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
-    on_close: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
     overlays: &mut Vec<El>,
 ) {
+    let SettingsModalProps {
+        active_tab,
+        theme_mode,
+        system_dark,
+        vault_status,
+        vault_security,
+        plugin_settings,
+        plugin_status,
+        plugin_ui,
+    } = props;
+    let SettingsModalCallbacks {
+        on_select_tab,
+        on_select_theme: on_select_theme_raw,
+        on_toggle_sync_right_drawer,
+        on_plugin_command,
+        on_submit_master_password,
+        on_disable_master_password,
+        on_select_auto_lock_timeout,
+        on_open_backup_export,
+        on_open_backup_import,
+        on_close,
+    } = callbacks;
+    let on_select_theme = move |app: &mut DesktopApp, mode: ThemeMode, tx: &mut Tx| {
+        on_select_theme_raw(app, mode, system_dark, tx);
+    };
     let sync_right_drawer_across_tabs = vault_status.sync_right_drawer_across_tabs;
     let nav_row_h = 32.0_f32;
     let nav_gap = 4.0_f32;
@@ -2731,7 +2791,6 @@ pub fn build_settings_modal(
 
 /// Builds the dedicated Encrypted Backup Export / Import modal rendered above Settings
 /// (`click_outside = false`, `12px` radius, `.clip_soft(12.0)`, `Spinner` while in-flight).
-#[allow(clippy::too_many_arguments)]
 pub fn build_vault_backup_modal(
     backup: &VaultBackupModalState,
     tokens: &EnvironmentTokens,
@@ -3364,12 +3423,14 @@ fn build_plugins_settings_tab(
         .fill(tokens.surface_bg)
         .border(1.0, tokens.border_hairline)
         .child(plugin_card_header(
-            "danger-guard",
-            "高危命令拦截：回车、粘贴与多窗格广播发送前弹窗二次确认",
-            SETTINGS_PLUGIN_DANGER_TOGGLE_KEY,
-            "切换 danger-guard 插件",
-            PluginKind::DangerGuard,
-            dg_enabled,
+            PluginCardSpec {
+                name: "danger-guard",
+                desc: "高危命令拦截：回车、粘贴与多窗格广播发送前弹窗二次确认",
+                toggle_key: SETTINGS_PLUGIN_DANGER_TOGGLE_KEY,
+                toggle_label: "切换 danger-guard 插件",
+                kind: PluginKind::DangerGuard,
+                enabled: dg_enabled,
+            },
             tokens,
             on_plugin_command,
         ));
@@ -3718,12 +3779,14 @@ fn build_plugins_settings_tab(
         .fill(tokens.surface_bg)
         .border(1.0, tokens.border_hairline)
         .child(plugin_card_header(
-            "log-highlighter",
-            "终端日志关键字、报错、IP 与状态码增量着色",
-            SETTINGS_PLUGIN_LOG_TOGGLE_KEY,
-            "切换 log-highlighter 插件",
-            PluginKind::LogHighlighter,
-            lh_enabled,
+            PluginCardSpec {
+                name: "log-highlighter",
+                desc: "终端日志关键字、报错、IP 与状态码增量着色",
+                toggle_key: SETTINGS_PLUGIN_LOG_TOGGLE_KEY,
+                toggle_label: "切换 log-highlighter 插件",
+                kind: PluginKind::LogHighlighter,
+                enabled: lh_enabled,
+            },
             tokens,
             on_plugin_command,
         ))
@@ -4034,12 +4097,14 @@ fn build_plugins_settings_tab(
         .fill(tokens.surface_bg)
         .border(1.0, tokens.border_hairline)
         .child(plugin_card_header(
-            "auto-expect",
-            "堡垒机二次验证与交互菜单受控自动应答（受速率限制保护）",
-            SETTINGS_PLUGIN_AUTO_EXPECT_TOGGLE_KEY,
-            "切换 auto-expect 插件",
-            PluginKind::AutoExpect,
-            ae_enabled,
+            PluginCardSpec {
+                name: "auto-expect",
+                desc: "堡垒机二次验证与交互菜单受控自动应答（受速率限制保护）",
+                toggle_key: SETTINGS_PLUGIN_AUTO_EXPECT_TOGGLE_KEY,
+                toggle_label: "切换 auto-expect 插件",
+                kind: PluginKind::AutoExpect,
+                enabled: ae_enabled,
+            },
             tokens,
             on_plugin_command,
         ))
@@ -4094,7 +4159,15 @@ fn build_plugins_settings_tab(
     };
 
     let reload_meta = if plugin_status.reload_generation > 0 {
-        format!("已成功重载 {} 次", plugin_status.reload_generation)
+        if let Some(secs) = plugin_status.last_reload_epoch_secs {
+            format!(
+                "已成功重载 {} 次 · 最近重载 {}",
+                plugin_status.reload_generation,
+                format_utc_hms(secs)
+            )
+        } else {
+            format!("已成功重载 {} 次", plugin_status.reload_generation)
+        }
     } else if plugin_status.plugins_dir.is_some() {
         "尚未触发热重载".to_owned()
     } else {
@@ -4215,17 +4288,36 @@ fn build_plugins_settings_tab(
     tab_col.child(reload_card)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn plugin_card_header(
-    name: &str,
-    desc: &str,
+fn format_utc_hms(unix_secs: u64) -> String {
+    let day_secs = unix_secs % 86_400;
+    let h = day_secs / 3_600;
+    let m = (day_secs % 3_600) / 60;
+    let s = day_secs % 60;
+    format!("{h:02}:{m:02}:{s:02} UTC")
+}
+
+struct PluginCardSpec<'a> {
+    name: &'a str,
+    desc: &'a str,
     toggle_key: &'static str,
     toggle_label: &'static str,
     kind: PluginKind,
     enabled: bool,
+}
+
+fn plugin_card_header(
+    spec: PluginCardSpec<'_>,
     tokens: &EnvironmentTokens,
     on_plugin_command: impl Fn(&mut DesktopApp, AppCommand, &mut Tx) + Copy + 'static,
 ) -> El {
+    let PluginCardSpec {
+        name,
+        desc,
+        toggle_key,
+        toggle_label,
+        kind,
+        enabled,
+    } = spec;
     row()
         .w_full()
         .min_w(0.0)

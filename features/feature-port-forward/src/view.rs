@@ -234,7 +234,11 @@ fn build_tunnel_card<S: 'static>(
     let on_toggle = Rc::clone(&on_action);
     let toggle_switch = app_kit::square_switch(is_on, tokens)
         .key(tunnel_toggle_btn_key(tid))
-        .label(if is_on { "停止隧道" } else { "启动隧道" })
+        .label(if is_on {
+            "停止隧道"
+        } else {
+            "启动隧道"
+        })
         .hide_label()
         .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
             on_toggle(s, PortForwardAction::ToggleTunnel(tid), tx);
