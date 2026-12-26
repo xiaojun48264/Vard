@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use app_kernel::{
-    AppEvent, Environment, HostDraft, HostSource, PaneId, RedactedString, VaultHost, WorkspaceHost,
+    AppCommand, AppEvent, Environment, HostDraft, HostSource, OpenHostTarget, PaneId,
+    RedactedString, VaultHost, WorkspaceHost,
 };
 use feature_host_explorer::HostExplorerAction;
 use russh::keys::{Algorithm, PrivateKey};
@@ -26,6 +27,7 @@ struct E2ePoolMetrics {
     new_client_count: AtomicUsize,
     auth_count: AtomicUsize,
     channel_open_count: AtomicUsize,
+    agent_request_count: AtomicUsize,
 }
 
 #[derive(Clone)]
@@ -80,6 +82,18 @@ impl russh::server::Handler for E2ePoolServer {
     ) -> Result<(), Self::Error> {
         session.channel_success(channel)?;
         Ok(())
+    }
+
+    async fn agent_request(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        self.metrics
+            .agent_request_count
+            .fetch_add(1, Ordering::SeqCst);
+        session.channel_success(channel)?;
+        Ok(true)
     }
 
     async fn shell_request(
@@ -410,6 +424,9 @@ fn cmdk_connecting_same_host_twice_opens_two_workspace_panes_with_single_ssh_aut
             identity_file: None,
             password: Some(RedactedString::new("top-secret-password")),
             passphrase: None,
+            totp_secret: None,
+            clear_totp_secret: false,
+            forward_agent: None,
             export_to_ssh_config: true,
             strict_danger_guard: false,
             auto_expect: false,
@@ -503,6 +520,9 @@ fn inline_proxyjump_hops_use_deterministic_endpoint_host_ids_and_upsert_rejects_
             identity_file: None,
             password: None,
             passphrase: None,
+            totp_secret: None,
+            clear_totp_secret: false,
+            forward_agent: None,
             export_to_ssh_config: true,
             strict_danger_guard: false,
             auto_expect: false,
@@ -529,6 +549,9 @@ fn inline_proxyjump_hops_use_deterministic_endpoint_host_ids_and_upsert_rejects_
         identity_file: None,
         password: None,
         passphrase: None,
+        totp_secret: None,
+        clear_totp_secret: false,
+        forward_agent: None,
         export_to_ssh_config: true,
         strict_danger_guard: false,
         auto_expect: false,
@@ -568,6 +591,9 @@ fn inline_proxyjump_hops_use_deterministic_endpoint_host_ids_and_upsert_rejects_
             identity_file: None,
             password: None,
             passphrase: None,
+            totp_secret: None,
+            clear_totp_secret: false,
+            forward_agent: None,
             export_to_ssh_config: true,
             strict_danger_guard: false,
             auto_expect: false,
@@ -599,6 +625,9 @@ fn inline_proxyjump_hops_use_deterministic_endpoint_host_ids_and_upsert_rejects_
             identity_file: None,
             password: None,
             passphrase: None,
+            totp_secret: None,
+            clear_totp_secret: false,
+            forward_agent: None,
             export_to_ssh_config: true,
             strict_danger_guard: false,
             auto_expect: false,
@@ -642,6 +671,9 @@ fn host_auth_modes_resolve_password_prompt_key_and_preserve_saved_password() {
             identity_file: None,
             password: Some(RedactedString::new("my-ssh-pass-123")),
             passphrase: None,
+            totp_secret: None,
+            clear_totp_secret: false,
+            forward_agent: None,
             export_to_ssh_config: true,
             strict_danger_guard: false,
             auto_expect: false,
@@ -679,6 +711,9 @@ fn host_auth_modes_resolve_password_prompt_key_and_preserve_saved_password() {
         identity_file: None,
         password: None,
         passphrase: None,
+        totp_secret: None,
+        clear_totp_secret: false,
+        forward_agent: None,
         export_to_ssh_config: true,
         strict_danger_guard: false,
         auto_expect: false,
@@ -710,6 +745,9 @@ fn host_auth_modes_resolve_password_prompt_key_and_preserve_saved_password() {
             identity_file: None,
             password: None,
             passphrase: None,
+            totp_secret: None,
+            clear_totp_secret: false,
+            forward_agent: None,
             export_to_ssh_config: true,
             strict_danger_guard: false,
             auto_expect: false,
@@ -723,4 +761,355 @@ fn host_auth_modes_resolve_password_prompt_key_and_preserve_saved_password() {
         launch_prompt.connect.auth,
         ssh_core::SshAuthMethod::PasswordPrompt
     );
+}
+
+#[test]
+fn host_advanced_settings_persist_agent_plus_totp_preserve_clear_and_never_export_totp_to_vard_conf()
+ {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    let ssh_dir = home_dir.join(".ssh");
+    fs::create_dir_all(&ssh_dir).expect("create .ssh");
+    let vault_cfg = VaultBootstrapConfig {
+        vault_path: tmp.path().join("vault.vard"),
+        home_dir,
+        secret_store: Arc::new(InMemorySecretStore::new()),
+        argon2_params: Argon2Params::fast_for_tests(),
+    };
+
+    let mut host = DesktopHost::new_with_vault(PaneId(1), "local-dev", Environment::Dev, vault_cfg);
+    let mut state = AppState::from_layout(&host.workspace_layout());
+    let mut now = 0.0;
+    run_tick(&mut state, &mut host, &frame(now));
+
+    // Reject invalid Base32 TOTP secret.
+    let bad = host.upsert_host(HostDraft {
+        host_id: None,
+        alias: "bad-totp".to_owned(),
+        label: None,
+        hostname: "10.9.9.1".to_owned(),
+        port: Some(22),
+        user: Some("ops".to_owned()),
+        environment: Environment::Prod,
+        group_id: None,
+        tags: Vec::new(),
+        jump_chain: None,
+        auth_mode: app_kernel::HostAuthMode::Agent,
+        identity_file: None,
+        password: None,
+        passphrase: None,
+        totp_secret: Some(RedactedString::new("!!!invalid!!!")),
+        clear_totp_secret: false,
+        forward_agent: Some(true),
+        export_to_ssh_config: true,
+        strict_danger_guard: false,
+        auto_expect: false,
+        auto_tmux_session: None,
+    });
+    assert!(bad.is_err(), "invalid Base32 TOTP secret must be rejected");
+
+    // 1. Save Agent + TOTP + ForwardAgent + auto_tmux + strict_danger_guard + auto_expect.
+    let host_id = host
+        .upsert_host(HostDraft {
+            host_id: None,
+            alias: "prod-adv-host".to_owned(),
+            label: Some("Prod Advanced".to_owned()),
+            hostname: "10.9.9.2".to_owned(),
+            port: Some(2222),
+            user: Some("ops".to_owned()),
+            environment: Environment::Prod,
+            group_id: None,
+            tags: vec!["core".to_owned()],
+            jump_chain: None,
+            auth_mode: app_kernel::HostAuthMode::Agent,
+            identity_file: None,
+            password: None,
+            passphrase: None,
+            totp_secret: Some(RedactedString::new("JBSWY3DPEHPK3PXP")),
+            clear_totp_secret: false,
+            forward_agent: Some(true),
+            export_to_ssh_config: true,
+            strict_danger_guard: true,
+            auto_expect: true,
+            auto_tmux_session: Some("ops-main".to_owned()),
+        })
+        .expect("create prod-adv-host");
+
+    let summary = host
+        .host_summaries()
+        .into_iter()
+        .find(|h| h.host_id == host_id)
+        .expect("summary");
+    assert!(summary.has_saved_totp);
+    assert!(summary.forward_agent);
+    assert!(summary.strict_danger_guard);
+    assert!(summary.auto_expect);
+    assert_eq!(summary.auto_tmux_session.as_deref(), Some("ops-main"));
+
+    // Live 6-digit preview via VaultHost without exposing plaintext secret.
+    let (code, remaining) = host
+        .totp_preview_for_host(host_id)
+        .expect("totp preview available");
+    assert_eq!(code.len(), 6);
+    assert!(code.chars().all(|c| c.is_ascii_digit()));
+    assert!((1..=30).contains(&remaining));
+
+    // Regression fix: Agent + TOTP MUST keep Agent as primary auth and TOTP as second_factor!
+    let launch = host
+        .resolve_host_launch_for_test(host_id)
+        .expect("resolve launch");
+    assert_eq!(
+        launch.connect.auth,
+        ssh_core::SshAuthMethod::Agent(ssh_core::AgentConnector::System)
+    );
+    assert!(matches!(
+        launch.connect.second_factor,
+        Some(ssh_core::totp::TotpAuthMode::Auto(_))
+    ));
+    assert!(launch.connect.forward_agent);
+    assert_eq!(
+        launch.connect.auto_tmux_session.as_deref(),
+        Some("ops-main")
+    );
+
+    // Managed export to vard.conf must include ForwardAgent yes and NEVER leak totp_secret.
+    state.push_input(TickInput::Command(AppCommand::SetManagedSshConfigExport {
+        enabled: true,
+    }));
+    now += 0.1;
+    run_tick(&mut state, &mut host, &frame(now));
+    now += 0.6;
+    run_tick(&mut state, &mut host, &frame(now));
+    let mut exported = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline && !exported {
+        now += 0.05;
+        run_tick(&mut state, &mut host, &frame(now));
+        if host
+            .drain_events_for_test()
+            .iter()
+            .any(|e| matches!(e, AppEvent::VardSshConfigPersisted { .. }))
+        {
+            exported = true;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(exported, "expected vard.conf export");
+    let vard_conf =
+        fs::read_to_string(ssh_dir.join("config.d").join("vard.conf")).expect("read vard.conf");
+    assert!(vard_conf.contains("ForwardAgent yes"));
+    assert!(
+        !vard_conf.contains("JBSWY3DPEHPK3PXP"),
+        "totp_secret MUST NEVER be exported to vard.conf"
+    );
+
+    // 2. Editing with blank TOTP preserves existing totp_secret.
+    host.upsert_host(HostDraft {
+        host_id: Some(host_id),
+        alias: "prod-adv-host".to_owned(),
+        label: Some("Prod Advanced Renamed".to_owned()),
+        hostname: "10.9.9.2".to_owned(),
+        port: Some(2222),
+        user: Some("ops".to_owned()),
+        environment: Environment::Prod,
+        group_id: None,
+        tags: vec!["core".to_owned()],
+        jump_chain: None,
+        auth_mode: app_kernel::HostAuthMode::Agent,
+        identity_file: None,
+        password: None,
+        passphrase: None,
+        totp_secret: None,
+        clear_totp_secret: false,
+        forward_agent: Some(false),
+        export_to_ssh_config: true,
+        strict_danger_guard: true,
+        auto_expect: true,
+        auto_tmux_session: Some("ops-main".to_owned()),
+    })
+    .expect("update with blank totp");
+    assert!(host.totp_preview_for_host(host_id).is_some());
+    let launch2 = host
+        .resolve_host_launch_for_test(host_id)
+        .expect("resolve launch 2");
+    assert!(!launch2.connect.forward_agent);
+    assert!(matches!(
+        launch2.connect.second_factor,
+        Some(ssh_core::totp::TotpAuthMode::Auto(_))
+    ));
+
+    // 3. Explicit clear removes totp_secret.
+    host.upsert_host(HostDraft {
+        host_id: Some(host_id),
+        alias: "prod-adv-host".to_owned(),
+        label: Some("Prod Advanced Renamed".to_owned()),
+        hostname: "10.9.9.2".to_owned(),
+        port: Some(2222),
+        user: Some("ops".to_owned()),
+        environment: Environment::Prod,
+        group_id: None,
+        tags: vec!["core".to_owned()],
+        jump_chain: None,
+        auth_mode: app_kernel::HostAuthMode::Agent,
+        identity_file: None,
+        password: None,
+        passphrase: None,
+        totp_secret: None,
+        clear_totp_secret: true,
+        forward_agent: Some(false),
+        export_to_ssh_config: true,
+        strict_danger_guard: false,
+        auto_expect: false,
+        auto_tmux_session: None,
+    })
+    .expect("clear totp");
+    assert!(host.totp_preview_for_host(host_id).is_none());
+    let summary3 = host
+        .host_summaries()
+        .into_iter()
+        .find(|h| h.host_id == host_id)
+        .expect("summary 3");
+    assert!(!summary3.has_saved_totp);
+    let launch3 = host
+        .resolve_host_launch_for_test(host_id)
+        .expect("resolve launch 3");
+    assert!(launch3.connect.second_factor.is_none());
+}
+
+#[test]
+fn host_editor_advanced_settings_apply_to_newly_opened_pane() {
+    use vard_desktop::tick::TickHost;
+
+    let server_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("server runtime");
+
+    let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("host key");
+    let metrics = Arc::new(E2ePoolMetrics::default());
+    let (addr, server_task) = server_rt.block_on(async {
+        let config = Arc::new(russh::server::Config {
+            keys: vec![host_key],
+            auth_rejection_time: Duration::from_millis(10),
+            auth_rejection_time_initial: Some(Duration::from_millis(0)),
+            inactivity_timeout: Some(Duration::from_secs(30)),
+            ..Default::default()
+        });
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let mut srv = E2ePoolServer {
+            allowed_user: "ops".to_owned(),
+            allowed_password: "secret".to_owned(),
+            metrics: Arc::clone(&metrics),
+            tags: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        };
+        let task = tokio::spawn(async move {
+            let _ = srv.run_on_socket(config, &listener).await;
+        });
+        (addr, task)
+    });
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    fs::create_dir_all(home_dir.join(".ssh")).expect("create .ssh");
+    let vault_cfg = VaultBootstrapConfig {
+        vault_path: tmp.path().join("vault.vard"),
+        home_dir,
+        secret_store: Arc::new(InMemorySecretStore::new()),
+        argon2_params: Argon2Params::fast_for_tests(),
+    };
+
+    let mut host = DesktopHost::new_with_vault(PaneId(1), "local-dev", Environment::Dev, vault_cfg);
+    let mut state = AppState::from_layout(&host.workspace_layout());
+    let mut now = 0.0;
+    run_tick(&mut state, &mut host, &frame(now));
+
+    // Save a Host via HostExplorerAction with auto_tmux_session, forward_agent, strict_danger_guard, and auto_expect.
+    state.push_input(TickInput::HostExplorer(HostExplorerAction::SaveHostDraft(
+        Box::new(HostDraft {
+            host_id: None,
+            alias: "adv-live-host".to_owned(),
+            label: Some("Advanced Live".to_owned()),
+            hostname: addr.ip().to_string(),
+            port: Some(addr.port()),
+            user: Some("ops".to_owned()),
+            environment: Environment::Prod,
+            group_id: None,
+            tags: Vec::new(),
+            jump_chain: None,
+            auth_mode: app_kernel::HostAuthMode::Password,
+            identity_file: None,
+            password: Some(RedactedString::new("secret")),
+            passphrase: None,
+            totp_secret: None,
+            clear_totp_secret: false,
+            forward_agent: Some(true),
+            export_to_ssh_config: true,
+            strict_danger_guard: true,
+            auto_expect: true,
+            auto_tmux_session: Some("ops-e2e".to_owned()),
+        }),
+    )));
+    now += 0.05;
+    run_tick(&mut state, &mut host, &frame(now));
+
+    let host_id = host
+        .host_summaries()
+        .into_iter()
+        .find(|h| h.alias == "adv-live-host")
+        .expect("saved host")
+        .host_id;
+
+    state.push_input(TickInput::HostExplorer(HostExplorerAction::ActivateHost {
+        host_id,
+        target: OpenHostTarget::NewTab,
+    }));
+    now += 0.05;
+    run_tick(&mut state, &mut host, &frame(now));
+
+    let new_pane = state.focused_pane_id().expect("new pane focused");
+    assert_ne!(new_pane, PaneId(1));
+
+    let mut saw_tmux_echo = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        now += 0.02;
+        run_tick(&mut state, &mut host, &frame(now));
+        if state.auth_dialog.is_open() {
+            state.push_input(TickInput::AuthDialog(AuthDialogAction::AcceptTofu));
+            now += 0.02;
+            run_tick(&mut state, &mut host, &frame(now));
+        }
+        let text = state
+            .terminal(new_pane)
+            .map(|t| t.snapshot().grid.plain_text())
+            .unwrap_or_default();
+        if text.contains("tmux attach -t 'ops-e2e' || tmux new -s 'ops-e2e'") {
+            saw_tmux_echo = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+
+    assert!(
+        saw_tmux_echo,
+        "newly opened Pane must automatically execute configured auto_tmux_session command"
+    );
+    assert!(
+        metrics.agent_request_count.load(Ordering::SeqCst) >= 1,
+        "forward_agent = true configured in Host Editor must request OpenSSH agent forwarding"
+    );
+    assert!(
+        host.is_pane_strict_danger_guard(new_pane),
+        "strict_danger_guard configured in Host Editor must apply to newly opened Pane"
+    );
+    assert!(
+        host.is_host_auto_expect(host_id),
+        "auto_expect configured in Host Editor must apply to newly opened Pane"
+    );
+
+    drop(host);
+    server_task.abort();
+    server_rt.shutdown_background();
 }

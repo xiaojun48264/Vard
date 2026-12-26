@@ -8,7 +8,8 @@
 
 use std::collections::BTreeMap;
 
-use app_kernel::RowHighlightSpan;
+use app_kernel::{BuiltInRuleSummary, CustomLogHighlightRule, RowHighlightSpan};
+use regex::{Regex, RegexBuilder};
 use rune_psychoscript::Data;
 use vt_core::{CellWidth, RenderSnapshot, Rgb, ViewportRow};
 
@@ -18,6 +19,108 @@ use crate::{PluginError, PluginRuntime};
 /// Bundled default Tier-1 Psychoscript Log Highlighter plugin (`plugins/log-highlighter/index.js`).
 pub const DEFAULT_LOG_HIGHLIGHTER_JS: &str =
     include_str!("../../../plugins/log-highlighter/index.js");
+
+/// Maximum character length permitted for a user-defined log highlight keyword.
+pub const MAX_CUSTOM_LOG_KEYWORD_CHARS: usize = 128;
+const CUSTOM_LOG_REGEX_SIZE_LIMIT: usize = 64 * 1024;
+
+const BUILT_IN_LOG_RULES: &[BuiltInRuleSummary] = &[
+    BuiltInRuleSummary {
+        id: "error",
+        label: "严重错误关键字",
+        pattern_hint: "ERROR / FATAL / PANIC / CRITICAL / EMERG",
+        badge: "ERROR",
+    },
+    BuiltInRuleSummary {
+        id: "exception",
+        label: "异常栈与崩溃信号",
+        pattern_hint: "*Exception / *Error / Traceback / OOMKilled / SIGSEGV",
+        badge: "EXC",
+    },
+    BuiltInRuleSummary {
+        id: "http_5xx",
+        label: "HTTP 5xx 服务端错误状态码",
+        pattern_hint: "HTTP/1.1 5xx / status=5xx / code=5xx",
+        badge: "5xx",
+    },
+    BuiltInRuleSummary {
+        id: "http_4xx",
+        label: "HTTP 4xx 客户端错误状态码",
+        pattern_hint: "HTTP/1.1 4xx / status=4xx / code=4xx",
+        badge: "4xx",
+    },
+    BuiltInRuleSummary {
+        id: "warn",
+        label: "警告级别关键字",
+        pattern_hint: "WARN / WARNING",
+        badge: "WARN",
+    },
+    BuiltInRuleSummary {
+        id: "ipv4",
+        label: "IPv4 地址",
+        pattern_hint: "0.0.0.0 – 255.255.255.255",
+        badge: "IP",
+    },
+    BuiltInRuleSummary {
+        id: "info",
+        label: "常规信息级别关键字",
+        pattern_hint: "INFO",
+        badge: "INFO",
+    },
+];
+
+/// Returns read-only summaries of the built-in `log-highlighter` rules for Settings inspection.
+pub const fn built_in_log_highlighter_rules() -> &'static [BuiltInRuleSummary] {
+    BUILT_IN_LOG_RULES
+}
+
+/// Validates and normalizes a user-defined `log-highlighter` keyword.
+pub fn validate_custom_log_keyword(keyword: &str) -> Result<String, String> {
+    let trimmed = keyword.trim();
+    if trimmed.is_empty() {
+        return Err("高亮关键字不能为空。".to_owned());
+    }
+    if trimmed.chars().count() > MAX_CUSTOM_LOG_KEYWORD_CHARS {
+        return Err(format!(
+            "高亮关键字不能超过 {MAX_CUSTOM_LOG_KEYWORD_CHARS} 个字符。"
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+#[derive(Debug)]
+pub(crate) struct CompiledLogHighlightRule {
+    pub(crate) kind: String,
+    pub(crate) regex: Regex,
+    pub(crate) fg: Option<Rgb>,
+    pub(crate) bg: Option<Rgb>,
+    pub(crate) bold: bool,
+}
+
+pub(crate) fn compile_custom_log_rules(
+    rules: &[CustomLogHighlightRule],
+) -> Vec<CompiledLogHighlightRule> {
+    rules
+        .iter()
+        .filter_map(|rule| {
+            let trimmed = validate_custom_log_keyword(&rule.keyword).ok()?;
+            let regex = RegexBuilder::new(&regex::escape(&trimmed))
+                .case_insensitive(!rule.case_sensitive)
+                .size_limit(CUSTOM_LOG_REGEX_SIZE_LIMIT)
+                .dfa_size_limit(CUSTOM_LOG_REGEX_SIZE_LIMIT)
+                .build()
+                .ok()?;
+            let (fg, bg) = rule.color.rgb_pair();
+            Some(CompiledLogHighlightRule {
+                kind: format!("custom:{}", rule.id),
+                regex,
+                fg: Some(fg),
+                bg,
+                bold: rule.bold,
+            })
+        })
+        .collect()
+}
 
 /// Observable cache metrics for verifying incremental dirty-row caching and invalidation.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -177,26 +280,83 @@ impl LogHighlighterPlugin {
         Ok(Self { vm })
     }
 
-    pub(crate) fn highlight_viewport_row(
+    pub(crate) fn highlight_extracted(
         &mut self,
-        vrow: &ViewportRow,
+        text: &str,
+        utf16_to_col: &[u16],
+        max_col: u16,
     ) -> Result<Vec<RowHighlightSpan>, PluginError> {
-        let (text, utf16_to_col) = extract_row_text_and_col_map(vrow);
         if text.is_empty() {
             return Ok(Vec::new());
         }
-        let max_col = vrow.cells.len().min(usize::from(u16::MAX)) as u16;
         let mut arg_map = BTreeMap::new();
-        arg_map.insert("text".to_owned(), Data::String(text));
+        arg_map.insert("text".to_owned(), Data::String(text.to_owned()));
         arg_map.insert("cols".to_owned(), Data::Integer(i64::from(max_col)));
         let raw = self
             .vm
             .call_export_data("highlightRow", &Data::Map(arg_map))?;
-        decode_highlight_spans(&raw, &utf16_to_col, max_col)
+        decode_highlight_spans(&raw, utf16_to_col, max_col)
     }
 }
 
-fn extract_row_text_and_col_map(vrow: &ViewportRow) -> (String, Vec<u16>) {
+pub(crate) fn merge_custom_log_spans(
+    text: &str,
+    utf16_to_col: &[u16],
+    max_col: u16,
+    built_in: Vec<RowHighlightSpan>,
+    custom_rules: &[CompiledLogHighlightRule],
+) -> Vec<RowHighlightSpan> {
+    if custom_rules.is_empty() || text.is_empty() {
+        return built_in;
+    }
+    let max_utf16 = utf16_to_col.len().saturating_sub(1);
+    let mut accepted: Vec<RowHighlightSpan> = Vec::new();
+
+    for rule in custom_rules {
+        for m in rule.regex.find_iter(text) {
+            if m.start() >= m.end() {
+                continue;
+            }
+            let start_u = text[..m.start()].encode_utf16().count();
+            let end_u = text[..m.end()].encode_utf16().count().min(max_utf16);
+            if end_u <= start_u || start_u >= max_utf16 {
+                continue;
+            }
+            let start_col = utf16_to_col[start_u].min(max_col);
+            let end_col = utf16_to_col[end_u].min(max_col);
+            if end_col <= start_col {
+                continue;
+            }
+            let overlaps = accepted
+                .iter()
+                .any(|ex| start_col < ex.end_col && ex.start_col < end_col);
+            if !overlaps {
+                accepted.push(RowHighlightSpan {
+                    start_col,
+                    end_col,
+                    fg: rule.fg,
+                    bg: rule.bg,
+                    bold: rule.bold,
+                    kind: rule.kind.clone(),
+                });
+            }
+        }
+    }
+
+    for span in built_in {
+        let overlaps = accepted
+            .iter()
+            .any(|ex| span.start_col < ex.end_col && ex.start_col < span.end_col);
+        if !overlaps {
+            accepted.push(span);
+        }
+    }
+
+    accepted.sort_by_key(|s| (s.start_col, s.end_col));
+    accepted
+}
+
+pub(crate) fn extract_row_text_and_col_map(vrow: &ViewportRow) -> (String, Vec<u16>) {
     let mut text = String::with_capacity(vrow.cells.len());
     let mut utf16_to_col: Vec<u16> = Vec::with_capacity(vrow.cells.len() + 1);
     let mut last_end_col: u16 = 0;

@@ -369,7 +369,12 @@ impl DesktopApp {
                 | AppEvent::SnippetSaved { .. }
                 | AppEvent::SnippetDeleted { .. }
                 | AppEvent::HostReconnectRequested { .. }
-                | AppEvent::HostReconnected { .. } => {}
+                | AppEvent::HostReconnected { .. }
+                | AppEvent::PluginSettingsUpdated
+                | AppEvent::PluginValidationFailed { .. }
+                | AppEvent::PluginReloadRequested
+                | AppEvent::PluginReloaded { .. }
+                | AppEvent::PluginReloadFailed { .. } => {}
             }
         }
     }
@@ -458,8 +463,7 @@ impl DesktopApp {
             ContextMenuAction::CloseTabsToRight(anchor_id) => {
                 let tabs = &self.app_state.workspace_layout.tabs;
                 if let Some(idx) = tabs.iter().position(|t| t.id == anchor_id) {
-                    let to_close: Vec<TabId> =
-                        tabs.iter().skip(idx + 1).map(|t| t.id).collect();
+                    let to_close: Vec<TabId> = tabs.iter().skip(idx + 1).map(|t| t.id).collect();
                     for tid in to_close {
                         self.dispatch_input(TickInput::Command(AppCommand::CloseTab(tid)), tx);
                     }
@@ -555,9 +559,19 @@ impl DesktopApp {
                 });
             }
             ContextMenuAction::PaneFind(pane_id) => {
-                if let Some(surface) = self.app_state.terminal_mut(pane_id) {
-                    surface.set_find_open(true);
-                }
+                self.dispatch_input(TickInput::Command(AppCommand::FocusPane(pane_id)), tx);
+                self.dispatch_input(
+                    TickInput::PaneFind {
+                        pane_id,
+                        action: crate::tick::TerminalFindAction::Open,
+                    },
+                    tx,
+                );
+                tx.focus_when_shown_in(
+                    feature_terminal_surface::TERMINAL_FIND_INPUT_KEY,
+                    "input",
+                    false,
+                );
             }
             ContextMenuAction::PaneToggleZoom(pane_id) => {
                 if self.app_state.shell_ui.zoomed_pane == Some(pane_id) {
@@ -759,7 +773,29 @@ pub fn on_key(app: &mut DesktopApp, event: &KeyEvent, tx: &mut Tx) -> bool {
     let Some((key, mods)) = translate_rune_key(event) else {
         return false;
     };
+    let was_find_capturing = app
+        .app_state
+        .focused_terminal()
+        .is_some_and(feature_terminal_surface::TerminalSurfaceState::is_find_capturing);
+    let is_find_shortcut = (mods.ctrl && mods.shift || mods.super_key)
+        && matches!(&key, vt_core::TerminalKey::Text(s) if s.eq_ignore_ascii_case("f"));
     app.dispatch_input(TickInput::Key { key, mods }, tx);
+    let now_find_capturing = app
+        .app_state
+        .focused_terminal()
+        .is_some_and(feature_terminal_surface::TerminalSurfaceState::is_find_capturing);
+    if now_find_capturing && (!was_find_capturing || is_find_shortcut) {
+        tx.focus_when_shown_in(
+            feature_terminal_surface::TERMINAL_FIND_INPUT_KEY,
+            "input",
+            false,
+        );
+    } else if was_find_capturing
+        && !now_find_capturing
+        && let Some(pid) = app.app_state.focused_pane_id()
+    {
+        tx.focus(feature_terminal_surface::pane_viewport_key(pid), false);
+    }
     app.app_state.last_key_handled()
 }
 
@@ -1444,9 +1480,26 @@ fn build_pane_element(
         jump_label,
         rtt_label: None,
         on_find: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
-            if let Some(s) = app.app_state.terminal_mut(pane_id) {
-                let next = !s.find_open();
-                s.set_find_open(next);
+            app.dispatch_input(TickInput::Command(AppCommand::FocusPane(pane_id)), tx);
+            app.dispatch_input(
+                TickInput::PaneFind {
+                    pane_id,
+                    action: crate::tick::TerminalFindAction::Toggle,
+                },
+                tx,
+            );
+            if app
+                .app_state
+                .terminal(pane_id)
+                .is_some_and(feature_terminal_surface::TerminalSurfaceState::find_open)
+            {
+                tx.focus_when_shown_in(
+                    feature_terminal_surface::TERMINAL_FIND_INPUT_KEY,
+                    "input",
+                    false,
+                );
+            } else {
+                tx.focus(feature_terminal_surface::pane_viewport_key(pane_id), false);
             }
             tx.instant();
         })),
@@ -1534,22 +1587,76 @@ fn build_pane_element(
             });
             tx.instant();
         })),
+        on_find_prev: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
+            app.dispatch_input(
+                TickInput::PaneFind {
+                    pane_id,
+                    action: crate::tick::TerminalFindAction::Step(-1),
+                },
+                tx,
+            );
+            tx.focus_in(
+                feature_terminal_surface::TERMINAL_FIND_INPUT_KEY,
+                "input",
+                false,
+            );
+            tx.instant();
+        })),
+        on_find_next: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
+            app.dispatch_input(
+                TickInput::PaneFind {
+                    pane_id,
+                    action: crate::tick::TerminalFindAction::Step(1),
+                },
+                tx,
+            );
+            tx.focus_in(
+                feature_terminal_surface::TERMINAL_FIND_INPUT_KEY,
+                "input",
+                false,
+            );
+            tx.instant();
+        })),
         on_find_toggle_case: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
-            if let Some(s) = app.app_state.terminal_mut(pane_id) {
-                s.toggle_find_case_sensitive();
-            }
+            app.dispatch_input(
+                TickInput::PaneFind {
+                    pane_id,
+                    action: crate::tick::TerminalFindAction::ToggleCaseSensitive,
+                },
+                tx,
+            );
+            tx.focus_in(
+                feature_terminal_surface::TERMINAL_FIND_INPUT_KEY,
+                "input",
+                false,
+            );
             tx.instant();
         })),
         on_find_toggle_regex: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
-            if let Some(s) = app.app_state.terminal_mut(pane_id) {
-                s.toggle_find_regex();
-            }
+            app.dispatch_input(
+                TickInput::PaneFind {
+                    pane_id,
+                    action: crate::tick::TerminalFindAction::ToggleRegex,
+                },
+                tx,
+            );
+            tx.focus_in(
+                feature_terminal_surface::TERMINAL_FIND_INPUT_KEY,
+                "input",
+                false,
+            );
             tx.instant();
         })),
-        on_find_close: Some(TxHandler::new(move |app: &mut DesktopApp, _tx: &mut Tx| {
-            if let Some(s) = app.app_state.terminal_mut(pane_id) {
-                s.set_find_open(false);
-            }
+        on_find_close: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
+            app.dispatch_input(
+                TickInput::PaneFind {
+                    pane_id,
+                    action: crate::tick::TerminalFindAction::Close,
+                },
+                tx,
+            );
+            tx.focus(feature_terminal_surface::pane_viewport_key(pane_id), false);
+            tx.instant();
         })),
         find_input_el: (surface.focused() && surface.find_open()).then(|| {
             TextInput::new(surface.find_edit())
@@ -1568,16 +1675,48 @@ fn build_pane_element(
                         })
                         .find_edit_mut()
                 })
-                .on_change(move |app: &mut DesktopApp, _tx: &mut Tx| {
+                .on_change(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    app.dispatch_input(
+                        TickInput::PaneFind {
+                            pane_id,
+                            action: crate::tick::TerminalFindAction::SyncFromEdit,
+                        },
+                        tx,
+                    );
+                })
+                .on_focus_change(move |app: &mut DesktopApp, focused: bool, _tx: &mut Tx| {
                     if let Some(s) = app.app_state.terminal_mut(pane_id) {
-                        s.sync_find_from_edit();
+                        s.set_find_input_focused(focused);
                     }
                 })
-                .on_key_preview(move |app: &mut DesktopApp, ev: &KeyEvent, _tx: &mut Tx| {
+                .on_key_preview(move |app: &mut DesktopApp, ev: &KeyEvent, tx: &mut Tx| {
                     if ev.key == Key::Escape {
-                        if let Some(s) = app.app_state.terminal_mut(pane_id) {
-                            s.set_find_open(false);
-                        }
+                        app.dispatch_input(
+                            TickInput::PaneFind {
+                                pane_id,
+                                action: crate::tick::TerminalFindAction::Close,
+                            },
+                            tx,
+                        );
+                        tx.focus(feature_terminal_surface::pane_viewport_key(pane_id), false);
+                        tx.instant();
+                        return true;
+                    }
+                    if ev.key == Key::Enter {
+                        let delta = if ev.mods.shift { -1 } else { 1 };
+                        app.dispatch_input(
+                            TickInput::PaneFind {
+                                pane_id,
+                                action: crate::tick::TerminalFindAction::Step(delta),
+                            },
+                            tx,
+                        );
+                        tx.instant();
+                        return true;
+                    }
+                    if ((ev.mods.ctrl && ev.mods.shift) || ev.mods.logo)
+                        && matches!(&ev.key, Key::Text(s) if s.eq_ignore_ascii_case("f"))
+                    {
                         return true;
                     }
                     false
@@ -1608,6 +1747,9 @@ fn build_pane_element(
             };
             let input = match drag.phase {
                 Phase::Down => {
+                    if let Some(s) = app.app_state.terminal_mut(pane_id) {
+                        s.set_find_input_focused(false);
+                    }
                     tx.focus(feature_terminal_surface::pane_viewport_key(pane_id), false);
                     TickInput::PanePointerDown {
                         pane_id,
@@ -2681,44 +2823,84 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
 
     // Overlay layer 6: Settings Modal & ~/.ssh/config Diagnostics Modal.
     if app.app_state.shell_ui.settings_open {
+        let plugin_status = app.app_state.plugin_runtime.status_projection();
         ui_overlays::build_settings_modal(
-            app.app_state.shell_ui.settings_tab,
-            app.app_state.shell_ui.theme_mode,
-            system_dark,
-            &app.app_state.vault_status,
-            &app.app_state.shell_ui.vault_security,
+            ui_overlays::SettingsModalProps {
+                active_tab: app.app_state.shell_ui.settings_tab,
+                theme_mode: app.app_state.shell_ui.theme_mode,
+                system_dark,
+                vault_status: &app.app_state.vault_status,
+                vault_security: &app.app_state.shell_ui.vault_security,
+                plugin_settings: app.app_state.plugin_runtime.settings(),
+                plugin_status: &plugin_status,
+                plugin_ui: &app.app_state.shell_ui.plugin_settings_ui,
+            },
+            ui_overlays::SettingsModalCallbacks {
+                on_select_tab: |app: &mut DesktopApp, tab: SettingsTab, _tx: &mut Tx| {
+                    if app.app_state.shell_ui.settings_tab != tab {
+                        app.app_state.shell_ui.vault_security.clear_form();
+                        app.app_state.shell_ui.plugin_settings_ui.clear_transient();
+                    }
+                    app.app_state.shell_ui.settings_tab = tab;
+                },
+                on_select_theme: |app: &mut DesktopApp,
+                                  mode: ThemeMode,
+                                  sys_dark: bool,
+                                  tx: &mut Tx| {
+                    let prev_dark = app.app_state.shell_ui.theme_mode.resolve(sys_dark);
+                    app.app_state.shell_ui.theme_mode = mode;
+                    tx.set_color_scheme(mode.to_color_scheme());
+                    app.step_tick(app.last_now, sys_dark);
+                    if mode.resolve(sys_dark) != prev_dark {
+                        tx.instant();
+                    }
+                },
+                on_toggle_sync_right_drawer: |app: &mut DesktopApp, enabled: bool, tx: &mut Tx| {
+                    app.dispatch_input(
+                        TickInput::Command(AppCommand::SetSyncRightDrawerAcrossTabs { enabled }),
+                        tx,
+                    );
+                },
+                on_plugin_command: |app: &mut DesktopApp, cmd: AppCommand, tx: &mut Tx| {
+                    app.dispatch_input(TickInput::Command(cmd), tx);
+                },
+                on_submit_master_password: submit_settings_master_password,
+                on_disable_master_password: disable_settings_master_password,
+                on_select_auto_lock_timeout:
+                    |app: &mut DesktopApp, timeout_secs: Option<u64>, tx: &mut Tx| {
+                        app.dispatch_input(
+                            TickInput::Command(AppCommand::SetVaultAutoLockTimeout {
+                                timeout_secs,
+                            }),
+                            tx,
+                        );
+                    },
+                on_open_backup_export: open_vault_backup_export_modal,
+                on_open_backup_import: open_vault_backup_import_picker,
+                on_close: |app: &mut DesktopApp, _tx: &mut Tx| {
+                    app.app_state.shell_ui.close_settings();
+                },
+            },
             tokens,
-            |app: &mut DesktopApp, tab: SettingsTab, _tx: &mut Tx| {
-                if app.app_state.shell_ui.settings_tab != tab {
-                    app.app_state.shell_ui.vault_security.clear_form();
-                }
-                app.app_state.shell_ui.settings_tab = tab;
+            &mut overlays,
+        );
+    }
+
+    // Overlay layer 6b: Encrypted Vault Backup Export / Import modal (above Settings).
+    if app.app_state.shell_ui.vault_backup.is_open() {
+        ui_overlays::build_vault_backup_modal(
+            &app.app_state.shell_ui.vault_backup,
+            tokens,
+            pick_vault_backup_path,
+            |app: &mut DesktopApp, mode: app_kernel::BackupImportMode, _tx: &mut Tx| {
+                app.app_state.shell_ui.vault_backup.import_mode = mode;
+                app.app_state.shell_ui.vault_backup.error = None;
             },
-            move |app: &mut DesktopApp, mode: ThemeMode, tx: &mut Tx| {
-                let prev_dark = app.app_state.shell_ui.theme_mode.resolve(system_dark);
-                app.app_state.shell_ui.theme_mode = mode;
-                tx.set_color_scheme(mode.to_color_scheme());
-                app.step_tick(app.last_now, system_dark);
-                if mode.resolve(system_dark) != prev_dark {
-                    tx.instant();
-                }
-            },
-            |app: &mut DesktopApp, enabled: bool, tx: &mut Tx| {
-                app.dispatch_input(
-                    TickInput::Command(AppCommand::SetSyncRightDrawerAcrossTabs { enabled }),
-                    tx,
-                );
-            },
-            submit_settings_master_password,
-            disable_settings_master_password,
-            |app: &mut DesktopApp, timeout_secs: Option<u64>, tx: &mut Tx| {
-                app.dispatch_input(
-                    TickInput::Command(AppCommand::SetVaultAutoLockTimeout { timeout_secs }),
-                    tx,
-                );
-            },
+            submit_vault_backup_modal,
             |app: &mut DesktopApp, _tx: &mut Tx| {
-                app.app_state.shell_ui.close_settings();
+                if !app.app_state.shell_ui.vault_backup.in_flight {
+                    app.app_state.shell_ui.vault_backup.close();
+                }
             },
             &mut overlays,
         );
@@ -3151,6 +3333,180 @@ fn disable_settings_master_password(app: &mut DesktopApp, tx: &mut Tx) {
     }
     app.app_state.shell_ui.vault_security.clear_form();
     app.dispatch_input(TickInput::Command(AppCommand::SwitchVaultToKeyring), tx);
+}
+
+fn open_vault_backup_export_modal(app: &mut DesktopApp, tx: &mut Tx) {
+    if app.app_state.shell_ui.vault_backup.in_flight
+        || !app.app_state.vault_status.lock_state.is_unlocked()
+    {
+        return;
+    }
+    app.app_state.shell_ui.vault_security.backup_error = None;
+    app.app_state.shell_ui.vault_security.backup_notice = None;
+    app.app_state.shell_ui.vault_backup.open_export();
+    tx.focus_when_shown_in(ui_overlays::VAULT_BACKUP_PASSWORD_KEY, "input", false);
+}
+
+fn open_vault_backup_import_picker(app: &mut DesktopApp, tx: &mut Tx) {
+    if app.app_state.shell_ui.vault_backup.in_flight
+        || !app.app_state.vault_status.lock_state.is_unlocked()
+    {
+        return;
+    }
+    app.app_state.shell_ui.vault_security.backup_error = None;
+    app.app_state.shell_ui.vault_security.backup_notice = None;
+    let options = rune::FileDialogOptions {
+        title: "选择加密备份文件".to_owned(),
+        ..Default::default()
+    }
+    .filter("Vard 加密备份", &["bak"])
+    .add_to_recent(false);
+    tx.open_file::<DesktopApp>(options, |app: &mut DesktopApp, result, tx| match result {
+        Ok(Some(path)) => {
+            if app.app_state.vault_status.lock_state.is_unlocked() {
+                app.app_state
+                    .shell_ui
+                    .vault_backup
+                    .open_import(path.to_string_lossy().into_owned());
+                tx.focus_when_shown_in(ui_overlays::VAULT_BACKUP_PASSWORD_KEY, "input", false);
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            app.app_state.shell_ui.vault_security.backup_error =
+                Some(format!("无法打开文件选择框：{err}"));
+        }
+    });
+}
+
+fn pick_vault_backup_path(app: &mut DesktopApp, tx: &mut Tx) {
+    if app.app_state.shell_ui.vault_backup.in_flight {
+        return;
+    }
+    match app.app_state.shell_ui.vault_backup.open_kind {
+        Some(ui_overlays::VaultBackupModalKind::Export) => {
+            let options = rune::FileDialogOptions {
+                title: "保存加密备份".to_owned(),
+                file_name: Some(ui_overlays::default_backup_filename()),
+                ..Default::default()
+            }
+            .filter("Vard 加密备份", &["bak"])
+            .add_to_recent(false);
+            tx.save_file::<DesktopApp>(options, |app: &mut DesktopApp, result, _tx| match result {
+                Ok(Some(path)) => {
+                    app.app_state.shell_ui.vault_backup.path =
+                        Some(path.to_string_lossy().into_owned());
+                    app.app_state.shell_ui.vault_backup.error = None;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    app.app_state.shell_ui.vault_backup.error =
+                        Some(format!("无法打开保存对话框：{err}"));
+                }
+            });
+        }
+        Some(ui_overlays::VaultBackupModalKind::Import) => {
+            let options = rune::FileDialogOptions {
+                title: "选择加密备份文件".to_owned(),
+                ..Default::default()
+            }
+            .filter("Vard 加密备份", &["bak"])
+            .add_to_recent(false);
+            tx.open_file::<DesktopApp>(options, |app: &mut DesktopApp, result, _tx| match result {
+                Ok(Some(path)) => {
+                    app.app_state.shell_ui.vault_backup.path =
+                        Some(path.to_string_lossy().into_owned());
+                    app.app_state.shell_ui.vault_backup.error = None;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    app.app_state.shell_ui.vault_backup.error =
+                        Some(format!("无法打开文件选择框：{err}"));
+                }
+            });
+        }
+        None => {}
+    }
+}
+
+fn submit_vault_backup_modal(app: &mut DesktopApp, tx: &mut Tx) {
+    if app.app_state.shell_ui.vault_backup.in_flight {
+        return;
+    }
+    let Some(kind) = app.app_state.shell_ui.vault_backup.open_kind else {
+        return;
+    };
+    let path = app
+        .app_state
+        .shell_ui
+        .vault_backup
+        .path
+        .clone()
+        .unwrap_or_default();
+
+    match kind {
+        ui_overlays::VaultBackupModalKind::Export => {
+            if let Err(msg) = ui_overlays::validate_backup_export_password(
+                &app.app_state.shell_ui.vault_backup.password_edit.text,
+                &app.app_state
+                    .shell_ui
+                    .vault_backup
+                    .confirm_password_edit
+                    .text,
+            ) {
+                app.app_state.shell_ui.vault_backup.error = Some(msg.to_owned());
+                return;
+            }
+            if path.trim().is_empty() {
+                app.app_state.shell_ui.vault_backup.error =
+                    Some("请先选择备份文件保存路径。".to_owned());
+                return;
+            }
+            let password = app_kernel::RedactedString::new(std::mem::take(
+                &mut app.app_state.shell_ui.vault_backup.password_edit.text,
+            ));
+            app.app_state.shell_ui.vault_backup.clear_sensitive_inputs();
+            app.app_state.shell_ui.vault_backup.error = None;
+            tx.instant();
+            app.dispatch_input(
+                TickInput::Command(AppCommand::ExportEncryptedBackup { path, password }),
+                tx,
+            );
+        }
+        ui_overlays::VaultBackupModalKind::Import => {
+            if path.trim().is_empty() {
+                app.app_state.shell_ui.vault_backup.error =
+                    Some("请选择要恢复的备份文件。".to_owned());
+                return;
+            }
+            if app
+                .app_state
+                .shell_ui
+                .vault_backup
+                .password_edit
+                .text
+                .is_empty()
+            {
+                app.app_state.shell_ui.vault_backup.error = Some("请输入备份密码。".to_owned());
+                return;
+            }
+            let mode = app.app_state.shell_ui.vault_backup.import_mode;
+            let password = app_kernel::RedactedString::new(std::mem::take(
+                &mut app.app_state.shell_ui.vault_backup.password_edit.text,
+            ));
+            app.app_state.shell_ui.vault_backup.clear_sensitive_inputs();
+            app.app_state.shell_ui.vault_backup.error = None;
+            tx.instant();
+            app.dispatch_input(
+                TickInput::Command(AppCommand::ImportEncryptedBackup {
+                    path,
+                    password,
+                    mode,
+                }),
+                tx,
+            );
+        }
+    }
 }
 
 fn submit_vault_unlock(app: &mut DesktopApp, tx: &mut Tx) {

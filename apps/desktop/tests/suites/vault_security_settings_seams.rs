@@ -6,20 +6,27 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use app_kernel::{
-    AppCommand, Environment, HostAuthMode, HostDraft, PaneId, RedactedString, VaultHost,
-    VaultLockState, VaultUnlockMode,
+    AppCommand, BackupImportMode, Environment, HostAuthMode, HostDraft, PaneId, RedactedString,
+    SnippetDraft, TunnelDraft, TunnelKind, VaultHost, VaultLockState, VaultUnlockMode,
 };
-use rune::{Env, Key, KeyEvent, Mods, Runtime};
+use rune::{Env, FileDialogKind, Key, KeyEvent, Mods, Runtime};
 use tempfile::TempDir;
 use vard_desktop::tick::{FrameCtx, TickHost, TickInput, run_tick};
 use vard_desktop::ui_overlays::{
     SETTINGS_AUTOLOCK_5M_BTN_KEY, SETTINGS_AUTOLOCK_15M_BTN_KEY, SETTINGS_AUTOLOCK_30M_BTN_KEY,
     SETTINGS_AUTOLOCK_60M_BTN_KEY, SETTINGS_AUTOLOCK_OFF_BTN_KEY, SETTINGS_MODAL_KEY,
-    SETTINGS_NAV_INDICATOR_KEY, SETTINGS_NAV_VAULT_KEY, SETTINGS_VAULT_CONFIRM_PASSWORD_KEY,
+    SETTINGS_NAV_INDICATOR_KEY, SETTINGS_NAV_VAULT_KEY, SETTINGS_VAULT_BACKUP_CARD_KEY,
+    SETTINGS_VAULT_BACKUP_EXPORT_BTN_KEY, SETTINGS_VAULT_BACKUP_IMPORT_BTN_KEY,
+    SETTINGS_VAULT_BACKUP_NOTICE_KEY, SETTINGS_VAULT_CONFIRM_PASSWORD_KEY,
     SETTINGS_VAULT_DISABLE_PASSWORD_BTN_KEY, SETTINGS_VAULT_ERROR_KEY,
     SETTINGS_VAULT_MODE_BADGE_KEY, SETTINGS_VAULT_NEW_PASSWORD_KEY, SETTINGS_VAULT_NOTICE_KEY,
-    SETTINGS_VAULT_PASSWORD_SUBMIT_BTN_KEY, SettingsTab, VAULT_POPOVER_KEY,
-    VAULT_POPOVER_SECURITY_SETTINGS_BTN_KEY,
+    SETTINGS_VAULT_PASSWORD_SUBMIT_BTN_KEY, SettingsTab, VAULT_BACKUP_CANCEL_BTN_KEY,
+    VAULT_BACKUP_CONFIRM_PASSWORD_KEY, VAULT_BACKUP_ERROR_KEY, VAULT_BACKUP_EXPORT_MODAL_KEY,
+    VAULT_BACKUP_IMPORT_MODAL_KEY, VAULT_BACKUP_MODE_MERGE_BTN_KEY,
+    VAULT_BACKUP_MODE_REPLACE_BTN_KEY, VAULT_BACKUP_PASSWORD_KEY, VAULT_BACKUP_PATH_BTN_KEY,
+    VAULT_BACKUP_REPLACE_WARNING_KEY, VAULT_BACKUP_SPINNER_KEY, VAULT_BACKUP_SUBMIT_BTN_KEY,
+    VAULT_POPOVER_KEY, VAULT_POPOVER_SECURITY_SETTINGS_BTN_KEY,
+    default_backup_filename_for_unix_secs,
 };
 use vard_desktop::vault_runtime::VaultBootstrapConfig;
 use vard_desktop::{
@@ -33,9 +40,18 @@ use vault_core::{
 
 struct GatedSecretStore {
     inner: InMemorySecretStore,
-    gate_set: parking_lot::Mutex<Option<(crossbeam_channel::Sender<()>, crossbeam_channel::Receiver<()>)>>,
-    gate_delete:
-        parking_lot::Mutex<Option<(crossbeam_channel::Sender<()>, crossbeam_channel::Receiver<()>)>>,
+    gate_set: parking_lot::Mutex<
+        Option<(
+            crossbeam_channel::Sender<()>,
+            crossbeam_channel::Receiver<()>,
+        )>,
+    >,
+    gate_delete: parking_lot::Mutex<
+        Option<(
+            crossbeam_channel::Sender<()>,
+            crossbeam_channel::Receiver<()>,
+        )>,
+    >,
 }
 
 impl GatedSecretStore {
@@ -47,14 +63,24 @@ impl GatedSecretStore {
         }
     }
 
-    fn arm_delete_gate(&self) -> (crossbeam_channel::Receiver<()>, crossbeam_channel::Sender<()>) {
+    fn arm_delete_gate(
+        &self,
+    ) -> (
+        crossbeam_channel::Receiver<()>,
+        crossbeam_channel::Sender<()>,
+    ) {
         let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
         let (release_tx, release_rx) = crossbeam_channel::bounded(1);
         *self.gate_delete.lock() = Some((entered_tx, release_rx));
         (entered_rx, release_tx)
     }
 
-    fn arm_set_gate(&self) -> (crossbeam_channel::Receiver<()>, crossbeam_channel::Sender<()>) {
+    fn arm_set_gate(
+        &self,
+    ) -> (
+        crossbeam_channel::Receiver<()>,
+        crossbeam_channel::Sender<()>,
+    ) {
         let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
         let (release_tx, release_rx) = crossbeam_channel::bounded(1);
         *self.gate_set.lock() = Some((entered_tx, release_rx));
@@ -95,10 +121,7 @@ impl SecretStore for GatedSecretStore {
     }
 }
 
-fn make_vault_config(
-    dir: &TempDir,
-    store: Arc<InMemorySecretStore>,
-) -> VaultBootstrapConfig {
+fn make_vault_config(dir: &TempDir, store: Arc<InMemorySecretStore>) -> VaultBootstrapConfig {
     let home_dir = dir.path().join("home");
     std::fs::create_dir_all(home_dir.join(".ssh")).expect("create .ssh");
     VaultBootstrapConfig {
@@ -152,6 +175,33 @@ fn wait_until_runtime(
         std::thread::sleep(Duration::from_millis(10));
     }
     pred(&rt.state)
+}
+
+fn scroll_settings_to_bottom(rt: &mut Runtime<DesktopApp>, t: &mut f64) {
+    let rect = rt
+        .presented("settings-content-scroll")
+        .expect("settings-content-scroll must be presented")
+        .0;
+    let cx = rect[0] + rect[2] * 0.5;
+    let cy = rect[1] + rect[3] * 0.5;
+    rt.pointer_move(cx, cy);
+    rt.wheel(cx, cy, -400.0);
+    *t += 0.05;
+    rt.frame(*t);
+    rt.settle_all();
+    *t += 0.05;
+    rt.frame(*t);
+    if rt
+        .scroll_offset_f64("settings-content-scroll")
+        .is_some_and(|(_, y)| y <= 1.0)
+    {
+        rt.wheel(cx, cy, 400.0);
+        *t += 0.05;
+        rt.frame(*t);
+        rt.settle_all();
+        *t += 0.05;
+        rt.frame(*t);
+    }
 }
 
 fn tree_contains_text(rt: &Runtime<DesktopApp>, needle: &str) -> bool {
@@ -275,7 +325,7 @@ fn settings_four_tabs_align_nav_indicator_and_vault_popover_jumps_directly_to_va
 
 #[test]
 fn enable_master_password_validates_inputs_switches_to_argon2_defaults_auto_lock_and_updates_popover_and_lock_screen()
-{
+ {
     let dir = TempDir::new().expect("tempdir");
     let store = Arc::new(InMemorySecretStore::new());
     let config = make_vault_config(&dir, store);
@@ -309,6 +359,9 @@ fn enable_master_password_validates_inputs_switches_to_argon2_defaults_auto_lock
             identity_file: None,
             password: None,
             passphrase: None,
+            totp_secret: None,
+            clear_totp_secret: false,
+            forward_agent: None,
             export_to_ssh_config: false,
             strict_danger_guard: false,
             auto_expect: false,
@@ -325,7 +378,10 @@ fn enable_master_password_validates_inputs_switches_to_argon2_defaults_auto_lock
     click_key(&mut rt, VAULT_POPOVER_SECURITY_SETTINGS_BTN_KEY, &mut t);
     assert!(rt.presented(SETTINGS_VAULT_NEW_PASSWORD_KEY).is_some());
     assert!(rt.presented(SETTINGS_VAULT_CONFIRM_PASSWORD_KEY).is_some());
-    assert!(rt.presented(SETTINGS_VAULT_PASSWORD_SUBMIT_BTN_KEY).is_some());
+    assert!(
+        rt.presented(SETTINGS_VAULT_PASSWORD_SUBMIT_BTN_KEY)
+            .is_some()
+    );
 
     // 1. Short password (< 6 chars) must show inline validation error and NOT switch mode.
     rt.update(|app, _| {
@@ -673,7 +729,12 @@ fn change_and_disable_master_password_work_directly_while_unlocked_and_clear_sen
     assert!(
         wait_until_runtime(&mut rt, &mut t, |app| {
             !app.app_state.shell_ui.vault_security.in_flight
-                && app.app_state.shell_ui.vault_security.status_notice.is_some()
+                && app
+                    .app_state
+                    .shell_ui
+                    .vault_security
+                    .status_notice
+                    .is_some()
         }),
         "off-thread master password rotation must complete cleanly"
     );
@@ -1014,11 +1075,12 @@ fn idle_auto_lock_timeout_selector_updates_and_persists_in_both_keyring_and_argo
     rt.frame(t);
     assert!(
         wait_until_runtime(&mut rt, &mut t, |_app| {
-            let Ok(mut reopened) = VaultSession::open(&vault_path, store.clone(), 0.0)
-            else {
+            let Ok(mut reopened) = VaultSession::open(&vault_path, store.clone(), 0.0) else {
                 return false;
             };
-            reopened.unlock_with_password("AutoLock-Pass-1!", 0.0).is_ok()
+            reopened
+                .unlock_with_password("AutoLock-Pass-1!", 0.0)
+                .is_ok()
                 && reopened
                     .data()
                     .ok()
@@ -1035,11 +1097,12 @@ fn idle_auto_lock_timeout_selector_updates_and_persists_in_both_keyring_and_argo
     rt.frame(t);
     assert!(
         wait_until_runtime(&mut rt, &mut t, |_app| {
-            let Ok(mut reopened) = VaultSession::open(&vault_path, store.clone(), 0.0)
-            else {
+            let Ok(mut reopened) = VaultSession::open(&vault_path, store.clone(), 0.0) else {
                 return false;
             };
-            reopened.unlock_with_password("AutoLock-Pass-1!", 0.0).is_ok()
+            reopened
+                .unlock_with_password("AutoLock-Pass-1!", 0.0)
+                .is_ok()
                 && reopened
                     .data()
                     .ok()
@@ -1489,4 +1552,769 @@ fn locking_while_envelope_switch_in_flight_keeps_vault_locked_with_new_mode_and_
         }
     );
     assert!(host.vault_has_active_dek());
+}
+
+#[test]
+fn default_backup_filename_formats_utc_civil_dates_correctly() {
+    assert_eq!(
+        default_backup_filename_for_unix_secs(0),
+        "vard-backup-19700101.vard.bak"
+    );
+    // 2024-02-29 12:00:00 UTC (leap day)
+    assert_eq!(
+        default_backup_filename_for_unix_secs(1_709_208_000),
+        "vard-backup-20240229.vard.bak"
+    );
+    // 2026-04-15 00:00:00 UTC
+    assert_eq!(
+        default_backup_filename_for_unix_secs(1_776_211_200),
+        "vard-backup-20260415.vard.bak"
+    );
+}
+
+#[test]
+fn encrypted_backup_export_modal_validates_enforces_click_outside_esc_layering_and_exports_via_native_save_dialog()
+ {
+    let dir = TempDir::new().expect("tempdir");
+    let home_dir = dir.path().join("home");
+    std::fs::create_dir_all(home_dir.join(".ssh")).expect("create .ssh");
+    let store = Arc::new(InMemorySecretStore::new());
+    // Use moderate Argon2 params so the background KDF genuinely stays in-flight for the immediate
+    // post-submit frame and deterministically renders the Spinner.
+    let config = VaultBootstrapConfig {
+        vault_path: dir.path().join("vault.vard"),
+        home_dir,
+        secret_store: store,
+        argon2_params: Argon2Params {
+            m_cost_kib: 16 * 1024,
+            t_cost: 2,
+            p_cost: 1,
+        },
+    };
+    let backup_path = dir.path().join("exported.vard.bak");
+
+    let mut rt = Runtime::new(
+        DesktopApp::new_with_vault(config),
+        view,
+        (1140.0, 740.0),
+        Env::new(true, 1.0),
+    );
+    rt.on_key = Some(on_key);
+    let mut t = 0.0;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+
+    // Seed a Host with a password secret so we verify zero plaintext leakage in exported backup.
+    rt.state
+        .host
+        .upsert_host(HostDraft {
+            host_id: None,
+            alias: "prod-backup-host".to_owned(),
+            label: Some("Prod Backup Host".to_owned()),
+            hostname: "10.88.0.10".to_owned(),
+            port: Some(22),
+            user: Some("ops".to_owned()),
+            environment: Environment::Prod,
+            group_id: None,
+            tags: vec!["prod".to_owned()],
+            jump_chain: None,
+            auth_mode: HostAuthMode::Password,
+            identity_file: None,
+            password: Some(RedactedString::new("ultra-secret-backup-pw")),
+            passphrase: None,
+            totp_secret: None,
+            clear_totp_secret: false,
+            forward_agent: None,
+            export_to_ssh_config: false,
+            strict_danger_guard: false,
+            auto_expect: false,
+            auto_tmux_session: None,
+        })
+        .expect("seed host");
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+
+    // Open Settings -> Vault & Security.
+    click_key(&mut rt, VAULT_TRIGGER_BUTTON_KEY, &mut t);
+    click_key(&mut rt, VAULT_POPOVER_SECURITY_SETTINGS_BTN_KEY, &mut t);
+    scroll_settings_to_bottom(&mut rt, &mut t);
+    assert!(
+        rt.presented(SETTINGS_VAULT_BACKUP_CARD_KEY).is_some(),
+        "unlocked Vault & Security tab must present the Encrypted Backup card"
+    );
+    assert!(rt.presented(SETTINGS_VAULT_BACKUP_EXPORT_BTN_KEY).is_some());
+    assert!(rt.presented(SETTINGS_VAULT_BACKUP_IMPORT_BTN_KEY).is_some());
+
+    // 1. Open Export modal -> registered as blocking modal; click_outside = false.
+    click_key(&mut rt, SETTINGS_VAULT_BACKUP_EXPORT_BTN_KEY, &mut t);
+    assert!(rt.presented(VAULT_BACKUP_EXPORT_MODAL_KEY).is_some());
+    assert!(rt.state.app_state.has_blocking_modal());
+    assert!(rt.presented(VAULT_BACKUP_PASSWORD_KEY).is_some());
+    assert!(rt.presented(VAULT_BACKUP_CONFIRM_PASSWORD_KEY).is_some());
+
+    // Click outside the modal card on the scrim (10, 10) -> must NOT dismiss (click_outside = false).
+    rt.pointer_move(10.0, 10.0);
+    rt.pointer_down(10.0, 10.0);
+    rt.pointer_up(10.0, 10.0);
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+    assert!(
+        rt.presented(VAULT_BACKUP_EXPORT_MODAL_KEY).is_some(),
+        "Export backup modal must enforce click_outside = false"
+    );
+
+    // 2. Validation: short password, mismatch, and missing destination path.
+    rt.update(|app, _| {
+        app.app_state
+            .shell_ui
+            .vault_backup
+            .password_edit
+            .replace_text("12345");
+        app.app_state
+            .shell_ui
+            .vault_backup
+            .confirm_password_edit
+            .replace_text("12345");
+    });
+    t += 0.05;
+    rt.frame(t);
+    click_key(&mut rt, VAULT_BACKUP_SUBMIT_BTN_KEY, &mut t);
+    assert!(rt.presented(VAULT_BACKUP_ERROR_KEY).is_some());
+
+    rt.update(|app, _| {
+        app.app_state
+            .shell_ui
+            .vault_backup
+            .password_edit
+            .replace_text("Backup-Pass-1!");
+        app.app_state
+            .shell_ui
+            .vault_backup
+            .confirm_password_edit
+            .replace_text("Backup-Pass-2!");
+    });
+    t += 0.05;
+    rt.frame(t);
+    click_key(&mut rt, VAULT_BACKUP_SUBMIT_BTN_KEY, &mut t);
+    assert!(rt.presented(VAULT_BACKUP_ERROR_KEY).is_some());
+
+    rt.update(|app, _| {
+        app.app_state
+            .shell_ui
+            .vault_backup
+            .password_edit
+            .replace_text("Backup-Pass-1!");
+        app.app_state
+            .shell_ui
+            .vault_backup
+            .confirm_password_edit
+            .replace_text("Backup-Pass-1!");
+    });
+    t += 0.05;
+    rt.frame(t);
+    click_key(&mut rt, VAULT_BACKUP_SUBMIT_BTN_KEY, &mut t);
+    assert!(
+        rt.presented(VAULT_BACKUP_ERROR_KEY).is_some(),
+        "submitting export without selecting a destination path must show inline validation error"
+    );
+
+    // 3. Pressing Escape closes ONLY the backup modal, clears passwords, and keeps Settings open!
+    rt.key(KeyEvent {
+        key: Key::Escape,
+        mods: Mods::NONE,
+    });
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+    assert!(
+        rt.presented(VAULT_BACKUP_EXPORT_MODAL_KEY).is_none(),
+        "Escape must close the backup modal"
+    );
+    assert!(
+        rt.state.app_state.shell_ui.settings_open && rt.presented(SETTINGS_MODAL_KEY).is_some(),
+        "Escape on backup modal must keep Settings modal open underneath"
+    );
+    assert!(
+        rt.state
+            .app_state
+            .shell_ui
+            .vault_backup
+            .password_edit
+            .text
+            .is_empty(),
+        "cancelling export modal must immediately clear password input"
+    );
+    assert!(
+        rt.state
+            .app_state
+            .shell_ui
+            .vault_backup
+            .confirm_password_edit
+            .text
+            .is_empty(),
+        "cancelling export modal must immediately clear confirm password input"
+    );
+
+    // 4. Re-open Export modal, pick destination via native Save file dialog, and submit.
+    click_key(&mut rt, SETTINGS_VAULT_BACKUP_EXPORT_BTN_KEY, &mut t);
+    click_key(&mut rt, VAULT_BACKUP_PATH_BTN_KEY, &mut t);
+    {
+        let (kind, opts) = rt
+            .file_dialog()
+            .expect("clicking Save path button must open native Save file dialog");
+        assert_eq!(kind, FileDialogKind::Save);
+        let default_name = opts
+            .file_name
+            .as_deref()
+            .expect("Save file dialog must provide default filename");
+        assert!(
+            default_name.starts_with("vard-backup-") && default_name.ends_with(".vard.bak"),
+            "unexpected default backup filename: {default_name}"
+        );
+    }
+    rt.resolve_file_dialog(Some(backup_path.clone()))
+        .expect("resolve save dialog");
+    t += 0.05;
+    rt.frame(t);
+    assert_eq!(
+        rt.state.app_state.shell_ui.vault_backup.path.as_deref(),
+        Some(backup_path.to_string_lossy().as_ref())
+    );
+
+    rt.update(|app, _| {
+        app.app_state
+            .shell_ui
+            .vault_backup
+            .password_edit
+            .replace_text("Export-Secret-2026!");
+        app.app_state
+            .shell_ui
+            .vault_backup
+            .confirm_password_edit
+            .replace_text("Export-Secret-2026!");
+    });
+    t += 0.05;
+    rt.frame(t);
+
+    // Press Submit without settling all frames yet so we observe the immediate in-flight Spinner.
+    let rect = rt
+        .presented(VAULT_BACKUP_SUBMIT_BTN_KEY)
+        .expect("export submit button")
+        .0;
+    let cx = rect[0] + rect[2] * 0.5;
+    let cy = rect[1] + rect[3] * 0.5;
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    t += 0.02;
+    rt.frame(t);
+
+    assert!(
+        rt.state
+            .app_state
+            .shell_ui
+            .vault_backup
+            .password_edit
+            .text
+            .is_empty(),
+        "password input must clear immediately on export submission"
+    );
+    assert!(
+        rt.state
+            .app_state
+            .shell_ui
+            .vault_backup
+            .confirm_password_edit
+            .text
+            .is_empty(),
+        "confirm password input must clear immediately on export submission"
+    );
+    assert!(
+        rt.state.app_state.shell_ui.vault_backup.in_flight,
+        "backup export must be in-flight while background KDF/encryption runs"
+    );
+    assert!(
+        rt.presented(VAULT_BACKUP_SPINNER_KEY).is_some(),
+        "export modal must show Spinner while background encryption is in-flight"
+    );
+
+    // Wait for completion -> modal closes, Settings shows Chinese notice, file is encrypted on disk.
+    assert!(
+        wait_until_runtime(&mut rt, &mut t, |app| {
+            !app.app_state.shell_ui.vault_backup.in_flight
+                && !app.app_state.shell_ui.vault_backup.is_open()
+        }),
+        "off-thread encrypted backup export must complete and close modal"
+    );
+    assert!(
+        rt.presented(SETTINGS_VAULT_BACKUP_NOTICE_KEY).is_some(),
+        "Settings backup card must display completion notice"
+    );
+    assert!(
+        backup_path.exists(),
+        "exported backup file must exist on disk"
+    );
+    let raw = std::fs::read_to_string(&backup_path).expect("read exported backup");
+    assert!(
+        !raw.contains("ultra-secret-backup-pw"),
+        "exported backup must never leak plaintext passwords"
+    );
+    let restored = VaultSession::import_encrypted_backup(raw.as_bytes(), "Export-Secret-2026!")
+        .expect("exported backup must decrypt cleanly with chosen password");
+    assert_eq!(restored.hosts.len(), 1);
+    assert_eq!(restored.hosts[0].alias, "prod-backup-host");
+}
+
+#[test]
+fn encrypted_backup_import_modal_supports_merge_replace_wrong_password_recovery_and_corrupted_file_errors()
+ {
+    let dir = TempDir::new().expect("tempdir");
+    let store = Arc::new(InMemorySecretStore::new());
+    let config = make_vault_config(&dir, store);
+    let backup_path = dir.path().join("seed-backup.vard.bak");
+    let bad_backup_path = dir.path().join("corrupted.vard.bak");
+    std::fs::write(&bad_backup_path, b"{not valid backup json").expect("write corrupted file");
+
+    let mut rt = Runtime::new(
+        DesktopApp::new_with_vault(config),
+        view,
+        (1140.0, 740.0),
+        Env::new(true, 1.0),
+    );
+    rt.on_key = Some(on_key);
+    let mut t = 0.0;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+
+    // 1. Seed Vault with Group A, Host A, Snippet A, Tunnel A and export backup.
+    let grp_a = rt
+        .state
+        .host
+        .create_group("Production".to_owned(), None)
+        .expect("create grp_a");
+    let host_a = rt
+        .state
+        .host
+        .upsert_host(HostDraft {
+            host_id: None,
+            alias: "prod-alpha".to_owned(),
+            label: Some("Prod Alpha".to_owned()),
+            hostname: "10.1.0.1".to_owned(),
+            port: Some(22),
+            user: Some("deploy".to_owned()),
+            environment: Environment::Prod,
+            group_id: Some(grp_a),
+            tags: vec![],
+            jump_chain: None,
+            auth_mode: HostAuthMode::Agent,
+            identity_file: None,
+            password: None,
+            passphrase: None,
+            totp_secret: None,
+            clear_totp_secret: false,
+            forward_agent: None,
+            export_to_ssh_config: false,
+            strict_danger_guard: false,
+            auto_expect: false,
+            auto_tmux_session: None,
+        })
+        .expect("seed host_a");
+    let snip_a = rt
+        .state
+        .host
+        .upsert_snippet(SnippetDraft {
+            id: None,
+            name: "Restart Nginx".to_owned(),
+            body: "systemctl reload nginx".to_owned(),
+            tags: vec!["ops".to_owned()],
+            group_id: Some(grp_a),
+        })
+        .expect("seed snip_a");
+    let tun_a = rt
+        .state
+        .host
+        .upsert_tunnel(TunnelDraft {
+            id: None,
+            host_id: host_a,
+            name: "Alpha DB".to_owned(),
+            kind: TunnelKind::Local,
+            bind_addr: "127.0.0.1".to_owned(),
+            bind_port: 15432,
+            target_host: Some("127.0.0.1".to_owned()),
+            target_port: Some(5432),
+            auto_start: false,
+        })
+        .expect("seed tun_a");
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+
+    // Export backup via command so we have a valid portable backup file.
+    rt.update(|app, _| {
+        app.app_state
+            .push_input(TickInput::Command(AppCommand::ExportEncryptedBackup {
+                path: backup_path.to_string_lossy().into_owned(),
+                password: RedactedString::new("Restore-Pass-99!"),
+            }));
+        app.step_tick_for_test(t);
+    });
+    assert!(wait_until_runtime(&mut rt, &mut t, |_app| backup_path.exists()));
+
+    // 2. Replace local Vault contents with different local records (Group B, Host B, Snippet B, Tunnel B).
+    assert!(rt.state.host.delete_tunnel(tun_a).expect("del tun_a"));
+    assert!(rt.state.host.delete_snippet(snip_a).expect("del snip_a"));
+    assert!(rt.state.host.delete_host(host_a).expect("del host_a"));
+    assert!(rt.state.host.delete_group(grp_a).expect("del grp_a"));
+
+    let grp_b = rt
+        .state
+        .host
+        .create_group("Staging".to_owned(), None)
+        .expect("create grp_b");
+    let host_b = rt
+        .state
+        .host
+        .upsert_host(HostDraft {
+            host_id: None,
+            alias: "staging-beta".to_owned(),
+            label: Some("Staging Beta".to_owned()),
+            hostname: "10.2.0.2".to_owned(),
+            port: Some(22),
+            user: Some("dev".to_owned()),
+            environment: Environment::Staging,
+            group_id: Some(grp_b),
+            tags: vec![],
+            jump_chain: None,
+            auth_mode: HostAuthMode::Agent,
+            identity_file: None,
+            password: None,
+            passphrase: None,
+            totp_secret: None,
+            clear_totp_secret: false,
+            forward_agent: None,
+            export_to_ssh_config: false,
+            strict_danger_guard: false,
+            auto_expect: false,
+            auto_tmux_session: None,
+        })
+        .expect("seed host_b");
+    rt.state
+        .host
+        .upsert_snippet(SnippetDraft {
+            id: None,
+            name: "Local Uptime".to_owned(),
+            body: "uptime".to_owned(),
+            tags: vec![],
+            group_id: Some(grp_b),
+        })
+        .expect("seed snip_b");
+    rt.state
+        .host
+        .upsert_tunnel(TunnelDraft {
+            id: None,
+            host_id: host_b,
+            name: "Beta Socks".to_owned(),
+            kind: TunnelKind::Dynamic,
+            bind_addr: "127.0.0.1".to_owned(),
+            bind_port: 1080,
+            target_host: None,
+            target_port: None,
+            auto_start: false,
+        })
+        .expect("seed tun_b");
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+
+    // Open Settings -> Vault & Security and click "从备份恢复".
+    click_key(&mut rt, VAULT_TRIGGER_BUTTON_KEY, &mut t);
+    click_key(&mut rt, VAULT_POPOVER_SECURITY_SETTINGS_BTN_KEY, &mut t);
+    scroll_settings_to_bottom(&mut rt, &mut t);
+    click_key(&mut rt, SETTINGS_VAULT_BACKUP_IMPORT_BTN_KEY, &mut t);
+    {
+        let (kind, _) = rt
+            .file_dialog()
+            .expect("clicking Import must open native Open file dialog");
+        assert_eq!(kind, FileDialogKind::Open);
+    }
+    rt.resolve_file_dialog(Some(backup_path.clone()))
+        .expect("resolve open dialog");
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+
+    assert!(rt.presented(VAULT_BACKUP_IMPORT_MODAL_KEY).is_some());
+    assert!(rt.state.app_state.has_blocking_modal());
+    assert_eq!(
+        rt.state.app_state.shell_ui.vault_backup.import_mode,
+        BackupImportMode::Merge
+    );
+    assert!(
+        rt.presented(VAULT_BACKUP_REPLACE_WARNING_KEY).is_none(),
+        "Merge mode must not display the destructive Replace warning banner"
+    );
+
+    // Click outside on scrim -> must NOT dismiss (click_outside = false).
+    rt.pointer_move(10.0, 10.0);
+    rt.pointer_down(10.0, 10.0);
+    rt.pointer_up(10.0, 10.0);
+    t += 0.05;
+    rt.frame(t);
+    assert!(
+        rt.presented(VAULT_BACKUP_IMPORT_MODAL_KEY).is_some(),
+        "Import backup modal must enforce click_outside = false"
+    );
+
+    // 3. Wrong password -> clears password, stays open, reports clean Chinese error without jargon.
+    rt.update(|app, _| {
+        app.app_state
+            .shell_ui
+            .vault_backup
+            .password_edit
+            .replace_text("wrong-password-xyz");
+    });
+    t += 0.05;
+    rt.frame(t);
+    click_key(&mut rt, VAULT_BACKUP_SUBMIT_BTN_KEY, &mut t);
+    assert!(
+        rt.state
+            .app_state
+            .shell_ui
+            .vault_backup
+            .password_edit
+            .text
+            .is_empty(),
+        "import password must clear immediately on submit"
+    );
+    assert!(
+        wait_until_runtime(&mut rt, &mut t, |app| {
+            !app.app_state.shell_ui.vault_backup.in_flight
+                && app.app_state.shell_ui.vault_backup.error.is_some()
+        }),
+        "wrong backup password must surface localized error"
+    );
+    assert!(
+        rt.presented(VAULT_BACKUP_IMPORT_MODAL_KEY).is_some(),
+        "wrong password must keep Import modal open for retry"
+    );
+    assert!(rt.presented(VAULT_BACKUP_ERROR_KEY).is_some());
+    let wrong_err = rt
+        .state
+        .app_state
+        .shell_ui
+        .vault_backup
+        .error
+        .clone()
+        .unwrap();
+    for forbidden in ["Argon2id", "ADR-000", "VaultRuntime", "SessionPool"] {
+        assert!(
+            !wrong_err.contains(forbidden),
+            "wrong-password backup error must not contain `{forbidden}`: {wrong_err}"
+        );
+    }
+
+    // 4. Retry with correct password in Merge mode -> merges records and refreshes ALL projections!
+    rt.update(|app, _| {
+        app.app_state
+            .shell_ui
+            .vault_backup
+            .password_edit
+            .replace_text("Restore-Pass-99!");
+    });
+    t += 0.05;
+    rt.frame(t);
+    click_key(&mut rt, VAULT_BACKUP_SUBMIT_BTN_KEY, &mut t);
+    assert!(
+        wait_until_runtime(&mut rt, &mut t, |app| {
+            !app.app_state.shell_ui.vault_backup.in_flight
+                && !app.app_state.shell_ui.vault_backup.is_open()
+        }),
+        "Merge backup import must complete and close modal"
+    );
+    assert!(rt.presented(SETTINGS_VAULT_BACKUP_NOTICE_KEY).is_some());
+
+    // Verify Host Explorer, Snippets, Tunnels, and Vault projections all refreshed with MERGED data!
+    assert_eq!(rt.state.app_state.vault_status.host_count, 2);
+    assert_eq!(rt.state.app_state.vault_status.snippet_count, 2);
+    assert_eq!(rt.state.app_state.vault_status.tunnel_count, 2);
+    assert_eq!(rt.state.app_state.host_explorer.host_count(), 2);
+    assert_eq!(rt.state.app_state.host_explorer.groups().len(), 2);
+    assert_eq!(rt.state.app_state.snippets.snippets().len(), 2);
+    assert_eq!(rt.state.app_state.port_forward.cards().len(), 2);
+    let host_aliases: Vec<String> = rt
+        .state
+        .host
+        .host_summaries()
+        .into_iter()
+        .map(|h| h.alias)
+        .collect();
+    assert!(host_aliases.contains(&"prod-alpha".to_owned()));
+    assert!(host_aliases.contains(&"staging-beta".to_owned()));
+    assert_eq!(rt.state.host.group_summaries().len(), 2);
+
+    // 5. Re-open Import modal and choose Replace mode -> shows explicit destructive warning banner!
+    click_key(&mut rt, SETTINGS_VAULT_BACKUP_IMPORT_BTN_KEY, &mut t);
+    rt.resolve_file_dialog(Some(backup_path.clone()))
+        .expect("resolve open dialog for replace");
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+
+    assert!(rt.presented(VAULT_BACKUP_MODE_MERGE_BTN_KEY).is_some());
+    click_key(&mut rt, VAULT_BACKUP_MODE_REPLACE_BTN_KEY, &mut t);
+    assert_eq!(
+        rt.state.app_state.shell_ui.vault_backup.import_mode,
+        BackupImportMode::Replace
+    );
+    assert!(
+        rt.presented(VAULT_BACKUP_REPLACE_WARNING_KEY).is_some(),
+        "Replace mode must display an explicit destructive warning banner"
+    );
+
+    rt.update(|app, _| {
+        app.app_state
+            .shell_ui
+            .vault_backup
+            .password_edit
+            .replace_text("Restore-Pass-99!");
+    });
+    t += 0.05;
+    rt.frame(t);
+
+    // Pressing Enter in destructive Replace mode must NEVER auto-confirm.
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::NONE,
+    });
+    t += 0.05;
+    rt.frame(t);
+    assert!(
+        rt.presented(VAULT_BACKUP_IMPORT_MODAL_KEY).is_some()
+            && !rt.state.app_state.shell_ui.vault_backup.in_flight,
+        "Enter must not auto-confirm destructive Replace restore"
+    );
+
+    click_key(&mut rt, VAULT_BACKUP_SUBMIT_BTN_KEY, &mut t);
+    assert!(
+        wait_until_runtime(&mut rt, &mut t, |app| {
+            !app.app_state.shell_ui.vault_backup.in_flight
+                && !app.app_state.shell_ui.vault_backup.is_open()
+        }),
+        "Replace backup import must complete and close modal"
+    );
+
+    // Verify Replace completely replaced Vault records (staging-beta removed, only prod-alpha remains).
+    assert_eq!(rt.state.app_state.vault_status.host_count, 1);
+    assert_eq!(rt.state.app_state.vault_status.snippet_count, 1);
+    assert_eq!(rt.state.app_state.vault_status.tunnel_count, 1);
+    assert_eq!(rt.state.app_state.host_explorer.host_count(), 1);
+    assert_eq!(rt.state.app_state.host_explorer.groups().len(), 1);
+    assert_eq!(rt.state.app_state.snippets.snippets().len(), 1);
+    assert_eq!(rt.state.app_state.port_forward.cards().len(), 1);
+    let replaced_aliases: Vec<String> = rt
+        .state
+        .host
+        .host_summaries()
+        .into_iter()
+        .map(|h| h.alias)
+        .collect();
+    assert_eq!(replaced_aliases, vec!["prod-alpha".to_owned()]);
+
+    // 6. Malformed/corrupted backup file reports clean Chinese error without internal jargon.
+    click_key(&mut rt, SETTINGS_VAULT_BACKUP_IMPORT_BTN_KEY, &mut t);
+    rt.resolve_file_dialog(Some(bad_backup_path))
+        .expect("resolve open dialog for corrupted file");
+    t += 0.05;
+    rt.frame(t);
+    rt.settle_all();
+    t += 0.05;
+    rt.frame(t);
+
+    rt.update(|app, _| {
+        app.app_state
+            .shell_ui
+            .vault_backup
+            .password_edit
+            .replace_text("any-password");
+    });
+    t += 0.05;
+    rt.frame(t);
+    click_key(&mut rt, VAULT_BACKUP_SUBMIT_BTN_KEY, &mut t);
+    assert!(
+        wait_until_runtime(&mut rt, &mut t, |app| {
+            !app.app_state.shell_ui.vault_backup.in_flight
+                && app.app_state.shell_ui.vault_backup.error.is_some()
+        }),
+        "corrupted backup file must surface localized Chinese error"
+    );
+    let bad_err = rt
+        .state
+        .app_state
+        .shell_ui
+        .vault_backup
+        .error
+        .clone()
+        .unwrap();
+    for forbidden in ["Argon2id", "ADR-000", "VaultRuntime", "invalid backup JSON"] {
+        assert!(
+            !bad_err.contains(forbidden),
+            "corrupted backup error must not contain `{forbidden}`: {bad_err}"
+        );
+    }
+
+    // Cancel button closes modal cleanly.
+    click_key(&mut rt, VAULT_BACKUP_CANCEL_BTN_KEY, &mut t);
+    assert!(rt.presented(VAULT_BACKUP_IMPORT_MODAL_KEY).is_none());
+}
+
+#[test]
+fn vault_backup_modal_traps_paste_and_ime_even_when_settings_closed() {
+    use app_kernel::{AppEvent, WorkspaceHost};
+    use vard_desktop::tick::FrameCtx;
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(home.join(".ssh")).expect("create .ssh");
+    let cfg = VaultBootstrapConfig {
+        vault_path: tmp.path().join("vault.vard"),
+        home_dir: home,
+        secret_store: Arc::new(InMemorySecretStore::new()),
+        argon2_params: Argon2Params::fast_for_tests(),
+    };
+    let mut host = DesktopHost::new_with_vault(PaneId(1), "prod-db", Environment::Prod, cfg);
+    let mut state = AppState::from_layout(&host.workspace_layout());
+    let mk_frame = |now_secs: f64| FrameCtx {
+        now_secs,
+        dark: true,
+    };
+    run_tick(&mut state, &mut host, &mk_frame(0.0));
+
+    // Open backup modal independently with Settings closed (e.g. while an export is in-flight).
+    state.shell_ui.settings_open = false;
+    state.shell_ui.vault_backup.open_export();
+    assert!(state.has_blocking_modal());
+
+    let _ = host.drain_events_for_test();
+    state.push_input(TickInput::Paste("rm -rf /\n".to_owned()));
+    state.push_input(TickInput::ImeCommit("reboot\n".to_owned()));
+    run_tick(&mut state, &mut host, &mk_frame(1.0));
+
+    assert!(
+        !state.danger_dialog.is_open(),
+        "paste/IME while vault_backup modal is open must be trapped before reaching terminal/Danger Guard"
+    );
+    let events = host.drain_events_for_test();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AppEvent::CommandBatchDispatched { .. })),
+        "vault_backup modal must never leak pasted or IME text to a background prod Pane"
+    );
 }

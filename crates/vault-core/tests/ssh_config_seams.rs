@@ -420,3 +420,60 @@ fn ssh_config_import_guards_include_cycles_and_export_blocks_directive_injection
     let vard_conf = std::fs::read_to_string(&report.output_path).expect("read vard.conf");
     assert!(!vard_conf.contains("ProxyCommand"));
 }
+
+#[test]
+fn merged_host_summary_propagates_has_saved_totp_and_forward_agent_without_leaking_secret() {
+    let home = TempDir::new().expect("temp home");
+    let ssh_dir = home.path().join(".ssh");
+    std::fs::create_dir_all(&ssh_dir).expect("create .ssh");
+    std::fs::write(
+        ssh_dir.join("config"),
+        "Host bastion-ro\n    HostName 10.50.0.1\n    ForwardAgent yes\n",
+    )
+    .expect("write ssh config");
+
+    let imported = import_ssh_config_readonly(home.path());
+    let vault_hosts = vec![VaultHostEntry {
+        id: HostId(77),
+        alias: "bastion-ro".to_owned(),
+        label: Some("Bastion Override".to_owned()),
+        hostname: "10.50.0.1".to_owned(),
+        port: Some(22),
+        user: Some("ops".to_owned()),
+        environment: Environment::Prod,
+        group_id: None,
+        tags: vec![],
+        jump_chain: None,
+        auth_mode: None,
+        identity_file: None,
+        password: None,
+        passphrase: None,
+        totp_secret: Some(SecretString::new("JBSWY3DPEHPK3PXP")),
+        forward_agent: Some(false),
+        export_to_ssh_config: true,
+        strict_danger_guard: true,
+        auto_expect: true,
+        auto_tmux_session: Some("ops".to_owned()),
+    }];
+
+    let merged = merge_vault_and_ssh_hosts(&vault_hosts, &imported.hosts);
+    let summary = merged[0].to_summary();
+    assert!(summary.has_saved_totp);
+    assert!(
+        !summary.forward_agent,
+        "explicit Vault forward_agent = Some(false) must override ~/.ssh/config ForwardAgent yes"
+    );
+    assert!(summary.strict_danger_guard);
+    assert!(summary.auto_expect);
+    assert_eq!(summary.auto_tmux_session.as_deref(), Some("ops"));
+    let dbg = format!("{summary:?}");
+    assert!(
+        !dbg.contains("JBSWY3DPEHPK3PXP"),
+        "HostSummary must never contain plaintext totp_secret: {dbg}"
+    );
+
+    let report = export_managed_ssh_config_atomic(&ssh_dir, &vault_hosts).expect("export");
+    let vard_conf = std::fs::read_to_string(&report.output_path).expect("read vard.conf");
+    assert!(vard_conf.contains("ForwardAgent no"));
+    assert!(!vard_conf.contains("JBSWY3DPEHPK3PXP"));
+}

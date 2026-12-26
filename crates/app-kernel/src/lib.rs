@@ -29,10 +29,16 @@ pub use sftp::{
     parent_remote_path, sanitize_filename_with_fallback, sanitize_local_filename,
 };
 
+pub mod totp;
+pub use totp::{
+    TOTP_PERIOD_SECS, totp_preview_at, totp_preview_now, totp_remaining_secs_now,
+    validate_totp_base32,
+};
+
 pub mod vault;
 pub use vault::{
-    HostAuthMode, HostDraft, HostExplorerHost, HostGroupSummary, HostSource, HostSummary,
-    PersistTarget, RedactedString, VaultHost, VaultLockState, VaultStatusProjection,
+    BackupImportMode, HostAuthMode, HostDraft, HostExplorerHost, HostGroupSummary, HostSource,
+    HostSummary, PersistTarget, RedactedString, VaultHost, VaultLockState, VaultStatusProjection,
     VaultUnlockMode,
 };
 
@@ -49,6 +55,12 @@ pub use tunnel::{
 
 pub mod snippets;
 pub use snippets::{CommandBatchSource, SnippetDraft, SnippetId, SnippetSummary, SnippetsHost};
+
+pub mod plugins;
+pub use plugins::{
+    BuiltInRuleSummary, CustomDangerRule, CustomLogHighlightRule, DangerSeverity,
+    HighlightColorPreset, PluginKind, PluginRuntimeStatusProjection, PluginSettings,
+};
 
 // ---- Canonical Domain IDs (GLOSSARY.md) ----
 
@@ -153,6 +165,19 @@ pub enum AppCommand {
     ScrollPane {
         pane_id: PaneId,
         offset_from_bottom: usize,
+    },
+    SearchPaneScrollback {
+        pane_id: PaneId,
+        query: String,
+        case_sensitive: bool,
+        regex: bool,
+    },
+    NavigatePaneSearch {
+        pane_id: PaneId,
+        delta: i32,
+    },
+    ClearPaneSearch {
+        pane_id: PaneId,
     },
     SetPaneVisibility {
         pane_id: PaneId,
@@ -261,6 +286,7 @@ pub enum AppCommand {
     ImportEncryptedBackup {
         path: String,
         password: RedactedString,
+        mode: BackupImportMode,
     },
     SftpTogglePanel,
     SftpSetFollowCwd(bool),
@@ -377,6 +403,34 @@ pub enum AppCommand {
     ReconnectHost {
         host_id: HostId,
     },
+    /// Enables or disables a built-in Tier-1 plugin (`danger-guard`, `log-highlighter`,
+    /// `auto-expect`) and persists the flag in `VaultSettings`.
+    SetPluginEnabled {
+        plugin: PluginKind,
+        enabled: bool,
+    },
+    /// Validates and persists a user-defined regex rule for **Danger Guard**.
+    AddCustomDangerRule {
+        pattern: String,
+        severity: DangerSeverity,
+        reason: String,
+    },
+    /// Removes a user-defined **Danger Guard** rule by ID.
+    RemoveCustomDangerRule {
+        rule_id: String,
+    },
+    /// Validates and persists a user-defined keyword rule for `log-highlighter`.
+    AddCustomLogHighlightRule {
+        keyword: String,
+        color: HighlightColorPreset,
+        case_sensitive: bool,
+    },
+    /// Removes a user-defined `log-highlighter` rule by ID.
+    RemoveCustomLogHighlightRule {
+        rule_id: String,
+    },
+    /// Signals the background plugin loader thread to re-read local plugin scripts non-blockingly.
+    TriggerPluginReload,
 }
 
 /// Observable events produced during a tick cycle for telemetry, UI feedback, and deterministic tests.
@@ -615,6 +669,18 @@ pub enum AppEvent {
     HostReconnected {
         host_id: HostId,
         attempts: u32,
+    },
+    PluginSettingsUpdated,
+    PluginValidationFailed {
+        plugin: PluginKind,
+        reason: String,
+    },
+    PluginReloadRequested,
+    PluginReloaded {
+        generation: u64,
+    },
+    PluginReloadFailed {
+        reason: String,
     },
 }
 

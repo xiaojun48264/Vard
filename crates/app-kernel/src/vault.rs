@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 use crate::{
-    AppCommand, AppEvent, Environment, GroupId, HostId, SnippetDraft, SnippetId, SnippetSummary,
-    TunnelDraft, TunnelId, TunnelSpec,
+    AppCommand, AppEvent, Environment, GroupId, HostId, PluginSettings, SnippetDraft, SnippetId,
+    SnippetSummary, TunnelDraft, TunnelId, TunnelSpec,
 };
 
 /// Unlock mode governing how the **Vault** DEK is wrapped.
@@ -90,7 +90,9 @@ pub struct HostSummary {
     pub jump_chain: Vec<String>,
     pub auth_mode: HostAuthMode,
     pub has_saved_password: bool,
+    pub has_saved_totp: bool,
     pub identity_file: Option<String>,
+    pub forward_agent: bool,
     pub export_to_ssh_config: bool,
     pub strict_danger_guard: bool,
     pub auto_expect: bool,
@@ -120,6 +122,13 @@ pub struct HostDraft {
     pub identity_file: Option<String>,
     pub password: Option<RedactedString>,
     pub passphrase: Option<RedactedString>,
+    /// Optional Base32 TOTP secret to set/replace (`None` or blank preserves existing secret on
+    /// edit unless `clear_totp_secret` is `true`).
+    pub totp_secret: Option<RedactedString>,
+    /// Explicit flag to remove an existing saved TOTP secret on edit.
+    pub clear_totp_secret: bool,
+    /// Optional SSH Agent forwarding override (`None` inherits/keeps default `false`).
+    pub forward_agent: Option<bool>,
     pub export_to_ssh_config: bool,
     pub strict_danger_guard: bool,
     pub auto_expect: bool,
@@ -139,6 +148,16 @@ pub struct VaultStatusProjection {
     pub auto_lock_timeout_secs: Option<u64>,
     pub sync_right_drawer_across_tabs: bool,
     pub last_error: Option<String>,
+}
+
+/// Strategy applied when restoring records from an encrypted **Vault** backup.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum BackupImportMode {
+    /// Keep existing local records and append/merge non-duplicate records from the backup.
+    #[default]
+    Merge,
+    /// Replace all current **Vault** records and settings with the backup's contents.
+    Replace,
 }
 
 /// Background persistence targets debounced during Phase 4 (`Persist`).
@@ -199,6 +218,9 @@ impl fmt::Debug for RedactedString {
 /// signaling (`ADR-0002`, `ADR-0003`).
 pub trait VaultHost {
     fn vault_status(&self) -> VaultStatusProjection;
+    fn plugin_settings(&self) -> PluginSettings {
+        PluginSettings::default()
+    }
     fn host_summaries(&self) -> Vec<HostSummary>;
     fn group_summaries(&self) -> Vec<HostGroupSummary> {
         Vec::new()
@@ -207,6 +229,11 @@ pub trait VaultHost {
     /// falling back to the user's home directory). Resolved off the UI thread during bootstrap
     /// or reload so UI handlers never perform synchronous filesystem probes.
     fn default_ssh_key_dir(&self) -> Option<PathBuf> {
+        None
+    }
+    /// Returns the live 6-digit RFC 6238 TOTP code and remaining seconds (`1..=30`) for a saved
+    /// **Host** without ever exposing the raw TOTP secret key.
+    fn totp_preview_for_host(&self, _host_id: HostId) -> Option<(String, u64)> {
         None
     }
     fn upsert_host(&mut self, _draft: HostDraft) -> Result<HostId, String> {

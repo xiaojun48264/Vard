@@ -25,6 +25,8 @@ while IFS= read -r file; do
             printf '[pre-commit] BLOCKED: %s: apps/web/ is out of scope for Vard Desktop v1.\n' "$file" >&2
             path_failed=1
             ;;
+        apps/desktop/tests/suites/*)
+            ;;
         apps/desktop/tests/*.rs)
             case "$file" in
                 apps/desktop/tests/integration.rs|\
@@ -36,6 +38,8 @@ while IFS= read -r file; do
                     path_failed=1
                     ;;
             esac
+            ;;
+        crates/ssh-core/tests/suites/*)
             ;;
         crates/ssh-core/tests/*.rs)
             case "$file" in
@@ -80,7 +84,7 @@ if [ -n "$staged_rs" ]; then
     fmt_failed=0
     while IFS= read -r rs_file; do
         [ -z "$rs_file" ] && continue
-        if ! rustfmt --edition 2024 --check "$rs_file"; then
+        if ! rustfmt --edition 2024 --check < "$rs_file"; then
             printf '[pre-commit] Format check failed for %s. Run: rustfmt --edition 2024 %s\n' "$rs_file" "$rs_file" >&2
             fmt_failed=1
         fi

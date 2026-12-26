@@ -1,15 +1,34 @@
 //! Host Editor modal state for creating, editing, and overriding **Host** records through
 //! `VaultHost` without ever modifying `~/.ssh/config` (`ADR-0002`).
 
+use std::fmt;
+
 use app_kernel::{
     Environment, GroupId, HostAuthMode, HostDraft, HostId, HostSource, HostSummary, RedactedString,
+    totp_preview_at, validate_totp_base32,
 };
 use rune::TextEdit;
 use rune_kit::ComboboxState;
+use zeroize::Zeroize;
 
 use crate::HostEditorField;
 
-#[derive(Clone, Debug, Default)]
+/// Live preview state for the Host Editor's built-in TOTP field.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TotpPreviewState {
+    /// No TOTP secret is configured (or an existing secret is marked for explicit clearing on save).
+    NotConfigured { pending_clear: bool },
+    /// A valid Base32 secret (newly entered or persisted in Vault) yields a live 6-digit code.
+    Ready {
+        code: String,
+        remaining_secs: u64,
+        from_saved: bool,
+    },
+    /// Newly entered TOTP secret failed Base32 validation.
+    Invalid(String),
+}
+
+#[derive(Clone, Default)]
 pub struct HostEditorState {
     pub open: bool,
     pub editing_host_id: Option<HostId>,
@@ -26,13 +45,20 @@ pub struct HostEditorState {
     pub tags: String,
     pub auth_mode: HostAuthMode,
     pub has_saved_password: bool,
+    pub has_saved_totp: bool,
+    pub clear_totp_secret: bool,
     pub identity_file: String,
     pub password: String,
     pub passphrase: String,
+    pub totp_secret: String,
+    pub saved_totp_preview: Option<(String, u64)>,
+    pub live_totp_preview: Option<(String, u64)>,
+    pub forward_agent: bool,
     pub export_to_ssh_config: bool,
     pub strict_danger_guard: bool,
     pub auto_expect: bool,
     pub auto_tmux_session: Option<String>,
+    pub advanced_expanded: bool,
     pub active_field: HostEditorField,
     pub validation_error: Option<String>,
     pub alias_edit: TextEdit,
@@ -44,10 +70,50 @@ pub struct HostEditorState {
     pub tags_edit: TextEdit,
     pub password_edit: TextEdit,
     pub passphrase_edit: TextEdit,
+    pub totp_secret_edit: TextEdit,
+    pub auto_tmux_session_edit: TextEdit,
+}
+
+impl fmt::Debug for HostEditorState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HostEditorState")
+            .field("open", &self.open)
+            .field("editing_host_id", &self.editing_host_id)
+            .field("editing_source", &self.editing_source)
+            .field("alias", &self.alias)
+            .field("label", &self.label)
+            .field("hostname", &self.hostname)
+            .field("port", &self.port)
+            .field("user", &self.user)
+            .field("environment", &self.environment)
+            .field("group_id", &self.group_id)
+            .field("auth_mode", &self.auth_mode)
+            .field("has_saved_password", &self.has_saved_password)
+            .field("has_saved_totp", &self.has_saved_totp)
+            .field("clear_totp_secret", &self.clear_totp_secret)
+            .field("password", &"[REDACTED]")
+            .field("passphrase", &"[REDACTED]")
+            .field("totp_secret", &"[REDACTED]")
+            .field("forward_agent", &self.forward_agent)
+            .field("strict_danger_guard", &self.strict_danger_guard)
+            .field("auto_expect", &self.auto_expect)
+            .field("auto_tmux_session", &self.auto_tmux_session)
+            .field("advanced_expanded", &self.advanced_expanded)
+            .field("active_field", &self.active_field)
+            .field("validation_error", &self.validation_error)
+            .finish()
+    }
+}
+
+impl Drop for HostEditorState {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
 }
 
 impl HostEditorState {
     pub fn open_new(&mut self, group_id: Option<GroupId>) {
+        self.zeroize_secrets();
         *self = Self {
             open: true,
             editing_host_id: None,
@@ -64,13 +130,20 @@ impl HostEditorState {
             tags: String::new(),
             auth_mode: HostAuthMode::Password,
             has_saved_password: false,
+            has_saved_totp: false,
+            clear_totp_secret: false,
             identity_file: String::new(),
             password: String::new(),
             passphrase: String::new(),
+            totp_secret: String::new(),
+            saved_totp_preview: None,
+            live_totp_preview: None,
+            forward_agent: false,
             export_to_ssh_config: true,
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            advanced_expanded: false,
             active_field: HostEditorField::Alias,
             validation_error: None,
             alias_edit: TextEdit::default(),
@@ -82,11 +155,14 @@ impl HostEditorState {
             tags_edit: TextEdit::default(),
             password_edit: TextEdit::default(),
             passphrase_edit: TextEdit::default(),
+            totp_secret_edit: TextEdit::default(),
+            auto_tmux_session_edit: TextEdit::default(),
         };
         self.sync_edits_from_strings();
     }
 
     pub fn open_existing(&mut self, host: &HostSummary) {
+        self.zeroize_secrets();
         // Editing a read-only `~/.ssh/config` host sets `editing_host_id: None` so saving creates
         // a Vault override sharing the same alias (never modifying `~/.ssh/config`).
         let editing_host_id = match host.source {
@@ -109,13 +185,20 @@ impl HostEditorState {
             tags: host.tags.join(", "),
             auth_mode: host.auth_mode,
             has_saved_password: host.has_saved_password,
+            has_saved_totp: host.has_saved_totp,
+            clear_totp_secret: false,
             identity_file: host.identity_file.clone().unwrap_or_default(),
             password: String::new(),
             passphrase: String::new(),
+            totp_secret: String::new(),
+            saved_totp_preview: None,
+            live_totp_preview: None,
+            forward_agent: host.forward_agent,
             export_to_ssh_config: host.export_to_ssh_config,
             strict_danger_guard: host.strict_danger_guard,
             auto_expect: host.auto_expect,
             auto_tmux_session: host.auto_tmux_session.clone(),
+            advanced_expanded: false,
             active_field: HostEditorField::Label,
             validation_error: None,
             alias_edit: TextEdit::default(),
@@ -127,6 +210,8 @@ impl HostEditorState {
             tags_edit: TextEdit::default(),
             password_edit: TextEdit::default(),
             passphrase_edit: TextEdit::default(),
+            totp_secret_edit: TextEdit::default(),
+            auto_tmux_session_edit: TextEdit::default(),
         };
         self.sync_edits_from_strings();
     }
@@ -159,6 +244,13 @@ impl HostEditorState {
         if self.passphrase_edit.text != self.passphrase {
             self.passphrase_edit.replace_text(&self.passphrase);
         }
+        if self.totp_secret_edit.text != self.totp_secret {
+            self.totp_secret_edit.replace_text(&self.totp_secret);
+        }
+        let tmux_str = self.auto_tmux_session.as_deref().unwrap_or("");
+        if self.auto_tmux_session_edit.text != tmux_str {
+            self.auto_tmux_session_edit.replace_text(tmux_str);
+        }
     }
 
     pub fn sync_strings_from_edits(&mut self) {
@@ -180,6 +272,12 @@ impl HostEditorState {
         self.tags = self.tags_edit.text.clone();
         self.password = self.password_edit.text.clone();
         self.passphrase = self.passphrase_edit.text.clone();
+        self.totp_secret = self.totp_secret_edit.text.clone();
+        if !self.totp_secret.trim().is_empty() {
+            self.clear_totp_secret = false;
+        }
+        self.auto_tmux_session = (!self.auto_tmux_session_edit.text.is_empty())
+            .then(|| self.auto_tmux_session_edit.text.clone());
         self.validation_error = None;
     }
 
@@ -194,6 +292,8 @@ impl HostEditorState {
             HostEditorField::Tags => &self.tags_edit,
             HostEditorField::Password => &self.password_edit,
             HostEditorField::Passphrase => &self.passphrase_edit,
+            HostEditorField::TotpSecret => &self.totp_secret_edit,
+            HostEditorField::AutoTmuxSession => &self.auto_tmux_session_edit,
         }
     }
 
@@ -208,17 +308,87 @@ impl HostEditorState {
             HostEditorField::Tags => &mut self.tags_edit,
             HostEditorField::Password => &mut self.password_edit,
             HostEditorField::Passphrase => &mut self.passphrase_edit,
+            HostEditorField::TotpSecret => &mut self.totp_secret_edit,
+            HostEditorField::AutoTmuxSession => &mut self.auto_tmux_session_edit,
         }
+    }
+
+    pub fn zeroize_secrets(&mut self) {
+        self.password.zeroize();
+        self.passphrase.zeroize();
+        self.totp_secret.zeroize();
+        self.password_edit.text.zeroize();
+        self.password_edit.clear();
+        self.passphrase_edit.text.zeroize();
+        self.passphrase_edit.clear();
+        self.totp_secret_edit.text.zeroize();
+        self.totp_secret_edit.clear();
+    }
+
+    pub fn clear_totp(&mut self) -> bool {
+        let had_input = !self.totp_secret.is_empty() || !self.totp_secret_edit.text.is_empty();
+        let will_mark_clear = self.has_saved_totp && !self.clear_totp_secret;
+        if !had_input && !will_mark_clear {
+            return false;
+        }
+        self.totp_secret.zeroize();
+        self.totp_secret_edit.text.zeroize();
+        self.totp_secret_edit.clear();
+        self.saved_totp_preview = None;
+        self.live_totp_preview = None;
+        if self.has_saved_totp {
+            self.clear_totp_secret = true;
+        }
+        self.validation_error = None;
+        true
+    }
+
+    /// Computes the live TOTP preview state at `unix_secs` without ever exposing persisted secrets.
+    pub fn totp_preview_state(&self, unix_secs: u64) -> TotpPreviewState {
+        if !self.totp_secret.trim().is_empty() {
+            return match totp_preview_at(&self.totp_secret, unix_secs) {
+                Ok((code, remaining_secs)) => TotpPreviewState::Ready {
+                    code,
+                    remaining_secs,
+                    from_saved: false,
+                },
+                Err(err) => TotpPreviewState::Invalid(err),
+            };
+        }
+        if self.has_saved_totp && !self.clear_totp_secret {
+            if let Some((code, remaining_secs)) = &self.saved_totp_preview {
+                return TotpPreviewState::Ready {
+                    code: code.clone(),
+                    remaining_secs: *remaining_secs,
+                    from_saved: true,
+                };
+            }
+            return TotpPreviewState::NotConfigured {
+                pending_clear: false,
+            };
+        }
+        TotpPreviewState::NotConfigured {
+            pending_clear: self.has_saved_totp && self.clear_totp_secret,
+        }
+    }
+
+    /// Returns `true` when this editor has a live TOTP preview (saved or newly entered).
+    pub fn has_active_totp(&self) -> bool {
+        (!self.totp_secret.trim().is_empty() && validate_totp_base32(&self.totp_secret).is_ok())
+            || (self.has_saved_totp && !self.clear_totp_secret)
     }
 
     pub fn close(&mut self) {
         self.open = false;
         self.validation_error = None;
         self.group_combobox = ComboboxState::default();
-        self.password.clear();
-        self.passphrase.clear();
-        self.password_edit.clear();
-        self.passphrase_edit.clear();
+        self.advanced_expanded = false;
+        self.has_saved_totp = false;
+        self.clear_totp_secret = false;
+        self.saved_totp_preview = None;
+        self.live_totp_preview = None;
+        self.zeroize_secrets();
+        self.auto_tmux_session_edit.clear();
     }
 
     pub fn active_text_mut(&mut self) -> &mut String {
@@ -232,6 +402,10 @@ impl HostEditorState {
             HostEditorField::Tags => &mut self.tags,
             HostEditorField::Password => &mut self.password,
             HostEditorField::Passphrase => &mut self.passphrase,
+            HostEditorField::TotpSecret => &mut self.totp_secret,
+            HostEditorField::AutoTmuxSession => {
+                self.auto_tmux_session.get_or_insert_with(String::new)
+            }
         }
     }
 
@@ -250,6 +424,11 @@ impl HostEditorState {
             pushed = true;
         }
         if pushed {
+            if self.active_field == HostEditorField::TotpSecret
+                && !self.totp_secret.trim().is_empty()
+            {
+                self.clear_totp_secret = false;
+            }
             self.validation_error = None;
             self.sync_edits_from_strings();
         }
@@ -360,6 +539,15 @@ impl HostEditorState {
             .map(str::to_owned)
             .collect();
 
+        let totp_trimmed = self.totp_secret.trim();
+        let totp_secret = if totp_trimmed.is_empty() {
+            None
+        } else {
+            validate_totp_base32(totp_trimmed)?;
+            Some(RedactedString::new(totp_trimmed.to_owned()))
+        };
+        let clear_totp_secret = self.clear_totp_secret && totp_secret.is_none();
+
         Ok(HostDraft {
             host_id: self.editing_host_id,
             alias,
@@ -375,6 +563,9 @@ impl HostEditorState {
             identity_file,
             password,
             passphrase,
+            totp_secret,
+            clear_totp_secret,
+            forward_agent: Some(self.forward_agent),
             export_to_ssh_config: self.export_to_ssh_config,
             strict_danger_guard: self.strict_danger_guard,
             auto_expect: self.auto_expect,

@@ -12,12 +12,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, Sender, TrySendError};
 
 use crate::{PluginKind, resolve_plugin_entry_path};
 
 /// Bounded channel capacity for hot-reload events delivered to UI `Ingest`.
 const HOT_RELOAD_CHANNEL_CAPACITY: usize = 16;
+/// Bounded channel capacity for manual reload requests sent from the UI thread.
+const MANUAL_RELOAD_TRIGGER_CAPACITY: usize = 4;
 
 /// Reloaded plugin JS source delivered from the background hot-reload thread to UI `Ingest`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -27,13 +29,22 @@ pub struct ReloadedPluginSource {
     pub source: String,
 }
 
+/// Result of a single background scan pass (automatic poll or explicit manual reload).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReloadScanBatch {
+    pub sources: Vec<ReloadedPluginSource>,
+    pub manual: bool,
+    pub error: Option<String>,
+}
+
 type WakeCallback = Arc<dyn Fn() + Send + Sync + 'static>;
 
-/// Background thread watcher for `--plugin-hot` zero-compile JS plugin reloading.
+/// Background thread watcher for `--plugin-hot` and manual non-blocking plugin reloading.
 pub struct PluginHotReloader {
-    rx_reloads: Receiver<ReloadedPluginSource>,
+    rx_batches: Receiver<ReloadScanBatch>,
     stop_flag: Arc<AtomicBool>,
     tx_stop: Sender<()>,
+    tx_trigger: Sender<()>,
     waker_slot: Arc<Mutex<Option<WakeCallback>>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -47,7 +58,7 @@ impl std::fmt::Debug for PluginHotReloader {
 }
 
 impl PluginHotReloader {
-    /// Spawns a background OS thread watching `watched_kinds` under `plugins_dir`.
+    /// Spawns a background OS thread actively polling `watched_kinds` under `plugins_dir`.
     pub fn spawn(
         plugins_dir: PathBuf,
         watched_kinds: Vec<PluginKind>,
@@ -55,8 +66,32 @@ impl PluginHotReloader {
         initial_sources: HashMap<PluginKind, String>,
         wake: Option<WakeCallback>,
     ) -> Self {
-        let (tx_reloads, rx_reloads) = crossbeam_channel::bounded(HOT_RELOAD_CHANNEL_CAPACITY);
+        Self::spawn_with_mode(
+            plugins_dir,
+            watched_kinds,
+            poll_interval,
+            initial_sources,
+            wake,
+            true,
+        )
+    }
+
+    /// Spawns a background OS thread for `plugins_dir`.
+    ///
+    /// When `auto_poll` is `true`, polls at `poll_interval` and also responds immediately to
+    /// [`Self::trigger_manual_reload`]. When `auto_poll` is `false`, sleeps until manually
+    /// triggered (zero polling overhead) so manual reload still executes strictly off the UI thread.
+    pub fn spawn_with_mode(
+        plugins_dir: PathBuf,
+        watched_kinds: Vec<PluginKind>,
+        poll_interval: Duration,
+        initial_sources: HashMap<PluginKind, String>,
+        wake: Option<WakeCallback>,
+        auto_poll: bool,
+    ) -> Self {
+        let (tx_batches, rx_batches) = crossbeam_channel::bounded(HOT_RELOAD_CHANNEL_CAPACITY);
         let (tx_stop, rx_stop) = crossbeam_channel::bounded(1);
+        let (tx_trigger, rx_trigger) = crossbeam_channel::bounded(MANUAL_RELOAD_TRIGGER_CAPACITY);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_for_thread = Arc::clone(&stop_flag);
         let waker_slot = Arc::new(Mutex::new(wake));
@@ -68,31 +103,77 @@ impl PluginHotReloader {
             .spawn(move || {
                 let mut last_seen = initial_sources;
                 loop {
-                    match rx_stop.recv_timeout(interval) {
-                        Ok(()) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                    }
+                    let force_scan = if auto_poll {
+                        let tick = crossbeam_channel::after(interval);
+                        crossbeam_channel::select! {
+                            recv(rx_stop) -> _ => break,
+                            recv(rx_trigger) -> res => {
+                                if res.is_err() {
+                                    break;
+                                }
+                                // Drain any coalesced manual triggers queued together.
+                                while rx_trigger.try_recv().is_ok() {}
+                                true
+                            }
+                            recv(tick) -> _ => false,
+                        }
+                    } else {
+                        crossbeam_channel::select! {
+                            recv(rx_stop) -> _ => break,
+                            recv(rx_trigger) -> res => {
+                                if res.is_err() {
+                                    break;
+                                }
+                                while rx_trigger.try_recv().is_ok() {}
+                                true
+                            }
+                        }
+                    };
                     if stop_for_thread.load(Ordering::Acquire) {
                         break;
                     }
+                    let mut batch_sources = Vec::new();
+                    let mut read_error: Option<String> = None;
                     for &kind in &watched_kinds {
                         let Some(entry_path) = resolve_plugin_entry_path(&plugins_dir, kind) else {
                             continue;
                         };
-                        let Ok(source) = std::fs::read_to_string(&entry_path) else {
-                            continue;
-                        };
-                        let changed = last_seen.get(&kind).is_none_or(|prev| prev != &source);
-                        if !changed {
-                            continue;
+                        match std::fs::read_to_string(&entry_path) {
+                            Ok(source) => {
+                                let changed = force_scan
+                                    || last_seen.get(&kind).is_none_or(|prev| prev != &source);
+                                if changed {
+                                    batch_sources.push(ReloadedPluginSource {
+                                        kind,
+                                        path: entry_path,
+                                        source,
+                                    });
+                                }
+                            }
+                            Err(_) if force_scan && read_error.is_none() => {
+                                read_error =
+                                    Some(format!("无法读取插件脚本：{}", entry_path.display()));
+                            }
+                            Err(_) => {}
                         }
-                        let event = ReloadedPluginSource {
-                            kind,
-                            path: entry_path,
-                            source: source.clone(),
+                    }
+                    if force_scan && batch_sources.is_empty() && read_error.is_none() {
+                        read_error = Some("本地插件目录中未找到可读的插件脚本。".to_owned());
+                    }
+                    if !batch_sources.is_empty() || read_error.is_some() {
+                        let delivered: Vec<(PluginKind, String)> = batch_sources
+                            .iter()
+                            .map(|ev| (ev.kind, ev.source.clone()))
+                            .collect();
+                        let batch = ReloadScanBatch {
+                            sources: batch_sources,
+                            manual: force_scan,
+                            error: read_error,
                         };
-                        if tx_reloads.try_send(event).is_ok() {
-                            last_seen.insert(kind, source);
+                        if tx_batches.try_send(batch).is_ok() {
+                            for (kind, source) in delivered {
+                                last_seen.insert(kind, source);
+                            }
                             if let Ok(guard) = waker_for_thread.lock()
                                 && let Some(waker) = guard.as_ref()
                             {
@@ -105,11 +186,24 @@ impl PluginHotReloader {
             .ok();
 
         Self {
-            rx_reloads,
+            rx_batches,
             stop_flag,
             tx_stop,
+            tx_trigger,
             waker_slot,
             thread,
+        }
+    }
+
+    /// Signals the background loader thread to rescan plugin scripts off the UI thread without
+    /// blocking. Returns `true` if a reload was accepted or is already queued.
+    pub fn trigger_manual_reload(&self) -> bool {
+        if self.stop_flag.load(Ordering::Acquire) {
+            return false;
+        }
+        match self.tx_trigger.try_send(()) {
+            Ok(()) | Err(TrySendError::Full(())) => true,
+            Err(TrySendError::Disconnected(())) => false,
         }
     }
 
@@ -123,13 +217,21 @@ impl PluginHotReloader {
         }
     }
 
-    /// Non-blocking drain of all pending reloaded plugin sources (safe for Rune UI `Ingest`).
-    pub fn drain_nonblocking(&self) -> Vec<ReloadedPluginSource> {
+    /// Non-blocking drain of all pending reload scan batches (safe for Rune UI `Ingest`).
+    pub fn drain_batches_nonblocking(&self) -> Vec<ReloadScanBatch> {
         let mut out = Vec::new();
-        while let Ok(ev) = self.rx_reloads.try_recv() {
-            out.push(ev);
+        while let Ok(batch) = self.rx_batches.try_recv() {
+            out.push(batch);
         }
         out
+    }
+
+    /// Non-blocking drain of all pending reloaded plugin sources (safe for Rune UI `Ingest`).
+    pub fn drain_nonblocking(&self) -> Vec<ReloadedPluginSource> {
+        self.drain_batches_nonblocking()
+            .into_iter()
+            .flat_map(|b| b.sources)
+            .collect()
     }
 }
 

@@ -20,24 +20,28 @@ use rune::TextEdit;
 use rune_kit::shell::PaneState;
 use vt_core::{TerminalKey, TerminalModifiers};
 
-pub use editor::{GroupEditorState, HostEditorState};
+pub use editor::{GroupEditorState, HostEditorState, TotpPreviewState};
 pub use search::{compute_quick_connect_matches, fuzzy_score};
 pub use view::{
-    HOST_EDITOR_AUTH_AGENT_BTN_KEY, HOST_EDITOR_AUTH_INDICATOR_KEY,
-    HOST_EDITOR_AUTH_PASSWORD_BTN_KEY, HOST_EDITOR_AUTH_PRIVATE_KEY_BTN_KEY,
-    HOST_EDITOR_AUTH_PROMPT_BTN_KEY, HOST_EDITOR_AUTH_ROW_KEY, HOST_EDITOR_ENV_INDICATOR_KEY,
-    HOST_EDITOR_ENV_ROW_KEY, HOST_EDITOR_EXPORT_TOGGLE_KEY, HOST_EDITOR_GROUP_COMBOBOX_KEY,
+    HOST_EDITOR_ADVANCED_BODY_KEY, HOST_EDITOR_ADVANCED_TOGGLE_KEY, HOST_EDITOR_AUTH_AGENT_BTN_KEY,
+    HOST_EDITOR_AUTH_INDICATOR_KEY, HOST_EDITOR_AUTH_PASSWORD_BTN_KEY,
+    HOST_EDITOR_AUTH_PRIVATE_KEY_BTN_KEY, HOST_EDITOR_AUTH_PROMPT_BTN_KEY,
+    HOST_EDITOR_AUTH_ROW_KEY, HOST_EDITOR_AUTO_EXPECT_TOGGLE_KEY, HOST_EDITOR_AUTO_TMUX_FIELD_KEY,
+    HOST_EDITOR_ENV_INDICATOR_KEY, HOST_EDITOR_ENV_ROW_KEY, HOST_EDITOR_EXPORT_TOGGLE_KEY,
+    HOST_EDITOR_FORWARD_AGENT_TOGGLE_KEY, HOST_EDITOR_GROUP_COMBOBOX_KEY,
     HOST_EDITOR_GROUP_ROW_KEY, HOST_EDITOR_IDENTITY_FIELD_KEY, HOST_EDITOR_KEY_CLEAR_BTN_KEY,
     HOST_EDITOR_KEY_PATH_DISPLAY_KEY, HOST_EDITOR_KEY_PICKER_BTN_KEY, HOST_EDITOR_PANEL_KEY,
-    HOST_GROUP_EDITOR_PANEL_KEY,
-    HOST_SIDEBAR_FILTER_INPUT_KEY, HOST_SIDEBAR_NEW_GROUP_BTN_KEY, HOST_SIDEBAR_NEW_HOST_BTN_KEY,
-    HOST_SIDEBAR_QUICK_CONNECT_BTN_KEY, HOST_SIDEBAR_ROOT_KEY, HOST_SIDEBAR_VARD_CONF_BTN_KEY,
-    HostSidebarCallbacks, HostTreeContextTarget, QUICK_CONNECT_LIST_KEY, QUICK_CONNECT_OVERLAY_KEY,
-    QUICK_CONNECT_PANEL_KEY, QUICK_CONNECT_PILL_DEV_KEY, QUICK_CONNECT_PILL_JUMP_KEY,
-    QUICK_CONNECT_PILL_PROD_KEY, QUICK_CONNECT_PILL_STAGING_KEY, QUICK_CONNECT_QUERY_KEY,
-    SIDEBAR_ROW_HEIGHT, build_host_editor_overlay, build_host_sidebar,
-    build_host_sidebar_with_callbacks, build_quick_connect_overlay, host_group_delete_btn_key,
-    host_tree_row_key, quick_connect_item_id,
+    HOST_EDITOR_STRICT_DANGER_TOGGLE_KEY, HOST_EDITOR_TOTP_CLEAR_BTN_KEY,
+    HOST_EDITOR_TOTP_ERROR_KEY, HOST_EDITOR_TOTP_FIELD_KEY, HOST_EDITOR_TOTP_PREVIEW_KEY,
+    HOST_GROUP_EDITOR_PANEL_KEY, HOST_SIDEBAR_FILTER_INPUT_KEY, HOST_SIDEBAR_NEW_GROUP_BTN_KEY,
+    HOST_SIDEBAR_NEW_HOST_BTN_KEY, HOST_SIDEBAR_QUICK_CONNECT_BTN_KEY, HOST_SIDEBAR_ROOT_KEY,
+    HOST_SIDEBAR_VARD_CONF_BTN_KEY, HostSidebarCallbacks, HostTreeContextTarget,
+    QUICK_CONNECT_LIST_KEY, QUICK_CONNECT_OVERLAY_KEY, QUICK_CONNECT_PANEL_KEY,
+    QUICK_CONNECT_PILL_DEV_KEY, QUICK_CONNECT_PILL_JUMP_KEY, QUICK_CONNECT_PILL_PROD_KEY,
+    QUICK_CONNECT_PILL_STAGING_KEY, QUICK_CONNECT_QUERY_KEY, SIDEBAR_ROW_HEIGHT,
+    build_host_editor_overlay, build_host_sidebar, build_host_sidebar_with_callbacks,
+    build_quick_connect_overlay, host_group_delete_btn_key, host_tree_row_key,
+    quick_connect_item_id,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -94,6 +98,8 @@ pub enum HostEditorField {
     Tags,
     Password,
     Passphrase,
+    TotpSecret,
+    AutoTmuxSession,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -125,6 +131,11 @@ pub enum HostExplorerAction {
     SetEditorGroup(Option<GroupId>),
     SetEditorIdentityFile(Option<String>),
     ToggleEditorExportToSshConfig,
+    ToggleEditorAdvanced,
+    ClearEditorTotpSecret,
+    ToggleEditorForwardAgent,
+    ToggleEditorStrictDangerGuard,
+    ToggleEditorAutoExpect,
     SaveHostEditor,
     SaveHostDraft(Box<HostDraft>),
     DeleteHost(HostId),
@@ -212,11 +223,43 @@ impl HostExplorerState {
         let latest_key_dir = host.default_ssh_key_dir();
         let filter_changed = self.sidebar_filter_edit.text != self.last_sidebar_filter;
 
+        let mut totp_preview_changed = false;
+        if self.editor.open {
+            if !self.editor.totp_secret.trim().is_empty() {
+                let now_unix_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let latest_live =
+                    app_kernel::totp_preview_at(&self.editor.totp_secret, now_unix_secs).ok();
+                if latest_live != self.editor.live_totp_preview {
+                    self.editor.live_totp_preview = latest_live;
+                    totp_preview_changed = true;
+                }
+            } else {
+                if self.editor.live_totp_preview.is_some() {
+                    self.editor.live_totp_preview = None;
+                    totp_preview_changed = true;
+                }
+                if self.editor.has_saved_totp
+                    && !self.editor.clear_totp_secret
+                    && let Some(host_id) = self.editor.editing_host_id
+                {
+                    let latest_preview = host.totp_preview_for_host(host_id);
+                    if latest_preview != self.editor.saved_totp_preview {
+                        self.editor.saved_totp_preview = latest_preview;
+                        totp_preview_changed = true;
+                    }
+                }
+            }
+        }
+
         let source_changed = latest_hosts != self.hosts
             || latest_groups != self.groups
             || latest_export != self.managed_export_enabled
             || latest_key_dir != self.default_ssh_key_dir
-            || filter_changed;
+            || filter_changed
+            || totp_preview_changed;
 
         if !source_changed && !self.derive_dirty {
             return false;
@@ -471,6 +514,11 @@ impl HostExplorerState {
                 let summary = self.hosts.iter().find(|h| h.host_id == host_id).cloned();
                 if let Some(summary) = summary {
                     self.editor.open_existing(&summary);
+                    if self.editor.has_saved_totp
+                        && let Some(editing_id) = self.editor.editing_host_id
+                    {
+                        self.editor.saved_totp_preview = host.totp_preview_for_host(editing_id);
+                    }
                     true
                 } else {
                     false
@@ -531,6 +579,47 @@ impl HostExplorerState {
                 self.editor.export_to_ssh_config = !self.editor.export_to_ssh_config;
                 true
             }
+            HostExplorerAction::ToggleEditorAdvanced => {
+                if !self.editor.open {
+                    return false;
+                }
+                self.editor.advanced_expanded = !self.editor.advanced_expanded;
+                if self.editor.advanced_expanded
+                    && self.editor.has_saved_totp
+                    && !self.editor.clear_totp_secret
+                    && let Some(editing_id) = self.editor.editing_host_id
+                {
+                    self.editor.saved_totp_preview = host.totp_preview_for_host(editing_id);
+                }
+                true
+            }
+            HostExplorerAction::ClearEditorTotpSecret => {
+                if !self.editor.open {
+                    return false;
+                }
+                self.editor.clear_totp()
+            }
+            HostExplorerAction::ToggleEditorForwardAgent => {
+                if !self.editor.open {
+                    return false;
+                }
+                self.editor.forward_agent = !self.editor.forward_agent;
+                true
+            }
+            HostExplorerAction::ToggleEditorStrictDangerGuard => {
+                if !self.editor.open {
+                    return false;
+                }
+                self.editor.strict_danger_guard = !self.editor.strict_danger_guard;
+                true
+            }
+            HostExplorerAction::ToggleEditorAutoExpect => {
+                if !self.editor.open {
+                    return false;
+                }
+                self.editor.auto_expect = !self.editor.auto_expect;
+                true
+            }
             HostExplorerAction::SaveHostEditor => match self.editor.to_draft() {
                 Ok(draft) => self.save_host_draft(draft, host),
                 Err(err) => {
@@ -557,8 +646,7 @@ impl HostExplorerState {
                     true
                 }
                 Ok(false) => {
-                    self.last_feedback =
-                        Some("只读的 ~/.ssh/config 条目不可删除".to_owned());
+                    self.last_feedback = Some("只读的 ~/.ssh/config 条目不可删除".to_owned());
                     true
                 }
                 Err(err) => {

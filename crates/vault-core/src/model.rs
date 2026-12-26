@@ -1,8 +1,9 @@
 //! Canonical **Vault** domain models (`GLOSSARY.md`: Host, Environment, Jump Chain, Snippet, Tunnel).
 
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use app_kernel::{Environment, HostAuthMode, HostId};
+use app_kernel::{Environment, HostAuthMode, HostId, PluginSettings};
 pub use app_kernel::{GroupId, SnippetId, TunnelId};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -161,6 +162,9 @@ pub struct VaultSettings {
     /// across all workspace **Tabs** instead of being tracked independently per **Tab**.
     #[serde(default)]
     pub sync_right_drawer_across_tabs: bool,
+    /// Persisted per-plugin enablement flags and user-defined rules.
+    #[serde(default)]
+    pub plugins: PluginSettings,
 }
 
 /// Full decrypted **Vault** payload persisted inside the AES-256-GCM ciphertext.
@@ -188,6 +192,249 @@ impl Default for VaultData {
             snippets: Vec::new(),
             tunnels: Vec::new(),
             settings: VaultSettings::default(),
+        }
+    }
+}
+
+/// Exclusive upper bound for sequential **Vault** `HostId`s (`1 << 62` is reserved for synthetic
+/// inline `ProxyJump` hops and `1 << 63` for read-only `~/.ssh/config` hosts).
+const VAULT_HOST_ID_LIMIT: u64 = 1u64 << 62;
+
+impl VaultData {
+    /// Deterministically merges `incoming` backup records into `self` while preserving existing
+    /// local records and [`VaultSettings`].
+    ///
+    /// - Groups are resolved parent-first, deduplicated by `(name, parent_id)`, and remapped to
+    ///   unused [`GroupId`]s on collision.
+    /// - Hosts with an existing alias are preserved (not overwritten), while incoming tunnels
+    ///   pointing to that alias are remapped to the existing local [`HostId`]. New hosts receive
+    ///   unique [`HostId`]s strictly below `1 << 62`.
+    /// - Snippets and tunnels skip exact duplicates and remap colliding IDs and foreign keys.
+    pub fn merge_from(&mut self, mut incoming: VaultData) {
+        let incoming_groups = std::mem::take(&mut incoming.groups);
+        let incoming_hosts = std::mem::take(&mut incoming.hosts);
+        let incoming_snippets = std::mem::take(&mut incoming.snippets);
+        let incoming_tunnels = std::mem::take(&mut incoming.tunnels);
+
+        // 1. Merge groups in parent-first waves so nested hierarchies remap deterministically.
+        let mut used_group_ids: HashSet<u64> = self.groups.iter().map(|g| g.id.0).collect();
+        let mut next_group_id = self
+            .groups
+            .iter()
+            .map(|g| g.id.0)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let mut group_id_map: HashMap<GroupId, GroupId> = HashMap::new();
+        let incoming_group_ids: HashSet<GroupId> = incoming_groups.iter().map(|g| g.id).collect();
+        let mut pending_groups = incoming_groups;
+
+        while !pending_groups.is_empty() {
+            let mut next_pending = Vec::new();
+            let mut progressed = false;
+
+            for group in pending_groups {
+                let parent_ready = match group.parent_id {
+                    None => true,
+                    Some(pid) => {
+                        group_id_map.contains_key(&pid) || !incoming_group_ids.contains(&pid)
+                    }
+                };
+                if !parent_ready {
+                    next_pending.push(group);
+                    continue;
+                }
+                progressed = true;
+                let remapped_parent = group
+                    .parent_id
+                    .and_then(|pid| group_id_map.get(&pid).copied());
+                let assigned_id = if let Some(existing) = self
+                    .groups
+                    .iter()
+                    .find(|g| g.name == group.name && g.parent_id == remapped_parent)
+                {
+                    existing.id
+                } else {
+                    let id = if group.id.0 > 0 && !used_group_ids.contains(&group.id.0) {
+                        group.id
+                    } else {
+                        while used_group_ids.contains(&next_group_id) || next_group_id == 0 {
+                            next_group_id = next_group_id.saturating_add(1);
+                        }
+                        let allocated = GroupId(next_group_id);
+                        next_group_id = next_group_id.saturating_add(1);
+                        allocated
+                    };
+                    used_group_ids.insert(id.0);
+                    self.groups.push(HostGroup {
+                        id,
+                        name: group.name,
+                        parent_id: remapped_parent,
+                    });
+                    id
+                };
+                group_id_map.insert(group.id, assigned_id);
+            }
+
+            if !progressed {
+                // Defensive cycle break: detach cyclic parents to root so merge always terminates.
+                for group in next_pending {
+                    let assigned_id = if let Some(existing) = self
+                        .groups
+                        .iter()
+                        .find(|g| g.name == group.name && g.parent_id.is_none())
+                    {
+                        existing.id
+                    } else {
+                        let id = if group.id.0 > 0 && !used_group_ids.contains(&group.id.0) {
+                            group.id
+                        } else {
+                            while used_group_ids.contains(&next_group_id) || next_group_id == 0 {
+                                next_group_id = next_group_id.saturating_add(1);
+                            }
+                            let allocated = GroupId(next_group_id);
+                            next_group_id = next_group_id.saturating_add(1);
+                            allocated
+                        };
+                        used_group_ids.insert(id.0);
+                        self.groups.push(HostGroup {
+                            id,
+                            name: group.name,
+                            parent_id: None,
+                        });
+                        id
+                    };
+                    group_id_map.insert(group.id, assigned_id);
+                }
+                break;
+            }
+            pending_groups = next_pending;
+        }
+
+        // 2. Merge hosts: preserve existing aliases, remap colliding / out-of-range HostIds < 1<<62.
+        let mut used_host_ids: HashSet<u64> = self
+            .hosts
+            .iter()
+            .map(|h| h.id.0)
+            .filter(|&id| id < VAULT_HOST_ID_LIMIT)
+            .collect();
+        let mut next_host_id = used_host_ids
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let mut existing_aliases: HashMap<String, HostId> =
+            self.hosts.iter().map(|h| (h.alias.clone(), h.id)).collect();
+        let mut host_id_map: HashMap<HostId, HostId> = HashMap::new();
+
+        for mut host in incoming_hosts {
+            let old_id = host.id;
+            if let Some(&existing_id) = existing_aliases.get(&host.alias) {
+                host_id_map.insert(old_id, existing_id);
+                host.zeroize();
+                continue;
+            }
+
+            host.group_id = host
+                .group_id
+                .and_then(|gid| group_id_map.get(&gid).copied());
+
+            let new_id = if old_id.0 > 0
+                && old_id.0 < VAULT_HOST_ID_LIMIT
+                && !used_host_ids.contains(&old_id.0)
+            {
+                old_id
+            } else {
+                while used_host_ids.contains(&next_host_id)
+                    || next_host_id == 0
+                    || next_host_id >= VAULT_HOST_ID_LIMIT
+                {
+                    next_host_id = next_host_id.wrapping_add(1) % VAULT_HOST_ID_LIMIT;
+                    if next_host_id == 0 {
+                        next_host_id = 1;
+                    }
+                }
+                let allocated = HostId(next_host_id);
+                next_host_id = next_host_id.saturating_add(1);
+                allocated
+            };
+
+            used_host_ids.insert(new_id.0);
+            host_id_map.insert(old_id, new_id);
+            existing_aliases.insert(host.alias.clone(), new_id);
+            host.id = new_id;
+            self.hosts.push(host);
+        }
+
+        // 3. Merge snippets: remap group_id & colliding SnippetId, skip exact (name, body) duplicates.
+        let mut used_snippet_ids: HashSet<u64> = self.snippets.iter().map(|s| s.id.0).collect();
+        let mut next_snippet_id = self
+            .snippets
+            .iter()
+            .map(|s| s.id.0)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+
+        for mut snippet in incoming_snippets {
+            snippet.group_id = snippet
+                .group_id
+                .and_then(|gid| group_id_map.get(&gid).copied());
+            if self
+                .snippets
+                .iter()
+                .any(|s| s.name == snippet.name && s.body == snippet.body)
+            {
+                continue;
+            }
+            let new_id = if snippet.id.0 > 0 && !used_snippet_ids.contains(&snippet.id.0) {
+                snippet.id
+            } else {
+                while used_snippet_ids.contains(&next_snippet_id) || next_snippet_id == 0 {
+                    next_snippet_id = next_snippet_id.saturating_add(1);
+                }
+                let allocated = SnippetId(next_snippet_id);
+                next_snippet_id = next_snippet_id.saturating_add(1);
+                allocated
+            };
+            used_snippet_ids.insert(new_id.0);
+            snippet.id = new_id;
+            self.snippets.push(snippet);
+        }
+
+        // 4. Merge tunnels: remap host_id & colliding TunnelId, skip exact duplicates.
+        let mut used_tunnel_ids: HashSet<u64> = self.tunnels.iter().map(|t| t.id.0).collect();
+        let mut next_tunnel_id = self
+            .tunnels
+            .iter()
+            .map(|t| t.id.0)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+
+        for mut tunnel in incoming_tunnels {
+            if let Some(&mapped_host) = host_id_map.get(&tunnel.host_id) {
+                tunnel.host_id = mapped_host;
+            }
+            if self.tunnels.iter().any(|t| {
+                t.host_id == tunnel.host_id && t.name == tunnel.name && t.kind == tunnel.kind
+            }) {
+                continue;
+            }
+            let new_id = if tunnel.id.0 > 0 && !used_tunnel_ids.contains(&tunnel.id.0) {
+                tunnel.id
+            } else {
+                while used_tunnel_ids.contains(&next_tunnel_id) || next_tunnel_id == 0 {
+                    next_tunnel_id = next_tunnel_id.saturating_add(1);
+                }
+                let allocated = TunnelId(next_tunnel_id);
+                next_tunnel_id = next_tunnel_id.saturating_add(1);
+                allocated
+            };
+            used_tunnel_ids.insert(new_id.0);
+            tunnel.id = new_id;
+            self.tunnels.push(tunnel);
         }
     }
 }

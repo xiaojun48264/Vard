@@ -646,3 +646,277 @@ module.exports = {
         AutoExpectDecision::Send { ref rule_id, .. } if rule_id == "region-v2"
     ));
 }
+
+#[test]
+fn log_highlighter_honors_enabled_flag_and_custom_keyword_rules_with_cjk_alignment() {
+    use app_kernel::{CustomLogHighlightRule, HighlightColorPreset, PluginSettings};
+    use plugin_runtime::{built_in_log_highlighter_rules, validate_custom_log_keyword};
+
+    assert!(built_in_log_highlighter_rules().len() >= 7);
+    assert!(validate_custom_log_keyword("").is_err());
+    assert!(validate_custom_log_keyword("   ").is_err());
+    assert!(validate_custom_log_keyword(&"x".repeat(200)).is_err());
+    assert_eq!(
+        validate_custom_log_keyword("  DEPLOY_FAIL  ").expect("valid keyword"),
+        "DEPLOY_FAIL"
+    );
+
+    let mut rt = PluginRuntime::new(PluginRuntimeConfig::default()).expect("boot default runtime");
+    let mut cache = PaneHighlightCache::default();
+
+    // 1. Add custom keyword rules (case-insensitive & case-sensitive) and verify CJK column alignment.
+    let gen0 = rt.log_highlighter_generation();
+    let settings = PluginSettings {
+        custom_log_highlight_rules: vec![
+            CustomLogHighlightRule {
+                id: "custom-hl-1".to_owned(),
+                keyword: "DEPLOY_FAIL".to_owned(),
+                color: HighlightColorPreset::Magenta,
+                case_sensitive: false,
+                bold: true,
+            },
+            CustomLogHighlightRule {
+                id: "custom-hl-2".to_owned(),
+                keyword: "Canary".to_owned(),
+                color: HighlightColorPreset::Green,
+                case_sensitive: true,
+                bold: false,
+            },
+        ],
+        ..PluginSettings::default()
+    };
+    rt.apply_settings(settings.clone());
+    assert!(
+        rt.log_highlighter_generation() > gen0,
+        "adding custom highlight rules must bump log_highlighter_generation"
+    );
+
+    // "日志 " = 5 cols (2 wide chars = 4 cols + 1 space); "deploy_fail" = cols [5..16); " " = 16; "10.0.0.1" = [17..25)
+    let cjk_row = make_row("日志 deploy_fail 10.0.0.1 Canary canary", 60);
+    let spans = rt
+        .highlight_viewport_row(&cjk_row)
+        .expect("highlight cjk custom");
+    let (magenta_fg, magenta_bg) = HighlightColorPreset::Magenta.rgb_pair();
+    assert!(
+        spans.iter().any(|s| {
+            s.start_col == 5
+                && s.end_col == 16
+                && s.fg == Some(magenta_fg)
+                && s.bg == magenta_bg
+                && s.bold
+        }),
+        "expected case-insensitive custom keyword aligned after CJK at [5..16), got {spans:?}"
+    );
+    assert!(
+        spans
+            .iter()
+            .any(|s| s.kind == "ipv4" && s.start_col == 17 && s.end_col == 25),
+        "built-in IPv4 span must merge cleanly alongside custom spans, got {spans:?}"
+    );
+    // Case-sensitive "Canary" matches [26..32) and NOT lowercase "canary" at [33..39).
+    let (green_fg, _) = HighlightColorPreset::Green.rgb_pair();
+    assert!(
+        spans
+            .iter()
+            .any(|s| s.start_col == 26 && s.end_col == 32 && s.fg == Some(green_fg)),
+        "expected case-sensitive Canary span [26..32), got {spans:?}"
+    );
+    assert!(
+        !spans.iter().any(|s| s.start_col == 33),
+        "case-sensitive rule must not match lowercase `canary`, got {spans:?}"
+    );
+
+    // 2. Disabling log-highlighter clears spans immediately and invalidates PaneHighlightCache.
+    let snap = make_snapshot(60, &["日志 deploy_fail 10.0.0.1"], vec![true], 0, 0);
+    assert!(cache.update(&mut rt, &snap));
+    assert!(!cache.row_spans(0).is_empty());
+
+    let mut disabled = settings.clone();
+    disabled.log_highlighter_enabled = false;
+    rt.apply_settings(disabled);
+    assert!(
+        rt.highlight_viewport_row(&cjk_row)
+            .expect("disabled highlight")
+            .is_empty()
+    );
+    assert!(cache.update(&mut rt, &snap));
+    assert!(cache.row_spans(0).is_empty());
+
+    // 3. Re-enabling restores highlights on next update.
+    rt.apply_settings(settings);
+    assert!(cache.update(&mut rt, &snap));
+    assert!(!cache.row_spans(0).is_empty());
+}
+
+#[test]
+fn auto_expect_honors_enabled_flag_and_manual_reload_updates_status_off_ui_thread() {
+    use app_kernel::PluginSettings;
+    use plugin_runtime::built_in_auto_expect_rules;
+
+    assert!(built_in_auto_expect_rules().len() >= 4);
+
+    // 1. Disabling auto-expect forces NoMatch even during BastionInteraction / BoundHost.
+    let mut rt = PluginRuntime::new(PluginRuntimeConfig::default()).expect("boot default runtime");
+    let initial_status = rt.status_projection();
+    assert!(initial_status.plugins_dir.is_none());
+    assert!(!initial_status.hot_reload_active);
+    assert_eq!(initial_status.reload_generation, 0);
+    assert!(initial_status.last_reload_epoch_secs.is_none());
+    assert!(!rt.trigger_manual_reload());
+
+    rt.apply_settings(PluginSettings {
+        auto_expect_enabled: false,
+        ..PluginSettings::default()
+    });
+    assert_eq!(
+        rt.evaluate_auto_expect(
+            &expect_ctx(
+                AutoExpectStage::BastionInteraction,
+                "Select bastion host [1-3]:"
+            ),
+            1.0
+        )
+        .expect("disabled auto-expect"),
+        AutoExpectDecision::NoMatch
+    );
+
+    // 2. Custom plugins_dir with hot_reload = false still supports non-blocking manual reload!
+    let temp = tempfile::tempdir().expect("temp plugins dir");
+    let hl_dir = temp.path().join("log-highlighter");
+    std::fs::create_dir_all(&hl_dir).expect("create log-highlighter dir");
+    let entry = hl_dir.join("index.js");
+    std::fs::write(
+        &entry,
+        r#"
+module.exports = {
+  highlightRow(ctx) {
+    const i = ctx.text.indexOf("V1_TOKEN");
+    return i >= 0 ? [{ startCol: i, endCol: i + 8, fg: [255, 100, 100], bold: true, kind: "v1" }] : [];
+  },
+};
+"#,
+    )
+    .expect("write v1");
+
+    let mut manual_rt = PluginRuntime::new(PluginRuntimeConfig {
+        plugins_dir: Some(temp.path().to_path_buf()),
+        hot_reload: false,
+        ..PluginRuntimeConfig::default()
+    })
+    .expect("boot custom dir runtime without polling");
+
+    let status0 = manual_rt.status_projection();
+    assert_eq!(status0.plugins_dir.as_deref(), Some(temp.path()));
+    assert!(!status0.hot_reload_active);
+    assert!(!manual_rt.is_hot_reload_enabled());
+
+    // Update file on disk — without auto polling it should NOT reload until trigger_manual_reload.
+    std::fs::write(
+        &entry,
+        r#"
+module.exports = {
+  highlightRow(ctx) {
+    const i = ctx.text.indexOf("V2_TOKEN");
+    return i >= 0 ? [{ startCol: i, endCol: i + 8, fg: [100, 255, 100], bold: true, kind: "v2" }] : [];
+  },
+};
+"#,
+    )
+    .expect("write v2");
+
+    std::thread::sleep(Duration::from_millis(40));
+    assert!(!manual_rt.ingest_hot_reloads());
+    assert_eq!(manual_rt.reload_generation(), 0);
+
+    // Trigger non-blocking manual reload via bounded channel!
+    assert!(manual_rt.trigger_manual_reload());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !manual_rt.ingest_hot_reloads() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for non-blocking manual reload"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+
+    let status1 = manual_rt.status_projection();
+    assert_eq!(status1.reload_generation, 1);
+    assert!(
+        status1.last_reload_epoch_secs.is_some(),
+        "successful reload must record epoch timestamp"
+    );
+    assert!(status1.last_reload_error.is_none());
+
+    let row = make_row("hello V2_TOKEN", 40);
+    let spans = manual_rt
+        .highlight_viewport_row(&row)
+        .expect("v2 highlight");
+    assert!(spans.iter().any(|s| s.kind == "v2"));
+}
+
+#[test]
+fn manual_reload_reports_error_on_empty_dir_and_increments_generation_once_per_batch() {
+    // 1. Empty plugin dir must deliver a localized error rather than hanging waiting for reload.
+    let empty_dir = tempfile::tempdir().expect("empty plugins dir");
+    let mut empty_rt = PluginRuntime::new(PluginRuntimeConfig {
+        plugins_dir: Some(empty_dir.path().to_path_buf()),
+        hot_reload: false,
+        ..PluginRuntimeConfig::default()
+    })
+    .expect("boot runtime with empty dir");
+
+    assert!(empty_rt.trigger_manual_reload());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !empty_rt.ingest_hot_reloads() {
+        assert!(
+            Instant::now() < deadline,
+            "manual reload on empty dir must report error instead of hanging"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(empty_rt.reload_generation(), 0);
+    assert!(
+        empty_rt
+            .last_reload_error()
+            .is_some_and(|e| e.contains("未找到可读的插件脚本")),
+        "expected localized missing-scripts error, got {:?}",
+        empty_rt.last_reload_error()
+    );
+
+    // 2. Directory with all 3 scripts bumps reload_generation by +1 per manual click (not +3).
+    let full_dir = tempfile::tempdir().expect("full plugins dir");
+    for (name, src) in [
+        ("danger-guard", plugin_runtime::DEFAULT_DANGER_GUARD_JS),
+        (
+            "log-highlighter",
+            plugin_runtime::DEFAULT_LOG_HIGHLIGHTER_JS,
+        ),
+        ("auto-expect", plugin_runtime::DEFAULT_AUTO_EXPECT_JS),
+    ] {
+        let dir = full_dir.path().join(name);
+        std::fs::create_dir_all(&dir).expect("create plugin dir");
+        std::fs::write(dir.join("index.js"), src).expect("write plugin script");
+    }
+    let mut full_rt = PluginRuntime::new(PluginRuntimeConfig {
+        plugins_dir: Some(full_dir.path().to_path_buf()),
+        hot_reload: false,
+        ..PluginRuntimeConfig::default()
+    })
+    .expect("boot runtime with all 3 plugins");
+
+    assert!(full_rt.trigger_manual_reload());
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !full_rt.ingest_hot_reloads() {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for batched manual reload"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        full_rt.reload_generation(),
+        1,
+        "one manual reload across 3 scripts must increment reload_generation once"
+    );
+    assert!(full_rt.last_reload_error().is_none());
+}

@@ -22,7 +22,8 @@ use bytes::Bytes;
 use rune::{Color, El, PointerButton, TextEdit, TextStyle, TxHandler, col, el, icon, row, text};
 use vt_core::{
     GridPos, KeyEncoder, MouseButton, MouseEncoder, MouseEvent, MouseEventKind, MouseTrackingMode,
-    RenderSnapshot, Rgb, TerminalKey, TerminalModifiers, VtEffectEvent, encode_paste,
+    RenderSnapshot, Rgb, SearchSnapshot, TerminalKey, TerminalModifiers, VtEffectEvent,
+    encode_paste,
 };
 
 use crate::render::{
@@ -33,6 +34,13 @@ use crate::render::{
 pub const VIEWPORT_KEY: &str = "terminal-viewport";
 pub const HEADER_KEY: &str = "terminal-header";
 pub const GRID_KEY: &str = "terminal-grid";
+pub const TERMINAL_FIND_INPUT_KEY: &str = "terminal-find-input";
+pub const TERMINAL_FIND_STATUS_KEY: &str = "terminal-find-status";
+pub const TERMINAL_FIND_PREV_BTN_KEY: &str = "terminal-find-prev-btn";
+pub const TERMINAL_FIND_NEXT_BTN_KEY: &str = "terminal-find-next-btn";
+pub const TERMINAL_FIND_CASE_BTN_KEY: &str = "terminal-find-case-btn";
+pub const TERMINAL_FIND_REGEX_BTN_KEY: &str = "terminal-find-regex-btn";
+pub const TERMINAL_FIND_CLOSE_BTN_KEY: &str = "terminal-find-close-btn";
 
 /// Returns a stable Rune element key for a specific **Pane**'s outer frame.
 pub fn pane_frame_key(pane_id: PaneId) -> String {
@@ -109,6 +117,17 @@ pub struct ImeComposition {
     pub cursor_range: Option<(usize, usize)>,
 }
 
+/// Bundled optional callbacks and input element for the in-terminal Find bar.
+#[derive(Default)]
+pub struct FindBarActions {
+    pub on_prev: Option<TxHandler>,
+    pub on_next: Option<TxHandler>,
+    pub on_toggle_case: Option<TxHandler>,
+    pub on_toggle_regex: Option<TxHandler>,
+    pub on_close: Option<TxHandler>,
+    pub find_input_el: Option<El>,
+}
+
 /// Pre-erased optional callbacks for the quiet 27px **Pane** micro-header controls (`ADR-0003`).
 #[derive(Default)]
 pub struct PaneHeaderActions {
@@ -122,6 +141,8 @@ pub struct PaneHeaderActions {
     pub on_zoom: Option<TxHandler>,
     pub on_close: Option<TxHandler>,
     pub on_context_menu: Option<TxHandler>,
+    pub on_find_prev: Option<TxHandler>,
+    pub on_find_next: Option<TxHandler>,
     pub on_find_toggle_case: Option<TxHandler>,
     pub on_find_toggle_regex: Option<TxHandler>,
     pub on_find_close: Option<TxHandler>,
@@ -155,6 +176,7 @@ pub struct TerminalSurfaceState {
     bell_count: u64,
     backpressure_drops: u64,
     find_open: bool,
+    find_input_focused: bool,
     find_query: String,
     find_edit: TextEdit,
     find_case_sensitive: bool,
@@ -200,6 +222,7 @@ impl TerminalSurfaceState {
             bell_count: 0,
             backpressure_drops: 0,
             find_open: false,
+            find_input_focused: false,
             find_query: String::new(),
             find_edit: TextEdit::default(),
             find_case_sensitive: false,
@@ -211,8 +234,19 @@ impl TerminalSurfaceState {
         self.find_open
     }
 
+    /// Returns `true` when the find bar is open and its input owns keyboard focus (preventing
+    /// terminal typing leakage while allowing clicks back into the terminal to type normally).
+    pub fn is_find_capturing(&self) -> bool {
+        self.find_open && self.find_input_focused
+    }
+
+    pub fn set_find_input_focused(&mut self, focused: bool) {
+        self.find_input_focused = self.find_open && focused;
+    }
+
     pub fn set_find_open(&mut self, open: bool) {
         self.find_open = open;
+        self.find_input_focused = open;
         if !open {
             self.find_query.clear();
             self.find_edit.replace_text("");
@@ -273,40 +307,164 @@ impl TerminalSurfaceState {
         self.find_regex = !self.find_regex;
     }
 
-    /// Counts occurrences of `find_query` in the currently visible viewport rows.
+    fn emit_search_command(&self, host: &mut dyn TerminalHost) {
+        if !self.find_open || self.find_query.is_empty() {
+            host.push_command(AppCommand::ClearPaneSearch {
+                pane_id: self.pane_id,
+            });
+        } else {
+            host.push_command(AppCommand::SearchPaneScrollback {
+                pane_id: self.pane_id,
+                query: self.find_query.clone(),
+                case_sensitive: self.find_case_sensitive,
+                regex: self.find_regex,
+            });
+        }
+    }
+
+    /// Phase 3 (`React`): opens the find bar, marks its input focused, and re-runs any existing
+    /// non-empty query in the VT Worker.
+    pub fn react_open_find(&mut self, host: &mut dyn TerminalHost) -> bool {
+        let was_open = self.find_open;
+        let was_focused = self.find_input_focused;
+        self.find_open = true;
+        self.find_input_focused = true;
+        if !self.find_query.is_empty() {
+            self.emit_search_command(host);
+        }
+        !was_open || !was_focused
+    }
+
+    /// Phase 3 (`React`): closes the find bar, clears the query, and emits `ClearPaneSearch`.
+    pub fn react_close_find(&mut self, host: &mut dyn TerminalHost) -> bool {
+        if !self.find_open && self.find_query.is_empty() && self.snapshot.search.is_none() {
+            return false;
+        }
+        self.set_find_open(false);
+        self.snapshot.search = None;
+        host.push_command(AppCommand::ClearPaneSearch {
+            pane_id: self.pane_id,
+        });
+        true
+    }
+
+    /// Phase 3 (`React`): sets the find query and dispatches full-scrollback search (or clear).
+    pub fn react_set_find_query(&mut self, query: String, host: &mut dyn TerminalHost) -> bool {
+        if self.find_query == query {
+            return false;
+        }
+        self.set_find_query(query);
+        if self.find_query.is_empty() {
+            self.snapshot.search = None;
+        }
+        self.emit_search_command(host);
+        true
+    }
+
+    /// Phase 3 (`React`): syncs `find_query` from the native Rune `TextEdit` and dispatches search.
+    pub fn react_sync_find_from_edit(&mut self, host: &mut dyn TerminalHost) -> bool {
+        let next = self.find_edit.text.clone();
+        if self.find_query == next {
+            return false;
+        }
+        self.find_query = next;
+        if self.find_query.is_empty() {
+            self.snapshot.search = None;
+        }
+        self.emit_search_command(host);
+        true
+    }
+
+    /// Phase 3 (`React`): appends printable characters to the find query and dispatches search.
+    pub fn react_push_find_char(&mut self, text: &str, host: &mut dyn TerminalHost) -> bool {
+        let prev_len = self.find_query.len();
+        self.push_find_char(text);
+        if self.find_query.len() == prev_len {
+            return false;
+        }
+        self.emit_search_command(host);
+        true
+    }
+
+    /// Phase 3 (`React`): pops the last character from the find query and dispatches search/clear.
+    pub fn react_pop_find_char(&mut self, host: &mut dyn TerminalHost) -> bool {
+        if !self.pop_find_char() {
+            return false;
+        }
+        if self.find_query.is_empty() {
+            self.snapshot.search = None;
+        }
+        self.emit_search_command(host);
+        true
+    }
+
+    /// Phase 3 (`React`): toggles case-sensitive matching (`Aa`) and re-runs active search.
+    pub fn react_toggle_find_case_sensitive(&mut self, host: &mut dyn TerminalHost) -> bool {
+        self.toggle_find_case_sensitive();
+        if self.find_open && !self.find_query.is_empty() {
+            self.emit_search_command(host);
+        }
+        true
+    }
+
+    /// Phase 3 (`React`): toggles regex matching (`.*`) and re-runs active search.
+    pub fn react_toggle_find_regex(&mut self, host: &mut dyn TerminalHost) -> bool {
+        self.toggle_find_regex();
+        if self.find_open && !self.find_query.is_empty() {
+            self.emit_search_command(host);
+        }
+        true
+    }
+
+    /// Phase 3 (`React`): steps to the next (`delta > 0`) or previous (`delta < 0`) match across
+    /// the full scrollback buffer.
+    pub fn react_find_step(&mut self, delta: i32, host: &mut dyn TerminalHost) -> bool {
+        if !self.find_open || self.find_query.is_empty() || delta == 0 {
+            return false;
+        }
+        host.push_command(AppCommand::NavigatePaneSearch {
+            pane_id: self.pane_id,
+            delta,
+        });
+        true
+    }
+
+    /// Latest full-scrollback search snapshot published by the VT Worker.
+    pub fn search_snapshot(&self) -> Option<&SearchSnapshot> {
+        self.snapshot.search.as_ref()
+    }
+
+    /// Returns total match count across scrollback + active screen from the VT Worker snapshot.
     pub fn find_match_count(&self) -> usize {
         if !self.find_open || self.find_query.is_empty() {
             return 0;
         }
-        let needle = if self.find_case_sensitive {
-            self.find_query.clone()
-        } else {
-            self.find_query.to_lowercase()
-        };
-        if needle.is_empty() {
-            return 0;
+        self.snapshot
+            .search
+            .as_ref()
+            .map_or(0, |search| search.total_matches)
+    }
+
+    /// Returns the 0-indexed active match index from the VT Worker snapshot, if any.
+    pub fn find_active_match(&self) -> Option<usize> {
+        if !self.find_open || self.find_query.is_empty() {
+            return None;
         }
-        let mut count = 0usize;
-        for row in &self.snapshot.grid.rows {
-            let line: String = row
-                .cells
-                .iter()
-                .map(|c| {
-                    if c.text.is_empty() {
-                        " "
-                    } else {
-                        c.text.as_str()
-                    }
-                })
-                .collect();
-            let hay = if self.find_case_sensitive {
-                line
-            } else {
-                line.to_lowercase()
-            };
-            count += hay.matches(&needle).count();
+        self.snapshot
+            .search
+            .as_ref()
+            .and_then(|search| search.active_index)
+    }
+
+    /// Returns the concise Simplified Chinese regex error from the VT Worker snapshot, if any.
+    pub fn find_error(&self) -> Option<&str> {
+        if !self.find_open || self.find_query.is_empty() {
+            return None;
         }
-        count
+        self.snapshot
+            .search
+            .as_ref()
+            .and_then(|search| search.error.as_deref())
     }
 
     pub fn pane_id(&self) -> PaneId {
@@ -1280,15 +1438,23 @@ impl TerminalSurfaceState {
     pub fn build_find_bar(
         &self,
         tokens: &EnvironmentTokens,
-        on_toggle_case: Option<TxHandler>,
-        on_toggle_regex: Option<TxHandler>,
-        on_close: Option<TxHandler>,
-        find_input_el: Option<El>,
+        actions: FindBarActions,
     ) -> Option<El> {
+        let FindBarActions {
+            on_prev,
+            on_next,
+            on_toggle_case,
+            on_toggle_regex,
+            on_close,
+            find_input_el,
+        } = actions;
         if !self.focused || !self.find_open {
             return None;
         }
-        let matches = self.find_match_count();
+        let total = self.find_match_count();
+        let active_idx = self.find_active_match();
+        let regex_error = self.find_error();
+
         let find_input_el = find_input_el.unwrap_or_else(|| {
             let query_display = if self.find_query.is_empty() {
                 "在终端回滚记录中查找 (WARN / ERROR / nginx)...".to_owned()
@@ -1305,6 +1471,62 @@ impl TerminalSurfaceState {
                 .color(query_color)
                 .truncate()
         });
+
+        let status_el = if let Some(err) = regex_error {
+            let err_badge = EnvironmentTokens::badge_for(Environment::Prod, tokens.dark);
+            el().key(TERMINAL_FIND_STATUS_KEY)
+                .px(6.0)
+                .py(1.5)
+                .radius(4.0)
+                .fill(err_badge.bg)
+                .child(
+                    text(err.to_owned())
+                        .font(TextStyle::new(10.5, 500.0))
+                        .color(err_badge.fg),
+                )
+        } else {
+            let status_copy = if self.find_query.is_empty() {
+                String::new()
+            } else if total == 0 {
+                "无匹配".to_owned()
+            } else {
+                let current = active_idx.map_or(1, |idx| idx.saturating_add(1).min(total));
+                format!("{current} / {total}")
+            };
+            let status_color = if !self.find_query.is_empty() && total == 0 {
+                tokens.fg_secondary
+            } else {
+                tokens.fg_muted
+            };
+            text(status_copy)
+                .key(TERMINAL_FIND_STATUS_KEY)
+                .font(TextStyle::new(10.5, 400.0).mono())
+                .color(status_color)
+        };
+
+        let make_nav_btn = |key: &'static str,
+                            label: &'static str,
+                            ic: &'static rune::Icon,
+                            h: Option<TxHandler>| {
+            let mut btn = el()
+                .key(key)
+                .role("button")
+                .label(label)
+                .size(20.0, 20.0)
+                .radius(4.0)
+                .items_center()
+                .justify_center()
+                .hover_fill(tokens.hover_bg)
+                .child(icon(ic, 12.0).color(if total > 0 {
+                    tokens.fg_secondary
+                } else {
+                    tokens.fg_muted
+                }));
+            if let Some(handler) = h {
+                btn = btn.on_press(handler);
+            }
+            btn
+        };
 
         let make_toggle =
             |key: &'static str, label: &'static str, active: bool, h: Option<TxHandler>| {
@@ -1336,9 +1558,9 @@ impl TerminalSurfaceState {
             };
 
         let mut close_btn = el()
-            .key("terminal-find-close-btn")
+            .key(TERMINAL_FIND_CLOSE_BTN_KEY)
             .role("button")
-            .label("Close Find")
+            .label("关闭查找")
             .size(20.0, 20.0)
             .radius(4.0)
             .items_center()
@@ -1358,24 +1580,38 @@ impl TerminalSurfaceState {
                         .w_full()
                         .h(30.0)
                         .px(12.0)
-                        .gap(8.0)
+                        .gap(6.0)
                         .items_center()
                         .fill(tokens.elevated_bg)
                         .child(icon(&icons::SEARCH, 13.0).color(tokens.fg_muted))
-                        .child(el().grow(1.0).min_w(0.0).child(find_input_el))
                         .child(
-                            text(format!("{matches} 处匹配"))
-                                .font(TextStyle::new(10.5, 400.0).mono())
-                                .color(tokens.fg_muted),
+                            el().key(TERMINAL_FIND_INPUT_KEY)
+                                .w(0.0)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .child(find_input_el),
                         )
+                        .child(status_el)
+                        .child(make_nav_btn(
+                            TERMINAL_FIND_PREV_BTN_KEY,
+                            "上一个匹配 (Shift+Enter)",
+                            &icons::CHEVRON_UP,
+                            on_prev,
+                        ))
+                        .child(make_nav_btn(
+                            TERMINAL_FIND_NEXT_BTN_KEY,
+                            "下一个匹配 (Enter)",
+                            &icons::CHEVRON_DOWN,
+                            on_next,
+                        ))
                         .child(make_toggle(
-                            "terminal-find-case-btn",
+                            TERMINAL_FIND_CASE_BTN_KEY,
                             "Aa",
                             self.find_case_sensitive,
                             on_toggle_case,
                         ))
                         .child(make_toggle(
-                            "terminal-find-regex-btn",
+                            TERMINAL_FIND_REGEX_BTN_KEY,
                             ".*",
                             self.find_regex,
                             on_toggle_regex,
@@ -1449,6 +1685,12 @@ impl TerminalSurfaceState {
                 .row_highlights
                 .get(row_idx)
                 .map_or(&[][..], Vec::as_slice);
+            let search_spans = self
+                .snapshot
+                .search
+                .as_ref()
+                .and_then(|s| s.visible_row_matches.get(row_idx))
+                .map_or(&[][..], Vec::as_slice);
 
             rows_col = rows_col.child(render_terminal_row(
                 self.pane_id,
@@ -1459,6 +1701,7 @@ impl TerminalSurfaceState {
                     selection_cols,
                     hovered_link_cols,
                     highlight_spans,
+                    search_spans,
                 },
             ));
         }
@@ -1571,10 +1814,14 @@ impl TerminalSurfaceState {
         inline_banner: Option<El>,
     ) -> El {
         let is_split = actions.is_split;
-        let on_find_case = actions.on_find_toggle_case.take();
-        let on_find_regex = actions.on_find_toggle_regex.take();
-        let on_find_close = actions.on_find_close.take();
-        let find_input_el = actions.find_input_el.take();
+        let find_actions = FindBarActions {
+            on_prev: actions.on_find_prev.take(),
+            on_next: actions.on_find_next.take(),
+            on_toggle_case: actions.on_find_toggle_case.take(),
+            on_toggle_regex: actions.on_find_toggle_regex.take(),
+            on_close: actions.on_find_close.take(),
+            find_input_el: actions.find_input_el.take(),
+        };
 
         let pane_badge = EnvironmentTokens::badge_for(summary.environment, tokens.dark);
         let (border_w, border_color) = if self.focused {
@@ -1637,13 +1884,7 @@ impl TerminalSurfaceState {
 
         inner = inner.child(self.build_header_with_actions(summary, tokens, actions));
 
-        if let Some(find_bar) = self.build_find_bar(
-            tokens,
-            on_find_case,
-            on_find_regex,
-            on_find_close,
-            find_input_el,
-        ) {
+        if let Some(find_bar) = self.build_find_bar(tokens, find_actions) {
             inner = inner.child(find_bar);
         }
         if let Some(banner) = inline_banner {

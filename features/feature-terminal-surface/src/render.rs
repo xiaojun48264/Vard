@@ -8,7 +8,9 @@ use rune::{
     text,
 };
 use rune_kit::{HoverCard, Placement};
-use vt_core::{CellWidth, CursorShape, CursorSnapshot, Rgb, UnderlineStyle, ViewportRow};
+use vt_core::{
+    CellWidth, CursorShape, CursorSnapshot, Rgb, SearchMatchSpan, UnderlineStyle, ViewportRow,
+};
 
 use crate::ImeComposition;
 use crate::links::{DetectedLink, LinkKind};
@@ -41,12 +43,13 @@ pub struct RowRenderStyle {
 }
 
 /// Optional row-level overlay metadata (selection column range, hovered link column range,
-/// and cached `log-highlighter` column spans).
+/// cached `log-highlighter` column spans, and active terminal search match spans).
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RowOverlays<'a> {
     pub selection_cols: Option<(usize, usize)>,
     pub hovered_link_cols: Option<(usize, usize)>,
     pub highlight_spans: &'a [RowHighlightSpan],
+    pub search_spans: &'a [SearchMatchSpan],
 }
 
 /// Pre-erased `TxHandler` callbacks wired by Tier 4 for `HoverCard` quick actions (ADR-0003).
@@ -161,6 +164,50 @@ pub fn render_terminal_row(
                 .fill(fill_color)
                 .inert(),
         );
+    }
+
+    // 1c. Terminal Find match highlights (active match emphasized distinctly from other matches).
+    for (idx, span) in overlays.search_spans.iter().enumerate() {
+        let start_col = usize::from(span.start_col).min(row_cols);
+        let end_col = usize::from(span.end_col).min(row_cols);
+        if end_col <= start_col {
+            continue;
+        }
+        let (key, fill_color, border_color) = if span.is_active {
+            let fill = if is_light_surface {
+                Color::srgb_u8(249, 115, 22).alpha(0.50)
+            } else {
+                Color::srgb_u8(249, 115, 22).alpha(0.65)
+            };
+            let border = if is_light_surface {
+                Color::srgb_u8(234, 88, 12)
+            } else {
+                Color::srgb_u8(251, 146, 60)
+            };
+            (
+                format!("p{pid}-vt-find-active-{row_idx}-{idx}"),
+                fill,
+                Some(border),
+            )
+        } else {
+            let fill = if is_light_surface {
+                Color::srgb_u8(245, 196, 66).alpha(0.42)
+            } else {
+                Color::srgb_u8(245, 196, 66).alpha(0.30)
+            };
+            (format!("p{pid}-vt-find-{row_idx}-{idx}"), fill, None)
+        };
+        let mut hl_el = el()
+            .key(key)
+            .absolute(start_col as f32 * cell_w, 0.0)
+            .size((end_col - start_col) as f32 * cell_w, cell_h)
+            .radius(2.0)
+            .fill(fill_color)
+            .inert();
+        if let Some(border) = border_color {
+            hl_el = hl_el.border(1.0, border);
+        }
+        row_el = row_el.child(hl_el);
     }
 
     // 2. Selection highlight bar.

@@ -72,6 +72,7 @@ pub struct MergedHost {
     pub jump_chain: Vec<String>,
     pub auth_mode: HostAuthMode,
     pub has_saved_password: bool,
+    pub has_saved_totp: bool,
     pub identity_file: Option<String>,
     pub forward_agent: Option<bool>,
     pub export_to_ssh_config: bool,
@@ -96,7 +97,9 @@ impl MergedHost {
             jump_chain: self.jump_chain.clone(),
             auth_mode: self.auth_mode,
             has_saved_password: self.has_saved_password,
+            has_saved_totp: self.has_saved_totp,
             identity_file: self.identity_file.clone(),
+            forward_agent: self.forward_agent.unwrap_or(false),
             export_to_ssh_config: self.export_to_ssh_config,
             strict_danger_guard: self.strict_danger_guard,
             auto_expect: self.auto_expect,
@@ -258,6 +261,7 @@ pub fn merge_vault_and_ssh_hosts(
                 .clone()
                 .or_else(|| imported.identity_file.clone());
             let has_saved_password = vh.password.as_ref().is_some_and(|p| !p.is_empty());
+            let has_saved_totp = vh.totp_secret.as_ref().is_some_and(|s| !s.is_empty());
             let auth_mode = vh.auth_mode.unwrap_or_else(|| {
                 if has_saved_password {
                     HostAuthMode::Password
@@ -282,6 +286,7 @@ pub fn merge_vault_and_ssh_hosts(
                     .unwrap_or_else(|| imported.jump_chain.clone()),
                 auth_mode,
                 has_saved_password,
+                has_saved_totp,
                 identity_file: effective_identity,
                 forward_agent: vh.forward_agent.or(imported.forward_agent),
                 export_to_ssh_config: vh.export_to_ssh_config,
@@ -293,6 +298,7 @@ pub fn merge_vault_and_ssh_hosts(
             });
         } else {
             let has_saved_password = vh.password.as_ref().is_some_and(|p| !p.is_empty());
+            let has_saved_totp = vh.totp_secret.as_ref().is_some_and(|s| !s.is_empty());
             let auth_mode = vh.auth_mode.unwrap_or_else(|| {
                 if has_saved_password {
                     HostAuthMode::Password
@@ -318,6 +324,7 @@ pub fn merge_vault_and_ssh_hosts(
                 jump_chain: vh.jump_chain.clone().unwrap_or_default(),
                 auth_mode,
                 has_saved_password,
+                has_saved_totp,
                 identity_file: vh.identity_file.clone(),
                 forward_agent: vh.forward_agent,
                 export_to_ssh_config: vh.export_to_ssh_config,
@@ -351,6 +358,7 @@ pub fn merge_vault_and_ssh_hosts(
             jump_chain: imp.jump_chain.clone(),
             auth_mode,
             has_saved_password: false,
+            has_saved_totp: false,
             identity_file: imp.identity_file.clone(),
             forward_agent: imp.forward_agent,
             export_to_ssh_config: true,

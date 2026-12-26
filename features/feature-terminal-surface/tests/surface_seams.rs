@@ -693,3 +693,264 @@ fn pane_header_always_renders_own_environment_badge_and_distinct_focused_border(
         "unfocused dev Pane must not inherit focused prod warning border"
     );
 }
+
+#[test]
+fn terminal_find_emits_scrollback_commands_and_navigates_via_terminal_host() {
+    let pane = PaneId(7);
+    let mut surface = TerminalSurfaceState::new(pane);
+    let mut host = FakeTerminalHost::default();
+
+    assert!(surface.react_open_find(&mut host));
+    assert!(surface.find_open());
+    assert!(surface.is_find_capturing());
+    assert!(host.commands.is_empty());
+
+    assert!(surface.react_set_find_query("ERROR".to_owned(), &mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SearchPaneScrollback {
+            pane_id: pane,
+            query: "ERROR".to_owned(),
+            case_sensitive: false,
+            regex: false,
+        })
+    );
+
+    assert!(surface.react_toggle_find_case_sensitive(&mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SearchPaneScrollback {
+            pane_id: pane,
+            query: "ERROR".to_owned(),
+            case_sensitive: true,
+            regex: false,
+        })
+    );
+
+    assert!(surface.react_toggle_find_regex(&mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SearchPaneScrollback {
+            pane_id: pane,
+            query: "ERROR".to_owned(),
+            case_sensitive: true,
+            regex: true,
+        })
+    );
+
+    assert!(surface.react_find_step(1, &mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::NavigatePaneSearch {
+            pane_id: pane,
+            delta: 1,
+        })
+    );
+
+    assert!(surface.react_find_step(-1, &mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::NavigatePaneSearch {
+            pane_id: pane,
+            delta: -1,
+        })
+    );
+
+    assert!(surface.react_close_find(&mut host));
+    assert!(!surface.find_open());
+    assert!(!surface.is_find_capturing());
+    assert!(surface.find_query().is_empty());
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::ClearPaneSearch { pane_id: pane })
+    );
+}
+
+#[test]
+fn terminal_find_renders_counter_error_badge_and_distinct_active_inactive_highlights() {
+    use app_kernel::{Environment, HostId, PaneSummary, TabId};
+    use app_kit::EnvironmentTokens;
+    use feature_terminal_surface::{
+        PaneHeaderActions, TERMINAL_FIND_NEXT_BTN_KEY, TERMINAL_FIND_PREV_BTN_KEY,
+        TERMINAL_FIND_STATUS_KEY,
+    };
+    use vt_core::{SearchMatchSpan, SearchSnapshot};
+
+    fn find_by_key<'a>(el: &'a rune::El, target: &str) -> Option<&'a rune::El> {
+        if el.key.as_deref() == Some(target) {
+            return Some(el);
+        }
+        for child in &el.children {
+            if let Some(found) = find_by_key(child, target) {
+                return Some(found);
+            }
+        }
+        None
+    }
+
+    fn collect_text(el: &rune::El, out: &mut String) {
+        if let Some(spec) = &el.text {
+            out.push_str(&spec.content);
+        }
+        for child in &el.children {
+            collect_text(child, out);
+        }
+    }
+
+    let pane = PaneId(1);
+    let mut surface = TerminalSurfaceState::new(pane);
+    let mut host = FakeTerminalHost::default();
+    let tokens = EnvironmentTokens::for_environment(Environment::Dev, true);
+    let summary = PaneSummary {
+        pane_id: pane,
+        tab_id: TabId(1),
+        host_id: HostId(1),
+        host_label: "dev-app".to_owned(),
+        environment: Environment::Dev,
+        title: "bash".to_owned(),
+        cwd: Some("/srv".to_owned()),
+        connected: true,
+    };
+
+    surface.react_open_find(&mut host);
+    surface.react_set_find_query("ERROR".to_owned(), &mut host);
+
+    // 1. Active & inactive match spans on visible row + `2 / 5` counter.
+    host.dirty_snapshot = Some(RenderSnapshot {
+        cols: 30,
+        rows: 1,
+        grid: ViewportGrid {
+            rows: vec![make_row("ERROR and ERROR here")],
+            ..ViewportGrid::default()
+        },
+        search: Some(SearchSnapshot {
+            total_matches: 5,
+            active_index: Some(1),
+            target_scroll_offset: Some(0),
+            error: None,
+            visible_row_matches: vec![vec![
+                SearchMatchSpan {
+                    start_col: 0,
+                    end_col: 5,
+                    is_active: false,
+                },
+                SearchMatchSpan {
+                    start_col: 10,
+                    end_col: 15,
+                    is_active: true,
+                },
+            ]],
+        }),
+        ..RenderSnapshot::default()
+    });
+    assert!(surface.ingest(&mut host));
+    assert_eq!(surface.find_match_count(), 5);
+    assert_eq!(surface.find_active_match(), Some(1));
+    assert_eq!(surface.find_error(), None);
+
+    let viewport = surface.build_viewport(&tokens);
+    let inactive_hl =
+        find_by_key(&viewport, "p1-vt-find-0-0").expect("inactive search match highlight");
+    let active_hl =
+        find_by_key(&viewport, "p1-vt-find-active-0-1").expect("active search match highlight");
+    assert_ne!(
+        inactive_hl.vis.fill, active_hl.vis.fill,
+        "active match highlight fill must be visually distinct from inactive matches"
+    );
+
+    let frame = surface.build_pane_frame_with_chrome(
+        &summary,
+        &tokens,
+        viewport,
+        PaneHeaderActions::default(),
+        None,
+    );
+    assert!(find_by_key(&frame, TERMINAL_FIND_PREV_BTN_KEY).is_some());
+    assert!(find_by_key(&frame, TERMINAL_FIND_NEXT_BTN_KEY).is_some());
+    let mut status_text = String::new();
+    collect_text(
+        find_by_key(&frame, TERMINAL_FIND_STATUS_KEY).expect("find status counter"),
+        &mut status_text,
+    );
+    assert_eq!(status_text, "2 / 5");
+
+    // 2. Zero matches displays `无匹配`.
+    host.dirty_snapshot = Some(RenderSnapshot {
+        cols: 30,
+        rows: 1,
+        grid: ViewportGrid {
+            rows: vec![make_row("no hits")],
+            ..ViewportGrid::default()
+        },
+        search: Some(SearchSnapshot {
+            total_matches: 0,
+            active_index: None,
+            target_scroll_offset: None,
+            error: None,
+            visible_row_matches: vec![Vec::new()],
+        }),
+        ..RenderSnapshot::default()
+    });
+    assert!(surface.ingest(&mut host));
+    let frame_empty = surface.build_pane_frame_with_chrome(
+        &summary,
+        &tokens,
+        surface.build_viewport(&tokens),
+        PaneHeaderActions::default(),
+        None,
+    );
+    let mut empty_text = String::new();
+    collect_text(
+        find_by_key(&frame_empty, TERMINAL_FIND_STATUS_KEY).expect("empty status"),
+        &mut empty_text,
+    );
+    assert_eq!(empty_text, "无匹配");
+
+    // 3. Regex syntax error displays concise Simplified Chinese error badge.
+    host.dirty_snapshot = Some(RenderSnapshot {
+        cols: 30,
+        rows: 1,
+        grid: ViewportGrid {
+            rows: vec![make_row("no hits")],
+            ..ViewportGrid::default()
+        },
+        search: Some(SearchSnapshot {
+            total_matches: 0,
+            active_index: None,
+            target_scroll_offset: None,
+            error: Some("正则表达式语法无效".to_owned()),
+            visible_row_matches: vec![Vec::new()],
+        }),
+        ..RenderSnapshot::default()
+    });
+    assert!(surface.ingest(&mut host));
+    let frame_err = surface.build_pane_frame_with_chrome(
+        &summary,
+        &tokens,
+        surface.build_viewport(&tokens),
+        PaneHeaderActions::default(),
+        None,
+    );
+    let mut err_text = String::new();
+    collect_text(
+        find_by_key(&frame_err, TERMINAL_FIND_STATUS_KEY).expect("error status"),
+        &mut err_text,
+    );
+    assert_eq!(err_text, "正则表达式语法无效");
+
+    // 4. Clearing search removes highlight elements from viewport.
+    host.dirty_snapshot = Some(RenderSnapshot {
+        cols: 30,
+        rows: 1,
+        grid: ViewportGrid {
+            rows: vec![make_row("ERROR and ERROR here")],
+            ..ViewportGrid::default()
+        },
+        search: None,
+        ..RenderSnapshot::default()
+    });
+    assert!(surface.ingest(&mut host));
+    let cleared_vp = surface.build_viewport(&tokens);
+    assert!(find_by_key(&cleared_vp, "p1-vt-find-0-0").is_none());
+    assert!(find_by_key(&cleared_vp, "p1-vt-find-active-0-1").is_none());
+}

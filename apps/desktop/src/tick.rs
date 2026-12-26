@@ -8,10 +8,10 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use app_kernel::{
     AppCommand, AppEvent, BindAction, CommandBatchSource, DEFAULT_BINDS, Environment,
     HostExplorerHost, HostId, KeyRouteOutcome, MetricsHost, OpenHostTarget, PaneId, PersistTarget,
-    PtySendResult, RedactedString, SftpHost, SftpTargetContext, SnippetsHost, SplitAxis, SplitId,
-    TabId, TerminalHost, TunnelHost, VaultHost, VaultLockState, VaultStatusProjection,
-    VaultUnlockMode, WorkspaceHost, WorkspaceLayout, WorkspaceVisibilityDiff, resolve_bind,
-    route_key_layered,
+    PluginKind, PluginSettings, PtySendResult, RedactedString, SftpHost, SftpTargetContext,
+    SnippetsHost, SplitAxis, SplitId, TabId, TerminalHost, TunnelHost, VaultHost, VaultLockState,
+    VaultStatusProjection, VaultUnlockMode, WorkspaceHost, WorkspaceLayout,
+    WorkspaceVisibilityDiff, resolve_bind, route_key_layered,
 };
 use app_kit::EnvironmentTokens;
 use bytes::Bytes;
@@ -50,9 +50,26 @@ pub struct FrameCtx {
     pub dark: bool,
 }
 
+/// Interactive actions targeting a **Pane**'s in-terminal find bar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TerminalFindAction {
+    Open,
+    Toggle,
+    Close,
+    SyncFromEdit,
+    SetQuery(String),
+    ToggleCaseSensitive,
+    ToggleRegex,
+    Step(i32),
+}
+
 /// UI inputs buffered before `phase_react` runs.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TickInput {
+    PaneFind {
+        pane_id: PaneId,
+        action: TerminalFindAction,
+    },
     Key {
         key: TerminalKey,
         mods: TerminalModifiers,
@@ -286,6 +303,16 @@ pub trait TickHost:
         false
     }
 
+    /// Returns `true` while an asynchronous encrypted backup export or import is executing off the UI thread.
+    fn vault_backup_in_flight(&self) -> bool {
+        false
+    }
+
+    /// Returns the most recent encrypted backup failure message from the background worker.
+    fn vault_last_backup_error(&self) -> Option<String> {
+        None
+    }
+
     /// Dispatches an SFTP I/O `AppCommand` non-blockingly off the UI thread during `React`.
     fn handle_sftp_command(&mut self, _cmd: AppCommand) -> bool {
         false
@@ -400,6 +427,8 @@ pub struct AppState {
     vard_ssh_config_dirty_since: Option<f64>,
     strict_danger_guard_hosts: HashMap<HostId, bool>,
     highlight_caches: BTreeMap<PaneId, PaneHighlightCache>,
+    plugin_derive_dirty: bool,
+    last_host_plugin_settings: Option<PluginSettings>,
     auto_expect_hosts: HashMap<HostId, bool>,
     bastion_interaction_panes: HashSet<PaneId>,
     post_connect_bastion_panes: HashSet<PaneId>,
@@ -476,6 +505,8 @@ impl AppState {
             vard_ssh_config_dirty_since: None,
             strict_danger_guard_hosts: HashMap::new(),
             highlight_caches: BTreeMap::new(),
+            plugin_derive_dirty: false,
+            last_host_plugin_settings: None,
             auto_expect_hosts: HashMap::new(),
             bastion_interaction_panes: HashSet::new(),
             post_connect_bastion_panes: HashSet::new(),
@@ -483,10 +514,19 @@ impl AppState {
         }
     }
 
-    /// Replaces the default `PluginRuntime` (e.g. with `--plugin-hot` / `--plugins-dir` config).
-    pub fn with_plugin_runtime(mut self, plugin_runtime: PluginRuntime) -> Self {
+    /// Replaces the default `PluginRuntime` (e.g. with `--plugin-hot` / `--plugins-dir` config),
+    /// preserving any already-synced [`PluginSettings`].
+    pub fn with_plugin_runtime(mut self, mut plugin_runtime: PluginRuntime) -> Self {
+        let current = self.plugin_runtime.settings().clone();
+        plugin_runtime.apply_settings(current);
         self.plugin_runtime = plugin_runtime;
         self
+    }
+
+    /// Applies persisted [`PluginSettings`] into `plugin_runtime` and records the synced snapshot.
+    pub fn sync_plugin_settings(&mut self, settings: PluginSettings) {
+        self.last_host_plugin_settings = Some(settings.clone());
+        self.plugin_runtime.apply_settings(settings);
     }
 
     /// Enables or disables per-**Host** strict screen-scraping mode on Alternate Screen (`ADR-0004`).
@@ -590,13 +630,16 @@ impl AppState {
             || self.sftp.is_diff_modal_open()
             || self.host_explorer.is_modal_open()
             || self.shell_ui.delete_confirm.is_some()
+            || self.shell_ui.vault_backup.is_open()
             || self.shell_ui.settings_open
             || self.shell_ui.ssh_diag_open
     }
 
     /// Whether Phase 2 (`Derive`) has pending UI projection updates invalidated by Phase 3 (`React`).
     pub fn needs_derive(&self) -> bool {
-        self.host_explorer.needs_derive() || self.snippets.needs_derive()
+        self.host_explorer.needs_derive()
+            || self.snippets.needs_derive()
+            || self.plugin_derive_dirty
     }
 
     /// Total backpressure drop counter aggregated across all live **Pane**s.
@@ -759,11 +802,66 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         }
         changed = true;
     }
+    if state.shell_ui.vault_backup.in_flight && !host.vault_backup_in_flight() {
+        state.shell_ui.vault_backup.in_flight = false;
+        let completed = state.shell_ui.vault_backup.pending_op.take();
+        state.shell_ui.vault_backup.clear_sensitive_inputs();
+        if let Some(err) = host.vault_last_backup_error() {
+            state.shell_ui.vault_backup.error = Some(err);
+        } else if let Some(op) = completed {
+            let notice = match op {
+                crate::ui_overlays::VaultBackupPendingOp::Export { path } => {
+                    format!("已导出加密备份：{path}")
+                }
+                crate::ui_overlays::VaultBackupPendingOp::Import { mode } => {
+                    let count = state.vault_status.host_count;
+                    match mode {
+                        app_kernel::BackupImportMode::Merge => {
+                            format!("已合并备份记录，当前凭据库共 {count} 台主机。")
+                        }
+                        app_kernel::BackupImportMode::Replace => {
+                            format!("已替换并恢复凭据库，当前共 {count} 台主机。")
+                        }
+                    }
+                }
+            };
+            state.shell_ui.vault_backup.close();
+            state.shell_ui.vault_security.backup_error = None;
+            state.shell_ui.vault_security.backup_notice = Some(notice);
+        }
+        changed = true;
+    }
 
     changed |= state.metrics_bar.ingest(host);
     changed |= state.port_forward.ingest(host);
-    // Non-blocking drain of background `--plugin-hot` reloaded JS sources (zero UI disk I/O).
-    changed |= state.plugin_runtime.ingest_hot_reloads();
+    // Sync persisted Vault plugin settings whenever the unlocked host snapshot changes (initial
+    // bootstrap, Vault unlock, or backup restore) without clobbering FakeHost local mutations.
+    if state.vault_status.lock_state.is_unlocked() {
+        let host_plugin_settings = host.plugin_settings();
+        if state.last_host_plugin_settings.as_ref() != Some(&host_plugin_settings) {
+            state.last_host_plugin_settings = Some(host_plugin_settings.clone());
+            state.plugin_runtime.apply_settings(host_plugin_settings);
+            changed = true;
+        }
+    }
+    // Non-blocking drain of background `--plugin-hot` / manual reloaded JS sources (zero UI disk I/O).
+    if state.plugin_runtime.ingest_hot_reloads() {
+        state.shell_ui.plugin_settings_ui.reload_notice = None;
+        if let Some(reason) = state.plugin_runtime.last_reload_error() {
+            TerminalHost::emit_event(
+                host,
+                AppEvent::PluginReloadFailed {
+                    reason: reason.to_owned(),
+                },
+            );
+        } else {
+            let generation = state.plugin_runtime.reload_generation();
+            state.shell_ui.plugin_settings_ui.reload_notice =
+                Some(format!("已完成第 {generation} 次插件重载。"));
+            TerminalHost::emit_event(host, AppEvent::PluginReloaded { generation });
+        }
+        changed = true;
+    }
     changed
 }
 
@@ -849,6 +947,7 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
     changed |= state.port_forward.derive(host);
     changed |= state.snippets.derive(host);
     changed |= derive_pane_log_highlights(state);
+    state.plugin_derive_dirty = false;
 
     changed
 }
@@ -868,6 +967,34 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
     while let Some(input) = state.pending_inputs.pop_front() {
         let vault_unlocked = state.vault_status.lock_state.is_unlocked();
         match input {
+            TickInput::PaneFind { pane_id, action } => {
+                if vault_unlocked
+                    && !state.has_blocking_modal()
+                    && let Some(surface) = state.terminal_mut(pane_id)
+                {
+                    host.record_vault_activity(frame.now_secs);
+                    changed |= match action {
+                        TerminalFindAction::Open => surface.react_open_find(host),
+                        TerminalFindAction::Toggle => {
+                            if surface.find_open() {
+                                surface.react_close_find(host)
+                            } else {
+                                surface.react_open_find(host)
+                            }
+                        }
+                        TerminalFindAction::Close => surface.react_close_find(host),
+                        TerminalFindAction::SyncFromEdit => surface.react_sync_find_from_edit(host),
+                        TerminalFindAction::SetQuery(query) => {
+                            surface.react_set_find_query(query, host)
+                        }
+                        TerminalFindAction::ToggleCaseSensitive => {
+                            surface.react_toggle_find_case_sensitive(host)
+                        }
+                        TerminalFindAction::ToggleRegex => surface.react_toggle_find_regex(host),
+                        TerminalFindAction::Step(delta) => surface.react_find_step(delta, host),
+                    };
+                }
+            }
             TickInput::Key { key, mods } => {
                 let handled = if !vault_unlocked {
                     react_vault_lock_key(state, host, &key, mods)
@@ -880,6 +1007,11 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.shell_ui.context_menu.is_some() && key == TerminalKey::Escape {
                     state.shell_ui.context_menu = None;
                     state.shell_ui.context_menu_tab = None;
+                    true
+                } else if state.shell_ui.vault_backup.is_open() {
+                    if key == TerminalKey::Escape && !state.shell_ui.vault_backup.in_flight {
+                        state.shell_ui.vault_backup.close();
+                    }
                     true
                 } else if state.shell_ui.settings_open || state.shell_ui.ssh_diag_open {
                     if key == TerminalKey::Escape {
@@ -918,35 +1050,35 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     state.snippets.react_key(&key, mods, host)
                 } else if key == TerminalKey::Escape && state.shell_ui.close_topmost_overlay() {
                     true
-                } else if state
-                    .focused_terminal()
-                    .is_some_and(TerminalSurfaceState::find_open)
-                {
-                    host.record_vault_activity(frame.now_secs);
-                    if let Some(surface) = state.focused_terminal_mut() {
-                        match &key {
-                            TerminalKey::Escape => {
-                                surface.set_find_open(false);
-                                true
-                            }
-                            TerminalKey::Backspace => surface.pop_find_char(),
-                            TerminalKey::Text(s) if !mods.ctrl && !mods.alt && !mods.super_key => {
-                                surface.push_find_char(s);
-                                true
-                            }
-                            _ => true,
-                        }
-                    } else {
-                        false
-                    }
                 } else if (mods.ctrl && mods.shift || mods.super_key)
                     && matches!(&key, TerminalKey::Text(s) if s.eq_ignore_ascii_case("f"))
                 {
                     host.record_vault_activity(frame.now_secs);
                     if let Some(surface) = state.focused_terminal_mut() {
-                        let next = !surface.find_open();
-                        surface.set_find_open(next);
+                        surface.react_open_find(host);
                         true
+                    } else {
+                        false
+                    }
+                } else if state
+                    .focused_terminal()
+                    .is_some_and(TerminalSurfaceState::is_find_capturing)
+                {
+                    host.record_vault_activity(frame.now_secs);
+                    if let Some(surface) = state.focused_terminal_mut() {
+                        match &key {
+                            TerminalKey::Escape => surface.react_close_find(host),
+                            TerminalKey::Enter => {
+                                surface.react_find_step(if mods.shift { -1 } else { 1 }, host);
+                                true
+                            }
+                            TerminalKey::Backspace => surface.react_pop_find_char(host),
+                            TerminalKey::Text(s) if !mods.ctrl && !mods.alt && !mods.super_key => {
+                                surface.react_push_find_char(s, host);
+                                true
+                            }
+                            _ => true,
+                        }
                     } else {
                         false
                     }
@@ -1013,10 +1145,11 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                         changed |= append_vault_password_text(state, &text);
                     }
                 } else if state.shell_ui.settings_open
+                    || state.shell_ui.vault_backup.is_open()
                     || state.shell_ui.ssh_diag_open
                     || state.shell_ui.delete_confirm.is_some()
                 {
-                    // Trap IME commits while shell modals are open so sensitive text never leaks to PTY.
+                    // Trap paste while shell/backup modals are open so sensitive text never leaks to PTY.
                     host.record_vault_activity(frame.now_secs);
                 } else if state.danger_dialog.is_open() {
                     // Trap paste while Danger Guard modal is open so nothing leaks to PTY.
@@ -1038,6 +1171,12 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.snippets.captures_input() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.snippets.react_paste(&text, host);
+                } else if state
+                    .focused_terminal()
+                    .is_some_and(TerminalSurfaceState::is_find_capturing)
+                {
+                    // Trap paste when the in-terminal find bar owns input so text never leaks to PTY.
+                    host.record_vault_activity(frame.now_secs);
                 } else {
                     host.record_vault_activity(frame.now_secs);
                     changed |= react_focused_terminal_paste(state, host, &text);
@@ -1049,6 +1188,9 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     && !state.sftp.captures_input()
                     && !state.port_forward.is_form_open()
                     && !state.snippets.captures_input()
+                    && !state
+                        .focused_terminal()
+                        .is_some_and(TerminalSurfaceState::is_find_capturing)
                     && let Some(surface) = state.focused_terminal_mut()
                 {
                     changed |= surface.react_ime_preedit(text, cursor_range);
@@ -1065,10 +1207,11 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                         changed |= append_vault_password_text(state, &text);
                     }
                 } else if state.shell_ui.settings_open
+                    || state.shell_ui.vault_backup.is_open()
                     || state.shell_ui.ssh_diag_open
                     || state.shell_ui.delete_confirm.is_some()
                 {
-                    // Trap IME commits while shell modals are open so sensitive text never leaks to PTY.
+                    // Trap IME commits while shell/backup modals are open so sensitive text never leaks to PTY.
                     host.record_vault_activity(frame.now_secs);
                 } else if state.danger_dialog.is_open() {
                     // Trap IME commits while Danger Guard modal is open so nothing leaks to PTY.
@@ -1090,6 +1233,11 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.snippets.captures_input() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.snippets.react_ime_commit(&text, host);
+                } else if state
+                    .focused_terminal()
+                    .is_some_and(TerminalSurfaceState::is_find_capturing)
+                {
+                    host.record_vault_activity(frame.now_secs);
                 } else {
                     host.record_vault_activity(frame.now_secs);
                     changed |= react_focused_terminal_ime_commit(state, host, &text);
@@ -1341,7 +1489,19 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 if vault_unlocked && !state.danger_dialog.is_open() && !state.auth_dialog.is_open()
                 {
                     host.record_vault_activity(frame.now_secs);
-                    changed |= state.host_explorer.react_action(action, host);
+                    let is_save = matches!(
+                        action,
+                        HostExplorerAction::SaveHostEditor | HostExplorerAction::SaveHostDraft(_)
+                    );
+                    let reacted = state.host_explorer.react_action(action, host);
+                    changed |= reacted;
+                    if is_save && reacted {
+                        if let Some(saved_id) = state.host_explorer.selected_host_id() {
+                            state.strict_danger_guard_hosts.remove(&saved_id);
+                            state.auto_expect_hosts.remove(&saved_id);
+                        }
+                        changed |= reconcile_auto_expect_output_streaming(state, host);
+                    }
                 }
             }
             TickInput::PortForward(action) => {
@@ -1417,6 +1577,21 @@ fn sync_post_command_dependents(state: &mut AppState, host: &mut dyn TickHost, d
 
 fn derive_pane_log_highlights(state: &mut AppState) -> bool {
     let mut changed = false;
+    if !state
+        .plugin_runtime
+        .is_plugin_enabled(PluginKind::LogHighlighter)
+    {
+        for (&pane_id, surface) in &mut state.terminals {
+            if !surface.row_highlights().is_empty() {
+                surface.clear_row_highlights();
+                changed = true;
+            }
+            if let Some(cache) = state.highlight_caches.get_mut(&pane_id) {
+                cache.invalidate();
+            }
+        }
+        return changed;
+    }
     for (&pane_id, surface) in &mut state.terminals {
         if !surface.visible() || surface.snapshot().grid.rows.is_empty() {
             continue;
@@ -1439,6 +1614,12 @@ fn resolve_auto_expect_stage(
     host: &dyn TickHost,
     pane_id: PaneId,
 ) -> AutoExpectStage {
+    if !state
+        .plugin_runtime
+        .is_plugin_enabled(PluginKind::AutoExpect)
+    {
+        return AutoExpectStage::Inactive;
+    }
     let Some(summary) = host.pane_summary(pane_id) else {
         return AutoExpectStage::Inactive;
     };
@@ -1683,8 +1864,11 @@ fn reset_ui_on_vault_lock(state: &mut AppState) {
     state.vault_password_input.clear();
     state.vault_password_edit.replace_text("");
     state.vault_dirty_since = None;
+    state.last_host_plugin_settings = None;
     state.shell_ui.close_all_popovers();
     state.shell_ui.vault_security.reset_all();
+    state.shell_ui.vault_backup.reset_all();
+    state.shell_ui.plugin_settings_ui.clear_transient();
 }
 
 /// Extracts the appropriate Vault unlock/initialization command for the current lock state,
@@ -1764,8 +1948,8 @@ fn react_vault_lock_key(
             popped
         }
         TerminalKey::Escape => {
-            let had_input =
-                !state.vault_password_input.is_empty() || !state.vault_password_edit.text.is_empty();
+            let had_input = !state.vault_password_input.is_empty()
+                || !state.vault_password_edit.text.is_empty();
             state.vault_password_input.clear();
             state.vault_password_edit.replace_text("");
             had_input
@@ -2116,6 +2300,30 @@ fn route_command(
             let _ = host.send_vt_control(pane_id, VtControl::SetScrollOffset(offset_from_bottom));
             true
         }
+        AppCommand::SearchPaneScrollback {
+            pane_id,
+            query,
+            case_sensitive,
+            regex,
+        } => {
+            let _ = host.send_vt_control(
+                pane_id,
+                VtControl::SearchScrollback {
+                    query,
+                    case_sensitive,
+                    regex,
+                },
+            );
+            true
+        }
+        AppCommand::NavigatePaneSearch { pane_id, delta } => {
+            let _ = host.send_vt_control(pane_id, VtControl::SearchStep { delta });
+            true
+        }
+        AppCommand::ClearPaneSearch { pane_id } => {
+            let _ = host.send_vt_control(pane_id, VtControl::ClearSearch);
+            true
+        }
         AppCommand::SetPaneVisibility { pane_id, visible } => {
             let _ = host.send_vt_control(pane_id, VtControl::SetVisible(visible));
             true
@@ -2306,6 +2514,15 @@ fn route_command(
                 }
                 _ => None,
             };
+            let pending_backup_op = match &cmd {
+                AppCommand::ExportEncryptedBackup { path, .. } => {
+                    Some(crate::ui_overlays::VaultBackupPendingOp::Export { path: path.clone() })
+                }
+                AppCommand::ImportEncryptedBackup { mode, .. } => {
+                    Some(crate::ui_overlays::VaultBackupPendingOp::Import { mode: *mode })
+                }
+                _ => None,
+            };
             if matches!(cmd, AppCommand::LockVault) {
                 reset_ui_on_vault_lock(state);
             }
@@ -2326,6 +2543,26 @@ fn route_command(
                     state.shell_ui.vault_security.status_notice = None;
                     if let Some(err) = state.vault_status.last_error.clone() {
                         state.shell_ui.vault_security.validation_error = Some(err);
+                    }
+                }
+            }
+            if let Some(op) = pending_backup_op {
+                if host.vault_backup_in_flight() {
+                    if handled {
+                        state.shell_ui.vault_backup.in_flight = true;
+                        state.shell_ui.vault_backup.pending_op = Some(op);
+                        state.shell_ui.vault_backup.error = None;
+                        state.shell_ui.vault_security.backup_notice = None;
+                        state.shell_ui.vault_security.backup_error = None;
+                    }
+                } else {
+                    state.shell_ui.vault_backup.in_flight = false;
+                    state.shell_ui.vault_backup.pending_op = None;
+                    if let Some(err) = host
+                        .vault_last_backup_error()
+                        .or_else(|| state.vault_status.last_error.clone())
+                    {
+                        state.shell_ui.vault_backup.error = Some(err);
                     }
                 }
             }
@@ -2477,6 +2714,181 @@ fn route_command(
             let _ = host.trigger_manual_reconnect(host_id);
             TerminalHost::emit_event(host, AppEvent::HostReconnectRequested { host_id });
             true
+        }
+        AppCommand::SetPluginEnabled { plugin, enabled } => {
+            let handled_by_vault = host
+                .handle_vault_command(AppCommand::SetPluginEnabled { plugin, enabled }, now_secs);
+            if handled_by_vault {
+                let latest = host.plugin_settings();
+                state.last_host_plugin_settings = Some(latest.clone());
+                state.plugin_runtime.apply_settings(latest);
+            } else {
+                let mut next = state.plugin_runtime.settings().clone();
+                next.set_enabled(plugin, enabled);
+                state.plugin_runtime.apply_settings(next);
+                TerminalHost::emit_event(host, AppEvent::PluginSettingsUpdated);
+            }
+            state.plugin_derive_dirty = true;
+            let _ = reconcile_auto_expect_output_streaming(state, host);
+            true
+        }
+        AppCommand::AddCustomDangerRule {
+            pattern,
+            severity,
+            reason,
+        } => {
+            let mut candidate = state.plugin_runtime.settings().clone();
+            match plugin_runtime::add_custom_danger_rule(
+                &mut candidate,
+                &pattern,
+                severity,
+                &reason,
+            ) {
+                Err(err) => {
+                    state.shell_ui.plugin_settings_ui.danger_error = Some(err.clone());
+                    TerminalHost::emit_event(
+                        host,
+                        AppEvent::PluginValidationFailed {
+                            plugin: PluginKind::DangerGuard,
+                            reason: err,
+                        },
+                    );
+                    true
+                }
+                Ok(_) => {
+                    let handled_by_vault = host.handle_vault_command(
+                        AppCommand::AddCustomDangerRule {
+                            pattern,
+                            severity,
+                            reason,
+                        },
+                        now_secs,
+                    );
+                    if handled_by_vault {
+                        let latest = host.plugin_settings();
+                        state.last_host_plugin_settings = Some(latest.clone());
+                        state.plugin_runtime.apply_settings(latest);
+                    } else {
+                        state.plugin_runtime.apply_settings(candidate);
+                        TerminalHost::emit_event(host, AppEvent::PluginSettingsUpdated);
+                    }
+                    state.shell_ui.plugin_settings_ui.danger_error = None;
+                    state
+                        .shell_ui
+                        .plugin_settings_ui
+                        .danger_pattern_edit
+                        .replace_text("");
+                    state
+                        .shell_ui
+                        .plugin_settings_ui
+                        .danger_reason_edit
+                        .replace_text("");
+                    true
+                }
+            }
+        }
+        AppCommand::RemoveCustomDangerRule { rule_id } => {
+            let handled_by_vault = host.handle_vault_command(
+                AppCommand::RemoveCustomDangerRule {
+                    rule_id: rule_id.clone(),
+                },
+                now_secs,
+            );
+            if handled_by_vault {
+                let latest = host.plugin_settings();
+                state.last_host_plugin_settings = Some(latest.clone());
+                state.plugin_runtime.apply_settings(latest);
+            } else {
+                let mut next = state.plugin_runtime.settings().clone();
+                if plugin_runtime::remove_custom_danger_rule(&mut next, &rule_id) {
+                    state.plugin_runtime.apply_settings(next);
+                    TerminalHost::emit_event(host, AppEvent::PluginSettingsUpdated);
+                }
+            }
+            state.shell_ui.plugin_settings_ui.danger_error = None;
+            true
+        }
+        AppCommand::AddCustomLogHighlightRule {
+            keyword,
+            color,
+            case_sensitive,
+        } => {
+            let mut candidate = state.plugin_runtime.settings().clone();
+            match plugin_runtime::add_custom_log_highlight_rule(
+                &mut candidate,
+                &keyword,
+                color,
+                case_sensitive,
+            ) {
+                Err(err) => {
+                    state.shell_ui.plugin_settings_ui.log_error = Some(err.clone());
+                    TerminalHost::emit_event(
+                        host,
+                        AppEvent::PluginValidationFailed {
+                            plugin: PluginKind::LogHighlighter,
+                            reason: err,
+                        },
+                    );
+                    true
+                }
+                Ok(_) => {
+                    let handled_by_vault = host.handle_vault_command(
+                        AppCommand::AddCustomLogHighlightRule {
+                            keyword,
+                            color,
+                            case_sensitive,
+                        },
+                        now_secs,
+                    );
+                    if handled_by_vault {
+                        let latest = host.plugin_settings();
+                        state.last_host_plugin_settings = Some(latest.clone());
+                        state.plugin_runtime.apply_settings(latest);
+                    } else {
+                        state.plugin_runtime.apply_settings(candidate);
+                        TerminalHost::emit_event(host, AppEvent::PluginSettingsUpdated);
+                    }
+                    state.shell_ui.plugin_settings_ui.log_error = None;
+                    state
+                        .shell_ui
+                        .plugin_settings_ui
+                        .log_keyword_edit
+                        .replace_text("");
+                    state.plugin_derive_dirty = true;
+                    true
+                }
+            }
+        }
+        AppCommand::RemoveCustomLogHighlightRule { rule_id } => {
+            let handled_by_vault = host.handle_vault_command(
+                AppCommand::RemoveCustomLogHighlightRule {
+                    rule_id: rule_id.clone(),
+                },
+                now_secs,
+            );
+            if handled_by_vault {
+                let latest = host.plugin_settings();
+                state.last_host_plugin_settings = Some(latest.clone());
+                state.plugin_runtime.apply_settings(latest);
+            } else {
+                let mut next = state.plugin_runtime.settings().clone();
+                if plugin_runtime::remove_custom_log_highlight_rule(&mut next, &rule_id) {
+                    state.plugin_runtime.apply_settings(next);
+                    TerminalHost::emit_event(host, AppEvent::PluginSettingsUpdated);
+                }
+            }
+            state.shell_ui.plugin_settings_ui.log_error = None;
+            state.plugin_derive_dirty = true;
+            true
+        }
+        AppCommand::TriggerPluginReload => {
+            let triggered = state.plugin_runtime.trigger_manual_reload();
+            if triggered {
+                state.shell_ui.plugin_settings_ui.reload_notice =
+                    Some("已发起后台重新加载…".to_owned());
+                TerminalHost::emit_event(host, AppEvent::PluginReloadRequested);
+            }
+            triggered
         }
     }
 }

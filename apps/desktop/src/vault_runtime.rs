@@ -14,9 +14,10 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use app_kernel::{
-    AppCommand, AppEvent, GroupId, HostAuthMode, HostDraft, HostGroupSummary, HostId, HostSummary,
-    PersistTarget, RedactedString, SnippetDraft, SnippetId, SnippetSummary, TunnelDraft, TunnelId,
-    TunnelKind, TunnelSpec, VaultLockState, VaultStatusProjection, VaultUnlockMode,
+    AppCommand, AppEvent, BackupImportMode, GroupId, HostAuthMode, HostDraft, HostGroupSummary,
+    HostId, HostSummary, PersistTarget, PluginKind, PluginSettings, RedactedString, SnippetDraft,
+    SnippetId, SnippetSummary, TunnelDraft, TunnelId, TunnelKind, TunnelSpec, VaultLockState,
+    VaultStatusProjection, VaultUnlockMode,
 };
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use parking_lot::Mutex;
@@ -131,6 +132,7 @@ enum PersistJob {
     ImportEncryptedBackup {
         path: PathBuf,
         password: RedactedString,
+        mode: BackupImportMode,
     },
     Shutdown,
 }
@@ -162,6 +164,7 @@ enum PersistOutcome {
         path: String,
     },
     BackupImported {
+        mode: BackupImportMode,
         result: Result<VaultData, String>,
     },
     BackupFailed {
@@ -295,22 +298,26 @@ impl PersistWorker {
                                         path: path.to_string_lossy().into_owned(),
                                     },
                                     Err(err) => PersistOutcome::BackupFailed {
-                                        reason: err.to_string(),
+                                        reason: format_backup_io_error(&err, false),
                                     },
                                 },
                                 Err(err) => PersistOutcome::BackupFailed {
-                                    reason: err.to_string(),
+                                    reason: format_backup_vault_error(&err),
                                 },
                             }
                         }
-                        PersistJob::ImportEncryptedBackup { path, password } => {
+                        PersistJob::ImportEncryptedBackup {
+                            path,
+                            password,
+                            mode,
+                        } => {
                             let result = std::fs::read(&path)
-                                .map_err(|err| err.to_string())
+                                .map_err(|err| format_backup_io_error(&err, true))
                                 .and_then(|bytes| {
                                     VaultSession::import_encrypted_backup(&bytes, password.expose())
-                                        .map_err(|err| err.to_string())
+                                        .map_err(|err| format_backup_vault_error(&err))
                                 });
-                            PersistOutcome::BackupImported { result }
+                            PersistOutcome::BackupImported { mode, result }
                         }
                         PersistJob::Shutdown => break,
                     };
@@ -379,6 +386,8 @@ pub struct VaultRuntime {
     vard_ssh_config_dirty: bool,
     unlock_in_flight: bool,
     envelope_switch_in_flight: bool,
+    backup_in_flight: bool,
+    last_backup_error: Option<String>,
     auto_lock_defaulted_for_switch: bool,
     jump_hop_labels: Mutex<HashMap<HostId, String>>,
     pending_events: Vec<AppEvent>,
@@ -407,6 +416,8 @@ impl VaultRuntime {
             vard_ssh_config_dirty: false,
             unlock_in_flight: false,
             envelope_switch_in_flight: false,
+            backup_in_flight: false,
+            last_backup_error: None,
             auto_lock_defaulted_for_switch: false,
             jump_hop_labels: Mutex::new(HashMap::new()),
             pending_events: Vec::new(),
@@ -509,6 +520,8 @@ impl VaultRuntime {
             vard_ssh_config_dirty: false,
             unlock_in_flight: false,
             envelope_switch_in_flight: false,
+            backup_in_flight: false,
+            last_backup_error: None,
             auto_lock_defaulted_for_switch: false,
             jump_hop_labels: Mutex::new(HashMap::new()),
             pending_events,
@@ -532,6 +545,17 @@ impl VaultRuntime {
     /// Returns `true` while an off-thread Vault unlock / Argon2id initialization is running.
     pub fn is_unlock_in_flight(&self) -> bool {
         self.unlock_in_flight
+    }
+
+    /// Returns `true` while an off-thread encrypted backup export or import is running.
+    pub fn is_backup_in_flight(&self) -> bool {
+        self.backup_in_flight
+    }
+
+    /// Returns the most recent encrypted backup export/import error (cleared on new backup start
+    /// or backup success).
+    pub fn last_backup_error(&self) -> Option<String> {
+        self.last_backup_error.clone()
     }
 
     fn current_data(&self) -> Option<&VaultData> {
@@ -594,6 +618,14 @@ impl VaultRuntime {
         }
     }
 
+    /// Returns the persisted plugin enablement flags and custom rules from the unlocked **Vault**
+    /// (falling back to defaults while locked).
+    pub fn plugin_settings(&self) -> PluginSettings {
+        self.current_data()
+            .map(|d| d.settings.plugins.clone())
+            .unwrap_or_default()
+    }
+
     fn merged_hosts(&self) -> Vec<MergedHost> {
         let vault_hosts: &[VaultHostEntry] = self
             .current_data()
@@ -631,6 +663,19 @@ impl VaultRuntime {
         if alias.is_empty() {
             return Err("主机别名不能为空".to_owned());
         }
+        let validated_totp = if draft.clear_totp_secret {
+            None
+        } else if let Some(secret) = draft.totp_secret.as_ref() {
+            let trimmed = secret.expose().trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                app_kernel::validate_totp_base32(trimmed)?;
+                Some(SecretString::new(trimmed))
+            }
+        } else {
+            None
+        };
         let data = self.current_data_mut()?;
 
         // Update by explicit Vault HostId, or by matching existing Vault alias (prevents duplicate overrides).
@@ -680,6 +725,14 @@ impl VaultRuntime {
                 }
             } else {
                 entry.passphrase = None;
+            }
+            if draft.clear_totp_secret {
+                entry.totp_secret = None;
+            } else if let Some(totp) = validated_totp {
+                entry.totp_secret = Some(totp);
+            }
+            if let Some(fa) = draft.forward_agent {
+                entry.forward_agent = Some(fa);
             }
             entry.export_to_ssh_config = draft.export_to_ssh_config;
             entry.strict_danger_guard = draft.strict_danger_guard;
@@ -732,8 +785,8 @@ impl VaultRuntime {
             } else {
                 None
             },
-            totp_secret: None,
-            forward_agent: None,
+            totp_secret: validated_totp,
+            forward_agent: draft.forward_agent,
             export_to_ssh_config: draft.export_to_ssh_config,
             strict_danger_guard: draft.strict_danger_guard,
             auto_expect: draft.auto_expect,
@@ -944,6 +997,7 @@ impl VaultRuntime {
         );
         connect.second_factor = second_factor;
         connect.known_hosts_path = known_hosts_path.clone();
+        connect.forward_agent = target.forward_agent.unwrap_or(false);
         connect.auto_tmux_session = target
             .auto_tmux_session
             .as_deref()
@@ -1086,6 +1140,12 @@ impl VaultRuntime {
     /// Generates the live RFC 6238 TOTP code for `host_id` when a valid Base32 `totp_secret` is
     /// configured on that **Host** in the unlocked **Vault**.
     pub fn current_totp_for_host(&self, host_id: HostId) -> Option<String> {
+        self.totp_preview_for_host(host_id).map(|(code, _)| code)
+    }
+
+    /// Generates `(6-digit code, remaining_secs)` (`1..=30`) for `host_id` when a valid Base32
+    /// `totp_secret` is persisted in the unlocked **Vault**, without exposing the raw secret.
+    pub fn totp_preview_for_host(&self, host_id: HostId) -> Option<(String, u64)> {
         let entry = self
             .current_data()?
             .hosts
@@ -1095,8 +1155,17 @@ impl VaultRuntime {
         if secret_str.is_empty() {
             return None;
         }
-        let secret = TotpSecret::from_base32(secret_str).ok()?;
-        TotpConfig::new_sha1_6digit(secret).generate_now().ok()
+        app_kernel::totp_preview_now(secret_str).ok()
+    }
+
+    /// Returns the effective `(auto_tmux_session, forward_agent)` settings for `host_id`.
+    pub fn host_auto_tmux_and_forward_agent(
+        &self,
+        host_id: HostId,
+    ) -> Option<(Option<String>, bool)> {
+        let merged = self.merged_hosts();
+        let host = merged.into_iter().find(|h| h.host_id == host_id)?;
+        Some((host.auto_tmux_session, host.forward_agent.unwrap_or(false)))
     }
 
     pub fn has_active_dek(&self) -> bool {
@@ -1299,36 +1368,51 @@ impl VaultRuntime {
                     out_events.push(AppEvent::SshConfigReloaded { host_count });
                 }
                 PersistOutcome::BackupExported { path } => {
+                    self.backup_in_flight = false;
+                    self.last_backup_error = None;
                     self.last_error = None;
                     out_events.push(AppEvent::VaultBackupExported { path });
                 }
-                PersistOutcome::BackupImported { result } => match result {
-                    Ok(imported_data) => {
-                        let host_count = imported_data.hosts.len();
-                        match self.current_data_mut() {
+                PersistOutcome::BackupImported { mode, result } => {
+                    self.backup_in_flight = false;
+                    match result {
+                        Ok(imported_data) => match self.current_data_mut() {
                             Ok(data) => {
+                                match mode {
+                                    BackupImportMode::Merge => {
+                                        data.merge_from(imported_data);
+                                    }
+                                    BackupImportMode::Replace => {
+                                        *data = imported_data;
+                                    }
+                                }
+                                let host_count = data.hosts.len();
                                 let export_enabled =
-                                    imported_data.settings.managed_ssh_config_export_enabled;
-                                *data = imported_data;
+                                    data.settings.managed_ssh_config_export_enabled;
                                 self.mark_vault_dirty();
                                 if export_enabled {
                                     self.mark_vard_ssh_config_dirty();
                                 }
+                                self.last_backup_error = None;
                                 self.last_error = None;
                                 out_events.push(AppEvent::VaultBackupImported { host_count });
                             }
                             Err(reason) => {
+                                self.last_backup_error = Some(reason.clone());
                                 self.last_error = Some(reason.clone());
                                 out_events.push(AppEvent::VaultBackupFailed { reason });
                             }
+                        },
+                        Err(reason) => {
+                            self.last_backup_error = Some(reason.clone());
+                            self.last_error = Some(reason.clone());
+                            out_events.push(AppEvent::VaultBackupFailed { reason });
                         }
                     }
-                    Err(reason) => {
-                        self.last_error = Some(reason.clone());
-                        out_events.push(AppEvent::VaultBackupFailed { reason });
-                    }
-                },
+                }
                 PersistOutcome::BackupFailed { reason } => {
+                    self.backup_in_flight = false;
+                    self.last_backup_error = Some(reason.clone());
                     self.last_error = Some(reason.clone());
                     out_events.push(AppEvent::VaultBackupFailed { reason });
                 }
@@ -1505,9 +1589,7 @@ impl VaultRuntime {
                         .data()
                         .ok()
                         .is_some_and(|d| d.settings.auto_lock_timeout_secs.is_none());
-                if should_default_auto_lock
-                    && let Ok(data) = session.data_mut()
-                {
+                if should_default_auto_lock && let Ok(data) = session.data_mut() {
                     data.settings.auto_lock_timeout_secs =
                         Some(DEFAULT_ARGON2_AUTO_LOCK_TIMEOUT_SECS);
                 }
@@ -1630,13 +1712,150 @@ impl VaultRuntime {
                 }
                 true
             }
+            AppCommand::SetPluginEnabled { plugin, enabled } => {
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        if data.settings.plugins.is_enabled(plugin) != enabled {
+                            data.settings.plugins.set_enabled(plugin, enabled);
+                            self.mark_vault_dirty();
+                        }
+                        self.last_error = None;
+                        out_events.push(AppEvent::PluginSettingsUpdated);
+                    }
+                    Err(reason) => {
+                        self.last_error = Some(reason);
+                    }
+                }
+                true
+            }
+            AppCommand::AddCustomDangerRule {
+                pattern,
+                severity,
+                reason,
+            } => {
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        match plugin_runtime::add_custom_danger_rule(
+                            &mut data.settings.plugins,
+                            &pattern,
+                            severity,
+                            &reason,
+                        ) {
+                            Ok(_) => {
+                                self.mark_vault_dirty();
+                                self.last_error = None;
+                                out_events.push(AppEvent::PluginSettingsUpdated);
+                            }
+                            Err(err) => {
+                                out_events.push(AppEvent::PluginValidationFailed {
+                                    plugin: PluginKind::DangerGuard,
+                                    reason: err,
+                                });
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.last_error = Some(err);
+                    }
+                }
+                true
+            }
+            AppCommand::RemoveCustomDangerRule { rule_id } => {
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        if plugin_runtime::remove_custom_danger_rule(
+                            &mut data.settings.plugins,
+                            &rule_id,
+                        ) {
+                            self.mark_vault_dirty();
+                            out_events.push(AppEvent::PluginSettingsUpdated);
+                        }
+                        self.last_error = None;
+                    }
+                    Err(err) => {
+                        self.last_error = Some(err);
+                    }
+                }
+                true
+            }
+            AppCommand::AddCustomLogHighlightRule {
+                keyword,
+                color,
+                case_sensitive,
+            } => {
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        match plugin_runtime::add_custom_log_highlight_rule(
+                            &mut data.settings.plugins,
+                            &keyword,
+                            color,
+                            case_sensitive,
+                        ) {
+                            Ok(_) => {
+                                self.mark_vault_dirty();
+                                self.last_error = None;
+                                out_events.push(AppEvent::PluginSettingsUpdated);
+                            }
+                            Err(err) => {
+                                out_events.push(AppEvent::PluginValidationFailed {
+                                    plugin: PluginKind::LogHighlighter,
+                                    reason: err,
+                                });
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.last_error = Some(err);
+                    }
+                }
+                true
+            }
+            AppCommand::RemoveCustomLogHighlightRule { rule_id } => {
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        if plugin_runtime::remove_custom_log_highlight_rule(
+                            &mut data.settings.plugins,
+                            &rule_id,
+                        ) {
+                            self.mark_vault_dirty();
+                            out_events.push(AppEvent::PluginSettingsUpdated);
+                        }
+                        self.last_error = None;
+                    }
+                    Err(err) => {
+                        self.last_error = Some(err);
+                    }
+                }
+                true
+            }
             AppCommand::ExportEncryptedBackup { path, password } => {
+                if self.backup_in_flight {
+                    return false;
+                }
+                if path.trim().is_empty() {
+                    let reason = "请先选择备份文件保存路径。".to_owned();
+                    self.last_backup_error = Some(reason.clone());
+                    self.last_error = Some(reason.clone());
+                    out_events.push(AppEvent::VaultBackupFailed { reason });
+                    return true;
+                }
+                if password.is_empty() {
+                    let reason = "备份密码不能为空。".to_owned();
+                    self.last_backup_error = Some(reason.clone());
+                    self.last_error = Some(reason.clone());
+                    out_events.push(AppEvent::VaultBackupFailed { reason });
+                    return true;
+                }
                 let Some(data) = self.current_data().cloned() else {
-                    let reason = "请先解锁凭据库再导出加密备份".to_owned();
+                    let reason = "请先解锁凭据库再导出加密备份。".to_owned();
+                    self.last_backup_error = Some(reason.clone());
                     self.last_error = Some(reason.clone());
                     out_events.push(AppEvent::VaultBackupFailed { reason });
                     return true;
                 };
+                self.backup_in_flight = true;
+                self.last_backup_error = None;
+                self.last_error = None;
                 let job = PersistJob::ExportEncryptedBackup {
                     path: PathBuf::from(path),
                     data,
@@ -1644,23 +1863,53 @@ impl VaultRuntime {
                     params: self.config.argon2_params,
                 };
                 if let Err(reason) = self.persist_worker.try_submit(job) {
+                    self.backup_in_flight = false;
+                    self.last_backup_error = Some(reason.clone());
                     self.last_error = Some(reason.clone());
                     out_events.push(AppEvent::VaultBackupFailed { reason });
                 }
                 true
             }
-            AppCommand::ImportEncryptedBackup { path, password } => {
+            AppCommand::ImportEncryptedBackup {
+                path,
+                password,
+                mode,
+            } => {
+                if self.backup_in_flight {
+                    return false;
+                }
                 if !self.lock_state.is_unlocked() {
-                    let reason = "请先解锁凭据库再导入加密备份".to_owned();
+                    let reason = "请先解锁凭据库再导入加密备份。".to_owned();
+                    self.last_backup_error = Some(reason.clone());
                     self.last_error = Some(reason.clone());
                     out_events.push(AppEvent::VaultBackupFailed { reason });
                     return true;
                 }
+                if path.trim().is_empty() {
+                    let reason = "请选择要恢复的备份文件。".to_owned();
+                    self.last_backup_error = Some(reason.clone());
+                    self.last_error = Some(reason.clone());
+                    out_events.push(AppEvent::VaultBackupFailed { reason });
+                    return true;
+                }
+                if password.is_empty() {
+                    let reason = "请输入备份密码。".to_owned();
+                    self.last_backup_error = Some(reason.clone());
+                    self.last_error = Some(reason.clone());
+                    out_events.push(AppEvent::VaultBackupFailed { reason });
+                    return true;
+                }
+                self.backup_in_flight = true;
+                self.last_backup_error = None;
+                self.last_error = None;
                 let job = PersistJob::ImportEncryptedBackup {
                     path: PathBuf::from(path),
                     password,
+                    mode,
                 };
                 if let Err(reason) = self.persist_worker.try_submit(job) {
+                    self.backup_in_flight = false;
+                    self.last_backup_error = Some(reason.clone());
                     self.last_error = Some(reason.clone());
                     out_events.push(AppEvent::VaultBackupFailed { reason });
                 }
@@ -1761,6 +2010,32 @@ fn map_unlock_mode(mode: UnlockMode) -> VaultUnlockMode {
     match mode {
         UnlockMode::Keyring => VaultUnlockMode::Keyring,
         UnlockMode::Argon2id => VaultUnlockMode::Argon2id,
+    }
+}
+
+fn format_backup_vault_error(err: &VaultError) -> String {
+    match err {
+        VaultError::Locked => "凭据库当前已锁定，请先解锁后再操作。".to_owned(),
+        VaultError::InvalidPassword => "备份密码错误或备份文件已损坏。".to_owned(),
+        VaultError::EmptyPassword => "备份密码不能为空。".to_owned(),
+        VaultError::UnsupportedVersion(ver) => format!("不支持的备份文件版本（v{ver}）。"),
+        VaultError::Serialization(_) => "备份文件格式无效或已损坏。".to_owned(),
+        VaultError::Crypto(_) => "备份文件解密失败或格式不受支持。".to_owned(),
+        VaultError::Io(io_err) => format_backup_io_error(io_err, false),
+        VaultError::KeyringUnavailable(_) | VaultError::SecretStore(_) => {
+            "处理备份文件时发生安全存储异常。".to_owned()
+        }
+    }
+}
+
+fn format_backup_io_error(err: &std::io::Error, is_read: bool) -> String {
+    use std::io::ErrorKind;
+    match (is_read, err.kind()) {
+        (true, ErrorKind::NotFound) => "找不到指定的备份文件。".to_owned(),
+        (true, ErrorKind::PermissionDenied) => "没有权限读取该备份文件。".to_owned(),
+        (false, ErrorKind::PermissionDenied) => "没有权限写入目标备份路径。".to_owned(),
+        (true, _) => format!("读取备份文件失败：{err}"),
+        (false, _) => format!("写入备份文件失败：{err}"),
     }
 }
 
@@ -1912,19 +2187,11 @@ fn resolve_auth_for_host(
                     },
                     totp_mode,
                 )
-            } else if let Some(totp) = totp_mode {
-                (SshAuthMethod::Totp(totp), None)
             } else {
-                (SshAuthMethod::Agent(AgentConnector::System), None)
+                (SshAuthMethod::Agent(AgentConnector::System), totp_mode)
             }
         }
-        HostAuthMode::Agent => {
-            if let Some(totp) = totp_mode {
-                (SshAuthMethod::Totp(totp), None)
-            } else {
-                (SshAuthMethod::Agent(AgentConnector::System), None)
-            }
-        }
+        HostAuthMode::Agent => (SshAuthMethod::Agent(AgentConnector::System), totp_mode),
     }
 }
 

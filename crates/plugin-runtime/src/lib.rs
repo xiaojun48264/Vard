@@ -19,51 +19,39 @@ pub mod hot_reload;
 mod log_highlighter;
 pub mod vm;
 
+pub use app_kernel::{DangerSeverity, PluginKind};
 pub use auto_expect::{
     AutoExpectContext, AutoExpectDecision, AutoExpectRateLimitConfig, AutoExpectStage,
-    DEFAULT_AUTO_EXPECT_JS,
+    DEFAULT_AUTO_EXPECT_JS, built_in_auto_expect_rules,
 };
 pub use danger_guard::{
-    DEFAULT_DANGER_GUARD_JS, DangerCheckContext, DangerGuardVerdict, DangerSeverity,
+    DEFAULT_DANGER_GUARD_JS, DangerCheckContext, DangerGuardVerdict, built_in_danger_guard_rules,
+    validate_custom_danger_pattern,
 };
 pub use hot_reload::{PluginHotReloader, ReloadedPluginSource};
-pub use log_highlighter::{DEFAULT_LOG_HIGHLIGHTER_JS, HighlightCacheStats, PaneHighlightCache};
+pub use log_highlighter::{
+    DEFAULT_LOG_HIGHLIGHTER_JS, HighlightCacheStats, PaneHighlightCache,
+    built_in_log_highlighter_rules, validate_custom_log_keyword,
+};
 pub use vm::{SyncPluginVm, VmLimits};
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use app_kernel::{PaneId, RowHighlightSpan};
+use app_kernel::{PaneId, PluginRuntimeStatusProjection, PluginSettings, RowHighlightSpan};
 use thiserror::Error;
 use vt_core::ViewportRow;
 
 use crate::auto_expect::{AutoExpectPlugin, AutoExpectRateLimiter, RawAutoExpectMatch};
-use crate::danger_guard::DangerGuardPlugin;
-use crate::log_highlighter::LogHighlighterPlugin;
-
-/// Supported Tier-1 Psychoscript plugin slots hosted by [`PluginRuntime`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum PluginKind {
-    DangerGuard,
-    LogHighlighter,
-    AutoExpect,
-}
-
-impl PluginKind {
-    /// Relative plugin directory name under `plugins/`.
-    pub const fn dir_name(self) -> &'static str {
-        match self {
-            Self::DangerGuard => "danger-guard",
-            Self::LogHighlighter => "log-highlighter",
-            Self::AutoExpect => "auto-expect",
-        }
-    }
-
-    /// All built-in Tier-1 plugin kinds watched by `--plugin-hot`.
-    pub const ALL: [Self; 3] = [Self::DangerGuard, Self::LogHighlighter, Self::AutoExpect];
-}
+use crate::danger_guard::{
+    CompiledDangerRule, DangerGuardPlugin, check_custom_danger_rules, compile_custom_danger_rules,
+};
+use crate::log_highlighter::{
+    CompiledLogHighlightRule, LogHighlighterPlugin, compile_custom_log_rules,
+    extract_row_text_and_col_map, merge_custom_log_spans,
+};
 
 /// Errors produced when compiling, loading, or invoking a Psychoscript plugin.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -131,10 +119,16 @@ pub struct PluginRuntime {
     log_highlighter: LogHighlighterPlugin,
     auto_expect: AutoExpectPlugin,
     auto_expect_limiter: AutoExpectRateLimiter,
+    settings: PluginSettings,
+    compiled_custom_danger_rules: Vec<CompiledDangerRule>,
+    compiled_custom_log_rules: Vec<CompiledLogHighlightRule>,
+    plugins_dir: Option<PathBuf>,
+    hot_reload_active: bool,
     hot_reloader: Option<PluginHotReloader>,
     reload_generation: u64,
     log_highlighter_generation: u64,
     auto_expect_generation: u64,
+    last_reload_epoch_secs: Option<u64>,
     last_reload_error: Option<String>,
 }
 
@@ -203,19 +197,18 @@ impl PluginRuntime {
             initial_map.insert(PluginKind::AutoExpect, src);
         }
 
-        let hot_reloader = if config.hot_reload
-            && let Some(dir) = config.plugins_dir
-        {
-            Some(PluginHotReloader::spawn(
+        let plugins_dir = config.plugins_dir.clone();
+        let hot_reload_active = config.hot_reload && plugins_dir.is_some();
+        let hot_reloader = plugins_dir.clone().map(|dir| {
+            PluginHotReloader::spawn_with_mode(
                 dir,
                 PluginKind::ALL.to_vec(),
                 config.hot_reload_poll_interval,
                 initial_map,
                 wake,
-            ))
-        } else {
-            None
-        };
+                config.hot_reload,
+            )
+        });
 
         Ok(Self {
             limits,
@@ -223,10 +216,16 @@ impl PluginRuntime {
             log_highlighter,
             auto_expect,
             auto_expect_limiter: AutoExpectRateLimiter::new(config.auto_expect_rate_limit),
+            settings: PluginSettings::default(),
+            compiled_custom_danger_rules: Vec::new(),
+            compiled_custom_log_rules: Vec::new(),
+            plugins_dir,
+            hot_reload_active,
             hot_reloader,
             reload_generation: 0,
             log_highlighter_generation: 0,
             auto_expect_generation: 0,
+            last_reload_epoch_secs: None,
             last_reload_error,
         })
     }
@@ -241,9 +240,33 @@ impl PluginRuntime {
         }
     }
 
-    /// Whether `--plugin-hot` background watching is currently active.
+    /// Whether `--plugin-hot` background polling is currently active.
     pub fn is_hot_reload_enabled(&self) -> bool {
-        self.hot_reloader.is_some()
+        self.hot_reload_active
+    }
+
+    /// Configured local plugin directory, if any (`--plugins-dir` / `--plugin-hot`).
+    pub fn plugins_dir(&self) -> Option<&Path> {
+        self.plugins_dir.as_deref()
+    }
+
+    /// Triggers a non-blocking background reload from `plugins_dir` over a bounded channel.
+    /// Returns `false` when using bundled defaults (no local plugin directory configured).
+    pub fn trigger_manual_reload(&self) -> bool {
+        self.hot_reloader
+            .as_ref()
+            .is_some_and(PluginHotReloader::trigger_manual_reload)
+    }
+
+    /// Read-only status projection for Settings → 插件与安全 UI.
+    pub fn status_projection(&self) -> PluginRuntimeStatusProjection {
+        PluginRuntimeStatusProjection {
+            plugins_dir: self.plugins_dir.clone(),
+            hot_reload_active: self.hot_reload_active,
+            reload_generation: self.reload_generation,
+            last_reload_epoch_secs: self.last_reload_epoch_secs,
+            last_reload_error: self.last_reload_error.clone(),
+        }
     }
 
     /// Phase 1 (`Ingest`): non-blockingly drains reloaded JS sources produced by the background
@@ -255,24 +278,71 @@ impl PluginRuntime {
         let Some(reloader) = &self.hot_reloader else {
             return false;
         };
-        let pending = reloader.drain_nonblocking();
-        if pending.is_empty() {
+        let batches = reloader.drain_batches_nonblocking();
+        if batches.is_empty() {
             return false;
         }
-        for ev in pending {
-            match ev.kind {
-                PluginKind::DangerGuard => {
-                    let _ = self.reload_danger_guard_source(&ev.source);
-                }
-                PluginKind::LogHighlighter => {
-                    let _ = self.reload_log_highlighter_source(&ev.source);
-                }
-                PluginKind::AutoExpect => {
-                    let _ = self.reload_auto_expect_source(&ev.source);
+        for batch in batches {
+            let mut any_succeeded = false;
+            let mut batch_error = batch.error;
+            for ev in batch.sources {
+                let res = match ev.kind {
+                    PluginKind::DangerGuard => DangerGuardPlugin::load(&ev.source, self.limits)
+                        .map(|next| {
+                            self.danger_guard = next;
+                        }),
+                    PluginKind::LogHighlighter => {
+                        LogHighlighterPlugin::load(&ev.source, self.limits).map(|next| {
+                            self.log_highlighter = next;
+                            self.log_highlighter_generation =
+                                self.log_highlighter_generation.saturating_add(1);
+                        })
+                    }
+                    PluginKind::AutoExpect => {
+                        AutoExpectPlugin::load(&ev.source, self.limits).map(|next| {
+                            self.auto_expect = next;
+                            self.auto_expect_generation =
+                                self.auto_expect_generation.saturating_add(1);
+                        })
+                    }
+                };
+                match res {
+                    Ok(()) => any_succeeded = true,
+                    Err(err) => batch_error = Some(err.to_string()),
                 }
             }
+            if any_succeeded {
+                self.reload_generation = self.reload_generation.saturating_add(1);
+                self.last_reload_epoch_secs = Some(current_unix_epoch_secs());
+            }
+            self.last_reload_error = batch_error;
         }
         true
+    }
+
+    /// Applies persisted [`PluginSettings`] (enablement flags and custom rules), recompiling
+    /// custom rules and bumping `log_highlighter_generation` when highlighter config changes.
+    pub fn apply_settings(&mut self, settings: PluginSettings) {
+        let log_changed = self.settings.log_highlighter_enabled != settings.log_highlighter_enabled
+            || self.settings.custom_log_highlight_rules != settings.custom_log_highlight_rules;
+        self.compiled_custom_danger_rules =
+            compile_custom_danger_rules(&settings.custom_danger_rules);
+        self.compiled_custom_log_rules =
+            compile_custom_log_rules(&settings.custom_log_highlight_rules);
+        self.settings = settings;
+        if log_changed {
+            self.log_highlighter_generation = self.log_highlighter_generation.saturating_add(1);
+        }
+    }
+
+    /// Returns the active [`PluginSettings`].
+    pub fn settings(&self) -> &PluginSettings {
+        &self.settings
+    }
+
+    /// Returns whether `kind` is currently enabled in [`PluginSettings`].
+    pub fn is_plugin_enabled(&self, kind: PluginKind) -> bool {
+        self.settings.is_enabled(kind)
     }
 
     /// Synchronously evaluates **Danger Guard** for one outgoing command context.
@@ -280,7 +350,17 @@ impl PluginRuntime {
         &mut self,
         ctx: &DangerCheckContext,
     ) -> Result<DangerGuardVerdict, PluginError> {
-        self.danger_guard.check(ctx)
+        if !self.settings.danger_guard_enabled {
+            return Ok(DangerGuardVerdict::Allow);
+        }
+        let built_in = self.danger_guard.check(ctx)?;
+        if matches!(built_in, DangerGuardVerdict::Block { .. }) {
+            return Ok(built_in);
+        }
+        Ok(check_custom_danger_rules(
+            &self.compiled_custom_danger_rules,
+            ctx,
+        ))
     }
 
     /// Synchronously highlights one dirty visible terminal [`ViewportRow`] with column-bounded
@@ -289,7 +369,24 @@ impl PluginRuntime {
         &mut self,
         vrow: &ViewportRow,
     ) -> Result<Vec<RowHighlightSpan>, PluginError> {
-        self.log_highlighter.highlight_viewport_row(vrow)
+        if !self.settings.log_highlighter_enabled {
+            return Ok(Vec::new());
+        }
+        let (text, utf16_to_col) = extract_row_text_and_col_map(vrow);
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        let max_col = vrow.cells.len().min(usize::from(u16::MAX)) as u16;
+        let built_in = self
+            .log_highlighter
+            .highlight_extracted(&text, &utf16_to_col, max_col)?;
+        Ok(merge_custom_log_spans(
+            &text,
+            &utf16_to_col,
+            max_col,
+            built_in,
+            &self.compiled_custom_log_rules,
+        ))
     }
 
     /// Synchronously evaluates controlled `auto-expect` against one gated output line, enforcing
@@ -299,7 +396,10 @@ impl PluginRuntime {
         ctx: &AutoExpectContext,
         now_secs: f64,
     ) -> Result<AutoExpectDecision, PluginError> {
-        if ctx.stage == AutoExpectStage::Inactive || ctx.line.trim().is_empty() {
+        if !self.settings.auto_expect_enabled
+            || ctx.stage == AutoExpectStage::Inactive
+            || ctx.line.trim().is_empty()
+        {
             return Ok(AutoExpectDecision::NoMatch);
         }
         match self.auto_expect.match_line(ctx)? {
@@ -337,6 +437,7 @@ impl PluginRuntime {
             Ok(next) => {
                 self.danger_guard = next;
                 self.reload_generation = self.reload_generation.saturating_add(1);
+                self.last_reload_epoch_secs = Some(current_unix_epoch_secs());
                 self.last_reload_error = None;
                 Ok(())
             }
@@ -355,6 +456,7 @@ impl PluginRuntime {
                 self.log_highlighter = next;
                 self.reload_generation = self.reload_generation.saturating_add(1);
                 self.log_highlighter_generation = self.log_highlighter_generation.saturating_add(1);
+                self.last_reload_epoch_secs = Some(current_unix_epoch_secs());
                 self.last_reload_error = None;
                 Ok(())
             }
@@ -372,6 +474,7 @@ impl PluginRuntime {
                 self.auto_expect = next;
                 self.reload_generation = self.reload_generation.saturating_add(1);
                 self.auto_expect_generation = self.auto_expect_generation.saturating_add(1);
+                self.last_reload_epoch_secs = Some(current_unix_epoch_secs());
                 self.last_reload_error = None;
                 Ok(())
             }
@@ -397,10 +500,113 @@ impl PluginRuntime {
         self.auto_expect_generation
     }
 
+    /// Unix timestamp (seconds) of the latest successful plugin reload, if any.
+    pub fn last_reload_epoch_secs(&self) -> Option<u64> {
+        self.last_reload_epoch_secs
+    }
+
     /// Most recent plugin reload error, if the latest hot-reload failed and retained the prior VM.
     pub fn last_reload_error(&self) -> Option<&str> {
         self.last_reload_error.as_deref()
     }
+}
+
+fn current_unix_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Validates and appends a custom **Danger Guard** regex rule into `settings`, returning its
+/// generated unique rule ID or a localized Simplified Chinese validation error.
+pub fn add_custom_danger_rule(
+    settings: &mut PluginSettings,
+    pattern: &str,
+    severity: DangerSeverity,
+    reason: &str,
+) -> Result<String, String> {
+    let _ = validate_custom_danger_pattern(pattern)?;
+    let trimmed_pattern = pattern.trim().to_owned();
+    if settings
+        .custom_danger_rules
+        .iter()
+        .any(|r| r.pattern == trimmed_pattern)
+    {
+        return Err("已存在相同的正则表达式规则。".to_owned());
+    }
+    let next_num = settings
+        .custom_danger_rules
+        .iter()
+        .filter_map(|r| r.id.strip_prefix("custom-danger-")?.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    let id = format!("custom-danger-{next_num}");
+    settings
+        .custom_danger_rules
+        .push(app_kernel::CustomDangerRule {
+            id: id.clone(),
+            pattern: trimmed_pattern,
+            severity,
+            reason: reason.trim().to_owned(),
+        });
+    Ok(id)
+}
+
+/// Removes a custom **Danger Guard** rule by ID, returning `true` if a rule was removed.
+pub fn remove_custom_danger_rule(settings: &mut PluginSettings, rule_id: &str) -> bool {
+    let before = settings.custom_danger_rules.len();
+    settings.custom_danger_rules.retain(|r| r.id != rule_id);
+    settings.custom_danger_rules.len() != before
+}
+
+/// Validates and appends a custom `log-highlighter` keyword rule into `settings`, returning its
+/// generated unique rule ID or a localized Simplified Chinese validation error.
+pub fn add_custom_log_highlight_rule(
+    settings: &mut PluginSettings,
+    keyword: &str,
+    color: app_kernel::HighlightColorPreset,
+    case_sensitive: bool,
+) -> Result<String, String> {
+    let trimmed_keyword = validate_custom_log_keyword(keyword)?;
+    if settings.custom_log_highlight_rules.iter().any(|r| {
+        r.case_sensitive == case_sensitive
+            && if case_sensitive {
+                r.keyword == trimmed_keyword
+            } else {
+                r.keyword.eq_ignore_ascii_case(&trimmed_keyword)
+            }
+    }) {
+        return Err("已存在相同的高亮关键字规则。".to_owned());
+    }
+    let next_num = settings
+        .custom_log_highlight_rules
+        .iter()
+        .filter_map(|r| r.id.strip_prefix("custom-highlight-")?.parse::<u64>().ok())
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    let id = format!("custom-highlight-{next_num}");
+    settings
+        .custom_log_highlight_rules
+        .push(app_kernel::CustomLogHighlightRule {
+            id: id.clone(),
+            keyword: trimmed_keyword,
+            color,
+            case_sensitive,
+            bold: true,
+        });
+    Ok(id)
+}
+
+/// Removes a custom `log-highlighter` rule by ID, returning `true` if a rule was removed.
+pub fn remove_custom_log_highlight_rule(settings: &mut PluginSettings, rule_id: &str) -> bool {
+    let before = settings.custom_log_highlight_rules.len();
+    settings
+        .custom_log_highlight_rules
+        .retain(|r| r.id != rule_id);
+    settings.custom_log_highlight_rules.len() != before
 }
 
 fn load_with_fallback<T>(

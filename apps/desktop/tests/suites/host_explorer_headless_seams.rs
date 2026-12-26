@@ -8,11 +8,15 @@ use app_kernel::{
     ChallengeId, Environment, GroupId, HostAuthMode, HostId, OpenHostTarget, VaultHost,
 };
 use feature_host_explorer::{
-    HOST_EDITOR_AUTH_AGENT_BTN_KEY, HOST_EDITOR_AUTH_PASSWORD_BTN_KEY,
-    HOST_EDITOR_AUTH_PRIVATE_KEY_BTN_KEY, HOST_EDITOR_AUTH_PROMPT_BTN_KEY,
-    HOST_EDITOR_AUTH_ROW_KEY, HOST_EDITOR_EXPORT_TOGGLE_KEY, HOST_EDITOR_GROUP_ROW_KEY,
+    HOST_EDITOR_ADVANCED_BODY_KEY, HOST_EDITOR_ADVANCED_TOGGLE_KEY, HOST_EDITOR_AUTH_AGENT_BTN_KEY,
+    HOST_EDITOR_AUTH_PASSWORD_BTN_KEY, HOST_EDITOR_AUTH_PRIVATE_KEY_BTN_KEY,
+    HOST_EDITOR_AUTH_PROMPT_BTN_KEY, HOST_EDITOR_AUTH_ROW_KEY, HOST_EDITOR_AUTO_EXPECT_TOGGLE_KEY,
+    HOST_EDITOR_AUTO_TMUX_FIELD_KEY, HOST_EDITOR_EXPORT_TOGGLE_KEY,
+    HOST_EDITOR_FORWARD_AGENT_TOGGLE_KEY, HOST_EDITOR_GROUP_ROW_KEY,
     HOST_EDITOR_IDENTITY_FIELD_KEY, HOST_EDITOR_KEY_CLEAR_BTN_KEY,
     HOST_EDITOR_KEY_PATH_DISPLAY_KEY, HOST_EDITOR_KEY_PICKER_BTN_KEY, HOST_EDITOR_PANEL_KEY,
+    HOST_EDITOR_STRICT_DANGER_TOGGLE_KEY, HOST_EDITOR_TOTP_CLEAR_BTN_KEY,
+    HOST_EDITOR_TOTP_ERROR_KEY, HOST_EDITOR_TOTP_FIELD_KEY, HOST_EDITOR_TOTP_PREVIEW_KEY,
     HOST_GROUP_EDITOR_PANEL_KEY, HOST_SIDEBAR_NEW_GROUP_BTN_KEY, HOST_SIDEBAR_NEW_HOST_BTN_KEY,
     HOST_SIDEBAR_ROOT_KEY, HostExplorerAction, QUICK_CONNECT_LIST_KEY, QUICK_CONNECT_PANEL_KEY,
     QUICK_CONNECT_PILL_JUMP_KEY, QUICK_CONNECT_PILL_PROD_KEY, QUICK_CONNECT_QUERY_KEY,
@@ -735,12 +739,13 @@ fn headless_sidebar_single_click_selects_or_cycles_open_tabs_and_double_click_op
     // Also add a split Pane for Alpha Prod inside Tab 3 so Alpha Prod has 3 open Panes across 2 Tabs:
     // DFS order across workspace: [pane_alpha_1 (Tab 1), pane_alpha_2 (Tab 3 left), pane_alpha_3 (Tab 3 right)].
     rt.update(|app, _tx| {
-        app.app_state.push_input(vard_desktop::tick::TickInput::Command(
-            app_kernel::AppCommand::OpenHostPane {
-                host_id: HostId(1),
-                target: OpenHostTarget::CurrentTabSplit,
-            },
-        ));
+        app.app_state
+            .push_input(vard_desktop::tick::TickInput::Command(
+                app_kernel::AppCommand::OpenHostPane {
+                    host_id: HostId(1),
+                    target: OpenHostTarget::CurrentTabSplit,
+                },
+            ));
     });
     wait_for_pty_channels(&mut rt, &server.metrics, 4, &mut t);
     assert_eq!(rt.state.app_state.workspace_layout.tabs.len(), 3);
@@ -865,7 +870,10 @@ fn headless_quick_connect_defaults_to_new_tab_shift_enter_splits_and_footer_hint
     wait_for_pty_channels(&mut rt, &server.metrics, 2, &mut t);
     assert!(!rt.state.app_state.host_explorer.is_quick_connect_open());
     assert_eq!(rt.state.app_state.workspace_layout.tabs.len(), 2);
-    assert_eq!(rt.state.app_state.workspace_layout.tabs[0].pane_ids().len(), 1);
+    assert_eq!(
+        rt.state.app_state.workspace_layout.tabs[0].pane_ids().len(),
+        1
+    );
     let tab_2 = rt.state.app_state.active_tab_id();
     assert_ne!(tab_2, tab_1);
 
@@ -892,7 +900,10 @@ fn headless_quick_connect_defaults_to_new_tab_shift_enter_splits_and_footer_hint
     assert!(!rt.state.app_state.host_explorer.is_quick_connect_open());
     assert_eq!(rt.state.app_state.workspace_layout.tabs.len(), 2);
     assert_eq!(rt.state.app_state.active_tab_id(), tab_2);
-    assert_eq!(rt.state.app_state.workspace_layout.tabs[1].pane_ids().len(), 2);
+    assert_eq!(
+        rt.state.app_state.workspace_layout.tabs[1].pane_ids().len(),
+        2
+    );
 
     // 5. Right-clicking a sidebar Host still offers both "在新标签页连接" and "在分屏窗格打开".
     let (hx, hy) = rt
@@ -1210,4 +1221,231 @@ fn headless_host_editor_key_picker_falls_back_to_home_dir_when_dot_ssh_missing()
         "when ~/.ssh is absent, file dialog must fall back to user's home directory"
     );
     assert!(opts.filters.is_empty());
+}
+
+#[test]
+fn headless_host_editor_advanced_options_totp_preview_clear_toggles_and_short_viewport_scroll() {
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    fs::create_dir_all(home_dir.join(".ssh")).expect("create .ssh");
+    let vault_path = tmp.path().join("vault.vard");
+    let secret_store = Arc::new(InMemorySecretStore::new());
+    let cfg = VaultBootstrapConfig {
+        vault_path,
+        home_dir,
+        secret_store,
+        argon2_params: Argon2Params::fast_for_tests(),
+    };
+
+    let win_w = 1140.0;
+    let win_h = 740.0;
+    let mut rt = Runtime::new(
+        DesktopApp::new_with_vault(cfg),
+        view,
+        (win_w, win_h),
+        Env::new(true, 1.0),
+    );
+    rt.on_key = Some(on_key);
+
+    let mut t = 0.0;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+
+    // 1. Open new Host Editor: "高级选项" header is visible and body starts collapsed.
+    click_key(&mut rt, HOST_SIDEBAR_NEW_HOST_BTN_KEY, &mut t);
+    assert!(rt.state.app_state.host_explorer.is_editor_open());
+    assert_within_window(&rt, HOST_EDITOR_ADVANCED_TOGGLE_KEY, win_w, win_h);
+    assert!(
+        rt.presented(HOST_EDITOR_ADVANCED_BODY_KEY).is_none(),
+        "advanced options body should start collapsed"
+    );
+
+    // Verify click_outside = false: clicking top-left scrim does NOT dismiss the Host Editor.
+    rt.pointer_move(6.0, 6.0);
+    rt.pointer_down(6.0, 6.0);
+    rt.pointer_up(6.0, 6.0);
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    assert!(
+        rt.state.app_state.host_explorer.is_editor_open(),
+        "Host Editor must enforce click_outside = false"
+    );
+
+    // 2. Expand "高级选项" and verify all controls render cleanly.
+    click_key(&mut rt, HOST_EDITOR_ADVANCED_TOGGLE_KEY, &mut t);
+    assert!(rt.state.app_state.host_explorer.editor().advanced_expanded);
+    assert!(rt.presented(HOST_EDITOR_ADVANCED_BODY_KEY).is_some());
+    assert!(rt.presented(HOST_EDITOR_TOTP_FIELD_KEY).is_some());
+    assert!(rt.presented(HOST_EDITOR_AUTO_TMUX_FIELD_KEY).is_some());
+    assert!(rt.presented(HOST_EDITOR_FORWARD_AGENT_TOGGLE_KEY).is_some());
+    assert!(rt.presented(HOST_EDITOR_STRICT_DANGER_TOGGLE_KEY).is_some());
+    assert!(rt.presented(HOST_EDITOR_AUTO_EXPECT_TOGGLE_KEY).is_some());
+
+    // 3. Invalid Base32 shows inline error; valid Base32 shows live 6-digit preview + countdown.
+    rt.update(|app, _tx| {
+        let ed = app.app_state.host_explorer.editor_mut();
+        ed.totp_secret_edit.replace_text("!!!bad!!!");
+        ed.sync_strings_from_edits();
+    });
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    assert!(
+        rt.presented(HOST_EDITOR_TOTP_ERROR_KEY).is_some(),
+        "invalid Base32 TOTP input must display inline validation error"
+    );
+    assert!(rt.presented(HOST_EDITOR_TOTP_PREVIEW_KEY).is_none());
+
+    // Fill Agent auth + valid Base32 + auto_tmux_session, and toggle all 3 switches.
+    click_key(&mut rt, HOST_EDITOR_AUTH_AGENT_BTN_KEY, &mut t);
+    rt.update(|app, _tx| {
+        let ed = app.app_state.host_explorer.editor_mut();
+        ed.alias_edit.replace_text("adv-ui-host");
+        ed.hostname_edit.replace_text("10.77.88.1");
+        ed.totp_secret_edit.replace_text("JBSWY3DPEHPK3PXP");
+        ed.auto_tmux_session_edit.replace_text("ui-tmux");
+        ed.sync_strings_from_edits();
+    });
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    rt.settle_all();
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    assert!(
+        rt.presented(HOST_EDITOR_TOTP_PREVIEW_KEY).is_some(),
+        "valid Base32 TOTP secret must render live 6-digit preview strip"
+    );
+    assert!(rt.presented(HOST_EDITOR_TOTP_ERROR_KEY).is_none());
+    assert!(rt.presented(HOST_EDITOR_TOTP_CLEAR_BTN_KEY).is_some());
+
+    // Toggle switches via action (works reliably even when scrolled inside form_body).
+    rt.update(|app, _tx| {
+        app.app_state
+            .push_input(vard_desktop::tick::TickInput::HostExplorer(
+                HostExplorerAction::ToggleEditorForwardAgent,
+            ));
+        app.app_state
+            .push_input(vard_desktop::tick::TickInput::HostExplorer(
+                HostExplorerAction::ToggleEditorStrictDangerGuard,
+            ));
+        app.app_state
+            .push_input(vard_desktop::tick::TickInput::HostExplorer(
+                HostExplorerAction::ToggleEditorAutoExpect,
+            ));
+        app.step_tick_for_test(t);
+    });
+    t += 1.0 / 60.0;
+    rt.frame(t);
+
+    // 4. Short viewport (1140x420) with expanded "高级选项": modal + footer buttons stay within bounds.
+    {
+        let short_tmp = TempDir::new().expect("short tempdir");
+        let short_home = short_tmp.path().join("home");
+        fs::create_dir_all(short_home.join(".ssh")).expect("create .ssh");
+        let short_cfg = VaultBootstrapConfig {
+            vault_path: short_tmp.path().join("vault.vard"),
+            home_dir: short_home,
+            secret_store: Arc::new(InMemorySecretStore::new()),
+            argon2_params: Argon2Params::fast_for_tests(),
+        };
+        let mut short_rt = Runtime::new(
+            DesktopApp::new_with_vault(short_cfg),
+            view,
+            (1140.0, 420.0),
+            Env::new(true, 1.0),
+        );
+        short_rt.on_key = Some(on_key);
+        let mut st = 0.0;
+        short_rt.state.step_tick_for_test(st);
+        short_rt.frame(st);
+        short_rt.update(|app, _tx| {
+            app.app_state
+                .push_input(vard_desktop::tick::TickInput::HostExplorer(
+                    HostExplorerAction::OpenNewHostEditor { group_id: None },
+                ));
+            app.app_state
+                .push_input(vard_desktop::tick::TickInput::HostExplorer(
+                    HostExplorerAction::ToggleEditorAdvanced,
+                ));
+            app.step_tick_for_test(st);
+        });
+        st += 1.0 / 60.0;
+        short_rt.frame(st);
+        short_rt.settle_all();
+        st += 1.0 / 60.0;
+        short_rt.frame(st);
+        assert_within_window(&short_rt, HOST_EDITOR_PANEL_KEY, 1140.0, 420.0);
+        assert_within_window(&short_rt, "host-editor-save-btn", 1140.0, 420.0);
+        assert_within_window(&short_rt, "host-editor-cancel-btn", 1140.0, 420.0);
+    }
+
+    // Save on standard viewport.
+    click_key(&mut rt, "host-editor-save-btn", &mut t);
+    assert!(!rt.state.app_state.host_explorer.is_editor_open());
+
+    let saved = rt
+        .state
+        .host
+        .host_summaries()
+        .into_iter()
+        .find(|h| h.alias == "adv-ui-host")
+        .expect("saved host must exist in Vault");
+    assert!(saved.has_saved_totp);
+    assert!(saved.forward_agent);
+    assert!(saved.strict_danger_guard);
+    assert!(saved.auto_expect);
+    assert_eq!(saved.auto_tmux_session.as_deref(), Some("ui-tmux"));
+
+    // 5. Reopen saved host, expand advanced options: TOTP input is blank, live preview renders from Vault,
+    //    and clicking explicit Clear + Save removes the saved TOTP secret.
+    let saved_id = saved.host_id;
+    t += 1.0 / 60.0;
+    rt.update(|app, _tx| {
+        app.app_state
+            .push_input(vard_desktop::tick::TickInput::HostExplorer(
+                HostExplorerAction::OpenEditHostEditor(saved_id),
+            ));
+        app.app_state
+            .push_input(vard_desktop::tick::TickInput::HostExplorer(
+                HostExplorerAction::ToggleEditorAdvanced,
+            ));
+        app.step_tick_for_test(t);
+    });
+    rt.frame(t);
+    assert!(
+        rt.state
+            .app_state
+            .host_explorer
+            .editor()
+            .totp_secret
+            .is_empty()
+    );
+    assert!(
+        rt.presented(HOST_EDITOR_TOTP_PREVIEW_KEY).is_some(),
+        "saved TOTP host must display live preview strip without exposing secret text"
+    );
+    assert!(rt.presented(HOST_EDITOR_TOTP_CLEAR_BTN_KEY).is_some());
+
+    rt.update(|app, _tx| {
+        app.app_state
+            .push_input(vard_desktop::tick::TickInput::HostExplorer(
+                HostExplorerAction::ClearEditorTotpSecret,
+            ));
+        app.step_tick_for_test(t);
+    });
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    rt.settle_all();
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    assert!(rt.presented(HOST_EDITOR_TOTP_PREVIEW_KEY).is_none());
+
+    click_key(&mut rt, "host-editor-save-btn", &mut t);
+    let updated = rt
+        .state
+        .host
+        .host_summaries()
+        .into_iter()
+        .find(|h| h.host_id == saved_id)
+        .expect("updated host");
+    assert!(!updated.has_saved_totp);
 }
