@@ -581,6 +581,20 @@ pub enum AppCommand {
     },
     /// Resets all customized shortcuts back to `DEFAULT_BINDS`.
     ResetAllKeybindOverrides,
+    /// Initiates a non-blocking release check against the configured update manifest off the UI
+    /// thread.
+    CheckForUpdates,
+    /// Downloads, verifies (SHA-256 + archive safety), and atomically stages the currently
+    /// available update off the UI thread.
+    DownloadAvailableUpdate,
+    /// Marks `version` as skipped in persisted [`UpdateSettings`] and dismisses the prompt.
+    SkipUpdateVersion {
+        version: String,
+    },
+    /// Requests applying a verified staged runtime update and restarting the application.
+    ApplyStagedUpdateAndRestart,
+    /// Persists updated [`UpdateSettings`] in the **Vault** and synchronizes the updater runtime.
+    UpdateSettingsChanged(UpdateSettings),
 }
 
 /// Observable events produced during a tick cycle for telemetry, UI feedback, and deterministic tests.
@@ -884,6 +898,11 @@ pub enum AppEvent {
     KeybindValidationFailed {
         action: BindAction,
         reason: String,
+    },
+    UpdateEvent(UpdateEvent),
+    UpdateSettingsUpdated(UpdateSettings),
+    UpdateRestartRequested {
+        staged_version: String,
     },
 }
 

@@ -26,6 +26,7 @@ pub mod ssh_launch;
 pub mod tick;
 pub mod tunnel_runtime;
 pub mod ui_overlays;
+pub mod updater_runtime;
 pub mod vault_runtime;
 
 pub use host::DesktopHost;
@@ -444,7 +445,10 @@ impl DesktopApp {
                 | AppEvent::PaneRecordingStopped { .. }
                 | AppEvent::SessionRecordingFailed { .. }
                 | AppEvent::KeybindsUpdated
-                | AppEvent::KeybindValidationFailed { .. } => {}
+                | AppEvent::KeybindValidationFailed { .. }
+                | AppEvent::UpdateEvent(_)
+                | AppEvent::UpdateSettingsUpdated(_)
+                | AppEvent::UpdateRestartRequested { .. } => {}
             }
         }
 

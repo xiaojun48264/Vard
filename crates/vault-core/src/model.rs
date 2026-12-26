@@ -5,7 +5,7 @@ use std::fmt;
 
 use app_kernel::{
     DEFAULT_COMMAND_ALERT_THRESHOLD_SECS, Environment, HostAuthMode, HostId, HostProxyMode,
-    HostProxySummary, KeybindOverrides, PluginSettings, TerminalAppearanceSettings,
+    HostProxySummary, KeybindOverrides, PluginSettings, TerminalAppearanceSettings, UpdateSettings,
 };
 pub use app_kernel::{GroupId, SnippetId, TunnelId};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -244,6 +244,9 @@ pub struct VaultSettings {
     /// Validated PTY-safe user keybind overrides overlaid onto `DEFAULT_BINDS`.
     #[serde(default)]
     pub keybind_overrides: KeybindOverrides,
+    /// Persisted in-app online updater preferences (channel, auto-check, skipped version, mirror).
+    #[serde(default)]
+    pub update: UpdateSettings,
 }
 
 impl Default for VaultSettings {
@@ -258,6 +261,7 @@ impl Default for VaultSettings {
             prod_auto_record_sessions: false,
             session_log_dir: None,
             keybind_overrides: KeybindOverrides::new(),
+            update: UpdateSettings::default(),
         }
     }
 }

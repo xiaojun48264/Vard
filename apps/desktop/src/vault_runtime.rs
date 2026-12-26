@@ -17,8 +17,8 @@ use app_kernel::{
     AppCommand, AppEvent, BackupImportMode, GroupId, HostAuthMode, HostDraft, HostGroupSummary,
     HostId, HostProxyMode, HostSummary, KnownHostEntrySummary, PersistTarget, PluginKind,
     PluginSettings, RedactedString, SnippetDraft, SnippetId, SnippetSummary, SshKeySummary,
-    TerminalAppearanceSettings, TunnelDraft, TunnelId, TunnelKind, TunnelSpec, VaultLockState,
-    VaultStatusProjection, VaultUnlockMode,
+    TerminalAppearanceSettings, TunnelDraft, TunnelId, TunnelKind, TunnelSpec, UpdateSettings,
+    VaultLockState, VaultStatusProjection, VaultUnlockMode,
 };
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use parking_lot::Mutex;
@@ -857,6 +857,25 @@ impl VaultRuntime {
         self.current_data()
             .map(|d| d.settings.keybind_overrides.clone())
             .unwrap_or_default()
+    }
+
+    /// Returns persisted online updater preferences from the unlocked **Vault** (or defaults
+    /// while locked).
+    pub fn update_settings(&self) -> UpdateSettings {
+        self.current_data()
+            .map(|d| d.settings.update.clone())
+            .unwrap_or_default()
+    }
+
+    /// Persists updated online updater preferences in the unlocked **Vault** and marks the
+    /// **Vault** dirty when changed.
+    pub fn set_update_settings(&mut self, settings: UpdateSettings) -> Result<(), String> {
+        let data = self.current_data_mut()?;
+        if data.settings.update != settings {
+            data.settings.update = settings;
+            self.mark_vault_dirty();
+        }
+        Ok(())
     }
 
     fn merged_hosts(&self) -> Vec<MergedHost> {
@@ -2205,6 +2224,33 @@ impl VaultRuntime {
                             out_events.push(AppEvent::KeybindsUpdated);
                         }
                         self.last_error = None;
+                    }
+                    Err(reason) => {
+                        self.last_error = Some(reason);
+                    }
+                }
+                true
+            }
+            AppCommand::UpdateSettingsChanged(settings) => {
+                match self.set_update_settings(settings.clone()) {
+                    Ok(()) => {
+                        self.last_error = None;
+                        out_events.push(AppEvent::UpdateSettingsUpdated(settings));
+                    }
+                    Err(reason) => {
+                        self.last_error = Some(reason);
+                    }
+                }
+                true
+            }
+            AppCommand::SkipUpdateVersion { version } => {
+                let mut next = self.update_settings();
+                let trimmed = version.trim();
+                next.skipped_version = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                match self.set_update_settings(next.clone()) {
+                    Ok(()) => {
+                        self.last_error = None;
+                        out_events.push(AppEvent::UpdateSettingsUpdated(next));
                     }
                     Err(reason) => {
                         self.last_error = Some(reason);
