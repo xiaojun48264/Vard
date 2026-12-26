@@ -119,6 +119,9 @@ if [[ ! -x "$THIN_BIN" && ! -f "$THIN_BIN" ]]; then
   exit 1
 fi
 
+export LD_LIBRARY_PATH="${PROFILE_DIR}${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export DYLD_LIBRARY_PATH="${PROFILE_DIR}${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}"
+
 "$THIN_BIN" --list-scenes
 SNAP_DIR="$TARGET_DIR/headless-snaps/thin-release-quick"
 mkdir -p "$SNAP_DIR"
