@@ -1194,7 +1194,11 @@ impl WorkspaceHost for DesktopHost {
             .is_some_and(|p| p.summary.is_local_shell());
         if is_local_shell {
             let out = self.layout.split_pane(pane_id, axis)?;
-            let visible = self.layout.active_tab_id == out.tab_id;
+            let visible = self.layout.active_tab_id == out.tab_id
+                || self
+                    .layout
+                    .detached_window_for_pane(out.new_pane_id)
+                    .is_some();
             let appearance = self.vault.terminal_appearance();
             match Self::spawn_local_shell_pane(
                 &self.waker_slot,
@@ -1222,7 +1226,11 @@ impl WorkspaceHost for DesktopHost {
             return Some(out);
         }
         let out = self.layout.split_pane(pane_id, axis)?;
-        let visible = self.layout.active_tab_id == out.tab_id;
+        let visible = self.layout.active_tab_id == out.tab_id
+            || self
+                .layout
+                .detached_window_for_pane(out.new_pane_id)
+                .is_some();
         let appearance = self.vault.terminal_appearance();
         let runtime = Self::spawn_loopback_pane(
             &self.waker_slot,

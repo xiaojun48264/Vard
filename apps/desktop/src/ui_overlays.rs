@@ -465,6 +465,10 @@ pub enum ContextMenuAction {
     DuplicateTabMux(TabId),
     ReconnectTabHost(TabId),
     TearOffTab(TabId),
+    ReattachDetachedTab {
+        window_id: app_kernel::DetachedWindowId,
+        tab_id: TabId,
+    },
     CloseOtherTabs(TabId),
     CloseTabsToRight(TabId),
     CloseAllTabs,
