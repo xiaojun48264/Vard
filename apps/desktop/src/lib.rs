@@ -140,6 +140,8 @@ pub struct DesktopApp {
     last_window_size: [f32; 2],
     last_pointer_pos: [f32; 2],
     native_multi_window_enabled: bool,
+    boot_health_confirm_pending: bool,
+    first_live_frame_rendered: std::sync::atomic::AtomicBool,
     pub(crate) secondary_windows:
         std::collections::BTreeMap<app_kernel::DetachedWindowId, rune::WindowHandle>,
 }
@@ -170,6 +172,13 @@ impl DesktopApp {
         self
     }
 
+    /// Enables or disables one-shot off-UI-thread post-boot A/B update health confirmation after
+    /// the first live frame renders (enabled only on live non-headless native runs).
+    pub fn with_boot_health_confirmation(mut self, enabled: bool) -> Self {
+        self.boot_health_confirm_pending = enabled;
+        self
+    }
+
     /// Number of currently tracked native secondary OS windows.
     pub fn open_secondary_window_count(&self) -> usize {
         self.secondary_windows.len()
@@ -188,6 +197,8 @@ impl DesktopApp {
             last_window_size: [WINDOW_SIZE.0, WINDOW_SIZE.1],
             last_pointer_pos: [240.0, 160.0],
             native_multi_window_enabled: false,
+            boot_health_confirm_pending: false,
+            first_live_frame_rendered: std::sync::atomic::AtomicBool::new(false),
             secondary_windows: std::collections::BTreeMap::new(),
         }
     }
@@ -208,6 +219,8 @@ impl DesktopApp {
             last_window_size: [WINDOW_SIZE.0, WINDOW_SIZE.1],
             last_pointer_pos: [240.0, 160.0],
             native_multi_window_enabled: false,
+            boot_health_confirm_pending: false,
+            first_live_frame_rendered: std::sync::atomic::AtomicBool::new(false),
             secondary_windows: std::collections::BTreeMap::new(),
         }
     }
@@ -229,6 +242,8 @@ impl DesktopApp {
             last_window_size: [WINDOW_SIZE.0, WINDOW_SIZE.1],
             last_pointer_pos: [240.0, 160.0],
             native_multi_window_enabled: false,
+            boot_health_confirm_pending: false,
+            first_live_frame_rendered: std::sync::atomic::AtomicBool::new(false),
             secondary_windows: std::collections::BTreeMap::new(),
         }
     }
@@ -249,6 +264,8 @@ impl DesktopApp {
             last_window_size: [WINDOW_SIZE.0, WINDOW_SIZE.1],
             last_pointer_pos: [240.0, 160.0],
             native_multi_window_enabled: false,
+            boot_health_confirm_pending: false,
+            first_live_frame_rendered: std::sync::atomic::AtomicBool::new(false),
             secondary_windows: std::collections::BTreeMap::new(),
         }
     }
@@ -275,6 +292,8 @@ impl DesktopApp {
             last_window_size: [WINDOW_SIZE.0, WINDOW_SIZE.1],
             last_pointer_pos: [240.0, 160.0],
             native_multi_window_enabled: false,
+            boot_health_confirm_pending: false,
+            first_live_frame_rendered: std::sync::atomic::AtomicBool::new(false),
             secondary_windows: std::collections::BTreeMap::new(),
         }
     }
@@ -295,6 +314,8 @@ impl DesktopApp {
             last_window_size: [WINDOW_SIZE.0, WINDOW_SIZE.1],
             last_pointer_pos: [240.0, 160.0],
             native_multi_window_enabled: false,
+            boot_health_confirm_pending: false,
+            first_live_frame_rendered: std::sync::atomic::AtomicBool::new(false),
             secondary_windows: std::collections::BTreeMap::new(),
         }
     }
@@ -1012,6 +1033,14 @@ fn setup(app: &mut DesktopApp, waker: Waker) {
 }
 
 pub fn poll(app: &mut DesktopApp, now: f64, tx: &mut Tx) -> bool {
+    if app.boot_health_confirm_pending
+        && app
+            .first_live_frame_rendered
+            .load(std::sync::atomic::Ordering::Acquire)
+    {
+        app.boot_health_confirm_pending = false;
+        app.host.confirm_updater_boot_health_async();
+    }
     let prev_env = app.app_state.active_tokens.environment;
     let prev_dark = app.app_state.active_tokens.dark;
     let was_find_capturing = app
@@ -2877,6 +2906,18 @@ fn build_bottom_status_footer(app: &DesktopApp, tokens: &EnvironmentTokens) -> E
 }
 
 pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
+    let root = view_inner(app, cx);
+    if app.boot_health_confirm_pending
+        && !app
+            .first_live_frame_rendered
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        app.host.wake_ui();
+    }
+    root
+}
+
+fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     let system_dark = cx.system_dark();
     let effective_dark = app.app_state.shell_ui.theme_mode.resolve(system_dark);
     let tokens_cow: Cow<'_, EnvironmentTokens> =
@@ -5004,7 +5045,8 @@ pub fn run_native_with_args(raw_args: impl IntoIterator<Item = String>) -> Resul
                     DesktopApp::new_workspace_with_vault(vault)
                 }
                 .with_plugin_launch(&plugin_launch)
-                .with_native_multi_window(true);
+                .with_native_multi_window(true)
+                .with_boot_health_confirmation(true);
                 app.host.enable_sftp_system_editor_launcher();
                 app.host.trigger_sftp_stale_sweep();
                 app
