@@ -28,7 +28,8 @@ Read before designing, editing, or reviewing code in the matching area:
 
 ## Development & Verification
 
-- **Fast Inner Loop**: Use `.\scripts\dev.ps1` (`check`, `test`, `ssh-test`, `headless <scene>`, `run`) for 1–6 s iteration via single-DLL linking (`vard-desktop-thin.exe` -> `vard_desktop.dll`) instead of full workspace rebuilds.
+- **Fast Inner Loop**: Use `.\scripts\dev.ps1` (`check`, `test`, `ssh-test`, `headless <scene>`, `run`, `setup-hooks`) for 1–6 s iteration via single-DLL linking (`vard-desktop-thin.exe` -> `vard_desktop.dll`) instead of full workspace rebuilds.
+- **Pre-Commit Guardrail**: `.githooks/pre-commit` (activated via `.\scripts\dev.ps1 setup-hooks`) enforces staged `rustfmt`, consolidated test paths, `architecture_boundaries_seams`, and `cargo check --workspace --all-targets`.
 - **Environment Gotchas (Windows)**:
   - Cargo caches live under `$env:CARGO_HOME` (not `$env:USERPROFILE\.cargo`); query `cargo metadata` or `$env:CARGO_HOME` when inspecting `rune` or `russh` sources.
   - `.cargo/config.toml` sets `target-dir = "H:/cargo-target/Vard"` and `linker = "rust-lld"`.

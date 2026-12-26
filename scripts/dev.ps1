@@ -12,6 +12,7 @@
       .\scripts\dev.ps1 test [filter...]           Run consolidated vard-desktop integration tests
       .\scripts\dev.ps1 ssh-test [filter...]       Run consolidated ssh-core integration tests
       .\scripts\dev.ps1 headless <scene> [args...] Single-link DLL + run a headless scene via thin launcher
+      .\scripts\dev.ps1 setup-hooks                Enable version-controlled Git hooks (.githooks/)
 #>
 
 [CmdletBinding()]
@@ -144,6 +145,14 @@ switch ($Command.ToLowerInvariant()) {
         Invoke-ExeTimed -Label "ssh-core integration tests" -Exe "cargo" -ExeArgs $cargoArgs
     }
 
+    "setup-hooks" {
+        & git config core.hooksPath .githooks
+        if ($LASTEXITCODE -ne 0) {
+            exit $LASTEXITCODE
+        }
+        Write-Host "Configured git core.hooksPath = .githooks" -ForegroundColor Green
+    }
+
     default {
         Write-Host @"
 Vard Fast Dev Helper (scripts/dev.ps1)
@@ -154,6 +163,7 @@ Usage:
   .\scripts\dev.ps1 test [filter...]            Run consolidated vard-desktop integration tests
   .\scripts\dev.ps1 ssh-test [filter...]        Run consolidated ssh-core integration tests
   .\scripts\dev.ps1 headless <scene> [args...]  Build DLL and run a headless scene via thin launcher
+  .\scripts\dev.ps1 setup-hooks                 Enable version-controlled Git hooks (.githooks/)
 
 Examples:
   .\scripts\dev.ps1 check feature-host-explorer

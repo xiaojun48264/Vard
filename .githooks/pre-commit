@@ -1,0 +1,109 @@
+#!/usr/bin/env sh
+# Vard Git pre-commit guardrail.
+# Enable once per clone: git config core.hooksPath .githooks (or .\scripts\dev.ps1 setup-hooks)
+
+set -eu
+
+repo_root="$(git rev-parse --show-toplevel)"
+cd "$repo_root"
+
+staged_files="$(git diff --cached --name-only --diff-filter=ACMR)"
+if [ -z "$staged_files" ]; then
+    exit 0
+fi
+
+# 1. Instant path guardrails on staged files.
+path_failed=0
+has_rust_or_manifest=0
+staged_rs=""
+
+while IFS= read -r file; do
+    [ -z "$file" ] && continue
+
+    case "$file" in
+        apps/web/*)
+            printf '[pre-commit] BLOCKED: %s: apps/web/ is out of scope for Vard Desktop v1.\n' "$file" >&2
+            path_failed=1
+            ;;
+        apps/desktop/tests/*.rs)
+            case "$file" in
+                apps/desktop/tests/integration.rs|\
+                apps/desktop/tests/architecture_boundaries_seams.rs|\
+                apps/desktop/tests/v1_headless_regression_seams.rs)
+                    ;;
+                *)
+                    printf '[pre-commit] BLOCKED: %s: add new desktop integration tests under apps/desktop/tests/suites/ and register them in suites/mod.rs.\n' "$file" >&2
+                    path_failed=1
+                    ;;
+            esac
+            ;;
+        crates/ssh-core/tests/*.rs)
+            case "$file" in
+                crates/ssh-core/tests/integration.rs)
+                    ;;
+                *)
+                    printf '[pre-commit] BLOCKED: %s: add new ssh-core integration tests under crates/ssh-core/tests/suites/ and register them in suites/mod.rs.\n' "$file" >&2
+                    path_failed=1
+                    ;;
+            esac
+            ;;
+    esac
+
+    case "$file" in
+        *.rs)
+            has_rust_or_manifest=1
+            if [ -f "$file" ]; then
+                staged_rs="${staged_rs}${file}
+"
+            fi
+            ;;
+        Cargo.toml|*/Cargo.toml|Cargo.lock)
+            has_rust_or_manifest=1
+            ;;
+    esac
+done <<EOF
+$staged_files
+EOF
+
+if [ "$path_failed" -ne 0 ]; then
+    exit 1
+fi
+
+# Skip Rust toolchain checks for pure docs, assets, or config-only commits.
+if [ "$has_rust_or_manifest" -eq 0 ]; then
+    exit 0
+fi
+
+# 2. Check rustfmt on staged Rust files only.
+if [ -n "$staged_rs" ]; then
+    printf '[pre-commit] Checking rustfmt on staged Rust files...\n'
+    fmt_failed=0
+    while IFS= read -r rs_file; do
+        [ -z "$rs_file" ] && continue
+        if ! rustfmt --edition 2024 --check "$rs_file"; then
+            printf '[pre-commit] Format check failed for %s. Run: rustfmt --edition 2024 %s\n' "$rs_file" "$rs_file" >&2
+            fmt_failed=1
+        fi
+    done <<EOF
+$staged_rs
+EOF
+    if [ "$fmt_failed" -ne 0 ]; then
+        exit 1
+    fi
+fi
+
+# 3. Run fast authoritative architecture boundary tests (all 11 seam guards).
+printf '[pre-commit] Running architecture_boundaries_seams...\n'
+if ! cargo test -p vard-desktop --test architecture_boundaries_seams --quiet; then
+    printf '[pre-commit] architecture_boundaries_seams failed. Fix the reported red-line violation before committing.\n' >&2
+    exit 1
+fi
+
+# 4. Run fast workspace type-check without linking.
+printf '[pre-commit] Running cargo check --workspace --all-targets...\n'
+if ! cargo check --workspace --all-targets --quiet; then
+    printf '[pre-commit] cargo check failed. Fix compiler errors before committing.\n' >&2
+    exit 1
+fi
+
+printf '[pre-commit] All checks passed.\n'

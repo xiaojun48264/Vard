@@ -56,6 +56,8 @@ Code and unit tests do not catch text clipping, missing cursors, rounded-corner 
 
 ## Full verification gate
 
+Enable the version-controlled Git pre-commit hook once per clone (`.\scripts\dev.ps1 setup-hooks` sets `core.hooksPath = .githooks`) so staged Rust commits automatically check formatting, consolidated test paths, `architecture_boundaries_seams`, and `cargo check --workspace --all-targets`.
+
 Before closing a ticket or merging an integration branch, run:
 
 ```powershell
