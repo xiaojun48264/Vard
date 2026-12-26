@@ -3,9 +3,13 @@
 
 pub mod error;
 pub mod fido2;
+pub mod fido2_platform;
+pub mod keygen;
 pub mod known_hosts;
+pub mod local_pty;
 pub mod metrics;
 pub mod pool;
+pub mod proxy;
 pub mod reconnect;
 pub mod session;
 pub mod totp;
@@ -15,6 +19,16 @@ pub use error::SshError;
 pub use fido2::{
     Fido2Assertion, Fido2AuthConfig, Fido2Authenticator, Fido2Pin, Fido2SignRequest,
     SSH_SK_USER_PRESENCE_REQD, SSH_SK_USER_VERIFICATION_REQD, SoftwareSkEd25519Authenticator,
+};
+pub use fido2_platform::PlatformFido2Authenticator;
+pub use keygen::{
+    DeployKeyOutcome, LocalSshKeyInfo, default_ssh_dir, deploy_public_key_over_transport,
+    generate_ed25519_keypair, list_local_ssh_keys, validate_key_filename,
+    validate_openssh_public_key,
+};
+pub use known_hosts::{KnownHostEntry, delete_known_host_line, list_known_hosts};
+pub use local_pty::{
+    LocalShellConfig, LocalShellPty, default_local_shell_program, spawn_pty_output_tap,
 };
 pub use metrics::{
     CpuTimes, DEFAULT_METRICS_POLL_INTERVAL, DEFAULT_METRICS_SAMPLE_TIMEOUT,
@@ -26,6 +40,7 @@ pub use pool::{
     MultiplexedPtyChannel, MultiplexedPtyHandle, PendingPooledPty, PooledTransportHandle,
     PtyChannelConfig, SessionPool, SessionPoolFeed, transport_key_for,
 };
+pub use proxy::{ProxyConfig, ProxySecret, expand_proxy_command_tokens};
 pub use reconnect::{
     DEFAULT_INITIAL_BACKOFF, DEFAULT_KEEPALIVE_INTERVAL, DEFAULT_KEEPALIVE_MAX,
     DEFAULT_MAX_BACKOFF, ReconnectPolicy, build_tmux_attach_command,
@@ -80,11 +95,27 @@ pub struct AuthChallenge {
 /// Supported interactive handshake challenge kinds (`docs/architecture.md` §4.4).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AuthChallengeKind {
-    HostKeyTofu { fingerprint: String },
-    HostKeyMismatch { expected: String, actual: String },
-    Passphrase { key_label: String },
-    KeyboardInteractive { prompt: String },
+    HostKeyTofu {
+        fingerprint: String,
+    },
+    HostKeyMismatch {
+        expected: String,
+        actual: String,
+    },
+    Passphrase {
+        key_label: String,
+    },
+    KeyboardInteractive {
+        prompt: String,
+    },
     Totp,
+    Fido2Touch {
+        device_label: String,
+        application: String,
+    },
+    Fido2Pin {
+        device_label: String,
+    },
 }
 
 /// User response to an `AuthChallenge`.

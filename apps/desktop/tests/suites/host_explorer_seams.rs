@@ -210,6 +210,8 @@ fn cmdk_connecting_same_host_twice_opens_two_workspace_panes_with_single_ssh_aut
             jump_chain: None,
             auth_mode: None,
             identity_file: None,
+            fido2_application: None,
+            fido2_require_pin: false,
             password: Some(SecretString::new("secret")),
             passphrase: None,
             totp_secret: None,
@@ -218,6 +220,8 @@ fn cmdk_connecting_same_host_twice_opens_two_workspace_panes_with_single_ssh_aut
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            proxy: None,
+            auto_record_session: None,
         });
         session.save().expect("save vault");
     }
@@ -422,6 +426,8 @@ fn cmdk_connecting_same_host_twice_opens_two_workspace_panes_with_single_ssh_aut
             jump_chain: Some(vec!["bastion-stg".to_owned()]),
             auth_mode: app_kernel::HostAuthMode::Password,
             identity_file: None,
+            fido2_application: None,
+            fido2_require_pin: false,
             password: Some(RedactedString::new("top-secret-password")),
             passphrase: None,
             totp_secret: None,
@@ -431,6 +437,13 @@ fn cmdk_connecting_same_host_twice_opens_two_workspace_panes_with_single_ssh_aut
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            proxy_mode: app_kernel::HostProxyMode::Direct,
+            proxy_host: None,
+            proxy_port: None,
+            proxy_username: None,
+            proxy_password: None,
+            clear_proxy_password: false,
+            proxy_command: None,
         }),
     )));
     now += 0.1;
@@ -518,6 +531,8 @@ fn inline_proxyjump_hops_use_deterministic_endpoint_host_ids_and_upsert_rejects_
             jump_chain: Some(vec!["jump@bastion-a.internal:2222".to_owned()]),
             auth_mode: app_kernel::HostAuthMode::Agent,
             identity_file: None,
+            fido2_application: None,
+            fido2_require_pin: false,
             password: None,
             passphrase: None,
             totp_secret: None,
@@ -527,6 +542,13 @@ fn inline_proxyjump_hops_use_deterministic_endpoint_host_ids_and_upsert_rejects_
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            proxy_mode: app_kernel::HostProxyMode::Direct,
+            proxy_host: None,
+            proxy_port: None,
+            proxy_username: None,
+            proxy_password: None,
+            clear_proxy_password: false,
+            proxy_command: None,
         })
         .expect("create app-via-a");
 
@@ -547,6 +569,8 @@ fn inline_proxyjump_hops_use_deterministic_endpoint_host_ids_and_upsert_rejects_
         jump_chain: Some(vec!["jump@bastion-b.internal:2222".to_owned()]),
         auth_mode: app_kernel::HostAuthMode::Agent,
         identity_file: None,
+        fido2_application: None,
+        fido2_require_pin: false,
         password: None,
         passphrase: None,
         totp_secret: None,
@@ -556,6 +580,13 @@ fn inline_proxyjump_hops_use_deterministic_endpoint_host_ids_and_upsert_rejects_
         strict_danger_guard: false,
         auto_expect: false,
         auto_tmux_session: None,
+        proxy_mode: app_kernel::HostProxyMode::Direct,
+        proxy_host: None,
+        proxy_port: None,
+        proxy_username: None,
+        proxy_password: None,
+        clear_proxy_password: false,
+        proxy_command: None,
     })
     .expect("update jump hop");
 
@@ -589,6 +620,8 @@ fn inline_proxyjump_hops_use_deterministic_endpoint_host_ids_and_upsert_rejects_
             ]),
             auth_mode: app_kernel::HostAuthMode::Agent,
             identity_file: None,
+            fido2_application: None,
+            fido2_require_pin: false,
             password: None,
             passphrase: None,
             totp_secret: None,
@@ -598,6 +631,13 @@ fn inline_proxyjump_hops_use_deterministic_endpoint_host_ids_and_upsert_rejects_
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            proxy_mode: app_kernel::HostProxyMode::Direct,
+            proxy_host: None,
+            proxy_port: None,
+            proxy_username: None,
+            proxy_password: None,
+            clear_proxy_password: false,
+            proxy_command: None,
         })
         .expect("create dup hop host");
     let launch_dup = host
@@ -623,6 +663,8 @@ fn inline_proxyjump_hops_use_deterministic_endpoint_host_ids_and_upsert_rejects_
             jump_chain: None,
             auth_mode: app_kernel::HostAuthMode::Agent,
             identity_file: None,
+            fido2_application: None,
+            fido2_require_pin: false,
             password: None,
             passphrase: None,
             totp_secret: None,
@@ -632,6 +674,13 @@ fn inline_proxyjump_hops_use_deterministic_endpoint_host_ids_and_upsert_rejects_
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            proxy_mode: app_kernel::HostProxyMode::Direct,
+            proxy_host: None,
+            proxy_port: None,
+            proxy_username: None,
+            proxy_password: None,
+            clear_proxy_password: false,
+            proxy_command: None,
         })
         .expect_err("renaming to an existing Vault alias must be rejected");
     assert!(
@@ -669,6 +718,8 @@ fn host_auth_modes_resolve_password_prompt_key_and_preserve_saved_password() {
             jump_chain: None,
             auth_mode: app_kernel::HostAuthMode::Password,
             identity_file: None,
+            fido2_application: None,
+            fido2_require_pin: false,
             password: Some(RedactedString::new("my-ssh-pass-123")),
             passphrase: None,
             totp_secret: None,
@@ -678,6 +729,13 @@ fn host_auth_modes_resolve_password_prompt_key_and_preserve_saved_password() {
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            proxy_mode: app_kernel::HostProxyMode::Direct,
+            proxy_host: None,
+            proxy_port: None,
+            proxy_username: None,
+            proxy_password: None,
+            clear_proxy_password: false,
+            proxy_command: None,
         })
         .expect("create pw-srv");
 
@@ -709,6 +767,8 @@ fn host_auth_modes_resolve_password_prompt_key_and_preserve_saved_password() {
         jump_chain: None,
         auth_mode: app_kernel::HostAuthMode::Password,
         identity_file: None,
+        fido2_application: None,
+        fido2_require_pin: false,
         password: None,
         passphrase: None,
         totp_secret: None,
@@ -718,6 +778,13 @@ fn host_auth_modes_resolve_password_prompt_key_and_preserve_saved_password() {
         strict_danger_guard: false,
         auto_expect: false,
         auto_tmux_session: None,
+        proxy_mode: app_kernel::HostProxyMode::Direct,
+        proxy_host: None,
+        proxy_port: None,
+        proxy_username: None,
+        proxy_password: None,
+        clear_proxy_password: false,
+        proxy_command: None,
     })
     .expect("update pw-srv");
     let launch_pw2 = host
@@ -743,6 +810,8 @@ fn host_auth_modes_resolve_password_prompt_key_and_preserve_saved_password() {
             jump_chain: None,
             auth_mode: app_kernel::HostAuthMode::PasswordPrompt,
             identity_file: None,
+            fido2_application: None,
+            fido2_require_pin: false,
             password: None,
             passphrase: None,
             totp_secret: None,
@@ -752,6 +821,13 @@ fn host_auth_modes_resolve_password_prompt_key_and_preserve_saved_password() {
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            proxy_mode: app_kernel::HostProxyMode::Direct,
+            proxy_host: None,
+            proxy_port: None,
+            proxy_username: None,
+            proxy_password: None,
+            clear_proxy_password: false,
+            proxy_command: None,
         })
         .expect("create prompt-srv");
     let launch_prompt = host
@@ -796,6 +872,8 @@ fn host_advanced_settings_persist_agent_plus_totp_preserve_clear_and_never_expor
         jump_chain: None,
         auth_mode: app_kernel::HostAuthMode::Agent,
         identity_file: None,
+        fido2_application: None,
+        fido2_require_pin: false,
         password: None,
         passphrase: None,
         totp_secret: Some(RedactedString::new("!!!invalid!!!")),
@@ -805,6 +883,13 @@ fn host_advanced_settings_persist_agent_plus_totp_preserve_clear_and_never_expor
         strict_danger_guard: false,
         auto_expect: false,
         auto_tmux_session: None,
+        proxy_mode: app_kernel::HostProxyMode::Direct,
+        proxy_host: None,
+        proxy_port: None,
+        proxy_username: None,
+        proxy_password: None,
+        clear_proxy_password: false,
+        proxy_command: None,
     });
     assert!(bad.is_err(), "invalid Base32 TOTP secret must be rejected");
 
@@ -823,6 +908,8 @@ fn host_advanced_settings_persist_agent_plus_totp_preserve_clear_and_never_expor
             jump_chain: None,
             auth_mode: app_kernel::HostAuthMode::Agent,
             identity_file: None,
+            fido2_application: None,
+            fido2_require_pin: false,
             password: None,
             passphrase: None,
             totp_secret: Some(RedactedString::new("JBSWY3DPEHPK3PXP")),
@@ -832,6 +919,13 @@ fn host_advanced_settings_persist_agent_plus_totp_preserve_clear_and_never_expor
             strict_danger_guard: true,
             auto_expect: true,
             auto_tmux_session: Some("ops-main".to_owned()),
+            proxy_mode: app_kernel::HostProxyMode::Direct,
+            proxy_host: None,
+            proxy_port: None,
+            proxy_username: None,
+            proxy_password: None,
+            clear_proxy_password: false,
+            proxy_command: None,
         })
         .expect("create prod-adv-host");
 
@@ -917,6 +1011,8 @@ fn host_advanced_settings_persist_agent_plus_totp_preserve_clear_and_never_expor
         jump_chain: None,
         auth_mode: app_kernel::HostAuthMode::Agent,
         identity_file: None,
+        fido2_application: None,
+        fido2_require_pin: false,
         password: None,
         passphrase: None,
         totp_secret: None,
@@ -926,6 +1022,13 @@ fn host_advanced_settings_persist_agent_plus_totp_preserve_clear_and_never_expor
         strict_danger_guard: true,
         auto_expect: true,
         auto_tmux_session: Some("ops-main".to_owned()),
+        proxy_mode: app_kernel::HostProxyMode::Direct,
+        proxy_host: None,
+        proxy_port: None,
+        proxy_username: None,
+        proxy_password: None,
+        clear_proxy_password: false,
+        proxy_command: None,
     })
     .expect("update with blank totp");
     assert!(host.totp_preview_for_host(host_id).is_some());
@@ -952,6 +1055,8 @@ fn host_advanced_settings_persist_agent_plus_totp_preserve_clear_and_never_expor
         jump_chain: None,
         auth_mode: app_kernel::HostAuthMode::Agent,
         identity_file: None,
+        fido2_application: None,
+        fido2_require_pin: false,
         password: None,
         passphrase: None,
         totp_secret: None,
@@ -961,6 +1066,13 @@ fn host_advanced_settings_persist_agent_plus_totp_preserve_clear_and_never_expor
         strict_danger_guard: false,
         auto_expect: false,
         auto_tmux_session: None,
+        proxy_mode: app_kernel::HostProxyMode::Direct,
+        proxy_host: None,
+        proxy_port: None,
+        proxy_username: None,
+        proxy_password: None,
+        clear_proxy_password: false,
+        proxy_command: None,
     })
     .expect("clear totp");
     assert!(host.totp_preview_for_host(host_id).is_none());
@@ -1040,6 +1152,8 @@ fn host_editor_advanced_settings_apply_to_newly_opened_pane() {
             jump_chain: None,
             auth_mode: app_kernel::HostAuthMode::Password,
             identity_file: None,
+            fido2_application: None,
+            fido2_require_pin: false,
             password: Some(RedactedString::new("secret")),
             passphrase: None,
             totp_secret: None,
@@ -1049,6 +1163,13 @@ fn host_editor_advanced_settings_apply_to_newly_opened_pane() {
             strict_danger_guard: true,
             auto_expect: true,
             auto_tmux_session: Some("ops-e2e".to_owned()),
+            proxy_mode: app_kernel::HostProxyMode::Direct,
+            proxy_host: None,
+            proxy_port: None,
+            proxy_username: None,
+            proxy_password: None,
+            clear_proxy_password: false,
+            proxy_command: None,
         }),
     )));
     now += 0.05;
@@ -1112,4 +1233,261 @@ fn host_editor_advanced_settings_apply_to_newly_opened_pane() {
     drop(host);
     server_task.abort();
     server_rt.shutdown_background();
+}
+
+#[test]
+fn host_proxy_persists_in_vault_resolves_to_connect_config_and_displays_in_transport_popover() {
+    use app_kernel::{HostProxyMode, VaultHost};
+    use rune::{Env, Runtime};
+    use ssh_core::ProxyConfig;
+    use vard_desktop::ui_overlays::{TRANSPORT_POPOVER_KEY, TRANSPORT_POPOVER_PROXY_VALUE_KEY};
+    use vard_desktop::{DesktopApp, view};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    fs::create_dir_all(home_dir.join(".ssh")).expect("create .ssh");
+    fs::write(
+        home_dir.join(".ssh").join("config"),
+        "Host ro-proxycmd\n    HostName 10.66.0.1\n    ProxyCommand nc %h %p\n",
+    )
+    .expect("write ssh config");
+
+    let vault_cfg = VaultBootstrapConfig {
+        vault_path: tmp.path().join("vault.vard"),
+        home_dir,
+        secret_store: Arc::new(InMemorySecretStore::new()),
+        argon2_params: Argon2Params::fast_for_tests(),
+    };
+    let mut app = DesktopApp::new_with_vault(vault_cfg);
+    app.step_tick_for_test(0.0);
+
+    // 1. Read-only `~/.ssh/config` ProxyCommand resolves into `SshConnectConfig.proxy`.
+    let ro_id = app
+        .host
+        .host_summaries()
+        .into_iter()
+        .find(|h| h.alias == "ro-proxycmd")
+        .expect("ro-proxycmd imported")
+        .host_id;
+    let ro_launch = app
+        .host
+        .resolve_host_launch_for_test(ro_id)
+        .expect("resolve ro-proxycmd");
+    assert_eq!(
+        ro_launch.connect.proxy,
+        Some(ProxyConfig::ProxyCommand {
+            command: "nc %h %p".to_owned()
+        })
+    );
+
+    // 2. Save a Vault Host with HTTP CONNECT proxy + encrypted password and verify resolution.
+    let http_host_id = app
+        .host
+        .upsert_host(HostDraft {
+            host_id: None,
+            alias: "corp-http".to_owned(),
+            label: Some("Corp HTTP".to_owned()),
+            hostname: "10.66.0.2".to_owned(),
+            port: Some(22),
+            user: Some("ops".to_owned()),
+            environment: Environment::Prod,
+            group_id: None,
+            tags: Vec::new(),
+            jump_chain: None,
+            auth_mode: app_kernel::HostAuthMode::Agent,
+            identity_file: None,
+            fido2_application: None,
+            fido2_require_pin: false,
+            password: None,
+            passphrase: None,
+            totp_secret: None,
+            clear_totp_secret: false,
+            forward_agent: None,
+            export_to_ssh_config: true,
+            strict_danger_guard: false,
+            auto_expect: false,
+            auto_tmux_session: None,
+            proxy_mode: HostProxyMode::HttpConnect,
+            proxy_host: Some("proxy.corp.local".to_owned()),
+            proxy_port: Some(8080),
+            proxy_username: Some("alice".to_owned()),
+            proxy_password: Some(RedactedString::new("corp-pw")),
+            clear_proxy_password: false,
+            proxy_command: None,
+        })
+        .expect("upsert corp-http");
+    let http_launch = app
+        .host
+        .resolve_host_launch_for_test(http_host_id)
+        .expect("resolve corp-http");
+    assert!(matches!(
+        http_launch.connect.proxy,
+        Some(ProxyConfig::HttpConnect {
+            ref host,
+            port: 8080,
+            ref username,
+            ref password,
+        }) if host == "proxy.corp.local"
+            && username.as_deref() == Some("alice")
+            && password.as_ref().map(|p| p.expose()) == Some("corp-pw")
+    ));
+
+    // 3. Transport diagnostics popover renders the active proxy mode for the focused pane.
+    let mut rt = Runtime::new(app, view, (1140.0, 740.0), Env::new(true, 1.0));
+    rt.update(|app, _| {
+        app.app_state.shell_ui.transport_popover_open = true;
+    });
+    rt.frame(0.05);
+    assert!(rt.find(TRANSPORT_POPOVER_KEY).is_some());
+    let proxy_el = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some(TRANSPORT_POPOVER_PROXY_VALUE_KEY))
+        .expect("transport popover proxy row");
+    assert_eq!(
+        proxy_el.text.as_deref(),
+        Some("HTTP 代理 proxy.corp.local:8080")
+    );
+}
+
+#[test]
+fn headless_fido2_host_config_and_touch_pin_auth_dialogs() {
+    use app_kernel::{HostAuthMode, HostProxyMode, VaultHost};
+    use rune::{Env, Key, KeyEvent, Mods, Runtime};
+    use ssh_core::{AuthChallenge, AuthChallengeKind, AuthResponse, SshAuthMethod};
+    use tokio::sync::oneshot;
+    use vard_desktop::auth_dialog::{
+        AUTH_FIDO2_TOUCH_BOX_KEY, AUTH_FIDO2_TOUCH_CANCEL_BTN_KEY, AuthDialogAction,
+    };
+    use vard_desktop::{DesktopApp, on_key, on_key_capture, view};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    fs::create_dir_all(home_dir.join(".ssh")).expect("create .ssh");
+    let vault_cfg = VaultBootstrapConfig {
+        vault_path: tmp.path().join("vault.vard"),
+        home_dir: home_dir.clone(),
+        secret_store: Arc::new(InMemorySecretStore::new()),
+        argon2_params: Argon2Params::fast_for_tests(),
+    };
+    let mut app = DesktopApp::new_with_vault(vault_cfg);
+    app.step_tick_for_test(0.0);
+
+    let fido_host_id = app
+        .host
+        .upsert_host(HostDraft {
+            host_id: None,
+            alias: "prod-fido2".to_owned(),
+            label: Some("Prod FIDO2".to_owned()),
+            hostname: "10.99.0.10".to_owned(),
+            port: Some(22),
+            user: Some("ops".to_owned()),
+            environment: Environment::Prod,
+            group_id: None,
+            tags: Vec::new(),
+            jump_chain: None,
+            auth_mode: HostAuthMode::Fido2,
+            identity_file: Some("~/.ssh/id_ed25519_sk".to_owned()),
+            fido2_application: Some("ssh:prod".to_owned()),
+            fido2_require_pin: true,
+            password: None,
+            passphrase: None,
+            totp_secret: None,
+            clear_totp_secret: false,
+            forward_agent: None,
+            export_to_ssh_config: true,
+            strict_danger_guard: false,
+            auto_expect: false,
+            auto_tmux_session: None,
+            proxy_mode: HostProxyMode::Direct,
+            proxy_host: None,
+            proxy_port: None,
+            proxy_username: None,
+            proxy_password: None,
+            clear_proxy_password: false,
+            proxy_command: None,
+        })
+        .expect("upsert fido2 host");
+
+    let launch = app
+        .host
+        .resolve_host_launch_for_test(fido_host_id)
+        .expect("resolve fido2 host");
+    assert!(matches!(
+        launch.connect.auth,
+        SshAuthMethod::Fido2File {
+            ref path,
+            application_override: Some(ref app_id),
+            user_verification_required: true,
+            ..
+        } if path == &home_dir.join(".ssh").join("id_ed25519_sk") && app_id == "ssh:prod"
+    ));
+
+    // Render Fido2Touch modal in headless Runtime and verify text + cancel support.
+    let mut rt = Runtime::new(app, view, (1140.0, 740.0), Env::new(true, 1.0));
+    rt.on_key = Some(on_key);
+    rt.hooks.on_key_capture = Some(on_key_capture);
+
+    let (tx_touch, mut rx_touch) = oneshot::channel();
+    rt.update(|app, _| {
+        app.app_state.auth_dialog.enqueue(AuthChallenge {
+            id: app_kernel::ChallengeId(101),
+            host_id: fido_host_id,
+            kind: AuthChallengeKind::Fido2Touch {
+                device_label: "YubiKey 5C".to_owned(),
+                application: "ssh:prod".to_owned(),
+            },
+            reply: tx_touch,
+        });
+    });
+    rt.frame(0.05);
+    assert!(rt.find(AUTH_FIDO2_TOUCH_BOX_KEY).is_some());
+    assert!(
+        rt.elements().iter().any(|e| {
+            e.text
+                .as_deref()
+                .is_some_and(|t| t.contains("请轻触硬件安全密钥以完成身份验证"))
+        }),
+        "Fido2Touch dialog must display Chinese touch prompt"
+    );
+    let (cx, cy) = rt
+        .find(AUTH_FIDO2_TOUCH_CANCEL_BTN_KEY)
+        .expect("Fido2Touch cancel button");
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    rt.frame(0.1);
+    assert_eq!(rx_touch.try_recv().ok(), Some(AuthResponse::Reject));
+    assert!(!rt.state.app_state.auth_dialog.is_open());
+
+    // Render Fido2Pin modal and verify keyboard PIN submission works cleanly.
+    let (tx_pin, mut rx_pin) = oneshot::channel();
+    rt.update(|app, _| {
+        app.app_state.auth_dialog.enqueue(AuthChallenge {
+            id: app_kernel::ChallengeId(102),
+            host_id: fido_host_id,
+            kind: AuthChallengeKind::Fido2Pin {
+                device_label: "YubiKey 5C".to_owned(),
+            },
+            reply: tx_pin,
+        });
+    });
+    rt.frame(0.15);
+    for ch in "246810".chars() {
+        rt.key(KeyEvent {
+            key: Key::Text(ch.to_string()),
+            mods: Mods::NONE,
+        });
+    }
+    rt.key(KeyEvent {
+        key: Key::Enter,
+        mods: Mods::NONE,
+    });
+    rt.frame(0.2);
+    assert_eq!(
+        rx_pin.try_recv().ok(),
+        Some(AuthResponse::Secret("246810".to_owned()))
+    );
+    assert!(!rt.state.app_state.auth_dialog.is_open());
+    let _ = AuthDialogAction::AcceptFido2Touch;
 }

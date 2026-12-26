@@ -43,6 +43,8 @@ fn build_seeded_runtime(
                 jump_chain: None,
                 auth_mode: None,
                 identity_file: None,
+                fido2_application: None,
+                fido2_require_pin: false,
                 password: None,
                 passphrase: None,
                 totp_secret: None,
@@ -51,6 +53,8 @@ fn build_seeded_runtime(
                 strict_danger_guard: false,
                 auto_expect: false,
                 auto_tmux_session: None,
+                proxy: None,
+                auto_record_session: None,
             });
         session.save().expect("save vault");
     }

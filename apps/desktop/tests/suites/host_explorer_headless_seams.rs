@@ -135,6 +135,8 @@ fn headless_sidebar_virtual_rows_and_cmdk_popup_list_render_within_bounds_withou
                 },
                 auth_mode: None,
                 identity_file: None,
+                fido2_application: None,
+                fido2_require_pin: false,
                 password: None,
                 passphrase: None,
                 totp_secret: None,
@@ -143,6 +145,8 @@ fn headless_sidebar_virtual_rows_and_cmdk_popup_list_render_within_bounds_withou
                 strict_danger_guard: false,
                 auto_expect: false,
                 auto_tmux_session: None,
+                proxy: None,
+                auto_record_session: None,
             });
         }
         session.save().expect("save vault");
@@ -572,6 +576,8 @@ fn build_two_host_vault_config(
             jump_chain: None,
             auth_mode: Some(HostAuthMode::Password),
             identity_file: None,
+            fido2_application: None,
+            fido2_require_pin: false,
             password: Some(SecretString::new("test-pass")),
             passphrase: None,
             totp_secret: None,
@@ -580,6 +586,8 @@ fn build_two_host_vault_config(
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            proxy: None,
+            auto_record_session: None,
         });
         data.hosts.push(VaultHostEntry {
             id: HostId(2),
@@ -594,6 +602,8 @@ fn build_two_host_vault_config(
             jump_chain: None,
             auth_mode: Some(HostAuthMode::Password),
             identity_file: None,
+            fido2_application: None,
+            fido2_require_pin: false,
             password: Some(SecretString::new("test-pass")),
             passphrase: None,
             totp_secret: None,
@@ -602,6 +612,8 @@ fn build_two_host_vault_config(
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            proxy: None,
+            auto_record_session: None,
         });
         session.save().expect("save vault");
     }

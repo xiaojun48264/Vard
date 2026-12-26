@@ -10,17 +10,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use app_kernel::{
     AppCommand, AppEvent, ClosePaneOutcome, CloseTabOutcome, CreateTabOutcome, DetachedWindowId,
     Environment, GroupId, HostDraft, HostExplorerHost, HostGroupSummary, HostId, HostSummary,
-    MetricsHost, MetricsSample, MetricsTarget, OpenHostTarget, PaneId, PaneSummary, PersistTarget,
-    PtySendResult, ReattachTabOutcome, SelectionExtractPurpose, SftpEvent, SftpHost, SnippetDraft,
-    SnippetId, SnippetSummary, SnippetsHost, SplitAxis, SplitId, SplitPaneOutcome, TabId,
-    TabSummary, TearOffTabOutcome, TerminalAppearanceSettings, TerminalHost, TunnelDraft,
-    TunnelEvent, TunnelHost, TunnelId, TunnelSpec, VaultHost, VaultStatusProjection, WorkspaceHost,
+    KnownHostEntrySummary, LOCAL_SHELL_HOST_ID, MetricsHost, MetricsSample, MetricsTarget,
+    OpenHostTarget, PaneId, PaneSummary, PersistTarget, PtySendResult, ReattachTabOutcome,
+    SelectionExtractPurpose, SftpEvent, SftpHost, SnippetDraft, SnippetId, SnippetSummary,
+    SnippetsHost, SplitAxis, SplitId, SplitPaneOutcome, SshKeySummary, TabId, TabSummary,
+    TearOffTabOutcome, TerminalAppearanceSettings, TerminalHost, TunnelDraft, TunnelEvent,
+    TunnelHost, TunnelId, TunnelSpec, VaultHost, VaultStatusProjection, WorkspaceHost,
     WorkspaceLayout, WorkspaceSummary, WorkspaceVisibilityDiff,
 };
-use crossbeam_channel::{Receiver, TryRecvError};
+use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use parking_lot::Mutex;
 use rune::Waker;
-use ssh_core::{AuthChallenge, LocalLoopbackPty, PooledTransportHandle, SshEvent, TransportKey};
+use ssh_core::{
+    AuthChallenge, LocalLoopbackPty, LocalShellConfig, LocalShellPty, PooledTransportHandle,
+    SshEvent, TransportKey, spawn_pty_output_tap,
+};
 use tokio::sync::mpsc::error::TrySendError;
 use vt_core::{
     GridPos, PtyOutbound, RenderSnapshot, VtControl, VtEffectEvent, VtWorkerConfig, VtWorkerHandle,
@@ -30,6 +34,10 @@ use vt_core::{
 use crate::metrics_runtime::DesktopMetricsRuntime;
 use crate::reconnect_runtime::{handle_host_reconnecting, handle_transport_reconnected};
 use crate::session_bridge::DesktopSessionBridge;
+use crate::session_recorder::{
+    PaneRecordTap, SessionRecorderHandle, new_pane_record_tap, tap_record_input, tap_record_output,
+    tap_record_resize,
+};
 use crate::sftp_runtime::DesktopSftpRuntime;
 use crate::ssh_launch::SshLaunchConfig;
 use crate::tick::{OpenHostPaneOutcome, TickHost};
@@ -38,6 +46,8 @@ use crate::vault_runtime::{VaultBootstrapConfig, VaultRuntime};
 
 enum TransportBackend {
     Loopback(LocalLoopbackPty),
+    /// Native OS local shell PTY (`ConPTY` on Windows, `openpty` on Unix) over `64 x 16 KiB`.
+    LocalShell(LocalShellPty),
     /// Backed by `DesktopHost::session_bridge` (`ssh_core::SessionPool` single-transport mux).
     Pooled,
 }
@@ -47,18 +57,39 @@ struct PaneRuntime {
     worker: Option<VtWorkerHandle>,
     backend: Option<TransportBackend>,
     metrics_transport: Option<(tokio::runtime::Handle, PooledTransportHandle)>,
+    record_tap: PaneRecordTap,
+    tap_thread: Option<std::thread::JoinHandle<()>>,
+    recorder: Option<SessionRecorderHandle>,
 }
 
 impl PaneRuntime {
     fn shutdown_blocking(mut self) {
-        if let Some(worker) = self.worker.take() {
-            worker.join();
+        *self.record_tap.lock() = None;
+        if let Some(recorder) = self.recorder.take() {
+            let _ = recorder.stop_and_join();
         }
         if let Some(backend) = self.backend.take() {
             match backend {
-                TransportBackend::Loopback(loopback) => loopback.join(),
+                TransportBackend::Loopback(loopback) => {
+                    if let Some(worker) = self.worker.take() {
+                        worker.join();
+                    }
+                    loopback.join();
+                }
+                TransportBackend::LocalShell(local_shell) => {
+                    local_shell.join();
+                    if let Some(worker) = self.worker.take() {
+                        worker.join();
+                    }
+                }
                 TransportBackend::Pooled => {}
             }
+        }
+        if let Some(worker) = self.worker.take() {
+            worker.join();
+        }
+        if let Some(tap) = self.tap_thread.take() {
+            let _ = tap.join();
         }
     }
 
@@ -68,6 +99,18 @@ impl PaneRuntime {
             .name("vard-pane-reaper".to_owned())
             .spawn(move || self.shutdown_blocking());
     }
+}
+
+fn spawn_record_tap_forwarder(
+    rx_src: tokio::sync::mpsc::Receiver<bytes::Bytes>,
+    record_tap: PaneRecordTap,
+) -> (
+    tokio::sync::mpsc::Receiver<bytes::Bytes>,
+    Option<std::thread::JoinHandle<()>>,
+) {
+    spawn_pty_output_tap(rx_src, move |chunk| {
+        tap_record_output(&record_tap, chunk);
+    })
 }
 
 /// Production host implementation for the multi-**Tab** / multi-**Pane** desktop shell.
@@ -93,6 +136,11 @@ pub struct DesktopHost {
     strict_danger_guard_overrides: HashMap<HostId, bool>,
     auto_expect_overrides: HashMap<HostId, bool>,
     scene_snapshots: BTreeMap<PaneId, RenderSnapshot>,
+    tx_key_deploy_done: Sender<(HostId, Result<ssh_core::DeployKeyOutcome, String>)>,
+    rx_key_deploy_done: Receiver<(HostId, Result<ssh_core::DeployKeyOutcome, String>)>,
+    ssh_key_deploy_in_flight: bool,
+    last_ssh_key_deploy_notice: Option<String>,
+    last_ssh_key_deploy_error: Option<String>,
 }
 
 impl DesktopHost {
@@ -105,6 +153,7 @@ impl DesktopHost {
         let waker_for_metrics = Arc::clone(&waker_slot);
         let waker_for_sftp = Arc::clone(&waker_slot);
         let waker_for_tunnel = Arc::clone(&waker_slot);
+        let (tx_key_deploy_done, rx_key_deploy_done) = bounded(8);
 
         let vault = VaultRuntime::bootstrap(vault_config, waker_for_vault, 0.0);
         let metrics = DesktopMetricsRuntime::new(waker_for_metrics);
@@ -131,6 +180,11 @@ impl DesktopHost {
             strict_danger_guard_overrides: HashMap::new(),
             auto_expect_overrides: HashMap::new(),
             scene_snapshots: BTreeMap::new(),
+            tx_key_deploy_done,
+            rx_key_deploy_done,
+            ssh_key_deploy_in_flight: false,
+            last_ssh_key_deploy_notice: None,
+            last_ssh_key_deploy_error: None,
         }
     }
 
@@ -230,6 +284,7 @@ impl DesktopHost {
 
         let waker_for_sftp = Arc::clone(&waker_slot);
         let waker_for_tunnel = Arc::clone(&waker_slot);
+        let (tx_key_deploy_done, rx_key_deploy_done) = bounded(8);
         Self {
             layout,
             panes,
@@ -252,6 +307,11 @@ impl DesktopHost {
             strict_danger_guard_overrides: HashMap::new(),
             auto_expect_overrides: HashMap::new(),
             scene_snapshots: BTreeMap::new(),
+            tx_key_deploy_done,
+            rx_key_deploy_done,
+            ssh_key_deploy_in_flight: false,
+            last_ssh_key_deploy_notice: None,
+            last_ssh_key_deploy_error: None,
         }
     }
 
@@ -266,6 +326,9 @@ impl DesktopHost {
     ) -> PaneRuntime {
         let waker_for_worker = Arc::clone(waker_slot);
         let (loopback, rx_pty_out, tx_pty_in) = LocalLoopbackPty::spawn(host_label.to_owned());
+        let record_tap = new_pane_record_tap();
+        let (rx_pty_out, tap_thread) =
+            spawn_record_tap_forwarder(rx_pty_out, Arc::clone(&record_tap));
         let palette = appearance.color_scheme.palette();
         let vt_cfg = VtWorkerConfig {
             default_fg: palette.fg,
@@ -301,7 +364,65 @@ impl DesktopHost {
             worker: Some(worker),
             backend: Some(TransportBackend::Loopback(loopback)),
             metrics_transport: None,
+            record_tap,
+            tap_thread,
+            recorder: None,
         }
+    }
+
+    fn spawn_local_shell_pane(
+        waker_slot: &Arc<Mutex<Option<Waker>>>,
+        tab_id: TabId,
+        pane_id: PaneId,
+        visible: bool,
+        appearance: &TerminalAppearanceSettings,
+    ) -> Result<PaneRuntime, String> {
+        let waker_for_worker = Arc::clone(waker_slot);
+        let (local_pty, rx_pty_out, tx_pty_in) =
+            LocalShellPty::spawn(LocalShellConfig::default()).map_err(|err| err.to_string())?;
+        let shell_title = local_pty.shell_label().to_owned();
+        let record_tap = new_pane_record_tap();
+        let (rx_pty_out, tap_thread) =
+            spawn_record_tap_forwarder(rx_pty_out, Arc::clone(&record_tap));
+        let palette = appearance.color_scheme.palette();
+        let vt_cfg = VtWorkerConfig {
+            default_fg: palette.fg,
+            default_bg: palette.bg,
+            cursor_color: Some(palette.cursor),
+            palette: Some(palette.to_256_palette()),
+            cursor_style: appearance.cursor_style.to_vt_cursor_shape(),
+            cursor_blink: appearance.cursor_blink,
+            ..VtWorkerConfig::default()
+        };
+        let worker = spawn_vt_worker(vt_cfg, rx_pty_out, tx_pty_in, move || {
+            if let Some(waker) = waker_for_worker.lock().as_ref() {
+                waker();
+            }
+        });
+        if !visible {
+            let _ = worker
+                .bridge
+                .tx_vt_ctrl
+                .try_send(VtControl::SetVisible(false));
+        }
+        Ok(PaneRuntime {
+            summary: PaneSummary {
+                pane_id,
+                tab_id,
+                host_id: LOCAL_SHELL_HOST_ID,
+                host_label: "本地终端".to_owned(),
+                environment: Environment::Dev,
+                title: shell_title,
+                cwd: None,
+                connected: true,
+            },
+            worker: Some(worker),
+            backend: Some(TransportBackend::LocalShell(local_pty)),
+            metrics_transport: None,
+            record_tap,
+            tap_thread,
+            recorder: None,
+        })
     }
 
     fn build_single(
@@ -338,6 +459,7 @@ impl DesktopHost {
         let layout = WorkspaceLayout::single_pane(TabId(1), pane_id, host_label.clone());
         let waker_for_sftp = Arc::clone(&waker_slot);
         let waker_for_tunnel = Arc::clone(&waker_slot);
+        let (tx_key_deploy_done, rx_key_deploy_done) = bounded(8);
 
         Self {
             layout,
@@ -361,6 +483,11 @@ impl DesktopHost {
             strict_danger_guard_overrides: HashMap::new(),
             auto_expect_overrides: HashMap::new(),
             scene_snapshots: BTreeMap::new(),
+            tx_key_deploy_done,
+            rx_key_deploy_done,
+            ssh_key_deploy_in_flight: false,
+            last_ssh_key_deploy_notice: None,
+            last_ssh_key_deploy_error: None,
         }
     }
 
@@ -390,6 +517,7 @@ impl DesktopHost {
         let waker_for_sftp = Arc::clone(&waker_slot);
         let waker_for_metrics = Arc::clone(&waker_slot);
         let waker_for_tunnel = Arc::clone(&waker_slot);
+        let (tx_key_deploy_done, rx_key_deploy_done) = bounded(8);
 
         let mut extra_host_labels = HashMap::new();
         Self::record_jump_hop_labels(&mut extra_host_labels, &launch);
@@ -425,6 +553,10 @@ impl DesktopHost {
 
         let layout = WorkspaceLayout::single_pane(TabId(1), pane_id, host_label.clone());
 
+        let should_auto_record = vault.host_auto_record_session(summary.host_id).unwrap_or(
+            vault.prod_auto_record_sessions() && summary.environment == Environment::Prod,
+        );
+
         let mut panes = BTreeMap::new();
         panes.insert(
             pane_id,
@@ -433,10 +565,13 @@ impl DesktopHost {
                 worker: None,
                 backend: Some(TransportBackend::Pooled),
                 metrics_transport: None,
+                record_tap: new_pane_record_tap(),
+                tap_thread: None,
+                recorder: None,
             },
         );
 
-        Self {
+        let mut host = Self {
             layout,
             panes,
             default_host_label: host_label,
@@ -458,7 +593,16 @@ impl DesktopHost {
             strict_danger_guard_overrides: HashMap::new(),
             auto_expect_overrides: HashMap::new(),
             scene_snapshots: BTreeMap::new(),
+            tx_key_deploy_done,
+            rx_key_deploy_done,
+            ssh_key_deploy_in_flight: false,
+            last_ssh_key_deploy_notice: None,
+            last_ssh_key_deploy_error: None,
+        };
+        if should_auto_record {
+            let _ = host.start_pane_recording(pane_id);
         }
+        host
     }
 
     fn record_jump_hop_labels(
@@ -536,6 +680,9 @@ impl DesktopHost {
                     worker,
                     backend,
                     metrics_transport: None,
+                    record_tap: new_pane_record_tap(),
+                    tap_thread: pane.tap_thread.take(),
+                    recorder: pane.recorder.take(),
                 };
                 reaper.shutdown_nonblocking();
             }
@@ -734,6 +881,13 @@ impl DesktopHost {
         let appearance = self.vault.terminal_appearance();
         let summary = bridge.open_pooled_pane_with_appearance(pane_id, tab_id, launch, &appearance);
 
+        let should_auto_record = self
+            .vault
+            .host_auto_record_session(summary.host_id)
+            .unwrap_or(
+                self.vault.prod_auto_record_sessions() && summary.environment == Environment::Prod,
+            );
+
         self.panes.insert(
             pane_id,
             PaneRuntime {
@@ -741,8 +895,59 @@ impl DesktopHost {
                 worker: None,
                 backend: Some(TransportBackend::Pooled),
                 metrics_transport: None,
+                record_tap: new_pane_record_tap(),
+                tap_thread: None,
+                recorder: None,
             },
         );
+
+        if should_auto_record {
+            let _ = self.start_pane_recording(pane_id);
+        }
+    }
+
+    fn start_pane_recording(&mut self, pane_id: PaneId) -> Option<String> {
+        let log_dir = self.vault.effective_session_log_dir();
+        let pane = self.panes.get_mut(&pane_id)?;
+        if let Some(existing) = pane.recorder.as_ref() {
+            return Some(existing.path().to_string_lossy().into_owned());
+        }
+        let recorder =
+            SessionRecorderHandle::start(log_dir, &pane.summary.host_label, pane_id, 80, 24);
+        let path_str = recorder.path().to_string_lossy().into_owned();
+        let sender = recorder.sender();
+        if matches!(pane.backend, Some(TransportBackend::Pooled)) {
+            if let Some(bridge) = self.session_bridge.as_ref() {
+                bridge.set_pane_record_tap(pane_id, sender);
+            }
+        } else {
+            *pane.record_tap.lock() = sender;
+        }
+        pane.recorder = Some(recorder);
+        self.events.push(AppEvent::PaneRecordingStarted {
+            pane_id,
+            path: path_str.clone(),
+        });
+        Some(path_str)
+    }
+
+    fn stop_pane_recording(&mut self, pane_id: PaneId) -> Option<String> {
+        let pane = self.panes.get_mut(&pane_id)?;
+        if matches!(pane.backend, Some(TransportBackend::Pooled)) {
+            if let Some(bridge) = self.session_bridge.as_ref() {
+                bridge.set_pane_record_tap(pane_id, None);
+            }
+        } else {
+            *pane.record_tap.lock() = None;
+        }
+        let recorder = pane.recorder.take()?;
+        let path = recorder.stop_nonblocking();
+        let path_str = path.to_string_lossy().into_owned();
+        self.events.push(AppEvent::PaneRecordingStopped {
+            pane_id,
+            path: path_str.clone(),
+        });
+        Some(path_str)
     }
 
     fn sync_metrics_for_pane(&mut self, pane_id: PaneId) {
@@ -754,6 +959,10 @@ impl DesktopHost {
             self.metrics.stop_poller();
             return;
         };
+        if pane.summary.is_local_shell() {
+            self.metrics.stop_poller();
+            return;
+        }
         let target = MetricsTarget {
             pane_id,
             host_id: pane.summary.host_id,
@@ -943,6 +1152,7 @@ impl WorkspaceHost for DesktopHost {
         self.sftp.close_edit_sessions_for_tab(tab_id);
         for closed_pid in &out.closed_pane_ids {
             self.sftp.close_edit_sessions_for_pane(*closed_pid);
+            let _ = self.stop_pane_recording(*closed_pid);
             if let Some(pane) = self.panes.remove(closed_pid) {
                 if matches!(pane.backend, Some(TransportBackend::Pooled)) {
                     if let Some(bridge) = self.session_bridge.as_mut() {
@@ -978,6 +1188,31 @@ impl WorkspaceHost for DesktopHost {
     }
 
     fn split_pane(&mut self, pane_id: PaneId, axis: SplitAxis) -> Option<SplitPaneOutcome> {
+        let is_local_shell = self
+            .panes
+            .get(&pane_id)
+            .is_some_and(|p| p.summary.is_local_shell());
+        if is_local_shell {
+            let out = self.layout.split_pane(pane_id, axis)?;
+            let visible = self.layout.active_tab_id == out.tab_id;
+            let appearance = self.vault.terminal_appearance();
+            match Self::spawn_local_shell_pane(
+                &self.waker_slot,
+                out.tab_id,
+                out.new_pane_id,
+                visible,
+                &appearance,
+            ) {
+                Ok(runtime) => {
+                    self.panes.insert(out.new_pane_id, runtime);
+                    return Some(out);
+                }
+                Err(_) => {
+                    let _ = self.layout.close_pane(out.new_pane_id);
+                    return None;
+                }
+            }
+        }
         if !self.allow_loopback_tabs {
             let host_id = self.panes.get(&pane_id)?.summary.host_id;
             let launch = self.vault.resolve_host_launch(host_id).ok()?;
@@ -1008,6 +1243,7 @@ impl WorkspaceHost for DesktopHost {
         if let Some(closed_tab_id) = out.closed_tab_id {
             self.sftp.close_edit_sessions_for_tab(closed_tab_id);
         }
+        let _ = self.stop_pane_recording(pane_id);
         if let Some(pane) = self.panes.remove(&pane_id) {
             if matches!(pane.backend, Some(TransportBackend::Pooled)) {
                 if let Some(bridge) = self.session_bridge.as_mut() {
@@ -1045,6 +1281,18 @@ impl VaultHost for DesktopHost {
 
     fn command_alert_threshold_secs(&self) -> u64 {
         self.vault.command_alert_threshold_secs()
+    }
+
+    fn prod_auto_record_sessions(&self) -> bool {
+        self.vault.prod_auto_record_sessions()
+    }
+
+    fn session_log_dir(&self) -> Option<String> {
+        self.vault.session_log_dir()
+    }
+
+    fn host_auto_record_session(&self, host_id: HostId) -> Option<bool> {
+        self.vault.host_auto_record_session(host_id)
     }
 
     fn host_summaries(&self) -> Vec<HostSummary> {
@@ -1233,6 +1481,13 @@ impl TickHost for DesktopHost {
             return PtySendResult::Disconnected;
         };
         if let Some(worker) = pane.worker.as_ref() {
+            match &outbound {
+                PtyOutbound::Bytes(bytes) => tap_record_input(&pane.record_tap, bytes),
+                PtyOutbound::Resize { cols, rows, .. } => {
+                    tap_record_resize(&pane.record_tap, *cols, *rows)
+                }
+                PtyOutbound::Signal(_) => {}
+            }
             // Red Line #4: UI thread MUST use non-blocking `try_send`, never `blocking_send`.
             return match worker.bridge.tx_pty_input.try_send(outbound) {
                 Ok(()) => PtySendResult::Sent,
@@ -1382,6 +1637,63 @@ impl TickHost for DesktopHost {
         self.open_pooled_pane_with_launch(launch, target)
     }
 
+    fn open_local_shell_tab(&mut self) -> Result<OpenHostPaneOutcome, String> {
+        let out = self.layout.create_tab(Some("本地终端".to_owned()));
+        let appearance = self.vault.terminal_appearance();
+        match Self::spawn_local_shell_pane(
+            &self.waker_slot,
+            out.tab_id,
+            out.pane_id,
+            true,
+            &appearance,
+        ) {
+            Ok(runtime) => {
+                self.panes.insert(out.pane_id, runtime);
+                self.refresh_focused_metrics_poller();
+                Ok(OpenHostPaneOutcome {
+                    host_id: LOCAL_SHELL_HOST_ID,
+                    tab_id: out.tab_id,
+                    pane_id: out.pane_id,
+                    split_id: None,
+                    parent_pane_id: None,
+                    split_axis: None,
+                    created_tab: true,
+                    visibility: out.visibility,
+                })
+            }
+            Err(err) => {
+                let _ = self.layout.close_tab(out.tab_id);
+                Err(err)
+            }
+        }
+    }
+
+    fn toggle_pane_recording(&mut self, pane_id: PaneId) -> bool {
+        let is_recording = self
+            .panes
+            .get(&pane_id)
+            .is_some_and(|p| p.recorder.is_some());
+        if is_recording {
+            self.stop_pane_recording(pane_id).is_some()
+        } else {
+            self.start_pane_recording(pane_id).is_some()
+        }
+    }
+
+    fn pane_recording_elapsed_secs(&self, pane_id: PaneId) -> Option<u64> {
+        self.panes
+            .get(&pane_id)
+            .and_then(|p| p.recorder.as_ref())
+            .map(SessionRecorderHandle::elapsed_secs)
+    }
+
+    fn pane_recording_path(&self, pane_id: PaneId) -> Option<String> {
+        self.panes
+            .get(&pane_id)
+            .and_then(|p| p.recorder.as_ref())
+            .map(|r| r.path().to_string_lossy().into_owned())
+    }
+
     fn schedule_async_persist_target(&mut self, target: PersistTarget) {
         self.persist_scheduled_count.fetch_add(1, Ordering::Relaxed);
         match target {
@@ -1412,7 +1724,41 @@ impl TickHost for DesktopHost {
     }
 
     fn ingest_vault(&mut self, now_secs: f64) -> bool {
-        self.vault.ingest(now_secs, &mut self.events)
+        let mut changed = self.vault.ingest(now_secs, &mut self.events);
+        while let Ok((host_id, result)) = self.rx_key_deploy_done.try_recv() {
+            self.ssh_key_deploy_in_flight = false;
+            changed = true;
+            let host_label = self
+                .vault
+                .resolve_host_label(host_id)
+                .unwrap_or_else(|| format!("主机 #{}", host_id.0));
+            match result {
+                Ok(ssh_core::DeployKeyOutcome::Added) => {
+                    self.last_ssh_key_deploy_error = None;
+                    self.last_ssh_key_deploy_notice =
+                        Some(format!("已将公钥安全部署至「{host_label}」。"));
+                    self.events.push(AppEvent::SshKeyDeployed {
+                        host_id,
+                        already_present: false,
+                    });
+                }
+                Ok(ssh_core::DeployKeyOutcome::AlreadyPresent) => {
+                    self.last_ssh_key_deploy_error = None;
+                    self.last_ssh_key_deploy_notice =
+                        Some(format!("公钥已存在于「{host_label}」，无需重复写入。"));
+                    self.events.push(AppEvent::SshKeyDeployed {
+                        host_id,
+                        already_present: true,
+                    });
+                }
+                Err(reason) => {
+                    self.last_ssh_key_deploy_notice = None;
+                    self.last_ssh_key_deploy_error = Some(reason.clone());
+                    self.events.push(AppEvent::SshKeyManagerFailed { reason });
+                }
+            }
+        }
+        changed
     }
 
     fn record_vault_activity(&mut self, now_secs: f64) {
@@ -1437,6 +1783,97 @@ impl TickHost for DesktopHost {
 
     fn vault_last_backup_error(&self) -> Option<String> {
         self.vault.last_backup_error()
+    }
+
+    fn ssh_keys(&self) -> Vec<SshKeySummary> {
+        self.vault.ssh_keys()
+    }
+
+    fn known_hosts(&self) -> Vec<KnownHostEntrySummary> {
+        self.vault.known_hosts()
+    }
+
+    fn ssh_keygen_in_flight(&self) -> bool {
+        self.vault.ssh_keygen_in_flight()
+    }
+
+    fn ssh_key_deploy_in_flight(&self) -> bool {
+        self.ssh_key_deploy_in_flight
+    }
+
+    fn ssh_known_hosts_in_flight(&self) -> bool {
+        self.vault.ssh_known_hosts_in_flight()
+    }
+
+    fn last_ssh_key_notice(&self) -> Option<String> {
+        self.last_ssh_key_deploy_notice
+            .clone()
+            .or_else(|| self.vault.last_ssh_key_notice())
+    }
+
+    fn last_ssh_key_error(&self) -> Option<String> {
+        self.last_ssh_key_deploy_error
+            .clone()
+            .or_else(|| self.vault.last_ssh_key_error())
+    }
+
+    fn last_known_hosts_notice(&self) -> Option<String> {
+        self.vault.last_known_hosts_notice()
+    }
+
+    fn last_known_hosts_error(&self) -> Option<String> {
+        self.vault.last_known_hosts_error()
+    }
+
+    fn handle_deploy_public_key(&mut self, host_id: HostId, public_key_openssh: String) -> bool {
+        if self.ssh_key_deploy_in_flight {
+            return false;
+        }
+        let canonical = match ssh_core::validate_openssh_public_key(&public_key_openssh) {
+            Ok(key) => key,
+            Err(err) => {
+                let reason = err.to_string();
+                self.last_ssh_key_deploy_notice = None;
+                self.last_ssh_key_deploy_error = Some(reason.clone());
+                self.events.push(AppEvent::SshKeyManagerFailed { reason });
+                return true;
+            }
+        };
+        let launch = match self.vault.resolve_host_launch(host_id) {
+            Ok(launch) => launch,
+            Err(reason) => {
+                self.last_ssh_key_deploy_notice = None;
+                self.last_ssh_key_deploy_error = Some(reason.clone());
+                self.events.push(AppEvent::SshKeyManagerFailed { reason });
+                return true;
+            }
+        };
+        Self::record_jump_hop_labels(&mut self.extra_host_labels, &launch);
+        let bridge = self
+            .session_bridge
+            .get_or_insert_with(|| DesktopSessionBridge::new(Arc::clone(&self.waker_slot)));
+        let rt_handle = bridge.runtime_handle();
+        let pool = bridge.pool().clone();
+        let tx_done = self.tx_key_deploy_done.clone();
+        let waker_slot = Arc::clone(&self.waker_slot);
+
+        self.ssh_key_deploy_in_flight = true;
+        self.last_ssh_key_deploy_notice = None;
+        self.last_ssh_key_deploy_error = None;
+
+        rt_handle.spawn(async move {
+            let outcome = match pool.acquire_session(&launch.connect).await {
+                Ok(transport) => ssh_core::deploy_public_key_over_transport(&transport, &canonical)
+                    .await
+                    .map_err(|err| err.to_string()),
+                Err(err) => Err(format!("连接目标主机失败：{err}")),
+            };
+            let _ = tx_done.try_send((host_id, outcome));
+            if let Some(waker) = waker_slot.lock().as_ref() {
+                waker();
+            }
+        });
+        true
     }
 
     fn handle_sftp_command(&mut self, cmd: AppCommand) -> bool {

@@ -214,6 +214,8 @@ pub fn scene_cmdk_quick_connect(app: &mut DesktopApp) {
                 .map(|j| j.iter().map(|s| (*s).to_owned()).collect()),
             auth_mode: app_kernel::HostAuthMode::Agent,
             identity_file: None,
+            fido2_application: None,
+            fido2_require_pin: false,
             password: None,
             passphrase: None,
             totp_secret: None,
@@ -223,6 +225,13 @@ pub fn scene_cmdk_quick_connect(app: &mut DesktopApp) {
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            proxy_mode: app_kernel::HostProxyMode::Direct,
+            proxy_host: None,
+            proxy_port: None,
+            proxy_username: None,
+            proxy_password: None,
+            clear_proxy_password: false,
+            proxy_command: None,
         });
     }
 
@@ -642,6 +651,8 @@ fn seed_design_fleet(app: &mut DesktopApp) -> Vec<HostId> {
                 .map(|j| j.iter().map(|s| (*s).to_owned()).collect()),
             auth_mode: app_kernel::HostAuthMode::PrivateKey,
             identity_file: Some("~/.ssh/id_ed25519".to_owned()),
+            fido2_application: None,
+            fido2_require_pin: false,
             password: None,
             passphrase: None,
             totp_secret: None,
@@ -651,6 +662,13 @@ fn seed_design_fleet(app: &mut DesktopApp) -> Vec<HostId> {
             strict_danger_guard: spec.env == Environment::Prod,
             auto_expect: false,
             auto_tmux_session: None,
+            proxy_mode: app_kernel::HostProxyMode::Direct,
+            proxy_host: None,
+            proxy_port: None,
+            proxy_username: None,
+            proxy_password: None,
+            clear_proxy_password: false,
+            proxy_command: None,
         }) {
             ids.push(hid);
         }

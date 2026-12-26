@@ -556,7 +556,7 @@ async fn fido2_pin_and_touch_challenges_bridge_oneshot_and_redact_pin_debug() {
     assert_eq!(pin_challenge.host_id, HostId(53));
     assert!(matches!(
         pin_challenge.kind,
-        AuthChallengeKind::Passphrase { ref key_label } if key_label.contains("SoloKey-Pro")
+        AuthChallengeKind::Fido2Pin { ref device_label } if device_label.contains("SoloKey-Pro")
     ));
     pin_challenge
         .reply
@@ -570,7 +570,10 @@ async fn fido2_pin_and_touch_challenges_bridge_oneshot_and_redact_pin_debug() {
             .expect("touch challenge missing");
     assert!(matches!(
         touch_challenge.kind,
-        AuthChallengeKind::KeyboardInteractive { ref prompt } if prompt.contains("SoloKey-Pro")
+        AuthChallengeKind::Fido2Touch {
+            ref device_label,
+            ref application,
+        } if device_label.contains("SoloKey-Pro") && application == "ssh:prod"
     ));
     touch_challenge
         .reply
@@ -603,4 +606,184 @@ async fn fido2_pin_and_touch_challenges_bridge_oneshot_and_redact_pin_debug() {
 
     server_task.abort();
     let _ = fs::remove_dir_all(kh_path.parent().unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fido2_sk_key_handle_file_authenticates_and_touch_cancel_aborts_pending_assertion() {
+    use russh::keys::ssh_key::LineEnding;
+    use russh::keys::ssh_key::private::{KeypairData, SkEd25519 as SkPrivEd25519};
+    use russh::keys::ssh_key::public::KeyData;
+    use ssh_core::fido2::{
+        Fido2Assertion, Fido2Authenticator, Fido2SignRequest, SSH_SK_USER_PRESENCE_REQD,
+        SoftwareSkEd25519Authenticator,
+    };
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::AtomicBool;
+
+    let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("host key");
+    let backing_key =
+        PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("backing ed25519 key");
+    let auth_dev = Arc::new(
+        SoftwareSkEd25519Authenticator::new(backing_key, "ssh:corp", "YubiKey-5-NFC")
+            .expect("sk authenticator")
+            .with_touch_prompt(true),
+    );
+    let sk_pubkey = auth_dev.public_key().clone();
+    let KeyData::SkEd25519(sk_pub_inner) = sk_pubkey.key_data() else {
+        panic!("expected SkEd25519");
+    };
+
+    // Write a genuine OpenSSH `sk-ssh-ed25519@openssh.com` private key handle file to temp dir.
+    let sk_priv = SkPrivEd25519::new(
+        sk_pub_inner.clone(),
+        SSH_SK_USER_PRESENCE_REQD,
+        vec![0xDE, 0xAD, 0xBE, 0xEF, 0x42],
+    )
+    .expect("sk private key handle");
+    let sk_key_file_priv = PrivateKey::new(KeypairData::SkEd25519(sk_priv), "ops@yubikey")
+        .expect("wrap sk private key");
+    let kh_path = temp_known_hosts_path("fido2-file-handle");
+    let dir = kh_path.parent().unwrap();
+    fs::create_dir_all(dir).expect("create dir");
+    let sk_key_path = dir.join("id_ed25519_sk");
+    let pem = sk_key_file_priv
+        .to_openssh(LineEnding::LF)
+        .expect("encode sk pem");
+    fs::write(&sk_key_path, pem.as_bytes()).expect("write sk key file");
+
+    let verified_count = Arc::new(AtomicU64::new(0));
+    let (addr, server_task) = start_fido2_server(
+        host_key.clone(),
+        Fido2TestServer {
+            allowed_user: "sk-file-ops".to_owned(),
+            allowed_pubkey: sk_pubkey.clone(),
+            verified_sk_count: Arc::clone(&verified_count),
+        },
+    )
+    .await;
+    ssh_core::known_hosts::append_known_host(
+        &addr.ip().to_string(),
+        addr.port(),
+        host_key.public_key(),
+        &kh_path,
+    )
+    .expect("seed known_hosts");
+
+    // 1. Happy path via `SshAuthMethod::Fido2File` reading the OpenSSH `sk-*` key handle file.
+    let mut cfg = SshConnectConfig::new(
+        HostId(54),
+        addr.ip().to_string(),
+        addr.port(),
+        "sk-file-ops",
+        SshAuthMethod::Fido2File {
+            path: sk_key_path.clone(),
+            passphrase: None,
+            application_override: None,
+            user_verification_required: false,
+            authenticator: Some(auth_dev.clone()),
+        },
+    );
+    cfg.known_hosts_path = Some(kh_path.clone());
+
+    let mut session = spawn_ssh_session(&tokio::runtime::Handle::current(), cfg, || {});
+    let touch = tokio::time::timeout(Duration::from_secs(5), session.rx_auth_challenges.recv())
+        .await
+        .expect("touch timeout")
+        .expect("touch challenge");
+    assert!(matches!(
+        touch.kind,
+        AuthChallengeKind::Fido2Touch {
+            ref device_label,
+            ref application,
+        } if device_label == "YubiKey-5-NFC" && application == "ssh:corp"
+    ));
+    touch
+        .reply
+        .send(AuthResponse::Accept)
+        .expect("accept touch");
+    wait_connected(&mut session.rx_events).await;
+    assert_eq!(verified_count.load(Ordering::SeqCst), 1);
+    session.handle.abort();
+
+    // 2. OS-managed pending hardware prompt: rejecting Fido2Touch invokes `cancel_pending()` cleanly!
+    struct BlockingOsAuthenticator {
+        cancelled: Arc<AtomicBool>,
+    }
+    impl Fido2Authenticator for BlockingOsAuthenticator {
+        fn label(&self) -> &str {
+            "Mock-Win-WebAuthn"
+        }
+        fn requires_touch_prompt(&self) -> bool {
+            true
+        }
+        fn manages_os_prompt(&self) -> bool {
+            true
+        }
+        fn cancel_pending(&self) {
+            self.cancelled.store(true, Ordering::SeqCst);
+        }
+        fn sign_assertion(
+            &self,
+            _request: Fido2SignRequest,
+        ) -> Pin<Box<dyn Future<Output = Result<Fido2Assertion, ssh_core::SshError>> + Send + '_>>
+        {
+            Box::pin(async {
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                Err(ssh_core::SshError::HandshakeCancelled)
+            })
+        }
+    }
+
+    let cancelled_flag = Arc::new(AtomicBool::new(false));
+    let mut cancel_cfg = SshConnectConfig::new(
+        HostId(55),
+        addr.ip().to_string(),
+        addr.port(),
+        "sk-file-ops",
+        SshAuthMethod::Fido2File {
+            path: sk_key_path,
+            passphrase: None,
+            application_override: None,
+            user_verification_required: false,
+            authenticator: Some(Arc::new(BlockingOsAuthenticator {
+                cancelled: Arc::clone(&cancelled_flag),
+            })),
+        },
+    );
+    cancel_cfg.known_hosts_path = Some(kh_path.clone());
+
+    let mut cancel_session =
+        spawn_ssh_session(&tokio::runtime::Handle::current(), cancel_cfg, || {});
+    let touch2 = tokio::time::timeout(
+        Duration::from_secs(5),
+        cancel_session.rx_auth_challenges.recv(),
+    )
+    .await
+    .expect("os touch timeout")
+    .expect("os touch challenge");
+    assert!(matches!(
+        touch2.kind,
+        AuthChallengeKind::Fido2Touch { ref device_label, .. } if device_label == "Mock-Win-WebAuthn"
+    ));
+    touch2
+        .reply
+        .send(AuthResponse::Reject)
+        .expect("cancel touch");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while !cancel_session.handle.is_finished() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        cancelled_flag.load(Ordering::SeqCst),
+        "cancelling Fido2Touch modal must invoke authenticator.cancel_pending()"
+    );
+    assert!(
+        cancel_session.handle.is_finished(),
+        "cancelled FIDO2 handshake task must terminate promptly"
+    );
+
+    server_task.abort();
+    let _ = fs::remove_dir_all(dir);
 }

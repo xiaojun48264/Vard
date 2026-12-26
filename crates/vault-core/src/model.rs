@@ -4,8 +4,8 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use app_kernel::{
-    DEFAULT_COMMAND_ALERT_THRESHOLD_SECS, Environment, HostAuthMode, HostId, PluginSettings,
-    TerminalAppearanceSettings,
+    DEFAULT_COMMAND_ALERT_THRESHOLD_SECS, Environment, HostAuthMode, HostId, HostProxyMode,
+    HostProxySummary, PluginSettings, TerminalAppearanceSettings,
 };
 pub use app_kernel::{GroupId, SnippetId, TunnelId};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -43,6 +43,45 @@ pub struct HostGroup {
     pub parent_id: Option<GroupId>,
 }
 
+/// Outbound proxy configuration persisted encrypted inside the **Vault** (NEVER exported to
+/// `config.d/vard.conf`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultProxyConfig {
+    #[serde(default)]
+    pub mode: HostProxyMode,
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub username: Option<String>,
+    #[serde(default)]
+    pub password: Option<SecretString>,
+    #[serde(default)]
+    pub command: Option<String>,
+}
+
+impl VaultProxyConfig {
+    pub fn to_summary(&self) -> HostProxySummary {
+        HostProxySummary {
+            mode: self.mode,
+            host: self.host.clone(),
+            port: self.port,
+            username: self.username.clone(),
+            has_saved_password: self.password.as_ref().is_some_and(|p| !p.is_empty()),
+            command: self.command.clone(),
+        }
+    }
+}
+
+impl Zeroize for VaultProxyConfig {
+    fn zeroize(&mut self) {
+        if let Some(pw) = self.password.as_mut() {
+            pw.zeroize();
+        }
+    }
+}
+
 /// Host entry stored in the encrypted **Vault** (primary source of truth per ADR-0002).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultHostEntry {
@@ -68,6 +107,12 @@ pub struct VaultHostEntry {
     pub auth_mode: Option<HostAuthMode>,
     /// Path to private key identity file (path only; passphrase is stored separately).
     pub identity_file: Option<String>,
+    /// Optional FIDO2/U2F OpenSSH application override (e.g. `ssh:prod`; `None` uses key file's default).
+    #[serde(default)]
+    pub fido2_application: Option<String>,
+    /// Whether to require hardware User Verification (PIN / biometric) during FIDO2 signing.
+    #[serde(default)]
+    pub fido2_require_pin: bool,
     /// Sensitive password (NEVER exported to plaintext SSH config).
     pub password: Option<SecretString>,
     /// Sensitive private key passphrase (NEVER exported to plaintext SSH config).
@@ -87,6 +132,13 @@ pub struct VaultHostEntry {
     /// Optional remote `tmux` session name to attach/reattach automatically after reconnect.
     #[serde(default)]
     pub auto_tmux_session: Option<String>,
+    /// Optional per-**Host** outbound proxy (`HTTP CONNECT` / `SOCKS5` / `ProxyCommand`) override.
+    /// `None` inherits read-only `ProxyCommand` from `~/.ssh/config` if present.
+    #[serde(default)]
+    pub proxy: Option<VaultProxyConfig>,
+    /// Optional per-**Host** `.cast` session recording override (`None` inherits global policy).
+    #[serde(default)]
+    pub auto_record_session: Option<bool>,
 }
 
 impl Zeroize for VaultHostEntry {
@@ -99,6 +151,9 @@ impl Zeroize for VaultHostEntry {
         }
         if let Some(totp) = self.totp_secret.as_mut() {
             totp.zeroize();
+        }
+        if let Some(proxy) = self.proxy.as_mut() {
+            proxy.zeroize();
         }
     }
 }
@@ -178,6 +233,14 @@ pub struct VaultSettings {
     /// Minimum command duration (seconds) before a background **Tab** alerts on exit 0.
     #[serde(default = "default_command_alert_threshold_secs")]
     pub command_alert_threshold_secs: u64,
+    /// Opt-in automatic `.cast` session recording for newly opened `prod` **Panes**
+    /// (defaults to `false`: manual start/stop by default).
+    #[serde(default)]
+    pub prod_auto_record_sessions: bool,
+    /// Optional custom directory for `.cast` session recordings (`None` defaults to
+    /// `~/.vard/recordings`).
+    #[serde(default)]
+    pub session_log_dir: Option<String>,
 }
 
 impl Default for VaultSettings {
@@ -189,6 +252,8 @@ impl Default for VaultSettings {
             plugins: PluginSettings::default(),
             terminal_appearance: TerminalAppearanceSettings::default(),
             command_alert_threshold_secs: DEFAULT_COMMAND_ALERT_THRESHOLD_SECS,
+            prod_auto_record_sessions: false,
+            session_log_dir: None,
         }
     }
 }

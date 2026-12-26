@@ -4,8 +4,8 @@
 use std::fmt;
 
 use app_kernel::{
-    Environment, GroupId, HostAuthMode, HostDraft, HostId, HostSource, HostSummary, RedactedString,
-    totp_preview_at, validate_totp_base32,
+    Environment, GroupId, HostAuthMode, HostDraft, HostId, HostProxyMode, HostSource, HostSummary,
+    RedactedString, totp_preview_at, validate_totp_base32,
 };
 use rune::TextEdit;
 use rune_kit::ComboboxState;
@@ -48,6 +48,8 @@ pub struct HostEditorState {
     pub has_saved_totp: bool,
     pub clear_totp_secret: bool,
     pub identity_file: String,
+    pub fido2_application: String,
+    pub fido2_require_pin: bool,
     pub password: String,
     pub passphrase: String,
     pub totp_secret: String,
@@ -58,6 +60,14 @@ pub struct HostEditorState {
     pub strict_danger_guard: bool,
     pub auto_expect: bool,
     pub auto_tmux_session: Option<String>,
+    pub proxy_mode: HostProxyMode,
+    pub proxy_host: String,
+    pub proxy_port: String,
+    pub proxy_username: String,
+    pub proxy_password: String,
+    pub has_saved_proxy_password: bool,
+    pub clear_proxy_password: bool,
+    pub proxy_command: String,
     pub advanced_expanded: bool,
     pub active_field: HostEditorField,
     pub validation_error: Option<String>,
@@ -72,6 +82,12 @@ pub struct HostEditorState {
     pub passphrase_edit: TextEdit,
     pub totp_secret_edit: TextEdit,
     pub auto_tmux_session_edit: TextEdit,
+    pub proxy_host_edit: TextEdit,
+    pub proxy_port_edit: TextEdit,
+    pub proxy_username_edit: TextEdit,
+    pub proxy_password_edit: TextEdit,
+    pub proxy_command_edit: TextEdit,
+    pub fido2_application_edit: TextEdit,
 }
 
 impl fmt::Debug for HostEditorState {
@@ -98,6 +114,13 @@ impl fmt::Debug for HostEditorState {
             .field("strict_danger_guard", &self.strict_danger_guard)
             .field("auto_expect", &self.auto_expect)
             .field("auto_tmux_session", &self.auto_tmux_session)
+            .field("proxy_mode", &self.proxy_mode)
+            .field("proxy_host", &self.proxy_host)
+            .field("proxy_port", &self.proxy_port)
+            .field("proxy_username", &self.proxy_username)
+            .field("proxy_password", &"[REDACTED]")
+            .field("has_saved_proxy_password", &self.has_saved_proxy_password)
+            .field("proxy_command", &self.proxy_command)
             .field("advanced_expanded", &self.advanced_expanded)
             .field("active_field", &self.active_field)
             .field("validation_error", &self.validation_error)
@@ -133,6 +156,8 @@ impl HostEditorState {
             has_saved_totp: false,
             clear_totp_secret: false,
             identity_file: String::new(),
+            fido2_application: String::new(),
+            fido2_require_pin: false,
             password: String::new(),
             passphrase: String::new(),
             totp_secret: String::new(),
@@ -143,6 +168,14 @@ impl HostEditorState {
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            proxy_mode: HostProxyMode::Direct,
+            proxy_host: String::new(),
+            proxy_port: String::new(),
+            proxy_username: String::new(),
+            proxy_password: String::new(),
+            has_saved_proxy_password: false,
+            clear_proxy_password: false,
+            proxy_command: String::new(),
             advanced_expanded: false,
             active_field: HostEditorField::Alias,
             validation_error: None,
@@ -157,6 +190,12 @@ impl HostEditorState {
             passphrase_edit: TextEdit::default(),
             totp_secret_edit: TextEdit::default(),
             auto_tmux_session_edit: TextEdit::default(),
+            proxy_host_edit: TextEdit::default(),
+            proxy_port_edit: TextEdit::default(),
+            proxy_username_edit: TextEdit::default(),
+            proxy_password_edit: TextEdit::default(),
+            proxy_command_edit: TextEdit::default(),
+            fido2_application_edit: TextEdit::default(),
         };
         self.sync_edits_from_strings();
     }
@@ -188,6 +227,8 @@ impl HostEditorState {
             has_saved_totp: host.has_saved_totp,
             clear_totp_secret: false,
             identity_file: host.identity_file.clone().unwrap_or_default(),
+            fido2_application: host.fido2_application.clone().unwrap_or_default(),
+            fido2_require_pin: host.fido2_require_pin,
             password: String::new(),
             passphrase: String::new(),
             totp_secret: String::new(),
@@ -198,6 +239,14 @@ impl HostEditorState {
             strict_danger_guard: host.strict_danger_guard,
             auto_expect: host.auto_expect,
             auto_tmux_session: host.auto_tmux_session.clone(),
+            proxy_mode: host.proxy.mode,
+            proxy_host: host.proxy.host.clone().unwrap_or_default(),
+            proxy_port: host.proxy.port.map(|p| p.to_string()).unwrap_or_default(),
+            proxy_username: host.proxy.username.clone().unwrap_or_default(),
+            proxy_password: String::new(),
+            has_saved_proxy_password: host.proxy.has_saved_password,
+            clear_proxy_password: false,
+            proxy_command: host.proxy.command.clone().unwrap_or_default(),
             advanced_expanded: false,
             active_field: HostEditorField::Label,
             validation_error: None,
@@ -212,6 +261,12 @@ impl HostEditorState {
             passphrase_edit: TextEdit::default(),
             totp_secret_edit: TextEdit::default(),
             auto_tmux_session_edit: TextEdit::default(),
+            proxy_host_edit: TextEdit::default(),
+            proxy_port_edit: TextEdit::default(),
+            proxy_username_edit: TextEdit::default(),
+            proxy_password_edit: TextEdit::default(),
+            proxy_command_edit: TextEdit::default(),
+            fido2_application_edit: TextEdit::default(),
         };
         self.sync_edits_from_strings();
     }
@@ -251,6 +306,25 @@ impl HostEditorState {
         if self.auto_tmux_session_edit.text != tmux_str {
             self.auto_tmux_session_edit.replace_text(tmux_str);
         }
+        if self.proxy_host_edit.text != self.proxy_host {
+            self.proxy_host_edit.replace_text(&self.proxy_host);
+        }
+        if self.proxy_port_edit.text != self.proxy_port {
+            self.proxy_port_edit.replace_text(&self.proxy_port);
+        }
+        if self.proxy_username_edit.text != self.proxy_username {
+            self.proxy_username_edit.replace_text(&self.proxy_username);
+        }
+        if self.proxy_password_edit.text != self.proxy_password {
+            self.proxy_password_edit.replace_text(&self.proxy_password);
+        }
+        if self.proxy_command_edit.text != self.proxy_command {
+            self.proxy_command_edit.replace_text(&self.proxy_command);
+        }
+        if self.fido2_application_edit.text != self.fido2_application {
+            self.fido2_application_edit
+                .replace_text(&self.fido2_application);
+        }
     }
 
     pub fn sync_strings_from_edits(&mut self) {
@@ -278,6 +352,24 @@ impl HostEditorState {
         }
         self.auto_tmux_session = (!self.auto_tmux_session_edit.text.is_empty())
             .then(|| self.auto_tmux_session_edit.text.clone());
+        self.proxy_host = self.proxy_host_edit.text.clone();
+        let filtered_proxy_port: String = self
+            .proxy_port_edit
+            .text
+            .chars()
+            .filter(char::is_ascii_digit)
+            .collect();
+        if filtered_proxy_port != self.proxy_port_edit.text {
+            self.proxy_port_edit.replace_text(&filtered_proxy_port);
+        }
+        self.proxy_port = filtered_proxy_port;
+        self.proxy_username = self.proxy_username_edit.text.clone();
+        self.proxy_password = self.proxy_password_edit.text.clone();
+        if !self.proxy_password.is_empty() {
+            self.clear_proxy_password = false;
+        }
+        self.proxy_command = self.proxy_command_edit.text.clone();
+        self.fido2_application = self.fido2_application_edit.text.clone();
         self.validation_error = None;
     }
 
@@ -294,6 +386,12 @@ impl HostEditorState {
             HostEditorField::Passphrase => &self.passphrase_edit,
             HostEditorField::TotpSecret => &self.totp_secret_edit,
             HostEditorField::AutoTmuxSession => &self.auto_tmux_session_edit,
+            HostEditorField::ProxyHost => &self.proxy_host_edit,
+            HostEditorField::ProxyPort => &self.proxy_port_edit,
+            HostEditorField::ProxyUsername => &self.proxy_username_edit,
+            HostEditorField::ProxyPassword => &self.proxy_password_edit,
+            HostEditorField::ProxyCommand => &self.proxy_command_edit,
+            HostEditorField::Fido2Application => &self.fido2_application_edit,
         }
     }
 
@@ -310,6 +408,12 @@ impl HostEditorState {
             HostEditorField::Passphrase => &mut self.passphrase_edit,
             HostEditorField::TotpSecret => &mut self.totp_secret_edit,
             HostEditorField::AutoTmuxSession => &mut self.auto_tmux_session_edit,
+            HostEditorField::ProxyHost => &mut self.proxy_host_edit,
+            HostEditorField::ProxyPort => &mut self.proxy_port_edit,
+            HostEditorField::ProxyUsername => &mut self.proxy_username_edit,
+            HostEditorField::ProxyPassword => &mut self.proxy_password_edit,
+            HostEditorField::ProxyCommand => &mut self.proxy_command_edit,
+            HostEditorField::Fido2Application => &mut self.fido2_application_edit,
         }
     }
 
@@ -317,12 +421,32 @@ impl HostEditorState {
         self.password.zeroize();
         self.passphrase.zeroize();
         self.totp_secret.zeroize();
+        self.proxy_password.zeroize();
         self.password_edit.text.zeroize();
         self.password_edit.clear();
         self.passphrase_edit.text.zeroize();
         self.passphrase_edit.clear();
         self.totp_secret_edit.text.zeroize();
         self.totp_secret_edit.clear();
+        self.proxy_password_edit.text.zeroize();
+        self.proxy_password_edit.clear();
+    }
+
+    pub fn clear_proxy_password(&mut self) -> bool {
+        let had_input =
+            !self.proxy_password.is_empty() || !self.proxy_password_edit.text.is_empty();
+        let will_mark_clear = self.has_saved_proxy_password && !self.clear_proxy_password;
+        if !had_input && !will_mark_clear {
+            return false;
+        }
+        self.proxy_password.zeroize();
+        self.proxy_password_edit.text.zeroize();
+        self.proxy_password_edit.clear();
+        if self.has_saved_proxy_password {
+            self.clear_proxy_password = true;
+        }
+        self.validation_error = None;
+        true
     }
 
     pub fn clear_totp(&mut self) -> bool {
@@ -385,10 +509,18 @@ impl HostEditorState {
         self.advanced_expanded = false;
         self.has_saved_totp = false;
         self.clear_totp_secret = false;
+        self.has_saved_proxy_password = false;
+        self.clear_proxy_password = false;
         self.saved_totp_preview = None;
         self.live_totp_preview = None;
         self.zeroize_secrets();
         self.auto_tmux_session_edit.clear();
+        self.proxy_host_edit.clear();
+        self.proxy_port_edit.clear();
+        self.proxy_username_edit.clear();
+        self.proxy_command_edit.clear();
+        self.fido2_application_edit.clear();
+        self.fido2_require_pin = false;
     }
 
     pub fn active_text_mut(&mut self) -> &mut String {
@@ -406,11 +538,20 @@ impl HostEditorState {
             HostEditorField::AutoTmuxSession => {
                 self.auto_tmux_session.get_or_insert_with(String::new)
             }
+            HostEditorField::ProxyHost => &mut self.proxy_host,
+            HostEditorField::ProxyPort => &mut self.proxy_port,
+            HostEditorField::ProxyUsername => &mut self.proxy_username,
+            HostEditorField::ProxyPassword => &mut self.proxy_password,
+            HostEditorField::ProxyCommand => &mut self.proxy_command,
+            HostEditorField::Fido2Application => &mut self.fido2_application,
         }
     }
 
     pub fn push_text(&mut self, input: &str) -> bool {
-        let is_port = self.active_field == HostEditorField::Port;
+        let is_port = matches!(
+            self.active_field,
+            HostEditorField::Port | HostEditorField::ProxyPort
+        );
         let buf = self.active_text_mut();
         let mut pushed = false;
         for ch in input.chars() {
@@ -499,14 +640,16 @@ impl HostEditorState {
             let trimmed = self.user.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         };
-        let (identity_file, password, passphrase) = match self.auth_mode {
+        let (identity_file, fido2_application, fido2_require_pin, password, passphrase) = match self
+            .auth_mode
+        {
             HostAuthMode::Password => {
                 if self.password.is_empty() && !self.has_saved_password {
                     return Err("请输入登录密码，或切换为「询问密码」认证方式".to_owned());
                 }
                 let pw =
                     (!self.password.is_empty()).then(|| RedactedString::new(self.password.clone()));
-                (None, pw, None)
+                (None, None, false, pw, None)
             }
             HostAuthMode::PrivateKey => {
                 let idf = {
@@ -515,9 +658,24 @@ impl HostEditorState {
                 };
                 let pp = (!self.passphrase.is_empty())
                     .then(|| RedactedString::new(self.passphrase.clone()));
-                (idf, None, pp)
+                (idf, None, false, None, pp)
             }
-            HostAuthMode::PasswordPrompt | HostAuthMode::Agent => (None, None, None),
+            HostAuthMode::Fido2 => {
+                let idf = self.identity_file.trim().to_owned();
+                if idf.is_empty() {
+                    return Err(
+                        "请选择 OpenSSH 硬件安全密钥句柄文件（例如 id_ed25519_sk）".to_owned()
+                    );
+                }
+                let app = {
+                    let trimmed = self.fido2_application.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                };
+                let pp = (!self.passphrase.is_empty())
+                    .then(|| RedactedString::new(self.passphrase.clone()));
+                (Some(idf), app, self.fido2_require_pin, None, pp)
+            }
+            HostAuthMode::PasswordPrompt | HostAuthMode::Agent => (None, None, false, None, None),
         };
         let jump_hops: Vec<String> = self
             .jump_chain
@@ -548,6 +706,46 @@ impl HostEditorState {
         };
         let clear_totp_secret = self.clear_totp_secret && totp_secret.is_none();
 
+        let (
+            proxy_host,
+            proxy_port,
+            proxy_username,
+            proxy_password,
+            clear_proxy_password,
+            proxy_command,
+        ) = match self.proxy_mode {
+            HostProxyMode::Direct => (None, None, None, None, true, None),
+            HostProxyMode::HttpConnect | HostProxyMode::Socks5 => {
+                let phost = self.proxy_host.trim().to_owned();
+                if phost.is_empty() {
+                    return Err("请输入代理服务器地址".to_owned());
+                }
+                let pport = self
+                    .proxy_port
+                    .trim()
+                    .parse::<u16>()
+                    .map_err(|_| "代理端口必须是 1 到 65535 之间的有效数字".to_owned())?;
+                if pport == 0 {
+                    return Err("代理端口号必须大于 0".to_owned());
+                }
+                let puser = {
+                    let t = self.proxy_username.trim();
+                    (!t.is_empty()).then(|| t.to_owned())
+                };
+                let ppw = (!self.proxy_password.is_empty())
+                    .then(|| RedactedString::new(self.proxy_password.clone()));
+                let clear_pw = self.clear_proxy_password && ppw.is_none();
+                (Some(phost), Some(pport), puser, ppw, clear_pw, None)
+            }
+            HostProxyMode::ProxyCommand => {
+                let cmd = self.proxy_command.trim().to_owned();
+                if cmd.is_empty() {
+                    return Err("请输入 ProxyCommand 命令模板（支持 %h / %p / %r）".to_owned());
+                }
+                (None, None, None, None, true, Some(cmd))
+            }
+        };
+
         Ok(HostDraft {
             host_id: self.editing_host_id,
             alias,
@@ -561,6 +759,8 @@ impl HostEditorState {
             jump_chain,
             auth_mode: self.auth_mode,
             identity_file,
+            fido2_application,
+            fido2_require_pin,
             password,
             passphrase,
             totp_secret,
@@ -575,6 +775,13 @@ impl HostEditorState {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
+            proxy_mode: self.proxy_mode,
+            proxy_host,
+            proxy_port,
+            proxy_username,
+            proxy_password,
+            clear_proxy_password,
+            proxy_command,
         })
     }
 }

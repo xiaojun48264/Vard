@@ -11,7 +11,8 @@ use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use app_kernel::{
-    Environment, GroupId, HostAuthMode, HostId, HostSource, HostSummary, OpenHostTarget,
+    Environment, GroupId, HostAuthMode, HostId, HostProxyMode, HostSource, HostSummary,
+    OpenHostTarget,
 };
 use app_kit::{
     COMBOBOX_OPTION_SLOT_HEIGHT, EnvironmentTokens, QUICK_CONNECT_OPTION_PILL_HEIGHT,
@@ -51,7 +52,10 @@ pub const HOST_EDITOR_AUTH_INDICATOR_KEY: &str = "host-editor-auth-indicator";
 pub const HOST_EDITOR_AUTH_PASSWORD_BTN_KEY: &str = "host-editor-auth-password";
 pub const HOST_EDITOR_AUTH_PRIVATE_KEY_BTN_KEY: &str = "host-editor-auth-private-key";
 pub const HOST_EDITOR_AUTH_PROMPT_BTN_KEY: &str = "host-editor-auth-prompt";
+pub const HOST_EDITOR_AUTH_FIDO2_BTN_KEY: &str = "host-editor-auth-fido2";
 pub const HOST_EDITOR_AUTH_AGENT_BTN_KEY: &str = "host-editor-auth-agent";
+pub const HOST_EDITOR_FIDO2_APP_FIELD_KEY: &str = "host-editor-field-Fido2Application";
+pub const HOST_EDITOR_FIDO2_PIN_TOGGLE_KEY: &str = "host-editor-fido2-pin-toggle";
 pub const HOST_EDITOR_ENV_ROW_KEY: &str = "host-editor-env-row";
 pub const HOST_EDITOR_ENV_INDICATOR_KEY: &str = "host-editor-env-indicator";
 pub const HOST_EDITOR_GROUP_ROW_KEY: &str = "host-editor-group-row";
@@ -71,6 +75,17 @@ pub const HOST_EDITOR_AUTO_TMUX_FIELD_KEY: &str = "host-editor-field-AutoTmuxSes
 pub const HOST_EDITOR_FORWARD_AGENT_TOGGLE_KEY: &str = "host-editor-forward-agent-toggle";
 pub const HOST_EDITOR_STRICT_DANGER_TOGGLE_KEY: &str = "host-editor-strict-danger-toggle";
 pub const HOST_EDITOR_AUTO_EXPECT_TOGGLE_KEY: &str = "host-editor-auto-expect-toggle";
+pub const HOST_EDITOR_PROXY_ROW_KEY: &str = "host-editor-proxy-row";
+pub const HOST_EDITOR_PROXY_DIRECT_BTN_KEY: &str = "host-editor-proxy-direct";
+pub const HOST_EDITOR_PROXY_HTTP_BTN_KEY: &str = "host-editor-proxy-http";
+pub const HOST_EDITOR_PROXY_SOCKS5_BTN_KEY: &str = "host-editor-proxy-socks5";
+pub const HOST_EDITOR_PROXY_PROXYCMD_BTN_KEY: &str = "host-editor-proxy-command";
+pub const HOST_EDITOR_PROXY_HOST_FIELD_KEY: &str = "host-editor-field-ProxyHost";
+pub const HOST_EDITOR_PROXY_PORT_FIELD_KEY: &str = "host-editor-field-ProxyPort";
+pub const HOST_EDITOR_PROXY_USER_FIELD_KEY: &str = "host-editor-field-ProxyUsername";
+pub const HOST_EDITOR_PROXY_PASS_FIELD_KEY: &str = "host-editor-field-ProxyPassword";
+pub const HOST_EDITOR_PROXY_PASS_CLEAR_BTN_KEY: &str = "host-editor-proxy-pass-clear";
+pub const HOST_EDITOR_PROXY_CMD_FIELD_KEY: &str = "host-editor-field-ProxyCommand";
 pub const HOST_GROUP_EDITOR_PANEL_KEY: &str = "host-group-editor-panel";
 
 pub fn host_group_delete_btn_key(group_id: GroupId) -> String {
@@ -81,6 +96,7 @@ pub const SIDEBAR_ROW_HEIGHT: f32 = 42.0;
 
 /// Target metadata passed to Tier 4 when a user right-clicks a Host, Group, or empty sidebar area.
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum HostTreeContextTarget {
     Host(HostSummary),
     Group {
@@ -1240,7 +1256,8 @@ pub fn build_host_editor_overlay<S: 'static>(
         HostAuthMode::Password => 0usize,
         HostAuthMode::PrivateKey => 1usize,
         HostAuthMode::PasswordPrompt => 2usize,
-        HostAuthMode::Agent => 3usize,
+        HostAuthMode::Fido2 => 3usize,
+        HostAuthMode::Agent => 4usize,
     };
     let auth_indicator = el()
         .key(HOST_EDITOR_AUTH_INDICATOR_KEY)
@@ -1294,7 +1311,7 @@ pub fn build_host_editor_overlay<S: 'static>(
         .fill(tokens.chrome_bg)
         .border(1.0, tokens.border_hairline)
         .items_center()
-        .equal_columns(4)
+        .equal_columns(5)
         .child(auth_indicator)
         .child(auth_seg_btn(
             0,
@@ -1316,6 +1333,12 @@ pub fn build_host_editor_overlay<S: 'static>(
         ))
         .child(auth_seg_btn(
             3,
+            HostAuthMode::Fido2,
+            HOST_EDITOR_AUTH_FIDO2_BTN_KEY,
+            "硬件密钥",
+        ))
+        .child(auth_seg_btn(
+            4,
             HostAuthMode::Agent,
             HOST_EDITOR_AUTH_AGENT_BTN_KEY,
             "SSH Agent",
@@ -1838,6 +1861,195 @@ pub fn build_host_editor_overlay<S: 'static>(
                     .font(TextStyle::new(11.0, 400.0))
                     .color(tokens.fg_secondary),
             ),
+        HostAuthMode::Fido2 => {
+            let key_path = editor.identity_file.trim();
+            let has_key = !key_path.is_empty();
+            let default_dir = explorer.default_ssh_key_dir().map(Path::to_path_buf);
+
+            let open_key_picker = Rc::new({
+                let d_pick = Rc::clone(&dispatch);
+                move |tx: &mut Tx| {
+                    let options = FileDialogOptions {
+                        title: "选择 OpenSSH FIDO2/U2F 硬件密钥句柄文件 (sk-*)".to_owned(),
+                        directory: default_dir.clone(),
+                        ..Default::default()
+                    }
+                    .add_to_recent(false);
+                    let d_ans = Rc::clone(&d_pick);
+                    tx.open_file::<S>(options, move |s: &mut S, result, tx| {
+                        if let Ok(Some(path)) = result {
+                            d_ans(
+                                s,
+                                HostExplorerAction::SetEditorIdentityFile(Some(
+                                    path.to_string_lossy().into_owned(),
+                                )),
+                                tx,
+                            );
+                        }
+                    });
+                }
+            });
+
+            let open_from_display = Rc::clone(&open_key_picker);
+            let path_display = row()
+                .key(HOST_EDITOR_KEY_PATH_DISPLAY_KEY)
+                .role("button")
+                .label("选择硬件密钥句柄文件")
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .h(30.0)
+                .px(8.0)
+                .gap(6.0)
+                .radius(6.0)
+                .items_center()
+                .fill(tokens.surface_bg)
+                .border(1.0, tokens.border_hairline)
+                .hover_fill(tokens.hover_bg)
+                .on_press(move |_s: &mut S, tx: &mut Tx| {
+                    open_from_display(tx);
+                })
+                .child(icon(&icons::LOCK, 12.0).color(tokens.fg_muted))
+                .child(
+                    text(if has_key {
+                        key_path.to_owned()
+                    } else {
+                        "请选择 OpenSSH sk-* 密钥句柄文件（例如 ~/.ssh/id_ed25519_sk）".to_owned()
+                    })
+                    .font(TextStyle::new(11.0, 400.0).mono())
+                    .color(if has_key {
+                        tokens.terminal_fg
+                    } else {
+                        tokens.fg_muted
+                    })
+                    .truncate()
+                    .shrink(),
+                );
+
+            let open_from_btn = Rc::clone(&open_key_picker);
+            let mut picker_row = row()
+                .w_full()
+                .gap(6.0)
+                .items_center()
+                .child(path_display)
+                .child(
+                    el().key(HOST_EDITOR_KEY_PICKER_BTN_KEY)
+                        .role("button")
+                        .label("浏览密钥文件")
+                        .h(30.0)
+                        .px(10.0)
+                        .radius(6.0)
+                        .items_center()
+                        .justify_center()
+                        .fill(tokens.surface_bg)
+                        .border(1.0, tokens.border_strong)
+                        .hover_fill(tokens.hover_bg)
+                        .on_press(move |_s: &mut S, tx: &mut Tx| {
+                            open_from_btn(tx);
+                        })
+                        .child(
+                            text("选择文件...")
+                                .font(TextStyle::new(11.0, 500.0))
+                                .color(tokens.terminal_fg),
+                        ),
+                );
+            if has_key {
+                let d_clear = Rc::clone(&dispatch);
+                picker_row = picker_row.child(
+                    el().key(HOST_EDITOR_KEY_CLEAR_BTN_KEY)
+                        .role("button")
+                        .label("清除已选密钥文件")
+                        .size(30.0, 30.0)
+                        .radius(6.0)
+                        .items_center()
+                        .justify_center()
+                        .hover_fill(tokens.hover_bg)
+                        .on_press(move |s: &mut S, tx: &mut Tx| {
+                            d_clear(s, HostExplorerAction::SetEditorIdentityFile(None), tx);
+                        })
+                        .child(icon(&icons::CLOSE, 11.0).color(tokens.fg_muted)),
+                );
+            }
+
+            let d_pin = Rc::clone(&dispatch);
+            let pin_row = row()
+                .w_full()
+                .px(10.0)
+                .py(7.0)
+                .gap(8.0)
+                .radius(6.0)
+                .items_center()
+                .fill(tokens.surface_bg)
+                .border(1.0, tokens.border_hairline)
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(
+                            text("要求硬件 PIN / 生物验证 (UV)")
+                                .font(TextStyle::new(11.5, 500.0))
+                                .color(tokens.terminal_fg),
+                        )
+                        .child(
+                            text("连接时要求安全密钥验证 PIN 码或生物特征。")
+                                .font(TextStyle::new(10.5, 400.0))
+                                .color(tokens.fg_muted)
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    app_kit::square_switch(editor.fido2_require_pin, tokens)
+                        .key(HOST_EDITOR_FIDO2_PIN_TOGGLE_KEY)
+                        .label("要求硬件 PIN 验证")
+                        .hide_label()
+                        .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
+                            d_pin(s, HostExplorerAction::ToggleEditorFido2RequirePin, tx);
+                        })
+                        .build(&tokens.kit),
+                );
+
+            col()
+                .key("host-editor-auth-detail-fido2")
+                .w_full()
+                .gap(8.0)
+                .child(
+                    col()
+                        .key(HOST_EDITOR_IDENTITY_FIELD_KEY)
+                        .w_full()
+                        .gap(4.0)
+                        .child(
+                            text("硬件密钥句柄文件 (sk-*)")
+                                .font(TextStyle::new(11.0, 500.0))
+                                .color(tokens.fg_secondary),
+                        )
+                        .child(picker_row),
+                )
+                .child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .child(el().w(0.0).grow(1.0).min_w(0.0).child(field_box_opts(
+                            "应用标识 (可选)",
+                            "Application",
+                            HostEditorField::Fido2Application,
+                            "默认使用密钥内 ssh:",
+                            false,
+                            false,
+                        )))
+                        .child(el().w(0.0).grow(1.0).min_w(0.0).child(field_box_opts(
+                            "句柄口令 (可选)",
+                            "Passphrase",
+                            HostEditorField::Passphrase,
+                            "无口令可留空",
+                            false,
+                            true,
+                        ))),
+                )
+                .child(pin_row)
+        }
         HostAuthMode::Agent => row()
             .key("host-editor-auth-detail-agent")
             .w_full()
@@ -2368,6 +2580,248 @@ pub fn build_host_editor_overlay<S: 'static>(
             tokens.fg_muted
         };
 
+        let mut proxy_col = col()
+            .key(HOST_EDITOR_PROXY_ROW_KEY)
+            .w_full()
+            .gap(6.0)
+            .child(
+                text("出站代理 / ProxyCommand")
+                    .font(TextStyle::new(11.0, 500.0))
+                    .color(tokens.fg_secondary),
+            );
+        let mut proxy_seg = row()
+            .w_full()
+            .h(28.0)
+            .px(2.0)
+            .py(2.0)
+            .gap(2.0)
+            .radius(6.0)
+            .fill(tokens.chrome_bg)
+            .border(1.0, tokens.border_hairline);
+        for (mode, label, key) in [
+            (
+                HostProxyMode::Direct,
+                "直连",
+                HOST_EDITOR_PROXY_DIRECT_BTN_KEY,
+            ),
+            (
+                HostProxyMode::HttpConnect,
+                "HTTP 代理",
+                HOST_EDITOR_PROXY_HTTP_BTN_KEY,
+            ),
+            (
+                HostProxyMode::Socks5,
+                "SOCKS5 代理",
+                HOST_EDITOR_PROXY_SOCKS5_BTN_KEY,
+            ),
+            (
+                HostProxyMode::ProxyCommand,
+                "ProxyCommand",
+                HOST_EDITOR_PROXY_PROXYCMD_BTN_KEY,
+            ),
+        ] {
+            let active = editor.proxy_mode == mode;
+            let d_mode = Rc::clone(&dispatch);
+            proxy_seg = proxy_seg.child(
+                el().key(key)
+                    .role("button")
+                    .label(label)
+                    .w(0.0)
+                    .grow(1.0)
+                    .h(22.0)
+                    .radius(4.0)
+                    .items_center()
+                    .justify_center()
+                    .fill(if active {
+                        tokens.active_bg
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover_fill(tokens.hover_bg)
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        d_mode(s, HostExplorerAction::SetEditorProxyMode(mode), tx);
+                    })
+                    .child(
+                        text(label)
+                            .font(TextStyle::new(10.5, if active { 600.0 } else { 400.0 }))
+                            .color(if active {
+                                tokens.terminal_fg
+                            } else {
+                                tokens.fg_secondary
+                            }),
+                    ),
+            );
+        }
+        proxy_col = proxy_col.child(proxy_seg);
+
+        match editor.proxy_mode {
+            HostProxyMode::Direct => {}
+            HostProxyMode::HttpConnect | HostProxyMode::Socks5 => {
+                let make_proxy_input = |key: &'static str,
+                                        title: &'static str,
+                                        placeholder: &'static str,
+                                        field: HostEditorField,
+                                        secure: bool|
+                 -> El {
+                    let rm_f = Rc::clone(&read_mut);
+                    let d_ch = Rc::clone(&dispatch);
+                    let d_fo = Rc::clone(&dispatch);
+                    let mut input = TextInput::new(editor.edit_for(field))
+                        .label(title)
+                        .placeholder(placeholder)
+                        .width(None)
+                        .height(30.0)
+                        .text_style(TextStyle::new(11.5, 400.0).mono().lh(17.0))
+                        .on_edit(move |s: &mut S| rm_f(s).editor_mut().edit_for_mut(field))
+                        .on_change(move |s: &mut S, tx: &mut Tx| {
+                            d_ch(s, HostExplorerAction::SyncEditorFromEdits, tx);
+                        })
+                        .on_focus_change(move |s: &mut S, focused: bool, tx: &mut Tx| {
+                            if focused {
+                                d_fo(s, HostExplorerAction::FocusEditorField(field), tx);
+                            }
+                        });
+                    if secure {
+                        input = input.secure();
+                    }
+                    col()
+                        .key(key)
+                        .w_full()
+                        .gap(3.0)
+                        .child(
+                            text(title)
+                                .font(TextStyle::new(10.5, 500.0))
+                                .color(tokens.fg_secondary),
+                        )
+                        .child(input.build(&tokens.kit))
+                };
+                let host_port_row = row()
+                    .w_full()
+                    .gap(8.0)
+                    .child(el().w(0.0).grow(2.5).min_w(0.0).child(make_proxy_input(
+                        HOST_EDITOR_PROXY_HOST_FIELD_KEY,
+                        "代理主机",
+                        "127.0.0.1 或 proxy.corp.internal",
+                        HostEditorField::ProxyHost,
+                        false,
+                    )))
+                    .child(el().w(0.0).grow(1.0).min_w(0.0).child(make_proxy_input(
+                        HOST_EDITOR_PROXY_PORT_FIELD_KEY,
+                        "代理端口",
+                        if editor.proxy_mode == HostProxyMode::HttpConnect {
+                            "8080"
+                        } else {
+                            "1080"
+                        },
+                        HostEditorField::ProxyPort,
+                        false,
+                    )));
+                let pw_placeholder =
+                    if editor.has_saved_proxy_password && !editor.clear_proxy_password {
+                        "已保存代理密码（留空保持不变）"
+                    } else {
+                        "可选（加密存储于凭据库）"
+                    };
+                let cred_row = row()
+                    .w_full()
+                    .gap(8.0)
+                    .child(el().w(0.0).grow(1.0).min_w(0.0).child(make_proxy_input(
+                        HOST_EDITOR_PROXY_USER_FIELD_KEY,
+                        "代理用户名（可选）",
+                        "username",
+                        HostEditorField::ProxyUsername,
+                        false,
+                    )))
+                    .child(el().w(0.0).grow(1.0).min_w(0.0).child(make_proxy_input(
+                        HOST_EDITOR_PROXY_PASS_FIELD_KEY,
+                        "代理密码（可选）",
+                        pw_placeholder,
+                        HostEditorField::ProxyPassword,
+                        true,
+                    )));
+                proxy_col = proxy_col.child(host_port_row).child(cred_row);
+                if editor.has_saved_proxy_password && !editor.clear_proxy_password {
+                    let d_clear_pw = Rc::clone(&dispatch);
+                    proxy_col = proxy_col.child(
+                        row()
+                            .w_full()
+                            .items_center()
+                            .child(
+                                text("代理凭据仅加密保存于本地凭据库，不会写入 vard.conf。")
+                                    .font(TextStyle::new(10.0, 400.0))
+                                    .color(tokens.fg_muted),
+                            )
+                            .child(spacer())
+                            .child(
+                                el().key(HOST_EDITOR_PROXY_PASS_CLEAR_BTN_KEY)
+                                    .role("button")
+                                    .label("清除已保存代理密码")
+                                    .px(6.0)
+                                    .py(2.0)
+                                    .radius(4.0)
+                                    .hover_fill(tokens.hover_bg)
+                                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                                        d_clear_pw(
+                                            s,
+                                            HostExplorerAction::ClearEditorProxyPassword,
+                                            tx,
+                                        );
+                                    })
+                                    .child(
+                                        text("清除密码")
+                                            .font(TextStyle::new(10.0, 500.0))
+                                            .color(tokens.err_fg),
+                                    ),
+                            ),
+                    );
+                }
+            }
+            HostProxyMode::ProxyCommand => {
+                let rm_pc = Rc::clone(&read_mut);
+                let d_pc_ch = Rc::clone(&dispatch);
+                let d_pc_fo = Rc::clone(&dispatch);
+                proxy_col = proxy_col.child(
+                    col()
+                        .key(HOST_EDITOR_PROXY_CMD_FIELD_KEY)
+                        .w_full()
+                        .gap(3.0)
+                        .child(
+                            text("ProxyCommand 命令（支持 %h / %p / %r）")
+                                .font(TextStyle::new(10.5, 500.0))
+                                .color(tokens.fg_secondary),
+                        )
+                        .child(
+                            TextInput::new(editor.edit_for(HostEditorField::ProxyCommand))
+                                .label("ProxyCommand 命令")
+                                .placeholder("例如：cloudflared access ssh --hostname %h")
+                                .width(None)
+                                .height(30.0)
+                                .text_style(TextStyle::new(11.5, 400.0).mono().lh(17.0))
+                                .on_edit(move |s: &mut S| {
+                                    rm_pc(s)
+                                        .editor_mut()
+                                        .edit_for_mut(HostEditorField::ProxyCommand)
+                                })
+                                .on_change(move |s: &mut S, tx: &mut Tx| {
+                                    d_pc_ch(s, HostExplorerAction::SyncEditorFromEdits, tx);
+                                })
+                                .on_focus_change(move |s: &mut S, focused: bool, tx: &mut Tx| {
+                                    if focused {
+                                        d_pc_fo(
+                                            s,
+                                            HostExplorerAction::FocusEditorField(
+                                                HostEditorField::ProxyCommand,
+                                            ),
+                                            tx,
+                                        );
+                                    }
+                                })
+                                .build(&tokens.kit),
+                        ),
+                );
+            }
+        }
+
         let adv_body = col()
             .key(HOST_EDITOR_ADVANCED_BODY_KEY)
             .w_full()
@@ -2376,6 +2830,8 @@ pub fn build_host_editor_overlay<S: 'static>(
             .gap(10.0)
             .child(totp_col)
             .child(tmux_col)
+            .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+            .child(proxy_col)
             .child(el().w_full().h(1.0).fill(tokens.border_hairline))
             .child(toggle_row(
                 "host-editor-row-forward-agent",

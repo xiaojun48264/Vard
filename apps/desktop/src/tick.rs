@@ -287,6 +287,26 @@ pub trait TickHost:
         Err("opening host pane is not supported by this host".to_owned())
     }
 
+    /// Opens a native OS local shell **Tab** (`ConPTY` / `openpty`) tagged `本地终端`.
+    fn open_local_shell_tab(&mut self) -> Result<OpenHostPaneOutcome, String> {
+        Err("opening local shell tab is not supported by this host".to_owned())
+    }
+
+    /// Manually starts or stops asciinema v2 (`.cast`) session recording for `pane_id`.
+    fn toggle_pane_recording(&mut self, _pane_id: PaneId) -> bool {
+        false
+    }
+
+    /// Elapsed recording duration in seconds for `pane_id` when recording is active.
+    fn pane_recording_elapsed_secs(&self, _pane_id: PaneId) -> Option<u64> {
+        None
+    }
+
+    /// Active `.cast` file path for `pane_id` when recording is active.
+    fn pane_recording_path(&self, _pane_id: PaneId) -> Option<String> {
+        None
+    }
+
     fn take_vault_dirty(&mut self) -> bool {
         false
     }
@@ -332,6 +352,46 @@ pub trait TickHost:
     /// Returns the most recent encrypted backup failure message from the background worker.
     fn vault_last_backup_error(&self) -> Option<String> {
         None
+    }
+
+    fn ssh_keys(&self) -> Vec<app_kernel::SshKeySummary> {
+        Vec::new()
+    }
+
+    fn known_hosts(&self) -> Vec<app_kernel::KnownHostEntrySummary> {
+        Vec::new()
+    }
+
+    fn ssh_keygen_in_flight(&self) -> bool {
+        false
+    }
+
+    fn ssh_key_deploy_in_flight(&self) -> bool {
+        false
+    }
+
+    fn ssh_known_hosts_in_flight(&self) -> bool {
+        false
+    }
+
+    fn last_ssh_key_notice(&self) -> Option<String> {
+        None
+    }
+
+    fn last_ssh_key_error(&self) -> Option<String> {
+        None
+    }
+
+    fn last_known_hosts_notice(&self) -> Option<String> {
+        None
+    }
+
+    fn last_known_hosts_error(&self) -> Option<String> {
+        None
+    }
+
+    fn handle_deploy_public_key(&mut self, _host_id: HostId, _public_key_openssh: String) -> bool {
+        false
     }
 
     /// Dispatches an SFTP I/O `AppCommand` non-blockingly off the UI thread during `React`.
@@ -483,6 +543,8 @@ pub struct AppState {
     pub shell_ui: DesktopShellUi,
     pub terminal_appearance: TerminalAppearanceSettings,
     pub tab_command_alerts: BTreeMap<TabId, TabCommandAlert>,
+    /// Per-**Tab** interactive multi-**Pane** broadcast targets (presence = broadcast active).
+    pub broadcast_tabs: HashMap<TabId, std::collections::BTreeSet<PaneId>>,
     pub manual_reconnect_count: u64,
     active_tab_id: TabId,
     tab_alert_pulse_seq: u32,
@@ -566,6 +628,7 @@ impl AppState {
             shell_ui: DesktopShellUi::new(),
             terminal_appearance: TerminalAppearanceSettings::default(),
             tab_command_alerts: BTreeMap::new(),
+            broadcast_tabs: HashMap::new(),
             manual_reconnect_count: 0,
             active_tab_id: layout.active_tab_id,
             tab_alert_pulse_seq: 0,
@@ -729,6 +792,116 @@ impl AppState {
             .values()
             .map(TerminalSurfaceState::backpressure_drops)
             .sum()
+    }
+
+    /// Returns `true` when interactive multi-**Pane** broadcast mode is active on `tab_id`.
+    pub fn is_tab_broadcast_active(&self, tab_id: TabId) -> bool {
+        self.broadcast_tabs.contains_key(&tab_id)
+    }
+
+    /// Returns live selected broadcast target **Panes** in deterministic layout order for `tab_id`.
+    pub fn broadcast_targets_for_tab(&self, tab_id: TabId) -> Vec<PaneId> {
+        let Some(selected) = self.broadcast_tabs.get(&tab_id) else {
+            return Vec::new();
+        };
+        let Some(tab) = self.workspace_layout.tabs.iter().find(|t| t.id == tab_id) else {
+            return Vec::new();
+        };
+        tab.pane_ids()
+            .into_iter()
+            .filter(|pid| selected.contains(pid))
+            .collect()
+    }
+
+    /// Returns the active **Tab**'s broadcast target **Panes** when broadcast mode is enabled and
+    /// at least one target **Pane** is selected.
+    pub fn active_broadcast_targets(&self) -> Option<Vec<PaneId>> {
+        if !self.is_tab_broadcast_active(self.active_tab_id) {
+            return None;
+        }
+        let targets = self.broadcast_targets_for_tab(self.active_tab_id);
+        (!targets.is_empty()).then_some(targets)
+    }
+
+    /// Toggles interactive broadcast mode on the active **Tab**. Enabling selects all live
+    /// **Panes** in the active **Tab** by default.
+    pub fn toggle_active_tab_broadcast(&mut self) -> (bool, usize) {
+        let tab_id = self.active_tab_id;
+        if self.broadcast_tabs.remove(&tab_id).is_some() {
+            return (false, 0);
+        }
+        let pane_ids: std::collections::BTreeSet<PaneId> = self
+            .workspace_layout
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.pane_ids().into_iter().collect())
+            .unwrap_or_default();
+        if pane_ids.is_empty() {
+            return (false, 0);
+        }
+        let count = pane_ids.len();
+        self.broadcast_tabs.insert(tab_id, pane_ids);
+        (true, count)
+    }
+
+    /// Includes or excludes `pane_id` in the active **Tab**'s broadcast target set.
+    pub fn set_broadcast_pane_target(&mut self, pane_id: PaneId, enabled: bool) -> (bool, usize) {
+        let tab_id = self.active_tab_id;
+        let belongs_to_tab = self
+            .workspace_layout
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .is_some_and(|t| t.pane_ids().contains(&pane_id));
+        if !belongs_to_tab {
+            let count = self.broadcast_targets_for_tab(tab_id).len();
+            return (self.is_tab_broadcast_active(tab_id), count);
+        }
+        let targets = self.broadcast_tabs.entry(tab_id).or_default();
+        if enabled {
+            targets.insert(pane_id);
+        } else {
+            targets.remove(&pane_id);
+        }
+        (true, targets.len())
+    }
+
+    /// Selects or clears all **Panes** in the active **Tab** while broadcast mode is active.
+    pub fn set_broadcast_all_panes_in_active_tab(&mut self, enabled: bool) -> (bool, usize) {
+        let tab_id = self.active_tab_id;
+        if !enabled {
+            if let Some(targets) = self.broadcast_tabs.get_mut(&tab_id) {
+                targets.clear();
+            }
+            return (self.is_tab_broadcast_active(tab_id), 0);
+        }
+        let pane_ids: std::collections::BTreeSet<PaneId> = self
+            .workspace_layout
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| t.pane_ids().into_iter().collect())
+            .unwrap_or_default();
+        let count = pane_ids.len();
+        self.broadcast_tabs.insert(tab_id, pane_ids);
+        (true, count)
+    }
+
+    fn prune_broadcast_state(&mut self) {
+        let live_tabs: HashMap<TabId, std::collections::BTreeSet<PaneId>> = self
+            .workspace_layout
+            .tabs
+            .iter()
+            .map(|t| (t.id, t.pane_ids().into_iter().collect()))
+            .collect();
+        self.broadcast_tabs.retain(|tab_id, targets| {
+            let Some(live_panes) = live_tabs.get(tab_id) else {
+                return false;
+            };
+            targets.retain(|pid| live_panes.contains(pid));
+            !live_panes.is_empty()
+        });
     }
 }
 
@@ -932,6 +1105,58 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         changed = true;
     }
 
+    // Sync non-blocking SSH Key Manager and known_hosts projections from the background worker.
+    let host_keys = host.ssh_keys();
+    if state.shell_ui.ssh_key_manager.keys != host_keys {
+        state.shell_ui.ssh_key_manager.keys = host_keys;
+        changed = true;
+    }
+    let host_known_hosts = host.known_hosts();
+    if state.shell_ui.ssh_key_manager.known_hosts != host_known_hosts {
+        state.shell_ui.ssh_key_manager.known_hosts = host_known_hosts;
+        changed = true;
+    }
+    let keygen_in_flight = host.ssh_keygen_in_flight();
+    if state.shell_ui.ssh_key_manager.keygen_in_flight != keygen_in_flight {
+        state.shell_ui.ssh_key_manager.keygen_in_flight = keygen_in_flight;
+        if !keygen_in_flight {
+            state.shell_ui.ssh_key_manager.clear_sensitive_inputs();
+        }
+        changed = true;
+    }
+    let deploy_in_flight = host.ssh_key_deploy_in_flight();
+    if state.shell_ui.ssh_key_manager.deploy_in_flight != deploy_in_flight {
+        state.shell_ui.ssh_key_manager.deploy_in_flight = deploy_in_flight;
+        changed = true;
+    }
+    let known_hosts_in_flight = host.ssh_known_hosts_in_flight();
+    if state.shell_ui.ssh_key_manager.known_hosts_in_flight != known_hosts_in_flight {
+        state.shell_ui.ssh_key_manager.known_hosts_in_flight = known_hosts_in_flight;
+        changed = true;
+    }
+    let host_key_notice = host.last_ssh_key_notice();
+    if host_key_notice.is_some() && state.shell_ui.ssh_key_manager.key_notice != host_key_notice {
+        state.shell_ui.ssh_key_manager.key_notice = host_key_notice;
+        changed = true;
+    }
+    let host_key_error = host.last_ssh_key_error();
+    if state.shell_ui.ssh_key_manager.key_error != host_key_error {
+        state.shell_ui.ssh_key_manager.key_error = host_key_error;
+        changed = true;
+    }
+    let host_kh_notice = host.last_known_hosts_notice();
+    if host_kh_notice.is_some()
+        && state.shell_ui.ssh_key_manager.known_hosts_notice != host_kh_notice
+    {
+        state.shell_ui.ssh_key_manager.known_hosts_notice = host_kh_notice;
+        changed = true;
+    }
+    let host_kh_error = host.last_known_hosts_error();
+    if state.shell_ui.ssh_key_manager.known_hosts_error != host_kh_error {
+        state.shell_ui.ssh_key_manager.known_hosts_error = host_kh_error;
+        changed = true;
+    }
+
     changed |= state.metrics_bar.ingest(host);
     changed |= state.port_forward.ingest(host);
     // Sync persisted Vault plugin & terminal appearance settings whenever the unlocked host
@@ -1008,6 +1233,7 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         state.workspace_layout = latest_layout;
         state.active_tab_id = state.workspace_layout.active_tab_id;
         state.tab_command_alerts.remove(&state.active_tab_id);
+        state.prune_broadcast_state();
         changed = true;
     }
     let host_focused = host.focused_pane();
@@ -1023,13 +1249,15 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
     changed |= sync_focused_transport_status(state, host);
     changed |= state.host_explorer.derive(host);
 
-    let sftp_ctx = focused_summary.map(|s| SftpTargetContext {
-        pane_id: s.pane_id,
-        host_id: s.host_id,
-        host_label: s.host_label,
-        cwd: s.cwd,
-        connected: s.connected,
-    });
+    let sftp_ctx = focused_summary
+        .filter(|s| !s.is_local_shell())
+        .map(|s| SftpTargetContext {
+            pane_id: s.pane_id,
+            host_id: s.host_id,
+            host_label: s.host_label,
+            cwd: s.cwd,
+            connected: s.connected,
+        });
     changed |= state.sftp.derive_focused_pane(sftp_ctx.as_ref(), host);
 
     let any_drawer_open = state.shell_ui.right_drawer_tab.is_some()
@@ -1894,13 +2122,15 @@ fn flush_ingested_cwd_updates(host: &mut dyn TickHost) -> bool {
 
 fn sync_sftp_target_from_focused_pane(state: &mut AppState, host: &mut dyn TickHost) -> bool {
     let sftp_ctx = host.focused_pane().and_then(|id| {
-        host.pane_summary(id).map(|s| SftpTargetContext {
-            pane_id: s.pane_id,
-            host_id: s.host_id,
-            host_label: s.host_label,
-            cwd: s.cwd,
-            connected: s.connected,
-        })
+        host.pane_summary(id)
+            .filter(|s| !s.is_local_shell())
+            .map(|s| SftpTargetContext {
+                pane_id: s.pane_id,
+                host_id: s.host_id,
+                host_label: s.host_label,
+                cwd: s.cwd,
+                connected: s.connected,
+            })
     });
     state.sftp.derive_focused_pane(sftp_ctx.as_ref(), host)
 }
@@ -2025,7 +2255,9 @@ fn reset_ui_on_vault_lock(state: &mut AppState) {
     state.shell_ui.close_all_popovers();
     state.shell_ui.vault_security.reset_all();
     state.shell_ui.vault_backup.reset_all();
+    state.shell_ui.ssh_key_manager.clear_transient();
     state.shell_ui.plugin_settings_ui.clear_transient();
+    state.shell_ui.recording_toast = None;
 }
 
 /// Extracts the appropriate Vault unlock/initialization command for the current lock state,
@@ -2718,6 +2950,14 @@ fn route_command(
                             },
                         );
                     }
+                    if let Some(path) = host.pane_recording_path(out.pane_id) {
+                        state.shell_ui.recording_toast =
+                            Some(crate::ui_overlays::RecordingToastState::Started {
+                                pane_id: out.pane_id,
+                                path,
+                                copied: false,
+                            });
+                    }
                     TerminalHost::emit_event(
                         host,
                         AppEvent::HostPaneOpened {
@@ -2737,6 +2977,117 @@ fn route_command(
                 }
             }
         }
+        AppCommand::OpenLocalShellTab => match host.open_local_shell_tab() {
+            Ok(out) => {
+                let appearance = state.terminal_appearance.clone();
+                state.terminals.insert(
+                    out.pane_id,
+                    TerminalSurfaceState::with_initial_state_and_appearance(
+                        out.pane_id,
+                        true,
+                        true,
+                        appearance.clone(),
+                    ),
+                );
+                let _ = host.send_vt_control(
+                    out.pane_id,
+                    VtControl::ApplyAppearance(Box::new(vt_appearance_config_from(&appearance))),
+                );
+                apply_visibility_diff(state, host, &out.visibility);
+                sync_layout_projection(state, host);
+                sync_focus_flags(state, Some(out.pane_id));
+                host.mark_layout_dirty();
+                state.shell_ui.launch_mode = false;
+                state.shell_ui.connection_stage = None;
+                init_new_tab_right_drawer(state, host, out.tab_id);
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::TabCreated {
+                        tab_id: out.tab_id,
+                        pane_id: out.pane_id,
+                    },
+                );
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::LocalShellTabOpened {
+                        tab_id: out.tab_id,
+                        pane_id: out.pane_id,
+                    },
+                );
+                true
+            }
+            Err(reason) => {
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::HostPaneOpenFailed {
+                        host_id: app_kernel::LOCAL_SHELL_HOST_ID,
+                        reason,
+                    },
+                );
+                true
+            }
+        },
+        AppCommand::ToggleTabBroadcast => {
+            let tab_id = state.active_tab_id;
+            let (enabled, target_count) = state.toggle_active_tab_broadcast();
+            TerminalHost::emit_event(
+                host,
+                AppEvent::BroadcastStateChanged {
+                    tab_id,
+                    enabled,
+                    target_count,
+                },
+            );
+            true
+        }
+        AppCommand::SetBroadcastPaneTarget { pane_id, enabled } => {
+            let tab_id = state.active_tab_id;
+            let (active, target_count) = state.set_broadcast_pane_target(pane_id, enabled);
+            TerminalHost::emit_event(
+                host,
+                AppEvent::BroadcastStateChanged {
+                    tab_id,
+                    enabled: active,
+                    target_count,
+                },
+            );
+            true
+        }
+        AppCommand::SetBroadcastAllPanesInTab { enabled } => {
+            let tab_id = state.active_tab_id;
+            let (active, target_count) = state.set_broadcast_all_panes_in_active_tab(enabled);
+            TerminalHost::emit_event(
+                host,
+                AppEvent::BroadcastStateChanged {
+                    tab_id,
+                    enabled: active,
+                    target_count,
+                },
+            );
+            true
+        }
+        AppCommand::TogglePaneRecording { pane_id } => {
+            let prev_path = host.pane_recording_path(pane_id);
+            let toggled = host.toggle_pane_recording(pane_id);
+            if toggled {
+                if let Some(next_path) = host.pane_recording_path(pane_id) {
+                    state.shell_ui.recording_toast =
+                        Some(crate::ui_overlays::RecordingToastState::Started {
+                            pane_id,
+                            path: next_path,
+                            copied: false,
+                        });
+                } else if let Some(saved_path) = prev_path {
+                    state.shell_ui.recording_toast =
+                        Some(crate::ui_overlays::RecordingToastState::Stopped {
+                            pane_id,
+                            path: saved_path,
+                            copied: false,
+                        });
+                }
+            }
+            toggled
+        }
         cmd @ (AppCommand::UnlockVaultWithPassword { .. }
         | AppCommand::UnlockVaultWithKeyring
         | AppCommand::InitializeVaultArgon2 { .. }
@@ -2749,7 +3100,13 @@ fn route_command(
         | AppCommand::SetManagedSshConfigExport { .. }
         | AppCommand::SetSyncRightDrawerAcrossTabs { .. }
         | AppCommand::ExportEncryptedBackup { .. }
-        | AppCommand::ImportEncryptedBackup { .. }) => {
+        | AppCommand::ImportEncryptedBackup { .. }
+        | AppCommand::RefreshSshKeyManager
+        | AppCommand::GenerateEd25519Key { .. }
+        | AppCommand::DeleteKnownHostEntry { .. }
+        | AppCommand::SetProdAutoRecordSessions { .. }
+        | AppCommand::SetSessionLogDir { .. }
+        | AppCommand::SetHostAutoRecordSession { .. }) => {
             let was_synced = state.vault_status.sync_right_drawer_across_tabs;
             let pending_switch_op = match &cmd {
                 AppCommand::SwitchVaultToArgon2 { .. } => {
@@ -2822,6 +3179,19 @@ fn route_command(
                 for tab in &state.workspace_layout.tabs {
                     state.shell_ui.per_tab_right_drawer.insert(tab.id, current);
                 }
+            }
+            handled
+        }
+        AppCommand::DeployPublicKeyToHost {
+            host_id,
+            public_key_openssh,
+        } => {
+            state.shell_ui.ssh_key_manager.key_notice = None;
+            state.shell_ui.ssh_key_manager.key_error = None;
+            let handled = host.handle_deploy_public_key(host_id, public_key_openssh);
+            state.shell_ui.ssh_key_manager.deploy_in_flight = host.ssh_key_deploy_in_flight();
+            if let Some(err) = host.last_ssh_key_error() {
+                state.shell_ui.ssh_key_manager.key_error = Some(err);
             }
             handled
         }
@@ -3423,32 +3793,66 @@ fn react_focused_terminal_key(
     let passes_to_terminal = is_focused
         && route_key_layered(DEFAULT_BINDS, key, mods, true, |_, _| false)
             == KeyRouteOutcome::PassToTerminal;
+    let broadcast_targets = state.active_broadcast_targets();
     if is_terminal_enter_key(key, mods)
         && passes_to_terminal
         && let Some(bytes) = KeyEncoder::encode(key, mods)
     {
-        disarm_post_connect_bastion(state, host, pane_id);
-        if state
-            .terminal(pane_id)
-            .is_some_and(|surface| surface.scroll_offset() > 0)
-        {
-            TerminalHost::push_command(
-                host,
-                AppCommand::ScrollPane {
-                    pane_id,
-                    offset_from_bottom: 0,
-                },
-            );
+        let targets = broadcast_targets.unwrap_or_else(|| vec![pane_id]);
+        for &target_id in &targets {
+            disarm_post_connect_bastion(state, host, target_id);
+            if state
+                .terminal(target_id)
+                .is_some_and(|surface| surface.scroll_offset() > 0)
+            {
+                TerminalHost::push_command(
+                    host,
+                    AppCommand::ScrollPane {
+                        pane_id: target_id,
+                        offset_from_bottom: 0,
+                    },
+                );
+            }
         }
         TerminalHost::push_command(
             host,
             AppCommand::SendCommandBatch {
-                targets: vec![pane_id],
+                targets,
                 payload: bytes,
                 source: CommandBatchSource::TerminalEnter,
             },
         );
         return true;
+    }
+    if passes_to_terminal
+        && let Some(targets) = broadcast_targets
+        && let Some(encoded) = KeyEncoder::encode(key, mods)
+    {
+        let mut any_sent = false;
+        for target_id in targets {
+            disarm_post_connect_bastion(state, host, target_id);
+            if state
+                .terminal(target_id)
+                .is_some_and(|surface| surface.scroll_offset() > 0)
+            {
+                TerminalHost::push_command(
+                    host,
+                    AppCommand::ScrollPane {
+                        pane_id: target_id,
+                        offset_from_bottom: 0,
+                    },
+                );
+            }
+            TerminalHost::push_command(
+                host,
+                AppCommand::SendPtyBytes {
+                    pane_id: target_id,
+                    bytes: encoded.clone(),
+                },
+            );
+            any_sent = true;
+        }
+        return any_sent;
     }
     let handled = state
         .terminal_mut(pane_id)
@@ -3460,32 +3864,38 @@ fn react_focused_terminal_key(
 }
 
 fn react_focused_terminal_paste(state: &mut AppState, host: &mut dyn TickHost, text: &str) -> bool {
-    let (pane_id, bracketed, scroll_offset) = match state.focused_terminal() {
-        Some(surface) if surface.focused() && !text.is_empty() => (
-            surface.pane_id(),
-            surface.snapshot().bracketed_paste_mode,
-            surface.scroll_offset(),
-        ),
+    let (pane_id, bracketed) = match state.focused_terminal() {
+        Some(surface) if surface.focused() && !text.is_empty() => {
+            (surface.pane_id(), surface.snapshot().bracketed_paste_mode)
+        }
         _ => return false,
     };
     let encoded = encode_paste(text, bracketed);
     if encoded.is_empty() {
         return false;
     }
-    disarm_post_connect_bastion(state, host, pane_id);
-    if scroll_offset > 0 {
-        TerminalHost::push_command(
-            host,
-            AppCommand::ScrollPane {
-                pane_id,
-                offset_from_bottom: 0,
-            },
-        );
+    let targets = state
+        .active_broadcast_targets()
+        .unwrap_or_else(|| vec![pane_id]);
+    for &target_id in &targets {
+        disarm_post_connect_bastion(state, host, target_id);
+        if state
+            .terminal(target_id)
+            .is_some_and(|surface| surface.scroll_offset() > 0)
+        {
+            TerminalHost::push_command(
+                host,
+                AppCommand::ScrollPane {
+                    pane_id: target_id,
+                    offset_from_bottom: 0,
+                },
+            );
+        }
     }
     TerminalHost::push_command(
         host,
         AppCommand::SendCommandBatch {
-            targets: vec![pane_id],
+            targets,
             payload: encoded,
             source: CommandBatchSource::TerminalPaste,
         },
@@ -3504,6 +3914,28 @@ fn react_focused_terminal_ime_commit(
             .is_some_and(TerminalSurfaceState::react_ime_cancel);
         let sent = react_focused_terminal_paste(state, host, text);
         return cleared || sent;
+    }
+    if let Some(targets) = state.active_broadcast_targets()
+        && !text.is_empty()
+        && state
+            .focused_terminal()
+            .is_some_and(TerminalSurfaceState::focused)
+    {
+        let _ = state
+            .focused_terminal_mut()
+            .map(TerminalSurfaceState::react_ime_cancel);
+        let payload = Bytes::from(text.as_bytes().to_vec());
+        for target_id in targets {
+            disarm_post_connect_bastion(state, host, target_id);
+            TerminalHost::push_command(
+                host,
+                AppCommand::SendPtyBytes {
+                    pane_id: target_id,
+                    bytes: payload.clone(),
+                },
+            );
+        }
+        return true;
     }
     let focused_pane = state
         .focused_terminal()

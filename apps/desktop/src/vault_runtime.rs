@@ -15,23 +15,24 @@ use std::thread::{self, JoinHandle};
 
 use app_kernel::{
     AppCommand, AppEvent, BackupImportMode, GroupId, HostAuthMode, HostDraft, HostGroupSummary,
-    HostId, HostSummary, PersistTarget, PluginKind, PluginSettings, RedactedString, SnippetDraft,
-    SnippetId, SnippetSummary, TerminalAppearanceSettings, TunnelDraft, TunnelId, TunnelKind,
-    TunnelSpec, VaultLockState, VaultStatusProjection, VaultUnlockMode,
+    HostId, HostProxyMode, HostSummary, KnownHostEntrySummary, PersistTarget, PluginKind,
+    PluginSettings, RedactedString, SnippetDraft, SnippetId, SnippetSummary, SshKeySummary,
+    TerminalAppearanceSettings, TunnelDraft, TunnelId, TunnelKind, TunnelSpec, VaultLockState,
+    VaultStatusProjection, VaultUnlockMode,
 };
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use parking_lot::Mutex;
 use rune::Waker;
 use ssh_core::{
-    AgentConnector, JumpHopConfig, SshAuthMethod, SshConnectConfig, TotpAuthMode, TotpConfig,
-    TotpSecret,
+    AgentConnector, JumpHopConfig, ProxyConfig, ProxySecret, SshAuthMethod, SshConnectConfig,
+    TotpAuthMode, TotpConfig, TotpSecret,
 };
 use vault_core::{
     Argon2Params, DEFAULT_ARGON2_AUTO_LOCK_TIMEOUT_SECS, EnvelopeSwitchContext, HostGroup,
     InMemorySecretStore, MergedHost, OsKeyringSecretStore, SecretStore, SecretString,
     SnippetRecord, SshConfigImportResult, UnlockMode, VaultData, VaultEnvelope, VaultError,
-    VaultHostEntry, VaultSession, atomic_write_private, export_managed_ssh_config_atomic,
-    import_ssh_config_readonly, merge_vault_and_ssh_hosts,
+    VaultHostEntry, VaultProxyConfig, VaultSession, atomic_write_private,
+    export_managed_ssh_config_atomic, import_ssh_config_readonly, merge_vault_and_ssh_hosts,
 };
 
 use crate::ssh_launch::SshLaunchConfig;
@@ -134,6 +135,23 @@ enum PersistJob {
         password: RedactedString,
         mode: BackupImportMode,
     },
+    RefreshSshKeyManager {
+        ssh_dir: PathBuf,
+        known_hosts_path: PathBuf,
+        extra_identity_paths: Vec<PathBuf>,
+    },
+    GenerateEd25519Key {
+        ssh_dir: PathBuf,
+        filename: String,
+        comment: Option<String>,
+        passphrase: Option<RedactedString>,
+        extra_identity_paths: Vec<PathBuf>,
+    },
+    DeleteKnownHostEntry {
+        known_hosts_path: PathBuf,
+        line_number: usize,
+        expected_fingerprint: String,
+    },
     Shutdown,
 }
 
@@ -169,6 +187,19 @@ enum PersistOutcome {
     },
     BackupFailed {
         reason: String,
+    },
+    SshKeyManagerRefreshed {
+        keys: Vec<SshKeySummary>,
+        known_hosts: Result<Vec<KnownHostEntrySummary>, String>,
+        default_ssh_key_dir: Option<PathBuf>,
+    },
+    Ed25519KeyGenerated {
+        result: Result<(SshKeySummary, Vec<SshKeySummary>), String>,
+        default_ssh_key_dir: Option<PathBuf>,
+    },
+    KnownHostEntryDeleted {
+        line_number: usize,
+        result: Result<(bool, Vec<KnownHostEntrySummary>), String>,
     },
     Failed {
         target: PersistTarget,
@@ -319,6 +350,86 @@ impl PersistWorker {
                                 });
                             PersistOutcome::BackupImported { mode, result }
                         }
+                        PersistJob::RefreshSshKeyManager {
+                            ssh_dir,
+                            known_hosts_path,
+                            extra_identity_paths,
+                        } => {
+                            let keys =
+                                ssh_core::list_local_ssh_keys(&ssh_dir, &extra_identity_paths)
+                                    .into_iter()
+                                    .map(map_ssh_key_summary)
+                                    .collect();
+                            let known_hosts = ssh_core::list_known_hosts(&known_hosts_path)
+                                .map(|entries| {
+                                    entries.into_iter().map(map_known_host_summary).collect()
+                                })
+                                .map_err(|err| format!("读取 known_hosts 失败：{err}"));
+                            let default_ssh_key_dir = ssh_dir.is_dir().then_some(ssh_dir);
+                            PersistOutcome::SshKeyManagerRefreshed {
+                                keys,
+                                known_hosts,
+                                default_ssh_key_dir,
+                            }
+                        }
+                        PersistJob::GenerateEd25519Key {
+                            ssh_dir,
+                            filename,
+                            comment,
+                            passphrase,
+                            extra_identity_paths,
+                        } => {
+                            let pass_ref = passphrase
+                                .as_ref()
+                                .map(RedactedString::expose)
+                                .filter(|s| !s.is_empty());
+                            let result = ssh_core::generate_ed25519_keypair(
+                                &ssh_dir,
+                                &filename,
+                                comment.as_deref(),
+                                pass_ref,
+                            )
+                            .map(|created| {
+                                let created_summary = map_ssh_key_summary(created);
+                                let keys =
+                                    ssh_core::list_local_ssh_keys(&ssh_dir, &extra_identity_paths)
+                                        .into_iter()
+                                        .map(map_ssh_key_summary)
+                                        .collect();
+                                (created_summary, keys)
+                            })
+                            .map_err(|err| err.to_string());
+                            let default_ssh_key_dir = ssh_dir.is_dir().then_some(ssh_dir);
+                            PersistOutcome::Ed25519KeyGenerated {
+                                result,
+                                default_ssh_key_dir,
+                            }
+                        }
+                        PersistJob::DeleteKnownHostEntry {
+                            known_hosts_path,
+                            line_number,
+                            expected_fingerprint,
+                        } => {
+                            let expected = (!expected_fingerprint.is_empty())
+                                .then_some(expected_fingerprint.as_str());
+                            let result = ssh_core::delete_known_host_line(
+                                &known_hosts_path,
+                                line_number,
+                                expected,
+                            )
+                            .and_then(|removed| {
+                                let remaining = ssh_core::list_known_hosts(&known_hosts_path)?
+                                    .into_iter()
+                                    .map(map_known_host_summary)
+                                    .collect();
+                                Ok((removed, remaining))
+                            })
+                            .map_err(|err| format!("更新 known_hosts 失败：{err}"));
+                            PersistOutcome::KnownHostEntryDeleted {
+                                line_number,
+                                result,
+                            }
+                        }
                         PersistJob::Shutdown => break,
                     };
 
@@ -388,6 +499,14 @@ pub struct VaultRuntime {
     envelope_switch_in_flight: bool,
     backup_in_flight: bool,
     last_backup_error: Option<String>,
+    ssh_keys: Vec<SshKeySummary>,
+    known_hosts: Vec<KnownHostEntrySummary>,
+    ssh_keygen_in_flight: bool,
+    ssh_known_hosts_in_flight: bool,
+    last_ssh_key_notice: Option<String>,
+    last_ssh_key_error: Option<String>,
+    last_known_hosts_notice: Option<String>,
+    last_known_hosts_error: Option<String>,
     auto_lock_defaulted_for_switch: bool,
     jump_hop_labels: Mutex<HashMap<HostId, String>>,
     pending_events: Vec<AppEvent>,
@@ -418,6 +537,14 @@ impl VaultRuntime {
             envelope_switch_in_flight: false,
             backup_in_flight: false,
             last_backup_error: None,
+            ssh_keys: Vec::new(),
+            known_hosts: Vec::new(),
+            ssh_keygen_in_flight: false,
+            ssh_known_hosts_in_flight: false,
+            last_ssh_key_notice: None,
+            last_ssh_key_error: None,
+            last_known_hosts_notice: None,
+            last_known_hosts_error: None,
             auto_lock_defaulted_for_switch: false,
             jump_hop_labels: Mutex::new(HashMap::new()),
             pending_events: Vec::new(),
@@ -522,6 +649,14 @@ impl VaultRuntime {
             envelope_switch_in_flight: false,
             backup_in_flight: false,
             last_backup_error: None,
+            ssh_keys: Vec::new(),
+            known_hosts: Vec::new(),
+            ssh_keygen_in_flight: false,
+            ssh_known_hosts_in_flight: false,
+            last_ssh_key_notice: None,
+            last_ssh_key_error: None,
+            last_known_hosts_notice: None,
+            last_known_hosts_error: None,
             auto_lock_defaulted_for_switch: false,
             jump_hop_labels: Mutex::new(HashMap::new()),
             pending_events,
@@ -556,6 +691,51 @@ impl VaultRuntime {
     /// or backup success).
     pub fn last_backup_error(&self) -> Option<String> {
         self.last_backup_error.clone()
+    }
+
+    pub fn ssh_keys(&self) -> Vec<SshKeySummary> {
+        self.ssh_keys.clone()
+    }
+
+    pub fn known_hosts(&self) -> Vec<KnownHostEntrySummary> {
+        self.known_hosts.clone()
+    }
+
+    pub fn ssh_keygen_in_flight(&self) -> bool {
+        self.ssh_keygen_in_flight
+    }
+
+    pub fn ssh_known_hosts_in_flight(&self) -> bool {
+        self.ssh_known_hosts_in_flight
+    }
+
+    pub fn last_ssh_key_notice(&self) -> Option<String> {
+        self.last_ssh_key_notice.clone()
+    }
+
+    pub fn last_ssh_key_error(&self) -> Option<String> {
+        self.last_ssh_key_error.clone()
+    }
+
+    pub fn last_known_hosts_notice(&self) -> Option<String> {
+        self.last_known_hosts_notice.clone()
+    }
+
+    pub fn last_known_hosts_error(&self) -> Option<String> {
+        self.last_known_hosts_error.clone()
+    }
+
+    fn collect_extra_identity_paths(&self) -> Vec<PathBuf> {
+        let mut paths = Vec::new();
+        for host in self.merged_hosts() {
+            if let Some(raw) = host.identity_file.as_deref() {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty() {
+                    paths.push(expand_tilde(trimmed, &self.config.home_dir));
+                }
+            }
+        }
+        paths
     }
 
     fn current_data(&self) -> Option<&VaultData> {
@@ -641,6 +821,37 @@ impl VaultRuntime {
             .unwrap_or(app_kernel::DEFAULT_COMMAND_ALERT_THRESHOLD_SECS)
     }
 
+    /// Returns whether opt-in automatic `.cast` recording is enabled for newly opened `prod` Panes.
+    pub fn prod_auto_record_sessions(&self) -> bool {
+        self.current_data()
+            .is_some_and(|d| d.settings.prod_auto_record_sessions)
+    }
+
+    /// Returns the configured `.cast` session recording directory override (`None` = default).
+    pub fn session_log_dir(&self) -> Option<String> {
+        self.current_data()
+            .and_then(|d| d.settings.session_log_dir.clone())
+    }
+
+    /// Resolves the effective directory where `.cast` session recordings should be written.
+    pub fn effective_session_log_dir(&self) -> PathBuf {
+        let base = self
+            .config
+            .vault_path
+            .parent()
+            .unwrap_or(&self.config.home_dir);
+        crate::session_recorder::resolve_session_log_dir(self.session_log_dir().as_deref(), base)
+    }
+
+    /// Returns the optional per-**Host** `.cast` auto-recording override (`None` = inherit global).
+    pub fn host_auto_record_session(&self, host_id: HostId) -> Option<bool> {
+        self.current_data()?
+            .hosts
+            .iter()
+            .find(|h| h.id == host_id)
+            .and_then(|h| h.auto_record_session)
+    }
+
     fn merged_hosts(&self) -> Vec<MergedHost> {
         let vault_hosts: &[VaultHostEntry] = self
             .current_data()
@@ -715,6 +926,7 @@ impl VaultRuntime {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned);
+            let next_proxy = build_vault_proxy_config(&draft, data.hosts[idx].proxy.as_ref());
             let entry = &mut data.hosts[idx];
             entry.alias = alias;
             entry.label = draft.label;
@@ -727,6 +939,18 @@ impl VaultRuntime {
             entry.jump_chain = draft.jump_chain;
             entry.auth_mode = Some(draft.auth_mode);
             entry.identity_file = draft.identity_file;
+            entry.fido2_application = if draft.auth_mode == HostAuthMode::Fido2 {
+                draft
+                    .fido2_application
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            } else {
+                None
+            };
+            entry.fido2_require_pin =
+                draft.auth_mode == HostAuthMode::Fido2 && draft.fido2_require_pin;
             if draft.auth_mode == HostAuthMode::Password {
                 if let Some(pw) = draft.password {
                     entry.password = (!pw.is_empty()).then(|| SecretString::new(pw.expose()));
@@ -734,7 +958,10 @@ impl VaultRuntime {
             } else {
                 entry.password = None;
             }
-            if draft.auth_mode == HostAuthMode::PrivateKey {
+            if matches!(
+                draft.auth_mode,
+                HostAuthMode::PrivateKey | HostAuthMode::Fido2
+            ) {
                 if let Some(pp) = draft.passphrase {
                     entry.passphrase = (!pp.is_empty()).then(|| SecretString::new(pp.expose()));
                 }
@@ -753,6 +980,7 @@ impl VaultRuntime {
             entry.strict_danger_guard = draft.strict_danger_guard;
             entry.auto_expect = draft.auto_expect;
             entry.auto_tmux_session = auto_tmux_session;
+            entry.proxy = next_proxy;
             return Ok(entry.id);
         }
 
@@ -762,6 +990,7 @@ impl VaultRuntime {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        let next_proxy = build_vault_proxy_config(&draft, None);
         let next_id = data
             .hosts
             .iter()
@@ -784,6 +1013,17 @@ impl VaultRuntime {
             jump_chain: draft.jump_chain,
             auth_mode: Some(draft.auth_mode),
             identity_file: draft.identity_file,
+            fido2_application: if draft.auth_mode == HostAuthMode::Fido2 {
+                draft
+                    .fido2_application
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            } else {
+                None
+            },
+            fido2_require_pin: draft.auth_mode == HostAuthMode::Fido2 && draft.fido2_require_pin,
             password: if draft.auth_mode == HostAuthMode::Password {
                 draft
                     .password
@@ -792,7 +1032,10 @@ impl VaultRuntime {
             } else {
                 None
             },
-            passphrase: if draft.auth_mode == HostAuthMode::PrivateKey {
+            passphrase: if matches!(
+                draft.auth_mode,
+                HostAuthMode::PrivateKey | HostAuthMode::Fido2
+            ) {
                 draft
                     .passphrase
                     .filter(|pp| !pp.is_empty())
@@ -806,6 +1049,8 @@ impl VaultRuntime {
             strict_danger_guard: draft.strict_danger_guard,
             auto_expect: draft.auto_expect,
             auto_tmux_session,
+            proxy: next_proxy,
+            auto_record_session: None,
         });
         Ok(id)
     }
@@ -1019,6 +1264,8 @@ impl VaultRuntime {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        connect.proxy =
+            resolve_proxy_for_host(target, vault_by_alias.get(target.alias.as_str()).copied());
 
         for hop_spec in &target.jump_chain {
             let hop = if let Some(hop_merged) = merged_by_alias.get(hop_spec.as_str()) {
@@ -1048,6 +1295,10 @@ impl VaultRuntime {
                 );
                 h.second_factor = hop_2fa;
                 h.known_hosts_path = known_hosts_path.clone();
+                h.proxy = resolve_proxy_for_host(
+                    hop_merged,
+                    vault_by_alias.get(hop_merged.alias.as_str()).copied(),
+                );
                 h
             } else {
                 let (hop_user, hop_host, hop_port) = parse_inline_hop(hop_spec, &default_user);
@@ -1431,6 +1682,88 @@ impl VaultRuntime {
                     self.last_error = Some(reason.clone());
                     out_events.push(AppEvent::VaultBackupFailed { reason });
                 }
+                PersistOutcome::SshKeyManagerRefreshed {
+                    keys,
+                    known_hosts,
+                    default_ssh_key_dir,
+                } => {
+                    self.ssh_known_hosts_in_flight = false;
+                    if default_ssh_key_dir.is_some() {
+                        self.default_ssh_key_dir = default_ssh_key_dir;
+                    }
+                    self.ssh_keys = keys;
+                    let key_count = self.ssh_keys.len();
+                    match known_hosts {
+                        Ok(entries) => {
+                            let known_host_count = entries.len();
+                            self.known_hosts = entries;
+                            self.last_known_hosts_error = None;
+                            out_events.push(AppEvent::SshKeyManagerRefreshed {
+                                key_count,
+                                known_host_count,
+                            });
+                        }
+                        Err(reason) => {
+                            self.last_known_hosts_error = Some(reason.clone());
+                            out_events.push(AppEvent::SshKeyManagerFailed { reason });
+                        }
+                    }
+                }
+                PersistOutcome::Ed25519KeyGenerated {
+                    result,
+                    default_ssh_key_dir,
+                } => {
+                    self.ssh_keygen_in_flight = false;
+                    if default_ssh_key_dir.is_some() {
+                        self.default_ssh_key_dir = default_ssh_key_dir;
+                    }
+                    match result {
+                        Ok((created, keys)) => {
+                            self.ssh_keys = keys;
+                            self.last_ssh_key_error = None;
+                            self.last_ssh_key_notice = Some(format!(
+                                "已生成 Ed25519 密钥「{}」（{}）",
+                                created.name, created.fingerprint
+                            ));
+                            out_events.push(AppEvent::SshKeyGenerated {
+                                name: created.name,
+                                fingerprint: created.fingerprint,
+                            });
+                        }
+                        Err(reason) => {
+                            self.last_ssh_key_notice = None;
+                            self.last_ssh_key_error = Some(reason.clone());
+                            out_events.push(AppEvent::SshKeyManagerFailed { reason });
+                        }
+                    }
+                }
+                PersistOutcome::KnownHostEntryDeleted {
+                    line_number,
+                    result,
+                } => {
+                    self.ssh_known_hosts_in_flight = false;
+                    match result {
+                        Ok((removed, remaining)) => {
+                            self.known_hosts = remaining;
+                            self.last_known_hosts_error = None;
+                            if removed {
+                                self.last_known_hosts_notice =
+                                    Some(format!("已从 known_hosts 移除第 {line_number} 行记录。"));
+                                out_events.push(AppEvent::KnownHostDeleted { line_number });
+                            } else {
+                                self.last_known_hosts_notice = Some(
+                                    "目标 known_hosts 记录不存在或已被外部修改，列表已刷新。"
+                                        .to_owned(),
+                                );
+                            }
+                        }
+                        Err(reason) => {
+                            self.last_known_hosts_notice = None;
+                            self.last_known_hosts_error = Some(reason.clone());
+                            out_events.push(AppEvent::SshKeyManagerFailed { reason });
+                        }
+                    }
+                }
                 PersistOutcome::Failed { target, reason } => {
                     self.last_error = Some(reason.clone());
                     out_events.push(AppEvent::PersistFailed { target, reason });
@@ -1760,6 +2093,58 @@ impl VaultRuntime {
                 }
                 true
             }
+            AppCommand::SetProdAutoRecordSessions { enabled } => {
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        if data.settings.prod_auto_record_sessions != enabled {
+                            data.settings.prod_auto_record_sessions = enabled;
+                            self.mark_vault_dirty();
+                        }
+                        self.last_error = None;
+                    }
+                    Err(reason) => {
+                        self.last_error = Some(reason);
+                    }
+                }
+                true
+            }
+            AppCommand::SetSessionLogDir { dir } => {
+                let normalized = dir
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        if data.settings.session_log_dir != normalized {
+                            data.settings.session_log_dir = normalized;
+                            self.mark_vault_dirty();
+                        }
+                        self.last_error = None;
+                    }
+                    Err(reason) => {
+                        self.last_error = Some(reason);
+                    }
+                }
+                true
+            }
+            AppCommand::SetHostAutoRecordSession { host_id, policy } => {
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        if let Some(entry) = data.hosts.iter_mut().find(|h| h.id == host_id)
+                            && entry.auto_record_session != policy
+                        {
+                            entry.auto_record_session = policy;
+                            self.mark_vault_dirty();
+                        }
+                        self.last_error = None;
+                    }
+                    Err(reason) => {
+                        self.last_error = Some(reason);
+                    }
+                }
+                true
+            }
             AppCommand::SetPluginEnabled { plugin, enabled } => {
                 match self.current_data_mut() {
                     Ok(data) => {
@@ -1963,6 +2348,80 @@ impl VaultRuntime {
                 }
                 true
             }
+            AppCommand::RefreshSshKeyManager => {
+                self.ssh_known_hosts_in_flight = true;
+                let ssh_dir = self.config.home_dir.join(".ssh");
+                let known_hosts_path = ssh_dir.join("known_hosts");
+                let extra_identity_paths = self.collect_extra_identity_paths();
+                let job = PersistJob::RefreshSshKeyManager {
+                    ssh_dir,
+                    known_hosts_path,
+                    extra_identity_paths,
+                };
+                if let Err(reason) = self.persist_worker.try_submit(job) {
+                    self.ssh_known_hosts_in_flight = false;
+                    self.last_known_hosts_error = Some(reason.clone());
+                    out_events.push(AppEvent::SshKeyManagerFailed { reason });
+                }
+                true
+            }
+            AppCommand::GenerateEd25519Key {
+                filename,
+                comment,
+                passphrase,
+            } => {
+                if self.ssh_keygen_in_flight {
+                    return false;
+                }
+                if let Err(err) = ssh_core::validate_key_filename(&filename) {
+                    let reason = err.to_string();
+                    self.last_ssh_key_notice = None;
+                    self.last_ssh_key_error = Some(reason.clone());
+                    out_events.push(AppEvent::SshKeyManagerFailed { reason });
+                    return true;
+                }
+                self.ssh_keygen_in_flight = true;
+                self.last_ssh_key_notice = None;
+                self.last_ssh_key_error = None;
+                let ssh_dir = self.config.home_dir.join(".ssh");
+                let extra_identity_paths = self.collect_extra_identity_paths();
+                let job = PersistJob::GenerateEd25519Key {
+                    ssh_dir,
+                    filename,
+                    comment,
+                    passphrase,
+                    extra_identity_paths,
+                };
+                if let Err(reason) = self.persist_worker.try_submit(job) {
+                    self.ssh_keygen_in_flight = false;
+                    self.last_ssh_key_error = Some(reason.clone());
+                    out_events.push(AppEvent::SshKeyManagerFailed { reason });
+                }
+                true
+            }
+            AppCommand::DeleteKnownHostEntry {
+                line_number,
+                expected_fingerprint,
+            } => {
+                if self.ssh_known_hosts_in_flight {
+                    return false;
+                }
+                self.ssh_known_hosts_in_flight = true;
+                self.last_known_hosts_notice = None;
+                self.last_known_hosts_error = None;
+                let known_hosts_path = self.config.home_dir.join(".ssh").join("known_hosts");
+                let job = PersistJob::DeleteKnownHostEntry {
+                    known_hosts_path,
+                    line_number,
+                    expected_fingerprint,
+                };
+                if let Err(reason) = self.persist_worker.try_submit(job) {
+                    self.ssh_known_hosts_in_flight = false;
+                    self.last_known_hosts_error = Some(reason.clone());
+                    out_events.push(AppEvent::SshKeyManagerFailed { reason });
+                }
+                true
+            }
             _ => false,
         }
     }
@@ -2058,6 +2517,32 @@ fn map_unlock_mode(mode: UnlockMode) -> VaultUnlockMode {
     match mode {
         UnlockMode::Keyring => VaultUnlockMode::Keyring,
         UnlockMode::Argon2id => VaultUnlockMode::Argon2id,
+    }
+}
+
+fn map_ssh_key_summary(info: ssh_core::LocalSshKeyInfo) -> SshKeySummary {
+    SshKeySummary {
+        name: info.name,
+        private_key_path: info
+            .private_key_path
+            .map(|p| p.to_string_lossy().into_owned()),
+        public_key_path: info.public_key_path.to_string_lossy().into_owned(),
+        algorithm: info.algorithm,
+        fingerprint: info.fingerprint,
+        comment: info.comment,
+        public_key_openssh: info.public_key_openssh,
+    }
+}
+
+fn map_known_host_summary(entry: ssh_core::KnownHostEntry) -> KnownHostEntrySummary {
+    KnownHostEntrySummary {
+        line_number: entry.line_number,
+        host_pattern: entry.host_pattern,
+        is_hashed: entry.is_hashed,
+        marker: entry.marker,
+        algorithm: entry.algorithm,
+        fingerprint: entry.fingerprint,
+        comment: entry.comment,
     }
 }
 
@@ -2190,6 +2675,101 @@ fn expand_tilde(path: &str, home_dir: &Path) -> PathBuf {
     }
 }
 
+fn build_vault_proxy_config(
+    draft: &HostDraft,
+    existing: Option<&VaultProxyConfig>,
+) -> Option<VaultProxyConfig> {
+    match draft.proxy_mode {
+        HostProxyMode::Direct => Some(VaultProxyConfig {
+            mode: HostProxyMode::Direct,
+            ..VaultProxyConfig::default()
+        }),
+        HostProxyMode::HttpConnect | HostProxyMode::Socks5 => {
+            let password = if draft.clear_proxy_password {
+                None
+            } else if let Some(pw) = draft.proxy_password.as_ref().filter(|p| !p.is_empty()) {
+                Some(SecretString::new(pw.expose()))
+            } else {
+                existing.and_then(|e| e.password.clone())
+            };
+            Some(VaultProxyConfig {
+                mode: draft.proxy_mode,
+                host: draft
+                    .proxy_host
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                port: draft.proxy_port,
+                username: draft
+                    .proxy_username
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                password,
+                command: None,
+            })
+        }
+        HostProxyMode::ProxyCommand => Some(VaultProxyConfig {
+            mode: HostProxyMode::ProxyCommand,
+            host: None,
+            port: None,
+            username: None,
+            password: None,
+            command: draft
+                .proxy_command
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+        }),
+    }
+}
+
+fn resolve_proxy_for_host(
+    merged: &MergedHost,
+    vault_entry: Option<&VaultHostEntry>,
+) -> Option<ProxyConfig> {
+    match merged.proxy.mode {
+        HostProxyMode::Direct => None,
+        HostProxyMode::HttpConnect => {
+            let host = merged.proxy.host.clone().filter(|s| !s.is_empty())?;
+            let port = merged.proxy.port?;
+            let password = vault_entry
+                .and_then(|v| v.proxy.as_ref())
+                .and_then(|p| p.password.as_ref())
+                .filter(|pw| !pw.is_empty())
+                .map(|pw| ProxySecret::new(pw.expose()));
+            Some(ProxyConfig::HttpConnect {
+                host,
+                port,
+                username: merged.proxy.username.clone().filter(|s| !s.is_empty()),
+                password,
+            })
+        }
+        HostProxyMode::Socks5 => {
+            let host = merged.proxy.host.clone().filter(|s| !s.is_empty())?;
+            let port = merged.proxy.port?;
+            let password = vault_entry
+                .and_then(|v| v.proxy.as_ref())
+                .and_then(|p| p.password.as_ref())
+                .filter(|pw| !pw.is_empty())
+                .map(|pw| ProxySecret::new(pw.expose()));
+            Some(ProxyConfig::Socks5 {
+                host,
+                port,
+                username: merged.proxy.username.clone().filter(|s| !s.is_empty()),
+                password,
+            })
+        }
+        HostProxyMode::ProxyCommand => {
+            let command = merged.proxy.command.clone().filter(|s| !s.is_empty())?;
+            Some(ProxyConfig::ProxyCommand { command })
+        }
+    }
+}
+
 fn resolve_auth_for_host(
     merged: &MergedHost,
     vault_entry: Option<&VaultHostEntry>,
@@ -2232,6 +2812,31 @@ fn resolve_auth_for_host(
                     SshAuthMethod::PrivateKeyFile {
                         path: expand_tilde(identity, home_dir),
                         passphrase,
+                    },
+                    totp_mode,
+                )
+            } else {
+                (SshAuthMethod::Agent(AgentConnector::System), totp_mode)
+            }
+        }
+        HostAuthMode::Fido2 => {
+            if let Some(identity) = merged.identity_file.as_deref().filter(|s| !s.is_empty()) {
+                let passphrase = vault_entry
+                    .and_then(|e| e.passphrase.as_ref())
+                    .filter(|p| !p.is_empty())
+                    .map(|p| p.expose().to_owned());
+                (
+                    SshAuthMethod::Fido2File {
+                        path: expand_tilde(identity, home_dir),
+                        passphrase,
+                        application_override: merged
+                            .fido2_application
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned),
+                        user_verification_required: merged.fido2_require_pin,
+                        authenticator: None,
                     },
                     totp_mode,
                 )

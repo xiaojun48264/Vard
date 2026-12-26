@@ -39,8 +39,9 @@ pub use totp::{
 pub mod vault;
 pub use vault::{
     BackupImportMode, DEFAULT_COMMAND_ALERT_THRESHOLD_SECS, HostAuthMode, HostDraft,
-    HostExplorerHost, HostGroupSummary, HostSource, HostSummary, PersistTarget, RedactedString,
-    VaultHost, VaultLockState, VaultStatusProjection, VaultUnlockMode,
+    HostExplorerHost, HostGroupSummary, HostProxyMode, HostProxySummary, HostSource, HostSummary,
+    KnownHostEntrySummary, PersistTarget, RedactedString, SshKeySummary, VaultHost, VaultLockState,
+    VaultStatusProjection, VaultUnlockMode,
 };
 
 pub mod metrics;
@@ -75,6 +76,10 @@ pub use terminal_appearance::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct HostId(pub u64);
+
+/// Reserved sentinel [`HostId`] assigned to native local shell **Panes** (never backed by remote
+/// SSH, SFTP, **Tunnels**, or SSH metrics).
+pub const LOCAL_SHELL_HOST_ID: HostId = HostId(u64::MAX);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct GroupId(pub u64);
@@ -113,6 +118,13 @@ pub struct PaneSummary {
     pub title: String,
     pub cwd: Option<String>,
     pub connected: bool,
+}
+
+impl PaneSummary {
+    /// Returns `true` when this **Pane** hosts a local OS shell instead of a remote SSH session.
+    pub const fn is_local_shell(&self) -> bool {
+        self.host_id.0 == LOCAL_SHELL_HOST_ID.0
+    }
 }
 
 /// Read-only workspace focus summary.
@@ -496,6 +508,57 @@ pub enum AppCommand {
     SetTerminalAppearance(TerminalAppearanceSettings),
     /// Adjusts or resets live terminal font zoom (`Ctrl/Cmd + = / - / 0`) and persists it.
     ZoomTerminal(TerminalZoomOp),
+    /// Asynchronously scans local SSH keys (`~/.ssh/*.pub` + Vault-referenced paths) and
+    /// `~/.ssh/known_hosts` entries off the Rune UI thread.
+    RefreshSshKeyManager,
+    /// Generates an Ed25519 OpenSSH keypair inside `~/.ssh/` off the Rune UI thread.
+    GenerateEd25519Key {
+        filename: String,
+        comment: Option<String>,
+        passphrase: Option<RedactedString>,
+    },
+    /// Safely deploys an OpenSSH public key onto a target **Host** over a multiplexed
+    /// **Transport Session** (`ssh-copy-id` equivalent).
+    DeployPublicKeyToHost {
+        host_id: HostId,
+        public_key_openssh: String,
+    },
+    /// Atomically removes a single confirmed entry from `~/.ssh/known_hosts` off the UI thread.
+    DeleteKnownHostEntry {
+        line_number: usize,
+        expected_fingerprint: String,
+    },
+    /// Opens a native local OS shell **Tab** (`ConPTY` on Windows, `openpty` on Unix) tagged
+    /// `本地终端` without spawning remote SFTP, **Tunnels**, or SSH metrics channels.
+    OpenLocalShellTab,
+    /// Toggles interactive multi-**Pane** broadcast mode on the active **Tab**.
+    ToggleTabBroadcast,
+    /// Includes or excludes a specific **Pane** in the active **Tab**'s broadcast target set.
+    SetBroadcastPaneTarget {
+        pane_id: PaneId,
+        enabled: bool,
+    },
+    /// Selects or clears all **Panes** in the active **Tab** for interactive broadcast input.
+    SetBroadcastAllPanesInTab {
+        enabled: bool,
+    },
+    /// Manually starts or stops asciinema v2 (`.cast`) session recording for `pane_id`.
+    TogglePaneRecording {
+        pane_id: PaneId,
+    },
+    /// Updates and persists the opt-in `"prod 环境自动记录"` session recording policy (default `false`).
+    SetProdAutoRecordSessions {
+        enabled: bool,
+    },
+    /// Updates and persists the configurable `.cast` session log output directory.
+    SetSessionLogDir {
+        dir: Option<String>,
+    },
+    /// Sets or clears a per-**Host** session auto-recording override (`None` inherits global policy).
+    SetHostAutoRecordSession {
+        host_id: HostId,
+        policy: Option<bool>,
+    },
 }
 
 /// Observable events produced during a tick cycle for telemetry, UI feedback, and deterministic tests.
@@ -755,6 +818,45 @@ pub enum AppEvent {
         duration_ms: u64,
         command_line: Option<String>,
         alerted: bool,
+    },
+    SshKeyManagerRefreshed {
+        key_count: usize,
+        known_host_count: usize,
+    },
+    SshKeyGenerated {
+        name: String,
+        fingerprint: String,
+    },
+    SshKeyDeployed {
+        host_id: HostId,
+        already_present: bool,
+    },
+    KnownHostDeleted {
+        line_number: usize,
+    },
+    SshKeyManagerFailed {
+        reason: String,
+    },
+    LocalShellTabOpened {
+        tab_id: TabId,
+        pane_id: PaneId,
+    },
+    BroadcastStateChanged {
+        tab_id: TabId,
+        enabled: bool,
+        target_count: usize,
+    },
+    PaneRecordingStarted {
+        pane_id: PaneId,
+        path: String,
+    },
+    PaneRecordingStopped {
+        pane_id: PaneId,
+        path: String,
+    },
+    SessionRecordingFailed {
+        pane_id: Option<PaneId>,
+        reason: String,
     },
 }
 

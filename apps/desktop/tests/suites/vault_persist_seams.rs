@@ -470,6 +470,8 @@ fn desktop_host_async_atomic_persist_and_unlock_lock_lifecycle_end_to_end() {
             jump_chain: Some(vec!["bastion".to_owned()]),
             auth_mode: None,
             identity_file: Some("~/.ssh/prod_id".to_owned()),
+            fido2_application: None,
+            fido2_require_pin: false,
             password: Some(SecretString::new("TOP_SECRET_PASSWORD")),
             passphrase: None,
             totp_secret: Some(SecretString::new("SECRET_TOTP")),
@@ -478,6 +480,8 @@ fn desktop_host_async_atomic_persist_and_unlock_lock_lifecycle_end_to_end() {
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            proxy: None,
+            auto_record_session: None,
         });
         seed.save().expect("save seed");
     }
@@ -806,6 +810,8 @@ fn lock_and_auto_lock_flush_dirty_vault_edits_inside_debounce_window_before_drop
         jump_chain: None,
         auth_mode: app_kernel::HostAuthMode::Agent,
         identity_file: None,
+        fido2_application: None,
+        fido2_require_pin: false,
         password: None,
         passphrase: None,
         totp_secret: None,
@@ -815,6 +821,13 @@ fn lock_and_auto_lock_flush_dirty_vault_edits_inside_debounce_window_before_drop
         strict_danger_guard: false,
         auto_expect: false,
         auto_tmux_session: None,
+        proxy_mode: app_kernel::HostProxyMode::Direct,
+        proxy_host: None,
+        proxy_port: None,
+        proxy_username: None,
+        proxy_password: None,
+        clear_proxy_password: false,
+        proxy_command: None,
     })
     .expect("upsert host 1");
     host.mark_vault_dirty();
@@ -912,6 +925,8 @@ fn lock_and_auto_lock_flush_dirty_vault_edits_inside_debounce_window_before_drop
         jump_chain: None,
         auth_mode: app_kernel::HostAuthMode::Agent,
         identity_file: None,
+        fido2_application: None,
+        fido2_require_pin: false,
         password: None,
         passphrase: None,
         totp_secret: None,
@@ -921,6 +936,13 @@ fn lock_and_auto_lock_flush_dirty_vault_edits_inside_debounce_window_before_drop
         strict_danger_guard: false,
         auto_expect: false,
         auto_tmux_session: None,
+        proxy_mode: app_kernel::HostProxyMode::Direct,
+        proxy_host: None,
+        proxy_port: None,
+        proxy_username: None,
+        proxy_password: None,
+        clear_proxy_password: false,
+        proxy_command: None,
     })
     .expect("upsert host 2");
     host.mark_vault_dirty();
@@ -1019,6 +1041,8 @@ fn opt_in_managed_export_and_encrypted_backup_commands_execute_off_thread_withou
         jump_chain: None,
         auth_mode: app_kernel::HostAuthMode::Password,
         identity_file: Some("~/.ssh/id_prod".to_owned()),
+        fido2_application: None,
+        fido2_require_pin: false,
         password: Some(RedactedString::new("super-secret-pw")),
         passphrase: None,
         totp_secret: None,
@@ -1028,6 +1052,13 @@ fn opt_in_managed_export_and_encrypted_backup_commands_execute_off_thread_withou
         strict_danger_guard: false,
         auto_expect: false,
         auto_tmux_session: None,
+        proxy_mode: app_kernel::HostProxyMode::Direct,
+        proxy_host: None,
+        proxy_port: None,
+        proxy_username: None,
+        proxy_password: None,
+        clear_proxy_password: false,
+        proxy_command: None,
     })
     .expect("upsert");
 
@@ -1236,6 +1267,8 @@ fn off_thread_envelope_switch_flushes_dirty_edits_and_reload_ssh_config_complete
         jump_chain: None,
         auth_mode: app_kernel::HostAuthMode::Agent,
         identity_file: None,
+        fido2_application: None,
+        fido2_require_pin: false,
         password: None,
         passphrase: None,
         totp_secret: None,
@@ -1245,6 +1278,13 @@ fn off_thread_envelope_switch_flushes_dirty_edits_and_reload_ssh_config_complete
         strict_danger_guard: false,
         auto_expect: false,
         auto_tmux_session: None,
+        proxy_mode: app_kernel::HostProxyMode::Direct,
+        proxy_host: None,
+        proxy_port: None,
+        proxy_username: None,
+        proxy_password: None,
+        clear_proxy_password: false,
+        proxy_command: None,
     })
     .expect("upsert");
     host.mark_vault_dirty();
