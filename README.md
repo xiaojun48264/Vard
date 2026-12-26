@@ -1,14 +1,17 @@
 # Vard
 
+[![CI](https://github.com/xiaojun48264/Vard/actions/workflows/ci.yml/badge.svg)](https://github.com/xiaojun48264/Vard/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Vard 是一款使用 Rust（Edition 2024）编写的跨平台原生 SSH 工作站，基于 `anomalyco/rune` GPU 渲染、`libghostty-vt` 终端仿真和 `russh` 异步 SSH2 协议栈实现。它面向同时管理多台远程主机的开发者和运维人员，解决高吞吐输出下终端卡顿、SFTP 与终端割裂、误操作生产环境以及破坏 `~/.ssh/config` 的问题。
 
-当前仓库已完成 Desktop v1 的全部 4 个里程碑，包含 15 个 Workspace Crate 和 3 个内置 Psychoscript 插件。目前尚未提供预编译安装包，需要通过 Cargo 从源码构建运行。
+当前仓库包含 15 个 Workspace Crate、3 个内置 Psychoscript 插件，以及覆盖 Windows、macOS、Linux 的 GitHub Actions 跨平台 CI 矩阵（`.github/workflows/ci.yml`）。
 
 ## 核心功能
 
 ### 已实现（Desktop v1）
 
-- **终端仿真与渲染**。每个 `Pane` 在独立的 VT Worker 操作系统线程中运行 `libghostty-vt`，通过 `RenderSnapshot` 向 Rune GPU 线程发布视口状态，UI 线程不持终端锁，也不执行阻塞 I/O。支持 TrueColor、CJK 与 IME 输入、OSC 7 目录跟踪、OSC 133 命令边界识别、链接悬停操作、`TabStrip` 撕离以及嵌套分屏。
+- **终端仿真、多窗口与交互**。每个 `Pane` 在独立的 VT Worker 操作系统线程中运行 `libghostty-vt`，通过 `RenderSnapshot` 向 Rune GPU 线程发布视口状态，UI 线程不持终端锁，也不执行阻塞 I/O。支持 TrueColor、CJK 与 IME 输入、终端内高亮查找（含大小写敏感与正则）、OSC 7 目录跟踪、OSC 133 命令边界与耗时提示、链接悬停操作、原生多窗口 `TabStrip` 撕离与跨窗口合并、可自定义 PTY 安全快捷键、本地原生 Shell（Windows ConPTY / Unix `openpty`）、多窗格广播输入与 asciinema v2 (`.cast`) 会话录制。
 - **SSH2 多路复用与背压**。`SessionPool` 按有效端点和 `Jump Chain` 复用单条 `Transport Session`，承载多个 PTY、SFTP、`Tunnel` 和监控 `Channel`。网络读取到 VT Worker 之间使用容量为 `64 x 16 KiB` 的有界通道，依靠 SSH2 `WINDOW_ADJUST` 实施端到端背压。
 - **跳板、认证与断线恢复**。支持多级 `ProxyJump`、`~/.ssh/known_hosts` 首次连接 TOFU 确认与指纹变更硬阻断，以及密码、私钥、系统 SSH Agent、Keyboard-Interactive 和内置 RFC 6238 TOTP 认证。断线重连保留各 `Pane` 的滚动历史，支持可选自动 `tmux attach`，并自动重建已启用的 `Tunnel`、SFTP 和监控采集。
 - **生产环境隔离与 Danger Guard**。界面根据当前聚焦 `Pane` 所属 `Host` 的 `Environment`（`dev`、`staging`、`prod`）切换警示样式。`Danger Guard` 在发送前拦截高危命令行、粘贴文本和 `Snippet` 广播，命中后弹出确认框，在 Alternate Screen 与 `tmux` 下粘贴和广播同样受保护。编译期 `Bind` 白名单确保未注册快捷键（如 `Ctrl+C` 和 `Ctrl+R`）完整透传给远端 PTY。
@@ -41,9 +44,9 @@ Vard 是一款使用 Rust（Edition 2024）编写的跨平台原生 SSH 工作�
 
 - 支持 Rust Edition 2024 的 `rustc` 和 `cargo`。本文档命令已在 Windows `x86_64-pc-windows-msvc` 环境使用 `rustc 1.99.1` 验证。
 - 支持 DirectX 12（Windows）、Metal（macOS）或 Vulkan（Linux）的 GPU 驱动。
-- `libghostty-vt` `1.1.0` 运行与链接库：
+- **跨平台 CI 与构建矩阵**。GitHub Actions（`.github/workflows/ci.yml`）在 `windows-latest`（`x86_64-pc-windows-msvc`）、`macos-latest`（`aarch64-apple-darwin`）与 `ubuntu-latest`（`x86_64-unknown-linux-gnu`）上自动执行 `cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 与 `vard-desktop-thin` 薄壳加载验证。
   - Windows（`x86_64`、`aarch64`）与 macOS（`xcframework`）在首次构建时，由 `crates/vt-core/build.rs` 调用 `curl` 从 `https://release.files.ghostty.org/libghostty-vt/1.1.0/` 自动下载官方预编译归档、校验 SHA-256 并缓存到本地，无需安装 Zig。
-  - Linux 与 BSD 没有 Ghostty 1.1.0 官方预编译包。你需自行准备 `libghostty-vt` 库文件，通过 `GHOSTTY_VT_LIB_DIR` 指定目录，或安装到系统动态库路径。Linux 与 macOS 平台的构建尚未在当前环境实测。
+  - Linux 与 BSD 没有 Ghostty 1.1.0 官方预编译包。本地构建可参考 `.github/workflows/ci.yml` 使用 Zig `0.14.0` 从 Ghostty `v1.1.0` 构建 `libghostty-vt` 并通过 `GHOSTTY_VT_LIB_DIR` 指定目录（可选 `GHOSTTY_VT_PREFER_SHARED=1` 优先动态链接）。
 
 ## 安装与快速开始
 
@@ -240,4 +243,4 @@ cargo test --workspace
 
 ## 许可证
 
-项目在 [Cargo.toml](Cargo.toml) 中声明使用 MIT 许可证。仓库根目录当前尚未包含独立 `LICENSE` 文件。
+本项目采用 [MIT 许可证](LICENSE) 开源，与 [Cargo.toml](Cargo.toml) 中的 `license = "MIT"` 声明一致。
