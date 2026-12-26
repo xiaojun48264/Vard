@@ -106,6 +106,7 @@ pub const SIDEBAR_TOGGLE_BUTTON_KEY: &str = "vard-sidebar-toggle-btn";
 pub const CMDK_TRIGGER_BUTTON_KEY: &str = "vard-cmdk-trigger-btn";
 pub const VAULT_TRIGGER_BUTTON_KEY: &str = "vard-vault-trigger-btn";
 pub const SETTINGS_TRIGGER_BUTTON_KEY: &str = "vard-settings-trigger-btn";
+pub const TOPBAR_UPDATE_BADGE_KEY: &str = "vard-topbar-update-badge";
 pub const BOTTOM_FOOTER_KEY: &str = "vard-bottom-footer";
 pub const TRANSPORT_FOOTER_BTN_KEY: &str = "vard-transport-footer-btn";
 pub const RIGHT_DRAWER_KEY: &str = "vard-right-drawer";
@@ -131,6 +132,55 @@ pub fn split_node_key(split_id: app_kernel::SplitId) -> String {
     format!("split-node-{}", split_id.0)
 }
 
+/// Returns `true` when the non-intrusive workspace top-bar update pill should be shown
+/// (non-skipped available update or staged update ready to restart).
+pub fn should_show_topbar_update_badge(
+    status: &app_kernel::UpdateStatusProjection,
+    settings: &app_kernel::UpdateSettings,
+) -> bool {
+    match status.phase {
+        app_kernel::UpdatePhase::ReadyToRestart => status
+            .staged_version
+            .as_deref()
+            .or(status.available_version.as_deref())
+            .is_some(),
+        app_kernel::UpdatePhase::Available | app_kernel::UpdatePhase::InstallerRequired => {
+            let Some(ver) = status.available_version.as_deref().map(str::trim) else {
+                return false;
+            };
+            if ver.is_empty() {
+                return false;
+            }
+            !settings.skipped_version.as_deref().is_some_and(|skipped| {
+                fn norm(s: &str) -> &str {
+                    let t = s.trim();
+                    t.strip_prefix('v')
+                        .or_else(|| t.strip_prefix('V'))
+                        .unwrap_or(t)
+                }
+                norm(skipped) == norm(ver)
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Resolves the executable to relaunch after applying a staged update: prefers
+/// `VARD_LAUNCHER_EXE` (the thin launcher binary) and falls back to `std::env::current_exe()`.
+pub fn resolve_relaunch_executable(launcher_exe: Option<&std::path::Path>) -> Option<PathBuf> {
+    if let Some(path) = launcher_exe
+        && !path.as_os_str().is_empty()
+    {
+        return Some(path.to_path_buf());
+    }
+    if let Some(env_exe) = std::env::var_os(updater_runtime::VARD_LAUNCHER_EXE_ENV)
+        && !env_exe.is_empty()
+    {
+        return Some(PathBuf::from(env_exe));
+    }
+    std::env::current_exe().ok()
+}
+
 /// Root Rune application state pairing `AppState` with the live `DesktopHost`.
 pub struct DesktopApp {
     pub app_state: AppState,
@@ -140,6 +190,8 @@ pub struct DesktopApp {
     last_window_size: [f32; 2],
     last_pointer_pos: [f32; 2],
     native_multi_window_enabled: bool,
+    native_restart_enabled: bool,
+    update_restart_dispatched: bool,
     boot_health_confirm_pending: bool,
     first_live_frame_rendered: std::sync::atomic::AtomicBool,
     pub(crate) secondary_windows:
@@ -172,6 +224,18 @@ impl DesktopApp {
         self
     }
 
+    /// Enables or disables spawning the relaunch process + requesting clean app exit once
+    /// off-UI-thread persistence flush completes for a staged update restart (live runs only).
+    pub fn with_native_restart(mut self, enabled: bool) -> Self {
+        self.native_restart_enabled = enabled;
+        self
+    }
+
+    /// Returns `true` once pending persistence flush completed and update restart handoff fired.
+    pub fn update_restart_dispatched(&self) -> bool {
+        self.update_restart_dispatched
+    }
+
     /// Enables or disables one-shot off-UI-thread post-boot A/B update health confirmation after
     /// the first live frame renders (enabled only on live non-headless native runs).
     pub fn with_boot_health_confirmation(mut self, enabled: bool) -> Self {
@@ -197,6 +261,8 @@ impl DesktopApp {
             last_window_size: [WINDOW_SIZE.0, WINDOW_SIZE.1],
             last_pointer_pos: [240.0, 160.0],
             native_multi_window_enabled: false,
+            native_restart_enabled: false,
+            update_restart_dispatched: false,
             boot_health_confirm_pending: false,
             first_live_frame_rendered: std::sync::atomic::AtomicBool::new(false),
             secondary_windows: std::collections::BTreeMap::new(),
@@ -219,6 +285,8 @@ impl DesktopApp {
             last_window_size: [WINDOW_SIZE.0, WINDOW_SIZE.1],
             last_pointer_pos: [240.0, 160.0],
             native_multi_window_enabled: false,
+            native_restart_enabled: false,
+            update_restart_dispatched: false,
             boot_health_confirm_pending: false,
             first_live_frame_rendered: std::sync::atomic::AtomicBool::new(false),
             secondary_windows: std::collections::BTreeMap::new(),
@@ -242,6 +310,8 @@ impl DesktopApp {
             last_window_size: [WINDOW_SIZE.0, WINDOW_SIZE.1],
             last_pointer_pos: [240.0, 160.0],
             native_multi_window_enabled: false,
+            native_restart_enabled: false,
+            update_restart_dispatched: false,
             boot_health_confirm_pending: false,
             first_live_frame_rendered: std::sync::atomic::AtomicBool::new(false),
             secondary_windows: std::collections::BTreeMap::new(),
@@ -264,6 +334,8 @@ impl DesktopApp {
             last_window_size: [WINDOW_SIZE.0, WINDOW_SIZE.1],
             last_pointer_pos: [240.0, 160.0],
             native_multi_window_enabled: false,
+            native_restart_enabled: false,
+            update_restart_dispatched: false,
             boot_health_confirm_pending: false,
             first_live_frame_rendered: std::sync::atomic::AtomicBool::new(false),
             secondary_windows: std::collections::BTreeMap::new(),
@@ -292,6 +364,8 @@ impl DesktopApp {
             last_window_size: [WINDOW_SIZE.0, WINDOW_SIZE.1],
             last_pointer_pos: [240.0, 160.0],
             native_multi_window_enabled: false,
+            native_restart_enabled: false,
+            update_restart_dispatched: false,
             boot_health_confirm_pending: false,
             first_live_frame_rendered: std::sync::atomic::AtomicBool::new(false),
             secondary_windows: std::collections::BTreeMap::new(),
@@ -314,6 +388,8 @@ impl DesktopApp {
             last_window_size: [WINDOW_SIZE.0, WINDOW_SIZE.1],
             last_pointer_pos: [240.0, 160.0],
             native_multi_window_enabled: false,
+            native_restart_enabled: false,
+            update_restart_dispatched: false,
             boot_health_confirm_pending: false,
             first_live_frame_rendered: std::sync::atomic::AtomicBool::new(false),
             secondary_windows: std::collections::BTreeMap::new(),
@@ -528,6 +604,38 @@ impl DesktopApp {
         for wid in stale_windows {
             if let Some(handle) = self.secondary_windows.remove(&wid) {
                 handle.close();
+            }
+        }
+
+        // Complete staged update restart ONLY after off-UI-thread PersistWorker finishes flushing
+        // all pending Vault / layout / managed SSH config writes.
+        if self.app_state.pending_update_restart.is_some()
+            && !self.update_restart_dispatched
+            && self.host.take_persist_flush_completed()
+        {
+            if self.native_restart_enabled {
+                match resolve_relaunch_executable(self.host.updater_launcher_exe()) {
+                    Some(exe) => match std::process::Command::new(&exe).spawn() {
+                        Ok(_) => {
+                            self.update_restart_dispatched = true;
+                            tx.quit();
+                        }
+                        Err(err) => {
+                            self.app_state.pending_update_restart = None;
+                            self.app_state.update_status.phase = app_kernel::UpdatePhase::Error;
+                            self.app_state.update_status.last_error =
+                                Some(format!("重启应用失败，请手动重新打开 Vard：{err}"));
+                        }
+                    },
+                    None => {
+                        self.app_state.pending_update_restart = None;
+                        self.app_state.update_status.phase = app_kernel::UpdatePhase::Error;
+                        self.app_state.update_status.last_error =
+                            Some("未找到可重启的程序路径，请手动重新打开 Vard。".to_owned());
+                    }
+                }
+            } else {
+                self.update_restart_dispatched = true;
             }
         }
     }
@@ -1691,9 +1799,82 @@ fn build_workspace_tab_bar(
         .child(sftp_toggle_btn)
         .child(tunnels_toggle_btn)
         .child(snippets_toggle_btn)
-        .child(v_divider(tokens, 16.0))
-        .child(vault_btn)
-        .child(settings_btn);
+        .child(v_divider(tokens, 16.0));
+
+    if should_show_topbar_update_badge(&app.app_state.update_status, &app.app_state.update_settings)
+    {
+        let is_ready = app.app_state.update_status.phase == app_kernel::UpdatePhase::ReadyToRestart;
+        let target_ver = app
+            .app_state
+            .update_status
+            .staged_version
+            .as_deref()
+            .or(app.app_state.update_status.available_version.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (pill_label, pill_help, dot_color, bg_color, border_color, fg_color) = if is_ready {
+            let help = match target_ver {
+                Some(v) => format!("版本 v{v} 已准备就绪，点击打开设置重启并更新"),
+                None => "新版本已准备就绪，点击打开设置重启并更新".to_owned(),
+            };
+            (
+                "重启更新".to_owned(),
+                help,
+                tokens.ok_fg,
+                tokens.ok_bg,
+                tokens.ok_fg.alpha(0.35),
+                tokens.ok_fg,
+            )
+        } else {
+            let (lbl, help) = match target_ver {
+                Some(v) => (
+                    format!("新版本 v{v}"),
+                    format!("发现新版本 v{v}，点击查看更新详情"),
+                ),
+                None => (
+                    "发现更新".to_owned(),
+                    "发现新版本，点击查看更新详情".to_owned(),
+                ),
+            };
+            (
+                lbl,
+                help,
+                tokens.switch_on_bg,
+                tokens.switch_on_bg.alpha(0.14),
+                tokens.switch_on_bg.alpha(0.35),
+                tokens.switch_on_bg,
+            )
+        };
+        let update_badge = row()
+            .key(TOPBAR_UPDATE_BADGE_KEY)
+            .role("button")
+            .label(pill_label.clone())
+            .help(pill_help)
+            .no_window_drag()
+            .h(24.0)
+            .px(8.0)
+            .gap(5.0)
+            .radius(5.0)
+            .items_center()
+            .fill(bg_color)
+            .border(1.0, border_color)
+            .hover_fill(tokens.hover_bg)
+            .on_press(|app: &mut DesktopApp, _tx: &mut Tx| {
+                app.app_state.shell_ui.close_all_popovers();
+                app.app_state.shell_ui.settings_tab = SettingsTab::AboutUpdate;
+                app.app_state.shell_ui.settings_open = true;
+            })
+            .child(el().size(5.0, 5.0).radius(2.5).fill(dot_color))
+            .child(
+                text(pill_label)
+                    .font(TextStyle::new(10.5, 600.0).mono())
+                    .color(fg_color)
+                    .single_line(),
+            );
+        actions = actions.child(update_badge);
+    }
+
+    actions = actions.child(vault_btn).child(settings_btn);
 
     for detached in &layout.detached_windows {
         for tab in &detached.tabs {
@@ -3491,6 +3672,8 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                 prod_auto_record_sessions: app.host.prod_auto_record_sessions(),
                 keybind_overrides: &app.app_state.keybind_overrides,
                 keybinds_ui: &app.app_state.shell_ui.keybinds_ui,
+                update_settings: &app.app_state.update_settings,
+                update_status: &app.app_state.update_status,
             },
             ui_overlays::SettingsModalCallbacks {
                 on_select_tab: |app: &mut DesktopApp, tab: SettingsTab, tx: &mut Tx| {
@@ -3552,6 +3735,9 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                     );
                 },
                 on_plugin_command: |app: &mut DesktopApp, cmd: AppCommand, tx: &mut Tx| {
+                    app.dispatch_input(TickInput::Command(cmd), tx);
+                },
+                on_update_command: |app: &mut DesktopApp, cmd: AppCommand, tx: &mut Tx| {
                     app.dispatch_input(TickInput::Command(cmd), tx);
                 },
                 on_submit_master_password: submit_settings_master_password,
@@ -3684,6 +3870,21 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             },
             |app: &mut DesktopApp, tx: &mut Tx| {
                 app.execute_pending_delete(tx);
+            },
+            &mut overlays,
+        );
+    }
+
+    // Overlay layer 11: Safe Update Restart Confirmation Modal (above Settings).
+    if let Some(restart_confirm) = app.app_state.shell_ui.update_restart_confirm.as_ref() {
+        ui_overlays::build_update_restart_confirm_overlay(
+            restart_confirm,
+            tokens,
+            |app: &mut DesktopApp, tx: &mut Tx| {
+                app.dispatch_input(TickInput::CancelUpdateRestart, tx);
+            },
+            |app: &mut DesktopApp, tx: &mut Tx| {
+                app.dispatch_input(TickInput::ConfirmUpdateRestart, tx);
             },
             &mut overlays,
         );
@@ -5046,6 +5247,7 @@ pub fn run_native_with_args(raw_args: impl IntoIterator<Item = String>) -> Resul
                 }
                 .with_plugin_launch(&plugin_launch)
                 .with_native_multi_window(true)
+                .with_native_restart(true)
                 .with_boot_health_confirmation(true);
                 app.host.enable_sftp_system_editor_launcher();
                 app.host.trigger_sftp_stale_sweep();

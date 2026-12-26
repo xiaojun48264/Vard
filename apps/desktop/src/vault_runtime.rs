@@ -152,6 +152,9 @@ enum PersistJob {
         line_number: usize,
         expected_fingerprint: String,
     },
+    FlushBarrier {
+        nonce: u64,
+    },
     Shutdown,
 }
 
@@ -200,6 +203,9 @@ enum PersistOutcome {
     KnownHostEntryDeleted {
         line_number: usize,
         result: Result<(bool, Vec<KnownHostEntrySummary>), String>,
+    },
+    FlushBarrierCompleted {
+        nonce: u64,
     },
     Failed {
         target: PersistTarget,
@@ -430,6 +436,9 @@ impl PersistWorker {
                                 result,
                             }
                         }
+                        PersistJob::FlushBarrier { nonce } => {
+                            PersistOutcome::FlushBarrierCompleted { nonce }
+                        }
                         PersistJob::Shutdown => break,
                     };
 
@@ -510,6 +519,9 @@ pub struct VaultRuntime {
     auto_lock_defaulted_for_switch: bool,
     jump_hop_labels: Mutex<HashMap<HostId, String>>,
     pending_events: Vec<AppEvent>,
+    persist_flush_nonce: u64,
+    pending_flush_barrier_nonce: Option<u64>,
+    persist_flush_completed: bool,
     persist_worker: PersistWorker,
 }
 
@@ -548,6 +560,9 @@ impl VaultRuntime {
             auto_lock_defaulted_for_switch: false,
             jump_hop_labels: Mutex::new(HashMap::new()),
             pending_events: Vec::new(),
+            persist_flush_nonce: 0,
+            pending_flush_barrier_nonce: None,
+            persist_flush_completed: false,
             persist_worker: PersistWorker::spawn(waker_slot),
         }
     }
@@ -660,6 +675,9 @@ impl VaultRuntime {
             auto_lock_defaulted_for_switch: false,
             jump_hop_labels: Mutex::new(HashMap::new()),
             pending_events,
+            persist_flush_nonce: 0,
+            pending_flush_barrier_nonce: None,
+            persist_flush_completed: false,
             persist_worker: PersistWorker::spawn(waker_slot),
         }
     }
@@ -1790,6 +1808,12 @@ impl VaultRuntime {
                         }
                     }
                 }
+                PersistOutcome::FlushBarrierCompleted { nonce } => {
+                    if self.pending_flush_barrier_nonce == Some(nonce) {
+                        self.pending_flush_barrier_nonce = None;
+                        self.persist_flush_completed = true;
+                    }
+                }
                 PersistOutcome::Failed { target, reason } => {
                     self.last_error = Some(reason.clone());
                     out_events.push(AppEvent::PersistFailed { target, reason });
@@ -2537,6 +2561,29 @@ impl VaultRuntime {
             }
             _ => false,
         }
+    }
+
+    /// Enqueues a non-blocking FIFO flush barrier behind all pending `WriteLayout`, `WriteVault`,
+    /// and `ExportManagedSshConfig` jobs on the background `PersistWorker` so callers (such as
+    /// restart-to-update) can spawn the relaunched binary only after every atomic write finishes.
+    pub fn request_persist_flush_barrier(&mut self) {
+        self.persist_flush_nonce = self.persist_flush_nonce.wrapping_add(1).max(1);
+        let nonce = self.persist_flush_nonce;
+        self.pending_flush_barrier_nonce = Some(nonce);
+        self.persist_flush_completed = false;
+        if self
+            .persist_worker
+            .try_submit(PersistJob::FlushBarrier { nonce })
+            .is_err()
+        {
+            self.pending_flush_barrier_nonce = None;
+            self.persist_flush_completed = true;
+        }
+    }
+
+    /// Consumes the off-UI-thread persist flush completion flag once the barrier has cleared.
+    pub fn take_persist_flush_completed(&mut self) -> bool {
+        std::mem::take(&mut self.persist_flush_completed)
     }
 
     /// Submits a serialized workspace layout snapshot to the background atomic `PersistWorker`

@@ -11,7 +11,8 @@ use app_kernel::{
     HostId, MetricsSample, MetricsStatus, PaneId, ProcessSample, SftpEditConflict, SftpEditId,
     SftpEditStatus, SftpEntry, SftpEntryKind, SftpTransferDirection, SftpTransferId,
     SftpTransferItem, SftpTransferStatus, SnippetDraft, SplitAxis, TabId, TunnelDraft, TunnelKind,
-    VaultHost, VaultLockState, VaultUnlockMode, WorkspaceHost,
+    UpdateChannel, UpdateKind, UpdatePhase, UpdateSettings, VaultHost, VaultLockState,
+    VaultUnlockMode, WorkspaceHost,
 };
 use bytes::Bytes;
 use feature_host_explorer::HostExplorerAction;
@@ -22,7 +23,10 @@ use vt_core::{Cell, CellStyle, CursorSnapshot, RenderSnapshot, Rgb, ViewportGrid
 
 use crate::DesktopApp;
 use crate::tick::TickInput;
-use crate::ui_overlays::{ConnectionUiStage, DeleteConfirmState, PendingDeleteTarget, ThemeMode};
+use crate::ui_overlays::{
+    ConnectionUiStage, DeleteConfirmState, PendingDeleteTarget, SettingsTab, ThemeMode,
+    UpdateRestartConfirmState,
+};
 
 /// Named deterministic scene setup entry registered on `AppSpec::scenes`.
 pub type HeadlessSceneEntry = (&'static str, fn(&mut DesktopApp));
@@ -58,6 +62,18 @@ pub static HEADLESS_SCENES: &[HeadlessSceneEntry] = &[
     ("design-metrics-popover", scene_design_metrics_popover),
     ("design-confirm-delete", scene_design_confirm_delete),
     ("design-settings", scene_design_settings),
+    (
+        "design-settings-update-available",
+        scene_design_settings_update_available,
+    ),
+    (
+        "design-settings-update-ready",
+        scene_design_settings_update_ready,
+    ),
+    (
+        "design-update-restart-confirm",
+        scene_design_update_restart_confirm,
+    ),
 ];
 
 /// Path 1: Multi-**Tab** `TabStrip` + nested `SplitPane` (`dev` | (`prod` / `staging`)) inside
@@ -1226,4 +1242,82 @@ pub fn scene_design_settings(app: &mut DesktopApp) {
     app.app_state.shell_ui.theme_mode = ThemeMode::System;
     app.app_state.shell_ui.settings_open = true;
     app.step_tick_for_test(2.0 / 60.0);
+}
+
+/// Deterministic in-memory scene: Settings → 关于与更新 showing an available `v0.2.0` update,
+/// scrollable changelog, download/skip buttons, and non-intrusive top-bar update badge.
+pub fn scene_design_settings_update_available(app: &mut DesktopApp) {
+    scene_design_main(app);
+    app.app_state.update_settings = UpdateSettings {
+        auto_check_enabled: true,
+        channel: UpdateChannel::Stable,
+        skipped_version: None,
+        ..UpdateSettings::default()
+    };
+    app.app_state.update_status.current_version = env!("CARGO_PKG_VERSION").to_owned();
+    app.app_state.update_status.launcher_version = Some(env!("CARGO_PKG_VERSION").to_owned());
+    app.app_state.update_status.channel = UpdateChannel::Stable;
+    app.app_state.update_status.phase = UpdatePhase::Available;
+    app.app_state.update_status.available_version = Some("0.2.0".to_owned());
+    app.app_state.update_status.published_at = Some("2026-04-01T12:00:00Z".to_owned());
+    app.app_state.update_status.update_kind = Some(UpdateKind::ThinRuntime);
+    app.app_state.update_status.total_bytes = Some(14_680_064);
+    app.app_state.update_status.last_checked_epoch_secs = Some(1_775_044_800);
+    app.app_state.update_status.release_notes_md = Some(
+        "## 新增功能\n\
+         - 支持应用内安全检查更新与后台流式下载，全程不阻塞终端输入\n\
+         - 引入数字签名与 SHA-256 双重完整性校验，防篡改与断点重下\n\
+         - 支持双版本原子切换与启动异常自动回滚，保障升级可靠性\n\
+         \n\
+         ## 体验优化\n\
+         - 优化高分屏下终端渲染清晰度与分屏滚动流畅度\n\
+         - 改进 SFTP 并发传输队列进度显示与异常重试策略\n\
+         - 修复弱网环境下端口转发重连时的状态同步延迟"
+            .to_owned(),
+    );
+    app.app_state.shell_ui.settings_tab = SettingsTab::AboutUpdate;
+    app.app_state.shell_ui.settings_open = true;
+    app.step_tick_for_test(2.0 / 60.0);
+}
+
+/// Deterministic in-memory scene: Settings → 关于与更新 showing a staged `v0.2.0` update ready to
+/// restart alongside the top-bar `重启更新` pill.
+pub fn scene_design_settings_update_ready(app: &mut DesktopApp) {
+    setup_design_split_prod(app, true);
+    app.app_state.update_settings = UpdateSettings {
+        auto_check_enabled: true,
+        channel: UpdateChannel::Stable,
+        skipped_version: None,
+        ..UpdateSettings::default()
+    };
+    app.app_state.update_status.current_version = env!("CARGO_PKG_VERSION").to_owned();
+    app.app_state.update_status.launcher_version = Some(env!("CARGO_PKG_VERSION").to_owned());
+    app.app_state.update_status.channel = UpdateChannel::Stable;
+    app.app_state.update_status.phase = UpdatePhase::ReadyToRestart;
+    app.app_state.update_status.available_version = Some("0.2.0".to_owned());
+    app.app_state.update_status.staged_version = Some("0.2.0".to_owned());
+    app.app_state.update_status.published_at = Some("2026-04-01T12:00:00Z".to_owned());
+    app.app_state.update_status.update_kind = Some(UpdateKind::ThinRuntime);
+    app.app_state.update_status.last_checked_epoch_secs = Some(1_775_044_800);
+    app.app_state.update_status.release_notes_md = Some(
+        "## 版本 0.2.0 已就绪\n\
+         - 更新包已通过签名与完整性校验并完成暂存\n\
+         - 点击「立即重启并更新」即可切换至新版本，若启动异常将自动回滚"
+            .to_owned(),
+    );
+    app.app_state.shell_ui.settings_tab = SettingsTab::AboutUpdate;
+    app.app_state.shell_ui.settings_open = true;
+    app.step_tick_for_test(3.0 / 60.0);
+}
+
+/// Deterministic in-memory scene: Safe Update Restart Confirmation modal triggered while an active
+/// production Pane (`prod-db-01`) and an in-flight SFTP upload exist.
+pub fn scene_design_update_restart_confirm(app: &mut DesktopApp) {
+    scene_design_settings_update_ready(app);
+    app.app_state.shell_ui.update_restart_confirm = Some(UpdateRestartConfirmState {
+        staged_version: "0.2.0".to_owned(),
+        active_prod_panes: vec!["prod-db-01".to_owned()],
+        active_sftp_transfers: vec!["上传 /etc/nginx/nginx.conf".to_owned()],
+    });
+    app.step_tick_for_test(4.0 / 60.0);
 }

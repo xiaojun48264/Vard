@@ -10,7 +10,8 @@ use app_kernel::{
     HostId, HostSummary, KeybindOverrides, KnownHostEntrySummary, MAX_TERMINAL_FONT_SIZE,
     MAX_TERMINAL_LINE_HEIGHT_PCT, MIN_TERMINAL_FONT_SIZE, MIN_TERMINAL_LINE_HEIGHT_PCT, PaneId,
     PluginKind, PluginRuntimeStatusProjection, PluginSettings, SshKeySummary, TabId,
-    TerminalAppearanceSettings, TerminalColorScheme, TerminalCursorStyle, VaultHost,
+    TerminalAppearanceSettings, TerminalColorScheme, TerminalCursorStyle, UpdateChannel,
+    UpdateKind, UpdatePhase, UpdateSettings, UpdateStatusProjection, VaultHost,
 };
 use app_kit::{EnvironmentTokens, icons};
 use rune::{
@@ -31,6 +32,30 @@ pub const SETTINGS_MODAL_KEY: &str = "vard-settings-modal";
 pub const SETTINGS_NAV_INDICATOR_KEY: &str = "settings-nav-indicator";
 pub const SETTINGS_NAV_VAULT_KEY: &str = "settings-nav-vault";
 pub const SETTINGS_NAV_BINDS_KEY: &str = "settings-nav-binds";
+pub const SETTINGS_NAV_ABOUT_UPDATE_KEY: &str = "settings-nav-about-update";
+pub const SETTINGS_UPDATE_VERSION_KEY: &str = "settings-update-version";
+pub const SETTINGS_UPDATE_STATUS_BADGE_KEY: &str = "settings-update-status-badge";
+pub const SETTINGS_UPDATE_LAST_CHECKED_KEY: &str = "settings-update-last-checked";
+pub const SETTINGS_UPDATE_CHECK_BTN_KEY: &str = "settings-update-check-btn";
+pub const SETTINGS_UPDATE_DOWNLOAD_BTN_KEY: &str = "settings-update-download-btn";
+pub const SETTINGS_UPDATE_SKIP_BTN_KEY: &str = "settings-update-skip-btn";
+pub const SETTINGS_UPDATE_RESTART_BTN_KEY: &str = "settings-update-restart-btn";
+pub const SETTINGS_UPDATE_INSTALLER_BTN_KEY: &str = "settings-update-installer-btn";
+pub const SETTINGS_UPDATE_CLEAR_SKIPPED_BTN_KEY: &str = "settings-update-clear-skipped-btn";
+pub const SETTINGS_UPDATE_PROGRESS_CARD_KEY: &str = "settings-update-progress-card";
+pub const SETTINGS_UPDATE_PROGRESS_BAR_KEY: &str = "settings-update-progress-bar";
+pub const SETTINGS_UPDATE_NOTES_CARD_KEY: &str = "settings-update-notes-card";
+pub const SETTINGS_UPDATE_NOTES_SCROLL_KEY: &str = "settings-update-notes-scroll";
+pub const SETTINGS_UPDATE_ERROR_BANNER_KEY: &str = "settings-update-error-banner";
+pub const SETTINGS_UPDATE_ROLLBACK_BANNER_KEY: &str = "settings-update-rollback-banner";
+pub const SETTINGS_UPDATE_CHANNEL_SEGMENT_KEY: &str = "settings-update-channel-segment";
+pub const SETTINGS_UPDATE_CHANNEL_INDICATOR_KEY: &str = "settings-update-channel-indicator";
+pub const SETTINGS_UPDATE_CHANNEL_STABLE_BTN_KEY: &str = "settings-update-channel-stable";
+pub const SETTINGS_UPDATE_CHANNEL_BETA_BTN_KEY: &str = "settings-update-channel-beta";
+pub const SETTINGS_UPDATE_AUTO_CHECK_TOGGLE_KEY: &str = "settings-update-auto-check-toggle";
+pub const UPDATE_RESTART_CONFIRM_MODAL_KEY: &str = "vard-update-restart-confirm-modal";
+pub const UPDATE_RESTART_CONFIRM_CANCEL_BTN_KEY: &str = "vard-update-restart-confirm-cancel";
+pub const UPDATE_RESTART_CONFIRM_OK_BTN_KEY: &str = "vard-update-restart-confirm-ok";
 pub const SETTINGS_BINDS_ERROR_KEY: &str = "settings-binds-error";
 pub const SETTINGS_BINDS_NOTICE_KEY: &str = "settings-binds-notice";
 pub const SETTINGS_BINDS_RESET_ALL_BTN_KEY: &str = "settings-binds-reset-all-btn";
@@ -274,7 +299,7 @@ impl ThemeMode {
     }
 }
 
-/// Active tab inside the 4-tab Settings modal.
+/// Active tab inside the 5-tab Settings modal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SettingsTab {
     #[default]
@@ -282,6 +307,7 @@ pub enum SettingsTab {
     Plugins,
     Binds,
     VaultSecurity,
+    AboutUpdate,
 }
 
 /// Active off-thread envelope switch initiated from Settings → Vault & Security.
@@ -673,6 +699,16 @@ pub struct DeleteConfirmState {
     pub target: PendingDeleteTarget,
 }
 
+/// Explicit confirmation modal state shown before restarting into a staged update while active
+/// production **Panes** or in-flight SFTP transfers exist (`click_outside = false`, `Enter` NEVER
+/// auto-confirms).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateRestartConfirmState {
+    pub staged_version: String,
+    pub active_prod_panes: Vec<String>,
+    pub active_sftp_transfers: Vec<String>,
+}
+
 /// Transient UI state for Settings → 插件与安全 (collapsible rule inspectors, custom rule inputs,
 /// inline validation errors, and hot-reload status notice).
 #[derive(Debug, Default)]
@@ -763,6 +799,7 @@ pub struct DesktopShellUi {
     pub context_menu: Option<ContextMenuState>,
     pub context_menu_tab: Option<TabId>,
     pub delete_confirm: Option<DeleteConfirmState>,
+    pub update_restart_confirm: Option<UpdateRestartConfirmState>,
     pub connection_stage: Option<ConnectionUiStage>,
     pub term_font_size: f32,
     pub terminal_font_family_edit: TextEdit,
@@ -797,6 +834,9 @@ impl DesktopShellUi {
     }
 
     pub fn close_topmost_overlay(&mut self) -> bool {
+        if self.update_restart_confirm.take().is_some() {
+            return true;
+        }
         if self.delete_confirm.take().is_some() {
             return true;
         }
@@ -2092,7 +2132,7 @@ pub fn build_ssh_diag_modal(
     push_centered_modal(card, tokens, on_close, overlays);
 }
 
-/// Bundled read-only inputs rendered inside the 4-tab Settings modal.
+/// Bundled read-only inputs rendered inside the 5-tab Settings modal.
 pub struct SettingsModalProps<'a> {
     pub active_tab: SettingsTab,
     pub theme_mode: ThemeMode,
@@ -2110,9 +2150,11 @@ pub struct SettingsModalProps<'a> {
     pub prod_auto_record_sessions: bool,
     pub keybind_overrides: &'a KeybindOverrides,
     pub keybinds_ui: &'a KeybindsSettingsUiState,
+    pub update_settings: &'a UpdateSettings,
+    pub update_status: &'a UpdateStatusProjection,
 }
 
-/// Bundled action callbacks dispatched from the 4-tab Settings modal.
+/// Bundled action callbacks dispatched from the 5-tab Settings modal.
 #[derive(Clone, Copy)]
 pub struct SettingsModalCallbacks {
     pub on_select_tab: fn(&mut DesktopApp, SettingsTab, &mut Tx),
@@ -2121,6 +2163,7 @@ pub struct SettingsModalCallbacks {
     pub on_set_command_alert_threshold: fn(&mut DesktopApp, u64, &mut Tx),
     pub on_toggle_sync_right_drawer: fn(&mut DesktopApp, bool, &mut Tx),
     pub on_plugin_command: fn(&mut DesktopApp, AppCommand, &mut Tx),
+    pub on_update_command: fn(&mut DesktopApp, AppCommand, &mut Tx),
     pub on_submit_master_password: fn(&mut DesktopApp, &mut Tx),
     pub on_disable_master_password: fn(&mut DesktopApp, &mut Tx),
     pub on_select_auto_lock_timeout: fn(&mut DesktopApp, Option<u64>, &mut Tx),
@@ -2136,7 +2179,7 @@ pub struct SettingsModalCallbacks {
 }
 
 /// Builds the Settings Modal with a left navigation sidebar and right content panel
-/// (外观 / 插件与安全 / 快捷键 / Vault 与安全).
+/// (外观 / 插件与安全 / 快捷键 / Vault 与安全 / 关于与更新).
 pub fn build_settings_modal(
     props: SettingsModalProps<'_>,
     callbacks: SettingsModalCallbacks,
@@ -2160,6 +2203,8 @@ pub fn build_settings_modal(
         prod_auto_record_sessions,
         keybind_overrides,
         keybinds_ui,
+        update_settings,
+        update_status,
     } = props;
     let SettingsModalCallbacks {
         on_select_tab,
@@ -2168,6 +2213,7 @@ pub fn build_settings_modal(
         on_set_command_alert_threshold,
         on_toggle_sync_right_drawer,
         on_plugin_command,
+        on_update_command,
         on_submit_master_password,
         on_disable_master_password,
         on_select_auto_lock_timeout,
@@ -2192,6 +2238,7 @@ pub fn build_settings_modal(
         SettingsTab::Plugins => 1usize,
         SettingsTab::Binds => 2usize,
         SettingsTab::VaultSecurity => 3usize,
+        SettingsTab::AboutUpdate => 4usize,
     };
     let nav_indicator = row()
         .key(SETTINGS_NAV_INDICATOR_KEY)
@@ -2262,6 +2309,11 @@ pub fn build_settings_modal(
             SettingsTab::VaultSecurity,
             SETTINGS_NAV_VAULT_KEY,
             "Vault 与安全",
+        ))
+        .child(nav_item(
+            SettingsTab::AboutUpdate,
+            SETTINGS_NAV_ABOUT_UPDATE_KEY,
+            "关于与更新",
         ));
 
     let sidebar = col()
@@ -2389,6 +2441,7 @@ pub fn build_settings_modal(
         SettingsTab::Plugins => "插件与安全",
         SettingsTab::Binds => "快捷键",
         SettingsTab::VaultSecurity => "Vault 与安全",
+        SettingsTab::AboutUpdate => "关于与更新",
     };
 
     let body = match active_tab {
@@ -2509,6 +2562,9 @@ pub fn build_settings_modal(
             tokens,
             on_plugin_command,
         ),
+        SettingsTab::AboutUpdate => {
+            build_about_update_settings_tab(update_settings, update_status, tokens, on_update_command)
+        }
         SettingsTab::VaultSecurity => {
             let unlock_mode = vault_status.lock_state.effective_mode();
             let (mode_label, mode_desc, mode_bg, mode_fg) = match unlock_mode {
@@ -7219,6 +7275,1222 @@ pub fn build_delete_confirm_overlay(
 
     push_centered_modal_opts(
         "vard-confirm-delete",
+        card,
+        tokens,
+        false,
+        on_cancel,
+        overlays,
+    );
+}
+
+const DEFAULT_RELEASES_DOWNLOAD_URL: &str = "https://github.com/xiaojun48264/Vard/releases/latest";
+
+/// Formats a UTC Unix timestamp (seconds) as `YYYY-MM-DD HH:MM UTC` using pure integer arithmetic.
+pub fn format_unix_epoch_utc(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let secs_of_day = unix_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02} UTC")
+}
+
+/// Formats byte counts cleanly for update download progress (`B` / `KB` / `MB` / `GB`).
+pub fn format_update_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_version_display(ver: &str) -> String {
+    let trimmed = ver.trim();
+    if trimmed.is_empty() {
+        format!("v{}", env!("CARGO_PKG_VERSION"))
+    } else if trimmed.starts_with('v') || trimmed.starts_with('V') {
+        trimmed.to_owned()
+    } else {
+        format!("v{trimmed}")
+    }
+}
+
+fn build_release_notes_lines(notes_md: &str, tokens: &EnvironmentTokens) -> El {
+    let mut list = col().w_full().min_w(0.0).gap(5.0);
+    for (idx, raw_line) in notes_md.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            list = list.child(el().key(format!("update-note-gap-{idx}")).h(4.0));
+            continue;
+        }
+        if let Some(heading) = trimmed
+            .strip_prefix("### ")
+            .or_else(|| trimmed.strip_prefix("## "))
+            .or_else(|| trimmed.strip_prefix("# "))
+        {
+            list = list.child(
+                col()
+                    .key(format!("update-note-h-{idx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .pt(if idx == 0 { 0.0 } else { 4.0 })
+                    .child(
+                        text(heading.trim().to_owned())
+                            .font(TextStyle::new(11.5, 600.0).lh(16.0))
+                            .color(tokens.terminal_fg)
+                            .w_full()
+                            .wrap(),
+                    ),
+            );
+        } else if let Some(item) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("• "))
+        {
+            list = list.child(
+                row()
+                    .key(format!("update-note-li-{idx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .items_start()
+                    .child(
+                        text("•")
+                            .font(TextStyle::new(11.0, 600.0).lh(16.0))
+                            .color(tokens.fg_muted),
+                    )
+                    .child(
+                        col().w(0.0).grow(1.0).min_w(0.0).child(
+                            text(item.trim().to_owned())
+                                .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                                .color(tokens.fg_secondary)
+                                .w_full()
+                                .wrap(),
+                        ),
+                    ),
+            );
+        } else {
+            list = list.child(
+                col()
+                    .key(format!("update-note-p-{idx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .child(
+                        text(trimmed.to_owned())
+                            .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                            .color(tokens.fg_secondary)
+                            .w_full()
+                            .wrap(),
+                    ),
+            );
+        }
+    }
+    list
+}
+
+fn build_about_update_settings_tab(
+    update_settings: &UpdateSettings,
+    update_status: &UpdateStatusProjection,
+    tokens: &EnvironmentTokens,
+    on_update_command: fn(&mut DesktopApp, AppCommand, &mut Tx),
+) -> El {
+    let current_ver = format_version_display(&update_status.current_version);
+    let launcher_ver = update_status
+        .launcher_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(format_version_display);
+    let last_checked_text = match (
+        update_status.last_checked_epoch_secs,
+        launcher_ver.as_deref(),
+    ) {
+        (Some(ts), Some(lv)) if lv != current_ver => {
+            format!("启动器 {lv} · 上次检查：{}", format_unix_epoch_utc(ts))
+        }
+        (Some(ts), _) => format!("上次检查：{}", format_unix_epoch_utc(ts)),
+        (None, Some(lv)) if lv != current_ver => format!("启动器 {lv} · 尚未检查更新"),
+        (None, _) => "尚未检查更新".to_owned(),
+    };
+
+    let requires_installer = update_status.phase == UpdatePhase::InstallerRequired
+        || (update_status.phase == UpdatePhase::Available
+            && update_status.update_kind == Some(UpdateKind::Installer));
+    let is_busy = matches!(
+        update_status.phase,
+        UpdatePhase::Checking | UpdatePhase::Downloading | UpdatePhase::Verifying
+    );
+
+    let (badge_label, badge_bg, badge_fg) = match update_status.phase {
+        UpdatePhase::Idle => ("未检查".to_owned(), tokens.chrome_bg, tokens.fg_muted),
+        UpdatePhase::Checking => ("检查中…".to_owned(), tokens.chrome_bg, tokens.fg_secondary),
+        UpdatePhase::UpToDate => ("已是最新版本".to_owned(), tokens.ok_bg, tokens.ok_fg),
+        UpdatePhase::Available if requires_installer => {
+            ("需安装包升级".to_owned(), tokens.warn_bg, tokens.warn_fg)
+        }
+        UpdatePhase::Available => {
+            let lbl = match update_status.available_version.as_deref() {
+                Some(v) => format!("新版本 {}", format_version_display(v)),
+                None => "发现新版本".to_owned(),
+            };
+            (lbl, tokens.switch_on_bg.alpha(0.16), tokens.switch_on_bg)
+        }
+        UpdatePhase::Downloading => (
+            "正在下载".to_owned(),
+            tokens.switch_on_bg.alpha(0.16),
+            tokens.switch_on_bg,
+        ),
+        UpdatePhase::Verifying => ("正在校验".to_owned(), tokens.warn_bg, tokens.warn_fg),
+        UpdatePhase::ReadyToRestart => ("已就绪 · 待重启".to_owned(), tokens.ok_bg, tokens.ok_fg),
+        UpdatePhase::InstallerRequired => {
+            ("需安装包升级".to_owned(), tokens.warn_bg, tokens.warn_fg)
+        }
+        UpdatePhase::Error => ("更新异常".to_owned(), tokens.err_bg, tokens.err_fg),
+    };
+
+    let mut action_row = row().w_full().gap(8.0).items_center();
+    match update_status.phase {
+        UpdatePhase::Checking => {
+            action_row = action_row.child(
+                row()
+                    .key(SETTINGS_UPDATE_CHECK_BTN_KEY)
+                    .h(28.0)
+                    .px(12.0)
+                    .gap(6.0)
+                    .radius(6.0)
+                    .items_center()
+                    .fill(tokens.hover_bg)
+                    .border(1.0, tokens.border_hairline)
+                    .child(
+                        Spinner::new()
+                            .size(12.0)
+                            .color(tokens.fg_secondary)
+                            .build(&tokens.kit),
+                    )
+                    .child(
+                        text("正在检查更新…")
+                            .font(TextStyle::new(11.5, 500.0))
+                            .color(tokens.fg_secondary)
+                            .single_line(),
+                    ),
+            );
+        }
+        UpdatePhase::Downloading | UpdatePhase::Verifying => {
+            let busy_text = if update_status.phase == UpdatePhase::Verifying {
+                "正在校验签名与完整性…"
+            } else {
+                "正在后台下载更新…"
+            };
+            action_row = action_row.child(
+                row()
+                    .key(SETTINGS_UPDATE_CHECK_BTN_KEY)
+                    .h(28.0)
+                    .px(12.0)
+                    .gap(6.0)
+                    .radius(6.0)
+                    .items_center()
+                    .fill(tokens.hover_bg)
+                    .border(1.0, tokens.border_hairline)
+                    .child(
+                        Spinner::new()
+                            .size(12.0)
+                            .color(tokens.switch_on_bg)
+                            .build(&tokens.kit),
+                    )
+                    .child(
+                        text(busy_text)
+                            .font(TextStyle::new(11.5, 500.0))
+                            .color(tokens.fg_secondary)
+                            .single_line(),
+                    ),
+            );
+        }
+        UpdatePhase::ReadyToRestart => {
+            action_row = action_row
+                .child(
+                    el().key(SETTINGS_UPDATE_RESTART_BTN_KEY)
+                        .role("button")
+                        .label("立即重启并更新")
+                        .h(28.0)
+                        .px(13.0)
+                        .radius(6.0)
+                        .items_center()
+                        .justify_center()
+                        .fill(tokens.btn_primary_bg)
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_update_command(app, AppCommand::ApplyStagedUpdateAndRestart, tx);
+                        })
+                        .child(
+                            text("立即重启并更新")
+                                .font(TextStyle::new(11.5, 600.0))
+                                .color(tokens.btn_primary_fg)
+                                .single_line(),
+                        ),
+                )
+                .child(
+                    el().key(SETTINGS_UPDATE_CHECK_BTN_KEY)
+                        .role("button")
+                        .label("检查更新")
+                        .h(28.0)
+                        .px(11.0)
+                        .radius(6.0)
+                        .items_center()
+                        .justify_center()
+                        .fill(tokens.chrome_bg)
+                        .border(1.0, tokens.border_strong)
+                        .hover_fill(tokens.hover_bg)
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_update_command(app, AppCommand::CheckForUpdates, tx);
+                        })
+                        .child(
+                            text("检查更新")
+                                .font(TextStyle::new(11.5, 500.0))
+                                .color(tokens.fg_secondary)
+                                .single_line(),
+                        ),
+                );
+        }
+        UpdatePhase::Available if !requires_installer => {
+            action_row = action_row.child(
+                el().key(SETTINGS_UPDATE_DOWNLOAD_BTN_KEY)
+                    .role("button")
+                    .label("下载更新")
+                    .h(28.0)
+                    .px(13.0)
+                    .radius(6.0)
+                    .items_center()
+                    .justify_center()
+                    .fill(tokens.btn_primary_bg)
+                    .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                        on_update_command(app, AppCommand::DownloadAvailableUpdate, tx);
+                    })
+                    .child(
+                        text("下载更新")
+                            .font(TextStyle::new(11.5, 600.0))
+                            .color(tokens.btn_primary_fg)
+                            .single_line(),
+                    ),
+            );
+            if let Some(ver) = update_status.available_version.clone() {
+                action_row = action_row.child(
+                    el().key(SETTINGS_UPDATE_SKIP_BTN_KEY)
+                        .role("button")
+                        .label("跳过此版本")
+                        .h(28.0)
+                        .px(11.0)
+                        .radius(6.0)
+                        .items_center()
+                        .justify_center()
+                        .fill(tokens.chrome_bg)
+                        .border(1.0, tokens.border_strong)
+                        .hover_fill(tokens.hover_bg)
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_update_command(
+                                app,
+                                AppCommand::SkipUpdateVersion {
+                                    version: ver.clone(),
+                                },
+                                tx,
+                            );
+                        })
+                        .child(
+                            text("跳过此版本")
+                                .font(TextStyle::new(11.5, 500.0))
+                                .color(tokens.fg_secondary)
+                                .single_line(),
+                        ),
+                );
+            }
+            action_row = action_row.child(
+                el().key(SETTINGS_UPDATE_CHECK_BTN_KEY)
+                    .role("button")
+                    .label("检查更新")
+                    .h(28.0)
+                    .px(10.0)
+                    .radius(6.0)
+                    .items_center()
+                    .justify_center()
+                    .fill(Color::TRANSPARENT)
+                    .hover_fill(tokens.hover_bg)
+                    .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                        on_update_command(app, AppCommand::CheckForUpdates, tx);
+                    })
+                    .child(
+                        text("检查更新")
+                            .font(TextStyle::new(11.0, 500.0))
+                            .color(tokens.fg_muted)
+                            .single_line(),
+                    ),
+            );
+        }
+        UpdatePhase::InstallerRequired | UpdatePhase::Available => {
+            let download_url = update_status
+                .installer_url
+                .clone()
+                .filter(|u| !u.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_RELEASES_DOWNLOAD_URL.to_owned());
+            action_row = action_row.child(
+                el().key(SETTINGS_UPDATE_INSTALLER_BTN_KEY)
+                    .role("button")
+                    .label("前往下载安装包")
+                    .h(28.0)
+                    .px(13.0)
+                    .radius(6.0)
+                    .items_center()
+                    .justify_center()
+                    .fill(tokens.btn_primary_bg)
+                    .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                        on_update_command(
+                            app,
+                            AppCommand::OpenExternalUrl {
+                                url: download_url.clone(),
+                            },
+                            tx,
+                        );
+                    })
+                    .child(
+                        text("前往下载安装包")
+                            .font(TextStyle::new(11.5, 600.0))
+                            .color(tokens.btn_primary_fg)
+                            .single_line(),
+                    ),
+            );
+            if let Some(ver) = update_status.available_version.clone() {
+                action_row = action_row.child(
+                    el().key(SETTINGS_UPDATE_SKIP_BTN_KEY)
+                        .role("button")
+                        .label("跳过此版本")
+                        .h(28.0)
+                        .px(11.0)
+                        .radius(6.0)
+                        .items_center()
+                        .justify_center()
+                        .fill(tokens.chrome_bg)
+                        .border(1.0, tokens.border_strong)
+                        .hover_fill(tokens.hover_bg)
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_update_command(
+                                app,
+                                AppCommand::SkipUpdateVersion {
+                                    version: ver.clone(),
+                                },
+                                tx,
+                            );
+                        })
+                        .child(
+                            text("跳过此版本")
+                                .font(TextStyle::new(11.5, 500.0))
+                                .color(tokens.fg_secondary)
+                                .single_line(),
+                        ),
+                );
+            }
+        }
+        UpdatePhase::Idle | UpdatePhase::UpToDate | UpdatePhase::Error => {
+            action_row = action_row.child(
+                el().key(SETTINGS_UPDATE_CHECK_BTN_KEY)
+                    .role("button")
+                    .label("检查更新")
+                    .h(28.0)
+                    .px(13.0)
+                    .radius(6.0)
+                    .items_center()
+                    .justify_center()
+                    .fill(tokens.btn_primary_bg)
+                    .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                        on_update_command(app, AppCommand::CheckForUpdates, tx);
+                    })
+                    .child(
+                        text("检查更新")
+                            .font(TextStyle::new(11.5, 600.0))
+                            .color(tokens.btn_primary_fg)
+                            .single_line(),
+                    ),
+            );
+        }
+    }
+
+    let summary_card = col()
+        .key("settings-update-overview-card")
+        .w_full()
+        .min_w(0.0)
+        .px(14.0)
+        .py(12.0)
+        .gap(10.0)
+        .radius(8.0)
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(10.0)
+                .items_center()
+                .child(
+                    el().size(32.0, 32.0)
+                        .radius(7.0)
+                        .fill(Color::srgb(0x131317))
+                        .border(1.0, Color::srgb(0x3F3F46))
+                        .items_center()
+                        .justify_center()
+                        .child(icon(&icons::BRAND_MARK, 18.0).color(Color::srgb(0xF4F4F5))),
+                )
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .items_center()
+                                .child(
+                                    text("Vard")
+                                        .font(TextStyle::new(13.0, 600.0))
+                                        .color(tokens.terminal_fg)
+                                        .single_line(),
+                                )
+                                .child(
+                                    text(current_ver)
+                                        .key(SETTINGS_UPDATE_VERSION_KEY)
+                                        .font(TextStyle::new(11.5, 500.0).mono())
+                                        .color(tokens.fg_secondary)
+                                        .single_line(),
+                                ),
+                        )
+                        .child(
+                            text(last_checked_text)
+                                .key(SETTINGS_UPDATE_LAST_CHECKED_KEY)
+                                .font(TextStyle::new(10.5, 400.0).mono())
+                                .color(tokens.fg_muted)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    el().key(SETTINGS_UPDATE_STATUS_BADGE_KEY)
+                        .px(7.0)
+                        .py(3.0)
+                        .radius(4.0)
+                        .fill(badge_bg)
+                        .child(
+                            text(badge_label)
+                                .font(TextStyle::new(10.0, 600.0).mono())
+                                .color(badge_fg)
+                                .single_line(),
+                        ),
+                ),
+        )
+        .child(action_row);
+
+    let mut body = col()
+        .key("settings-tab-body-about-update")
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .child(summary_card);
+
+    // Rollback notice banner when thin-launcher recovered from a failed staged boot.
+    if let Some(failed_ver) = update_status.rolled_back_from_version.as_deref()
+        && !failed_ver.trim().is_empty()
+    {
+        body = body.child(
+            row()
+                .key(SETTINGS_UPDATE_ROLLBACK_BANNER_KEY)
+                .w_full()
+                .min_w(0.0)
+                .px(12.0)
+                .py(9.0)
+                .gap(8.0)
+                .radius(8.0)
+                .items_start()
+                .fill(tokens.warn_bg)
+                .border(1.0, tokens.warn_fg.alpha(0.35))
+                .child(
+                    col().w(0.0).grow(1.0).min_w(0.0).child(
+                        text(format!(
+                            "检测到版本 {} 启动异常，已自动回滚至当前稳定版本。",
+                            format_version_display(failed_ver)
+                        ))
+                        .font(TextStyle::new(11.0, 500.0).lh(16.0))
+                        .color(tokens.warn_fg)
+                        .w_full()
+                        .wrap(),
+                    ),
+                ),
+        );
+    }
+
+    // Actionable Simplified Chinese error notice banner.
+    if let Some(err_msg) = update_status.last_error.as_deref()
+        && !err_msg.trim().is_empty()
+    {
+        body = body.child(
+            row()
+                .key(SETTINGS_UPDATE_ERROR_BANNER_KEY)
+                .w_full()
+                .min_w(0.0)
+                .px(12.0)
+                .py(9.0)
+                .gap(8.0)
+                .radius(8.0)
+                .items_start()
+                .fill(tokens.err_bg)
+                .border(1.0, tokens.err_fg.alpha(0.35))
+                .child(
+                    col().w(0.0).grow(1.0).min_w(0.0).child(
+                        text(err_msg.to_owned())
+                            .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                            .color(tokens.err_fg)
+                            .w_full()
+                            .wrap(),
+                    ),
+                ),
+        );
+    }
+
+    // Determinate progress bar during Downloading / Verifying.
+    if matches!(
+        update_status.phase,
+        UpdatePhase::Downloading | UpdatePhase::Verifying
+    ) {
+        let target_ver = update_status
+            .available_version
+            .as_deref()
+            .map(format_version_display)
+            .unwrap_or_else(|| "新版本".to_owned());
+        let (frac, left_lbl, right_lbl, bar_color) =
+            if update_status.phase == UpdatePhase::Verifying {
+                (
+                    1.0_f32,
+                    format!("正在校验 {target_ver} 签名与文件完整性…"),
+                    "100%".to_owned(),
+                    tokens.warn_fg,
+                )
+            } else {
+                let total = update_status.total_bytes.unwrap_or(0);
+                let frac = if total > 0 {
+                    (update_status.downloaded_bytes as f64 / total as f64).clamp(0.0, 1.0) as f32
+                } else {
+                    0.08
+                };
+                let pct = (frac * 100.0).round() as u32;
+                let detail = if total > 0 {
+                    format!(
+                        "{} / {} · {pct}%",
+                        format_update_bytes(update_status.downloaded_bytes),
+                        format_update_bytes(total)
+                    )
+                } else {
+                    format_update_bytes(update_status.downloaded_bytes)
+                };
+                (
+                    frac,
+                    format!("正在下载 {target_ver}"),
+                    detail,
+                    tokens.switch_on_bg,
+                )
+            };
+
+        let bar_track = row()
+            .key(SETTINGS_UPDATE_PROGRESS_BAR_KEY)
+            .w_full()
+            .h(6.0)
+            .radius(3.0)
+            .fill(tokens.hover_bg)
+            .clip_soft(3.0)
+            .child(el().w(0.0).grow(frac.max(0.02)).h_full().fill(bar_color))
+            .child(el().w(0.0).grow((1.0 - frac).max(0.0)).h_full());
+
+        body = body.child(
+            col()
+                .key(SETTINGS_UPDATE_PROGRESS_CARD_KEY)
+                .w_full()
+                .min_w(0.0)
+                .px(14.0)
+                .py(11.0)
+                .gap(7.0)
+                .radius(8.0)
+                .fill(tokens.surface_bg)
+                .border(1.0, tokens.border_hairline)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .items_center()
+                        .child(
+                            text(left_lbl)
+                                .font(TextStyle::new(11.5, 500.0))
+                                .color(tokens.terminal_fg)
+                                .truncate()
+                                .grow(1.0)
+                                .shrink(),
+                        )
+                        .child(
+                            text(right_lbl)
+                                .font(TextStyle::new(10.5, 500.0).mono())
+                                .color(tokens.fg_secondary)
+                                .single_line(),
+                        ),
+                )
+                .child(bar_track),
+        );
+    }
+
+    // Release notes card when an update or staged release has release notes.
+    if matches!(
+        update_status.phase,
+        UpdatePhase::Available
+            | UpdatePhase::Downloading
+            | UpdatePhase::Verifying
+            | UpdatePhase::ReadyToRestart
+            | UpdatePhase::InstallerRequired
+    ) && let Some(notes_md) = update_status
+        .release_notes_md
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let notes_ver = update_status
+            .staged_version
+            .as_deref()
+            .or(update_status.available_version.as_deref())
+            .map(format_version_display)
+            .unwrap_or_default();
+        let published_date = update_status
+            .published_at
+            .as_deref()
+            .and_then(|s| s.split('T').next())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+
+        let mut notes_header = row().w_full().gap(6.0).items_center().child(
+            text("更新说明")
+                .font(TextStyle::new(12.0, 600.0))
+                .color(tokens.terminal_fg)
+                .single_line(),
+        );
+        if !notes_ver.is_empty() {
+            notes_header = notes_header.child(
+                el().px(5.0)
+                    .py(1.5)
+                    .radius(4.0)
+                    .fill(tokens.chrome_bg)
+                    .border(1.0, tokens.border_hairline)
+                    .child(
+                        text(notes_ver)
+                            .font(TextStyle::new(10.0, 500.0).mono())
+                            .color(tokens.fg_secondary)
+                            .single_line(),
+                    ),
+            );
+        }
+        if let Some(date_str) = published_date {
+            notes_header = notes_header.child(spacer()).child(
+                text(date_str)
+                    .font(TextStyle::new(10.0, 400.0).mono())
+                    .color(tokens.fg_muted)
+                    .single_line(),
+            );
+        }
+
+        let notes_scroll = col()
+            .key(SETTINGS_UPDATE_NOTES_SCROLL_KEY)
+            .w_full()
+            .min_w(0.0)
+            .max_h(140.0)
+            .min_h(0.0)
+            .px(10.0)
+            .py(8.0)
+            .radius(6.0)
+            .fill(tokens.chrome_bg)
+            .border(1.0, tokens.border_hairline)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(build_release_notes_lines(notes_md, tokens));
+
+        body = body.child(
+            col()
+                .key(SETTINGS_UPDATE_NOTES_CARD_KEY)
+                .w_full()
+                .min_w(0.0)
+                .px(14.0)
+                .py(12.0)
+                .gap(8.0)
+                .radius(8.0)
+                .fill(tokens.surface_bg)
+                .border(1.0, tokens.border_hairline)
+                .child(notes_header)
+                .child(notes_scroll),
+        );
+    }
+
+    // Update preferences card: Channel segmented control + Auto-check square switch.
+    let channel_idx = match update_settings.channel {
+        UpdateChannel::Stable => 0usize,
+        UpdateChannel::Beta => 1usize,
+    };
+    let channel_indicator = el()
+        .key(SETTINGS_UPDATE_CHANNEL_INDICATOR_KEY)
+        .h(22.0)
+        .radius(5.0)
+        .fill(tokens.active_bg)
+        .motion(tokens.kit.motion.control)
+        .a11y_hidden()
+        .grid_cell(channel_idx);
+
+    let channel_options: [(usize, UpdateChannel, &'static str); 2] = [
+        (
+            0,
+            UpdateChannel::Stable,
+            SETTINGS_UPDATE_CHANNEL_STABLE_BTN_KEY,
+        ),
+        (1, UpdateChannel::Beta, SETTINGS_UPDATE_CHANNEL_BETA_BTN_KEY),
+    ];
+    let mut channel_segment = row()
+        .key(SETTINGS_UPDATE_CHANNEL_SEGMENT_KEY)
+        .h(28.0)
+        .px(2.0)
+        .py(2.0)
+        .gap(2.0)
+        .radius(6.0)
+        .fill(tokens.chrome_bg)
+        .border(1.0, tokens.border_hairline)
+        .items_center()
+        .equal_columns(2)
+        .child(channel_indicator);
+
+    for (idx, chan, key) in channel_options {
+        let active = update_settings.channel == chan;
+        let label = chan.label_zh();
+        let next_settings = UpdateSettings {
+            channel: chan,
+            ..update_settings.clone()
+        };
+        channel_segment = channel_segment.child(
+            el().key(key)
+                .role("tab")
+                .label(label)
+                .h(22.0)
+                .px(10.0)
+                .radius(5.0)
+                .items_center()
+                .justify_center()
+                .fill(Color::TRANSPARENT)
+                .hover_fill(if active || is_busy {
+                    Color::TRANSPARENT
+                } else {
+                    tokens.hover_bg
+                })
+                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    if !active {
+                        on_update_command(
+                            app,
+                            AppCommand::UpdateSettingsChanged(next_settings.clone()),
+                            tx,
+                        );
+                    }
+                })
+                .grid_cell(idx)
+                .child(
+                    text(label)
+                        .font(TextStyle::new(11.0, if active { 600.0 } else { 400.0 }))
+                        .color(if active {
+                            tokens.terminal_fg
+                        } else {
+                            tokens.fg_secondary
+                        })
+                        .single_line(),
+                ),
+        );
+    }
+
+    let auto_check_enabled = update_settings.auto_check_enabled;
+    let toggled_auto_settings = UpdateSettings {
+        auto_check_enabled: !auto_check_enabled,
+        ..update_settings.clone()
+    };
+
+    let mut prefs_card = col()
+        .key("settings-update-prefs-card")
+        .w_full()
+        .min_w(0.0)
+        .px(14.0)
+        .py(12.0)
+        .gap(12.0)
+        .radius(8.0)
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .items_center()
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(3.0)
+                        .child(
+                            text("更新通道")
+                                .font(TextStyle::new(12.0, 500.0))
+                                .color(tokens.terminal_fg),
+                        )
+                        .child(
+                            text("稳定版仅接收正式发布版本；测试版可提前体验预发布更新。")
+                                .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                                .color(tokens.fg_muted)
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(channel_segment),
+        )
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .items_center()
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(3.0)
+                        .child(
+                            text("自动检查更新")
+                                .font(TextStyle::new(12.0, 500.0))
+                                .color(tokens.terminal_fg),
+                        )
+                        .child(
+                            text("启动后定期在后台检查新版本，不打断当前终端输入。")
+                                .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                                .color(tokens.fg_muted)
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    app_kit::square_switch(auto_check_enabled, tokens)
+                        .key(SETTINGS_UPDATE_AUTO_CHECK_TOGGLE_KEY)
+                        .label("自动检查更新")
+                        .hide_label()
+                        .on_toggle_tx(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_update_command(
+                                app,
+                                AppCommand::UpdateSettingsChanged(toggled_auto_settings.clone()),
+                                tx,
+                            );
+                        })
+                        .build(&tokens.kit),
+                ),
+        );
+
+    if let Some(skipped) = update_settings
+        .skipped_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let cleared_settings = UpdateSettings {
+            skipped_version: None,
+            ..update_settings.clone()
+        };
+        prefs_card = prefs_card
+            .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .items_center()
+                    .child(
+                        text(format!("已跳过版本：{}", format_version_display(skipped)))
+                            .font(TextStyle::new(11.0, 400.0).mono())
+                            .color(tokens.fg_muted)
+                            .truncate()
+                            .grow(1.0)
+                            .shrink(),
+                    )
+                    .child(
+                        el().key(SETTINGS_UPDATE_CLEAR_SKIPPED_BTN_KEY)
+                            .role("button")
+                            .label("恢复提示")
+                            .px(8.0)
+                            .py(4.0)
+                            .radius(5.0)
+                            .fill(tokens.chrome_bg)
+                            .border(1.0, tokens.border_hairline)
+                            .hover_fill(tokens.hover_bg)
+                            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                on_update_command(
+                                    app,
+                                    AppCommand::UpdateSettingsChanged(cleared_settings.clone()),
+                                    tx,
+                                );
+                            })
+                            .child(
+                                text("恢复提示")
+                                    .font(TextStyle::new(10.5, 500.0))
+                                    .color(tokens.fg_secondary)
+                                    .single_line(),
+                            ),
+                    ),
+            );
+    }
+
+    body.child(prefs_card)
+}
+
+/// Builds the Safe Restart Confirmation Modal (`click_outside = false`, `.clip_soft(12.0)`,
+/// `Enter` NEVER auto-confirms) shown before restarting into a staged update while active
+/// production **Panes** or in-flight SFTP transfers exist.
+pub fn build_update_restart_confirm_overlay(
+    spec: &UpdateRestartConfirmState,
+    tokens: &EnvironmentTokens,
+    on_cancel: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    on_confirm: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    overlays: &mut Vec<El>,
+) {
+    let prod_b = EnvironmentTokens::badge_for(Environment::Prod, tokens.dark);
+    let warn_b = EnvironmentTokens::badge_for(Environment::Staging, tokens.dark);
+    let target_ver = format_version_display(&spec.staged_version);
+
+    let mut content = col()
+        .w_full()
+        .min_w(0.0)
+        .px(20.0)
+        .pt(18.0)
+        .pb(14.0)
+        .gap(12.0)
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .child(
+                    row()
+                        .gap(6.0)
+                        .items_center()
+                        .child(
+                            el().px(6.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(warn_b.bg)
+                                .child(
+                                    text("重启更新确认")
+                                        .font(TextStyle::new(9.5, 600.0).mono())
+                                        .color(warn_b.fg),
+                                ),
+                        )
+                        .child(
+                            el().px(6.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(tokens.chrome_bg)
+                                .border(1.0, tokens.border_hairline)
+                                .child(
+                                    text(target_ver.clone())
+                                        .font(TextStyle::new(9.5, 600.0).mono())
+                                        .color(tokens.fg_secondary),
+                                ),
+                        ),
+                )
+                .child(
+                    text(format!("确认立即重启并升级至 {target_ver}？"))
+                        .font(TextStyle::new(14.0, 600.0))
+                        .color(tokens.terminal_fg)
+                        .w_full()
+                        .wrap(),
+                )
+                .child(
+                    text("重启前将自动保存所有未落盘的凭据与工作区布局，但当前活动会话与文件传输将被中断。")
+                        .font(TextStyle::new(11.5, 400.0).lh(17.0))
+                        .color(tokens.fg_secondary)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+
+    if !spec.active_prod_panes.is_empty() {
+        let mut prod_box = col()
+            .w_full()
+            .min_w(0.0)
+            .px(12.0)
+            .py(9.0)
+            .gap(6.0)
+            .radius(8.0)
+            .fill(tokens.surface_bg)
+            .border(1.0, prod_b.dot.alpha(0.35))
+            .child(
+                row()
+                    .gap(6.0)
+                    .items_center()
+                    .child(
+                        el().px(5.0).py(1.5).radius(3.0).fill(prod_b.bg).child(
+                            text(prod_b.label)
+                                .font(TextStyle::new(9.5, 600.0).mono())
+                                .color(prod_b.fg),
+                        ),
+                    )
+                    .child(
+                        text(format!(
+                            "活动生产环境窗格（{}）",
+                            spec.active_prod_panes.len()
+                        ))
+                        .font(TextStyle::new(11.0, 600.0))
+                        .color(tokens.terminal_fg),
+                    ),
+            );
+        for (idx, label) in spec.active_prod_panes.iter().enumerate() {
+            prod_box = prod_box.child(
+                row()
+                    .key(format!("update-restart-prod-pane-{idx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .items_center()
+                    .child(el().size(5.0, 5.0).radius(2.5).fill(prod_b.dot))
+                    .child(
+                        text(label.clone())
+                            .font(TextStyle::new(11.0, 500.0).mono())
+                            .color(tokens.terminal_fg)
+                            .truncate()
+                            .grow(1.0)
+                            .shrink(),
+                    ),
+            );
+        }
+        content = content.child(prod_box);
+    }
+
+    if !spec.active_sftp_transfers.is_empty() {
+        let mut sftp_box = col()
+            .w_full()
+            .min_w(0.0)
+            .px(12.0)
+            .py(9.0)
+            .gap(6.0)
+            .radius(8.0)
+            .fill(tokens.surface_bg)
+            .border(1.0, warn_b.dot.alpha(0.35))
+            .child(
+                text(format!(
+                    "进行中的 SFTP 传输（{}）",
+                    spec.active_sftp_transfers.len()
+                ))
+                .font(TextStyle::new(11.0, 600.0))
+                .color(tokens.warn_fg),
+            );
+        for (idx, item) in spec.active_sftp_transfers.iter().enumerate() {
+            sftp_box = sftp_box.child(
+                text(item.clone())
+                    .key(format!("update-restart-sftp-{idx}"))
+                    .font(TextStyle::new(11.0, 400.0).mono())
+                    .color(tokens.fg_secondary)
+                    .w_full()
+                    .truncate(),
+            );
+        }
+        content = content.child(sftp_box);
+    }
+
+    let confirm_body = col()
+        .key("vard-update-restart-confirm-body-scroll")
+        .w_full()
+        .min_w(0.0)
+        .max_h(320.0)
+        .shrink()
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(content);
+
+    let card = col()
+        .key(UPDATE_RESTART_CONFIRM_MODAL_KEY)
+        .w_full()
+        .max_w(460.0)
+        .shrink()
+        .min_h(0.0)
+        .radius(12.0)
+        .fill(tokens.elevated_bg)
+        .border(1.0, tokens.border_strong)
+        .clip_soft(12.0)
+        .child(confirm_body)
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(
+            row()
+                .w_full()
+                .px(20.0)
+                .py(12.0)
+                .gap(8.0)
+                .items_center()
+                .fill(tokens.chrome_bg)
+                .child(spacer())
+                .child(
+                    el().key(UPDATE_RESTART_CONFIRM_CANCEL_BTN_KEY)
+                        .role("button")
+                        .label("取消重启")
+                        .px(13.0)
+                        .py(6.5)
+                        .radius(6.0)
+                        .fill(tokens.btn_primary_bg)
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_cancel(app, tx);
+                        })
+                        .child(
+                            text("取消 (Esc)")
+                                .font(TextStyle::new(11.5, 600.0))
+                                .color(tokens.btn_primary_fg)
+                                .single_line(),
+                        ),
+                )
+                .child(
+                    el().key(UPDATE_RESTART_CONFIRM_OK_BTN_KEY)
+                        .role("button")
+                        .label("确认重启并更新")
+                        .px(13.0)
+                        .py(6.5)
+                        .radius(6.0)
+                        .fill(Color::srgb(0xEF4444).alpha(0.18))
+                        .border(1.0, Color::srgb(0xEF4444).alpha(0.45))
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_confirm(app, tx);
+                        })
+                        .child(
+                            text("确认重启并更新")
+                                .font(TextStyle::new(11.5, 600.0))
+                                .color(tokens.err_fg)
+                                .single_line(),
+                        ),
+                ),
+        );
+
+    push_centered_modal_opts(
+        "vard-update-restart-confirm",
         card,
         tokens,
         false,
