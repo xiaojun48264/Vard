@@ -2088,10 +2088,7 @@ fn sync_post_command_dependents(state: &mut AppState, host: &mut dyn TickHost, d
 
 fn derive_pane_log_highlights(state: &mut AppState) -> bool {
     let mut changed = false;
-    if !state
-        .plugin_runtime
-        .is_plugin_enabled(PluginKind::LogHighlighter)
-    {
+    if !state.plugin_runtime.has_active_log_highlighter() {
         for (&pane_id, surface) in &mut state.terminals {
             if !surface.row_highlights().is_empty() {
                 surface.clear_row_highlights();
@@ -2125,10 +2122,7 @@ fn resolve_auto_expect_stage(
     host: &dyn TickHost,
     pane_id: PaneId,
 ) -> AutoExpectStage {
-    if !state
-        .plugin_runtime
-        .is_plugin_enabled(PluginKind::AutoExpect)
-    {
+    if !state.plugin_runtime.has_active_auto_expect() {
         return AutoExpectStage::Inactive;
     }
     let Some(summary) = host.pane_summary(pane_id) else {

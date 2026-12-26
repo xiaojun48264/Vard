@@ -279,6 +279,7 @@ impl DiscoveredPlugin {
                 trust_state,
                 enabled,
                 error: self.error.clone(),
+                runtime_error: None,
             }
         } else {
             DiscoveredPluginSummary {
@@ -295,6 +296,7 @@ impl DiscoveredPlugin {
                 trust_state: PluginTrustState::InvalidManifest,
                 enabled: false,
                 error: self.error.clone(),
+                runtime_error: None,
             }
         }
     }

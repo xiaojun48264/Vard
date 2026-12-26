@@ -244,6 +244,7 @@ pub struct DiscoveredPluginSummary {
     pub trust_state: PluginTrustState,
     pub enabled: bool,
     pub error: Option<String>,
+    pub runtime_error: Option<String>,
 }
 
 /// Severity level reported by a **Danger Guard** match.

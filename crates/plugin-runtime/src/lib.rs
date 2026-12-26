@@ -18,6 +18,7 @@ mod danger_guard;
 pub mod hot_reload;
 mod log_highlighter;
 pub mod manifest;
+pub mod registry;
 pub mod vm;
 
 pub use app_kernel::{
@@ -44,6 +45,7 @@ pub use manifest::{
     resolve_user_plugins_dir_with, revoke_plugin_trust, scan_all_plugin_roots, scan_plugin_dir,
     scan_plugins_root, set_trusted_plugin_enabled,
 };
+pub use registry::{PluginRegistry, RegistrySyncOutcome};
 pub use vm::{SyncPluginVm, VmLimits};
 
 use std::collections::HashMap;
@@ -51,17 +53,24 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use app_kernel::{PaneId, PluginRuntimeStatusProjection, PluginSettings, RowHighlightSpan};
+use app_kernel::{
+    DEFAULT_PLUGIN_PRIORITY, PaneId, PluginRuntimeStatusProjection, PluginSettings,
+    RowHighlightSpan,
+};
 use thiserror::Error;
 use vt_core::ViewportRow;
 
-use crate::auto_expect::{AutoExpectPlugin, AutoExpectRateLimiter, RawAutoExpectMatch};
+use crate::auto_expect::{
+    AutoExpectPlugin, AutoExpectRateLimiter, RawAutoExpectMatch, decode_auto_expect,
+};
 use crate::danger_guard::{
-    CompiledDangerRule, DangerGuardPlugin, check_custom_danger_rules, compile_custom_danger_rules,
+    CompiledDangerRule, DangerGuardPlugin, aggregate_danger_verdicts, check_custom_danger_rules,
+    compile_custom_danger_rules, decode_verdict,
 };
 use crate::log_highlighter::{
-    CompiledLogHighlightRule, LogHighlighterPlugin, compile_custom_log_rules,
-    extract_row_text_and_col_map, merge_custom_log_spans,
+    CompiledLogHighlightRule, LogHighlighterPlugin, build_highlight_row_arg,
+    collect_custom_log_spans, compile_custom_log_rules, decode_highlight_spans,
+    extract_row_text_and_col_map, merge_non_overlapping_spans,
 };
 
 /// Errors produced when compiling, loading, or invoking a Psychoscript plugin.
@@ -142,6 +151,7 @@ pub struct PluginRuntime {
     hot_reload_active: bool,
     hot_reloader: Option<PluginHotReloader>,
     discovered_plugins: Vec<DiscoveredPlugin>,
+    registry: PluginRegistry,
     reload_generation: u64,
     log_highlighter_generation: u64,
     auto_expect_generation: u64,
@@ -245,6 +255,7 @@ impl PluginRuntime {
             hot_reload_active,
             hot_reloader,
             discovered_plugins: Vec::new(),
+            registry: PluginRegistry::new(),
             reload_generation: 0,
             log_highlighter_generation: 0,
             auto_expect_generation: 0,
@@ -308,7 +319,11 @@ impl PluginRuntime {
         let discovered_plugins = self
             .discovered_plugins
             .iter()
-            .map(|plugin| plugin.to_summary(&self.settings))
+            .map(|plugin| {
+                let mut summary = plugin.to_summary(&self.settings);
+                summary.runtime_error = self.registry.plugin_error(&summary.id).map(str::to_owned);
+                summary
+            })
             .collect();
         PluginRuntimeStatusProjection {
             plugins_dir: self.plugins_dir.clone(),
@@ -319,6 +334,29 @@ impl PluginRuntime {
             last_reload_error: self.last_reload_error.clone(),
             discovered_plugins,
         }
+    }
+
+    /// Mounted external plugin IDs in deterministic `(priority, plugin_id)` order.
+    pub fn loaded_external_plugin_ids(&self) -> &[String] {
+        self.registry.ordered_plugin_ids()
+    }
+
+    /// Latest compile, export, runtime, or budget error recorded for external plugin `plugin_id`.
+    pub fn external_plugin_error(&self, plugin_id: &str) -> Option<&str> {
+        self.registry.plugin_error(plugin_id)
+    }
+
+    fn sync_external_plugins(&mut self) -> RegistrySyncOutcome {
+        let outcome = self
+            .registry
+            .sync(&self.discovered_plugins, &self.settings, self.limits);
+        if outcome.log_highlighter_changed {
+            self.log_highlighter_generation = self.log_highlighter_generation.saturating_add(1);
+        }
+        if outcome.auto_expect_changed {
+            self.auto_expect_generation = self.auto_expect_generation.saturating_add(1);
+        }
+        outcome
     }
 
     /// Phase 1 (`Ingest`): non-blockingly drains reloaded built-in JS sources and discovered
@@ -367,6 +405,10 @@ impl PluginRuntime {
             }
             if let Some(discovered) = batch.discovered_plugins {
                 self.discovered_plugins = discovered;
+                let sync_outcome = self.sync_external_plugins();
+                if sync_outcome.any_loaded {
+                    any_succeeded = true;
+                }
             }
             if any_succeeded {
                 self.reload_generation = self.reload_generation.saturating_add(1);
@@ -379,8 +421,9 @@ impl PluginRuntime {
         true
     }
 
-    /// Applies persisted [`PluginSettings`] (enablement flags and custom rules), recompiling
-    /// custom rules and bumping `log_highlighter_generation` when highlighter config changes.
+    /// Applies persisted [`PluginSettings`] (enablement flags, custom rules, and SHA-256 TOFU
+    /// trust approvals), synchronizing mounted external plugins and bumping generations when active
+    /// highlighter or auto-expect pipelines change.
     pub fn apply_settings(&mut self, settings: PluginSettings) {
         let log_changed = self.settings.log_highlighter_enabled != settings.log_highlighter_enabled
             || self.settings.custom_log_highlight_rules != settings.custom_log_highlight_rules;
@@ -389,7 +432,8 @@ impl PluginRuntime {
         self.compiled_custom_log_rules =
             compile_custom_log_rules(&settings.custom_log_highlight_rules);
         self.settings = settings;
-        if log_changed {
+        let sync_outcome = self.sync_external_plugins();
+        if log_changed && !sync_outcome.log_highlighter_changed {
             self.log_highlighter_generation = self.log_highlighter_generation.saturating_add(1);
         }
     }
@@ -404,31 +448,82 @@ impl PluginRuntime {
         self.settings.is_enabled(kind)
     }
 
-    /// Synchronously evaluates **Danger Guard** for one outgoing command context.
+    /// Returns `true` if the built-in `log-highlighter` is enabled OR at least one trusted
+    /// external plugin declaring `PluginCapability::LogHighlighter` is mounted.
+    pub fn has_active_log_highlighter(&self) -> bool {
+        self.settings.log_highlighter_enabled
+            || self
+                .registry
+                .has_capability(PluginCapability::LogHighlighter)
+    }
+
+    /// Returns `true` if the built-in `auto-expect` is enabled OR at least one trusted
+    /// external plugin declaring `PluginCapability::AutoExpect` is mounted.
+    pub fn has_active_auto_expect(&self) -> bool {
+        self.settings.auto_expect_enabled
+            || self.registry.has_capability(PluginCapability::AutoExpect)
+    }
+
+    /// Synchronously evaluates the **Danger Guard** pipeline for one outgoing command context:
+    /// built-in safety floor (when enabled) + custom regex rules + all mounted trusted external
+    /// plugins declaring `PluginCapability::DangerGuard` in `(priority, plugin_id)` order.
+    ///
+    /// External plugins can ONLY add blocks or escalate [`DangerSeverity`]; they can NEVER
+    /// downgrade or bypass a built-in `Block` verdict (`ADR-0004`, `ADR-0006`, Red Line #6).
     pub fn check_danger(
         &mut self,
         ctx: &DangerCheckContext,
     ) -> Result<DangerGuardVerdict, PluginError> {
-        if !self.settings.danger_guard_enabled {
+        if !ctx.should_inspect() {
             return Ok(DangerGuardVerdict::Allow);
         }
-        let built_in = self.danger_guard.check(ctx)?;
-        if matches!(built_in, DangerGuardVerdict::Block { .. }) {
-            return Ok(built_in);
+
+        let mut blocks = Vec::new();
+        if self.settings.danger_guard_enabled {
+            let built_in = self.danger_guard.check(ctx)?;
+            if matches!(built_in, DangerGuardVerdict::Block { .. }) {
+                blocks.push(built_in);
+            }
+            blocks.extend(check_custom_danger_rules(
+                &self.compiled_custom_danger_rules,
+                ctx,
+            ));
         }
-        Ok(check_custom_danger_rules(
-            &self.compiled_custom_danger_rules,
-            ctx,
-        ))
+
+        let external_ids = self
+            .registry
+            .ids_with_capability(PluginCapability::DangerGuard);
+        if !external_ids.is_empty() {
+            let arg = ctx.to_data();
+            for (plugin_id, _priority) in external_ids {
+                match self.registry.call_export(&plugin_id, "checkCommand", &arg) {
+                    Ok(raw) => match decode_verdict(&raw, &plugin_id) {
+                        Ok(verdict @ DangerGuardVerdict::Block { .. }) => blocks.push(verdict),
+                        Ok(DangerGuardVerdict::Allow) => {}
+                        Err(err) => self
+                            .registry
+                            .record_plugin_error(&plugin_id, err.to_string()),
+                    },
+                    Err(_) => {
+                        // Error already recorded per plugin by PluginRegistry::call_export;
+                        // isolate fault so sibling plugins and built-in floor continue cleanly.
+                    }
+                }
+            }
+        }
+
+        Ok(aggregate_danger_verdicts(blocks))
     }
 
     /// Synchronously highlights one dirty visible terminal [`ViewportRow`] with column-bounded
-    /// [`RowHighlightSpan`]s (accounting for wide CJK cells).
+    /// [`RowHighlightSpan`]s (accounting for wide CJK cells), chaining custom keyword rules,
+    /// built-in `log-highlighter` (priority 100), and all mounted trusted external
+    /// `log-highlighter` plugins in deterministic `(priority, plugin_id)` order.
     pub fn highlight_viewport_row(
         &mut self,
         vrow: &ViewportRow,
     ) -> Result<Vec<RowHighlightSpan>, PluginError> {
-        if !self.settings.log_highlighter_enabled {
+        if !self.has_active_log_highlighter() {
             return Ok(Vec::new());
         }
         let (text, utf16_to_col) = extract_row_text_and_col_map(vrow);
@@ -436,32 +531,138 @@ impl PluginRuntime {
             return Ok(Vec::new());
         }
         let max_col = vrow.cells.len().min(usize::from(u16::MAX)) as u16;
-        let built_in = self
-            .log_highlighter
-            .highlight_extracted(&text, &utf16_to_col, max_col)?;
-        Ok(merge_custom_log_spans(
-            &text,
-            &utf16_to_col,
-            max_col,
-            built_in,
-            &self.compiled_custom_log_rules,
-        ))
+        let mut accepted = Vec::new();
+
+        if self.settings.log_highlighter_enabled {
+            let custom = collect_custom_log_spans(
+                &text,
+                &utf16_to_col,
+                max_col,
+                &self.compiled_custom_log_rules,
+            );
+            merge_non_overlapping_spans(&mut accepted, custom);
+        }
+
+        let external_ids = self
+            .registry
+            .ids_with_capability(PluginCapability::LogHighlighter);
+        let arg = (!external_ids.is_empty()).then(|| build_highlight_row_arg(&text, max_col));
+
+        for (plugin_id, priority) in &external_ids {
+            if *priority >= DEFAULT_PLUGIN_PRIORITY {
+                continue;
+            }
+            if let Some(arg) = arg.as_ref() {
+                self.run_external_highlighter(
+                    plugin_id,
+                    arg,
+                    &utf16_to_col,
+                    max_col,
+                    &mut accepted,
+                );
+            }
+        }
+
+        if self.settings.log_highlighter_enabled {
+            let built_in =
+                self.log_highlighter
+                    .highlight_extracted(&text, &utf16_to_col, max_col)?;
+            merge_non_overlapping_spans(&mut accepted, built_in);
+        }
+
+        for (plugin_id, priority) in &external_ids {
+            if *priority < DEFAULT_PLUGIN_PRIORITY {
+                continue;
+            }
+            if let Some(arg) = arg.as_ref() {
+                self.run_external_highlighter(
+                    plugin_id,
+                    arg,
+                    &utf16_to_col,
+                    max_col,
+                    &mut accepted,
+                );
+            }
+        }
+
+        accepted.sort_by_key(|s| (s.start_col, s.end_col));
+        Ok(accepted)
     }
 
-    /// Synchronously evaluates controlled `auto-expect` against one gated output line, enforcing
-    /// both the stage safety gate (`Inactive` -> immediate `NoMatch`) and anti-loop rate limits.
+    fn run_external_highlighter(
+        &mut self,
+        plugin_id: &str,
+        arg: &rune_psychoscript::Data,
+        utf16_to_col: &[u16],
+        max_col: u16,
+        accepted: &mut Vec<RowHighlightSpan>,
+    ) {
+        match self.registry.call_export(plugin_id, "highlightRow", arg) {
+            Ok(raw) => match decode_highlight_spans(&raw, utf16_to_col, max_col) {
+                Ok(spans) => merge_non_overlapping_spans(accepted, spans),
+                Err(err) => self
+                    .registry
+                    .record_plugin_error(plugin_id, err.to_string()),
+            },
+            Err(_) => {
+                // Fault isolated per plugin; error already recorded in PluginRegistry.
+            }
+        }
+    }
+
+    /// Synchronously evaluates controlled `auto-expect` across built-in (priority 100) and all
+    /// mounted trusted external `auto-expect` plugins in deterministic `(priority, plugin_id)`
+    /// order, strictly under the [`AutoExpectStage`] gate and shared [`AutoExpectRateLimiter`]
+    /// (first matching `Send` wins after rate-limit check).
     pub fn evaluate_auto_expect(
         &mut self,
         ctx: &AutoExpectContext,
         now_secs: f64,
     ) -> Result<AutoExpectDecision, PluginError> {
-        if !self.settings.auto_expect_enabled
+        if !self.has_active_auto_expect()
             || ctx.stage == AutoExpectStage::Inactive
             || ctx.line.trim().is_empty()
         {
             return Ok(AutoExpectDecision::NoMatch);
         }
-        match self.auto_expect.match_line(ctx)? {
+
+        let external_ids = self
+            .registry
+            .ids_with_capability(PluginCapability::AutoExpect);
+        let arg = (!external_ids.is_empty()).then(|| ctx.to_data());
+
+        let mut matched = RawAutoExpectMatch::None;
+        for (plugin_id, priority) in &external_ids {
+            if *priority >= DEFAULT_PLUGIN_PRIORITY {
+                continue;
+            }
+            if let Some(arg) = arg.as_ref()
+                && let Some(found) = self.run_external_auto_expect(plugin_id, arg)
+            {
+                matched = found;
+                break;
+            }
+        }
+
+        if matches!(matched, RawAutoExpectMatch::None) && self.settings.auto_expect_enabled {
+            matched = self.auto_expect.match_line(ctx)?;
+        }
+
+        if matches!(matched, RawAutoExpectMatch::None) {
+            for (plugin_id, priority) in &external_ids {
+                if *priority < DEFAULT_PLUGIN_PRIORITY {
+                    continue;
+                }
+                if let Some(arg) = arg.as_ref()
+                    && let Some(found) = self.run_external_auto_expect(plugin_id, arg)
+                {
+                    matched = found;
+                    break;
+                }
+            }
+        }
+
+        match matched {
             RawAutoExpectMatch::None => Ok(AutoExpectDecision::NoMatch),
             RawAutoExpectMatch::Send {
                 rule_id,
@@ -482,6 +683,28 @@ impl PluginRuntime {
                     reason,
                 }),
             },
+        }
+    }
+
+    fn run_external_auto_expect(
+        &mut self,
+        plugin_id: &str,
+        arg: &rune_psychoscript::Data,
+    ) -> Option<RawAutoExpectMatch> {
+        match self.registry.call_export(plugin_id, "matchOutputLine", arg) {
+            Ok(raw) => match decode_auto_expect(&raw, plugin_id) {
+                Ok(found @ RawAutoExpectMatch::Send { .. }) => Some(found),
+                Ok(RawAutoExpectMatch::None) => None,
+                Err(err) => {
+                    self.registry
+                        .record_plugin_error(plugin_id, err.to_string());
+                    None
+                }
+            },
+            Err(_) => {
+                // Fault isolated per plugin; error already recorded in PluginRegistry.
+                None
+            }
         }
     }
 
