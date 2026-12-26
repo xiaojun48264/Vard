@@ -1048,3 +1048,529 @@ fn vault_host_policies_persist_strict_danger_guard_auto_expect_auto_tmux_and_liv
     assert!(!reloaded.auto_expect);
     assert_eq!(reloaded.auto_tmux_session.as_deref(), Some("ops-prod"));
 }
+
+#[test]
+fn plugin_toggles_and_custom_rules_update_runtime_immediately_and_persist_in_vault() {
+    use std::sync::Arc;
+
+    use app_kernel::{DangerSeverity, HighlightColorPreset, PluginKind};
+    use vard_desktop::host::DesktopHost;
+    use vard_desktop::vault_runtime::VaultBootstrapConfig;
+    use vault_core::{Argon2Params, InMemorySecretStore, VaultSession};
+
+    // Part A: Fast FakePluginsHost tick verification for immediate runtime effects on
+    // danger-guard, log-highlighter (including surface.clear_row_highlights), and auto-expect.
+    let mut host = FakePluginsHost::single_pane(Environment::Prod);
+    let mut state = AppState::new(PaneId(1));
+
+    // Seed dirty snapshot containing both built-in ERROR and custom keyword DEPLOY_FAIL.
+    host.push_snapshot(
+        PaneId(1),
+        make_snapshot(60, &["日志 ERROR DEPLOY_FAIL"], vec![true], 0, 0),
+    );
+    state.push_input(TickInput::Command(AppCommand::SetPaneBastionInteraction {
+        pane_id: PaneId(1),
+        active: true,
+    }));
+    run_tick(&mut state, &mut host, &frame(1.0));
+    assert!(
+        !state
+            .terminal(PaneId(1))
+            .unwrap()
+            .row_highlights()
+            .first()
+            .is_none_or(Vec::is_empty),
+        "built-in ERROR must be highlighted when log-highlighter is enabled"
+    );
+    assert_eq!(host.output_line_controls().last(), Some(&(PaneId(1), true)));
+
+    // 1. Disable log-highlighter -> surface row_highlights must clear immediately.
+    state.push_input(TickInput::Command(AppCommand::SetPluginEnabled {
+        plugin: PluginKind::LogHighlighter,
+        enabled: false,
+    }));
+    run_tick(&mut state, &mut host, &frame(1.1));
+    assert!(
+        state
+            .terminal(PaneId(1))
+            .unwrap()
+            .row_highlights()
+            .is_empty(),
+        "disabling log-highlighter must immediately clear active Pane row highlights"
+    );
+
+    // 2. Re-enable log-highlighter and add custom keyword `DEPLOY_FAIL` -> updates immediately!
+    state.push_input(TickInput::Command(AppCommand::SetPluginEnabled {
+        plugin: PluginKind::LogHighlighter,
+        enabled: true,
+    }));
+    state.push_input(TickInput::Command(AppCommand::AddCustomLogHighlightRule {
+        keyword: "DEPLOY_FAIL".to_owned(),
+        color: HighlightColorPreset::Magenta,
+        case_sensitive: true,
+    }));
+    run_tick(&mut state, &mut host, &frame(1.2));
+    let spans = &state.terminal(PaneId(1)).unwrap().row_highlights()[0];
+    assert!(
+        spans
+            .iter()
+            .any(|s| s.kind.starts_with("custom:") && s.start_col == 11 && s.end_col == 22),
+        "custom keyword DEPLOY_FAIL after CJK `日志 ERROR ` (11 cols) must highlight [11..22), got {spans:?}"
+    );
+    let added_log_rule_id = state.plugin_runtime.settings().custom_log_highlight_rules[0]
+        .id
+        .clone();
+    state.push_input(TickInput::Command(
+        AppCommand::RemoveCustomLogHighlightRule {
+            rule_id: added_log_rule_id,
+        },
+    ));
+    run_tick(&mut state, &mut host, &frame(1.3));
+    let spans_after_remove = &state.terminal(PaneId(1)).unwrap().row_highlights()[0];
+    assert!(
+        !spans_after_remove
+            .iter()
+            .any(|s| s.kind.starts_with("custom:")),
+        "removing custom log highlight rule must immediately remove its highlight span"
+    );
+
+    // 3. Disable auto-expect -> VtControl::SetOutputLineEnabled(false) stops output streaming.
+    state.push_input(TickInput::Command(AppCommand::SetPluginEnabled {
+        plugin: PluginKind::AutoExpect,
+        enabled: false,
+    }));
+    run_tick(&mut state, &mut host, &frame(1.4));
+    assert_eq!(
+        host.output_line_controls().last(),
+        Some(&(PaneId(1), false)),
+        "disabling auto-expect must immediately emit SetOutputLineEnabled(false)"
+    );
+
+    // 4. Disable danger-guard -> `rm -rf /` paste is allowed without confirmation dialog;
+    //    re-enable + custom regex rule -> blocks matching paste; invalid regex rejected.
+    state.push_input(TickInput::Command(AppCommand::SetPluginEnabled {
+        plugin: PluginKind::DangerGuard,
+        enabled: false,
+    }));
+    state.push_input(TickInput::Command(AppCommand::SendCommandBatch {
+        targets: vec![PaneId(1)],
+        payload: Bytes::from_static(b"rm -rf /\n"),
+        source: CommandBatchSource::TerminalPaste,
+    }));
+    run_tick(&mut state, &mut host, &frame(1.5));
+    assert!(
+        !state.danger_dialog.is_open(),
+        "disabling danger-guard must allow command without opening confirmation dialog"
+    );
+
+    state.push_input(TickInput::Command(AppCommand::SetPluginEnabled {
+        plugin: PluginKind::DangerGuard,
+        enabled: true,
+    }));
+    state.push_input(TickInput::Command(AppCommand::AddCustomDangerRule {
+        pattern: "[invalid".to_owned(),
+        severity: DangerSeverity::High,
+        reason: "bad".to_owned(),
+    }));
+    run_tick(&mut state, &mut host, &frame(1.6));
+    assert!(
+        state
+            .plugin_runtime
+            .settings()
+            .custom_danger_rules
+            .is_empty(),
+        "invalid regex must be rejected before storing"
+    );
+    assert!(host.events.iter().any(|e| matches!(
+        e,
+        AppEvent::PluginValidationFailed {
+            plugin: PluginKind::DangerGuard,
+            ..
+        }
+    )));
+
+    state.push_input(TickInput::Command(AppCommand::AddCustomDangerRule {
+        pattern: r"redis-cli\s+flushall".to_owned(),
+        severity: DangerSeverity::Critical,
+        reason: "禁止清空 Redis".to_owned(),
+    }));
+    state.push_input(TickInput::Command(AppCommand::SendCommandBatch {
+        targets: vec![PaneId(1)],
+        payload: Bytes::from_static(b"redis-cli flushall\n"),
+        source: CommandBatchSource::TerminalPaste,
+    }));
+    run_tick(&mut state, &mut host, &frame(1.7));
+    assert!(
+        state.danger_dialog.is_open(),
+        "custom Danger Guard regex rule must trigger confirmation dialog on matching paste"
+    );
+
+    // Part B: End-to-end encrypted Vault persistence across restart with DesktopHost.
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    std::fs::create_dir_all(home_dir.join(".ssh")).expect("create .ssh");
+    let vault_path = tmp.path().join("vault.vard");
+    let secret_store = Arc::new(InMemorySecretStore::new());
+
+    let vault_cfg = VaultBootstrapConfig {
+        vault_path: vault_path.clone(),
+        home_dir: home_dir.clone(),
+        secret_store: secret_store.clone(),
+        argon2_params: Argon2Params::fast_for_tests(),
+    };
+    let mut desk_host =
+        DesktopHost::new_with_vault(PaneId(1), "dev-box", Environment::Dev, vault_cfg);
+    let mut desk_state = AppState::from_layout(&desk_host.workspace_layout());
+    run_tick(&mut desk_state, &mut desk_host, &frame(0.0));
+
+    desk_state.push_input(TickInput::Command(AppCommand::SetPluginEnabled {
+        plugin: PluginKind::AutoExpect,
+        enabled: false,
+    }));
+    desk_state.push_input(TickInput::Command(AppCommand::AddCustomDangerRule {
+        pattern: r"kubectl\s+drain".to_owned(),
+        severity: DangerSeverity::High,
+        reason: "禁止随意排空节点".to_owned(),
+    }));
+    desk_state.push_input(TickInput::Command(AppCommand::AddCustomLogHighlightRule {
+        keyword: "CANARY_ERR".to_owned(),
+        color: HighlightColorPreset::Red,
+        case_sensitive: false,
+    }));
+    run_tick(&mut desk_state, &mut desk_host, &frame(1.0));
+    run_tick(&mut desk_state, &mut desk_host, &frame(1.6));
+
+    let mut persisted = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut t = 1.65;
+    while Instant::now() < deadline && !persisted {
+        run_tick(&mut desk_state, &mut desk_host, &frame(t));
+        if desk_host
+            .drain_events_for_test()
+            .contains(&AppEvent::VaultPersisted)
+        {
+            persisted = true;
+            break;
+        }
+        t += 0.02;
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(persisted, "plugin settings changes must persist to Vault");
+
+    // Verify on disk AND via a freshly booted DesktopHost + AppState.
+    let reopened =
+        VaultSession::open(&vault_path, secret_store.clone(), 2.0).expect("reopen vault");
+    let saved_plugins = &reopened.data().unwrap().settings.plugins;
+    assert!(!saved_plugins.auto_expect_enabled);
+    assert_eq!(saved_plugins.custom_danger_rules.len(), 1);
+    assert_eq!(saved_plugins.custom_log_highlight_rules.len(), 1);
+
+    let vault_cfg2 = VaultBootstrapConfig {
+        vault_path,
+        home_dir,
+        secret_store,
+        argon2_params: Argon2Params::fast_for_tests(),
+    };
+    let mut desk_host2 =
+        DesktopHost::new_with_vault(PaneId(1), "dev-box", Environment::Dev, vault_cfg2);
+    let mut desk_state2 = AppState::from_layout(&desk_host2.workspace_layout());
+    run_tick(&mut desk_state2, &mut desk_host2, &frame(0.0));
+    assert!(
+        !desk_state2
+            .plugin_runtime
+            .is_plugin_enabled(PluginKind::AutoExpect)
+    );
+    assert_eq!(
+        desk_state2
+            .plugin_runtime
+            .settings()
+            .custom_danger_rules
+            .len(),
+        1
+    );
+    assert_eq!(
+        desk_state2
+            .plugin_runtime
+            .settings()
+            .custom_log_highlight_rules
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn settings_plugins_tab_renders_interactive_switches_rules_validation_and_manual_reload() {
+    use std::sync::Arc;
+
+    use app_kernel::PluginKind;
+    use vard_desktop::plugin_launch::PluginLaunchConfig;
+    use vard_desktop::ui_overlays::{
+        SETTINGS_DANGER_ADD_BTN_KEY, SETTINGS_DANGER_ERROR_KEY, SETTINGS_LOG_ADD_BTN_KEY,
+        SETTINGS_PLUGIN_AUTO_EXPECT_TOGGLE_KEY, SETTINGS_PLUGIN_DANGER_DISABLED_WARNING_KEY,
+        SETTINGS_PLUGIN_DANGER_EXPAND_KEY, SETTINGS_PLUGIN_DANGER_RULES_KEY,
+        SETTINGS_PLUGIN_DANGER_TOGGLE_KEY, SETTINGS_PLUGIN_LOG_EXPAND_KEY,
+        SETTINGS_PLUGIN_LOG_RULES_KEY, SETTINGS_PLUGIN_LOG_TOGGLE_KEY,
+        SETTINGS_PLUGIN_RELOAD_BTN_KEY, SETTINGS_PLUGIN_RELOAD_CARD_KEY,
+        SETTINGS_PLUGIN_RELOAD_ERROR_KEY, SettingsTab,
+    };
+    use vard_desktop::vault_runtime::VaultBootstrapConfig;
+    use vault_core::{Argon2Params, InMemorySecretStore};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    std::fs::create_dir_all(home_dir.join(".ssh")).expect("create .ssh");
+    let plugins_dir = tmp.path().join("plugins");
+    let dg_dir = plugins_dir.join("danger-guard");
+    std::fs::create_dir_all(&dg_dir).expect("create danger-guard dir");
+    let dg_entry = dg_dir.join("index.js");
+    std::fs::write(&dg_entry, plugin_runtime::DEFAULT_DANGER_GUARD_JS).expect("seed danger-guard");
+
+    let store = Arc::new(InMemorySecretStore::new());
+    let vault_cfg = VaultBootstrapConfig {
+        vault_path: tmp.path().join("vault.vard"),
+        home_dir,
+        secret_store: store,
+        argon2_params: Argon2Params::fast_for_tests(),
+    };
+    let app = DesktopApp::new_with_vault(vault_cfg).with_plugin_launch(&PluginLaunchConfig {
+        hot_reload: false,
+        plugins_dir: Some(plugins_dir.clone()),
+    });
+
+    let mut rt = Runtime::new(app, view, (1140.0, 740.0), Env::new(true, 1.0));
+    let mut t = 0.0;
+    rt.state.step_tick_for_test(t);
+    rt.state.app_state.shell_ui.settings_open = true;
+    rt.state.app_state.shell_ui.settings_tab = SettingsTab::Plugins;
+    rt.frame(t);
+    rt.settle_all();
+
+    let click_key = |rt: &mut Runtime<DesktopApp>, key: &str, t: &mut f64| {
+        if let Some((scroll_rect, _)) = rt.presented("settings-content-scroll") {
+            let sx = scroll_rect[0] + scroll_rect[2] * 0.5;
+            let sy = scroll_rect[1] + scroll_rect[3] * 0.5;
+            let top = scroll_rect[1] + 4.0;
+            let bottom = scroll_rect[1] + scroll_rect[3] - 4.0;
+            for _ in 0..12 {
+                let Some((rect, _)) = rt.presented(key) else {
+                    break;
+                };
+                let cy = rect[1] + rect[3] * 0.5;
+                if cy < top {
+                    rt.pointer_move(sx, sy);
+                    rt.wheel(sx, sy, 120.0);
+                    *t += 0.05;
+                    rt.frame(*t);
+                } else if cy > bottom {
+                    rt.pointer_move(sx, sy);
+                    rt.wheel(sx, sy, -120.0);
+                    *t += 0.05;
+                    rt.frame(*t);
+                } else {
+                    break;
+                }
+            }
+        }
+        let rect = rt
+            .presented(key)
+            .unwrap_or_else(|| panic!("expected `{key}` to be presented"))
+            .0;
+        let cx = rect[0] + rect[2] * 0.5;
+        let cy = rect[1] + rect[3] * 0.5;
+        rt.pointer_move(cx, cy);
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        *t += 0.05;
+        rt.frame(*t);
+        rt.settle_all();
+        *t += 0.05;
+        rt.frame(*t);
+    };
+
+    // 1. Interactive switches for all 3 plugins are rendered.
+    assert!(rt.presented(SETTINGS_PLUGIN_DANGER_TOGGLE_KEY).is_some());
+    assert!(rt.presented(SETTINGS_PLUGIN_LOG_TOGGLE_KEY).is_some());
+    assert!(
+        rt.presented(SETTINGS_PLUGIN_AUTO_EXPECT_TOGGLE_KEY)
+            .is_some()
+    );
+    assert!(
+        rt.presented(SETTINGS_PLUGIN_DANGER_DISABLED_WARNING_KEY)
+            .is_none()
+    );
+
+    // 2. Toggling danger-guard off displays the safety reminder banner and disables runtime flag.
+    click_key(&mut rt, SETTINGS_PLUGIN_DANGER_TOGGLE_KEY, &mut t);
+    assert!(
+        !rt.state
+            .app_state
+            .plugin_runtime
+            .is_plugin_enabled(PluginKind::DangerGuard)
+    );
+    assert!(
+        rt.presented(SETTINGS_PLUGIN_DANGER_DISABLED_WARNING_KEY)
+            .is_some()
+    );
+
+    // Toggle danger-guard back on -> warning disappears.
+    click_key(&mut rt, SETTINGS_PLUGIN_DANGER_TOGGLE_KEY, &mut t);
+    assert!(
+        rt.state
+            .app_state
+            .plugin_runtime
+            .is_plugin_enabled(PluginKind::DangerGuard)
+    );
+    assert!(
+        rt.presented(SETTINGS_PLUGIN_DANGER_DISABLED_WARNING_KEY)
+            .is_none()
+    );
+
+    // 3. Expand Danger Guard rules, submit invalid regex -> inline Chinese validation error shown!
+    click_key(&mut rt, SETTINGS_PLUGIN_DANGER_EXPAND_KEY, &mut t);
+    assert!(rt.presented(SETTINGS_PLUGIN_DANGER_RULES_KEY).is_some());
+
+    rt.update(|app, _| {
+        app.app_state
+            .shell_ui
+            .plugin_settings_ui
+            .danger_pattern_edit
+            .replace_text("[unclosed");
+    });
+    t += 0.05;
+    rt.frame(t);
+    // Scroll if needed so the Add button is inside the viewport, then click.
+    if let Some((scroll_rect, _)) = rt.presented("settings-content-scroll") {
+        let cx = scroll_rect[0] + scroll_rect[2] * 0.5;
+        let cy = scroll_rect[1] + scroll_rect[3] * 0.5;
+        rt.pointer_move(cx, cy);
+        rt.wheel(cx, cy, -240.0);
+        t += 0.05;
+        rt.frame(t);
+    }
+    click_key(&mut rt, SETTINGS_DANGER_ADD_BTN_KEY, &mut t);
+    assert!(rt.presented(SETTINGS_DANGER_ERROR_KEY).is_some());
+    assert!(
+        rt.state
+            .app_state
+            .plugin_runtime
+            .settings()
+            .custom_danger_rules
+            .is_empty()
+    );
+
+    // Now submit valid regex -> persisted & error cleared.
+    rt.update(|app, _| {
+        app.app_state
+            .shell_ui
+            .plugin_settings_ui
+            .danger_pattern_edit
+            .replace_text(r"redis-cli\s+flushdb");
+        app.app_state
+            .shell_ui
+            .plugin_settings_ui
+            .danger_reason_edit
+            .replace_text("禁止清空 Redis 库");
+    });
+    t += 0.05;
+    rt.frame(t);
+    click_key(&mut rt, SETTINGS_DANGER_ADD_BTN_KEY, &mut t);
+    assert!(rt.presented(SETTINGS_DANGER_ERROR_KEY).is_none());
+    assert_eq!(
+        rt.state
+            .app_state
+            .plugin_runtime
+            .settings()
+            .custom_danger_rules
+            .len(),
+        1
+    );
+
+    // Collapse Danger Guard rules and expand Log Highlighter rules, then add custom keyword.
+    if let Some((scroll_rect, _)) = rt.presented("settings-content-scroll") {
+        let cx = scroll_rect[0] + scroll_rect[2] * 0.5;
+        let cy = scroll_rect[1] + scroll_rect[3] * 0.5;
+        rt.pointer_move(cx, cy);
+        rt.wheel(cx, cy, 400.0);
+        t += 0.05;
+        rt.frame(t);
+    }
+    click_key(&mut rt, SETTINGS_PLUGIN_DANGER_EXPAND_KEY, &mut t);
+    click_key(&mut rt, SETTINGS_PLUGIN_LOG_EXPAND_KEY, &mut t);
+    assert!(rt.presented(SETTINGS_PLUGIN_LOG_RULES_KEY).is_some());
+    rt.update(|app, _| {
+        app.app_state
+            .shell_ui
+            .plugin_settings_ui
+            .log_keyword_edit
+            .replace_text("MY_CUSTOM_TAG");
+    });
+    t += 0.05;
+    rt.frame(t);
+    if let Some((scroll_rect, _)) = rt.presented("settings-content-scroll") {
+        let cx = scroll_rect[0] + scroll_rect[2] * 0.5;
+        let cy = scroll_rect[1] + scroll_rect[3] * 0.5;
+        rt.pointer_move(cx, cy);
+        rt.wheel(cx, cy, -240.0);
+        t += 0.05;
+        rt.frame(t);
+    }
+    click_key(&mut rt, SETTINGS_LOG_ADD_BTN_KEY, &mut t);
+    assert_eq!(
+        rt.state
+            .app_state
+            .plugin_runtime
+            .settings()
+            .custom_log_highlight_rules
+            .len(),
+        1
+    );
+
+    // 4. Collapse log rules, scroll to hot-reload status card, trigger non-blocking manual reload,
+    //    and verify reload error surfaces in UI when broken JS is on disk.
+    if let Some((scroll_rect, _)) = rt.presented("settings-content-scroll") {
+        let cx = scroll_rect[0] + scroll_rect[2] * 0.5;
+        let cy = scroll_rect[1] + scroll_rect[3] * 0.5;
+        rt.pointer_move(cx, cy);
+        rt.wheel(cx, cy, 400.0);
+        t += 0.05;
+        rt.frame(t);
+    }
+    click_key(&mut rt, SETTINGS_PLUGIN_LOG_EXPAND_KEY, &mut t);
+    if let Some((scroll_rect, _)) = rt.presented("settings-content-scroll") {
+        let cx = scroll_rect[0] + scroll_rect[2] * 0.5;
+        let cy = scroll_rect[1] + scroll_rect[3] * 0.5;
+        rt.pointer_move(cx, cy);
+        rt.wheel(cx, cy, -240.0);
+        t += 0.05;
+        rt.frame(t);
+    }
+    assert!(rt.presented(SETTINGS_PLUGIN_RELOAD_CARD_KEY).is_some());
+    assert!(rt.presented(SETTINGS_PLUGIN_RELOAD_BTN_KEY).is_some());
+
+    // Write broken JS syntax and click manual reload -> error banner appears without crashing!
+    std::fs::write(&dg_entry, "module.exports = {{{ broken").expect("write broken js");
+    click_key(&mut rt, SETTINGS_PLUGIN_RELOAD_BTN_KEY, &mut t);
+
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while rt
+        .state
+        .app_state
+        .plugin_runtime
+        .last_reload_error()
+        .is_none()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for non-blocking manual reload error"
+        );
+        t += 0.05;
+        rt.update(|app, _| {
+            app.step_tick_for_test(t);
+        });
+        rt.frame(t);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    t += 0.05;
+    rt.frame(t);
+    assert!(rt.presented(SETTINGS_PLUGIN_RELOAD_ERROR_KEY).is_some());
+}

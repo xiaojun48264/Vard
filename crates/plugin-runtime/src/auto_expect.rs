@@ -10,7 +10,7 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 
-use app_kernel::{Environment, HostId, PaneId};
+use app_kernel::{BuiltInRuleSummary, Environment, HostId, PaneId};
 use rune_psychoscript::Data;
 
 use crate::PluginError;
@@ -18,6 +18,38 @@ use crate::vm::{SyncPluginVm, VmLimits};
 
 /// Bundled default Tier-1 Psychoscript Auto-Expect plugin (`plugins/auto-expect/index.js`).
 pub const DEFAULT_AUTO_EXPECT_JS: &str = include_str!("../../../plugins/auto-expect/index.js");
+
+const BUILT_IN_AUTO_EXPECT_RULES: &[BuiltInRuleSummary] = &[
+    BuiltInRuleSummary {
+        id: "bastion-verification-code",
+        label: "自动填入主机已配置的 6 位 TOTP 验证码",
+        pattern_hint: "Enter verification / 2FA / OTP code:",
+        badge: "TOTP",
+    },
+    BuiltInRuleSummary {
+        id: "bastion-host-menu",
+        label: "堡垒机目标主机选择菜单默认选 1",
+        pattern_hint: "Select bastion / jump / target host",
+        badge: "MENU",
+    },
+    BuiltInRuleSummary {
+        id: "bastion-2fa-method",
+        label: "二次验证方式菜单默认选 1",
+        pattern_hint: "Choose / Select 2FA / MFA method",
+        badge: "2FA",
+    },
+    BuiltInRuleSummary {
+        id: "bastion-press-enter",
+        label: "登录提示自动按回车继续",
+        pattern_hint: "Press Enter / Return to continue",
+        badge: "ENTER",
+    },
+];
+
+/// Returns read-only summaries of the built-in `auto-expect` rules for Settings inspection.
+pub const fn built_in_auto_expect_rules() -> &'static [BuiltInRuleSummary] {
+    BUILT_IN_AUTO_EXPECT_RULES
+}
 
 /// Safety-gate stage controlling whether `auto-expect` is allowed to evaluate output lines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]

@@ -8,10 +8,10 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use app_kernel::{
     AppCommand, AppEvent, BindAction, CommandBatchSource, DEFAULT_BINDS, Environment,
     HostExplorerHost, HostId, KeyRouteOutcome, MetricsHost, OpenHostTarget, PaneId, PersistTarget,
-    PtySendResult, RedactedString, SftpHost, SftpTargetContext, SnippetsHost, SplitAxis, SplitId,
-    TabId, TerminalHost, TunnelHost, VaultHost, VaultLockState, VaultStatusProjection,
-    VaultUnlockMode, WorkspaceHost, WorkspaceLayout, WorkspaceVisibilityDiff, resolve_bind,
-    route_key_layered,
+    PluginKind, PluginSettings, PtySendResult, RedactedString, SftpHost, SftpTargetContext,
+    SnippetsHost, SplitAxis, SplitId, TabId, TerminalHost, TunnelHost, VaultHost, VaultLockState,
+    VaultStatusProjection, VaultUnlockMode, WorkspaceHost, WorkspaceLayout,
+    WorkspaceVisibilityDiff, resolve_bind, route_key_layered,
 };
 use app_kit::EnvironmentTokens;
 use bytes::Bytes;
@@ -427,6 +427,7 @@ pub struct AppState {
     vard_ssh_config_dirty_since: Option<f64>,
     strict_danger_guard_hosts: HashMap<HostId, bool>,
     highlight_caches: BTreeMap<PaneId, PaneHighlightCache>,
+    last_host_plugin_settings: Option<PluginSettings>,
     auto_expect_hosts: HashMap<HostId, bool>,
     bastion_interaction_panes: HashSet<PaneId>,
     post_connect_bastion_panes: HashSet<PaneId>,
@@ -503,6 +504,7 @@ impl AppState {
             vard_ssh_config_dirty_since: None,
             strict_danger_guard_hosts: HashMap::new(),
             highlight_caches: BTreeMap::new(),
+            last_host_plugin_settings: None,
             auto_expect_hosts: HashMap::new(),
             bastion_interaction_panes: HashSet::new(),
             post_connect_bastion_panes: HashSet::new(),
@@ -510,10 +512,19 @@ impl AppState {
         }
     }
 
-    /// Replaces the default `PluginRuntime` (e.g. with `--plugin-hot` / `--plugins-dir` config).
-    pub fn with_plugin_runtime(mut self, plugin_runtime: PluginRuntime) -> Self {
+    /// Replaces the default `PluginRuntime` (e.g. with `--plugin-hot` / `--plugins-dir` config),
+    /// preserving any already-synced [`PluginSettings`].
+    pub fn with_plugin_runtime(mut self, mut plugin_runtime: PluginRuntime) -> Self {
+        let current = self.plugin_runtime.settings().clone();
+        plugin_runtime.apply_settings(current);
         self.plugin_runtime = plugin_runtime;
         self
+    }
+
+    /// Applies persisted [`PluginSettings`] into `plugin_runtime` and records the synced snapshot.
+    pub fn sync_plugin_settings(&mut self, settings: PluginSettings) {
+        self.last_host_plugin_settings = Some(settings.clone());
+        self.plugin_runtime.apply_settings(settings);
     }
 
     /// Enables or disables per-**Host** strict screen-scraping mode on Alternate Screen (`ADR-0004`).
@@ -819,8 +830,34 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
 
     changed |= state.metrics_bar.ingest(host);
     changed |= state.port_forward.ingest(host);
-    // Non-blocking drain of background `--plugin-hot` reloaded JS sources (zero UI disk I/O).
-    changed |= state.plugin_runtime.ingest_hot_reloads();
+    // Sync persisted Vault plugin settings whenever the unlocked host snapshot changes (initial
+    // bootstrap, Vault unlock, or backup restore) without clobbering FakeHost local mutations.
+    if state.vault_status.lock_state.is_unlocked() {
+        let host_plugin_settings = host.plugin_settings();
+        if state.last_host_plugin_settings.as_ref() != Some(&host_plugin_settings) {
+            state.last_host_plugin_settings = Some(host_plugin_settings.clone());
+            state.plugin_runtime.apply_settings(host_plugin_settings);
+            changed = true;
+        }
+    }
+    // Non-blocking drain of background `--plugin-hot` / manual reloaded JS sources (zero UI disk I/O).
+    if state.plugin_runtime.ingest_hot_reloads() {
+        state.shell_ui.plugin_settings_ui.reload_notice = None;
+        if let Some(reason) = state.plugin_runtime.last_reload_error() {
+            TerminalHost::emit_event(
+                host,
+                AppEvent::PluginReloadFailed {
+                    reason: reason.to_owned(),
+                },
+            );
+        } else {
+            let generation = state.plugin_runtime.reload_generation();
+            state.shell_ui.plugin_settings_ui.reload_notice =
+                Some(format!("已完成第 {generation} 次插件重载。"));
+            TerminalHost::emit_event(host, AppEvent::PluginReloaded { generation });
+        }
+        changed = true;
+    }
     changed
 }
 
@@ -1519,6 +1556,21 @@ fn sync_post_command_dependents(state: &mut AppState, host: &mut dyn TickHost, d
 
 fn derive_pane_log_highlights(state: &mut AppState) -> bool {
     let mut changed = false;
+    if !state
+        .plugin_runtime
+        .is_plugin_enabled(PluginKind::LogHighlighter)
+    {
+        for (&pane_id, surface) in &mut state.terminals {
+            if !surface.row_highlights().is_empty() {
+                surface.clear_row_highlights();
+                changed = true;
+            }
+            if let Some(cache) = state.highlight_caches.get_mut(&pane_id) {
+                cache.invalidate();
+            }
+        }
+        return changed;
+    }
     for (&pane_id, surface) in &mut state.terminals {
         if !surface.visible() || surface.snapshot().grid.rows.is_empty() {
             continue;
@@ -1541,6 +1593,12 @@ fn resolve_auto_expect_stage(
     host: &dyn TickHost,
     pane_id: PaneId,
 ) -> AutoExpectStage {
+    if !state
+        .plugin_runtime
+        .is_plugin_enabled(PluginKind::AutoExpect)
+    {
+        return AutoExpectStage::Inactive;
+    }
     let Some(summary) = host.pane_summary(pane_id) else {
         return AutoExpectStage::Inactive;
     };
@@ -1785,9 +1843,11 @@ fn reset_ui_on_vault_lock(state: &mut AppState) {
     state.vault_password_input.clear();
     state.vault_password_edit.replace_text("");
     state.vault_dirty_since = None;
+    state.last_host_plugin_settings = None;
     state.shell_ui.close_all_popovers();
     state.shell_ui.vault_security.reset_all();
     state.shell_ui.vault_backup.reset_all();
+    state.shell_ui.plugin_settings_ui.clear_transient();
 }
 
 /// Extracts the appropriate Vault unlock/initialization command for the current lock state,
@@ -2633,6 +2693,181 @@ fn route_command(
             let _ = host.trigger_manual_reconnect(host_id);
             TerminalHost::emit_event(host, AppEvent::HostReconnectRequested { host_id });
             true
+        }
+        AppCommand::SetPluginEnabled { plugin, enabled } => {
+            let handled_by_vault = host
+                .handle_vault_command(AppCommand::SetPluginEnabled { plugin, enabled }, now_secs);
+            if handled_by_vault {
+                let latest = host.plugin_settings();
+                state.last_host_plugin_settings = Some(latest.clone());
+                state.plugin_runtime.apply_settings(latest);
+            } else {
+                let mut next = state.plugin_runtime.settings().clone();
+                next.set_enabled(plugin, enabled);
+                state.plugin_runtime.apply_settings(next);
+                TerminalHost::emit_event(host, AppEvent::PluginSettingsUpdated);
+            }
+            let _ = derive_pane_log_highlights(state);
+            let _ = reconcile_auto_expect_output_streaming(state, host);
+            true
+        }
+        AppCommand::AddCustomDangerRule {
+            pattern,
+            severity,
+            reason,
+        } => {
+            let mut candidate = state.plugin_runtime.settings().clone();
+            match plugin_runtime::add_custom_danger_rule(
+                &mut candidate,
+                &pattern,
+                severity,
+                &reason,
+            ) {
+                Err(err) => {
+                    state.shell_ui.plugin_settings_ui.danger_error = Some(err.clone());
+                    TerminalHost::emit_event(
+                        host,
+                        AppEvent::PluginValidationFailed {
+                            plugin: PluginKind::DangerGuard,
+                            reason: err,
+                        },
+                    );
+                    true
+                }
+                Ok(_) => {
+                    let handled_by_vault = host.handle_vault_command(
+                        AppCommand::AddCustomDangerRule {
+                            pattern,
+                            severity,
+                            reason,
+                        },
+                        now_secs,
+                    );
+                    if handled_by_vault {
+                        let latest = host.plugin_settings();
+                        state.last_host_plugin_settings = Some(latest.clone());
+                        state.plugin_runtime.apply_settings(latest);
+                    } else {
+                        state.plugin_runtime.apply_settings(candidate);
+                        TerminalHost::emit_event(host, AppEvent::PluginSettingsUpdated);
+                    }
+                    state.shell_ui.plugin_settings_ui.danger_error = None;
+                    state
+                        .shell_ui
+                        .plugin_settings_ui
+                        .danger_pattern_edit
+                        .replace_text("");
+                    state
+                        .shell_ui
+                        .plugin_settings_ui
+                        .danger_reason_edit
+                        .replace_text("");
+                    true
+                }
+            }
+        }
+        AppCommand::RemoveCustomDangerRule { rule_id } => {
+            let handled_by_vault = host.handle_vault_command(
+                AppCommand::RemoveCustomDangerRule {
+                    rule_id: rule_id.clone(),
+                },
+                now_secs,
+            );
+            if handled_by_vault {
+                let latest = host.plugin_settings();
+                state.last_host_plugin_settings = Some(latest.clone());
+                state.plugin_runtime.apply_settings(latest);
+            } else {
+                let mut next = state.plugin_runtime.settings().clone();
+                if plugin_runtime::remove_custom_danger_rule(&mut next, &rule_id) {
+                    state.plugin_runtime.apply_settings(next);
+                    TerminalHost::emit_event(host, AppEvent::PluginSettingsUpdated);
+                }
+            }
+            state.shell_ui.plugin_settings_ui.danger_error = None;
+            true
+        }
+        AppCommand::AddCustomLogHighlightRule {
+            keyword,
+            color,
+            case_sensitive,
+        } => {
+            let mut candidate = state.plugin_runtime.settings().clone();
+            match plugin_runtime::add_custom_log_highlight_rule(
+                &mut candidate,
+                &keyword,
+                color,
+                case_sensitive,
+            ) {
+                Err(err) => {
+                    state.shell_ui.plugin_settings_ui.log_error = Some(err.clone());
+                    TerminalHost::emit_event(
+                        host,
+                        AppEvent::PluginValidationFailed {
+                            plugin: PluginKind::LogHighlighter,
+                            reason: err,
+                        },
+                    );
+                    true
+                }
+                Ok(_) => {
+                    let handled_by_vault = host.handle_vault_command(
+                        AppCommand::AddCustomLogHighlightRule {
+                            keyword,
+                            color,
+                            case_sensitive,
+                        },
+                        now_secs,
+                    );
+                    if handled_by_vault {
+                        let latest = host.plugin_settings();
+                        state.last_host_plugin_settings = Some(latest.clone());
+                        state.plugin_runtime.apply_settings(latest);
+                    } else {
+                        state.plugin_runtime.apply_settings(candidate);
+                        TerminalHost::emit_event(host, AppEvent::PluginSettingsUpdated);
+                    }
+                    state.shell_ui.plugin_settings_ui.log_error = None;
+                    state
+                        .shell_ui
+                        .plugin_settings_ui
+                        .log_keyword_edit
+                        .replace_text("");
+                    let _ = derive_pane_log_highlights(state);
+                    true
+                }
+            }
+        }
+        AppCommand::RemoveCustomLogHighlightRule { rule_id } => {
+            let handled_by_vault = host.handle_vault_command(
+                AppCommand::RemoveCustomLogHighlightRule {
+                    rule_id: rule_id.clone(),
+                },
+                now_secs,
+            );
+            if handled_by_vault {
+                let latest = host.plugin_settings();
+                state.last_host_plugin_settings = Some(latest.clone());
+                state.plugin_runtime.apply_settings(latest);
+            } else {
+                let mut next = state.plugin_runtime.settings().clone();
+                if plugin_runtime::remove_custom_log_highlight_rule(&mut next, &rule_id) {
+                    state.plugin_runtime.apply_settings(next);
+                    TerminalHost::emit_event(host, AppEvent::PluginSettingsUpdated);
+                }
+            }
+            state.shell_ui.plugin_settings_ui.log_error = None;
+            let _ = derive_pane_log_highlights(state);
+            true
+        }
+        AppCommand::TriggerPluginReload => {
+            let triggered = state.plugin_runtime.trigger_manual_reload();
+            if triggered {
+                state.shell_ui.plugin_settings_ui.reload_notice =
+                    Some("已发起后台重新加载…".to_owned());
+                TerminalHost::emit_event(host, AppEvent::PluginReloadRequested);
+            }
+            triggered
         }
     }
 }

@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 
-use app_kernel::{Environment, HostAuthMode, HostId};
+use app_kernel::{Environment, HostAuthMode, HostId, PluginSettings};
 pub use app_kernel::{GroupId, SnippetId, TunnelId};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -162,6 +162,9 @@ pub struct VaultSettings {
     /// across all workspace **Tabs** instead of being tracked independently per **Tab**.
     #[serde(default)]
     pub sync_right_drawer_across_tabs: bool,
+    /// Persisted per-plugin enablement flags and user-defined rules.
+    #[serde(default)]
+    pub plugins: PluginSettings,
 }
 
 /// Full decrypted **Vault** payload persisted inside the AES-256-GCM ciphertext.

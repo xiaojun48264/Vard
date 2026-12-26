@@ -12,12 +12,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender};
+use crossbeam_channel::{Receiver, Sender, TrySendError};
 
 use crate::{PluginKind, resolve_plugin_entry_path};
 
 /// Bounded channel capacity for hot-reload events delivered to UI `Ingest`.
 const HOT_RELOAD_CHANNEL_CAPACITY: usize = 16;
+/// Bounded channel capacity for manual reload requests sent from the UI thread.
+const MANUAL_RELOAD_TRIGGER_CAPACITY: usize = 4;
 
 /// Reloaded plugin JS source delivered from the background hot-reload thread to UI `Ingest`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,11 +31,12 @@ pub struct ReloadedPluginSource {
 
 type WakeCallback = Arc<dyn Fn() + Send + Sync + 'static>;
 
-/// Background thread watcher for `--plugin-hot` zero-compile JS plugin reloading.
+/// Background thread watcher for `--plugin-hot` and manual non-blocking plugin reloading.
 pub struct PluginHotReloader {
     rx_reloads: Receiver<ReloadedPluginSource>,
     stop_flag: Arc<AtomicBool>,
     tx_stop: Sender<()>,
+    tx_trigger: Sender<()>,
     waker_slot: Arc<Mutex<Option<WakeCallback>>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -47,7 +50,7 @@ impl std::fmt::Debug for PluginHotReloader {
 }
 
 impl PluginHotReloader {
-    /// Spawns a background OS thread watching `watched_kinds` under `plugins_dir`.
+    /// Spawns a background OS thread actively polling `watched_kinds` under `plugins_dir`.
     pub fn spawn(
         plugins_dir: PathBuf,
         watched_kinds: Vec<PluginKind>,
@@ -55,8 +58,32 @@ impl PluginHotReloader {
         initial_sources: HashMap<PluginKind, String>,
         wake: Option<WakeCallback>,
     ) -> Self {
+        Self::spawn_with_mode(
+            plugins_dir,
+            watched_kinds,
+            poll_interval,
+            initial_sources,
+            wake,
+            true,
+        )
+    }
+
+    /// Spawns a background OS thread for `plugins_dir`.
+    ///
+    /// When `auto_poll` is `true`, polls at `poll_interval` and also responds immediately to
+    /// [`Self::trigger_manual_reload`]. When `auto_poll` is `false`, sleeps until manually
+    /// triggered (zero polling overhead) so manual reload still executes strictly off the UI thread.
+    pub fn spawn_with_mode(
+        plugins_dir: PathBuf,
+        watched_kinds: Vec<PluginKind>,
+        poll_interval: Duration,
+        initial_sources: HashMap<PluginKind, String>,
+        wake: Option<WakeCallback>,
+        auto_poll: bool,
+    ) -> Self {
         let (tx_reloads, rx_reloads) = crossbeam_channel::bounded(HOT_RELOAD_CHANNEL_CAPACITY);
         let (tx_stop, rx_stop) = crossbeam_channel::bounded(1);
+        let (tx_trigger, rx_trigger) = crossbeam_channel::bounded(MANUAL_RELOAD_TRIGGER_CAPACITY);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_for_thread = Arc::clone(&stop_flag);
         let waker_slot = Arc::new(Mutex::new(wake));
@@ -68,10 +95,32 @@ impl PluginHotReloader {
             .spawn(move || {
                 let mut last_seen = initial_sources;
                 loop {
-                    match rx_stop.recv_timeout(interval) {
-                        Ok(()) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
-                        Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
-                    }
+                    let force_scan = if auto_poll {
+                        let tick = crossbeam_channel::after(interval);
+                        crossbeam_channel::select! {
+                            recv(rx_stop) -> _ => break,
+                            recv(rx_trigger) -> res => {
+                                if res.is_err() {
+                                    break;
+                                }
+                                // Drain any coalesced manual triggers queued together.
+                                while rx_trigger.try_recv().is_ok() {}
+                                true
+                            }
+                            recv(tick) -> _ => false,
+                        }
+                    } else {
+                        crossbeam_channel::select! {
+                            recv(rx_stop) -> _ => break,
+                            recv(rx_trigger) -> res => {
+                                if res.is_err() {
+                                    break;
+                                }
+                                while rx_trigger.try_recv().is_ok() {}
+                                true
+                            }
+                        }
+                    };
                     if stop_for_thread.load(Ordering::Acquire) {
                         break;
                     }
@@ -82,7 +131,8 @@ impl PluginHotReloader {
                         let Ok(source) = std::fs::read_to_string(&entry_path) else {
                             continue;
                         };
-                        let changed = last_seen.get(&kind).is_none_or(|prev| prev != &source);
+                        let changed =
+                            force_scan || last_seen.get(&kind).is_none_or(|prev| prev != &source);
                         if !changed {
                             continue;
                         }
@@ -108,8 +158,21 @@ impl PluginHotReloader {
             rx_reloads,
             stop_flag,
             tx_stop,
+            tx_trigger,
             waker_slot,
             thread,
+        }
+    }
+
+    /// Signals the background loader thread to rescan plugin scripts off the UI thread without
+    /// blocking. Returns `true` if a reload was accepted or is already queued.
+    pub fn trigger_manual_reload(&self) -> bool {
+        if self.stop_flag.load(Ordering::Acquire) {
+            return false;
+        }
+        match self.tx_trigger.try_send(()) {
+            Ok(()) | Err(TrySendError::Full(())) => true,
+            Err(TrySendError::Disconnected(())) => false,
         }
     }
 

@@ -15,9 +15,9 @@ use std::thread::{self, JoinHandle};
 
 use app_kernel::{
     AppCommand, AppEvent, BackupImportMode, GroupId, HostAuthMode, HostDraft, HostGroupSummary,
-    HostId, HostSummary, PersistTarget, RedactedString, SnippetDraft, SnippetId, SnippetSummary,
-    TunnelDraft, TunnelId, TunnelKind, TunnelSpec, VaultLockState, VaultStatusProjection,
-    VaultUnlockMode,
+    HostId, HostSummary, PersistTarget, PluginKind, PluginSettings, RedactedString, SnippetDraft,
+    SnippetId, SnippetSummary, TunnelDraft, TunnelId, TunnelKind, TunnelSpec, VaultLockState,
+    VaultStatusProjection, VaultUnlockMode,
 };
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use parking_lot::Mutex;
@@ -616,6 +616,14 @@ impl VaultRuntime {
             sync_right_drawer_across_tabs,
             last_error: self.last_error.clone(),
         }
+    }
+
+    /// Returns the persisted plugin enablement flags and custom rules from the unlocked **Vault**
+    /// (falling back to defaults while locked).
+    pub fn plugin_settings(&self) -> PluginSettings {
+        self.current_data()
+            .map(|d| d.settings.plugins.clone())
+            .unwrap_or_default()
     }
 
     fn merged_hosts(&self) -> Vec<MergedHost> {
@@ -1700,6 +1708,122 @@ impl VaultRuntime {
                     }
                     Err(reason) => {
                         self.last_error = Some(reason);
+                    }
+                }
+                true
+            }
+            AppCommand::SetPluginEnabled { plugin, enabled } => {
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        if data.settings.plugins.is_enabled(plugin) != enabled {
+                            data.settings.plugins.set_enabled(plugin, enabled);
+                            self.mark_vault_dirty();
+                        }
+                        self.last_error = None;
+                        out_events.push(AppEvent::PluginSettingsUpdated);
+                    }
+                    Err(reason) => {
+                        self.last_error = Some(reason);
+                    }
+                }
+                true
+            }
+            AppCommand::AddCustomDangerRule {
+                pattern,
+                severity,
+                reason,
+            } => {
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        match plugin_runtime::add_custom_danger_rule(
+                            &mut data.settings.plugins,
+                            &pattern,
+                            severity,
+                            &reason,
+                        ) {
+                            Ok(_) => {
+                                self.mark_vault_dirty();
+                                self.last_error = None;
+                                out_events.push(AppEvent::PluginSettingsUpdated);
+                            }
+                            Err(err) => {
+                                out_events.push(AppEvent::PluginValidationFailed {
+                                    plugin: PluginKind::DangerGuard,
+                                    reason: err,
+                                });
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.last_error = Some(err);
+                    }
+                }
+                true
+            }
+            AppCommand::RemoveCustomDangerRule { rule_id } => {
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        if plugin_runtime::remove_custom_danger_rule(
+                            &mut data.settings.plugins,
+                            &rule_id,
+                        ) {
+                            self.mark_vault_dirty();
+                            out_events.push(AppEvent::PluginSettingsUpdated);
+                        }
+                        self.last_error = None;
+                    }
+                    Err(err) => {
+                        self.last_error = Some(err);
+                    }
+                }
+                true
+            }
+            AppCommand::AddCustomLogHighlightRule {
+                keyword,
+                color,
+                case_sensitive,
+            } => {
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        match plugin_runtime::add_custom_log_highlight_rule(
+                            &mut data.settings.plugins,
+                            &keyword,
+                            color,
+                            case_sensitive,
+                        ) {
+                            Ok(_) => {
+                                self.mark_vault_dirty();
+                                self.last_error = None;
+                                out_events.push(AppEvent::PluginSettingsUpdated);
+                            }
+                            Err(err) => {
+                                out_events.push(AppEvent::PluginValidationFailed {
+                                    plugin: PluginKind::LogHighlighter,
+                                    reason: err,
+                                });
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        self.last_error = Some(err);
+                    }
+                }
+                true
+            }
+            AppCommand::RemoveCustomLogHighlightRule { rule_id } => {
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        if plugin_runtime::remove_custom_log_highlight_rule(
+                            &mut data.settings.plugins,
+                            &rule_id,
+                        ) {
+                            self.mark_vault_dirty();
+                            out_events.push(AppEvent::PluginSettingsUpdated);
+                        }
+                        self.last_error = None;
+                    }
+                    Err(err) => {
+                        self.last_error = Some(err);
                     }
                 }
                 true
