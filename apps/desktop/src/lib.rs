@@ -2852,8 +2852,30 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                     tx,
                 );
             },
+            open_vault_backup_export_modal,
+            open_vault_backup_import_picker,
             |app: &mut DesktopApp, _tx: &mut Tx| {
                 app.app_state.shell_ui.close_settings();
+            },
+            &mut overlays,
+        );
+    }
+
+    // Overlay layer 6b: Encrypted Vault Backup Export / Import modal (above Settings).
+    if app.app_state.shell_ui.vault_backup.is_open() {
+        ui_overlays::build_vault_backup_modal(
+            &app.app_state.shell_ui.vault_backup,
+            tokens,
+            pick_vault_backup_path,
+            |app: &mut DesktopApp, mode: app_kernel::BackupImportMode, _tx: &mut Tx| {
+                app.app_state.shell_ui.vault_backup.import_mode = mode;
+                app.app_state.shell_ui.vault_backup.error = None;
+            },
+            submit_vault_backup_modal,
+            |app: &mut DesktopApp, _tx: &mut Tx| {
+                if !app.app_state.shell_ui.vault_backup.in_flight {
+                    app.app_state.shell_ui.vault_backup.close();
+                }
             },
             &mut overlays,
         );
@@ -3286,6 +3308,177 @@ fn disable_settings_master_password(app: &mut DesktopApp, tx: &mut Tx) {
     }
     app.app_state.shell_ui.vault_security.clear_form();
     app.dispatch_input(TickInput::Command(AppCommand::SwitchVaultToKeyring), tx);
+}
+
+fn open_vault_backup_export_modal(app: &mut DesktopApp, tx: &mut Tx) {
+    if app.app_state.shell_ui.vault_backup.in_flight
+        || !app.app_state.vault_status.lock_state.is_unlocked()
+    {
+        return;
+    }
+    app.app_state.shell_ui.vault_security.backup_error = None;
+    app.app_state.shell_ui.vault_security.backup_notice = None;
+    app.app_state.shell_ui.vault_backup.open_export();
+    tx.focus_when_shown_in(ui_overlays::VAULT_BACKUP_PASSWORD_KEY, "input", false);
+}
+
+fn open_vault_backup_import_picker(app: &mut DesktopApp, tx: &mut Tx) {
+    if app.app_state.shell_ui.vault_backup.in_flight
+        || !app.app_state.vault_status.lock_state.is_unlocked()
+    {
+        return;
+    }
+    app.app_state.shell_ui.vault_security.backup_error = None;
+    app.app_state.shell_ui.vault_security.backup_notice = None;
+    let options = rune::FileDialogOptions {
+        title: "选择加密备份文件".to_owned(),
+        ..Default::default()
+    }
+    .filter("Vard 加密备份", &["bak"])
+    .add_to_recent(false);
+    tx.open_file::<DesktopApp>(options, |app: &mut DesktopApp, result, tx| match result {
+        Ok(Some(path)) => {
+            if app.app_state.vault_status.lock_state.is_unlocked() {
+                app.app_state
+                    .shell_ui
+                    .vault_backup
+                    .open_import(path.to_string_lossy().into_owned());
+                tx.focus_when_shown_in(ui_overlays::VAULT_BACKUP_PASSWORD_KEY, "input", false);
+            }
+        }
+        Ok(None) => {}
+        Err(err) => {
+            app.app_state.shell_ui.vault_security.backup_error =
+                Some(format!("无法打开文件选择框：{err}"));
+        }
+    });
+}
+
+fn pick_vault_backup_path(app: &mut DesktopApp, tx: &mut Tx) {
+    if app.app_state.shell_ui.vault_backup.in_flight {
+        return;
+    }
+    match app.app_state.shell_ui.vault_backup.open_kind {
+        Some(ui_overlays::VaultBackupModalKind::Export) => {
+            let options = rune::FileDialogOptions {
+                title: "保存加密备份".to_owned(),
+                file_name: Some(ui_overlays::default_backup_filename()),
+                ..Default::default()
+            }
+            .filter("Vard 加密备份", &["bak"])
+            .add_to_recent(false);
+            tx.save_file::<DesktopApp>(options, |app: &mut DesktopApp, result, _tx| match result {
+                Ok(Some(path)) => {
+                    app.app_state.shell_ui.vault_backup.path =
+                        Some(path.to_string_lossy().into_owned());
+                    app.app_state.shell_ui.vault_backup.error = None;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    app.app_state.shell_ui.vault_backup.error =
+                        Some(format!("无法打开保存对话框：{err}"));
+                }
+            });
+        }
+        Some(ui_overlays::VaultBackupModalKind::Import) => {
+            let options = rune::FileDialogOptions {
+                title: "选择加密备份文件".to_owned(),
+                ..Default::default()
+            }
+            .filter("Vard 加密备份", &["bak"])
+            .add_to_recent(false);
+            tx.open_file::<DesktopApp>(options, |app: &mut DesktopApp, result, _tx| match result {
+                Ok(Some(path)) => {
+                    app.app_state.shell_ui.vault_backup.path =
+                        Some(path.to_string_lossy().into_owned());
+                    app.app_state.shell_ui.vault_backup.error = None;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    app.app_state.shell_ui.vault_backup.error =
+                        Some(format!("无法打开文件选择框：{err}"));
+                }
+            });
+        }
+        None => {}
+    }
+}
+
+fn submit_vault_backup_modal(app: &mut DesktopApp, tx: &mut Tx) {
+    if app.app_state.shell_ui.vault_backup.in_flight {
+        return;
+    }
+    let Some(kind) = app.app_state.shell_ui.vault_backup.open_kind else {
+        return;
+    };
+    let path = app
+        .app_state
+        .shell_ui
+        .vault_backup
+        .path
+        .clone()
+        .unwrap_or_default();
+    let password = app
+        .app_state
+        .shell_ui
+        .vault_backup
+        .password_edit
+        .text
+        .clone();
+
+    match kind {
+        ui_overlays::VaultBackupModalKind::Export => {
+            let confirm = app
+                .app_state
+                .shell_ui
+                .vault_backup
+                .confirm_password_edit
+                .text
+                .clone();
+            if let Err(msg) = ui_overlays::validate_backup_export_password(&password, &confirm) {
+                app.app_state.shell_ui.vault_backup.error = Some(msg.to_owned());
+                return;
+            }
+            if path.trim().is_empty() {
+                app.app_state.shell_ui.vault_backup.error =
+                    Some("请先选择备份文件保存路径。".to_owned());
+                return;
+            }
+            app.app_state.shell_ui.vault_backup.clear_sensitive_inputs();
+            app.app_state.shell_ui.vault_backup.error = None;
+            tx.instant();
+            app.dispatch_input(
+                TickInput::Command(AppCommand::ExportEncryptedBackup {
+                    path,
+                    password: app_kernel::RedactedString::new(password),
+                }),
+                tx,
+            );
+        }
+        ui_overlays::VaultBackupModalKind::Import => {
+            if path.trim().is_empty() {
+                app.app_state.shell_ui.vault_backup.error =
+                    Some("请选择要恢复的备份文件。".to_owned());
+                return;
+            }
+            if password.is_empty() {
+                app.app_state.shell_ui.vault_backup.error = Some("请输入备份密码。".to_owned());
+                return;
+            }
+            let mode = app.app_state.shell_ui.vault_backup.import_mode;
+            app.app_state.shell_ui.vault_backup.clear_sensitive_inputs();
+            app.app_state.shell_ui.vault_backup.error = None;
+            tx.instant();
+            app.dispatch_input(
+                TickInput::Command(AppCommand::ImportEncryptedBackup {
+                    path,
+                    password: app_kernel::RedactedString::new(password),
+                    mode,
+                }),
+                tx,
+            );
+        }
+    }
 }
 
 fn submit_vault_unlock(app: &mut DesktopApp, tx: &mut Tx) {

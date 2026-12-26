@@ -14,9 +14,10 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
 use app_kernel::{
-    AppCommand, AppEvent, GroupId, HostAuthMode, HostDraft, HostGroupSummary, HostId, HostSummary,
-    PersistTarget, RedactedString, SnippetDraft, SnippetId, SnippetSummary, TunnelDraft, TunnelId,
-    TunnelKind, TunnelSpec, VaultLockState, VaultStatusProjection, VaultUnlockMode,
+    AppCommand, AppEvent, BackupImportMode, GroupId, HostAuthMode, HostDraft, HostGroupSummary,
+    HostId, HostSummary, PersistTarget, RedactedString, SnippetDraft, SnippetId, SnippetSummary,
+    TunnelDraft, TunnelId, TunnelKind, TunnelSpec, VaultLockState, VaultStatusProjection,
+    VaultUnlockMode,
 };
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use parking_lot::Mutex;
@@ -131,6 +132,7 @@ enum PersistJob {
     ImportEncryptedBackup {
         path: PathBuf,
         password: RedactedString,
+        mode: BackupImportMode,
     },
     Shutdown,
 }
@@ -162,6 +164,7 @@ enum PersistOutcome {
         path: String,
     },
     BackupImported {
+        mode: BackupImportMode,
         result: Result<VaultData, String>,
     },
     BackupFailed {
@@ -295,22 +298,26 @@ impl PersistWorker {
                                         path: path.to_string_lossy().into_owned(),
                                     },
                                     Err(err) => PersistOutcome::BackupFailed {
-                                        reason: err.to_string(),
+                                        reason: format_backup_io_error(&err, false),
                                     },
                                 },
                                 Err(err) => PersistOutcome::BackupFailed {
-                                    reason: err.to_string(),
+                                    reason: format_backup_vault_error(&err),
                                 },
                             }
                         }
-                        PersistJob::ImportEncryptedBackup { path, password } => {
+                        PersistJob::ImportEncryptedBackup {
+                            path,
+                            password,
+                            mode,
+                        } => {
                             let result = std::fs::read(&path)
-                                .map_err(|err| err.to_string())
+                                .map_err(|err| format_backup_io_error(&err, true))
                                 .and_then(|bytes| {
                                     VaultSession::import_encrypted_backup(&bytes, password.expose())
-                                        .map_err(|err| err.to_string())
+                                        .map_err(|err| format_backup_vault_error(&err))
                                 });
-                            PersistOutcome::BackupImported { result }
+                            PersistOutcome::BackupImported { mode, result }
                         }
                         PersistJob::Shutdown => break,
                     };
@@ -379,6 +386,8 @@ pub struct VaultRuntime {
     vard_ssh_config_dirty: bool,
     unlock_in_flight: bool,
     envelope_switch_in_flight: bool,
+    backup_in_flight: bool,
+    last_backup_error: Option<String>,
     auto_lock_defaulted_for_switch: bool,
     jump_hop_labels: Mutex<HashMap<HostId, String>>,
     pending_events: Vec<AppEvent>,
@@ -407,6 +416,8 @@ impl VaultRuntime {
             vard_ssh_config_dirty: false,
             unlock_in_flight: false,
             envelope_switch_in_flight: false,
+            backup_in_flight: false,
+            last_backup_error: None,
             auto_lock_defaulted_for_switch: false,
             jump_hop_labels: Mutex::new(HashMap::new()),
             pending_events: Vec::new(),
@@ -509,6 +520,8 @@ impl VaultRuntime {
             vard_ssh_config_dirty: false,
             unlock_in_flight: false,
             envelope_switch_in_flight: false,
+            backup_in_flight: false,
+            last_backup_error: None,
             auto_lock_defaulted_for_switch: false,
             jump_hop_labels: Mutex::new(HashMap::new()),
             pending_events,
@@ -532,6 +545,17 @@ impl VaultRuntime {
     /// Returns `true` while an off-thread Vault unlock / Argon2id initialization is running.
     pub fn is_unlock_in_flight(&self) -> bool {
         self.unlock_in_flight
+    }
+
+    /// Returns `true` while an off-thread encrypted backup export or import is running.
+    pub fn is_backup_in_flight(&self) -> bool {
+        self.backup_in_flight
+    }
+
+    /// Returns the most recent encrypted backup export/import error (cleared on new backup start
+    /// or backup success).
+    pub fn last_backup_error(&self) -> Option<String> {
+        self.last_backup_error.clone()
     }
 
     fn current_data(&self) -> Option<&VaultData> {
@@ -1336,36 +1360,51 @@ impl VaultRuntime {
                     out_events.push(AppEvent::SshConfigReloaded { host_count });
                 }
                 PersistOutcome::BackupExported { path } => {
+                    self.backup_in_flight = false;
+                    self.last_backup_error = None;
                     self.last_error = None;
                     out_events.push(AppEvent::VaultBackupExported { path });
                 }
-                PersistOutcome::BackupImported { result } => match result {
-                    Ok(imported_data) => {
-                        let host_count = imported_data.hosts.len();
-                        match self.current_data_mut() {
+                PersistOutcome::BackupImported { mode, result } => {
+                    self.backup_in_flight = false;
+                    match result {
+                        Ok(imported_data) => match self.current_data_mut() {
                             Ok(data) => {
+                                match mode {
+                                    BackupImportMode::Merge => {
+                                        data.merge_from(imported_data);
+                                    }
+                                    BackupImportMode::Replace => {
+                                        *data = imported_data;
+                                    }
+                                }
+                                let host_count = data.hosts.len();
                                 let export_enabled =
-                                    imported_data.settings.managed_ssh_config_export_enabled;
-                                *data = imported_data;
+                                    data.settings.managed_ssh_config_export_enabled;
                                 self.mark_vault_dirty();
                                 if export_enabled {
                                     self.mark_vard_ssh_config_dirty();
                                 }
+                                self.last_backup_error = None;
                                 self.last_error = None;
                                 out_events.push(AppEvent::VaultBackupImported { host_count });
                             }
                             Err(reason) => {
+                                self.last_backup_error = Some(reason.clone());
                                 self.last_error = Some(reason.clone());
                                 out_events.push(AppEvent::VaultBackupFailed { reason });
                             }
+                        },
+                        Err(reason) => {
+                            self.last_backup_error = Some(reason.clone());
+                            self.last_error = Some(reason.clone());
+                            out_events.push(AppEvent::VaultBackupFailed { reason });
                         }
                     }
-                    Err(reason) => {
-                        self.last_error = Some(reason.clone());
-                        out_events.push(AppEvent::VaultBackupFailed { reason });
-                    }
-                },
+                }
                 PersistOutcome::BackupFailed { reason } => {
+                    self.backup_in_flight = false;
+                    self.last_backup_error = Some(reason.clone());
                     self.last_error = Some(reason.clone());
                     out_events.push(AppEvent::VaultBackupFailed { reason });
                 }
@@ -1666,12 +1705,33 @@ impl VaultRuntime {
                 true
             }
             AppCommand::ExportEncryptedBackup { path, password } => {
+                if self.backup_in_flight {
+                    return false;
+                }
+                if path.trim().is_empty() {
+                    let reason = "请先选择备份文件保存路径。".to_owned();
+                    self.last_backup_error = Some(reason.clone());
+                    self.last_error = Some(reason.clone());
+                    out_events.push(AppEvent::VaultBackupFailed { reason });
+                    return true;
+                }
+                if password.is_empty() {
+                    let reason = "备份密码不能为空。".to_owned();
+                    self.last_backup_error = Some(reason.clone());
+                    self.last_error = Some(reason.clone());
+                    out_events.push(AppEvent::VaultBackupFailed { reason });
+                    return true;
+                }
                 let Some(data) = self.current_data().cloned() else {
-                    let reason = "请先解锁凭据库再导出加密备份".to_owned();
+                    let reason = "请先解锁凭据库再导出加密备份。".to_owned();
+                    self.last_backup_error = Some(reason.clone());
                     self.last_error = Some(reason.clone());
                     out_events.push(AppEvent::VaultBackupFailed { reason });
                     return true;
                 };
+                self.backup_in_flight = true;
+                self.last_backup_error = None;
+                self.last_error = None;
                 let job = PersistJob::ExportEncryptedBackup {
                     path: PathBuf::from(path),
                     data,
@@ -1679,23 +1739,53 @@ impl VaultRuntime {
                     params: self.config.argon2_params,
                 };
                 if let Err(reason) = self.persist_worker.try_submit(job) {
+                    self.backup_in_flight = false;
+                    self.last_backup_error = Some(reason.clone());
                     self.last_error = Some(reason.clone());
                     out_events.push(AppEvent::VaultBackupFailed { reason });
                 }
                 true
             }
-            AppCommand::ImportEncryptedBackup { path, password } => {
+            AppCommand::ImportEncryptedBackup {
+                path,
+                password,
+                mode,
+            } => {
+                if self.backup_in_flight {
+                    return false;
+                }
                 if !self.lock_state.is_unlocked() {
-                    let reason = "请先解锁凭据库再导入加密备份".to_owned();
+                    let reason = "请先解锁凭据库再导入加密备份。".to_owned();
+                    self.last_backup_error = Some(reason.clone());
                     self.last_error = Some(reason.clone());
                     out_events.push(AppEvent::VaultBackupFailed { reason });
                     return true;
                 }
+                if path.trim().is_empty() {
+                    let reason = "请选择要恢复的备份文件。".to_owned();
+                    self.last_backup_error = Some(reason.clone());
+                    self.last_error = Some(reason.clone());
+                    out_events.push(AppEvent::VaultBackupFailed { reason });
+                    return true;
+                }
+                if password.is_empty() {
+                    let reason = "请输入备份密码。".to_owned();
+                    self.last_backup_error = Some(reason.clone());
+                    self.last_error = Some(reason.clone());
+                    out_events.push(AppEvent::VaultBackupFailed { reason });
+                    return true;
+                }
+                self.backup_in_flight = true;
+                self.last_backup_error = None;
+                self.last_error = None;
                 let job = PersistJob::ImportEncryptedBackup {
                     path: PathBuf::from(path),
                     password,
+                    mode,
                 };
                 if let Err(reason) = self.persist_worker.try_submit(job) {
+                    self.backup_in_flight = false;
+                    self.last_backup_error = Some(reason.clone());
                     self.last_error = Some(reason.clone());
                     out_events.push(AppEvent::VaultBackupFailed { reason });
                 }
@@ -1796,6 +1886,32 @@ fn map_unlock_mode(mode: UnlockMode) -> VaultUnlockMode {
     match mode {
         UnlockMode::Keyring => VaultUnlockMode::Keyring,
         UnlockMode::Argon2id => VaultUnlockMode::Argon2id,
+    }
+}
+
+fn format_backup_vault_error(err: &VaultError) -> String {
+    match err {
+        VaultError::Locked => "凭据库当前已锁定，请先解锁后再操作。".to_owned(),
+        VaultError::InvalidPassword => "备份密码错误或备份文件已损坏。".to_owned(),
+        VaultError::EmptyPassword => "备份密码不能为空。".to_owned(),
+        VaultError::UnsupportedVersion(ver) => format!("不支持的备份文件版本（v{ver}）。"),
+        VaultError::Serialization(_) => "备份文件格式无效或已损坏。".to_owned(),
+        VaultError::Crypto(_) => "备份文件解密失败或格式不受支持。".to_owned(),
+        VaultError::Io(io_err) => format_backup_io_error(io_err, false),
+        VaultError::KeyringUnavailable(_) | VaultError::SecretStore(_) => {
+            "处理备份文件时发生安全存储异常。".to_owned()
+        }
+    }
+}
+
+fn format_backup_io_error(err: &std::io::Error, is_read: bool) -> String {
+    use std::io::ErrorKind;
+    match (is_read, err.kind()) {
+        (true, ErrorKind::NotFound) => "找不到指定的备份文件。".to_owned(),
+        (true, ErrorKind::PermissionDenied) => "没有权限读取该备份文件。".to_owned(),
+        (false, ErrorKind::PermissionDenied) => "没有权限写入目标备份路径。".to_owned(),
+        (true, _) => format!("读取备份文件失败：{err}"),
+        (false, _) => format!("写入备份文件失败：{err}"),
     }
 }
 

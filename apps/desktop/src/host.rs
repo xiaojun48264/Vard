@@ -1364,6 +1364,14 @@ impl TickHost for DesktopHost {
         self.vault.is_unlock_in_flight()
     }
 
+    fn vault_backup_in_flight(&self) -> bool {
+        self.vault.is_backup_in_flight()
+    }
+
+    fn vault_last_backup_error(&self) -> Option<String> {
+        self.vault.last_backup_error()
+    }
+
     fn handle_sftp_command(&mut self, cmd: AppCommand) -> bool {
         self.sftp.handle_command(cmd)
     }

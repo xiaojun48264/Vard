@@ -303,6 +303,16 @@ pub trait TickHost:
         false
     }
 
+    /// Returns `true` while an asynchronous encrypted backup export or import is executing off the UI thread.
+    fn vault_backup_in_flight(&self) -> bool {
+        false
+    }
+
+    /// Returns the most recent encrypted backup failure message from the background worker.
+    fn vault_last_backup_error(&self) -> Option<String> {
+        None
+    }
+
     /// Dispatches an SFTP I/O `AppCommand` non-blockingly off the UI thread during `React`.
     fn handle_sftp_command(&mut self, _cmd: AppCommand) -> bool {
         false
@@ -607,6 +617,7 @@ impl AppState {
             || self.sftp.is_diff_modal_open()
             || self.host_explorer.is_modal_open()
             || self.shell_ui.delete_confirm.is_some()
+            || self.shell_ui.vault_backup.is_open()
             || self.shell_ui.settings_open
             || self.shell_ui.ssh_diag_open
     }
@@ -776,6 +787,35 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         }
         changed = true;
     }
+    if state.shell_ui.vault_backup.in_flight && !host.vault_backup_in_flight() {
+        state.shell_ui.vault_backup.in_flight = false;
+        let completed = state.shell_ui.vault_backup.pending_op.take();
+        state.shell_ui.vault_backup.clear_sensitive_inputs();
+        if let Some(err) = host.vault_last_backup_error() {
+            state.shell_ui.vault_backup.error = Some(err);
+        } else if let Some(op) = completed {
+            let notice = match op {
+                crate::ui_overlays::VaultBackupPendingOp::Export { path } => {
+                    format!("已导出加密备份：{path}")
+                }
+                crate::ui_overlays::VaultBackupPendingOp::Import { mode } => {
+                    let count = state.vault_status.host_count;
+                    match mode {
+                        app_kernel::BackupImportMode::Merge => {
+                            format!("已合并备份记录，当前凭据库共 {count} 台主机。")
+                        }
+                        app_kernel::BackupImportMode::Replace => {
+                            format!("已替换并恢复凭据库，当前共 {count} 台主机。")
+                        }
+                    }
+                }
+            };
+            state.shell_ui.vault_backup.close();
+            state.shell_ui.vault_security.backup_error = None;
+            state.shell_ui.vault_security.backup_notice = Some(notice);
+        }
+        changed = true;
+    }
 
     changed |= state.metrics_bar.ingest(host);
     changed |= state.port_forward.ingest(host);
@@ -925,6 +965,11 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.shell_ui.context_menu.is_some() && key == TerminalKey::Escape {
                     state.shell_ui.context_menu = None;
                     state.shell_ui.context_menu_tab = None;
+                    true
+                } else if state.shell_ui.vault_backup.is_open() {
+                    if key == TerminalKey::Escape && !state.shell_ui.vault_backup.in_flight {
+                        state.shell_ui.vault_backup.close();
+                    }
                     true
                 } else if state.shell_ui.settings_open || state.shell_ui.ssh_diag_open {
                     if key == TerminalKey::Escape {
@@ -1742,6 +1787,7 @@ fn reset_ui_on_vault_lock(state: &mut AppState) {
     state.vault_dirty_since = None;
     state.shell_ui.close_all_popovers();
     state.shell_ui.vault_security.reset_all();
+    state.shell_ui.vault_backup.reset_all();
 }
 
 /// Extracts the appropriate Vault unlock/initialization command for the current lock state,
@@ -2387,6 +2433,15 @@ fn route_command(
                 }
                 _ => None,
             };
+            let pending_backup_op = match &cmd {
+                AppCommand::ExportEncryptedBackup { path, .. } => {
+                    Some(crate::ui_overlays::VaultBackupPendingOp::Export { path: path.clone() })
+                }
+                AppCommand::ImportEncryptedBackup { mode, .. } => {
+                    Some(crate::ui_overlays::VaultBackupPendingOp::Import { mode: *mode })
+                }
+                _ => None,
+            };
             if matches!(cmd, AppCommand::LockVault) {
                 reset_ui_on_vault_lock(state);
             }
@@ -2407,6 +2462,26 @@ fn route_command(
                     state.shell_ui.vault_security.status_notice = None;
                     if let Some(err) = state.vault_status.last_error.clone() {
                         state.shell_ui.vault_security.validation_error = Some(err);
+                    }
+                }
+            }
+            if let Some(op) = pending_backup_op {
+                if host.vault_backup_in_flight() {
+                    if handled {
+                        state.shell_ui.vault_backup.in_flight = true;
+                        state.shell_ui.vault_backup.pending_op = Some(op);
+                        state.shell_ui.vault_backup.error = None;
+                        state.shell_ui.vault_security.backup_notice = None;
+                        state.shell_ui.vault_security.backup_error = None;
+                    }
+                } else {
+                    state.shell_ui.vault_backup.in_flight = false;
+                    state.shell_ui.vault_backup.pending_op = None;
+                    if let Some(err) = host
+                        .vault_last_backup_error()
+                        .or_else(|| state.vault_status.last_error.clone())
+                    {
+                        state.shell_ui.vault_backup.error = Some(err);
                     }
                 }
             }

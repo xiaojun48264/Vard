@@ -37,8 +37,8 @@ pub use totp::{
 
 pub mod vault;
 pub use vault::{
-    HostAuthMode, HostDraft, HostExplorerHost, HostGroupSummary, HostSource, HostSummary,
-    PersistTarget, RedactedString, VaultHost, VaultLockState, VaultStatusProjection,
+    BackupImportMode, HostAuthMode, HostDraft, HostExplorerHost, HostGroupSummary, HostSource,
+    HostSummary, PersistTarget, RedactedString, VaultHost, VaultLockState, VaultStatusProjection,
     VaultUnlockMode,
 };
 
@@ -280,6 +280,7 @@ pub enum AppCommand {
     ImportEncryptedBackup {
         path: String,
         password: RedactedString,
+        mode: BackupImportMode,
     },
     SftpTogglePanel,
     SftpSetFollowCwd(bool),

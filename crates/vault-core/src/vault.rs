@@ -381,13 +381,13 @@ impl VaultSession {
         serialize_vault_file(&backup_file)
     }
 
-    /// Decrypts a portable Argon2id-encrypted Vault backup without requiring OS Keyring access.
+    /// Decrypts a portable password-encrypted Vault backup without requiring OS Keyring access.
     pub fn import_encrypted_backup(
         bytes: &[u8],
         backup_password: &str,
     ) -> Result<VaultData, VaultError> {
         let file: VaultFile = serde_json::from_slice(bytes)
-            .map_err(|e| VaultError::Serialization(format!("invalid backup JSON: {e}")))?;
+            .map_err(|_| VaultError::Serialization("备份文件格式无效或已损坏".to_owned()))?;
         if file.version != VAULT_FILE_VERSION {
             return Err(VaultError::UnsupportedVersion(file.version));
         }
@@ -399,7 +399,7 @@ impl VaultSession {
         } = &file.envelope
         else {
             return Err(VaultError::Crypto(
-                "encrypted backup must use Argon2id envelope".to_owned(),
+                "备份文件格式不受支持，请选择密码加密的便携备份文件".to_owned(),
             ));
         };
         let dek = unwrap_dek_argon2id(
