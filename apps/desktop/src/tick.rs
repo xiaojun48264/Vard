@@ -1972,8 +1972,20 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
 }
 
 fn derive_active_environment_tokens(state: &mut AppState, host: &dyn TickHost, dark: bool) -> bool {
-    let focused_environment = host
-        .focused_pane()
+    let host_focused = host.focused_pane();
+    // Main-window environment isolation stays anchored to the main window's focused Pane even
+    // while keyboard focus is inside a detached secondary OS window (Red Line / #49).
+    let main_window_pane = if host_focused
+        .is_some_and(|p| state.workspace_layout.detached_window_for_pane(p).is_some())
+    {
+        state
+            .workspace_layout
+            .main_focused_pane_id()
+            .or(host_focused)
+    } else {
+        host_focused
+    };
+    let focused_environment = main_window_pane
         .and_then(|id| host.pane_summary(id))
         .map(|s| s.environment)
         .unwrap_or(Environment::Dev);
@@ -2650,7 +2662,11 @@ fn route_command(
             let Some(out) = host.split_pane(pane_id, axis) else {
                 return false;
             };
-            let visible = host.workspace_summary().active_tab_id == out.tab_id;
+            let visible = host.workspace_summary().active_tab_id == out.tab_id
+                || host
+                    .workspace_layout()
+                    .detached_window_for_pane(out.new_pane_id)
+                    .is_some();
             let appearance = state.terminal_appearance.clone();
             state.terminals.insert(
                 out.new_pane_id,

@@ -17,6 +17,7 @@ pub mod host;
 pub mod metrics_runtime;
 pub mod plugin_launch;
 pub mod reconnect_runtime;
+pub mod secondary_window;
 pub mod session_bridge;
 pub mod session_recorder;
 pub mod sftp_runtime;
@@ -136,6 +137,9 @@ pub struct DesktopApp {
     last_dark: bool,
     last_window_size: [f32; 2],
     last_pointer_pos: [f32; 2],
+    native_multi_window_enabled: bool,
+    pub(crate) secondary_windows:
+        std::collections::BTreeMap<app_kernel::DetachedWindowId, rune::WindowHandle>,
 }
 
 impl DesktopApp {
@@ -158,6 +162,17 @@ impl DesktopApp {
         self
     }
 
+    /// Enables or disables opening real native OS secondary windows on `AppEvent::TabTornOff`.
+    pub fn with_native_multi_window(mut self, enabled: bool) -> Self {
+        self.native_multi_window_enabled = enabled;
+        self
+    }
+
+    /// Number of currently tracked native secondary OS windows.
+    pub fn open_secondary_window_count(&self) -> usize {
+        self.secondary_windows.len()
+    }
+
     /// Creates the local loopback demo Pane (default when no `--ssh` host is provided).
     pub fn new_loopback() -> Self {
         let host = DesktopHost::new(INITIAL_PANE_ID, "local-dev", Environment::Dev);
@@ -170,6 +185,8 @@ impl DesktopApp {
             last_dark: true,
             last_window_size: [WINDOW_SIZE.0, WINDOW_SIZE.1],
             last_pointer_pos: [240.0, 160.0],
+            native_multi_window_enabled: false,
+            secondary_windows: std::collections::BTreeMap::new(),
         }
     }
 
@@ -188,6 +205,8 @@ impl DesktopApp {
             last_dark: true,
             last_window_size: [WINDOW_SIZE.0, WINDOW_SIZE.1],
             last_pointer_pos: [240.0, 160.0],
+            native_multi_window_enabled: false,
+            secondary_windows: std::collections::BTreeMap::new(),
         }
     }
 
@@ -207,6 +226,8 @@ impl DesktopApp {
             last_dark: true,
             last_window_size: [WINDOW_SIZE.0, WINDOW_SIZE.1],
             last_pointer_pos: [240.0, 160.0],
+            native_multi_window_enabled: false,
+            secondary_windows: std::collections::BTreeMap::new(),
         }
     }
 
@@ -225,6 +246,8 @@ impl DesktopApp {
             last_dark: true,
             last_window_size: [WINDOW_SIZE.0, WINDOW_SIZE.1],
             last_pointer_pos: [240.0, 160.0],
+            native_multi_window_enabled: false,
+            secondary_windows: std::collections::BTreeMap::new(),
         }
     }
 
@@ -249,6 +272,8 @@ impl DesktopApp {
             last_dark: true,
             last_window_size: [WINDOW_SIZE.0, WINDOW_SIZE.1],
             last_pointer_pos: [240.0, 160.0],
+            native_multi_window_enabled: false,
+            secondary_windows: std::collections::BTreeMap::new(),
         }
     }
 
@@ -267,6 +292,8 @@ impl DesktopApp {
             last_dark: true,
             last_window_size: [WINDOW_SIZE.0, WINDOW_SIZE.1],
             last_pointer_pos: [240.0, 160.0],
+            native_multi_window_enabled: false,
+            secondary_windows: std::collections::BTreeMap::new(),
         }
     }
 
@@ -305,6 +332,7 @@ impl DesktopApp {
     }
 
     fn flush_platform_effects(&mut self, tx: &mut Tx) {
+        let mut panes_to_show: Vec<PaneId> = Vec::new();
         for event in self.host.drain_events() {
             match event {
                 AppEvent::ClipboardCopyReady { text, .. } => {
@@ -315,6 +343,35 @@ impl DesktopApp {
                 }
                 AppEvent::OpenExternalUrlRequested { url } => {
                     let _ = tx.open_url(&url);
+                }
+                AppEvent::TabTornOff { window_id, .. } => {
+                    if self.native_multi_window_enabled
+                        && !self.secondary_windows.contains_key(&window_id)
+                        && let Some(spec) =
+                            secondary_window::build_detached_window_spec(self, window_id)
+                    {
+                        let handle = tx.open_shared_window(spec);
+                        self.secondary_windows.insert(window_id, handle);
+                        if let Some(win) = self
+                            .app_state
+                            .workspace_layout
+                            .detached_window(window_id)
+                            .and_then(|w| w.active_tab())
+                        {
+                            panes_to_show.extend(win.pane_ids());
+                        }
+                    }
+                }
+                AppEvent::TabReattached { window_id, .. } => {
+                    if self
+                        .app_state
+                        .workspace_layout
+                        .detached_window(window_id)
+                        .is_none()
+                        && let Some(handle) = self.secondary_windows.remove(&window_id)
+                    {
+                        handle.close();
+                    }
                 }
                 AppEvent::PaneSnapshotUpdated { .. }
                 | AppEvent::PaneTitleChanged { .. }
@@ -332,8 +389,6 @@ impl DesktopApp {
                 | AppEvent::TabSwitched { .. }
                 | AppEvent::TabClosed { .. }
                 | AppEvent::TabReordered { .. }
-                | AppEvent::TabTornOff { .. }
-                | AppEvent::TabReattached { .. }
                 | AppEvent::PaneSplit { .. }
                 | AppEvent::PaneClosed { .. }
                 | AppEvent::LayoutPersisted
@@ -393,6 +448,37 @@ impl DesktopApp {
                 | AppEvent::SessionRecordingFailed { .. }
                 | AppEvent::KeybindsUpdated
                 | AppEvent::KeybindValidationFailed { .. } => {}
+            }
+        }
+
+        // Keep detached secondary windows' panes visible so live 60 FPS terminal rendering runs.
+        for pane_id in panes_to_show {
+            if let Some(surface) = self.app_state.terminal_mut(pane_id) {
+                let _ = surface.react_set_visible(true, &mut self.host);
+            } else {
+                self.dispatch_input_no_tx(TickInput::Command(AppCommand::SetPaneVisibility {
+                    pane_id,
+                    visible: true,
+                }));
+            }
+        }
+
+        // Close any tracked secondary OS window whose detached layout is now empty (e.g. after
+        // closing its last Pane directly inside the secondary window).
+        let stale_windows: Vec<app_kernel::DetachedWindowId> = self
+            .secondary_windows
+            .keys()
+            .copied()
+            .filter(|wid| {
+                self.app_state
+                    .workspace_layout
+                    .detached_window(*wid)
+                    .is_none()
+            })
+            .collect();
+        for wid in stale_windows {
+            if let Some(handle) = self.secondary_windows.remove(&wid) {
+                handle.close();
             }
         }
     }
@@ -462,6 +548,12 @@ impl DesktopApp {
                         tab_id,
                         drop_position_tenths: None,
                     }),
+                    tx,
+                );
+            }
+            ContextMenuAction::ReattachDetachedTab { window_id, tab_id } => {
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::ReattachTab { window_id, tab_id }),
                     tx,
                 );
             }
@@ -1616,7 +1708,7 @@ fn build_workspace_tab_bar(
         .child(el().w_full().h(1.0).fill(tokens.border_hairline))
 }
 
-fn build_pane_element(
+pub(crate) fn build_pane_element(
     app: &DesktopApp,
     pane_id: PaneId,
     is_split: bool,
@@ -1653,10 +1745,14 @@ fn build_pane_element(
         });
 
     let is_zoomed = app.app_state.shell_ui.zoomed_pane == Some(pane_id);
-    let active_tab_id = app.app_state.active_tab_id();
-    let broadcast_targets = app.app_state.broadcast_targets_for_tab(active_tab_id);
-    let broadcast_selected = app.app_state.is_tab_broadcast_active(active_tab_id)
-        && broadcast_targets.contains(&pane_id);
+    let pane_tab_id = app
+        .app_state
+        .workspace_layout
+        .tab_for_pane(pane_id)
+        .unwrap_or(summary.tab_id);
+    let broadcast_targets = app.app_state.broadcast_targets_for_tab(pane_tab_id);
+    let broadcast_selected =
+        app.app_state.is_tab_broadcast_active(pane_tab_id) && broadcast_targets.contains(&pane_id);
     let broadcast_has_prod = broadcast_targets.iter().any(|pid| {
         app.host
             .summary_for_pane(*pid)
@@ -1853,11 +1949,37 @@ fn build_pane_element(
                         label: "关闭窗格".to_owned(),
                         kbd: None,
                         danger: true,
-                        disabled: !is_split,
+                        disabled: !is_split
+                            && app
+                                .app_state
+                                .workspace_layout
+                                .detached_window_for_pane(pane_id)
+                                .is_none(),
                         action: ContextMenuAction::PaneClose(pane_id),
                     },
                 ],
             });
+            if let Some(detached_win_id) = app
+                .app_state
+                .workspace_layout
+                .detached_window_for_pane(pane_id)
+                && let Some(menu) = app.app_state.shell_ui.context_menu.as_mut()
+            {
+                menu.items.insert(
+                    0,
+                    ContextMenuEntry::Action {
+                        label: "合并回主窗口".to_owned(),
+                        kbd: None,
+                        danger: false,
+                        disabled: false,
+                        action: ContextMenuAction::ReattachDetachedTab {
+                            window_id: detached_win_id,
+                            tab_id: pane_tab_id,
+                        },
+                    },
+                );
+                menu.items.insert(1, ContextMenuEntry::Divider);
+            }
             tx.instant();
         })),
         on_find_prev: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
@@ -2214,7 +2336,7 @@ fn build_pane_element(
     surface.build_pane_frame_with_chrome(summary, tokens, viewport, actions, inline_banner)
 }
 
-fn build_split_tree(
+pub(crate) fn build_split_tree(
     app: &DesktopApp,
     node: &SplitNode,
     is_split: bool,
@@ -2556,9 +2678,20 @@ fn build_unified_right_drawer(app: &DesktopApp, tokens: &EnvironmentTokens) -> E
 }
 
 fn build_bottom_status_footer(app: &DesktopApp, tokens: &EnvironmentTokens) -> El {
-    let summary = app
-        .app_state
-        .focused_pane_id()
+    let main_pane_id = if app.app_state.focused_pane_id().is_some_and(|pid| {
+        app.app_state
+            .workspace_layout
+            .detached_window_for_pane(pid)
+            .is_some()
+    }) {
+        app.app_state
+            .workspace_layout
+            .main_focused_pane_id()
+            .or_else(|| app.app_state.focused_pane_id())
+    } else {
+        app.app_state.focused_pane_id()
+    };
+    let summary = main_pane_id
         .and_then(|pid| app.host.summary_for_pane(pid))
         .or_else(|| app.host.active_summary());
 
@@ -3491,7 +3624,7 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     root.on_paste_handler(paste_handler)
 }
 
-fn build_environment_warning_stripe(tokens: &EnvironmentTokens) -> Option<El> {
+pub(crate) fn build_environment_warning_stripe(tokens: &EnvironmentTokens) -> Option<El> {
     let theme_override = tokens.theme_override();
     let stripe_color = theme_override.warning_stripe_color?;
     Some(
@@ -3503,11 +3636,30 @@ fn build_environment_warning_stripe(tokens: &EnvironmentTokens) -> Option<El> {
 }
 
 fn build_environment_warning_bar(app: &DesktopApp, tokens: &EnvironmentTokens) -> Option<El> {
+    let main_pane_id = if app.app_state.focused_pane_id().is_some_and(|pid| {
+        app.app_state
+            .workspace_layout
+            .detached_window_for_pane(pid)
+            .is_some()
+    }) {
+        app.app_state
+            .workspace_layout
+            .main_focused_pane_id()
+            .or_else(|| app.app_state.focused_pane_id())
+    } else {
+        app.app_state.focused_pane_id()
+    };
+    build_environment_warning_bar_for_pane(app, main_pane_id, tokens)
+}
+
+pub(crate) fn build_environment_warning_bar_for_pane(
+    app: &DesktopApp,
+    pane_id: Option<PaneId>,
+    tokens: &EnvironmentTokens,
+) -> Option<El> {
     let theme_override = tokens.theme_override();
     let banner_text = theme_override.status_banner_text?;
-    let focused_host = app
-        .app_state
-        .focused_pane_id()
+    let focused_host = pane_id
         .and_then(|pid| app.host.summary_for_pane(pid))
         .map(|s| s.host_label.clone())
         .or_else(|| app.host.active_summary().map(|s| s.host_label.clone()))
@@ -4076,7 +4228,7 @@ fn request_delete_known_host(
     ));
 }
 
-fn build_broadcast_banner(
+pub(crate) fn build_broadcast_banner(
     app: &DesktopApp,
     tab_id: TabId,
     pane_ids: &[PaneId],
@@ -4427,7 +4579,7 @@ fn submit_vault_unlock(app: &mut DesktopApp, tx: &mut Tx) {
     }
 }
 
-fn build_vault_lock_screen(
+pub(crate) fn build_vault_lock_screen(
     app: &DesktopApp,
     cx: &mut Cx<DesktopApp>,
     tokens: &EnvironmentTokens,
@@ -4809,6 +4961,7 @@ pub fn run_native_with_args(raw_args: impl IntoIterator<Item = String>) -> Resul
         .color_scheme(ColorScheme::System)
         .titlebar(Titlebar::new(36.0).controls(true).own_frame(true))
         .on_key_capture(on_key_capture)
+        .on_focus(secondary_window::main_on_focus)
         .init(move || {
             if headless {
                 DesktopApp::new_loopback().with_plugin_launch(&plugin_launch)
@@ -4819,7 +4972,8 @@ pub fn run_native_with_args(raw_args: impl IntoIterator<Item = String>) -> Resul
                 } else {
                     DesktopApp::new_workspace_with_vault(vault)
                 }
-                .with_plugin_launch(&plugin_launch);
+                .with_plugin_launch(&plugin_launch)
+                .with_native_multi_window(true);
                 app.host.enable_sftp_system_editor_launcher();
                 app.host.trigger_sftp_stale_sweep();
                 app
