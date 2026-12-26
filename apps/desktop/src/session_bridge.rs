@@ -13,7 +13,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use app_kernel::{HostId, PaneId, PaneSummary, PtySendResult, SessionId, TabId};
+use app_kernel::{
+    HostId, PaneId, PaneSummary, PtySendResult, SessionId, TabId, TerminalAppearanceSettings,
+};
 use bytes::Bytes;
 use parking_lot::Mutex;
 use rune::Waker;
@@ -116,6 +118,21 @@ impl DesktopSessionBridge {
         tab_id: TabId,
         launch: SshLaunchConfig,
     ) -> PaneSummary {
+        self.open_pooled_pane_with_appearance(
+            pane_id,
+            tab_id,
+            launch,
+            &TerminalAppearanceSettings::default(),
+        )
+    }
+
+    pub fn open_pooled_pane_with_appearance(
+        &mut self,
+        pane_id: PaneId,
+        tab_id: TabId,
+        launch: SshLaunchConfig,
+        appearance: &TerminalAppearanceSettings,
+    ) -> PaneSummary {
         let rt_handle = self
             .runtime
             .as_ref()
@@ -126,9 +143,16 @@ impl DesktopSessionBridge {
         let transport_key = launch.connect.transport_key();
         let pty_config = PtyChannelConfig::from_connect_config(&launch.connect);
         let auto_tmux_session = launch.connect.auto_tmux_session.clone();
+        let palette = appearance.color_scheme.palette();
         let vt_cfg = VtWorkerConfig {
             cols: launch.connect.initial_cols.max(1),
             rows: launch.connect.initial_rows.max(1),
+            default_fg: palette.fg,
+            default_bg: palette.bg,
+            cursor_color: Some(palette.cursor),
+            palette: Some(palette.to_256_palette()),
+            cursor_style: appearance.cursor_style.to_vt_cursor_shape(),
+            cursor_blink: appearance.cursor_blink,
             ..VtWorkerConfig::default()
         };
 

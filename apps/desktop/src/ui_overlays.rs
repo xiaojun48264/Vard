@@ -5,9 +5,12 @@ use std::collections::HashMap;
 use std::fmt;
 
 use app_kernel::{
-    AppCommand, BackupImportMode, BuiltInRuleSummary, DangerSeverity, Environment, GroupId,
-    HighlightColorPreset, HostId, HostSummary, PaneId, PluginKind, PluginRuntimeStatusProjection,
-    PluginSettings, TabId, VaultHost,
+    AppCommand, BackupImportMode, BuiltInRuleSummary, DEFAULT_TERMINAL_FONT_SIZE,
+    DEFAULT_TERMINAL_LINE_HEIGHT_PCT, DangerSeverity, Environment, GroupId, HighlightColorPreset,
+    HostId, HostSummary, MAX_TERMINAL_FONT_SIZE, MAX_TERMINAL_LINE_HEIGHT_PCT,
+    MIN_TERMINAL_FONT_SIZE, MIN_TERMINAL_LINE_HEIGHT_PCT, PaneId, PluginKind,
+    PluginRuntimeStatusProjection, PluginSettings, TabId, TerminalAppearanceSettings,
+    TerminalColorScheme, TerminalCursorStyle, VaultHost,
 };
 use app_kit::{EnvironmentTokens, icons};
 use rune::{
@@ -57,6 +60,32 @@ pub const SETTINGS_AUTOLOCK_15M_BTN_KEY: &str = "settings-autolock-15m";
 pub const SETTINGS_AUTOLOCK_30M_BTN_KEY: &str = "settings-autolock-30m";
 pub const SETTINGS_AUTOLOCK_60M_BTN_KEY: &str = "settings-autolock-60m";
 pub const SETTINGS_THEME_INDICATOR_KEY: &str = "settings-theme-indicator";
+pub const SETTINGS_TERM_FONT_FAMILY_INPUT_KEY: &str = "settings-term-font-family-input";
+pub const SETTINGS_TERM_FONT_SIZE_DEC_KEY: &str = "settings-term-font-size-dec";
+pub const SETTINGS_TERM_FONT_SIZE_VAL_KEY: &str = "settings-term-font-size-val";
+pub const SETTINGS_TERM_FONT_SIZE_INC_KEY: &str = "settings-term-font-size-inc";
+pub const SETTINGS_TERM_FONT_SIZE_RESET_KEY: &str = "settings-term-font-size-reset";
+pub const SETTINGS_TERM_LINE_HEIGHT_DEC_KEY: &str = "settings-term-line-height-dec";
+pub const SETTINGS_TERM_LINE_HEIGHT_VAL_KEY: &str = "settings-term-line-height-val";
+pub const SETTINGS_TERM_LINE_HEIGHT_INC_KEY: &str = "settings-term-line-height-inc";
+pub const SETTINGS_TERM_LINE_HEIGHT_RESET_KEY: &str = "settings-term-line-height-reset";
+pub const SETTINGS_TERM_CURSOR_STYLE_SEGMENT_KEY: &str = "settings-term-cursor-style-segment";
+pub const SETTINGS_TERM_CURSOR_STYLE_INDICATOR_KEY: &str = "settings-term-cursor-style-indicator";
+pub const SETTINGS_TERM_CURSOR_BLINK_TOGGLE_KEY: &str = "settings-term-cursor-blink-toggle";
+
+/// Returns the deterministic element key for a terminal cursor style button in Settings -> 外观.
+pub const fn settings_cursor_style_btn_key(style: TerminalCursorStyle) -> &'static str {
+    match style {
+        TerminalCursorStyle::Block => "settings-term-cursor-block",
+        TerminalCursorStyle::Bar => "settings-term-cursor-bar",
+        TerminalCursorStyle::Underline => "settings-term-cursor-underline",
+    }
+}
+
+/// Returns the deterministic element key for a terminal color scheme preset card in Settings -> 外观.
+pub fn settings_color_scheme_btn_key(scheme: TerminalColorScheme) -> String {
+    format!("settings-term-scheme-{}", scheme.id())
+}
 pub const SETTINGS_NAV_PLUGINS_KEY: &str = "settings-nav-plugins";
 pub const SETTINGS_PLUGIN_DANGER_TOGGLE_KEY: &str = "settings-plugin-toggle-danger-guard";
 pub const SETTINGS_PLUGIN_LOG_TOGGLE_KEY: &str = "settings-plugin-toggle-log-highlighter";
@@ -512,6 +541,7 @@ pub struct DesktopShellUi {
     pub delete_confirm: Option<DeleteConfirmState>,
     pub connection_stage: Option<ConnectionUiStage>,
     pub term_font_size: f32,
+    pub terminal_font_family_edit: TextEdit,
     pub theme_mode: ThemeMode,
 }
 
@@ -1784,6 +1814,8 @@ pub struct SettingsModalProps<'a> {
     pub active_tab: SettingsTab,
     pub theme_mode: ThemeMode,
     pub system_dark: bool,
+    pub terminal_appearance: &'a TerminalAppearanceSettings,
+    pub terminal_font_family_edit: &'a TextEdit,
     pub vault_status: &'a app_kernel::VaultStatusProjection,
     pub vault_security: &'a VaultSecurityFormState,
     pub plugin_settings: &'a PluginSettings,
@@ -1796,6 +1828,7 @@ pub struct SettingsModalProps<'a> {
 pub struct SettingsModalCallbacks {
     pub on_select_tab: fn(&mut DesktopApp, SettingsTab, &mut Tx),
     pub on_select_theme: fn(&mut DesktopApp, ThemeMode, bool, &mut Tx),
+    pub on_set_terminal_appearance: fn(&mut DesktopApp, TerminalAppearanceSettings, &mut Tx),
     pub on_toggle_sync_right_drawer: fn(&mut DesktopApp, bool, &mut Tx),
     pub on_plugin_command: fn(&mut DesktopApp, AppCommand, &mut Tx),
     pub on_submit_master_password: fn(&mut DesktopApp, &mut Tx),
@@ -1818,6 +1851,8 @@ pub fn build_settings_modal(
         active_tab,
         theme_mode,
         system_dark,
+        terminal_appearance,
+        terminal_font_family_edit,
         vault_status,
         vault_security,
         plugin_settings,
@@ -1827,6 +1862,7 @@ pub fn build_settings_modal(
     let SettingsModalCallbacks {
         on_select_tab,
         on_select_theme: on_select_theme_raw,
+        on_set_terminal_appearance,
         on_toggle_sync_right_drawer,
         on_plugin_command,
         on_submit_master_password,
@@ -2124,7 +2160,23 @@ pub fn build_settings_modal(
                             })
                             .build(&tokens.kit),
                     ),
-            ),
+            )
+            .child(build_terminal_font_card(
+                terminal_appearance,
+                terminal_font_family_edit,
+                tokens,
+                on_set_terminal_appearance,
+            ))
+            .child(build_terminal_cursor_card(
+                terminal_appearance,
+                tokens,
+                on_set_terminal_appearance,
+            ))
+            .child(build_terminal_color_scheme_card(
+                terminal_appearance,
+                tokens,
+                on_set_terminal_appearance,
+            )),
         SettingsTab::Plugins => build_plugins_settings_tab(
             plugin_settings,
             plugin_status,
@@ -2165,6 +2217,8 @@ pub fn build_settings_modal(
                     .child(bind_row("快捷连接 / 命令面板", "Ctrl / ⌘ + K", tokens))
                     .child(el().w_full().h(1.0).fill(tokens.border_hairline))
                     .child(bind_row("终端内查找", "Ctrl + Shift + F", tokens))
+                    .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+                    .child(bind_row("缩放 / 重置终端字号", "Ctrl / ⌘ + = / - / 0", tokens))
                     .child(el().w_full().h(1.0).fill(tokens.border_hairline))
                     .child(bind_row("左右 / 上下分屏", "Ctrl + Shift + D / E", tokens))
                     .child(el().w_full().h(1.0).fill(tokens.border_hairline))
@@ -4524,6 +4578,653 @@ fn severity_chip(
                 })
                 .single_line(),
         )
+}
+
+fn build_terminal_font_card(
+    appearance: &TerminalAppearanceSettings,
+    font_family_edit: &TextEdit,
+    tokens: &EnvironmentTokens,
+    on_set: fn(&mut DesktopApp, TerminalAppearanceSettings, &mut Tx),
+) -> El {
+    let font_input = TextInput::new(font_family_edit)
+        .label("终端字体")
+        .placeholder("默认等宽（如 JetBrains Mono / Cascadia Mono / Consolas）")
+        .width(None)
+        .height(28.0)
+        .text_style(TextStyle::new(11.5, 400.0).mono().lh(17.0))
+        .on_edit(|app: &mut DesktopApp| &mut app.app_state.shell_ui.terminal_font_family_edit)
+        .on_change(move |app: &mut DesktopApp, tx: &mut Tx| {
+            let mut next = app.app_state.terminal_appearance.clone();
+            next.font_family = app
+                .app_state
+                .shell_ui
+                .terminal_font_family_edit
+                .text
+                .clone();
+            on_set(app, next, tx);
+        })
+        .on_submit(move |app: &mut DesktopApp, tx: &mut Tx| {
+            let mut next = app.app_state.terminal_appearance.clone();
+            next.font_family = app
+                .app_state
+                .shell_ui
+                .terminal_font_family_edit
+                .text
+                .clone();
+            on_set(app, next, tx);
+        })
+        .build(&tokens.kit);
+
+    let font_presets: [(&'static str, &'static str, &'static str); 4] = [
+        ("settings-term-font-preset-default", "默认等宽", ""),
+        (
+            "settings-term-font-preset-cascadia",
+            "Cascadia Mono",
+            "Cascadia Mono",
+        ),
+        (
+            "settings-term-font-preset-jetbrains",
+            "JetBrains Mono",
+            "JetBrains Mono",
+        ),
+        ("settings-term-font-preset-consolas", "Consolas", "Consolas"),
+    ];
+    let current_family = appearance.font_family.trim();
+    let mut presets_row = row().key("settings-term-font-presets").w_full().gap(6.0);
+    for (key, label, value) in font_presets {
+        let active = current_family.eq_ignore_ascii_case(value);
+        presets_row = presets_row.child(
+            el().key(key)
+                .role("button")
+                .label(label)
+                .h(22.0)
+                .px(8.0)
+                .radius(4.0)
+                .items_center()
+                .justify_center()
+                .fill(if active {
+                    tokens.active_bg
+                } else {
+                    tokens.chrome_bg
+                })
+                .border(
+                    1.0,
+                    if active {
+                        tokens.border_strong
+                    } else {
+                        tokens.border_hairline
+                    },
+                )
+                .hover_fill(tokens.hover_bg)
+                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    app.app_state
+                        .shell_ui
+                        .terminal_font_family_edit
+                        .replace_text(value);
+                    let mut next = app.app_state.terminal_appearance.clone();
+                    next.font_family = value.to_owned();
+                    on_set(app, next, tx);
+                })
+                .child(
+                    text(label)
+                        .font(TextStyle::new(10.5, if active { 600.0 } else { 400.0 }).mono())
+                        .color(if active {
+                            tokens.terminal_fg
+                        } else {
+                            tokens.fg_secondary
+                        })
+                        .single_line(),
+                ),
+        );
+    }
+
+    let font_size = appearance.font_size;
+    let can_dec_size = font_size > MIN_TERMINAL_FONT_SIZE;
+    let can_inc_size = font_size < MAX_TERMINAL_FONT_SIZE;
+    let mut size_stepper = row()
+        .key("settings-term-font-size-stepper")
+        .gap(4.0)
+        .items_center()
+        .child(stepper_btn(
+            SETTINGS_TERM_FONT_SIZE_DEC_KEY,
+            "缩小字号",
+            "-",
+            can_dec_size,
+            tokens,
+            move |app, tx| {
+                let next = app.app_state.terminal_appearance.zoom_out();
+                on_set(app, next, tx);
+            },
+        ))
+        .child(
+            el().key(SETTINGS_TERM_FONT_SIZE_VAL_KEY)
+                .w(50.0)
+                .h(24.0)
+                .radius(4.0)
+                .items_center()
+                .justify_center()
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_hairline)
+                .child(
+                    text(format!("{font_size} px"))
+                        .font(TextStyle::new(11.0, 500.0).mono())
+                        .color(tokens.terminal_fg)
+                        .single_line(),
+                ),
+        )
+        .child(stepper_btn(
+            SETTINGS_TERM_FONT_SIZE_INC_KEY,
+            "放大字号",
+            "+",
+            can_inc_size,
+            tokens,
+            move |app, tx| {
+                let next = app.app_state.terminal_appearance.zoom_in();
+                on_set(app, next, tx);
+            },
+        ));
+    if font_size != DEFAULT_TERMINAL_FONT_SIZE {
+        size_stepper = size_stepper.child(
+            el().key(SETTINGS_TERM_FONT_SIZE_RESET_KEY)
+                .role("button")
+                .label("重置字号")
+                .h(24.0)
+                .px(7.0)
+                .radius(4.0)
+                .items_center()
+                .justify_center()
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_hairline)
+                .hover_fill(tokens.hover_bg)
+                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    let next = app.app_state.terminal_appearance.zoom_reset();
+                    on_set(app, next, tx);
+                })
+                .child(
+                    text("重置")
+                        .font(TextStyle::new(10.5, 500.0))
+                        .color(tokens.fg_secondary)
+                        .single_line(),
+                ),
+        );
+    }
+
+    let line_height_pct = appearance.line_height_pct;
+    let can_dec_lh = line_height_pct > MIN_TERMINAL_LINE_HEIGHT_PCT;
+    let can_inc_lh = line_height_pct < MAX_TERMINAL_LINE_HEIGHT_PCT;
+    let mut lh_stepper = row()
+        .key("settings-term-line-height-stepper")
+        .gap(4.0)
+        .items_center()
+        .child(stepper_btn(
+            SETTINGS_TERM_LINE_HEIGHT_DEC_KEY,
+            "减小行高",
+            "-",
+            can_dec_lh,
+            tokens,
+            move |app, tx| {
+                let mut next = app.app_state.terminal_appearance.clone();
+                next.line_height_pct = next
+                    .line_height_pct
+                    .saturating_sub(5)
+                    .clamp(MIN_TERMINAL_LINE_HEIGHT_PCT, MAX_TERMINAL_LINE_HEIGHT_PCT);
+                on_set(app, next, tx);
+            },
+        ))
+        .child(
+            el().key(SETTINGS_TERM_LINE_HEIGHT_VAL_KEY)
+                .w(50.0)
+                .h(24.0)
+                .radius(4.0)
+                .items_center()
+                .justify_center()
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_hairline)
+                .child(
+                    text(format!("{line_height_pct}%"))
+                        .font(TextStyle::new(11.0, 500.0).mono())
+                        .color(tokens.terminal_fg)
+                        .single_line(),
+                ),
+        )
+        .child(stepper_btn(
+            SETTINGS_TERM_LINE_HEIGHT_INC_KEY,
+            "增大行高",
+            "+",
+            can_inc_lh,
+            tokens,
+            move |app, tx| {
+                let mut next = app.app_state.terminal_appearance.clone();
+                next.line_height_pct = next
+                    .line_height_pct
+                    .saturating_add(5)
+                    .clamp(MIN_TERMINAL_LINE_HEIGHT_PCT, MAX_TERMINAL_LINE_HEIGHT_PCT);
+                on_set(app, next, tx);
+            },
+        ));
+    if line_height_pct != DEFAULT_TERMINAL_LINE_HEIGHT_PCT {
+        lh_stepper = lh_stepper.child(
+            el().key(SETTINGS_TERM_LINE_HEIGHT_RESET_KEY)
+                .role("button")
+                .label("重置行高")
+                .h(24.0)
+                .px(7.0)
+                .radius(4.0)
+                .items_center()
+                .justify_center()
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_hairline)
+                .hover_fill(tokens.hover_bg)
+                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    let mut next = app.app_state.terminal_appearance.clone();
+                    next.line_height_pct = DEFAULT_TERMINAL_LINE_HEIGHT_PCT;
+                    on_set(app, next, tx);
+                })
+                .child(
+                    text("重置")
+                        .font(TextStyle::new(10.5, 500.0))
+                        .color(tokens.fg_secondary)
+                        .single_line(),
+                ),
+        );
+    }
+
+    col()
+        .key("settings-term-font-card")
+        .w_full()
+        .min_w(0.0)
+        .px(14.0)
+        .py(12.0)
+        .gap(10.0)
+        .radius(8.0)
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .child(
+                    text("终端字体")
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(tokens.terminal_fg),
+                )
+                .child(
+                    el().key(SETTINGS_TERM_FONT_FAMILY_INPUT_KEY)
+                        .w_full()
+                        .min_w(0.0)
+                        .child(font_input),
+                )
+                .child(presets_row),
+        )
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .items_center()
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("字体大小")
+                                .font(TextStyle::new(12.0, 500.0))
+                                .color(tokens.terminal_fg),
+                        )
+                        .child(
+                            text("支持在终端中按 Ctrl / ⌘ + = / - / 0 实时缩放（10–24 px）")
+                                .font(TextStyle::new(11.0, 400.0).lh(15.0))
+                                .color(tokens.fg_muted)
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(size_stepper),
+        )
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .items_center()
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("行高比例")
+                                .font(TextStyle::new(12.0, 500.0))
+                                .color(tokens.terminal_fg),
+                        )
+                        .child(
+                            text("控制终端单元格行距（110%–170%，默认 138%）")
+                                .font(TextStyle::new(11.0, 400.0).lh(15.0))
+                                .color(tokens.fg_muted)
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(lh_stepper),
+        )
+}
+
+fn stepper_btn(
+    key: &'static str,
+    label: &'static str,
+    symbol: &'static str,
+    enabled: bool,
+    tokens: &EnvironmentTokens,
+    on_click: impl Fn(&mut DesktopApp, &mut Tx) + 'static,
+) -> El {
+    let mut btn = el()
+        .key(key)
+        .role("button")
+        .label(label)
+        .size(24.0, 24.0)
+        .radius(4.0)
+        .items_center()
+        .justify_center()
+        .fill(tokens.chrome_bg)
+        .border(1.0, tokens.border_hairline)
+        .opacity(if enabled { 1.0 } else { 0.45 })
+        .child(
+            text(symbol)
+                .font(TextStyle::new(12.5, 600.0).mono())
+                .color(tokens.terminal_fg)
+                .single_line(),
+        );
+    if enabled {
+        btn = btn.hover_fill(tokens.hover_bg).on_press(on_click);
+    }
+    btn
+}
+
+fn build_terminal_cursor_card(
+    appearance: &TerminalAppearanceSettings,
+    tokens: &EnvironmentTokens,
+    on_set: fn(&mut DesktopApp, TerminalAppearanceSettings, &mut Tx),
+) -> El {
+    let cursor_idx = match appearance.cursor_style {
+        TerminalCursorStyle::Block => 0usize,
+        TerminalCursorStyle::Bar => 1usize,
+        TerminalCursorStyle::Underline => 2usize,
+    };
+    let indicator = el()
+        .key(SETTINGS_TERM_CURSOR_STYLE_INDICATOR_KEY)
+        .h(22.0)
+        .radius(5.0)
+        .fill(tokens.active_bg)
+        .motion(tokens.kit.motion.control)
+        .a11y_hidden()
+        .grid_cell(cursor_idx);
+
+    let mut seg = row()
+        .key(SETTINGS_TERM_CURSOR_STYLE_SEGMENT_KEY)
+        .h(28.0)
+        .px(2.0)
+        .py(2.0)
+        .gap(2.0)
+        .radius(6.0)
+        .fill(tokens.chrome_bg)
+        .border(1.0, tokens.border_hairline)
+        .items_center()
+        .equal_columns(3)
+        .child(indicator);
+
+    for (idx, &style) in TerminalCursorStyle::ALL.iter().enumerate() {
+        let active = appearance.cursor_style == style;
+        seg = seg.child(
+            el().key(settings_cursor_style_btn_key(style))
+                .role("tab")
+                .label(style.label())
+                .h(22.0)
+                .px(10.0)
+                .radius(5.0)
+                .items_center()
+                .justify_center()
+                .fill(Color::TRANSPARENT)
+                .hover_fill(if active {
+                    Color::TRANSPARENT
+                } else {
+                    tokens.hover_bg
+                })
+                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    let mut next = app.app_state.terminal_appearance.clone();
+                    next.cursor_style = style;
+                    on_set(app, next, tx);
+                })
+                .grid_cell(idx)
+                .child(
+                    text(style.label())
+                        .font(TextStyle::new(11.0, if active { 600.0 } else { 400.0 }))
+                        .color(if active {
+                            tokens.terminal_fg
+                        } else {
+                            tokens.fg_secondary
+                        })
+                        .single_line(),
+                ),
+        );
+    }
+
+    let cursor_blink = appearance.cursor_blink;
+    col()
+        .key("settings-term-cursor-card")
+        .w_full()
+        .min_w(0.0)
+        .px(14.0)
+        .py(12.0)
+        .gap(10.0)
+        .radius(8.0)
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .items_center()
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("光标样式")
+                                .font(TextStyle::new(12.0, 500.0))
+                                .color(tokens.terminal_fg),
+                        )
+                        .child(
+                            text("立即应用到所有打开的终端窗格")
+                                .font(TextStyle::new(11.0, 400.0).lh(15.0))
+                                .color(tokens.fg_muted)
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(seg),
+        )
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .items_center()
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("光标闪烁")
+                                .font(TextStyle::new(12.0, 500.0))
+                                .color(tokens.terminal_fg),
+                        )
+                        .child(
+                            text("控制默认光标是否开启闪烁状态")
+                                .font(TextStyle::new(11.0, 400.0).lh(15.0))
+                                .color(tokens.fg_muted)
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    app_kit::square_switch(cursor_blink, tokens)
+                        .key(SETTINGS_TERM_CURSOR_BLINK_TOGGLE_KEY)
+                        .label("光标闪烁")
+                        .hide_label()
+                        .on_toggle_tx(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            let mut next = app.app_state.terminal_appearance.clone();
+                            next.cursor_blink = !cursor_blink;
+                            on_set(app, next, tx);
+                        })
+                        .build(&tokens.kit),
+                ),
+        )
+}
+
+fn build_terminal_color_scheme_card(
+    appearance: &TerminalAppearanceSettings,
+    tokens: &EnvironmentTokens,
+    on_set: fn(&mut DesktopApp, TerminalAppearanceSettings, &mut Tx),
+) -> El {
+    let mut list = col().key("settings-term-scheme-list").w_full().gap(6.0);
+    for &scheme in TerminalColorScheme::ALL {
+        let active = appearance.color_scheme == scheme;
+        let pal = scheme.palette();
+        let swatch_bg = Color::srgb_u8(pal.bg.r, pal.bg.g, pal.bg.b);
+        let swatch_fg = Color::srgb_u8(pal.fg.r, pal.fg.g, pal.fg.b);
+        let dot = |idx: usize, key_suffix: &str| {
+            let c = pal.ansi[idx];
+            el().key(format!(
+                "settings-term-swatch-dot-{}-{key_suffix}",
+                scheme.id()
+            ))
+            .size(5.0, 5.0)
+            .radius(2.5)
+            .fill(Color::srgb_u8(c.r, c.g, c.b))
+        };
+        let swatch = row()
+            .key(format!("settings-term-scheme-swatch-{}", scheme.id()))
+            .h(24.0)
+            .px(7.0)
+            .gap(4.0)
+            .radius(4.0)
+            .items_center()
+            .fill(swatch_bg)
+            .border(1.0, tokens.border_strong)
+            .child(
+                text("Aa")
+                    .font(TextStyle::new(10.5, 600.0).mono())
+                    .color(swatch_fg)
+                    .single_line(),
+            )
+            .child(dot(1, "r"))
+            .child(dot(2, "g"))
+            .child(dot(3, "y"))
+            .child(dot(4, "b"));
+
+        let mut item = row()
+            .key(settings_color_scheme_btn_key(scheme))
+            .role("button")
+            .label(scheme.label())
+            .w_full()
+            .px(10.0)
+            .py(7.0)
+            .gap(10.0)
+            .radius(6.0)
+            .items_center()
+            .fill(if active {
+                tokens.active_bg
+            } else {
+                tokens.chrome_bg
+            })
+            .border(
+                1.0,
+                if active {
+                    tokens.switch_on_bg
+                } else {
+                    tokens.border_hairline
+                },
+            )
+            .hover_fill(if active {
+                tokens.active_bg
+            } else {
+                tokens.hover_bg
+            })
+            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                let mut next = app.app_state.terminal_appearance.clone();
+                next.color_scheme = scheme;
+                on_set(app, next, tx);
+            })
+            .child(swatch)
+            .child(
+                text(scheme.label())
+                    .font(TextStyle::new(11.5, if active { 600.0 } else { 400.0 }))
+                    .color(tokens.terminal_fg)
+                    .grow(1.0)
+                    .shrink()
+                    .truncate(),
+            );
+        if active {
+            item = item.child(
+                el().key(format!("settings-term-scheme-active-{}", scheme.id()))
+                    .px(6.0)
+                    .py(1.5)
+                    .radius(4.0)
+                    .fill(tokens.ok_bg)
+                    .child(
+                        text("当前")
+                            .font(TextStyle::new(10.0, 600.0))
+                            .color(tokens.ok_fg)
+                            .single_line(),
+                    ),
+            );
+        }
+        list = list.child(item);
+    }
+
+    col()
+        .key("settings-term-scheme-card")
+        .w_full()
+        .min_w(0.0)
+        .px(14.0)
+        .py(12.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text("终端配色方案")
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(tokens.terminal_fg),
+                )
+                .child(
+                    text(
+                        "切换终端前景、背景与 ANSI 配色；生产与预发布环境的隔离警示边框保持不变。",
+                    )
+                    .font(TextStyle::new(11.0, 400.0).lh(15.0))
+                    .color(tokens.fg_muted)
+                    .w_full()
+                    .wrap(),
+                ),
+        )
+        .child(list)
 }
 
 fn bind_row(action: &str, key: &str, tokens: &EnvironmentTokens) -> El {

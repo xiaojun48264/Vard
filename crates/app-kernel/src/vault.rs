@@ -9,7 +9,7 @@ use zeroize::Zeroize;
 
 use crate::{
     AppCommand, AppEvent, Environment, GroupId, HostId, PluginSettings, SnippetDraft, SnippetId,
-    SnippetSummary, TunnelDraft, TunnelId, TunnelSpec,
+    SnippetSummary, TerminalAppearanceSettings, TunnelDraft, TunnelId, TunnelSpec,
 };
 
 /// Unlock mode governing how the **Vault** DEK is wrapped.
@@ -220,6 +220,9 @@ pub trait VaultHost {
     fn vault_status(&self) -> VaultStatusProjection;
     fn plugin_settings(&self) -> PluginSettings {
         PluginSettings::default()
+    }
+    fn terminal_appearance(&self) -> TerminalAppearanceSettings {
+        TerminalAppearanceSettings::default()
     }
     fn host_summaries(&self) -> Vec<HostSummary>;
     fn group_summaries(&self) -> Vec<HostGroupSummary> {

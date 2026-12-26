@@ -37,6 +37,7 @@ pub struct RowRenderStyle {
     pub cell_h: f32,
     pub default_bg: Rgb,
     pub has_grid_palette: bool,
+    pub is_light_surface: bool,
     pub mono_style: TextStyle,
     pub fallback_fg: Color,
     pub accent_color: Color,
@@ -74,6 +75,7 @@ pub fn render_terminal_row(
     let cell_h = style.cell_h;
     let default_bg = style.default_bg;
     let has_grid_palette = style.has_grid_palette;
+    let is_light_surface = style.is_light_surface;
     let mono_style = style.mono_style;
     let fallback_fg = style.fallback_fg;
     let accent_color = style.accent_color;
@@ -141,7 +143,6 @@ pub fn render_terminal_row(
     }
 
     // 1b. Cached `log-highlighter` column-bounded highlight overlays (clamped to row width).
-    let is_light_surface = fallback_fg.r < 0.35 && fallback_fg.g < 0.35 && fallback_fg.b < 0.35;
     let row_cols = vrow.cells.len();
     for (idx, hl) in overlays.highlight_spans.iter().enumerate() {
         let start_col = usize::from(hl.start_col).min(row_cols);
@@ -441,8 +442,19 @@ pub fn render_cursor(
         }
     };
 
+    let shape_label = if !focused || cursor.shape == CursorShape::HollowBlock {
+        "terminal-cursor-hollow"
+    } else {
+        match cursor.shape {
+            CursorShape::Bar => "terminal-cursor-bar",
+            CursorShape::Underline => "terminal-cursor-underline",
+            CursorShape::Block | CursorShape::HollowBlock => "terminal-cursor-block",
+        }
+    };
+
     let mut cursor_el = canvas(shape)
         .key(format!("p{}-terminal-cursor", pane_id.0))
+        .label(shape_label)
         .absolute(x, y)
         .size(w, cell_h)
         .inert();
@@ -610,4 +622,11 @@ fn resolve_cell_fg(fg: Rgb, faint: bool, has_grid_palette: bool, fallback_fg: Co
 
 pub fn rgb_to_color(rgb: Rgb) -> Color {
     Color::srgb_u8(rgb.r, rgb.g, rgb.b)
+}
+
+/// Returns `true` when `color` has perceived sRGB luminance >= 50%, ensuring highlight and search
+/// overlays adapt contrast to the effective terminal background rather than app chrome theme.
+pub fn is_light_color(color: Color) -> bool {
+    let lum = 0.2126 * color.r + 0.7152 * color.g + 0.0722 * color.b;
+    lum >= 0.5
 }

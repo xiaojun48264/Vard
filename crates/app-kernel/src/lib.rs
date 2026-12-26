@@ -62,6 +62,14 @@ pub use plugins::{
     HighlightColorPreset, PluginKind, PluginRuntimeStatusProjection, PluginSettings,
 };
 
+pub mod terminal_appearance;
+pub use terminal_appearance::{
+    DEFAULT_TERMINAL_FONT_SIZE, DEFAULT_TERMINAL_LINE_HEIGHT_PCT, MAX_TERMINAL_FONT_SIZE,
+    MAX_TERMINAL_LINE_HEIGHT_PCT, MIN_TERMINAL_FONT_SIZE, MIN_TERMINAL_LINE_HEIGHT_PCT,
+    TerminalAppearanceSettings, TerminalColorPalette, TerminalColorScheme, TerminalCursorStyle,
+    TerminalZoomOp, is_light_rgb,
+};
+
 // ---- Canonical Domain IDs (GLOSSARY.md) ----
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -431,6 +439,10 @@ pub enum AppCommand {
     },
     /// Signals the background plugin loader thread to re-read local plugin scripts non-blockingly.
     TriggerPluginReload,
+    /// Applies and persists updated terminal typography, cursor, and color preset settings.
+    SetTerminalAppearance(TerminalAppearanceSettings),
+    /// Adjusts or resets live terminal font zoom (`Ctrl/Cmd + = / - / 0`) and persists it.
+    ZoomTerminal(TerminalZoomOp),
 }
 
 /// Observable events produced during a tick cycle for telemetry, UI feedback, and deterministic tests.
@@ -682,6 +694,7 @@ pub enum AppEvent {
     PluginReloadFailed {
         reason: String,
     },
+    TerminalAppearanceUpdated(TerminalAppearanceSettings),
 }
 
 // ---- Narrow Dynamic Host Seams (ADR-0003) ----

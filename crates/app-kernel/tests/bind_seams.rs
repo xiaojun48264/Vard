@@ -290,3 +290,76 @@ fn ctrl_shift_l_and_cmd_shift_l_bind_to_lock_vault_while_bare_ctrl_l_passes_to_p
         None
     );
 }
+
+#[test]
+fn ctrl_and_cmd_zoom_shortcuts_intercept_focused_terminal_pane() {
+    let super_mod = TerminalModifiers {
+        super_key: true,
+        ..TerminalModifiers::NONE
+    };
+    let ctrl_shift = TerminalModifiers {
+        ctrl: true,
+        shift: true,
+        ..TerminalModifiers::NONE
+    };
+    let super_shift = TerminalModifiers {
+        super_key: true,
+        shift: true,
+        ..TerminalModifiers::NONE
+    };
+
+    for (key_ch, mods) in [
+        ("=", TerminalModifiers::CTRL),
+        ("+", TerminalModifiers::CTRL),
+        ("+", ctrl_shift),
+        ("=", ctrl_shift),
+        ("=", super_mod),
+        ("+", super_mod),
+        ("+", super_shift),
+        ("=", super_shift),
+    ] {
+        assert_eq!(
+            route_key_layered(
+                DEFAULT_BINDS,
+                &TerminalKey::Text(key_ch.into()),
+                mods,
+                true,
+                |_, _| false,
+            ),
+            KeyRouteOutcome::Bound {
+                layer: BindLayer::WindowAccelerator,
+                action: BindAction::ZoomIn,
+            },
+            "expected {mods:?}+{key_ch} to bind ZoomIn while terminal Pane is focused"
+        );
+    }
+
+    for mods in [TerminalModifiers::CTRL, super_mod] {
+        assert_eq!(
+            route_key_layered(
+                DEFAULT_BINDS,
+                &TerminalKey::Text("-".into()),
+                mods,
+                true,
+                |_, _| false,
+            ),
+            KeyRouteOutcome::Bound {
+                layer: BindLayer::WindowAccelerator,
+                action: BindAction::ZoomOut,
+            }
+        );
+        assert_eq!(
+            route_key_layered(
+                DEFAULT_BINDS,
+                &TerminalKey::Text("0".into()),
+                mods,
+                true,
+                |_, _| false,
+            ),
+            KeyRouteOutcome::Bound {
+                layer: BindLayer::WindowAccelerator,
+                action: BindAction::ZoomReset,
+            }
+        );
+    }
+}

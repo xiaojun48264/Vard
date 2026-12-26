@@ -1517,3 +1517,124 @@ fn vt_worker_scrollback_search_supports_case_sensitive_regex_cjk_columns_and_inv
     drop(tx_pty_out);
     worker.join();
 }
+
+#[test]
+fn vt_worker_applies_initial_and_live_appearance_colors_palette_and_cursor() {
+    use vt_core::{CursorShape, VtAppearanceConfig};
+
+    let (tx_pty_out, rx_pty_out) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+    let (tx_pty_in, _rx_pty_in) = mpsc::channel(32);
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_clone = Arc::clone(&wakes);
+
+    let mut nord_palette = [Rgb::new(0x10, 0x10, 0x10); 256];
+    nord_palette[1] = Rgb::new(0xBF, 0x61, 0x6A); // Nord ANSI red
+
+    let initial_fg = Rgb::new(0xD8, 0xDE, 0xE9);
+    let initial_bg = Rgb::new(0x2E, 0x34, 0x40);
+    let initial_cursor = Rgb::new(0x88, 0xC0, 0xD0);
+
+    let worker = spawn_vt_worker(
+        VtWorkerConfig {
+            cols: 40,
+            rows: 6,
+            default_fg: initial_fg,
+            default_bg: initial_bg,
+            cursor_color: Some(initial_cursor),
+            palette: Some(nord_palette),
+            cursor_style: CursorShape::Bar,
+            cursor_blink: true,
+            ..VtWorkerConfig::default()
+        },
+        rx_pty_out,
+        tx_pty_in,
+        move || {
+            wakes_clone.fetch_add(1, Ordering::Relaxed);
+        },
+    );
+
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1b[31mR\x1b[0m"))
+        .expect("send ANSI red char");
+    assert!(
+        wait_until_dirty(&worker.bridge.dirty, Duration::from_secs(2)),
+        "expected initial snapshot"
+    );
+
+    let snap = worker.bridge.snapshot.lock().clone();
+    assert_eq!(snap.grid.default_fg, initial_fg);
+    assert_eq!(snap.grid.default_bg, initial_bg);
+    assert_eq!(snap.grid.cursor_color, Some(initial_cursor));
+    assert_eq!(snap.grid.cursor.shape, CursorShape::Bar);
+    assert!(snap.grid.cursor.blinking);
+    assert_eq!(snap.grid.rows[0].cells[0].text, "R");
+    assert_eq!(
+        snap.grid.rows[0].cells[0].style.fg,
+        Rgb::new(0xBF, 0x61, 0x6A)
+    );
+
+    // Apply live appearance switch (Tokyo Night + Underline + no blink) without any PTY bytes.
+    let mut tokyo_palette = [Rgb::new(0x20, 0x20, 0x20); 256];
+    tokyo_palette[1] = Rgb::new(0xF7, 0x76, 0x8E); // Tokyo Night ANSI red
+    let next_fg = Rgb::new(0xC0, 0xCA, 0xF5);
+    let next_bg = Rgb::new(0x1A, 0x1B, 0x26);
+    let next_cursor = Rgb::new(0x7A, 0xA2, 0xF7);
+
+    let wakes_before = wakes.load(Ordering::Relaxed);
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::ApplyAppearance(Box::new(VtAppearanceConfig {
+            default_fg: next_fg,
+            default_bg: next_bg,
+            cursor_color: Some(next_cursor),
+            palette: Some(tokyo_palette),
+            cursor_style: CursorShape::Underline,
+            cursor_blink: false,
+        })))
+        .expect("send ApplyAppearance");
+
+    assert!(
+        wait_until_dirty(&worker.bridge.dirty, Duration::from_secs(2)),
+        "ApplyAppearance must publish a refreshed snapshot even without new PTY bytes"
+    );
+    assert!(wakes.load(Ordering::Relaxed) > wakes_before);
+
+    let updated = worker.bridge.snapshot.lock().clone();
+    assert_eq!(updated.grid.default_fg, next_fg);
+    assert_eq!(updated.grid.default_bg, next_bg);
+    assert_eq!(updated.grid.cursor_color, Some(next_cursor));
+    assert_eq!(updated.grid.cursor.shape, CursorShape::Underline);
+    assert!(!updated.grid.cursor.blinking);
+    assert_eq!(
+        updated.grid.rows[0].cells[0].style.fg,
+        Rgb::new(0xF7, 0x76, 0x8E),
+        "existing ANSI red cell must resolve against the newly applied palette"
+    );
+
+    // A remote TUI temporarily setting steady block (`CSI 2 q`) and then resetting (`CSI 0 q`)
+    // must restore our configured default cursor style (`Underline`, `blinking = false`).
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1b[2 q"))
+        .expect("send DECSCUSR steady block");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let overridden = worker.bridge.snapshot.lock().clone();
+    assert_eq!(overridden.grid.cursor.shape, CursorShape::Block);
+
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1b[0 q"))
+        .expect("send DECSCUSR reset to default");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let restored = worker.bridge.snapshot.lock().clone();
+    assert_eq!(restored.grid.cursor.shape, CursorShape::Underline);
+    assert!(!restored.grid.cursor.blinking);
+
+    drop(tx_pty_out);
+    worker.join();
+}

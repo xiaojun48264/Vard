@@ -15,11 +15,14 @@ pub use render::{HOVER_CARD_KEY, HoverCardHandlers, IME_PREEDIT_KEY};
 
 use app_kernel::{
     AppCommand, AppEvent, BindAction, DEFAULT_BINDS, Environment, KeyRouteOutcome, PaneId,
-    PaneSummary, RowHighlightSpan, SplitAxis, TerminalHost, route_key_layered,
+    PaneSummary, RowHighlightSpan, SplitAxis, TerminalAppearanceSettings, TerminalColorScheme,
+    TerminalHost, TerminalZoomOp, route_key_layered,
 };
 use app_kit::{EnvironmentTokens, icons};
 use bytes::Bytes;
-use rune::{Color, El, PointerButton, TextEdit, TextStyle, TxHandler, col, el, icon, row, text};
+use rune::{
+    Color, El, Family, PointerButton, TextEdit, TextStyle, TxHandler, col, el, icon, row, text,
+};
 use vt_core::{
     GridPos, KeyEncoder, MouseButton, MouseEncoder, MouseEvent, MouseEventKind, MouseTrackingMode,
     RenderSnapshot, Rgb, SearchSnapshot, TerminalKey, TerminalModifiers, VtEffectEvent,
@@ -27,8 +30,8 @@ use vt_core::{
 };
 
 use crate::render::{
-    RowOverlays, RowRenderStyle, build_link_hover_card_overlay, render_cursor, render_ime_preedit,
-    render_terminal_row, rgb_to_color,
+    RowOverlays, RowRenderStyle, build_link_hover_card_overlay, is_light_color, render_cursor,
+    render_ime_preedit, render_terminal_row, rgb_to_color,
 };
 
 pub const VIEWPORT_KEY: &str = "terminal-viewport";
@@ -77,17 +80,47 @@ pub fn pane_meta_key(pane_id: PaneId) -> String {
     format!("pane-{}-meta", pane_id.0)
 }
 
-const TERMINAL_FONT_SIZE: f32 = 13.0;
-const DEFAULT_CELL_H: f32 = 18.0;
 pub const VIEWPORT_PAD_X: f32 = 12.0;
 pub const VIEWPORT_PAD_Y: f32 = 10.0;
 
-fn terminal_mono_style(cell_h: f32) -> TextStyle {
-    TextStyle::new(TERMINAL_FONT_SIZE, 400.0).mono().lh(cell_h)
+/// Resolves a persisted terminal font family string to a Rune [`Family`], explicitly mapping empty
+/// or default values to [`Family::Mono`] (never `Family::intern("")` which returns `Sans`) and
+/// appending monospace fallbacks for custom family names.
+pub fn resolve_terminal_font_family(font_family: &str) -> Family {
+    let trimmed = font_family.trim();
+    if trimmed.is_empty()
+        || trimmed == "默认等宽"
+        || trimmed.eq_ignore_ascii_case("default")
+        || trimmed.eq_ignore_ascii_case("mono")
+    {
+        return Family::Mono;
+    }
+    if trimmed.eq_ignore_ascii_case("system-mono") || trimmed.eq_ignore_ascii_case("systemmono") {
+        return Family::SystemMono;
+    }
+    let has_mono_fallback = trimmed.split(',').any(|part| {
+        part.trim()
+            .trim_matches(['"', '\''])
+            .eq_ignore_ascii_case("monospace")
+    });
+    let spec = if has_mono_fallback {
+        trimmed.to_owned()
+    } else {
+        format!("{trimmed}, \"Cascadia Mono\", \"Consolas\", \"SF Mono\", monospace")
+    };
+    Family::try_intern(&spec).unwrap_or(Family::Mono)
 }
 
-fn measure_cell_width(cell_h: f32) -> f32 {
-    rune::text::advance("M", terminal_mono_style(cell_h)).max(4.0)
+fn terminal_mono_style(appearance: &TerminalAppearanceSettings, cell_h: f32) -> TextStyle {
+    TextStyle::new(f32::from(appearance.font_size), 400.0)
+        .family(resolve_terminal_font_family(&appearance.font_family))
+        .lh(cell_h)
+}
+
+fn measure_cell_metrics(appearance: &TerminalAppearanceSettings) -> (f32, f32) {
+    let cell_h = appearance.cell_height_pt();
+    let cell_w = rune::text::advance("M", terminal_mono_style(appearance, cell_h)).max(4.0);
+    (cell_w, cell_h)
 }
 
 /// Active mouse/keyboard text selection stored in full-screen coordinates so drags survive scrolling.
@@ -158,8 +191,10 @@ pub struct TerminalSurfaceState {
     snapshot: RenderSnapshot,
     snapshot_revision: u64,
     row_highlights: Vec<Vec<RowHighlightSpan>>,
+    appearance: TerminalAppearanceSettings,
     cell_w: f32,
     cell_h: f32,
+    last_viewport_size: Option<(f32, f32)>,
     requested_cols: u16,
     requested_rows: u16,
     requested_pixel_w: u16,
@@ -191,8 +226,24 @@ impl TerminalSurfaceState {
     /// Creates a Pane UI state with explicit initial visibility and focus (used when restoring
     /// multi-Tab / split layouts where background Tabs start hidden).
     pub fn with_initial_state(pane_id: PaneId, visible: bool, focused: bool) -> Self {
-        let cell_h = DEFAULT_CELL_H;
-        let cell_w = measure_cell_width(cell_h);
+        Self::with_initial_state_and_appearance(
+            pane_id,
+            visible,
+            focused,
+            TerminalAppearanceSettings::default(),
+        )
+    }
+
+    /// Creates a Pane UI state initialized with explicit visibility, focus, and persisted
+    /// [`TerminalAppearanceSettings`].
+    pub fn with_initial_state_and_appearance(
+        pane_id: PaneId,
+        visible: bool,
+        focused: bool,
+        appearance: TerminalAppearanceSettings,
+    ) -> Self {
+        let appearance = appearance.normalized();
+        let (cell_w, cell_h) = measure_cell_metrics(&appearance);
         Self {
             pane_id,
             focused,
@@ -204,8 +255,10 @@ impl TerminalSurfaceState {
             },
             snapshot_revision: 0,
             row_highlights: Vec::new(),
+            appearance,
             cell_w,
             cell_h,
+            last_viewport_size: None,
             requested_cols: 80,
             requested_rows: 24,
             requested_pixel_w: 0,
@@ -514,6 +567,44 @@ impl TerminalSurfaceState {
         (self.cell_w, self.cell_h)
     }
 
+    pub fn appearance(&self) -> &TerminalAppearanceSettings {
+        &self.appearance
+    }
+
+    /// Updates local terminal appearance and recalculates `(cell_w, cell_h)` without emitting a
+    /// resize command. Returns `true` when appearance changed.
+    pub fn set_appearance(&mut self, appearance: TerminalAppearanceSettings) -> bool {
+        let normalized = appearance.normalized();
+        if self.appearance == normalized {
+            return false;
+        }
+        let (cell_w, cell_h) = measure_cell_metrics(&normalized);
+        self.appearance = normalized;
+        self.cell_w = cell_w;
+        self.cell_h = cell_h;
+        true
+    }
+
+    /// Phase 3 (`React`): applies updated terminal typography/cursor/color settings, recalculates
+    /// `(cell_w, cell_h)`, and emits `AppCommand::ResizePane` when this Pane has already observed
+    /// a real layout viewport size (guarding against pre-layout `1x1` resizes).
+    pub fn react_apply_appearance(
+        &mut self,
+        appearance: TerminalAppearanceSettings,
+        host: &mut dyn TerminalHost,
+    ) -> bool {
+        let prev_metrics = (self.cell_w, self.cell_h);
+        if !self.set_appearance(appearance) {
+            return false;
+        }
+        let metrics_changed = (self.cell_w - prev_metrics.0).abs() > f32::EPSILON
+            || (self.cell_h - prev_metrics.1).abs() > f32::EPSILON;
+        if metrics_changed && let Some((w, h)) = self.last_viewport_size {
+            let _ = self.react_viewport_resize(w, h, host);
+        }
+        true
+    }
+
     pub fn scroll_offset(&self) -> usize {
         self.scroll_offset
     }
@@ -753,6 +844,18 @@ impl TerminalSurfaceState {
             }
             BindAction::LockVault => {
                 host.push_command(AppCommand::LockVault);
+                true
+            }
+            BindAction::ZoomIn => {
+                host.push_command(AppCommand::ZoomTerminal(TerminalZoomOp::In));
+                true
+            }
+            BindAction::ZoomOut => {
+                host.push_command(AppCommand::ZoomTerminal(TerminalZoomOp::Out));
+                true
+            }
+            BindAction::ZoomReset => {
+                host.push_command(AppCommand::ZoomTerminal(TerminalZoomOp::Reset));
                 true
             }
         }
@@ -1208,6 +1311,9 @@ impl TerminalSurfaceState {
         height_pt: f32,
         host: &mut dyn TerminalHost,
     ) -> bool {
+        if width_pt > VIEWPORT_PAD_X * 2.0 && height_pt > VIEWPORT_PAD_Y * 2.0 {
+            self.last_viewport_size = Some((width_pt, height_pt));
+        }
         let inner_w = (width_pt - VIEWPORT_PAD_X * 2.0).max(self.cell_w);
         let inner_h = (height_pt - VIEWPORT_PAD_Y * 2.0).max(self.cell_h);
         let cols = ((inner_w / self.cell_w).floor() as u16).max(1);
@@ -1627,15 +1733,26 @@ impl TerminalSurfaceState {
     /// Returns the viewport `El` (keyed as `VIEWPORT_KEY`) so `apps/desktop` can attach
     /// platform layout/wheel/drag/pointer/focus handlers without introducing generics in Tier 2.
     pub fn build_viewport(&self, tokens: &EnvironmentTokens) -> El {
-        let mono_style = terminal_mono_style(self.cell_h);
+        let mono_style = terminal_mono_style(&self.appearance, self.cell_h);
+        let preset_palette = self.appearance.color_scheme.palette();
         let default_fg = self.snapshot.grid.default_fg;
         let default_bg = self.snapshot.grid.default_bg;
         let has_grid_palette = default_fg != Rgb::default() || default_bg != Rgb::default();
-        let bg_fill = if !has_grid_palette {
+        let bg_fill = if has_grid_palette {
+            rgb_to_color(default_bg)
+        } else if self.appearance.color_scheme == TerminalColorScheme::DefaultDark {
             tokens.terminal_bg
         } else {
-            rgb_to_color(default_bg)
+            rgb_to_color(preset_palette.bg)
         };
+        let fallback_fg = if has_grid_palette {
+            rgb_to_color(default_fg)
+        } else if self.appearance.color_scheme == TerminalColorScheme::DefaultDark {
+            tokens.terminal_fg
+        } else {
+            rgb_to_color(preset_palette.fg)
+        };
+        let is_light_surface = is_light_color(bg_fill);
 
         let viewport_top = self.viewport_top_screen_row();
         let max_col = usize::from(self.snapshot.cols.saturating_sub(1));
@@ -1646,8 +1763,9 @@ impl TerminalSurfaceState {
             cell_h: self.cell_h,
             default_bg,
             has_grid_palette,
+            is_light_surface,
             mono_style,
-            fallback_fg: tokens.terminal_fg,
+            fallback_fg,
             accent_color: tokens.accent_border,
         };
 
@@ -1714,14 +1832,23 @@ impl TerminalSurfaceState {
             .clip_soft(0.0)
             .child(rows_col);
 
-        let cursor = self.snapshot.grid.cursor;
+        let mut cursor = self.snapshot.grid.cursor;
+        if !has_grid_palette {
+            cursor.shape = self.appearance.cursor_style.to_vt_cursor_shape();
+        }
         if cursor.visible && cursor.in_viewport {
             let cursor_color = self
                 .snapshot
                 .grid
                 .cursor_color
                 .map(rgb_to_color)
-                .unwrap_or(tokens.cursor_color);
+                .unwrap_or_else(|| {
+                    if self.appearance.color_scheme == TerminalColorScheme::DefaultDark {
+                        tokens.cursor_color
+                    } else {
+                        rgb_to_color(preset_palette.cursor)
+                    }
+                });
             surface = surface.child(render_cursor(
                 self.pane_id,
                 cursor,
