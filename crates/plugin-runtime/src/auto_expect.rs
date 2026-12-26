@@ -85,7 +85,7 @@ pub struct AutoExpectContext {
 }
 
 impl AutoExpectContext {
-    fn to_data(&self) -> Data {
+    pub(crate) fn to_data(&self) -> Data {
         let mut map = BTreeMap::new();
         map.insert("line".to_owned(), Data::String(self.line.clone()));
         map.insert("paneId".to_owned(), Data::Integer(self.pane_id.0 as i64));
@@ -272,11 +272,14 @@ impl AutoExpectPlugin {
     ) -> Result<RawAutoExpectMatch, PluginError> {
         let arg = ctx.to_data();
         let raw = self.vm.call_export_data("matchOutputLine", &arg)?;
-        decode_auto_expect(&raw)
+        decode_auto_expect(&raw, "auto-expect-rule")
     }
 }
 
-fn decode_auto_expect(val: &Data) -> Result<RawAutoExpectMatch, PluginError> {
+pub(crate) fn decode_auto_expect(
+    val: &Data,
+    default_rule_id: &str,
+) -> Result<RawAutoExpectMatch, PluginError> {
     match val {
         Data::Nil | Data::Bool(false) => Ok(RawAutoExpectMatch::None),
         Data::Map(_) => {
@@ -297,7 +300,8 @@ fn decode_auto_expect(val: &Data) -> Result<RawAutoExpectMatch, PluginError> {
                 .get("ruleId")
                 .as_str()
                 .or_else(|| val.get("rule_id").as_str())
-                .unwrap_or("auto-expect-rule")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(default_rule_id)
                 .to_owned();
             let summary = val
                 .get("summary")

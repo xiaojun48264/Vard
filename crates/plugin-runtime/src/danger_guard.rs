@@ -158,14 +158,16 @@ fn strip_prompt_prefix(line: &str, has_osc133: bool) -> &str {
 pub(crate) fn check_custom_danger_rules(
     rules: &[CompiledDangerRule],
     ctx: &DangerCheckContext,
-) -> DangerGuardVerdict {
+) -> Vec<DangerGuardVerdict> {
+    let mut blocks = Vec::new();
     if rules.is_empty() || !ctx.should_inspect() {
-        return DangerGuardVerdict::Allow;
+        return blocks;
     }
     let cleaned = ctx
         .command_line
         .replace("\x1b[200~", "")
         .replace("\x1b[201~", "");
+    let mut matched_rule_ids = std::collections::HashSet::new();
     for raw_line in cleaned.split(['\r', '\n']) {
         let trimmed = raw_line.trim();
         if trimmed.is_empty() {
@@ -177,22 +179,88 @@ pub(crate) fn check_custom_danger_rules(
             trimmed
         };
         for rule in rules {
+            if matched_rule_ids.contains(&rule.id) {
+                continue;
+            }
             if let Some(m) = rule.regex.find(candidate) {
                 let reason = if rule.reason.is_empty() {
                     format!("命中自定义高危规则（{}）", rule.pattern)
                 } else {
                     rule.reason.clone()
                 };
-                return DangerGuardVerdict::Block {
+                matched_rule_ids.insert(rule.id.clone());
+                blocks.push(DangerGuardVerdict::Block {
                     rule_id: rule.id.clone(),
                     severity: rule.severity,
                     reason,
                     matched_text: m.as_str().trim().to_owned(),
-                };
+                });
             }
         }
     }
-    DangerGuardVerdict::Allow
+    blocks
+}
+
+pub(crate) fn aggregate_danger_verdicts(blocks: Vec<DangerGuardVerdict>) -> DangerGuardVerdict {
+    let mut active_blocks: Vec<(String, DangerSeverity, String, String)> = blocks
+        .into_iter()
+        .filter_map(|v| match v {
+            DangerGuardVerdict::Block {
+                rule_id,
+                severity,
+                reason,
+                matched_text,
+            } => Some((rule_id, severity, reason, matched_text)),
+            DangerGuardVerdict::Allow => None,
+        })
+        .collect();
+
+    if active_blocks.is_empty() {
+        return DangerGuardVerdict::Allow;
+    }
+    if active_blocks.len() == 1 {
+        let (rule_id, severity, reason, matched_text) = active_blocks.remove(0);
+        return DangerGuardVerdict::Block {
+            rule_id,
+            severity,
+            reason,
+            matched_text,
+        };
+    }
+
+    let mut max_severity = DangerSeverity::Medium;
+    let mut rule_ids: Vec<String> = Vec::new();
+    let mut reasons: Vec<String> = Vec::new();
+    let mut matched_texts: Vec<String> = Vec::new();
+
+    for (rule_id, severity, reason, matched_text) in active_blocks {
+        if severity > max_severity {
+            max_severity = severity;
+        }
+        let rule_id = rule_id.trim();
+        if !rule_id.is_empty() && !rule_ids.iter().any(|existing| existing == rule_id) {
+            rule_ids.push(rule_id.to_owned());
+        }
+        let reason = reason.trim();
+        if !reason.is_empty() && !reasons.iter().any(|existing| existing == reason) {
+            reasons.push(reason.to_owned());
+        }
+        let matched_text = matched_text.trim();
+        if !matched_text.is_empty()
+            && !matched_texts
+                .iter()
+                .any(|existing| existing == matched_text)
+        {
+            matched_texts.push(matched_text.to_owned());
+        }
+    }
+
+    DangerGuardVerdict::Block {
+        rule_id: rule_ids.join(", "),
+        severity: max_severity,
+        reason: reasons.join("; "),
+        matched_text: matched_texts.join(", "),
+    }
 }
 
 /// Pre-send verdict returned synchronously by **Danger Guard**.
@@ -240,7 +308,7 @@ impl DangerCheckContext {
         }
     }
 
-    fn to_data(&self) -> Data {
+    pub(crate) fn to_data(&self) -> Data {
         let mut map = BTreeMap::new();
         map.insert(
             "commandLine".to_owned(),
@@ -311,11 +379,14 @@ impl DangerGuardPlugin {
         }
         let arg = ctx.to_data();
         let raw = self.vm.call_export_data("checkCommand", &arg)?;
-        decode_verdict(&raw)
+        decode_verdict(&raw, "danger-guard-rule")
     }
 }
 
-fn decode_verdict(val: &Data) -> Result<DangerGuardVerdict, PluginError> {
+pub(crate) fn decode_verdict(
+    val: &Data,
+    default_rule_id: &str,
+) -> Result<DangerGuardVerdict, PluginError> {
     match val {
         Data::Nil | Data::Bool(false) => Ok(DangerGuardVerdict::Allow),
         Data::Map(_) => {
@@ -332,7 +403,8 @@ fn decode_verdict(val: &Data) -> Result<DangerGuardVerdict, PluginError> {
                 .get("ruleId")
                 .as_str()
                 .or_else(|| val.get("rule_id").as_str())
-                .unwrap_or("danger-guard-rule")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(default_rule_id)
                 .to_owned();
             let severity = DangerSeverity::parse(val.get("severity").as_str());
             let reason = val

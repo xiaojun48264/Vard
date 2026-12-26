@@ -289,25 +289,27 @@ impl LogHighlighterPlugin {
         if text.is_empty() {
             return Ok(Vec::new());
         }
-        let mut arg_map = BTreeMap::new();
-        arg_map.insert("text".to_owned(), Data::String(text.to_owned()));
-        arg_map.insert("cols".to_owned(), Data::Integer(i64::from(max_col)));
-        let raw = self
-            .vm
-            .call_export_data("highlightRow", &Data::Map(arg_map))?;
+        let arg = build_highlight_row_arg(text, max_col);
+        let raw = self.vm.call_export_data("highlightRow", &arg)?;
         decode_highlight_spans(&raw, utf16_to_col, max_col)
     }
 }
 
-pub(crate) fn merge_custom_log_spans(
+pub(crate) fn build_highlight_row_arg(text: &str, max_col: u16) -> Data {
+    let mut arg_map = BTreeMap::new();
+    arg_map.insert("text".to_owned(), Data::String(text.to_owned()));
+    arg_map.insert("cols".to_owned(), Data::Integer(i64::from(max_col)));
+    Data::Map(arg_map)
+}
+
+pub(crate) fn collect_custom_log_spans(
     text: &str,
     utf16_to_col: &[u16],
     max_col: u16,
-    built_in: Vec<RowHighlightSpan>,
     custom_rules: &[CompiledLogHighlightRule],
 ) -> Vec<RowHighlightSpan> {
     if custom_rules.is_empty() || text.is_empty() {
-        return built_in;
+        return Vec::new();
     }
     let max_utf16 = utf16_to_col.len().saturating_sub(1);
     let mut accepted: Vec<RowHighlightSpan> = Vec::new();
@@ -342,8 +344,14 @@ pub(crate) fn merge_custom_log_spans(
             }
         }
     }
+    accepted
+}
 
-    for span in built_in {
+pub(crate) fn merge_non_overlapping_spans(
+    accepted: &mut Vec<RowHighlightSpan>,
+    candidates: Vec<RowHighlightSpan>,
+) {
+    for span in candidates {
         let overlaps = accepted
             .iter()
             .any(|ex| span.start_col < ex.end_col && ex.start_col < span.end_col);
@@ -351,9 +359,6 @@ pub(crate) fn merge_custom_log_spans(
             accepted.push(span);
         }
     }
-
-    accepted.sort_by_key(|s| (s.start_col, s.end_col));
-    accepted
 }
 
 pub(crate) fn extract_row_text_and_col_map(vrow: &ViewportRow) -> (String, Vec<u16>) {
@@ -399,7 +404,7 @@ pub(crate) fn extract_row_text_and_col_map(vrow: &ViewportRow) -> (String, Vec<u
     (text, utf16_to_col)
 }
 
-fn decode_highlight_spans(
+pub(crate) fn decode_highlight_spans(
     val: &Data,
     utf16_to_col: &[u16],
     max_col: u16,
