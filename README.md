@@ -233,14 +233,47 @@ cargo test --workspace
 
 ### 跨平台发行版打包
 
-推送 `v*.*.*` 标签或手动触发 `.github/workflows/release.yml` 会自动产出 Windows、macOS、Linux 预编译包及统一校验文件 `SHA256SUMS.txt`：
+推送 `v*.*.*` 标签或手动触发 `.github/workflows/release.yml` 会自动产出 Windows、macOS、Linux 预编译包、用于薄壳 A/B 热更新的运行时增量包（`vard-<version>-<target>-runtime.zip`）、签名更新清单（`latest.json` / `latest.json.sig`）以及统一校验文件 `SHA256SUMS.txt`：
 
-- **Windows（x86_64）**：便携版 `.zip` + NSIS 安装程序 `.exe`（打包 `vard-desktop-thin.exe`、`vard_desktop.dll`、`ghostty-vt.dll`，保持 GUI 子系统无控制台黑框与 Style A 应用图标）。本地打包验证：
+- **Windows（x86_64）**：便携版 `.zip`、薄壳更新包 `vard-<version>-windows-x86_64-runtime.zip` 与 NSIS 安装程序 `.exe`（打包 `vard-desktop-thin.exe`、`vard_desktop.dll`、`ghostty-vt.dll`，保持 GUI 子系统无控制台黑框与 Style A 应用图标）。本地打包验证：
   ```powershell
   .\scripts\package-windows.ps1 -Profile release-quick
   ```
-- **macOS（arm64）**：`Vard.app`（内置 `vard.icns` 与 `Info.plist`，默认 ad-hoc 签名）打包为 `.dmg` 与 `.tar.gz`（`./scripts/package-macos.sh`）。
-- **Linux（x86_64）**：便携 `.tar.gz`、`.deb` 安装包及可选 `.AppImage`（打包 `libghostty-vt.so` 与桌面入口文件，`./scripts/package-linux.sh`）。
+- **macOS（arm64）**：`Vard.app`（内置 `vard.icns` 与 `Info.plist`，默认 ad-hoc 签名）打包为 `.dmg`、`.tar.gz` 与薄壳更新包 `vard-<version>-macos-arm64-runtime.zip`（`./scripts/package-macos.sh`）。
+- **Linux（x86_64）**：便携 `.tar.gz`、薄壳更新包 `vard-<version>-linux-x86_64-runtime.zip`、`.deb` 安装包及可选 `.AppImage`（打包 `libghostty-vt.so` 与桌面入口文件，`./scripts/package-linux.sh`）。
+
+### 更新清单生成与 Ed25519 签名验证
+
+仓库内置零第三方依赖的 Node.js 脚本 `scripts/release-manifest.mjs`（基于 `node:crypto` 原生 Ed25519），用于生成并签名 `latest.json`：
+
+1. **生成 Ed25519 签名密钥对**：
+   ```bash
+   node scripts/release-manifest.mjs keygen --out-private vard-update.key --out-public vard-update.pub --out-public-raw vard-update.pub.b64
+   ```
+   - 将私钥（`vard-update.key` 的完整 PKCS#8 PEM 内容，或单行 base64）配置到 GitHub Repository Secrets：`VARD_UPDATE_SIGNING_KEY`。
+   - 可选将原始 32 字节公钥（`vard-update.pub.b64`）配置到 Repository Variables：`VARD_UPDATE_PUBLIC_KEY`，供 CI 在签名后自动复验。
+   - 推送正式版本标签 `v*.*.*` 时，CI 强制要求 `VARD_UPDATE_SIGNING_KEY` 存在；手动触发 `workflow_dispatch` 演练时若未配置该 Secret，则优雅跳过 `latest.json.sig` 上传。
+
+2. **本地生成、签名与校验 `latest.json`**：
+   ```bash
+   node scripts/release-manifest.mjs generate \
+     --assets-dir dist \
+     --version 0.2.0 \
+     --base-url https://github.com/xiaojun48264/Vard/releases/download/v0.2.0 \
+     --out dist/latest.json
+
+   node scripts/release-manifest.mjs sign \
+     --input dist/latest.json \
+     --output dist/latest.json.sig \
+     --key-file vard-update.key
+
+   node scripts/release-manifest.mjs verify \
+     --input dist/latest.json \
+     --signature dist/latest.json.sig \
+     --public-key-file vard-update.pub \
+     --assets-dir dist
+   ```
+   `latest.json.sig` 保存对 `latest.json` 原始字节计算的标准 64 字节 Ed25519 签名（单行 Base64 编码），可直接被客户端内嵌公钥校验。
 
 ### 启动、内存与高吞吐背压基准测试
 

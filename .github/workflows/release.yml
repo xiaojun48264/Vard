@@ -104,7 +104,8 @@ jobs:
             libdbus-1-dev \
             libgtk-3-dev \
             libfontconfig1-dev \
-            mesa-vulkan-drivers
+            mesa-vulkan-drivers \
+            zip
 
       - name: Cache libghostty-vt 1.1.0 (Linux)
         if: runner.os == 'Linux'
@@ -178,20 +179,101 @@ jobs:
           if-no-files-found: error
 
   publish:
-    name: Assemble SHA256SUMS & Publish Release
+    name: Assemble Manifest, Sign & Publish Release
     needs: package
     runs-on: ubuntu-latest
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js for release manifest signing
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Resolve release version & channel
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+            TAG="${GITHUB_REF_NAME}"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            VER="${{ inputs.version }}"
+            VER="${VER#v}"
+            TAG="v${VER}"
+          else
+            VER="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' Cargo.toml)"
+            TAG="v${VER}"
+          fi
+          CHANNEL="stable"
+          PRERELEASE="false"
+          if [[ "$VER" == *-* ]]; then
+            CHANNEL="beta"
+            PRERELEASE="true"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "channel=${CHANNEL}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+
       - name: Download all platform artifacts
         uses: actions/download-artifact@v4
         with:
           path: release-assets
           merge-multiple: true
 
-      - name: Generate unified SHA256SUMS.txt
+      - name: Generate initial SHA256SUMS.txt for built assets
         run: |
           set -euo pipefail
           cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+
+      - name: Generate canonical latest.json update manifest
+        run: |
+          set -euo pipefail
+          node scripts/release-manifest.mjs generate \
+            --assets-dir release-assets \
+            --version "${{ steps.meta.outputs.version }}" \
+            --channel "${{ steps.meta.outputs.channel }}" \
+            --base-url "https://github.com/${{ github.repository }}/releases/download/${{ steps.meta.outputs.tag }}" \
+            --checksums release-assets/SHA256SUMS.txt \
+            --require-all-targets \
+            --out release-assets/latest.json
+          cat release-assets/latest.json
+
+      - name: Sign latest.json with Ed25519 key
+        env:
+          VARD_UPDATE_SIGNING_KEY: ${{ secrets.VARD_UPDATE_SIGNING_KEY }}
+          VARD_UPDATE_PUBLIC_KEY: ${{ vars.VARD_UPDATE_PUBLIC_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -n "${VARD_UPDATE_SIGNING_KEY:-}" ]]; then
+            node scripts/release-manifest.mjs sign \
+              --input release-assets/latest.json \
+              --output release-assets/latest.json.sig \
+              --key-env VARD_UPDATE_SIGNING_KEY
+            if [[ -n "${VARD_UPDATE_PUBLIC_KEY:-}" ]]; then
+              node scripts/release-manifest.mjs verify \
+                --input release-assets/latest.json \
+                --signature release-assets/latest.json.sig \
+                --public-key-env VARD_UPDATE_PUBLIC_KEY \
+                --assets-dir release-assets
+            fi
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "::error::VARD_UPDATE_SIGNING_KEY secret is required to sign latest.json for tag releases."
+            exit 1
+          else
+            echo "::warning::VARD_UPDATE_SIGNING_KEY secret is not configured; skipping latest.json.sig on workflow_dispatch dry-run."
+          fi
+
+      - name: Refresh unified SHA256SUMS.txt (including manifest & signature)
+        run: |
+          set -euo pipefail
+          cd release-assets
+          rm -f SHA256SUMS.txt
           sha256sum * > SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
           cat SHA256SUMS.txt
@@ -208,4 +290,5 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
           files: release-assets/*

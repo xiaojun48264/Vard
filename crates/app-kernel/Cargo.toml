@@ -6,8 +6,10 @@ license.workspace = true
 
 [dependencies]
 bytes.workspace = true
+semver = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+thiserror.workspace = true
 vt-core.workspace = true
 zeroize = "1"
 

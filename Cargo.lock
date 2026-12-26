@@ -101,8 +101,10 @@ name = "app-kernel"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "semver",
  "serde",
  "serde_json",
+ "thiserror",
  "vt-core",
  "zeroize",
 ]
