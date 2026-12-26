@@ -673,6 +673,20 @@ impl DesktopApp {
                     );
                 }
             }
+            ContextMenuAction::SftpOpenChmod(path) => {
+                if self.app_state.sftp.open_chmod_modal_for(&path) {
+                    tx.instant();
+                }
+            }
+            ContextMenuAction::SftpJumpToSymlinkTarget { host_id, dest_path } => {
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::SftpNavigate {
+                        host_id,
+                        path: dest_path,
+                    }),
+                    tx,
+                );
+            }
             ContextMenuAction::RequestDeleteSftp {
                 host_id,
                 path,
@@ -2025,8 +2039,26 @@ fn build_unified_right_drawer(app: &DesktopApp, tokens: &EnvironmentTokens) -> E
                     let items = match target {
                         SftpContextTarget::Entry(entry) => {
                             let is_dir = entry.kind == SftpEntryKind::Directory;
+                            let is_symlink = entry.kind == SftpEntryKind::Symlink;
                             let mut v = Vec::new();
-                            if is_dir {
+                            if is_symlink {
+                                if let Some(dest_path) =
+                                    feature_sftp_browser::SftpBrowserState::symlink_jump_destination(
+                                        &entry,
+                                    )
+                                {
+                                    v.push(ContextMenuEntry::Action {
+                                        label: "跳转到目标位置".to_owned(),
+                                        kbd: None,
+                                        danger: false,
+                                        disabled: false,
+                                        action: ContextMenuAction::SftpJumpToSymlinkTarget {
+                                            host_id,
+                                            dest_path,
+                                        },
+                                    });
+                                }
+                            } else if is_dir {
                                 v.push(ContextMenuEntry::Action {
                                     label: "进入目录".to_owned(),
                                     kbd: None,
@@ -2069,6 +2101,15 @@ fn build_unified_right_drawer(app: &DesktopApp, tokens: &EnvironmentTokens) -> E
                                         remote_path: entry.path.clone(),
                                         is_dir: false,
                                     },
+                                });
+                            }
+                            if !is_symlink {
+                                v.push(ContextMenuEntry::Action {
+                                    label: "修改权限".to_owned(),
+                                    kbd: None,
+                                    danger: false,
+                                    disabled: false,
+                                    action: ContextMenuAction::SftpOpenChmod(entry.path.clone()),
                                 });
                             }
                             v.push(ContextMenuEntry::Action {
@@ -2816,6 +2857,16 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             &mut overlays,
         );
         feature_sftp_browser::build_sftp_diff_overlay(
+            app,
+            tokens,
+            |app: &DesktopApp| &app.app_state.sftp,
+            |app: &mut DesktopApp| &mut app.app_state.sftp,
+            |app: &mut DesktopApp, cmd: AppCommand, tx: &mut Tx| {
+                app.dispatch_input(TickInput::Command(cmd), tx);
+            },
+            &mut overlays,
+        );
+        feature_sftp_browser::build_sftp_chmod_overlay(
             app,
             tokens,
             |app: &DesktopApp| &app.app_state.sftp,

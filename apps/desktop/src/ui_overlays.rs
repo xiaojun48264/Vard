@@ -417,6 +417,11 @@ pub enum ContextMenuAction {
     },
     SftpRename(String),
     SftpRenameSelected,
+    SftpOpenChmod(String),
+    SftpJumpToSymlinkTarget {
+        host_id: HostId,
+        dest_path: String,
+    },
     RequestDeleteSftp {
         host_id: HostId,
         path: String,

@@ -261,6 +261,12 @@ impl DesktopSftpRuntime {
                 is_dir,
                 recursive,
             } => self.spawn_delete(host_id, path, is_dir, recursive),
+            AppCommand::SftpChmod {
+                host_id,
+                path,
+                mode,
+                recursive,
+            } => self.spawn_chmod(host_id, path, mode, recursive),
             AppCommand::SftpUploadFiles {
                 host_id,
                 local_paths,
@@ -422,6 +428,29 @@ impl DesktopSftpRuntime {
                     client.remove_dir_recursive(&path).await.map(|_| ())
                 } else {
                     client.remove(&path, is_dir).await
+                }
+            }
+            .await;
+            emit_mutation_result(&tx, &wake, host_id, refresh_path, res).await;
+        });
+        true
+    }
+
+    fn spawn_chmod(&self, host_id: HostId, path: String, mode: u32, recursive: bool) -> bool {
+        let Some((rt, pool, cfg)) = self.host_dispatch_context(host_id) else {
+            return false;
+        };
+        let clients = Arc::clone(&self.clients);
+        let tx = self.tx_events.clone();
+        let wake = Arc::clone(&self.wake);
+        rt.spawn(async move {
+            let refresh_path = parent_remote_path(&path);
+            let res = async {
+                let client = get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await?;
+                if recursive {
+                    client.chmod_recursive(&path, mode).await.map(|_| ())
+                } else {
+                    client.chmod(&path, mode).await
                 }
             }
             .await;

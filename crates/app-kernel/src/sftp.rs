@@ -59,6 +59,8 @@ pub struct SftpEntry {
     pub size: u64,
     pub modified_epoch_secs: Option<u64>,
     pub permissions: Option<u32>,
+    pub symlink_target: Option<String>,
+    pub symlink_target_is_dir: Option<bool>,
 }
 
 impl SftpEntry {
@@ -331,6 +333,29 @@ pub fn parent_remote_path(path: &str) -> String {
         Some(0) => "/".to_owned(),
         Some(idx) => normalized[..idx].to_owned(),
         None => ".".to_owned(),
+    }
+}
+
+/// Resolves a symbolic link's target path against the parent directory of `link_path`.
+///
+/// Absolute targets (starting with `/`) are normalized directly; relative targets (including
+/// `..` segments) are resolved relative to `parent_remote_path(link_path)` and normalized.
+pub fn resolve_symlink_target_path(link_path: &str, target: &str) -> String {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        return parent_remote_path(link_path);
+    }
+    if trimmed.starts_with('/') {
+        normalize_remote_path(trimmed)
+    } else {
+        let parent = parent_remote_path(link_path);
+        if parent == "/" {
+            normalize_remote_path(&format!("/{trimmed}"))
+        } else if parent == "." {
+            normalize_remote_path(trimmed)
+        } else {
+            normalize_remote_path(&format!("{parent}/{trimmed}"))
+        }
     }
 }
 
