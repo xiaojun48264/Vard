@@ -999,12 +999,12 @@ impl DesktopHost {
 
 impl Drop for DesktopHost {
     fn drop(&mut self) {
-        self.sftp.close_all_edit_sessions_blocking();
+        self.sftp.close_all_edit_sessions_nonblocking();
         self.tunnel.stop_all_nonblocking();
         self.metrics.stop_poller();
         let panes = std::mem::take(&mut self.panes);
         for (_, pane) in panes {
-            pane.shutdown_blocking();
+            pane.shutdown_nonblocking();
         }
         drop(self.session_bridge.take());
     }

@@ -30,6 +30,7 @@ const MACOS_XCFRAMEWORK_SHA256: &str =
 fn main() {
     println!("cargo:rerun-if-env-changed=GHOSTTY_VT_LIB_DIR");
     println!("cargo:rerun-if-env-changed=GHOSTTY_VT_DIR");
+    println!("cargo:rerun-if-env-changed=GHOSTTY_VT_PREFER_SHARED");
     println!("cargo:rerun-if-env-changed=VARD_GHOSTTY_VT_CACHE_DIR");
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").expect("CARGO_CFG_TARGET_OS not set");

@@ -582,3 +582,80 @@ fn headless_secondary_window_isolates_prod_env_respects_vault_lock_and_reattache
     );
     assert_eq!(detached_rt.state.open_secondary_window_count(), 0);
 }
+
+#[test]
+fn restored_detached_window_reopens_secondary_os_window_and_cycles_focus_in_place() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let layout_path = dir.path().join("workspace-layout.json");
+
+    // Build a persisted layout containing 1 main Tab and 1 torn-off Tab with 2 split Panes.
+    let mut persisted = app_kernel::WorkspaceLayout::single_pane(TabId(1), PaneId(1), "main-dev");
+    let detached_tab = persisted.create_tab(Some("detached-ops".to_owned()));
+    let detached_pane_a = detached_tab.pane_id;
+    let detached_split = persisted
+        .split_pane(detached_pane_a, app_kernel::SplitAxis::Horizontal)
+        .expect("split detached tab");
+    let detached_pane_b = detached_split.new_pane_id;
+    let _ = persisted
+        .tear_off_tab(detached_tab.tab_id, Some([240.0, 140.0]))
+        .expect("tear off tab");
+    let bytes = persisted.to_json_bytes().expect("serialize layout");
+    std::fs::write(&layout_path, bytes).expect("write layout json");
+
+    let app = DesktopApp::new_restoring_layout(layout_path, None).with_native_multi_window(true);
+    let mut rt = Runtime::new(app, view, (1040.0, 680.0), Env::new(true, 1.0));
+    rt.on_key = Some(on_key);
+    let mut t = 0.0;
+
+    // First poll reconciles restored detached_windows -> opens 1 native secondary OS window handle
+    // and marks both detached panes visible for live rendering.
+    rt.update(|app, tx| {
+        vard_desktop::poll(app, t, tx);
+    });
+    t += 1.0 / 60.0;
+    rt.frame(t);
+
+    assert_eq!(rt.state.open_secondary_window_count(), 1);
+    assert!(
+        rt.state
+            .app_state
+            .terminal(detached_pane_a)
+            .unwrap()
+            .visible(),
+        "restored detached pane A must become visible once its secondary OS window opens"
+    );
+    assert!(
+        rt.state
+            .app_state
+            .terminal(detached_pane_b)
+            .unwrap()
+            .visible(),
+        "restored detached pane B must become visible once its secondary OS window opens"
+    );
+
+    // Focus detached pane A, then issue FocusNextPane -> must cycle to detached pane B without
+    // jumping back into the main window!
+    rt.update(|app, tx| {
+        app.app_state
+            .push_input(TickInput::Command(AppCommand::FocusPane(detached_pane_a)));
+        vard_desktop::poll(app, t, tx);
+    });
+    assert_eq!(rt.state.app_state.focused_pane_id(), Some(detached_pane_a));
+
+    rt.update(|app, tx| {
+        app.app_state
+            .push_input(TickInput::Command(AppCommand::FocusNextPane {
+                reverse: false,
+            }));
+        vard_desktop::poll(app, t, tx);
+    });
+    assert_eq!(
+        rt.state.app_state.focused_pane_id(),
+        Some(detached_pane_b),
+        "FocusNextPane inside a detached secondary window must cycle strictly within that window"
+    );
+    assert_eq!(
+        rt.state.app_state.workspace_layout.main_focused_pane_id(),
+        Some(PaneId(1))
+    );
+}

@@ -154,17 +154,19 @@ fn detached_on_close(app: &mut DesktopApp, tx: &mut Tx) {
         return;
     };
     app.secondary_windows.remove(&window_id);
-    // Reattach any remaining live Tabs back into the main workspace so closing a secondary OS
-    // window never silently drops active SSH sessions.
+    // Reattach any remaining live Tabs back into the main workspace in one tick so closing a
+    // secondary OS window never silently drops active SSH sessions or partially re-opens it.
     let remaining_tabs: Vec<TabId> = app
         .app_state
         .workspace_layout
         .detached_window(window_id)
         .map(|w| w.tabs.iter().map(|t| t.id).collect())
         .unwrap_or_default();
-    for tab_id in remaining_tabs {
-        app.dispatch_input(
-            TickInput::Command(AppCommand::ReattachTab { window_id, tab_id }),
+    if !remaining_tabs.is_empty() {
+        app.dispatch_inputs(
+            remaining_tabs
+                .into_iter()
+                .map(|tab_id| TickInput::Command(AppCommand::ReattachTab { window_id, tab_id })),
             tx,
         );
     }

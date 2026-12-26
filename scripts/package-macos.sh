@@ -47,6 +47,22 @@ mkdir -p "$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/Resources"
 
 cp "$THIN_BIN" "$APP_BUNDLE/Contents/MacOS/vard-desktop-thin"
 cp "$DESKTOP_DYLIB" "$APP_BUNDLE/Contents/MacOS/libvard_desktop.dylib"
+
+# Keep a shared libghostty-vt beside the desktop library when a toolchain produced one.
+# The current macOS build links Ghostty statically, so this loop is normally empty.
+macos_library_dirs=("$PROFILE_DIR")
+if [[ -n "${GHOSTTY_VT_LIB_DIR:-}" ]]; then
+  macos_library_dirs+=("$GHOSTTY_VT_LIB_DIR" "$GHOSTTY_VT_LIB_DIR/lib")
+fi
+for search_dir in "${macos_library_dirs[@]}"; do
+  [[ -d "$search_dir" ]] || continue
+  shopt -s nullglob
+  for ghostty_lib in "$search_dir"/libghostty-vt*.dylib; do
+    cp -a "$ghostty_lib" "$APP_BUNDLE/Contents/MacOS/"
+  done
+  shopt -u nullglob
+done
+
 chmod +x "$APP_BUNDLE/Contents/MacOS/vard-desktop-thin"
 cp "$REPO_ROOT/assets/brand/vard.icns" "$APP_BUNDLE/Contents/Resources/vard.icns"
 cp "$REPO_ROOT/LICENSE" "$APP_BUNDLE/Contents/Resources/LICENSE"

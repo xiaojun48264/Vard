@@ -313,9 +313,19 @@ impl DesktopApp {
     }
 
     fn dispatch_input(&mut self, input: TickInput, tx: &mut Tx) -> bool {
+        self.dispatch_inputs(std::iter::once(input), tx)
+    }
+
+    pub(crate) fn dispatch_inputs(
+        &mut self,
+        inputs: impl IntoIterator<Item = TickInput>,
+        tx: &mut Tx,
+    ) -> bool {
         let prev_env = self.app_state.active_tokens.environment;
         let prev_dark = self.app_state.active_tokens.dark;
-        self.app_state.push_input(input);
+        for input in inputs {
+            self.app_state.push_input(input);
+        }
         let changed = self.step_tick(self.last_now, self.last_dark);
         if self.app_state.needs_derive()
             || self.app_state.active_tokens.environment != prev_env
@@ -345,23 +355,9 @@ impl DesktopApp {
                 AppEvent::OpenExternalUrlRequested { url } => {
                     let _ = tx.open_url(&url);
                 }
-                AppEvent::TabTornOff { window_id, .. } => {
-                    if self.native_multi_window_enabled
-                        && !self.secondary_windows.contains_key(&window_id)
-                        && let Some(spec) =
-                            secondary_window::build_detached_window_spec(self, window_id)
-                    {
-                        let handle = tx.open_shared_window(spec);
-                        self.secondary_windows.insert(window_id, handle);
-                        if let Some(win) = self
-                            .app_state
-                            .workspace_layout
-                            .detached_window(window_id)
-                            .and_then(|w| w.active_tab())
-                        {
-                            panes_to_show.extend(win.pane_ids());
-                        }
-                    }
+                AppEvent::TabTornOff { .. } => {
+                    // Handled below by the unified detached-window reconciliation loop so both
+                    // interactive TearOffTab events and restored detached layouts stay in sync.
                 }
                 AppEvent::TabReattached { window_id, .. } => {
                     if self
@@ -449,6 +445,33 @@ impl DesktopApp {
                 | AppEvent::SessionRecordingFailed { .. }
                 | AppEvent::KeybindsUpdated
                 | AppEvent::KeybindValidationFailed { .. } => {}
+            }
+        }
+
+        // Reconcile any detached windows present in the layout (both live TearOffTab and
+        // persisted layouts restored on startup) with native OS secondary window handles.
+        if self.native_multi_window_enabled {
+            let missing_windows: Vec<app_kernel::DetachedWindowId> = self
+                .app_state
+                .workspace_layout
+                .detached_windows
+                .iter()
+                .map(|w| w.id)
+                .filter(|wid| !self.secondary_windows.contains_key(wid))
+                .collect();
+            for window_id in missing_windows {
+                if let Some(spec) = secondary_window::build_detached_window_spec(self, window_id) {
+                    let handle = tx.open_shared_window(spec);
+                    self.secondary_windows.insert(window_id, handle);
+                    if let Some(win) = self
+                        .app_state
+                        .workspace_layout
+                        .detached_window(window_id)
+                        .and_then(|w| w.active_tab())
+                    {
+                        panes_to_show.extend(win.pane_ids());
+                    }
+                }
             }
         }
 
@@ -984,7 +1007,7 @@ fn setup(app: &mut DesktopApp, waker: Waker) {
     app.host.set_waker(waker);
 }
 
-fn poll(app: &mut DesktopApp, now: f64, tx: &mut Tx) -> bool {
+pub fn poll(app: &mut DesktopApp, now: f64, tx: &mut Tx) -> bool {
     let prev_env = app.app_state.active_tokens.environment;
     let prev_dark = app.app_state.active_tokens.dark;
     let was_find_capturing = app

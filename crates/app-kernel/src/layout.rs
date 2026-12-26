@@ -887,8 +887,35 @@ impl WorkspaceLayout {
         Some(WorkspaceVisibilityDiff::default())
     }
 
-    /// Cycles focus across **Panes** in the active **Tab** in deterministic DFS order.
+    /// Cycles focus across **Panes** in the currently focused window's active **Tab** (including
+    /// detached secondary windows) in deterministic DFS order.
     pub fn focus_next_pane_in_active_tab(&mut self, reverse: bool) -> Option<PaneId> {
+        if let Some(focused_id) = self.focused_pane_id {
+            for win in &mut self.detached_windows {
+                if let Some(tab) = win
+                    .tabs
+                    .iter_mut()
+                    .find(|t| t.root.contains_pane(focused_id))
+                {
+                    let panes = tab.pane_ids();
+                    if panes.len() <= 1 {
+                        return None;
+                    }
+                    let current_idx = panes.iter().position(|&id| id == focused_id).unwrap_or(0);
+                    let next_idx = if reverse {
+                        (current_idx + panes.len() - 1) % panes.len()
+                    } else {
+                        (current_idx + 1) % panes.len()
+                    };
+                    let next_pane = panes[next_idx];
+                    tab.focused_pane_id = next_pane;
+                    win.active_tab_id = tab.id;
+                    self.focused_pane_id = Some(next_pane);
+                    return Some(next_pane);
+                }
+            }
+        }
+
         let tab = self.tabs.iter_mut().find(|t| t.id == self.active_tab_id)?;
         let panes = tab.pane_ids();
         if panes.len() <= 1 {

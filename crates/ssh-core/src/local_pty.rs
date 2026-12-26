@@ -138,7 +138,12 @@ impl LocalShellPty {
 impl Drop for LocalShellPty {
     fn drop(&mut self) {
         if let Some(inner) = self.inner.take() {
-            inner.shutdown();
+            // A `LocalShellPty` may be dropped while the Rune UI object graph is being torn down.
+            // Keep the platform shutdown and thread joins off that thread, matching the normal
+            // `PaneRuntime::shutdown_nonblocking` lifecycle.
+            let _ = thread::Builder::new()
+                .name("vard-local-pty-reaper".to_owned())
+                .spawn(move || inner.shutdown());
         }
     }
 }
