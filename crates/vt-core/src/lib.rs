@@ -10,6 +10,7 @@
 mod ffi;
 mod keys;
 mod mouse;
+mod search;
 mod worker;
 
 pub use ffi::{encode_paste, is_paste_safe};
@@ -171,6 +172,32 @@ impl ViewportGrid {
     }
 }
 
+/// Highlight span for a terminal search match on a visible viewport row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SearchMatchSpan {
+    /// Inclusive 0-indexed viewport column start.
+    pub start_col: u16,
+    /// Exclusive 0-indexed viewport column end (`end_col > start_col`).
+    pub end_col: u16,
+    /// Whether this span is the currently focused/active match.
+    pub is_active: bool,
+}
+
+/// Thread-safe full-scrollback terminal search state published inside `RenderSnapshot`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SearchSnapshot {
+    /// Total number of matches across the entire scrollback and active screen.
+    pub total_matches: usize,
+    /// 0-indexed active match index within `0..total_matches`, if any match exists.
+    pub active_index: Option<usize>,
+    /// Target scroll offset from bottom (`0` = live bottom) for keeping the active match visible.
+    pub target_scroll_offset: Option<usize>,
+    /// Concise Simplified Chinese error when regex compilation fails.
+    pub error: Option<String>,
+    /// Visible viewport row match spans aligned with `grid.rows`.
+    pub visible_row_matches: Vec<Vec<SearchMatchSpan>>,
+}
+
 /// Thread-safe snapshot published by a Pane's VT Worker for microsecond UI swap during `Ingest`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RenderSnapshot {
@@ -192,6 +219,8 @@ pub struct RenderSnapshot {
     /// Dirty row mask aligned with `grid.rows`.
     pub dirty_rows: Vec<bool>,
     pub grid: ViewportGrid,
+    /// Active full-scrollback search state and visible row highlight spans.
+    pub search: Option<SearchSnapshot>,
 }
 
 /// Grid coordinate in full-screen space (0-indexed row from top of scrollback) for selection copy.
@@ -224,6 +253,19 @@ pub enum VtControl {
     /// shells incur zero extra parsing or UI wake overhead; enabled only for `auto-expect`
     /// bastion interaction or explicitly bound **Hosts**).
     SetOutputLineEnabled(bool),
+    /// Searches the entire scrollback buffer and active screen on the VT Worker thread.
+    SearchScrollback {
+        query: String,
+        case_sensitive: bool,
+        regex: bool,
+    },
+    /// Cycles the active search match (`delta > 0` next, `delta < 0` previous) and scrolls the
+    /// viewport to keep the target match visible.
+    SearchStep {
+        delta: i32,
+    },
+    /// Clears the active scrollback search and removes highlight spans.
+    ClearSearch,
 }
 
 /// Protocol-agnostic outbound traffic sent from UI or VT Worker toward `ssh-core`.

@@ -6,8 +6,8 @@ use bytes::Bytes;
 use tokio::sync::mpsc;
 use vt_core::{
     CellWidth, GridPos, MouseEncodingFormat, MouseModeState, MouseTrackingMode,
-    PTY_OUTPUT_CHANNEL_CAPACITY, PtyOutbound, Rgb, VtControl, VtEffectEvent, VtWorkerConfig,
-    encode_paste, is_paste_safe, spawn_vt_worker,
+    PTY_OUTPUT_CHANNEL_CAPACITY, PtyOutbound, Rgb, SearchMatchSpan, VtControl, VtEffectEvent,
+    VtWorkerConfig, encode_paste, is_paste_safe, spawn_vt_worker,
 };
 
 fn wait_until_dirty(dirty: &AtomicBool, timeout: Duration) -> bool {
@@ -1137,6 +1137,381 @@ fn vt_worker_output_line_extractor_strips_charset_designation_without_swallowing
             "Select bastion host [1-3]:".to_owned(),
             "Banner ready".to_owned(),
         ]
+    );
+
+    drop(tx_pty_out);
+    worker.join();
+}
+
+#[test]
+fn vt_worker_scrollback_search_finds_offscreen_and_visible_matches_and_navigates() {
+    let (tx_pty_out, rx_pty_out) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+    let (tx_pty_in, _rx_pty_in) = mpsc::channel(32);
+
+    // 4-row terminal so lines 0..8 are pushed into off-screen scrollback.
+    let worker = spawn_vt_worker(
+        VtWorkerConfig {
+            cols: 40,
+            rows: 4,
+            ..VtWorkerConfig::default()
+        },
+        rx_pty_out,
+        tx_pty_in,
+        || {},
+    );
+
+    let payload = concat!(
+        "row-00 ok\r\n",
+        "row-01 ERROR first and error second\r\n",
+        "row-02 ok\r\n",
+        "row-03 ok\r\n",
+        "row-04 ok\r\n",
+        "row-05 error middle\r\n",
+        "row-06 ok\r\n",
+        "row-07 ok\r\n",
+        "row-08 ok\r\n",
+        "row-09 ok\r\n",
+        "row-10 ERROR bottom\r\n",
+        "row-11 ok"
+    );
+    tx_pty_out
+        .try_send(Bytes::from_static(payload.as_bytes()))
+        .expect("send scrollback lines");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let initial = worker.bridge.snapshot.lock().clone();
+    assert_eq!(initial.viewport_offset, 0);
+    assert!(initial.scrollback_len >= 8);
+    assert!(initial.search.is_none());
+
+    // Case-insensitive literal search finds all 4 matches across scrollback and live viewport,
+    // and auto-scrolls to bring match 0 (off-screen row-01) into view.
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::SearchScrollback {
+            query: "error".to_owned(),
+            case_sensitive: false,
+            regex: false,
+        })
+        .expect("send SearchScrollback");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+
+    let s0 = worker.bridge.snapshot.lock().clone();
+    let search0 = s0.search.as_ref().expect("search snapshot populated");
+    assert_eq!(search0.total_matches, 4);
+    assert_eq!(search0.active_index, Some(0));
+    assert_eq!(search0.error, None);
+    assert!(
+        s0.viewport_offset > 0,
+        "searching off-screen match 0 must scroll viewport into scrollback"
+    );
+    assert_eq!(search0.target_scroll_offset, Some(s0.viewport_offset));
+
+    // Row containing "row-01 ERROR first and error second" must be visible with 1 active + 1 inactive span.
+    let vrow_idx = s0
+        .grid
+        .rows
+        .iter()
+        .position(|r| r.plain_text().contains("row-01 ERROR"))
+        .expect("row-01 should be visible after auto-scroll");
+    assert_eq!(
+        search0.visible_row_matches[vrow_idx],
+        vec![
+            SearchMatchSpan {
+                start_col: 7,
+                end_col: 12,
+                is_active: true,
+            },
+            SearchMatchSpan {
+                start_col: 23,
+                end_col: 28,
+                is_active: false,
+            },
+        ]
+    );
+
+    // Step next (+1) -> match 1 (same row, second span becomes active).
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::SearchStep { delta: 1 })
+        .expect("step to match 1");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let s1 = worker.bridge.snapshot.lock().clone();
+    let search1 = s1.search.as_ref().expect("search snapshot 1");
+    assert_eq!(search1.active_index, Some(1));
+    let vrow_idx1 = s1
+        .grid
+        .rows
+        .iter()
+        .position(|r| r.plain_text().contains("row-01 ERROR"))
+        .expect("row-01 still visible");
+    assert_eq!(
+        search1.visible_row_matches[vrow_idx1],
+        vec![
+            SearchMatchSpan {
+                start_col: 7,
+                end_col: 12,
+                is_active: false,
+            },
+            SearchMatchSpan {
+                start_col: 23,
+                end_col: 28,
+                is_active: true,
+            },
+        ]
+    );
+
+    // Step next twice -> match 3 ("row-10 ERROR bottom"), viewport scrolls down to bring it in view.
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::SearchStep { delta: 1 })
+        .expect("step to match 2");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::SearchStep { delta: 1 })
+        .expect("step to match 3");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let s3 = worker.bridge.snapshot.lock().clone();
+    let search3 = s3.search.as_ref().expect("search snapshot 3");
+    assert_eq!(search3.active_index, Some(3));
+    assert!(
+        s3.grid
+            .rows
+            .iter()
+            .any(|r| r.plain_text().contains("row-10 ERROR bottom")),
+        "stepping to match 3 must bring row-10 into viewport, got:\n{}",
+        s3.grid.plain_text()
+    );
+
+    // Step next (+1) wraps from match 3 -> match 0; step prev (-1) wraps from 0 -> 3.
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::SearchStep { delta: 1 })
+        .expect("wrap forward to 0");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    assert_eq!(
+        worker
+            .bridge
+            .snapshot
+            .lock()
+            .search
+            .as_ref()
+            .and_then(|s| s.active_index),
+        Some(0)
+    );
+
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::SearchStep { delta: -1 })
+        .expect("wrap backward to 3");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    assert_eq!(
+        worker
+            .bridge
+            .snapshot
+            .lock()
+            .search
+            .as_ref()
+            .and_then(|s| s.active_index),
+        Some(3)
+    );
+
+    // ClearSearch removes search state and highlights cleanly.
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::ClearSearch)
+        .expect("clear search");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    assert!(worker.bridge.snapshot.lock().search.is_none());
+
+    drop(tx_pty_out);
+    worker.join();
+}
+
+#[test]
+fn vt_worker_scrollback_search_supports_case_sensitive_regex_cjk_columns_and_invalid_regex_error() {
+    let (tx_pty_out, rx_pty_out) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+    let (tx_pty_in, _rx_pty_in) = mpsc::channel(32);
+
+    let worker = spawn_vt_worker(
+        VtWorkerConfig {
+            cols: 40,
+            rows: 6,
+            ..VtWorkerConfig::default()
+        },
+        rx_pty_out,
+        tx_pty_in,
+        || {},
+    );
+
+    // Include leading blank rows + CJK wide chars before ASCII match to verify screen row & column alignment.
+    tx_pty_out
+        .try_send(Bytes::from_static(
+            "\r\n\r\n中文WARN提示\r\nwarn lower\r\nERR-404\r\nERR-500".as_bytes(),
+        ))
+        .expect("send mixed lines");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+
+    // 1. Case-sensitive literal match "WARN" matches only row 2 ("中文WARN提示") at cols 4..8.
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::SearchScrollback {
+            query: "WARN".to_owned(),
+            case_sensitive: true,
+            regex: false,
+        })
+        .expect("send case-sensitive search");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let snap = worker.bridge.snapshot.lock().clone();
+    let search = snap.search.as_ref().expect("case-sensitive search result");
+    assert_eq!(search.total_matches, 1);
+    assert_eq!(search.active_index, Some(0));
+    assert_eq!(search.error, None);
+    let cjk_row_idx = snap
+        .grid
+        .rows
+        .iter()
+        .position(|r| r.plain_text().contains("中文WARN提示"))
+        .expect("cjk row visible");
+    assert_eq!(
+        search.visible_row_matches[cjk_row_idx],
+        vec![SearchMatchSpan {
+            start_col: 4,
+            end_col: 8,
+            is_active: true,
+        }],
+        "CJK wide prefix must map WARN to display columns 4..8"
+    );
+
+    // 2. Regex mode matches `ERR-\d{3}` across two rows.
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::SearchScrollback {
+            query: r"ERR-\d{3}".to_owned(),
+            case_sensitive: true,
+            regex: true,
+        })
+        .expect("send regex search");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let reg_snap = worker.bridge.snapshot.lock().clone();
+    let reg_search = reg_snap.search.as_ref().expect("regex search result");
+    assert_eq!(reg_search.total_matches, 2);
+    assert_eq!(reg_search.active_index, Some(0));
+    assert_eq!(reg_search.error, None);
+
+    // 3. New PTY output while regex search is active updates match count automatically.
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\r\nERR-503"))
+        .expect("append ERR-503");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let live_snap = worker.bridge.snapshot.lock().clone();
+    assert_eq!(
+        live_snap.search.as_ref().map(|s| s.total_matches),
+        Some(3),
+        "live PTY output must refresh active search matches"
+    );
+
+    // 4. Invalid regex syntax returns a concise Chinese error without panicking or stalling.
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::SearchScrollback {
+            query: "[unclosed".to_owned(),
+            case_sensitive: false,
+            regex: true,
+        })
+        .expect("send invalid regex");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let err_snap = worker.bridge.snapshot.lock().clone();
+    let err_search = err_snap.search.as_ref().expect("error search result");
+    assert_eq!(err_search.total_matches, 0);
+    assert_eq!(err_search.active_index, None);
+    let err_msg = err_search.error.as_deref().expect("chinese regex error");
+    assert!(
+        err_msg.contains("正则"),
+        "expected concise Simplified Chinese regex error, got {err_msg:?}"
+    );
+
+    // 5. Worker remains healthy and accepts subsequent valid searches.
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::SearchScrollback {
+            query: "提示".to_owned(),
+            case_sensitive: false,
+            regex: false,
+        })
+        .expect("send CJK literal search");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let cjk_snap = worker.bridge.snapshot.lock().clone();
+    let cjk_search = cjk_snap.search.as_ref().expect("cjk search result");
+    assert_eq!(cjk_search.total_matches, 1);
+    assert_eq!(cjk_search.error, None);
+    let cjk_row_idx2 = cjk_snap
+        .grid
+        .rows
+        .iter()
+        .position(|r| r.plain_text().contains("中文WARN提示"))
+        .expect("cjk row visible after recovery");
+    assert_eq!(
+        cjk_search.visible_row_matches[cjk_row_idx2],
+        vec![SearchMatchSpan {
+            start_col: 8,
+            end_col: 12,
+            is_active: true,
+        }],
+        "CJK target 提示 must map to display columns 8..12"
     );
 
     drop(tx_pty_out);

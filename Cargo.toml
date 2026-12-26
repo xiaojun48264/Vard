@@ -45,6 +45,7 @@ rune-psychoscript = { git = "https://github.com/anomalyco/rune", rev = "3ed4d2b4
 bytes = "1"
 crossbeam-channel = "0.5"
 parking_lot = "0.12"
+regex = "1"
 russh = { version = "0.66.2", default-features = false, features = ["ring", "flate2", "cipher-aes-cbc", "cipher-aes-ctr", "cipher-aes-gcm", "kex-dh", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
 russh-sftp = "4.0.0"
 thiserror = "2"

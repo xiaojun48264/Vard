@@ -50,9 +50,26 @@ pub struct FrameCtx {
     pub dark: bool,
 }
 
+/// Interactive actions targeting a **Pane**'s in-terminal find bar.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TerminalFindAction {
+    Open,
+    Toggle,
+    Close,
+    SyncFromEdit,
+    SetQuery(String),
+    ToggleCaseSensitive,
+    ToggleRegex,
+    Step(i32),
+}
+
 /// UI inputs buffered before `phase_react` runs.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TickInput {
+    PaneFind {
+        pane_id: PaneId,
+        action: TerminalFindAction,
+    },
     Key {
         key: TerminalKey,
         mods: TerminalModifiers,
@@ -868,6 +885,34 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
     while let Some(input) = state.pending_inputs.pop_front() {
         let vault_unlocked = state.vault_status.lock_state.is_unlocked();
         match input {
+            TickInput::PaneFind { pane_id, action } => {
+                if vault_unlocked
+                    && !state.has_blocking_modal()
+                    && let Some(surface) = state.terminal_mut(pane_id)
+                {
+                    host.record_vault_activity(frame.now_secs);
+                    changed |= match action {
+                        TerminalFindAction::Open => surface.react_open_find(host),
+                        TerminalFindAction::Toggle => {
+                            if surface.find_open() {
+                                surface.react_close_find(host)
+                            } else {
+                                surface.react_open_find(host)
+                            }
+                        }
+                        TerminalFindAction::Close => surface.react_close_find(host),
+                        TerminalFindAction::SyncFromEdit => surface.react_sync_find_from_edit(host),
+                        TerminalFindAction::SetQuery(query) => {
+                            surface.react_set_find_query(query, host)
+                        }
+                        TerminalFindAction::ToggleCaseSensitive => {
+                            surface.react_toggle_find_case_sensitive(host)
+                        }
+                        TerminalFindAction::ToggleRegex => surface.react_toggle_find_regex(host),
+                        TerminalFindAction::Step(delta) => surface.react_find_step(delta, host),
+                    };
+                }
+            }
             TickInput::Key { key, mods } => {
                 let handled = if !vault_unlocked {
                     react_vault_lock_key(state, host, &key, mods)
@@ -918,35 +963,35 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     state.snippets.react_key(&key, mods, host)
                 } else if key == TerminalKey::Escape && state.shell_ui.close_topmost_overlay() {
                     true
-                } else if state
-                    .focused_terminal()
-                    .is_some_and(TerminalSurfaceState::find_open)
-                {
-                    host.record_vault_activity(frame.now_secs);
-                    if let Some(surface) = state.focused_terminal_mut() {
-                        match &key {
-                            TerminalKey::Escape => {
-                                surface.set_find_open(false);
-                                true
-                            }
-                            TerminalKey::Backspace => surface.pop_find_char(),
-                            TerminalKey::Text(s) if !mods.ctrl && !mods.alt && !mods.super_key => {
-                                surface.push_find_char(s);
-                                true
-                            }
-                            _ => true,
-                        }
-                    } else {
-                        false
-                    }
                 } else if (mods.ctrl && mods.shift || mods.super_key)
                     && matches!(&key, TerminalKey::Text(s) if s.eq_ignore_ascii_case("f"))
                 {
                     host.record_vault_activity(frame.now_secs);
                     if let Some(surface) = state.focused_terminal_mut() {
-                        let next = !surface.find_open();
-                        surface.set_find_open(next);
+                        surface.react_open_find(host);
                         true
+                    } else {
+                        false
+                    }
+                } else if state
+                    .focused_terminal()
+                    .is_some_and(TerminalSurfaceState::is_find_capturing)
+                {
+                    host.record_vault_activity(frame.now_secs);
+                    if let Some(surface) = state.focused_terminal_mut() {
+                        match &key {
+                            TerminalKey::Escape => surface.react_close_find(host),
+                            TerminalKey::Enter => {
+                                surface.react_find_step(if mods.shift { -1 } else { 1 }, host);
+                                true
+                            }
+                            TerminalKey::Backspace => surface.react_pop_find_char(host),
+                            TerminalKey::Text(s) if !mods.ctrl && !mods.alt && !mods.super_key => {
+                                surface.react_push_find_char(s, host);
+                                true
+                            }
+                            _ => true,
+                        }
                     } else {
                         false
                     }
@@ -1764,8 +1809,8 @@ fn react_vault_lock_key(
             popped
         }
         TerminalKey::Escape => {
-            let had_input =
-                !state.vault_password_input.is_empty() || !state.vault_password_edit.text.is_empty();
+            let had_input = !state.vault_password_input.is_empty()
+                || !state.vault_password_edit.text.is_empty();
             state.vault_password_input.clear();
             state.vault_password_edit.replace_text("");
             had_input
@@ -2114,6 +2159,30 @@ fn route_command(
             offset_from_bottom,
         } => {
             let _ = host.send_vt_control(pane_id, VtControl::SetScrollOffset(offset_from_bottom));
+            true
+        }
+        AppCommand::SearchPaneScrollback {
+            pane_id,
+            query,
+            case_sensitive,
+            regex,
+        } => {
+            let _ = host.send_vt_control(
+                pane_id,
+                VtControl::SearchScrollback {
+                    query,
+                    case_sensitive,
+                    regex,
+                },
+            );
+            true
+        }
+        AppCommand::NavigatePaneSearch { pane_id, delta } => {
+            let _ = host.send_vt_control(pane_id, VtControl::SearchStep { delta });
+            true
+        }
+        AppCommand::ClearPaneSearch { pane_id } => {
+            let _ = host.send_vt_control(pane_id, VtControl::ClearSearch);
             true
         }
         AppCommand::SetPaneVisibility { pane_id, visible } => {

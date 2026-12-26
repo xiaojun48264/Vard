@@ -9,6 +9,7 @@ build = "build.rs"
 bytes.workspace = true
 crossbeam-channel.workspace = true
 parking_lot.workspace = true
+regex.workspace = true
 tokio.workspace = true
 
 [build-dependencies]

@@ -13,6 +13,7 @@ use parking_lot::FairMutex;
 use tokio::sync::mpsc;
 
 use crate::ffi::{GhosttyTerminal, GhosttyTerminalRaw, TerminalCallbacks};
+use crate::search::ScrollbackSearchState;
 use crate::{
     PtyOutbound, RenderSnapshot, TerminalBridge, VtControl, VtEffectEvent, VtWorkerConfig,
     VtWorkerHandle,
@@ -355,12 +356,14 @@ where
     let mut ctrl_closed = false;
     let mut output_extractor = OutputLineExtractor::default();
     let mut extracted_lines = Vec::new();
+    let mut search_state = ScrollbackSearchState::default();
 
     loop {
         let mut did_work = false;
         let mut visual_change = false;
+        let mut content_changed = false;
 
-        // 1. Drain pending control commands (Resize, Scroll, CopySelection, Visibility).
+        // 1. Drain pending control commands (Resize, Scroll, CopySelection, Visibility, Search).
         loop {
             match endpoints.rx_vt_ctrl.try_recv() {
                 Ok(ctrl) => {
@@ -385,6 +388,7 @@ where
                             terminal.resize(cols, rows, cell_w, cell_h);
                             force_full_snapshot = true;
                             visual_change = true;
+                            content_changed = true;
                         }
                         VtControl::SetScrollOffset(offset) => {
                             terminal.set_scroll_offset_from_bottom(offset);
@@ -409,6 +413,38 @@ where
                         VtControl::SetOutputLineEnabled(enabled) => {
                             output_extractor.set_enabled(enabled);
                         }
+                        VtControl::SearchScrollback {
+                            query,
+                            case_sensitive,
+                            regex,
+                        } => {
+                            let lines = if query.is_empty() {
+                                Vec::new()
+                            } else {
+                                terminal.extract_full_scrollback_lines()
+                            };
+                            if let Some(target_row) =
+                                search_state.set_query(query, case_sensitive, regex, &lines)
+                            {
+                                scroll_terminal_to_search_row(&mut terminal, target_row);
+                            }
+                            force_full_snapshot = true;
+                            visual_change = true;
+                            content_changed = false;
+                        }
+                        VtControl::SearchStep { delta } => {
+                            if let Some(target_row) = search_state.step(delta) {
+                                scroll_terminal_to_search_row(&mut terminal, target_row);
+                            }
+                            force_full_snapshot = true;
+                            visual_change = true;
+                        }
+                        VtControl::ClearSearch => {
+                            if search_state.clear() {
+                                force_full_snapshot = true;
+                                visual_change = true;
+                            }
+                        }
                     }
                 }
                 Err(TryRecvError::Empty) => break,
@@ -429,6 +465,7 @@ where
                     Poll::Ready(Some(chunk)) => {
                         did_work = true;
                         visual_change = true;
+                        content_changed = true;
                         drained_chunks += 1;
                         output_extractor.feed(&chunk, &mut extracted_lines);
                         terminal.vt_write(&chunk);
@@ -443,6 +480,12 @@ where
             if drained_chunks > 0 {
                 output_extractor.flush_trailing_prompt(&mut extracted_lines);
             }
+        }
+
+        if content_changed && search_state.is_active() {
+            let lines = terminal.extract_full_scrollback_lines();
+            search_state.rescan(&lines);
+            force_full_snapshot = true;
         }
 
         let mut emitted_output_line = false;
@@ -462,6 +505,12 @@ where
         if visible && (visual_change || force_full_snapshot) {
             if let Some(mut snap) = terminal.extract_snapshot(force_full_snapshot) {
                 force_full_snapshot = false;
+                snap.search = search_state.build_snapshot(
+                    &snap.grid.rows,
+                    snap.scrollback_len,
+                    snap.viewport_offset,
+                    usize::from(snap.rows),
+                );
                 let prev_snapshot = {
                     let mut guard = endpoints.snapshot_slot.lock();
                     // Preserve unconsumed dirty_rows when coalescing multiple worker snapshots
@@ -497,6 +546,23 @@ where
     terminal.clear_callbacks();
     drop(terminal);
     drop(cb_state);
+}
+
+fn scroll_terminal_to_search_row(terminal: &mut GhosttyTerminal, screen_row: usize) {
+    let sb = terminal.scrollbar();
+    let scrollback_len = terminal.scrollback_rows();
+    let viewport_rows = (sb.len as usize).max(1);
+    let max_top = sb.total.saturating_sub(sb.len);
+    let current_offset = max_top.saturating_sub(sb.offset) as usize;
+    let target_offset = ScrollbackSearchState::target_scroll_offset_for_row(
+        screen_row,
+        scrollback_len,
+        viewport_rows,
+        current_offset,
+    );
+    if target_offset != current_offset {
+        terminal.set_scroll_offset_from_bottom(target_offset);
+    }
 }
 
 fn merge_unconsumed_dirty_rows(next: &mut RenderSnapshot, prev: &RenderSnapshot) {

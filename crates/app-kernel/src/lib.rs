@@ -154,6 +154,19 @@ pub enum AppCommand {
         pane_id: PaneId,
         offset_from_bottom: usize,
     },
+    SearchPaneScrollback {
+        pane_id: PaneId,
+        query: String,
+        case_sensitive: bool,
+        regex: bool,
+    },
+    NavigatePaneSearch {
+        pane_id: PaneId,
+        delta: i32,
+    },
+    ClearPaneSearch {
+        pane_id: PaneId,
+    },
     SetPaneVisibility {
         pane_id: PaneId,
         visible: bool,
