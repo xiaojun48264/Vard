@@ -95,7 +95,7 @@ impl SftpTransferStatus {
     }
 }
 
-/// Observable state projection of a single SFTP upload or download transfer.
+/// Observable state projection of a single file or recursive directory SFTP transfer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SftpTransferItem {
     pub id: SftpTransferId,
@@ -107,6 +107,10 @@ pub struct SftpTransferItem {
     pub total_bytes: Option<u64>,
     pub resumed_from_offset: u64,
     pub status: SftpTransferStatus,
+    pub is_recursive: bool,
+    pub files_completed: u64,
+    pub total_files: Option<u64>,
+    pub current_file: Option<String>,
 }
 
 impl SftpTransferItem {
@@ -116,9 +120,27 @@ impl SftpTransferItem {
             return 1.0;
         }
         match self.total_bytes {
-            Some(0) => 1.0,
+            Some(0) => {
+                if self.is_recursive
+                    && let Some(total_files) = self.total_files
+                    && total_files > 0
+                {
+                    return (self.files_completed as f64 / total_files as f64).clamp(0.0, 1.0)
+                        as f32;
+                }
+                1.0
+            }
             Some(total) => (self.bytes_transferred as f64 / total as f64).clamp(0.0, 1.0) as f32,
-            None => 0.0,
+            None => {
+                if self.is_recursive
+                    && let Some(total_files) = self.total_files
+                    && total_files > 0
+                {
+                    return (self.files_completed as f64 / total_files as f64).clamp(0.0, 1.0)
+                        as f32;
+                }
+                0.0
+            }
         }
     }
 }

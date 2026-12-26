@@ -125,7 +125,6 @@ pub fn build_sftp_panel_with_context<S: 'static>(
     let host_id = sftp.active_host_id();
     let current_path = sftp.current_path().to_owned();
     let follow_cwd = sftp.follow_cwd();
-    let selected = sftp.selected_entry().cloned();
 
     let status_dot_color = match sftp.status() {
         SftpConnectionStatus::Ready => tokens.ok_fg,
@@ -347,61 +346,67 @@ pub fn build_sftp_panel_with_context<S: 'static>(
             }
         });
 
-    let selected_for_edit = selected.clone();
-    let active_pane_id = sftp.active_pane_id();
+    let get_edit = Rc::clone(&get);
     let on_cmd_edit = Rc::clone(&on_command);
     let edit_btn = toolbar_text_btn(SFTP_EDIT_BTN_KEY, "安全编辑所选文件", "编辑", tokens)
         .on_press(move |s: &mut S, tx: &mut Tx| {
-            if let (Some(hid), Some(entry)) = (host_id, selected_for_edit.as_ref())
+            let st = get_edit(s);
+            if let (Some(hid), Some(entry)) = (st.active_host_id(), st.selected_entry())
                 && !entry.is_dir()
             {
+                let remote_path = entry.path.clone();
+                let pane_id = st.active_pane_id();
                 on_cmd_edit(
                     s,
                     AppCommand::SftpOpenRemoteEdit {
                         host_id: hid,
-                        remote_path: entry.path.clone(),
+                        remote_path,
                         tab_id: None,
-                        pane_id: active_pane_id,
+                        pane_id,
                     },
                     tx,
                 );
             }
         });
 
-    let selected_for_dl = selected.clone();
-    let dl_local_path = selected_for_dl
-        .as_ref()
-        .map(|entry| sftp.download_path_for_entry(entry));
+    let get_dl = Rc::clone(&get);
     let on_cmd_dl = Rc::clone(&on_command);
-    let download_btn = toolbar_text_btn(SFTP_DOWNLOAD_BTN_KEY, "下载所选文件", "↓", tokens)
+    let download_btn = toolbar_text_btn(SFTP_DOWNLOAD_BTN_KEY, "下载所选文件或目录", "↓", tokens)
         .on_press(move |s: &mut S, tx: &mut Tx| {
-            if let (Some(hid), Some(entry), Some(local_path)) =
-                (host_id, selected_for_dl.as_ref(), dl_local_path.as_ref())
-                && !entry.is_dir()
-            {
-                on_cmd_dl(
-                    s,
+            let st = get_dl(s);
+            if let (Some(hid), Some(entry)) = (st.active_host_id(), st.selected_entry()) {
+                let local_path = st.download_path_for_entry(entry);
+                let cmd = if entry.is_dir() {
+                    AppCommand::SftpDownloadDir {
+                        host_id: hid,
+                        remote_path: entry.path.clone(),
+                        local_dir: local_path,
+                    }
+                } else {
                     AppCommand::SftpDownloadFile {
                         host_id: hid,
                         remote_path: entry.path.clone(),
-                        local_path: local_path.clone(),
-                    },
-                    tx,
-                );
+                        local_path,
+                    }
+                };
+                on_cmd_dl(s, cmd, tx);
             }
         });
 
-    let selected_for_del = selected;
+    let get_del = Rc::clone(&get);
     let on_cmd_del = Rc::clone(&on_command);
     let delete_btn = toolbar_text_btn(SFTP_DELETE_BTN_KEY, "删除所选项", "删除", tokens).on_press(
         move |s: &mut S, tx: &mut Tx| {
-            if let (Some(hid), Some(entry)) = (host_id, selected_for_del.as_ref()) {
+            let st = get_del(s);
+            if let (Some(hid), Some(entry)) = (st.active_host_id(), st.selected_entry()) {
+                let path = entry.path.clone();
+                let is_dir = entry.is_dir();
                 on_cmd_del(
                     s,
-                    AppCommand::SftpDelete {
+                    AppCommand::SftpRequestDelete {
                         host_id: hid,
-                        path: entry.path.clone(),
-                        is_dir: entry.is_dir(),
+                        path,
+                        is_dir,
                     },
                     tx,
                 );
@@ -1253,7 +1258,7 @@ fn build_transfer_queue<S: 'static>(
 
     if transfers.is_empty() {
         return box_col.child(
-            text("传输队列空闲 · 支持拖拽文件上传与断点续传")
+            text("传输队列空闲 · 支持拖拽文件或文件夹上传与断点续传")
                 .font(TextStyle::new(10.5, 400.0))
                 .color(tokens.fg_muted)
                 .truncate(),
@@ -1274,25 +1279,37 @@ fn build_transfer_queue<S: 'static>(
             .unwrap_or(&item.remote_path);
         let (status_label, status_color) = match &item.status {
             SftpTransferStatus::Queued => ("排队中".to_owned(), tokens.fg_muted),
-            SftpTransferStatus::Running => (format!("{pct}%"), tokens.ok_fg),
+            SftpTransferStatus::Running => {
+                if item.is_recursive && item.total_files.is_none() {
+                    ("扫描目录...".to_owned(), tokens.ok_fg)
+                } else {
+                    (format!("{pct}%"), tokens.ok_fg)
+                }
+            }
             SftpTransferStatus::Paused => (format!("已暂停 {pct}%"), tokens.warn_fg),
             SftpTransferStatus::Completed => ("已完成".to_owned(), tokens.ok_fg),
             SftpTransferStatus::Failed(_) => ("失败".to_owned(), tokens.err_fg),
             SftpTransferStatus::Cancelled => ("已取消".to_owned(), tokens.fg_muted),
         };
 
+        let mut name_row = row().w(0.0).grow(1.0).min_w(0.0).items_center().gap(4.0);
+        if item.is_recursive {
+            let dev = EnvironmentTokens::badge_for(Environment::Dev, tokens.dark);
+            name_row = name_row.child(icon(&icons::FOLDER, 11.0).color(dev.dot));
+        }
+        name_row = name_row.child(
+            text(format!("{dir_glyph} {name}"))
+                .font(TextStyle::new(10.5, 400.0).mono())
+                .color(tokens.fg_secondary)
+                .truncate()
+                .shrink(),
+        );
+
         let mut top_row = row()
             .w_full()
             .items_center()
             .gap(6.0)
-            .child(
-                text(format!("{dir_glyph} {name}"))
-                    .font(TextStyle::new(10.5, 400.0).mono())
-                    .color(tokens.fg_secondary)
-                    .truncate()
-                    .grow(1.0)
-                    .shrink(),
-            )
+            .child(name_row)
             .child(
                 text(status_label)
                     .font(TextStyle::new(10.5, 500.0).mono())
@@ -1305,7 +1322,7 @@ fn build_transfer_queue<S: 'static>(
             top_row = top_row.child(
                 toolbar_text_btn(
                     &format!("vard-sftp-resume-{}", tid.0),
-                    "Resume Transfer",
+                    "继续传输",
                     "▶",
                     tokens,
                 )
@@ -1318,7 +1335,7 @@ fn build_transfer_queue<S: 'static>(
             top_row = top_row.child(
                 el().key(format!("vard-sftp-cancel-{}", tid.0))
                     .role("button")
-                    .label("Cancel Transfer")
+                    .label("取消传输")
                     .size(18.0, 18.0)
                     .radius(4.0)
                     .items_center()
@@ -1341,10 +1358,51 @@ fn build_transfer_queue<S: 'static>(
             .child(el().w(0.0).grow(frac.max(0.02)).h_full().fill(status_color))
             .child(el().w(0.0).grow((1.0 - frac).max(0.0)).h_full());
 
-        box_col = box_col.child(col().w_full().gap(4.0).child(top_row).child(bar_track));
+        let mut item_col = col()
+            .key(format!("vard-sftp-transfer-item-{}", tid.0))
+            .w_full()
+            .gap(3.0)
+            .child(top_row);
+
+        if item.is_recursive {
+            let detail = format_recursive_transfer_detail(item);
+            if !detail.is_empty() {
+                item_col = item_col.child(
+                    text(detail)
+                        .font(TextStyle::new(9.5, 400.0).mono())
+                        .color(tokens.fg_muted)
+                        .truncate(),
+                );
+            }
+        }
+
+        box_col = box_col.child(item_col.child(bar_track));
     }
 
     box_col
+}
+
+fn format_recursive_transfer_detail(item: &SftpTransferItem) -> String {
+    let mut parts = Vec::new();
+    if let Some(total_files) = item.total_files {
+        parts.push(format!("{}/{total_files} 文件", item.files_completed));
+    }
+    match item.total_bytes {
+        Some(total_bytes) => parts.push(format!(
+            "{} / {}",
+            format_bytes(item.bytes_transferred),
+            format_bytes(total_bytes)
+        )),
+        None if item.bytes_transferred > 0 => parts.push(format_bytes(item.bytes_transferred)),
+        None => {}
+    }
+    if item.status == SftpTransferStatus::Running
+        && let Some(cur) = item.current_file.as_deref()
+        && !cur.is_empty()
+    {
+        parts.push(cur.to_owned());
+    }
+    parts.join(" · ")
 }
 
 fn format_bytes(bytes: u64) -> String {

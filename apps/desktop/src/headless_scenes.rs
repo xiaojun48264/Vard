@@ -1077,6 +1077,10 @@ pub fn scene_design_drawer_sftp(app: &mut DesktopApp) {
             total_bytes: Some(2_840),
             resumed_from_offset: 0,
             status: SftpTransferStatus::Running,
+            is_recursive: false,
+            files_completed: 0,
+            total_files: None,
+            current_file: None,
         });
     app.step_tick_for_test(3.0 / 60.0);
 }

@@ -259,7 +259,8 @@ impl DesktopSftpRuntime {
                 host_id,
                 path,
                 is_dir,
-            } => self.spawn_delete(host_id, path, is_dir),
+                recursive,
+            } => self.spawn_delete(host_id, path, is_dir, recursive),
             AppCommand::SftpUploadFiles {
                 host_id,
                 local_paths,
@@ -270,6 +271,11 @@ impl DesktopSftpRuntime {
                 remote_path,
                 local_path,
             } => self.spawn_download(host_id, remote_path, local_path),
+            AppCommand::SftpDownloadDir {
+                host_id,
+                remote_path,
+                local_dir,
+            } => self.spawn_download_dir(host_id, remote_path, local_dir),
             AppCommand::SftpResumeTransfer { transfer_id } => {
                 let Some(item) = self
                     .transfer_manager
@@ -401,7 +407,7 @@ impl DesktopSftpRuntime {
         true
     }
 
-    fn spawn_delete(&self, host_id: HostId, path: String, is_dir: bool) -> bool {
+    fn spawn_delete(&self, host_id: HostId, path: String, is_dir: bool, recursive: bool) -> bool {
         let Some((rt, pool, cfg)) = self.host_dispatch_context(host_id) else {
             return false;
         };
@@ -412,7 +418,11 @@ impl DesktopSftpRuntime {
             let refresh_path = parent_remote_path(&path);
             let res = async {
                 let client = get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await?;
-                client.remove(&path, is_dir).await
+                if is_dir && recursive {
+                    client.remove_dir_recursive(&path).await.map(|_| ())
+                } else {
+                    client.remove(&path, is_dir).await
+                }
             }
             .await;
             emit_mutation_result(&tx, &wake, host_id, refresh_path, res).await;
@@ -438,18 +448,70 @@ impl DesktopSftpRuntime {
             match get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await {
                 Ok(client) => {
                     for local_path in local_paths {
-                        let Some(file_name) = local_path.file_name().map(|n| n.to_string_lossy())
+                        let Some(file_name) = local_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
                         else {
                             continue;
                         };
                         let remote_path = join_remote_path(&remote_dir, &file_name);
-                        manager.enqueue_upload(
-                            &rt_inner,
-                            client.clone(),
-                            local_path,
-                            remote_path,
-                            TransferOptions::fresh(),
-                        );
+                        // Detect local files vs directories asynchronously on Tokio (Red Line #4)
+                        // using `symlink_metadata` so symlinks are never followed into subtrees.
+                        match tokio::fs::symlink_metadata(&local_path).await {
+                            Ok(meta) if meta.file_type().is_symlink() => {
+                                emit_async(
+                                    &tx,
+                                    &wake,
+                                    SftpEvent::Error {
+                                        host_id,
+                                        message: format!(
+                                            "已跳过符号链接，不支持上传符号链接：{file_name}"
+                                        ),
+                                    },
+                                )
+                                .await;
+                            }
+                            Ok(meta) if meta.is_dir() => {
+                                manager.enqueue_upload_dir(
+                                    &rt_inner,
+                                    client.clone(),
+                                    local_path,
+                                    remote_path,
+                                    TransferOptions::fresh(),
+                                );
+                            }
+                            Ok(meta) if meta.is_file() => {
+                                manager.enqueue_upload(
+                                    &rt_inner,
+                                    client.clone(),
+                                    local_path,
+                                    remote_path,
+                                    TransferOptions::fresh(),
+                                );
+                            }
+                            Ok(_) => {
+                                emit_async(
+                                    &tx,
+                                    &wake,
+                                    SftpEvent::Error {
+                                        host_id,
+                                        message: format!("不支持上传该本地条目类型：{file_name}"),
+                                    },
+                                )
+                                .await;
+                            }
+                            Err(err) => {
+                                emit_async(
+                                    &tx,
+                                    &wake,
+                                    SftpEvent::Error {
+                                        host_id,
+                                        message: format!("无法读取本地路径 {file_name}：{err}"),
+                                    },
+                                )
+                                .await;
+                            }
+                        }
                     }
                 }
                 Err(err) => {
@@ -485,6 +547,42 @@ impl DesktopSftpRuntime {
                         client,
                         remote_path,
                         local_path,
+                        TransferOptions::fresh(),
+                    );
+                }
+                Err(err) => {
+                    emit_async(
+                        &tx,
+                        &wake,
+                        SftpEvent::Error {
+                            host_id,
+                            message: err.to_string(),
+                        },
+                    )
+                    .await;
+                }
+            }
+        });
+        true
+    }
+
+    fn spawn_download_dir(&self, host_id: HostId, remote_path: String, local_dir: PathBuf) -> bool {
+        let Some((rt, pool, cfg)) = self.host_dispatch_context(host_id) else {
+            return false;
+        };
+        let clients = Arc::clone(&self.clients);
+        let tx = self.tx_events.clone();
+        let wake = Arc::clone(&self.wake);
+        let manager = self.transfer_manager.clone();
+        let rt_inner = rt.clone();
+        rt.spawn(async move {
+            match get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await {
+                Ok(client) => {
+                    manager.enqueue_download_dir(
+                        &rt_inner,
+                        client,
+                        remote_path,
+                        local_dir,
                         TransferOptions::fresh(),
                     );
                 }

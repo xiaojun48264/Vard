@@ -422,6 +422,10 @@ fn switching_focused_pane_updates_sftp_host_and_cwd_and_ingest_streams_transfer_
             total_bytes: Some(2048),
             resumed_from_offset: 512,
             status: SftpTransferStatus::Running,
+            is_recursive: false,
+            files_completed: 0,
+            total_files: None,
+            current_file: None,
         }));
     host.events.clear();
 
@@ -603,6 +607,91 @@ fn sftp_inline_name_prompt_traps_keys_paste_and_ime_without_leaking_to_terminal(
             host_id: HostId(101),
             parent_path: "/home/dev".to_owned(),
             name: "logs-2026-prod".to_owned(),
+        }]
+    );
+}
+
+#[test]
+fn sftp_request_delete_directory_opens_recursive_confirm_modal_blocks_enter_and_routes_download_dir()
+ {
+    let mut host = MultiPaneSftpFakeHost::two_pane_split();
+    let mut state = AppState::from_layout(&host.layout);
+    let frame = FrameCtx {
+        now_secs: 0.0,
+        dark: true,
+    };
+
+    run_tick(&mut state, &mut host, &frame);
+    host.handled_sftp_commands.clear();
+    host.pty_outbound.clear();
+
+    // 1. SftpRequestDelete on a directory opens delete_confirm with recursive warning copy and
+    // does NOT execute SftpDelete until explicitly confirmed.
+    state.push_input(TickInput::Command(AppCommand::SftpRequestDelete {
+        host_id: HostId(101),
+        path: "/home/dev/releases".to_owned(),
+        is_dir: true,
+    }));
+    run_tick(&mut state, &mut host, &frame);
+
+    assert!(
+        host.handled_sftp_commands.is_empty(),
+        "SftpRequestDelete must NEVER execute deletion without explicit confirmation"
+    );
+    let confirm = state
+        .shell_ui
+        .delete_confirm
+        .as_ref()
+        .expect("secondary delete confirmation modal must open");
+    assert!(
+        confirm.title.contains("递归删除"),
+        "directory delete title must state recursive deletion: {}",
+        confirm.title
+    );
+    assert!(
+        confirm.desc.contains("所有子目录和文件"),
+        "directory delete description must state nested deletion: {}",
+        confirm.desc
+    );
+    assert_eq!(confirm.target_text, "/home/dev/releases");
+    assert!(state.has_blocking_modal());
+
+    // 2. Pressing Enter MUST NOT confirm or close the delete confirmation modal!
+    let no_mods = TerminalModifiers::default();
+    state.push_input(TickInput::Key {
+        key: TerminalKey::Enter,
+        mods: no_mods,
+    });
+    run_tick(&mut state, &mut host, &frame);
+    assert!(
+        state.shell_ui.delete_confirm.is_some(),
+        "Enter must NEVER confirm or dismiss recursive directory delete modal"
+    );
+    assert!(host.handled_sftp_commands.is_empty());
+    assert!(host.pty_outbound.is_empty());
+
+    // 3. Pressing Escape cancels safely.
+    state.push_input(TickInput::Key {
+        key: TerminalKey::Escape,
+        mods: no_mods,
+    });
+    run_tick(&mut state, &mut host, &frame);
+    assert!(state.shell_ui.delete_confirm.is_none());
+    assert!(host.handled_sftp_commands.is_empty());
+
+    // 4. SftpDownloadDir routes cleanly through tick to SftpHost.
+    state.push_input(TickInput::Command(AppCommand::SftpDownloadDir {
+        host_id: HostId(101),
+        remote_path: "/home/dev/releases".to_owned(),
+        local_dir: PathBuf::from("/local/downloads/releases"),
+    }));
+    run_tick(&mut state, &mut host, &frame);
+    assert_eq!(
+        host.handled_sftp_commands,
+        vec![AppCommand::SftpDownloadDir {
+            host_id: HostId(101),
+            remote_path: "/home/dev/releases".to_owned(),
+            local_dir: PathBuf::from("/local/downloads/releases"),
         }]
     );
 }

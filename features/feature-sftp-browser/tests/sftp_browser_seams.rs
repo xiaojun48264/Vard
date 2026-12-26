@@ -193,6 +193,10 @@ fn ingest_updates_directory_entries_and_transfer_progress_non_blockingly() {
             total_bytes: Some(131_072),
             resumed_from_offset: 32_768,
             status: SftpTransferStatus::Running,
+            is_recursive: false,
+            files_completed: 0,
+            total_files: None,
+            current_file: None,
         }));
 
     assert!(state.ingest(&mut host));
@@ -493,4 +497,92 @@ fn inline_name_prompt_supports_create_dir_and_rename_with_keyboard_and_paste_cap
     assert!(state.react_key(&TerminalKey::Escape, no_mods, &mut host));
     assert!(!state.is_name_prompt_open());
     assert!(host.commands.is_empty());
+}
+
+#[test]
+fn selected_directory_download_and_delete_emit_recursive_download_and_confirmation_request() {
+    let mut state = SftpBrowserState::new();
+    let dl_dir = PathBuf::from("/local/downloads");
+    state.set_default_download_dir(dl_dir.clone());
+    let mut host = FakeSftpHost::default();
+    let ctx = target_ctx(1, 92, "prod", Some("/srv/app"));
+    state.derive_focused_pane(Some(&ctx), &mut host);
+    host.commands.clear();
+
+    state.set_entries_for_test(vec![
+        SftpEntry {
+            name: "releases".to_owned(),
+            path: "/srv/app/releases".to_owned(),
+            kind: SftpEntryKind::Directory,
+            size: 4096,
+            modified_epoch_secs: None,
+            permissions: Some(0o755),
+        },
+        SftpEntry {
+            name: "config.toml".to_owned(),
+            path: "/srv/app/config.toml".to_owned(),
+            kind: SftpEntryKind::File,
+            size: 256,
+            modified_epoch_secs: None,
+            permissions: Some(0o644),
+        },
+    ]);
+
+    // 1. Selecting a directory and downloading emits SftpDownloadDir into sanitized download_dir.
+    state.file_table.select("/srv/app/releases");
+    assert!(state.react_download_selected(&mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SftpDownloadDir {
+            host_id: HostId(92),
+            remote_path: "/srv/app/releases".to_owned(),
+            local_dir: dl_dir.join("releases"),
+        })
+    );
+
+    // 2. Malicious folder name is sanitized inside download_dir.
+    assert!(state.react_download_dir("/srv/app/..\\..\\CON", None, &mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SftpDownloadDir {
+            host_id: HostId(92),
+            remote_path: "/srv/app/..\\..\\CON".to_owned(),
+            local_dir: dl_dir.join("_CON"),
+        })
+    );
+
+    // 3. Deleting a selected directory routes through SftpRequestDelete (secondary confirmation).
+    assert!(state.react_delete_selected(&mut host));
+    assert_eq!(
+        host.commands.pop(),
+        Some(AppCommand::SftpRequestDelete {
+            host_id: HostId(92),
+            path: "/srv/app/releases".to_owned(),
+            is_dir: true,
+        })
+    );
+
+    // 4. Ingesting recursive transfer updates preserves aggregated file count and current_file.
+    host.incoming
+        .push(SftpEvent::TransferUpdated(SftpTransferItem {
+            id: SftpTransferId(15),
+            host_id: HostId(92),
+            direction: SftpTransferDirection::Download,
+            local_path: dl_dir.join("releases"),
+            remote_path: "/srv/app/releases".to_owned(),
+            bytes_transferred: 128_000,
+            total_bytes: Some(256_000),
+            resumed_from_offset: 0,
+            status: SftpTransferStatus::Running,
+            is_recursive: true,
+            files_completed: 3,
+            total_files: Some(8),
+            current_file: Some("v2/app.bin".to_owned()),
+        }));
+    assert!(state.ingest(&mut host));
+    let item = &state.transfers()[0];
+    assert!(item.is_recursive);
+    assert_eq!(item.files_completed, 3);
+    assert_eq!(item.total_files, Some(8));
+    assert_eq!(item.current_file.as_deref(), Some("v2/app.bin"));
 }
