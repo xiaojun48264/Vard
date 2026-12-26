@@ -437,7 +437,6 @@ pub enum ContextMenuAction {
     PaneClearBuffer(PaneId),
     PaneFind(PaneId),
     PaneToggleZoom(PaneId),
-    PaneSplit(PaneId),
     PaneSplitAxis {
         pane_id: PaneId,
         axis: app_kernel::SplitAxis,

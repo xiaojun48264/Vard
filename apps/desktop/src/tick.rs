@@ -2376,6 +2376,7 @@ fn route_command(
             );
             sync_layout_projection(state, host);
             sync_focus_flags(state, host.focused_pane());
+            state.shell_ui.zoomed_pane = None;
             host.mark_layout_dirty();
             TerminalHost::emit_event(
                 host,

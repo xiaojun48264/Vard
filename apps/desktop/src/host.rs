@@ -705,6 +705,21 @@ impl DesktopHost {
                 }
             };
 
+        self.attach_pooled_pane(pane_id, tab_id, launch);
+
+        Ok(OpenHostPaneOutcome {
+            host_id,
+            tab_id,
+            pane_id,
+            split_id,
+            parent_pane_id,
+            split_axis,
+            created_tab,
+            visibility,
+        })
+    }
+
+    fn attach_pooled_pane(&mut self, pane_id: PaneId, tab_id: TabId, launch: SshLaunchConfig) {
         Self::record_jump_hop_labels(&mut self.extra_host_labels, &launch);
 
         let bridge = self
@@ -728,17 +743,6 @@ impl DesktopHost {
                 metrics_transport: None,
             },
         );
-
-        Ok(OpenHostPaneOutcome {
-            host_id,
-            tab_id,
-            pane_id,
-            split_id,
-            parent_pane_id,
-            split_axis,
-            created_tab,
-            visibility,
-        })
     }
 
     fn sync_metrics_for_pane(&mut self, pane_id: PaneId) {
@@ -975,7 +979,12 @@ impl WorkspaceHost for DesktopHost {
 
     fn split_pane(&mut self, pane_id: PaneId, axis: SplitAxis) -> Option<SplitPaneOutcome> {
         if !self.allow_loopback_tabs {
-            return None;
+            let host_id = self.panes.get(&pane_id)?.summary.host_id;
+            let launch = self.vault.resolve_host_launch(host_id).ok()?;
+            let out = self.layout.split_pane(pane_id, axis)?;
+            self.attach_pooled_pane(out.new_pane_id, out.tab_id, launch);
+            self.refresh_focused_metrics_poller();
+            return Some(out);
         }
         let out = self.layout.split_pane(pane_id, axis)?;
         let visible = self.layout.active_tab_id == out.tab_id;

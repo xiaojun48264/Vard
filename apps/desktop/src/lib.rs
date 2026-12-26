@@ -662,16 +662,8 @@ impl DesktopApp {
                     self.app_state.shell_ui.zoomed_pane = Some(pane_id);
                 }
             }
-            ContextMenuAction::PaneSplit(pane_id) => {
-                self.dispatch_input(
-                    TickInput::Command(AppCommand::SplitPane {
-                        pane_id,
-                        axis: SplitAxis::Horizontal,
-                    }),
-                    tx,
-                );
-            }
             ContextMenuAction::PaneSplitAxis { pane_id, axis } => {
+                self.app_state.shell_ui.zoomed_pane = None;
                 self.dispatch_input(
                     TickInput::Command(AppCommand::SplitPane { pane_id, axis }),
                     tx,
@@ -1230,30 +1222,13 @@ fn build_workspace_tab_bar(
         .justify_center()
         .hover_fill(tokens.hover_bg)
         .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
-            if !app.host.allows_loopback_tabs() {
-                if let Some(summary) = app
-                    .app_state
-                    .focused_pane_id()
-                    .and_then(|pid| app.host.summary_for_pane(pid))
-                    .or_else(|| app.host.active_summary())
-                {
-                    let host_id = summary.host_id;
-                    app.app_state.shell_ui.launch_mode = false;
-                    app.app_state.shell_ui.zoomed_pane = None;
-                    app.dispatch_input(
-                        TickInput::Command(AppCommand::OpenHostPane {
-                            host_id,
-                            target: OpenHostTarget::CurrentTabSplit,
-                        }),
-                        tx,
-                    );
-                } else {
-                    app.app_state.shell_ui.close_all_popovers();
-                    app.dispatch_input(TickInput::Command(AppCommand::RequestQuickConnect), tx);
-                }
+            let target = app.app_state.focused_pane_id();
+            if !app.host.allows_loopback_tabs() && target.is_none() {
+                app.app_state.shell_ui.close_all_popovers();
+                app.dispatch_input(TickInput::Command(AppCommand::RequestQuickConnect), tx);
                 return;
             }
-            let target = app.app_state.focused_pane_id().unwrap_or(focused_pane);
+            let target = target.unwrap_or(focused_pane);
             app.app_state.shell_ui.launch_mode = false;
             app.app_state.shell_ui.zoomed_pane = None;
             app.dispatch_input(
@@ -1277,30 +1252,13 @@ fn build_workspace_tab_bar(
         .justify_center()
         .hover_fill(tokens.hover_bg)
         .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
-            if !app.host.allows_loopback_tabs() {
-                if let Some(summary) = app
-                    .app_state
-                    .focused_pane_id()
-                    .and_then(|pid| app.host.summary_for_pane(pid))
-                    .or_else(|| app.host.active_summary())
-                {
-                    let host_id = summary.host_id;
-                    app.app_state.shell_ui.launch_mode = false;
-                    app.app_state.shell_ui.zoomed_pane = None;
-                    app.dispatch_input(
-                        TickInput::Command(AppCommand::OpenHostPane {
-                            host_id,
-                            target: OpenHostTarget::CurrentTabSplit,
-                        }),
-                        tx,
-                    );
-                } else {
-                    app.app_state.shell_ui.close_all_popovers();
-                    app.dispatch_input(TickInput::Command(AppCommand::RequestQuickConnect), tx);
-                }
+            let target = app.app_state.focused_pane_id();
+            if !app.host.allows_loopback_tabs() && target.is_none() {
+                app.app_state.shell_ui.close_all_popovers();
+                app.dispatch_input(TickInput::Command(AppCommand::RequestQuickConnect), tx);
                 return;
             }
-            let target = app.app_state.focused_pane_id().unwrap_or(focused_pane);
+            let target = target.unwrap_or(focused_pane);
             app.app_state.shell_ui.launch_mode = false;
             app.app_state.shell_ui.zoomed_pane = None;
             app.dispatch_input(
@@ -1698,7 +1656,10 @@ fn build_pane_element(
                         kbd: None,
                         danger: false,
                         disabled: false,
-                        action: ContextMenuAction::PaneSplit(pane_id),
+                        action: ContextMenuAction::PaneSplitAxis {
+                            pane_id,
+                            axis: SplitAxis::Horizontal,
+                        },
                     },
                     ContextMenuEntry::Divider,
                     ContextMenuEntry::Action {
