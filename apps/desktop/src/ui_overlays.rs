@@ -485,6 +485,10 @@ pub enum ContextMenuAction {
     PaneOpenTransportInspector,
     PaneToggleBroadcast,
     PaneToggleRecording(PaneId),
+    PaneToggleHostAutoRecord {
+        host_id: HostId,
+        next_policy: Option<bool>,
+    },
     PaneClose(PaneId),
     SftpOpenDir {
         host_id: HostId,
@@ -2993,11 +2997,13 @@ pub fn build_settings_modal(
                     .child(build_ssh_key_manager_card(
                         ssh_key_manager,
                         hosts,
-                        on_refresh_ssh_key_manager,
-                        on_generate_ed25519_key,
-                        on_copy_ssh_public_key,
-                        on_deploy_ssh_public_key,
-                        on_cycle_deploy_host,
+                        SshKeyManagerCallbacks {
+                            on_refresh: on_refresh_ssh_key_manager,
+                            on_generate: on_generate_ed25519_key,
+                            on_copy_pubkey: on_copy_ssh_public_key,
+                            on_deploy_pubkey: on_deploy_ssh_public_key,
+                            on_cycle_deploy_host,
+                        },
                         tokens,
                     )),
                 VaultSecuritySubTab::KnownHosts => col()
@@ -3194,17 +3200,28 @@ pub fn build_settings_modal(
     push_centered_modal(card, tokens, on_close, overlays);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn build_ssh_key_manager_card(
-    ssh_key_manager: &SshKeyManagerUiState,
-    hosts: &[HostSummary],
+#[derive(Clone, Copy)]
+struct SshKeyManagerCallbacks {
     on_refresh: fn(&mut DesktopApp, &mut Tx),
     on_generate: fn(&mut DesktopApp, &mut Tx),
     on_copy_pubkey: fn(&mut DesktopApp, String, String, &mut Tx),
     on_deploy_pubkey: fn(&mut DesktopApp, HostId, String, &mut Tx),
     on_cycle_deploy_host: fn(&mut DesktopApp, &mut Tx),
+}
+
+fn build_ssh_key_manager_card(
+    ssh_key_manager: &SshKeyManagerUiState,
+    hosts: &[HostSummary],
+    callbacks: SshKeyManagerCallbacks,
     tokens: &EnvironmentTokens,
 ) -> El {
+    let SshKeyManagerCallbacks {
+        on_refresh,
+        on_generate,
+        on_copy_pubkey,
+        on_deploy_pubkey,
+        on_cycle_deploy_host,
+    } = callbacks;
     let selected_host = ssh_key_manager
         .selected_deploy_host_id
         .and_then(|id| hosts.iter().find(|h| h.host_id == id))

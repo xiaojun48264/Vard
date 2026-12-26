@@ -694,6 +694,18 @@ impl DesktopApp {
                     tx,
                 );
             }
+            ContextMenuAction::PaneToggleHostAutoRecord {
+                host_id,
+                next_policy,
+            } => {
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::SetHostAutoRecordSession {
+                        host_id,
+                        policy: next_policy,
+                    }),
+                    tx,
+                );
+            }
             ContextMenuAction::PaneClose(pane_id) => {
                 if self.app_state.shell_ui.zoomed_pane == Some(pane_id) {
                     self.app_state.shell_ui.zoomed_pane = None;
@@ -1476,6 +1488,13 @@ fn build_workspace_tab_bar(
             app.app_state.shell_ui.settings_open = true;
             if app.app_state.shell_ui.settings_tab == SettingsTab::VaultSecurity {
                 app.dispatch_input(TickInput::Command(AppCommand::RefreshSshKeyManager), tx);
+            } else if app.app_state.shell_ui.settings_tab == SettingsTab::Plugins {
+                let current_dir = app.host.session_log_dir().unwrap_or_default();
+                app.app_state
+                    .shell_ui
+                    .plugin_settings_ui
+                    .session_log_dir_edit
+                    .replace_text(&current_dir);
             }
         })
         .child(icon(&icons::SETTINGS, 14.0).color(tokens.fg_secondary));
@@ -1770,6 +1789,41 @@ fn build_pane_element(
                         danger: false,
                         disabled: false,
                         action: ContextMenuAction::PaneToggleRecording(pane_id),
+                    },
+                    ContextMenuEntry::Action {
+                        label: {
+                            let policy = app
+                                .host
+                                .summary_for_pane(pane_id)
+                                .and_then(|s| app.host.host_auto_record_session(s.host_id));
+                            match policy {
+                                None => "此主机自动录制：跟随全局 → 强制开启".to_owned(),
+                                Some(true) => "此主机自动录制：已开启 → 禁用".to_owned(),
+                                Some(false) => "此主机自动录制：已禁用 → 跟随全局".to_owned(),
+                            }
+                        },
+                        kbd: None,
+                        danger: false,
+                        disabled: app
+                            .host
+                            .summary_for_pane(pane_id)
+                            .is_none_or(|s| s.is_local_shell()),
+                        action: {
+                            let host_id = app
+                                .host
+                                .summary_for_pane(pane_id)
+                                .map(|s| s.host_id)
+                                .unwrap_or(app_kernel::LOCAL_SHELL_HOST_ID);
+                            let next_policy = match app.host.host_auto_record_session(host_id) {
+                                None => Some(true),
+                                Some(true) => Some(false),
+                                Some(false) => None,
+                            };
+                            ContextMenuAction::PaneToggleHostAutoRecord {
+                                host_id,
+                                next_policy,
+                            }
+                        },
                     },
                     ContextMenuEntry::Action {
                         label: if app
