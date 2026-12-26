@@ -106,6 +106,23 @@ DYLD_LIBRARY_PATH="$APP_BUNDLE/Contents/MacOS" "$APP_BUNDLE/Contents/MacOS/vard-
 SIGN_ID="${APPLE_SIGN_IDENTITY:--}"
 codesign --force --deep --sign "$SIGN_ID" "$APP_BUNDLE"
 
+# Build uniform thin-launcher runtime update payload (.zip) from signed runtime libraries.
+RUNTIME_STAGE="$OUT_DIR/${BUNDLE_NAME}-runtime-stage"
+RUNTIME_ZIP="$OUT_DIR/${BUNDLE_NAME}-runtime.zip"
+rm -rf "$RUNTIME_STAGE" "$RUNTIME_ZIP"
+mkdir -p "$RUNTIME_STAGE"
+cp -L "$APP_BUNDLE/Contents/MacOS/libvard_desktop.dylib" "$RUNTIME_STAGE/"
+shopt -s nullglob
+for ghostty_lib in "$APP_BUNDLE/Contents/MacOS"/libghostty-vt*.dylib; do
+  cp -L "$ghostty_lib" "$RUNTIME_STAGE/"
+done
+shopt -u nullglob
+(
+  cd "$RUNTIME_STAGE"
+  zip -q -r "$RUNTIME_ZIP" .
+)
+rm -rf "$RUNTIME_STAGE"
+
 ln -s /Applications "$STAGE_DIR/Applications"
 DMG_PATH="$OUT_DIR/${BUNDLE_NAME}.dmg"
 rm -f "$DMG_PATH"
@@ -119,8 +136,8 @@ rm -rf "$STAGE_DIR"
 
 (
   cd "$OUT_DIR"
-  shasum -a 256 "$(basename "$DMG_PATH")" "$(basename "$TAR_PATH")" > SHA256SUMS.txt
+  shasum -a 256 "$(basename "$DMG_PATH")" "$(basename "$TAR_PATH")" "$(basename "$RUNTIME_ZIP")" > SHA256SUMS.txt
 )
 
 echo "[OK] Created macOS artifacts:"
-ls -lh "$DMG_PATH" "$TAR_PATH" "$OUT_DIR/SHA256SUMS.txt"
+ls -lh "$DMG_PATH" "$TAR_PATH" "$RUNTIME_ZIP" "$OUT_DIR/SHA256SUMS.txt"

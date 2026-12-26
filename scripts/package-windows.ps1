@@ -1,11 +1,11 @@
 <#
 .SYNOPSIS
-    Packages Vard Desktop for Windows (x86_64) as a portable thin-launcher .zip and optional NSIS installer.
+    Packages Vard Desktop for Windows (x86_64) as a portable thin-launcher .zip, thin-runtime update .zip, and optional NSIS installer.
 .DESCRIPTION
     Builds `vard-desktop` (`vard_desktop.dll`) and `vard-desktop-thin` (`vard-desktop-thin.exe`),
     verifies GUI subsystem (`IMAGE_SUBSYSTEM_WINDOWS_GUI = 2`) and runtime DLL presence, creates
-    `dist/vard-<version>-windows-x86_64.zip`, optionally compiles an NSIS installer when `makensis`
-    is installed, and writes `dist/SHA256SUMS.txt`.
+    `dist/vard-<version>-windows-x86_64.zip` and `dist/vard-<version>-windows-x86_64-runtime.zip`,
+    optionally compiles an NSIS installer when `makensis` is installed, and writes `dist/SHA256SUMS.txt`.
 #>
 
 [CmdletBinding()]
@@ -104,7 +104,23 @@ if (Test-Path $zipPath) {
 Compress-Archive -Path $stageDir -DestinationPath $zipPath -CompressionLevel Optimal
 Write-Host ("  [OK] Created portable archive: {0} ({1:N2} MiB)" -f $zipPath, ((Get-Item $zipPath).Length / 1MB)) -ForegroundColor Green
 
-$artifacts = @($zipPath)
+$runtimeStageDir = Join-Path $outRoot "$bundleName-runtime-stage"
+if (Test-Path $runtimeStageDir) {
+    Remove-Item -Recurse -Force $runtimeStageDir
+}
+New-Item -ItemType Directory -Force -Path $runtimeStageDir | Out-Null
+Copy-Item $desktopDll (Join-Path $runtimeStageDir "vard_desktop.dll")
+Copy-Item $ghosttyDll (Join-Path $runtimeStageDir "ghostty-vt.dll")
+
+$runtimeZipPath = Join-Path $outRoot "$bundleName-runtime.zip"
+if (Test-Path $runtimeZipPath) {
+    Remove-Item -Force $runtimeZipPath
+}
+Compress-Archive -Path (Join-Path $runtimeStageDir "*") -DestinationPath $runtimeZipPath -CompressionLevel Optimal
+Remove-Item -Recurse -Force $runtimeStageDir
+Write-Host ("  [OK] Created thin-runtime update payload: {0} ({1:N2} MiB)" -f $runtimeZipPath, ((Get-Item $runtimeZipPath).Length / 1MB)) -ForegroundColor Green
+
+$artifacts = @($zipPath, $runtimeZipPath)
 
 if (-not $SkipInstaller) {
     $makensis = Get-Command makensis -ErrorAction SilentlyContinue

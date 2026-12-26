@@ -96,6 +96,36 @@ rm -f "$TAR_PATH"
 tar -C "$OUT_DIR" -czf "$TAR_PATH" "$BUNDLE_NAME"
 ARTIFACTS=("$(basename "$TAR_PATH")")
 
+# 1b. Thin-launcher runtime update payload (.zip)
+RUNTIME_STAGE="$OUT_DIR/${BUNDLE_NAME}-runtime-stage"
+RUNTIME_ZIP="$OUT_DIR/${BUNDLE_NAME}-runtime.zip"
+rm -rf "$RUNTIME_STAGE" "$RUNTIME_ZIP"
+mkdir -p "$RUNTIME_STAGE"
+cp -L "$STAGE_DIR/libvard_desktop.so" "$RUNTIME_STAGE/"
+shopt -s nullglob
+for so in "$STAGE_DIR"/libghostty-vt.so*; do
+  cp -L "$so" "$RUNTIME_STAGE/"
+done
+shopt -u nullglob
+if command -v zip >/dev/null 2>&1; then
+  (
+    cd "$RUNTIME_STAGE"
+    zip -q -r "$RUNTIME_ZIP" .
+  )
+else
+  python3 - "$RUNTIME_STAGE" "$RUNTIME_ZIP" <<'PY'
+import os, sys, zipfile
+src, dst = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for name in sorted(os.listdir(src)):
+        full = os.path.join(src, name)
+        if os.path.isfile(full):
+            zf.write(full, arcname=name)
+PY
+fi
+rm -rf "$RUNTIME_STAGE"
+ARTIFACTS+=("$(basename "$RUNTIME_ZIP")")
+
 # 2. Debian package (.deb)
 if command -v dpkg-deb >/dev/null 2>&1; then
   DEB_ARCH="amd64"
