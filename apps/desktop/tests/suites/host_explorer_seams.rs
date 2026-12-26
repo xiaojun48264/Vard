@@ -221,6 +221,7 @@ fn cmdk_connecting_same_host_twice_opens_two_workspace_panes_with_single_ssh_aut
             auto_expect: false,
             auto_tmux_session: None,
             proxy: None,
+            auto_record_session: None,
         });
         session.save().expect("save vault");
     }

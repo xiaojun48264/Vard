@@ -821,6 +821,37 @@ impl VaultRuntime {
             .unwrap_or(app_kernel::DEFAULT_COMMAND_ALERT_THRESHOLD_SECS)
     }
 
+    /// Returns whether opt-in automatic `.cast` recording is enabled for newly opened `prod` Panes.
+    pub fn prod_auto_record_sessions(&self) -> bool {
+        self.current_data()
+            .is_some_and(|d| d.settings.prod_auto_record_sessions)
+    }
+
+    /// Returns the configured `.cast` session recording directory override (`None` = default).
+    pub fn session_log_dir(&self) -> Option<String> {
+        self.current_data()
+            .and_then(|d| d.settings.session_log_dir.clone())
+    }
+
+    /// Resolves the effective directory where `.cast` session recordings should be written.
+    pub fn effective_session_log_dir(&self) -> PathBuf {
+        let base = self
+            .config
+            .vault_path
+            .parent()
+            .unwrap_or(&self.config.home_dir);
+        crate::session_recorder::resolve_session_log_dir(self.session_log_dir().as_deref(), base)
+    }
+
+    /// Returns the optional per-**Host** `.cast` auto-recording override (`None` = inherit global).
+    pub fn host_auto_record_session(&self, host_id: HostId) -> Option<bool> {
+        self.current_data()?
+            .hosts
+            .iter()
+            .find(|h| h.id == host_id)
+            .and_then(|h| h.auto_record_session)
+    }
+
     fn merged_hosts(&self) -> Vec<MergedHost> {
         let vault_hosts: &[VaultHostEntry] = self
             .current_data()
@@ -1019,6 +1050,7 @@ impl VaultRuntime {
             auto_expect: draft.auto_expect,
             auto_tmux_session,
             proxy: next_proxy,
+            auto_record_session: None,
         });
         Ok(id)
     }
@@ -2051,6 +2083,58 @@ impl VaultRuntime {
                     Ok(data) => {
                         if data.settings.command_alert_threshold_secs != clamped {
                             data.settings.command_alert_threshold_secs = clamped;
+                            self.mark_vault_dirty();
+                        }
+                        self.last_error = None;
+                    }
+                    Err(reason) => {
+                        self.last_error = Some(reason);
+                    }
+                }
+                true
+            }
+            AppCommand::SetProdAutoRecordSessions { enabled } => {
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        if data.settings.prod_auto_record_sessions != enabled {
+                            data.settings.prod_auto_record_sessions = enabled;
+                            self.mark_vault_dirty();
+                        }
+                        self.last_error = None;
+                    }
+                    Err(reason) => {
+                        self.last_error = Some(reason);
+                    }
+                }
+                true
+            }
+            AppCommand::SetSessionLogDir { dir } => {
+                let normalized = dir
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        if data.settings.session_log_dir != normalized {
+                            data.settings.session_log_dir = normalized;
+                            self.mark_vault_dirty();
+                        }
+                        self.last_error = None;
+                    }
+                    Err(reason) => {
+                        self.last_error = Some(reason);
+                    }
+                }
+                true
+            }
+            AppCommand::SetHostAutoRecordSession { host_id, policy } => {
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        if let Some(entry) = data.hosts.iter_mut().find(|h| h.id == host_id)
+                            && entry.auto_record_session != policy
+                        {
+                            entry.auto_record_session = policy;
                             self.mark_vault_dirty();
                         }
                         self.last_error = None;

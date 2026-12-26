@@ -481,6 +481,7 @@ fn desktop_host_async_atomic_persist_and_unlock_lock_lifecycle_end_to_end() {
             auto_expect: false,
             auto_tmux_session: None,
             proxy: None,
+            auto_record_session: None,
         });
         seed.save().expect("save seed");
     }

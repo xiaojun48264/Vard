@@ -6,6 +6,7 @@ pub mod fido2;
 pub mod fido2_platform;
 pub mod keygen;
 pub mod known_hosts;
+pub mod local_pty;
 pub mod metrics;
 pub mod pool;
 pub mod proxy;
@@ -26,6 +27,9 @@ pub use keygen::{
     validate_openssh_public_key,
 };
 pub use known_hosts::{KnownHostEntry, delete_known_host_line, list_known_hosts};
+pub use local_pty::{
+    LocalShellConfig, LocalShellPty, default_local_shell_program, spawn_pty_output_tap,
+};
 pub use metrics::{
     CpuTimes, DEFAULT_METRICS_POLL_INTERVAL, DEFAULT_METRICS_SAMPLE_TIMEOUT,
     MAX_METRICS_EXEC_BYTES, MAX_PROCESS_ROWS, METRICS_EXEC_COMMAND,

@@ -31,6 +31,10 @@ use vt_core::{
     VtWorkerConfig, VtWorkerHandle, spawn_vt_worker,
 };
 
+use crate::session_recorder::{
+    PaneRecordTap, RecorderMsg, new_pane_record_tap, tap_record_input, tap_record_output,
+    tap_record_resize,
+};
 use crate::ssh_launch::SshLaunchConfig;
 
 struct PooledPaneEntry {
@@ -42,6 +46,10 @@ struct PooledPaneEntry {
     /// clone here prevents `VtWorkerHandle` from seeing EOF during `Reconnecting`, preserving the
     /// entire `libghostty-vt` scrollback history across reconnects.
     tx_pty_output: Option<mpsc::Sender<Bytes>>,
+    /// Non-blocking asciinema v2 `.cast` recording tap (`None` when recording is off).
+    record_tap: PaneRecordTap,
+    /// Bounded forwarder task copying PTY output into `record_tap` when recording is active.
+    record_tap_task: Option<JoinHandle<()>>,
     /// Swappable outbound sender targeting the currently active PTY **Channel** (or `None` while
     /// reconnecting).
     input_target: Arc<Mutex<Option<mpsc::Sender<PtyOutbound>>>>,
@@ -54,9 +62,13 @@ struct PooledPaneEntry {
 
 impl Drop for PooledPaneEntry {
     fn drop(&mut self) {
+        *self.record_tap.lock() = None;
         *self.input_target.lock() = None;
         if let Some(router) = self.vt_reply_router.take() {
             router.abort();
+        }
+        if let Some(tap_task) = self.record_tap_task.take() {
+            tap_task.abort();
         }
         self.tx_pty_output.take();
         self.channel.abort();
@@ -156,8 +168,21 @@ impl DesktopSessionBridge {
             ..VtWorkerConfig::default()
         };
 
-        let (pane_tx_pty_output, pane_rx_pty_output) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+        let (pane_tx_pty_output, mut tap_rx_pty_output) =
+            mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+        let (vt_tx_pty_output, pane_rx_pty_output) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
         let (vt_tx_pty_input, mut vt_rx_pty_input) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+
+        let record_tap = new_pane_record_tap();
+        let tap_for_task = Arc::clone(&record_tap);
+        let record_tap_task = rt_handle.spawn(async move {
+            while let Some(chunk) = tap_rx_pty_output.recv().await {
+                tap_record_output(&tap_for_task, &chunk);
+                if vt_tx_pty_output.send(chunk).await.is_err() {
+                    break;
+                }
+            }
+        });
 
         let (channel_handle, channel_tx_input) = self.pool.spawn_open_pty_into_output(
             rt_handle,
@@ -203,6 +228,8 @@ impl DesktopSessionBridge {
                 pty_config,
                 auto_tmux_session,
                 tx_pty_output: Some(pane_tx_pty_output),
+                record_tap,
+                record_tap_task: Some(record_tap_task),
                 input_target,
                 vt_reply_router: Some(vt_reply_router),
                 worker: Some(worker),
@@ -322,6 +349,17 @@ impl DesktopSessionBridge {
         true
     }
 
+    /// Installs or clears the non-blocking `.cast` session recorder tap for `pane_id`.
+    pub fn set_pane_record_tap(
+        &self,
+        pane_id: PaneId,
+        sender: Option<crossbeam_channel::Sender<RecorderMsg>>,
+    ) {
+        if let Some(entry) = self.panes.get(&pane_id) {
+            *entry.record_tap.lock() = sender;
+        }
+    }
+
     /// Non-blocking PTY send (`try_send` only, Red Line #4).
     pub fn try_send_pty(&self, pane_id: PaneId, outbound: PtyOutbound) -> PtySendResult {
         let Some(entry) = self.panes.get(&pane_id) else {
@@ -331,6 +369,13 @@ impl DesktopSessionBridge {
         let Some(tx) = maybe_tx else {
             return PtySendResult::Disconnected;
         };
+        match &outbound {
+            PtyOutbound::Bytes(bytes) => tap_record_input(&entry.record_tap, bytes),
+            PtyOutbound::Resize { cols, rows, .. } => {
+                tap_record_resize(&entry.record_tap, *cols, *rows)
+            }
+            PtyOutbound::Signal(_) => {}
+        }
         match tx.try_send(outbound) {
             Ok(()) => PtySendResult::Sent,
             Err(TrySendError::Full(_)) => PtySendResult::Full,

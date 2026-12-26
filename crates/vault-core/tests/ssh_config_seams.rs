@@ -174,6 +174,7 @@ Host readonly-box
             auto_expect: false,
             auto_tmux_session: None,
             proxy: None,
+            auto_record_session: None,
         },
         // Pure Vault host.
         VaultHostEntry {
@@ -200,6 +201,7 @@ Host readonly-box
             auto_expect: false,
             auto_tmux_session: None,
             proxy: None,
+            auto_record_session: None,
         },
     ];
 
@@ -273,6 +275,7 @@ fn managed_export_writes_only_config_d_vard_conf_without_secrets_and_never_touch
             auto_expect: false,
             auto_tmux_session: None,
             proxy: None,
+            auto_record_session: None,
         },
         VaultHostEntry {
             id: HostId(2),
@@ -298,6 +301,7 @@ fn managed_export_writes_only_config_d_vard_conf_without_secrets_and_never_touch
             auto_expect: false,
             auto_tmux_session: None,
             proxy: None,
+            auto_record_session: None,
         },
     ];
 
@@ -429,6 +433,7 @@ fn ssh_config_import_guards_include_cycles_and_export_blocks_directive_injection
         auto_expect: false,
         auto_tmux_session: None,
         proxy: None,
+        auto_record_session: None,
     }];
     let report = export_managed_ssh_config_atomic(&ssh_dir, &malicious).expect("export");
     assert_eq!(report.exported_count, 0);
@@ -472,6 +477,7 @@ fn merged_host_summary_propagates_has_saved_totp_and_forward_agent_without_leaki
         auto_expect: true,
         auto_tmux_session: Some("ops".to_owned()),
         proxy: None,
+        auto_record_session: None,
     }];
 
     let merged = merge_vault_and_ssh_hosts(&vault_hosts, &imported.hosts);
@@ -579,6 +585,7 @@ Host direct-box
             password: Some(SecretString::new("SUPER-SECRET-PROXY-PW")),
             command: None,
         }),
+        auto_record_session: None,
     }];
 
     let merged = merge_vault_and_ssh_hosts(&vault_hosts, &imported.hosts);

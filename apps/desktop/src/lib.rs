@@ -18,6 +18,7 @@ pub mod metrics_runtime;
 pub mod plugin_launch;
 pub mod reconnect_runtime;
 pub mod session_bridge;
+pub mod session_recorder;
 pub mod sftp_runtime;
 pub mod ssh_launch;
 pub mod tick;
@@ -82,6 +83,7 @@ pub const RECONNECT_NOW_BUTTON_KEY: &str = "vard-reconnect-now-btn";
 pub const TAB_STRIP_KEY: &str = "vard-tab-strip";
 pub const WORKSPACE_BAR_KEY: &str = "vard-workspace-bar";
 pub const NEW_TAB_BUTTON_KEY: &str = "vard-new-tab-btn";
+pub const TOPBAR_LOCAL_SHELL_BTN_KEY: &str = "vard-topbar-local-shell-btn";
 pub const SPLIT_H_BUTTON_KEY: &str = "vard-split-h-btn";
 pub const SPLIT_V_BUTTON_KEY: &str = "vard-split-v-btn";
 pub const VAULT_LOCK_BUTTON_KEY: &str = "vard-vault-lock-btn";
@@ -383,7 +385,12 @@ impl DesktopApp {
                 | AppEvent::SshKeyGenerated { .. }
                 | AppEvent::SshKeyDeployed { .. }
                 | AppEvent::KnownHostDeleted { .. }
-                | AppEvent::SshKeyManagerFailed { .. } => {}
+                | AppEvent::SshKeyManagerFailed { .. }
+                | AppEvent::LocalShellTabOpened { .. }
+                | AppEvent::BroadcastStateChanged { .. }
+                | AppEvent::PaneRecordingStarted { .. }
+                | AppEvent::PaneRecordingStopped { .. }
+                | AppEvent::SessionRecordingFailed { .. } => {}
             }
         }
     }
@@ -677,6 +684,15 @@ impl DesktopApp {
             ContextMenuAction::PaneOpenTransportInspector => {
                 self.app_state.shell_ui.close_all_popovers();
                 self.app_state.shell_ui.transport_popover_open = true;
+            }
+            ContextMenuAction::PaneToggleBroadcast => {
+                self.dispatch_input(TickInput::Command(AppCommand::ToggleTabBroadcast), tx);
+            }
+            ContextMenuAction::PaneToggleRecording(pane_id) => {
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::TogglePaneRecording { pane_id }),
+                    tx,
+                );
             }
             ContextMenuAction::PaneClose(pane_id) => {
                 if self.app_state.shell_ui.zoomed_pane == Some(pane_id) {
@@ -1464,10 +1480,41 @@ fn build_workspace_tab_bar(
         })
         .child(icon(&icons::SETTINGS, 14.0).color(tokens.fg_secondary));
 
+    let local_shell_btn = el()
+        .key(TOPBAR_LOCAL_SHELL_BTN_KEY)
+        .role("button")
+        .label("新建本地终端")
+        .no_window_drag()
+        .h(24.0)
+        .px(7.0)
+        .gap(4.0)
+        .radius(5.0)
+        .items_center()
+        .justify_center()
+        .fill(Color::TRANSPARENT)
+        .hover_fill(tokens.hover_bg)
+        .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+            app.app_state.shell_ui.close_all_popovers();
+            app.dispatch_input(TickInput::Command(AppCommand::OpenLocalShellTab), tx);
+        })
+        .child(
+            text(">_")
+                .font(TextStyle::new(10.5, 600.0).mono())
+                .color(tokens.fg_secondary)
+                .single_line(),
+        )
+        .child(
+            text("本地终端")
+                .font(TextStyle::new(11.0, 500.0))
+                .color(tokens.fg_secondary)
+                .single_line(),
+        );
+
     let mut actions = row()
         .gap(4.0)
         .items_center()
         .child(cmdk_pill)
+        .child(local_shell_btn)
         .child(split_h_btn)
         .child(split_v_btn)
         .child(v_divider(tokens, 16.0))
@@ -1585,11 +1632,38 @@ fn build_pane_element(
         });
 
     let is_zoomed = app.app_state.shell_ui.zoomed_pane == Some(pane_id);
+    let active_tab_id = app.app_state.active_tab_id();
+    let broadcast_targets = app.app_state.broadcast_targets_for_tab(active_tab_id);
+    let broadcast_selected = app.app_state.is_tab_broadcast_active(active_tab_id)
+        && broadcast_targets.contains(&pane_id);
+    let broadcast_has_prod = broadcast_targets.iter().any(|pid| {
+        app.host
+            .summary_for_pane(*pid)
+            .is_some_and(|s| s.environment == Environment::Prod)
+    });
+    let recording_elapsed_secs =
+        crate::tick::TickHost::pane_recording_elapsed_secs(&app.host, pane_id);
     let actions = PaneHeaderActions {
         is_split,
         is_zoomed,
+        broadcast_selected,
+        broadcast_has_prod,
+        recording_elapsed_secs,
         jump_label,
         rtt_label: None,
+        on_toggle_broadcast: is_split.then(|| {
+            TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
+                app.dispatch_input(TickInput::Command(AppCommand::ToggleTabBroadcast), tx);
+                tx.instant();
+            })
+        }),
+        on_toggle_recording: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
+            app.dispatch_input(
+                TickInput::Command(AppCommand::TogglePaneRecording { pane_id }),
+                tx,
+            );
+            tx.instant();
+        })),
         on_find: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
             app.dispatch_input(TickInput::Command(AppCommand::FocusPane(pane_id)), tx);
             app.dispatch_input(
@@ -1682,6 +1756,35 @@ fn build_pane_element(
                         },
                     },
                     ContextMenuEntry::Divider,
+                    ContextMenuEntry::Action {
+                        label: if crate::tick::TickHost::pane_recording_elapsed_secs(
+                            &app.host, pane_id,
+                        )
+                        .is_some()
+                        {
+                            "停止会话录制 (.cast)".to_owned()
+                        } else {
+                            "开始会话录制 (.cast)".to_owned()
+                        },
+                        kbd: None,
+                        danger: false,
+                        disabled: false,
+                        action: ContextMenuAction::PaneToggleRecording(pane_id),
+                    },
+                    ContextMenuEntry::Action {
+                        label: if app
+                            .app_state
+                            .is_tab_broadcast_active(app.app_state.active_tab_id())
+                        {
+                            "退出多窗格广播输入".to_owned()
+                        } else {
+                            "启用多窗格广播输入".to_owned()
+                        },
+                        kbd: None,
+                        danger: false,
+                        disabled: !is_split,
+                        action: ContextMenuAction::PaneToggleBroadcast,
+                    },
                     ContextMenuEntry::Action {
                         label: "传输会话诊断".to_owned(),
                         kbd: None,
@@ -2616,6 +2719,10 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                 |app: &mut DesktopApp, tx: &mut Tx| {
                     app.dispatch_input(TickInput::Command(AppCommand::RequestQuickConnect), tx);
                 },
+                |app: &mut DesktopApp, tx: &mut Tx| {
+                    app.app_state.shell_ui.launch_mode = false;
+                    app.dispatch_input(TickInput::Command(AppCommand::OpenLocalShellTab), tx);
+                },
             )
         } else if let Some(stage) = app
             .app_state
@@ -2668,7 +2775,7 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                 Some(tab) => {
                     let pane_ids = tab.pane_ids();
                     let is_split = pane_ids.len() > 1;
-                    if let Some(zoomed_id) = app
+                    let pane_area = if let Some(zoomed_id) = app
                         .app_state
                         .shell_ui
                         .zoomed_pane
@@ -2677,6 +2784,24 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                         build_pane_element(app, zoomed_id, is_split, tokens)
                     } else {
                         build_split_tree(app, &tab.root, is_split, tokens)
+                    };
+                    if app.app_state.is_tab_broadcast_active(tab.id) {
+                        col()
+                            .key("workspace-broadcast-shell")
+                            .w_full()
+                            .h_full()
+                            .min_w(0.0)
+                            .min_h(0.0)
+                            .child(build_broadcast_banner(app, tab.id, &pane_ids, tokens))
+                            .child(
+                                el().w_full()
+                                    .grow(1.0)
+                                    .min_h(0.0)
+                                    .min_w(0.0)
+                                    .child(pane_area),
+                            )
+                    } else {
+                        pane_area
                     }
                 }
                 None => el().key("empty-workspace").w_full().h_full(),
@@ -3102,6 +3227,7 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                 plugin_settings: app.app_state.plugin_runtime.settings(),
                 plugin_status: &plugin_status,
                 plugin_ui: &app.app_state.shell_ui.plugin_settings_ui,
+                prod_auto_record_sessions: app.host.prod_auto_record_sessions(),
             },
             ui_overlays::SettingsModalCallbacks {
                 on_select_tab: |app: &mut DesktopApp, tab: SettingsTab, tx: &mut Tx| {
@@ -3116,6 +3242,13 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                             TickInput::Command(AppCommand::RefreshSshKeyManager),
                             tx,
                         );
+                    } else if tab == SettingsTab::Plugins {
+                        let current_dir = app.host.session_log_dir().unwrap_or_default();
+                        app.app_state
+                            .shell_ui
+                            .plugin_settings_ui
+                            .session_log_dir_edit
+                            .replace_text(&current_dir);
                     }
                 },
                 on_select_theme: |app: &mut DesktopApp,
@@ -3764,6 +3897,173 @@ fn request_delete_known_host(
         fingerprint,
         is_hashed,
     ));
+}
+
+fn build_broadcast_banner(
+    app: &DesktopApp,
+    tab_id: TabId,
+    pane_ids: &[PaneId],
+    tokens: &EnvironmentTokens,
+) -> El {
+    let selected = app.app_state.broadcast_targets_for_tab(tab_id);
+    let has_prod = selected.iter().any(|pid| {
+        app.host
+            .summary_for_pane(*pid)
+            .is_some_and(|s| s.environment == Environment::Prod)
+    });
+    let (banner_bg, banner_border, banner_fg, title_text) = if has_prod {
+        (
+            tokens.err_bg,
+            Color::srgb(0xEF4444).alpha(0.55),
+            tokens.err_fg,
+            format!(
+                "生产环境广播警告 · 已选中 {}/{} 个窗格",
+                selected.len(),
+                pane_ids.len()
+            ),
+        )
+    } else {
+        (
+            tokens.switch_on_bg.alpha(0.14),
+            tokens.switch_on_bg.alpha(0.45),
+            tokens.switch_on_bg,
+            format!(
+                "多窗格广播输入 · 已选中 {}/{} 个窗格",
+                selected.len(),
+                pane_ids.len()
+            ),
+        )
+    };
+
+    let mut chips = row().gap(5.0).items_center().grow(1.0).min_w(0.0);
+    for &pid in pane_ids {
+        let is_selected = selected.contains(&pid);
+        let summary = app.host.summary_for_pane(pid);
+        let host_label = summary.map(|s| s.host_label.as_str()).unwrap_or("窗格");
+        let is_prod_pane = summary.is_some_and(|s| s.environment == Environment::Prod);
+        let chip_label = if is_selected {
+            if is_prod_pane {
+                format!("✓ [prod] {host_label}")
+            } else {
+                format!("✓ {host_label}")
+            }
+        } else {
+            host_label.to_owned()
+        };
+        chips = chips.child(
+            el().key(ui_overlays::broadcast_pane_chip_key(pid))
+                .role("button")
+                .label(format!("切换广播目标 {host_label}"))
+                .h(22.0)
+                .px(7.0)
+                .radius(4.0)
+                .items_center()
+                .justify_center()
+                .fill(if is_selected {
+                    if is_prod_pane {
+                        Color::srgb(0xEF4444).alpha(0.24)
+                    } else {
+                        tokens.active_bg
+                    }
+                } else {
+                    tokens.chrome_bg
+                })
+                .border(
+                    1.0,
+                    if is_selected && is_prod_pane {
+                        Color::srgb(0xEF4444).alpha(0.6)
+                    } else {
+                        tokens.border_strong
+                    },
+                )
+                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    app.dispatch_input(
+                        TickInput::Command(AppCommand::SetBroadcastPaneTarget {
+                            pane_id: pid,
+                            enabled: !is_selected,
+                        }),
+                        tx,
+                    );
+                    tx.instant();
+                })
+                .child(
+                    text(chip_label)
+                        .font(TextStyle::new(10.5, if is_selected { 600.0 } else { 400.0 }).mono())
+                        .color(if is_selected && is_prod_pane {
+                            tokens.err_fg
+                        } else if is_selected {
+                            tokens.terminal_fg
+                        } else {
+                            tokens.fg_muted
+                        })
+                        .single_line(),
+                ),
+        );
+    }
+
+    row()
+        .key(ui_overlays::BROADCAST_BANNER_KEY)
+        .w_full()
+        .h(32.0)
+        .px(10.0)
+        .gap(8.0)
+        .items_center()
+        .fill(banner_bg)
+        .border(1.0, banner_border)
+        .child(
+            text(title_text)
+                .font(TextStyle::new(11.0, 600.0))
+                .color(banner_fg)
+                .single_line(),
+        )
+        .child(chips)
+        .child(
+            el().key(ui_overlays::BROADCAST_SELECT_ALL_BTN_KEY)
+                .role("button")
+                .label("广播全选")
+                .h(22.0)
+                .px(8.0)
+                .radius(4.0)
+                .items_center()
+                .justify_center()
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_strong)
+                .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+                    app.dispatch_input(
+                        TickInput::Command(AppCommand::SetBroadcastAllPanesInTab { enabled: true }),
+                        tx,
+                    );
+                    tx.instant();
+                })
+                .child(
+                    text("全选")
+                        .font(TextStyle::new(10.5, 500.0))
+                        .color(tokens.terminal_fg)
+                        .single_line(),
+                ),
+        )
+        .child(
+            el().key(ui_overlays::BROADCAST_EXIT_BTN_KEY)
+                .role("button")
+                .label("退出广播")
+                .h(22.0)
+                .px(8.0)
+                .radius(4.0)
+                .items_center()
+                .justify_center()
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_strong)
+                .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+                    app.dispatch_input(TickInput::Command(AppCommand::ToggleTabBroadcast), tx);
+                    tx.instant();
+                })
+                .child(
+                    text("退出广播")
+                        .font(TextStyle::new(10.5, 600.0))
+                        .color(banner_fg)
+                        .single_line(),
+                ),
+        )
 }
 
 fn open_vault_backup_export_modal(app: &mut DesktopApp, tx: &mut Tx) {

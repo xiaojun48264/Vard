@@ -54,6 +54,7 @@ fn build_seeded_runtime(
                 auto_expect: false,
                 auto_tmux_session: None,
                 proxy: None,
+                auto_record_session: None,
             });
         session.save().expect("save vault");
     }
