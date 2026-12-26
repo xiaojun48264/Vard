@@ -347,3 +347,104 @@ module.exports = {
         DangerGuardVerdict::Block { rule_id, .. } if rule_id == "block-canary"
     ));
 }
+
+#[test]
+fn danger_guard_honors_enabled_flag_and_custom_bounded_regex_rules_with_validation() {
+    use app_kernel::{CustomDangerRule, PluginSettings};
+    use plugin_runtime::{built_in_danger_guard_rules, validate_custom_danger_pattern};
+
+    assert!(
+        built_in_danger_guard_rules().len() >= 10,
+        "built-in Danger Guard rule summary list must expose default rules"
+    );
+
+    // 1. Validation rejects empty, malformed, and overly large regex patterns with Chinese copy.
+    assert!(validate_custom_danger_pattern("").is_err());
+    assert!(validate_custom_danger_pattern("   ").is_err());
+    let invalid_err = validate_custom_danger_pattern("[unclosed").expect_err("invalid regex");
+    assert!(
+        invalid_err.contains("无效的正则表达式"),
+        "expected localized Chinese validation error, got: {invalid_err}"
+    );
+    let oversized_err =
+        validate_custom_danger_pattern(&"a".repeat(300)).expect_err("overly long pattern");
+    assert!(
+        oversized_err.contains("256"),
+        "expected length cap error, got: {oversized_err}"
+    );
+    assert!(validate_custom_danger_pattern(r"redis-cli\s+flushall").is_ok());
+
+    let mut rt = PluginRuntime::new(PluginRuntimeConfig::default()).expect("boot default runtime");
+
+    // 2. Disabling danger-guard immediately allows even `rm -rf /`.
+    let mut settings = PluginSettings {
+        danger_guard_enabled: false,
+        custom_danger_rules: vec![CustomDangerRule {
+            id: "custom-danger-1".to_owned(),
+            pattern: r"redis-cli\s+flushall".to_owned(),
+            severity: DangerSeverity::Critical,
+            reason: "禁止清空 Redis".to_owned(),
+        }],
+        ..PluginSettings::default()
+    };
+    rt.apply_settings(settings.clone());
+    assert_eq!(
+        rt.check_danger(&ctx("rm -rf /", CommandBatchSource::TerminalEnter))
+            .expect("disabled danger guard check"),
+        DangerGuardVerdict::Allow
+    );
+    assert_eq!(
+        rt.check_danger(&ctx(
+            "redis-cli flushall",
+            CommandBatchSource::TerminalPaste
+        ))
+        .expect("disabled custom rule check"),
+        DangerGuardVerdict::Allow
+    );
+
+    // 3. Re-enabling danger-guard evaluates both built-in JS rules and custom regex rules.
+    settings.danger_guard_enabled = true;
+    rt.apply_settings(settings);
+    assert!(matches!(
+        rt.check_danger(&ctx("rm -rf /", CommandBatchSource::TerminalEnter))
+            .expect("built-in re-enabled"),
+        DangerGuardVerdict::Block { .. }
+    ));
+    match rt
+        .check_danger(&ctx(
+            "ops@prod:~$ redis-cli flushall",
+            CommandBatchSource::TerminalEnter,
+        ))
+        .expect("custom enter check")
+    {
+        DangerGuardVerdict::Block {
+            rule_id,
+            severity,
+            reason,
+            matched_text,
+        } => {
+            assert_eq!(rule_id, "custom-danger-1");
+            assert_eq!(severity, DangerSeverity::Critical);
+            assert_eq!(reason, "禁止清空 Redis");
+            assert_eq!(matched_text, "redis-cli flushall");
+        }
+        other => panic!("expected custom Danger Guard block, got {other:?}"),
+    }
+
+    // 4. Custom rules still respect ADR-0004 Alternate Screen layering on Enter, while always scanning Paste.
+    let mut alt_enter = ctx("redis-cli flushall", CommandBatchSource::TerminalEnter);
+    alt_enter.is_alt_screen = true;
+    assert_eq!(
+        rt.check_danger(&alt_enter).expect("alt enter"),
+        DangerGuardVerdict::Allow
+    );
+    let mut alt_paste = ctx(
+        "\x1b[200~redis-cli flushall\x1b[201~",
+        CommandBatchSource::TerminalPaste,
+    );
+    alt_paste.is_alt_screen = true;
+    assert!(matches!(
+        rt.check_danger(&alt_paste).expect("alt paste"),
+        DangerGuardVerdict::Block { rule_id, .. } if rule_id == "custom-danger-1"
+    ));
+}

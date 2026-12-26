@@ -2423,6 +2423,7 @@ version = "0.1.0"
 dependencies = [
  "app-kernel",
  "crossbeam-channel",
+ "regex",
  "rune-psychoscript",
  "tempfile",
  "thiserror",

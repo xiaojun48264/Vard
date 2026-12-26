@@ -369,7 +369,12 @@ impl DesktopApp {
                 | AppEvent::SnippetSaved { .. }
                 | AppEvent::SnippetDeleted { .. }
                 | AppEvent::HostReconnectRequested { .. }
-                | AppEvent::HostReconnected { .. } => {}
+                | AppEvent::HostReconnected { .. }
+                | AppEvent::PluginSettingsUpdated
+                | AppEvent::PluginValidationFailed { .. }
+                | AppEvent::PluginReloadRequested
+                | AppEvent::PluginReloaded { .. }
+                | AppEvent::PluginReloadFailed { .. } => {}
             }
         }
     }
@@ -2816,16 +2821,21 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
 
     // Overlay layer 6: Settings Modal & ~/.ssh/config Diagnostics Modal.
     if app.app_state.shell_ui.settings_open {
+        let plugin_status = app.app_state.plugin_runtime.status_projection();
         ui_overlays::build_settings_modal(
             app.app_state.shell_ui.settings_tab,
             app.app_state.shell_ui.theme_mode,
             system_dark,
             &app.app_state.vault_status,
             &app.app_state.shell_ui.vault_security,
+            app.app_state.plugin_runtime.settings(),
+            &plugin_status,
+            &app.app_state.shell_ui.plugin_settings_ui,
             tokens,
             |app: &mut DesktopApp, tab: SettingsTab, _tx: &mut Tx| {
                 if app.app_state.shell_ui.settings_tab != tab {
                     app.app_state.shell_ui.vault_security.clear_form();
+                    app.app_state.shell_ui.plugin_settings_ui.clear_transient();
                 }
                 app.app_state.shell_ui.settings_tab = tab;
             },
@@ -2843,6 +2853,9 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                     TickInput::Command(AppCommand::SetSyncRightDrawerAcrossTabs { enabled }),
                     tx,
                 );
+            },
+            |app: &mut DesktopApp, cmd: AppCommand, tx: &mut Tx| {
+                app.dispatch_input(TickInput::Command(cmd), tx);
             },
             submit_settings_master_password,
             disable_settings_master_password,

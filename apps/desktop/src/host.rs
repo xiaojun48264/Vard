@@ -1008,6 +1008,10 @@ impl VaultHost for DesktopHost {
         self.vault.status()
     }
 
+    fn plugin_settings(&self) -> app_kernel::PluginSettings {
+        self.vault.plugin_settings()
+    }
+
     fn host_summaries(&self) -> Vec<HostSummary> {
         self.vault.host_summaries()
     }

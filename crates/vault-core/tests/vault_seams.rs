@@ -737,6 +737,7 @@ fn vault_data_merge_from_remaps_colliding_ids_deduplicates_and_preserves_local_s
             auto_lock_timeout_secs: Some(300),
             managed_ssh_config_export_enabled: true,
             sync_right_drawer_across_tabs: true,
+            ..VaultSettings::default()
         },
     };
 
@@ -845,6 +846,7 @@ fn vault_data_merge_from_remaps_colliding_ids_deduplicates_and_preserves_local_s
             auto_lock_timeout_secs: Some(3600),
             managed_ssh_config_export_enabled: false,
             sync_right_drawer_across_tabs: false,
+            ..VaultSettings::default()
         },
     };
 
@@ -966,4 +968,77 @@ fn encrypted_backup_errors_are_localized_without_internal_jargon() {
             "backup envelope error must not contain `{forbidden}`: {non_backup_msg}"
         );
     }
+}
+
+#[test]
+fn vault_plugin_settings_deserialize_backward_compatibly_and_roundtrip_encrypted_persistence() {
+    use app_kernel::{
+        CustomDangerRule, CustomLogHighlightRule, DangerSeverity, HighlightColorPreset,
+        PluginSettings,
+    };
+    use vault_core::VaultData;
+
+    // 1. Legacy VaultData JSON without `settings.plugins` must default all 3 plugins to enabled.
+    let legacy_json = r#"{
+        "schema_version": 1,
+        "groups": [],
+        "hosts": [],
+        "snippets": [],
+        "tunnels": [],
+        "settings": {
+            "auto_lock_timeout_secs": 900,
+            "managed_ssh_config_export_enabled": false,
+            "sync_right_drawer_across_tabs": true
+        }
+    }"#;
+    let decoded: VaultData =
+        serde_json::from_str(legacy_json).expect("legacy VaultData JSON must deserialize");
+    assert_eq!(decoded.settings.plugins, PluginSettings::default());
+    assert!(decoded.settings.plugins.danger_guard_enabled);
+    assert!(decoded.settings.plugins.log_highlighter_enabled);
+    assert!(decoded.settings.plugins.auto_expect_enabled);
+    assert!(decoded.settings.plugins.custom_danger_rules.is_empty());
+    assert!(
+        decoded
+            .settings
+            .plugins
+            .custom_log_highlight_rules
+            .is_empty()
+    );
+
+    // 2. Modified plugin toggles and custom rules must persist cleanly across encrypted Vault save/open.
+    let dir = TempDir::new().expect("tempdir");
+    let vault_path = dir.path().join("plugins-vault.vard");
+    let store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+    let mut session =
+        VaultSession::init_default(&vault_path, Arc::clone(&store), 0.0).expect("init vault");
+
+    let custom_settings = PluginSettings {
+        danger_guard_enabled: false,
+        log_highlighter_enabled: true,
+        auto_expect_enabled: false,
+        custom_danger_rules: vec![CustomDangerRule {
+            id: "custom-danger-1".to_owned(),
+            pattern: r"redis-cli\s+flushall".to_owned(),
+            severity: DangerSeverity::Critical,
+            reason: "禁止清空 Redis 全库".to_owned(),
+        }],
+        custom_log_highlight_rules: vec![CustomLogHighlightRule {
+            id: "custom-highlight-1".to_owned(),
+            keyword: "DEPLOY_FAIL".to_owned(),
+            color: HighlightColorPreset::Magenta,
+            case_sensitive: true,
+            bold: true,
+        }],
+    };
+    session.data_mut().expect("unlocked").settings.plugins = custom_settings.clone();
+    session.save().expect("save vault with plugin settings");
+    drop(session);
+
+    let reopened =
+        VaultSession::open(&vault_path, store, 10.0).expect("reopen vault with plugin settings");
+    assert_eq!(
+        reopened.data().expect("unlocked").settings.plugins,
+        custom_settings
+    );
 }

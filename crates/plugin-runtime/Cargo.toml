@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 app-kernel.workspace = true
 crossbeam-channel.workspace = true
+regex.workspace = true
 rune-psychoscript.workspace = true
 thiserror.workspace = true
 vt-core.workspace = true

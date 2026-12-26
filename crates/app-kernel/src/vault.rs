@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroize;
 
 use crate::{
-    AppCommand, AppEvent, Environment, GroupId, HostId, SnippetDraft, SnippetId, SnippetSummary,
-    TunnelDraft, TunnelId, TunnelSpec,
+    AppCommand, AppEvent, Environment, GroupId, HostId, PluginSettings, SnippetDraft, SnippetId,
+    SnippetSummary, TunnelDraft, TunnelId, TunnelSpec,
 };
 
 /// Unlock mode governing how the **Vault** DEK is wrapped.
@@ -218,6 +218,9 @@ impl fmt::Debug for RedactedString {
 /// signaling (`ADR-0002`, `ADR-0003`).
 pub trait VaultHost {
     fn vault_status(&self) -> VaultStatusProjection;
+    fn plugin_settings(&self) -> PluginSettings {
+        PluginSettings::default()
+    }
     fn host_summaries(&self) -> Vec<HostSummary>;
     fn group_summaries(&self) -> Vec<HostGroupSummary> {
         Vec::new()

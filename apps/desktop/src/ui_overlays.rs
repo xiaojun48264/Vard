@@ -4,7 +4,9 @@
 use std::collections::HashMap;
 
 use app_kernel::{
-    BackupImportMode, Environment, GroupId, HostId, HostSummary, PaneId, TabId, VaultHost,
+    AppCommand, BackupImportMode, BuiltInRuleSummary, DangerSeverity, Environment, GroupId,
+    HighlightColorPreset, HostId, HostSummary, PaneId, PluginKind, PluginRuntimeStatusProjection,
+    PluginSettings, TabId, VaultHost,
 };
 use app_kit::{EnvironmentTokens, icons};
 use rune::{
@@ -53,6 +55,30 @@ pub const SETTINGS_AUTOLOCK_15M_BTN_KEY: &str = "settings-autolock-15m";
 pub const SETTINGS_AUTOLOCK_30M_BTN_KEY: &str = "settings-autolock-30m";
 pub const SETTINGS_AUTOLOCK_60M_BTN_KEY: &str = "settings-autolock-60m";
 pub const SETTINGS_THEME_INDICATOR_KEY: &str = "settings-theme-indicator";
+pub const SETTINGS_NAV_PLUGINS_KEY: &str = "settings-nav-plugins";
+pub const SETTINGS_PLUGIN_DANGER_TOGGLE_KEY: &str = "settings-plugin-toggle-danger-guard";
+pub const SETTINGS_PLUGIN_LOG_TOGGLE_KEY: &str = "settings-plugin-toggle-log-highlighter";
+pub const SETTINGS_PLUGIN_AUTO_EXPECT_TOGGLE_KEY: &str = "settings-plugin-toggle-auto-expect";
+pub const SETTINGS_PLUGIN_DANGER_DISABLED_WARNING_KEY: &str =
+    "settings-plugin-danger-disabled-banner";
+pub const SETTINGS_PLUGIN_DANGER_EXPAND_KEY: &str = "settings-plugin-danger-rules-toggle";
+pub const SETTINGS_PLUGIN_DANGER_RULES_KEY: &str = "settings-plugin-danger-rules-panel";
+pub const SETTINGS_PLUGIN_DANGER_PATTERN_INPUT_KEY: &str = "settings-plugin-danger-pattern-input";
+pub const SETTINGS_PLUGIN_DANGER_REASON_INPUT_KEY: &str = "settings-plugin-danger-reason-input";
+pub const SETTINGS_DANGER_ADD_BTN_KEY: &str = "settings-plugin-danger-add-btn";
+pub const SETTINGS_DANGER_ERROR_KEY: &str = "settings-plugin-danger-error";
+pub const SETTINGS_PLUGIN_LOG_EXPAND_KEY: &str = "settings-plugin-log-rules-toggle";
+pub const SETTINGS_PLUGIN_LOG_RULES_KEY: &str = "settings-plugin-log-rules-panel";
+pub const SETTINGS_PLUGIN_LOG_KEYWORD_INPUT_KEY: &str = "settings-plugin-log-keyword-input";
+pub const SETTINGS_PLUGIN_LOG_CASE_TOGGLE_KEY: &str = "settings-plugin-log-case-toggle";
+pub const SETTINGS_LOG_ADD_BTN_KEY: &str = "settings-plugin-log-add-btn";
+pub const SETTINGS_LOG_ERROR_KEY: &str = "settings-plugin-log-error";
+pub const SETTINGS_PLUGIN_AUTO_EXPECT_RULES_TOGGLE_KEY: &str =
+    "settings-plugin-auto-expect-rules-toggle";
+pub const SETTINGS_PLUGIN_RELOAD_CARD_KEY: &str = "settings-plugin-reload-card";
+pub const SETTINGS_PLUGIN_RELOAD_BTN_KEY: &str = "settings-plugin-reload-btn";
+pub const SETTINGS_PLUGIN_RELOAD_ERROR_KEY: &str = "settings-plugin-reload-error";
+pub const SETTINGS_PLUGIN_RELOAD_NOTICE_KEY: &str = "settings-plugin-reload-notice";
 
 /// Minimum required character length for a Vault master password.
 pub const MIN_MASTER_PASSWORD_CHARS: usize = 6;
@@ -408,6 +434,35 @@ pub struct DeleteConfirmState {
     pub target: PendingDeleteTarget,
 }
 
+/// Transient UI state for Settings → 插件与安全 (collapsible rule inspectors, custom rule inputs,
+/// inline validation errors, and hot-reload status notice).
+#[derive(Debug, Default)]
+pub struct PluginSettingsFormState {
+    pub danger_rules_expanded: bool,
+    pub log_rules_expanded: bool,
+    pub auto_expect_rules_expanded: bool,
+    pub danger_pattern_edit: TextEdit,
+    pub danger_reason_edit: TextEdit,
+    pub danger_severity: DangerSeverity,
+    pub danger_error: Option<String>,
+    pub log_keyword_edit: TextEdit,
+    pub log_color: HighlightColorPreset,
+    pub log_case_sensitive: bool,
+    pub log_error: Option<String>,
+    pub reload_notice: Option<String>,
+}
+
+impl PluginSettingsFormState {
+    pub fn clear_transient(&mut self) {
+        self.danger_pattern_edit.replace_text("");
+        self.danger_reason_edit.replace_text("");
+        self.danger_error = None;
+        self.log_keyword_edit.replace_text("");
+        self.log_error = None;
+        self.reload_notice = None;
+    }
+}
+
 /// Desktop shell transient UI state (popovers, modals, drawer tab, launch mode, context menu).
 #[derive(Debug, Default)]
 pub struct DesktopShellUi {
@@ -421,6 +476,7 @@ pub struct DesktopShellUi {
     pub settings_tab: SettingsTab,
     pub vault_security: VaultSecurityFormState,
     pub vault_backup: VaultBackupModalState,
+    pub plugin_settings_ui: PluginSettingsFormState,
     pub ssh_diag_open: bool,
     pub launch_mode: bool,
     pub launch_input: String,
@@ -453,6 +509,7 @@ impl DesktopShellUi {
     pub fn close_settings(&mut self) {
         self.settings_open = false;
         self.vault_security.clear_form();
+        self.plugin_settings_ui.clear_transient();
         if !self.vault_backup.in_flight {
             self.vault_backup.close();
         }
@@ -1706,10 +1763,14 @@ pub fn build_settings_modal(
     system_dark: bool,
     vault_status: &app_kernel::VaultStatusProjection,
     vault_security: &VaultSecurityFormState,
+    plugin_settings: &PluginSettings,
+    plugin_status: &PluginRuntimeStatusProjection,
+    plugin_ui: &PluginSettingsFormState,
     tokens: &EnvironmentTokens,
     on_select_tab: impl Fn(&mut DesktopApp, SettingsTab, &mut Tx) + Copy + 'static,
     on_select_theme: impl Fn(&mut DesktopApp, ThemeMode, &mut Tx) + Copy + 'static,
     on_toggle_sync_right_drawer: impl Fn(&mut DesktopApp, bool, &mut Tx) + Copy + 'static,
+    on_plugin_command: impl Fn(&mut DesktopApp, AppCommand, &mut Tx) + Copy + 'static,
     on_submit_master_password: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
     on_disable_master_password: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
     on_select_auto_lock_timeout: impl Fn(&mut DesktopApp, Option<u64>, &mut Tx) + Copy + 'static,
@@ -2004,22 +2065,13 @@ pub fn build_settings_modal(
                             .build(&tokens.kit),
                     ),
             ),
-        SettingsTab::Plugins => col()
-            .key("settings-tab-body-plugins")
-            .w_full()
-            .min_w(0.0)
-            .gap(8.0)
-            .child(plugin_row("danger-guard", "发送高危命令前弹窗确认", tokens))
-            .child(plugin_row(
-                "log-highlighter",
-                "日志关键字与错误着色",
-                tokens,
-            ))
-            .child(plugin_row(
-                "auto-expect",
-                "堡垒机与交互菜单自动应答",
-                tokens,
-            )),
+        SettingsTab::Plugins => build_plugins_settings_tab(
+            plugin_settings,
+            plugin_status,
+            plugin_ui,
+            tokens,
+            on_plugin_command,
+        ),
         SettingsTab::Binds => col()
             .key("settings-tab-body-binds")
             .w_full()
@@ -3284,17 +3336,901 @@ pub fn build_vault_backup_modal(
     );
 }
 
-fn plugin_row(name: &str, desc: &str, tokens: &EnvironmentTokens) -> El {
-    row()
+fn build_plugins_settings_tab(
+    plugin_settings: &PluginSettings,
+    plugin_status: &PluginRuntimeStatusProjection,
+    plugin_ui: &PluginSettingsFormState,
+    tokens: &EnvironmentTokens,
+    on_plugin_command: impl Fn(&mut DesktopApp, AppCommand, &mut Tx) + Copy + 'static,
+) -> El {
+    let mut tab_col = col()
+        .key("settings-tab-body-plugins")
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0);
+
+    // ---- 1. Danger Guard card ----
+    let dg_enabled = plugin_settings.danger_guard_enabled;
+    let built_in_dg = plugin_runtime::built_in_danger_guard_rules();
+    let custom_dg_count = plugin_settings.custom_danger_rules.len();
+    let mut dg_card = col()
+        .key("settings-plugin-card-danger-guard")
         .w_full()
         .min_w(0.0)
         .px(12.0)
-        .py(9.0)
-        .gap(10.0)
+        .py(10.0)
+        .gap(8.0)
         .radius(8.0)
-        .items_center()
         .fill(tokens.surface_bg)
         .border(1.0, tokens.border_hairline)
+        .child(plugin_card_header(
+            "danger-guard",
+            "高危命令拦截：回车、粘贴与多窗格广播发送前弹窗二次确认",
+            SETTINGS_PLUGIN_DANGER_TOGGLE_KEY,
+            "切换 danger-guard 插件",
+            PluginKind::DangerGuard,
+            dg_enabled,
+            tokens,
+            on_plugin_command,
+        ));
+
+    if !dg_enabled {
+        dg_card = dg_card.child(
+            el().key(SETTINGS_PLUGIN_DANGER_DISABLED_WARNING_KEY)
+                .w_full()
+                .px(10.0)
+                .py(7.0)
+                .radius(6.0)
+                .fill(tokens.warn_bg)
+                .child(
+                    text("高危命令拦截已关闭：终端回车、粘贴与多窗格广播将不再弹出二次确认，请谨慎操作生产环境。")
+                        .font(TextStyle::new(11.0, 500.0).lh(16.0))
+                        .color(tokens.warn_fg)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    }
+
+    dg_card = dg_card.child(collapsible_rules_toggle(
+        SETTINGS_PLUGIN_DANGER_EXPAND_KEY,
+        &format!(
+            "规则列表（内置 {} 条 · 自定义 {} 条）",
+            built_in_dg.len(),
+            custom_dg_count
+        ),
+        plugin_ui.danger_rules_expanded,
+        tokens,
+        |app: &mut DesktopApp, _tx: &mut Tx| {
+            app.app_state
+                .shell_ui
+                .plugin_settings_ui
+                .danger_rules_expanded = !app
+                .app_state
+                .shell_ui
+                .plugin_settings_ui
+                .danger_rules_expanded;
+        },
+    ));
+
+    if plugin_ui.danger_rules_expanded {
+        let mut rules_panel = col()
+            .key(SETTINGS_PLUGIN_DANGER_RULES_KEY)
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .pt(4.0);
+
+        if !plugin_settings.custom_danger_rules.is_empty() {
+            let mut custom_col = col()
+                .key("settings-plugin-danger-custom-list")
+                .w_full()
+                .min_w(0.0)
+                .gap(4.0)
+                .child(
+                    text("自定义正则规则")
+                        .font(TextStyle::new(10.5, 600.0))
+                        .color(tokens.fg_secondary),
+                );
+            for rule in &plugin_settings.custom_danger_rules {
+                let rule_id = rule.id.clone();
+                let desc = if rule.reason.is_empty() {
+                    "自定义高危命令拦截规则".to_owned()
+                } else {
+                    rule.reason.clone()
+                };
+                custom_col = custom_col.child(
+                    row()
+                        .key(format!("settings-plugin-danger-rule-{}", rule.id))
+                        .w_full()
+                        .min_w(0.0)
+                        .px(8.0)
+                        .py(6.0)
+                        .gap(8.0)
+                        .radius(6.0)
+                        .items_center()
+                        .fill(tokens.chrome_bg)
+                        .border(1.0, tokens.border_hairline)
+                        .child(
+                            col()
+                                .w(0.0)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(
+                                    row()
+                                        .w_full()
+                                        .min_w(0.0)
+                                        .gap(6.0)
+                                        .items_center()
+                                        .child(
+                                            text(rule.pattern.clone())
+                                                .font(TextStyle::new(11.0, 500.0).mono())
+                                                .color(tokens.terminal_fg)
+                                                .truncate()
+                                                .shrink(),
+                                        )
+                                        .child(
+                                            el().px(5.0)
+                                                .py(1.5)
+                                                .radius(3.0)
+                                                .fill(tokens.err_bg)
+                                                .child(
+                                                    text(rule.severity.badge_label())
+                                                        .font(TextStyle::new(9.0, 700.0).mono())
+                                                        .color(tokens.err_fg),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    text(desc)
+                                        .font(TextStyle::new(10.5, 400.0).lh(14.0))
+                                        .color(tokens.fg_muted)
+                                        .w_full()
+                                        .wrap(),
+                                ),
+                        )
+                        .child(
+                            el().key(format!("settings-plugin-danger-remove-{}", rule.id))
+                                .role("button")
+                                .label(format!("删除规则 {}", rule.pattern))
+                                .h(22.0)
+                                .px(8.0)
+                                .radius(4.0)
+                                .items_center()
+                                .justify_center()
+                                .fill(tokens.surface_bg)
+                                .border(1.0, tokens.border_strong)
+                                .hover_fill(tokens.err_bg)
+                                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                    on_plugin_command(
+                                        app,
+                                        AppCommand::RemoveCustomDangerRule {
+                                            rule_id: rule_id.clone(),
+                                        },
+                                        tx,
+                                    );
+                                })
+                                .child(
+                                    text("删除")
+                                        .font(TextStyle::new(10.5, 500.0))
+                                        .color(tokens.err_fg)
+                                        .single_line(),
+                                ),
+                        ),
+                );
+            }
+            rules_panel = rules_panel.child(custom_col);
+        }
+
+        let severity_row = row()
+            .key("settings-plugin-danger-severity-row")
+            .w_full()
+            .gap(6.0)
+            .items_center()
+            .child(
+                text("风险级别")
+                    .font(TextStyle::new(10.5, 500.0))
+                    .color(tokens.fg_muted),
+            )
+            .child(severity_chip(
+                DangerSeverity::Medium,
+                "中",
+                plugin_ui.danger_severity == DangerSeverity::Medium,
+                tokens,
+            ))
+            .child(severity_chip(
+                DangerSeverity::High,
+                "高",
+                plugin_ui.danger_severity == DangerSeverity::High,
+                tokens,
+            ))
+            .child(severity_chip(
+                DangerSeverity::Critical,
+                "严重",
+                plugin_ui.danger_severity == DangerSeverity::Critical,
+                tokens,
+            ));
+
+        let pattern_input = row()
+            .key(SETTINGS_PLUGIN_DANGER_PATTERN_INPUT_KEY)
+            .w_full()
+            .h(28.0)
+            .px(8.0)
+            .items_center()
+            .radius(5.0)
+            .fill(tokens.surface_bg)
+            .border(1.0, tokens.border_strong)
+            .child(
+                el().w(0.0).grow(1.0).min_w(0.0).child(
+                    TextInput::new(&plugin_ui.danger_pattern_edit)
+                        .label("自定义正则表达式")
+                        .placeholder("自定义正则表达式，例如：\\btruncate\\s+table\\b")
+                        .plain()
+                        .width(None)
+                        .height(22.0)
+                        .text_style(TextStyle::new(11.5, 400.0).mono().lh(17.0))
+                        .on_edit(|app: &mut DesktopApp| {
+                            &mut app
+                                .app_state
+                                .shell_ui
+                                .plugin_settings_ui
+                                .danger_pattern_edit
+                        })
+                        .on_change(|app: &mut DesktopApp, _tx: &mut Tx| {
+                            app.app_state.shell_ui.plugin_settings_ui.danger_error = None;
+                        })
+                        .on_submit(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            let ui = &app.app_state.shell_ui.plugin_settings_ui;
+                            let cmd = AppCommand::AddCustomDangerRule {
+                                pattern: ui.danger_pattern_edit.text.clone(),
+                                severity: ui.danger_severity,
+                                reason: ui.danger_reason_edit.text.clone(),
+                            };
+                            on_plugin_command(app, cmd, tx);
+                        })
+                        .build(&tokens.kit),
+                ),
+            );
+
+        let reason_input = row()
+            .key(SETTINGS_PLUGIN_DANGER_REASON_INPUT_KEY)
+            .w_full()
+            .h(28.0)
+            .px(8.0)
+            .items_center()
+            .radius(5.0)
+            .fill(tokens.surface_bg)
+            .border(1.0, tokens.border_strong)
+            .child(
+                el().w(0.0).grow(1.0).min_w(0.0).child(
+                    TextInput::new(&plugin_ui.danger_reason_edit)
+                        .label("拦截说明")
+                        .placeholder("拦截说明（可选）")
+                        .plain()
+                        .width(None)
+                        .height(22.0)
+                        .text_style(TextStyle::new(11.5, 400.0).lh(17.0))
+                        .on_edit(|app: &mut DesktopApp| {
+                            &mut app.app_state.shell_ui.plugin_settings_ui.danger_reason_edit
+                        })
+                        .on_submit(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            let ui = &app.app_state.shell_ui.plugin_settings_ui;
+                            let cmd = AppCommand::AddCustomDangerRule {
+                                pattern: ui.danger_pattern_edit.text.clone(),
+                                severity: ui.danger_severity,
+                                reason: ui.danger_reason_edit.text.clone(),
+                            };
+                            on_plugin_command(app, cmd, tx);
+                        })
+                        .build(&tokens.kit),
+                ),
+            );
+
+        let add_dg_form = col()
+            .key("settings-plugin-danger-add-form")
+            .w_full()
+            .min_w(0.0)
+            .px(8.0)
+            .py(8.0)
+            .gap(6.0)
+            .radius(6.0)
+            .fill(tokens.chrome_bg)
+            .border(1.0, tokens.border_hairline)
+            .child(
+                text("新增自定义拦截规则")
+                    .font(TextStyle::new(10.5, 600.0))
+                    .color(tokens.fg_secondary),
+            )
+            .child(pattern_input)
+            .child(reason_input)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .items_center()
+                    .child(col().w(0.0).grow(1.0).min_w(0.0).child(severity_row))
+                    .child(
+                        el().key(SETTINGS_DANGER_ADD_BTN_KEY)
+                            .role("button")
+                            .label("添加高危拦截规则")
+                            .h(26.0)
+                            .px(10.0)
+                            .radius(5.0)
+                            .items_center()
+                            .justify_center()
+                            .fill(tokens.btn_primary_bg)
+                            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                let ui = &app.app_state.shell_ui.plugin_settings_ui;
+                                let cmd = AppCommand::AddCustomDangerRule {
+                                    pattern: ui.danger_pattern_edit.text.clone(),
+                                    severity: ui.danger_severity,
+                                    reason: ui.danger_reason_edit.text.clone(),
+                                };
+                                on_plugin_command(app, cmd, tx);
+                            })
+                            .child(
+                                text("添加规则")
+                                    .font(TextStyle::new(11.0, 600.0))
+                                    .color(tokens.btn_primary_fg)
+                                    .single_line(),
+                            ),
+                    ),
+            );
+
+        rules_panel = rules_panel.child(add_dg_form);
+        if let Some(err) = plugin_ui.danger_error.as_deref() {
+            rules_panel = rules_panel.child(
+                el().key(SETTINGS_DANGER_ERROR_KEY)
+                    .w_full()
+                    .px(10.0)
+                    .py(6.0)
+                    .radius(6.0)
+                    .fill(tokens.err_bg)
+                    .child(
+                        text(err)
+                            .font(TextStyle::new(11.0, 500.0).lh(15.0))
+                            .color(tokens.err_fg)
+                            .w_full()
+                            .wrap(),
+                    ),
+            );
+        }
+        rules_panel = rules_panel.child(built_in_rules_list("danger", built_in_dg, tokens));
+        dg_card = dg_card.child(rules_panel);
+    }
+
+    tab_col = tab_col.child(dg_card);
+
+    // ---- 2. Log Highlighter card ----
+    let lh_enabled = plugin_settings.log_highlighter_enabled;
+    let built_in_lh = plugin_runtime::built_in_log_highlighter_rules();
+    let custom_lh_count = plugin_settings.custom_log_highlight_rules.len();
+    let mut lh_card = col()
+        .key("settings-plugin-card-log-highlighter")
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .child(plugin_card_header(
+            "log-highlighter",
+            "终端日志关键字、报错、IP 与状态码增量着色",
+            SETTINGS_PLUGIN_LOG_TOGGLE_KEY,
+            "切换 log-highlighter 插件",
+            PluginKind::LogHighlighter,
+            lh_enabled,
+            tokens,
+            on_plugin_command,
+        ))
+        .child(collapsible_rules_toggle(
+            SETTINGS_PLUGIN_LOG_EXPAND_KEY,
+            &format!(
+                "高亮规则（内置 {} 条 · 自定义 {} 条）",
+                built_in_lh.len(),
+                custom_lh_count
+            ),
+            plugin_ui.log_rules_expanded,
+            tokens,
+            |app: &mut DesktopApp, _tx: &mut Tx| {
+                app.app_state.shell_ui.plugin_settings_ui.log_rules_expanded =
+                    !app.app_state.shell_ui.plugin_settings_ui.log_rules_expanded;
+            },
+        ));
+
+    if plugin_ui.log_rules_expanded {
+        let mut rules_panel = col()
+            .key(SETTINGS_PLUGIN_LOG_RULES_KEY)
+            .w_full()
+            .min_w(0.0)
+            .gap(6.0)
+            .pt(4.0);
+
+        if !plugin_settings.custom_log_highlight_rules.is_empty() {
+            let mut custom_col = col()
+                .key("settings-plugin-log-custom-list")
+                .w_full()
+                .min_w(0.0)
+                .gap(4.0)
+                .child(
+                    text("自定义关键字规则")
+                        .font(TextStyle::new(10.5, 600.0))
+                        .color(tokens.fg_secondary),
+                );
+            for rule in &plugin_settings.custom_log_highlight_rules {
+                let rule_id = rule.id.clone();
+                let (r, g, b) = rule.color.swatch_rgb();
+                let swatch = Color::srgb_u8(r, g, b);
+                let case_label = if rule.case_sensitive {
+                    "区分大小写"
+                } else {
+                    "忽略大小写"
+                };
+                custom_col = custom_col.child(
+                    row()
+                        .key(format!("settings-plugin-log-rule-{}", rule.id))
+                        .w_full()
+                        .min_w(0.0)
+                        .px(8.0)
+                        .py(6.0)
+                        .gap(8.0)
+                        .radius(6.0)
+                        .items_center()
+                        .fill(tokens.chrome_bg)
+                        .border(1.0, tokens.border_hairline)
+                        .child(el().size(10.0, 10.0).radius(3.0).fill(swatch))
+                        .child(
+                            col()
+                                .w(0.0)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(1.0)
+                                .child(
+                                    text(rule.keyword.clone())
+                                        .font(TextStyle::new(11.0, 500.0).mono())
+                                        .color(tokens.terminal_fg)
+                                        .truncate(),
+                                )
+                                .child(
+                                    text(format!("{} · {}", rule.color.label_zh(), case_label))
+                                        .font(TextStyle::new(10.0, 400.0))
+                                        .color(tokens.fg_muted),
+                                ),
+                        )
+                        .child(
+                            el().key(format!("settings-plugin-log-remove-{}", rule.id))
+                                .role("button")
+                                .label(format!("删除高亮关键字 {}", rule.keyword))
+                                .h(22.0)
+                                .px(8.0)
+                                .radius(4.0)
+                                .items_center()
+                                .justify_center()
+                                .fill(tokens.surface_bg)
+                                .border(1.0, tokens.border_strong)
+                                .hover_fill(tokens.err_bg)
+                                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                    on_plugin_command(
+                                        app,
+                                        AppCommand::RemoveCustomLogHighlightRule {
+                                            rule_id: rule_id.clone(),
+                                        },
+                                        tx,
+                                    );
+                                })
+                                .child(
+                                    text("删除")
+                                        .font(TextStyle::new(10.5, 500.0))
+                                        .color(tokens.err_fg)
+                                        .single_line(),
+                                ),
+                        ),
+                );
+            }
+            rules_panel = rules_panel.child(custom_col);
+        }
+
+        let mut color_row = row()
+            .key("settings-plugin-log-color-row")
+            .w_full()
+            .gap(5.0)
+            .items_center()
+            .child(
+                text("着色")
+                    .font(TextStyle::new(10.5, 500.0))
+                    .color(tokens.fg_muted),
+            );
+        for preset in HighlightColorPreset::ALL {
+            let active = plugin_ui.log_color == preset;
+            let (r, g, b) = preset.swatch_rgb();
+            color_row = color_row.child(
+                el().key(format!("settings-plugin-log-color-{}", preset.key_suffix()))
+                    .role("button")
+                    .label(format!("高亮颜色 {}", preset.label_zh()))
+                    .h(22.0)
+                    .px(6.0)
+                    .radius(4.0)
+                    .items_center()
+                    .justify_center()
+                    .fill(if active {
+                        tokens.active_bg
+                    } else {
+                        tokens.surface_bg
+                    })
+                    .border(
+                        1.0,
+                        if active {
+                            tokens.btn_primary_bg
+                        } else {
+                            tokens.border_hairline
+                        },
+                    )
+                    .on_press(move |app: &mut DesktopApp, _tx: &mut Tx| {
+                        app.app_state.shell_ui.plugin_settings_ui.log_color = preset;
+                    })
+                    .child(
+                        row()
+                            .gap(4.0)
+                            .items_center()
+                            .child(
+                                el().size(8.0, 8.0)
+                                    .radius(2.0)
+                                    .fill(Color::srgb_u8(r, g, b)),
+                            )
+                            .child(
+                                text(preset.label_zh())
+                                    .font(TextStyle::new(10.0, 500.0))
+                                    .color(tokens.terminal_fg)
+                                    .single_line(),
+                            ),
+                    ),
+            );
+        }
+
+        let kw_input = row()
+            .key(SETTINGS_PLUGIN_LOG_KEYWORD_INPUT_KEY)
+            .w_full()
+            .h(28.0)
+            .px(8.0)
+            .items_center()
+            .radius(5.0)
+            .fill(tokens.surface_bg)
+            .border(1.0, tokens.border_strong)
+            .child(
+                el().w(0.0).grow(1.0).min_w(0.0).child(
+                    TextInput::new(&plugin_ui.log_keyword_edit)
+                        .label("自定义高亮关键字")
+                        .placeholder("自定义关键字，例如：OOMKilled / SLOW_QUERY")
+                        .plain()
+                        .width(None)
+                        .height(22.0)
+                        .text_style(TextStyle::new(11.5, 400.0).mono().lh(17.0))
+                        .on_edit(|app: &mut DesktopApp| {
+                            &mut app.app_state.shell_ui.plugin_settings_ui.log_keyword_edit
+                        })
+                        .on_change(|app: &mut DesktopApp, _tx: &mut Tx| {
+                            app.app_state.shell_ui.plugin_settings_ui.log_error = None;
+                        })
+                        .on_submit(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            let ui = &app.app_state.shell_ui.plugin_settings_ui;
+                            let cmd = AppCommand::AddCustomLogHighlightRule {
+                                keyword: ui.log_keyword_edit.text.clone(),
+                                color: ui.log_color,
+                                case_sensitive: ui.log_case_sensitive,
+                            };
+                            on_plugin_command(app, cmd, tx);
+                        })
+                        .build(&tokens.kit),
+                ),
+            );
+
+        let case_sensitive = plugin_ui.log_case_sensitive;
+        let case_switch = app_kit::square_switch(case_sensitive, tokens)
+            .key(SETTINGS_PLUGIN_LOG_CASE_TOGGLE_KEY)
+            .label("区分大小写")
+            .hide_label()
+            .on_toggle_tx(move |app: &mut DesktopApp, _tx: &mut Tx| {
+                app.app_state.shell_ui.plugin_settings_ui.log_case_sensitive = !case_sensitive;
+            })
+            .build(&tokens.kit);
+
+        let add_lh_form = col()
+            .key("settings-plugin-log-add-form")
+            .w_full()
+            .min_w(0.0)
+            .px(8.0)
+            .py(8.0)
+            .gap(6.0)
+            .radius(6.0)
+            .fill(tokens.chrome_bg)
+            .border(1.0, tokens.border_hairline)
+            .child(
+                text("新增自定义高亮关键字")
+                    .font(TextStyle::new(10.5, 600.0))
+                    .color(tokens.fg_secondary),
+            )
+            .child(kw_input)
+            .child(color_row)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .items_center()
+                    .child(case_switch)
+                    .child(
+                        text("区分大小写")
+                            .font(TextStyle::new(10.5, 400.0))
+                            .color(tokens.fg_secondary),
+                    )
+                    .child(spacer())
+                    .child(
+                        el().key(SETTINGS_LOG_ADD_BTN_KEY)
+                            .role("button")
+                            .label("添加高亮关键字规则")
+                            .h(26.0)
+                            .px(10.0)
+                            .radius(5.0)
+                            .items_center()
+                            .justify_center()
+                            .fill(tokens.btn_primary_bg)
+                            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                let ui = &app.app_state.shell_ui.plugin_settings_ui;
+                                let cmd = AppCommand::AddCustomLogHighlightRule {
+                                    keyword: ui.log_keyword_edit.text.clone(),
+                                    color: ui.log_color,
+                                    case_sensitive: ui.log_case_sensitive,
+                                };
+                                on_plugin_command(app, cmd, tx);
+                            })
+                            .child(
+                                text("添加规则")
+                                    .font(TextStyle::new(11.0, 600.0))
+                                    .color(tokens.btn_primary_fg)
+                                    .single_line(),
+                            ),
+                    ),
+            );
+
+        rules_panel = rules_panel.child(add_lh_form);
+        if let Some(err) = plugin_ui.log_error.as_deref() {
+            rules_panel = rules_panel.child(
+                el().key(SETTINGS_LOG_ERROR_KEY)
+                    .w_full()
+                    .px(10.0)
+                    .py(6.0)
+                    .radius(6.0)
+                    .fill(tokens.err_bg)
+                    .child(
+                        text(err)
+                            .font(TextStyle::new(11.0, 500.0).lh(15.0))
+                            .color(tokens.err_fg)
+                            .w_full()
+                            .wrap(),
+                    ),
+            );
+        }
+        rules_panel = rules_panel.child(built_in_rules_list("log", built_in_lh, tokens));
+        lh_card = lh_card.child(rules_panel);
+    }
+
+    tab_col = tab_col.child(lh_card);
+
+    // ---- 3. Auto-Expect card ----
+    let ae_enabled = plugin_settings.auto_expect_enabled;
+    let built_in_ae = plugin_runtime::built_in_auto_expect_rules();
+    let mut ae_card = col()
+        .key("settings-plugin-card-auto-expect")
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .child(plugin_card_header(
+            "auto-expect",
+            "堡垒机二次验证与交互菜单受控自动应答（受速率限制保护）",
+            SETTINGS_PLUGIN_AUTO_EXPECT_TOGGLE_KEY,
+            "切换 auto-expect 插件",
+            PluginKind::AutoExpect,
+            ae_enabled,
+            tokens,
+            on_plugin_command,
+        ))
+        .child(collapsible_rules_toggle(
+            SETTINGS_PLUGIN_AUTO_EXPECT_RULES_TOGGLE_KEY,
+            &format!("内置规则（{} 条）", built_in_ae.len()),
+            plugin_ui.auto_expect_rules_expanded,
+            tokens,
+            |app: &mut DesktopApp, _tx: &mut Tx| {
+                app.app_state
+                    .shell_ui
+                    .plugin_settings_ui
+                    .auto_expect_rules_expanded = !app
+                    .app_state
+                    .shell_ui
+                    .plugin_settings_ui
+                    .auto_expect_rules_expanded;
+            },
+        ));
+    if plugin_ui.auto_expect_rules_expanded {
+        ae_card = ae_card.child(built_in_rules_list("auto-expect", built_in_ae, tokens));
+    }
+    tab_col = tab_col.child(ae_card);
+
+    // ---- 4. Plugin source & hot-reload status card ----
+    let (source_badge, source_bg, source_fg, source_desc) = if let Some(dir) =
+        plugin_status.plugins_dir.as_ref()
+    {
+        let dir_str = dir.display().to_string();
+        if plugin_status.hot_reload_active {
+            (
+                "热重载已开启",
+                tokens.ok_bg,
+                tokens.ok_fg,
+                format!("本地插件目录：{dir_str}（已自动监听变更，支持手动触发重载）"),
+            )
+        } else {
+            (
+                "本地插件目录",
+                tokens.warn_bg,
+                tokens.warn_fg,
+                format!("本地插件目录：{dir_str}（可点击右侧按钮手动重新加载脚本）"),
+            )
+        }
+    } else {
+        (
+                "内置规则",
+                tokens.chrome_bg,
+                tokens.fg_secondary,
+                "当前运行编译内置插件（默认安全模式）。如需本地热重载，请使用 --plugin-hot 或 --plugins-dir 启动。".to_owned(),
+            )
+    };
+
+    let reload_meta = if plugin_status.reload_generation > 0 {
+        format!("已成功重载 {} 次", plugin_status.reload_generation)
+    } else if plugin_status.plugins_dir.is_some() {
+        "尚未触发热重载".to_owned()
+    } else {
+        "无需重载".to_owned()
+    };
+
+    let mut reload_header = row().w_full().min_w(0.0).gap(8.0).items_center().child(
+        col()
+            .w(0.0)
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(3.0)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .items_center()
+                    .child(
+                        text("插件来源与热重载")
+                            .font(TextStyle::new(12.0, 500.0))
+                            .color(tokens.terminal_fg),
+                    )
+                    .child(
+                        el().px(6.0).py(1.5).radius(4.0).fill(source_bg).child(
+                            text(source_badge)
+                                .font(TextStyle::new(9.5, 600.0))
+                                .color(source_fg),
+                        ),
+                    ),
+            )
+            .child(
+                text(source_desc)
+                    .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                    .color(tokens.fg_muted)
+                    .w_full()
+                    .wrap(),
+            )
+            .child(
+                text(reload_meta)
+                    .key("settings-plugin-reload-meta")
+                    .font(TextStyle::new(10.5, 500.0).mono())
+                    .color(tokens.fg_secondary),
+            ),
+    );
+
+    if plugin_status.plugins_dir.is_some() {
+        reload_header = reload_header.child(
+            el().key(SETTINGS_PLUGIN_RELOAD_BTN_KEY)
+                .role("button")
+                .label("重新加载插件")
+                .h(28.0)
+                .px(10.0)
+                .radius(6.0)
+                .items_center()
+                .justify_center()
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_strong)
+                .hover_fill(tokens.hover_bg)
+                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    on_plugin_command(app, AppCommand::TriggerPluginReload, tx);
+                })
+                .child(
+                    text("重新加载插件")
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(tokens.terminal_fg)
+                        .single_line(),
+                ),
+        );
+    }
+
+    let mut reload_card = col()
+        .key(SETTINGS_PLUGIN_RELOAD_CARD_KEY)
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .child(reload_header);
+
+    if let Some(err) = plugin_status.last_reload_error.as_deref() {
+        reload_card = reload_card.child(
+            el().key(SETTINGS_PLUGIN_RELOAD_ERROR_KEY)
+                .w_full()
+                .px(10.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(tokens.err_bg)
+                .child(
+                    text(format!("最近重载失败（已保留旧版规则）：{err}"))
+                        .font(TextStyle::new(11.0, 500.0).lh(15.0))
+                        .color(tokens.err_fg)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    } else if let Some(notice) = plugin_ui.reload_notice.as_deref() {
+        reload_card = reload_card.child(
+            el().key(SETTINGS_PLUGIN_RELOAD_NOTICE_KEY)
+                .w_full()
+                .px(10.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(tokens.ok_bg)
+                .child(
+                    text(notice)
+                        .font(TextStyle::new(11.0, 500.0).lh(15.0))
+                        .color(tokens.ok_fg)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    }
+
+    tab_col.child(reload_card)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plugin_card_header(
+    name: &str,
+    desc: &str,
+    toggle_key: &'static str,
+    toggle_label: &'static str,
+    kind: PluginKind,
+    enabled: bool,
+    tokens: &EnvironmentTokens,
+    on_plugin_command: impl Fn(&mut DesktopApp, AppCommand, &mut Tx) + Copy + 'static,
+) -> El {
+    row()
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .items_center()
         .child(
             col()
                 .w(0.0)
@@ -3302,9 +4238,35 @@ fn plugin_row(name: &str, desc: &str, tokens: &EnvironmentTokens) -> El {
                 .min_w(0.0)
                 .gap(2.0)
                 .child(
-                    text(name)
-                        .font(TextStyle::new(12.0, 500.0).mono())
-                        .color(tokens.terminal_fg),
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .items_center()
+                        .child(
+                            text(name)
+                                .font(TextStyle::new(12.0, 500.0).mono())
+                                .color(tokens.terminal_fg),
+                        )
+                        .child(
+                            el().px(5.0)
+                                .py(1.5)
+                                .radius(4.0)
+                                .fill(if enabled {
+                                    tokens.ok_bg
+                                } else {
+                                    tokens.chrome_bg
+                                })
+                                .child(
+                                    text(if enabled { "已启用" } else { "已停用" })
+                                        .font(TextStyle::new(9.5, 600.0))
+                                        .color(if enabled {
+                                            tokens.ok_fg
+                                        } else {
+                                            tokens.fg_muted
+                                        }),
+                                ),
+                        ),
                 )
                 .child(
                     text(desc)
@@ -3315,11 +4277,160 @@ fn plugin_row(name: &str, desc: &str, tokens: &EnvironmentTokens) -> El {
                 ),
         )
         .child(
-            el().px(6.0).py(2.0).radius(4.0).fill(tokens.ok_bg).child(
-                text("已启用")
-                    .font(TextStyle::new(9.5, 600.0).mono())
-                    .color(tokens.ok_fg),
-            ),
+            app_kit::square_switch(enabled, tokens)
+                .key(toggle_key)
+                .label(toggle_label)
+                .hide_label()
+                .on_toggle_tx(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    on_plugin_command(
+                        app,
+                        AppCommand::SetPluginEnabled {
+                            plugin: kind,
+                            enabled: !enabled,
+                        },
+                        tx,
+                    );
+                })
+                .build(&tokens.kit),
+        )
+}
+
+fn collapsible_rules_toggle(
+    key: &'static str,
+    label: &str,
+    expanded: bool,
+    tokens: &EnvironmentTokens,
+    on_toggle: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+) -> El {
+    let chevron = if expanded {
+        &icons::CHEVRON_DOWN
+    } else {
+        &icons::CHEVRON_RIGHT
+    };
+    row()
+        .key(key)
+        .role("button")
+        .label(label.to_owned())
+        .w_full()
+        .min_w(0.0)
+        .h(24.0)
+        .px(6.0)
+        .gap(6.0)
+        .radius(5.0)
+        .items_center()
+        .hover_fill(tokens.hover_bg)
+        .on_press(on_toggle)
+        .child(icon(chevron, 12.0).color(tokens.fg_secondary))
+        .child(
+            text(label.to_owned())
+                .font(TextStyle::new(11.0, 500.0))
+                .color(tokens.fg_secondary),
+        )
+}
+
+fn built_in_rules_list(
+    prefix: &str,
+    rules: &[BuiltInRuleSummary],
+    tokens: &EnvironmentTokens,
+) -> El {
+    let mut list = col()
+        .key(format!("settings-plugin-{prefix}-builtin-list"))
+        .w_full()
+        .min_w(0.0)
+        .gap(4.0)
+        .child(
+            text("内置规则")
+                .font(TextStyle::new(10.5, 600.0))
+                .color(tokens.fg_secondary),
+        );
+    for rule in rules {
+        list = list.child(
+            row()
+                .key(format!("settings-plugin-{prefix}-builtin-{}", rule.id))
+                .w_full()
+                .min_w(0.0)
+                .px(8.0)
+                .py(5.0)
+                .gap(8.0)
+                .radius(5.0)
+                .items_center()
+                .fill(tokens.chrome_bg)
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(
+                            text(rule.label)
+                                .font(TextStyle::new(11.0, 500.0))
+                                .color(tokens.terminal_fg)
+                                .w_full()
+                                .wrap(),
+                        )
+                        .child(
+                            text(rule.pattern_hint)
+                                .font(TextStyle::new(10.0, 400.0).mono())
+                                .color(tokens.fg_muted)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    el().px(5.0)
+                        .py(1.5)
+                        .radius(3.0)
+                        .fill(tokens.surface_bg)
+                        .border(1.0, tokens.border_hairline)
+                        .child(
+                            text(rule.badge)
+                                .font(TextStyle::new(9.0, 600.0).mono())
+                                .color(tokens.fg_secondary),
+                        ),
+                ),
+        );
+    }
+    list
+}
+
+fn severity_chip(
+    severity: DangerSeverity,
+    label: &'static str,
+    active: bool,
+    tokens: &EnvironmentTokens,
+) -> El {
+    el().key(format!("settings-plugin-danger-sev-{}", severity.as_str()))
+        .role("button")
+        .label(format!("风险级别 {label}"))
+        .h(22.0)
+        .px(7.0)
+        .radius(4.0)
+        .items_center()
+        .justify_center()
+        .fill(if active {
+            tokens.active_bg
+        } else {
+            tokens.surface_bg
+        })
+        .border(
+            1.0,
+            if active {
+                tokens.btn_primary_bg
+            } else {
+                tokens.border_hairline
+            },
+        )
+        .on_press(move |app: &mut DesktopApp, _tx: &mut Tx| {
+            app.app_state.shell_ui.plugin_settings_ui.danger_severity = severity;
+        })
+        .child(
+            text(label)
+                .font(TextStyle::new(10.0, if active { 600.0 } else { 400.0 }))
+                .color(if active {
+                    tokens.terminal_fg
+                } else {
+                    tokens.fg_secondary
+                })
+                .single_line(),
         )
 }
 
