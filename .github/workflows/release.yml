@@ -1,0 +1,204 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (without leading v; defaults to Cargo.toml version)"
+        required: false
+        default: ""
+      profile:
+        description: "Cargo build profile (release or release-quick for dry-run)"
+        required: false
+        default: "release"
+        type: choice
+        options:
+          - release
+          - release-quick
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
+
+jobs:
+  package:
+    name: Package ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows (x86_64)
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            artifact: dist-windows-x86_64
+          - name: macOS (arm64)
+            os: macos-latest
+            target: aarch64-apple-darwin
+            artifact: dist-macos-arm64
+          - name: Linux (x86_64)
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            artifact: dist-linux-x86_64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve version and profile
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${{ inputs.version }}" ]]; then
+            VER="${{ inputs.version }}"
+            VER="${VER#v}"
+          else
+            VER="$(awk -F'"' '/^version[[:space:]]*=/ { print $2; exit }' Cargo.toml)"
+          fi
+          PROFILE="${{ inputs.profile }}"
+          PROFILE="${PROFILE:-release}"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "profile=${PROFILE}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Configure Windows CI linker
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          echo "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=link.exe" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Install Linux desktop & packaging dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            dpkg-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libvulkan-dev \
+            libdbus-1-dev \
+            libgtk-3-dev \
+            libfontconfig1-dev \
+            mesa-vulkan-drivers
+
+      - name: Cache libghostty-vt 1.1.0 (Linux)
+        if: runner.os == 'Linux'
+        id: cache-ghostty-vt
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/vard/ghostty-vt/1.1.0/linux-x86_64
+          key: libghostty-vt-1.1.0-linux-x86_64-v1
+
+      - name: Build libghostty-vt 1.1.0 from source (Linux)
+        if: runner.os == 'Linux' && steps.cache-ghostty-vt.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          ZIG_VERSION="0.14.0"
+          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz" -o /tmp/zig.tar.xz
+          tar -xf /tmp/zig.tar.xz -C /tmp
+          export PATH="/tmp/zig-linux-x86_64-${ZIG_VERSION}:$PATH"
+          git clone --depth 1 --branch v1.1.0 https://github.com/ghostty-org/ghostty.git /tmp/ghostty-src
+          cd /tmp/ghostty-src
+          zig build lib-vt -Doptimize=ReleaseFast -Dpic=true
+          OUT_DIR="$HOME/.cache/vard/ghostty-vt/1.1.0/linux-x86_64"
+          mkdir -p "$OUT_DIR/lib"
+          cp -a zig-out/lib/libghostty-vt* "$OUT_DIR/lib/"
+          rm -rf /tmp/ghostty-src /tmp/zig.tar.xz "/tmp/zig-linux-x86_64-${ZIG_VERSION}"
+
+      - name: Export Linux libghostty-vt paths
+        if: runner.os == 'Linux'
+        run: |
+          LIB_ROOT="$HOME/.cache/vard/ghostty-vt/1.1.0/linux-x86_64"
+          echo "GHOSTTY_VT_LIB_DIR=$LIB_ROOT" >> "$GITHUB_ENV"
+          echo "GHOSTTY_VT_PREFER_SHARED=1" >> "$GITHUB_ENV"
+          echo "LD_LIBRARY_PATH=$LIB_ROOT/lib:${LD_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}-${{ steps.meta.outputs.profile }}
+
+      - name: Package Windows release artifacts
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          .\scripts\package-windows.ps1 `
+            -Version "${{ steps.meta.outputs.version }}" `
+            -Profile "${{ steps.meta.outputs.profile }}" `
+            -OutDir "dist"
+
+      - name: Package macOS release artifacts
+        if: runner.os == 'macOS'
+        env:
+          VARD_PROFILE: ${{ steps.meta.outputs.profile }}
+          VARD_OUT_DIR: ${{ github.workspace }}/dist
+        run: bash ./scripts/package-macos.sh "${{ steps.meta.outputs.version }}"
+
+      - name: Package Linux release artifacts
+        if: runner.os == 'Linux'
+        env:
+          VARD_PROFILE: ${{ steps.meta.outputs.profile }}
+          VARD_OUT_DIR: ${{ github.workspace }}/dist
+        run: bash ./scripts/package-linux.sh "${{ steps.meta.outputs.version }}"
+
+      - name: Remove per-platform SHA256SUMS.txt before merge
+        shell: bash
+        run: rm -f dist/SHA256SUMS.txt
+
+      - name: Upload platform artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    name: Assemble SHA256SUMS & Publish Release
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all platform artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate unified SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum * > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload unified release bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: vard-release-bundle
+          path: release-assets/*
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

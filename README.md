@@ -23,9 +23,8 @@ Vard 是一款使用 Rust（Edition 2024）编写的跨平台原生 SSH 工作�
 
 ### 规划中与尚未接入的能力
 
-- **FIDO2 与 U2F 硬件密钥**。`ssh-core` 已实现 OpenSSH `PROTOCOL.u2f` 签名逻辑与 `Fido2Authenticator` 接口（含软件测试实现），系统级 CTAP2、HID 与 WebAuthn 硬件后端尚未接入 `apps/desktop`。
+- **FIDO2 与 U2F 硬件密钥（Unix）**。`ssh-core` 已实现 OpenSSH `PROTOCOL.u2f` 签名逻辑与 Windows 原生 `webauthn.dll` 硬件密钥认证；macOS / Linux 的物理 CTAP2 HID 后端待接入。
 - **Web 前端**。`apps/web/`（wasm32 与 WebGPU）暂未纳入 Desktop v1 Cargo Workspace。
-- **预编译发行版**。尚未提供各平台二进制包和安装程序。
 
 ## 技术栈
 
@@ -229,6 +228,33 @@ cargo test --workspace
 ```
 
 修改代码前请查阅 [docs/architecture.md](docs/architecture.md) 第 2 节中的架构红线，保持 `features/*` 零横向依赖、`vt-core` 零 `russh` 依赖，以及 Rune UI 线程零阻塞调用。
+
+## 发行版打包与性能基准
+
+### 跨平台发行版打包
+
+推送 `v*.*.*` 标签或手动触发 `.github/workflows/release.yml` 会自动产出 Windows、macOS、Linux 预编译包及统一校验文件 `SHA256SUMS.txt`：
+
+- **Windows（x86_64）**：便携版 `.zip` + NSIS 安装程序 `.exe`（打包 `vard-desktop-thin.exe`、`vard_desktop.dll`、`ghostty-vt.dll`，保持 GUI 子系统无控制台黑框与 Style A 应用图标）。本地打包验证：
+  ```powershell
+  .\scripts\package-windows.ps1 -Profile release-quick
+  ```
+- **macOS（arm64）**：`Vard.app`（内置 `vard.icns` 与 `Info.plist`，默认 ad-hoc 签名）打包为 `.dmg` 与 `.tar.gz`（`./scripts/package-macos.sh`）。
+- **Linux（x86_64）**：便携 `.tar.gz`、`.deb` 安装包及可选 `.AppImage`（打包 `libghostty-vt.so` 与桌面入口文件，`./scripts/package-linux.sh`）。
+
+### 启动、内存与高吞吐背压基准测试
+
+使用内建基准脚本可复现测量冷启动首帧耗时、空载与 4 窗格常驻内存（Peak RSS），以及 `500,000` 行 ANSI 日志洪峰在 `64 x 16 KiB` 有界背压下的吞吐与 UI 快照读取延迟：
+
+```powershell
+# Windows
+.\scripts\bench.ps1 -Profile release-quick
+```
+
+```bash
+# macOS / Linux
+./scripts/bench.sh
+```
 
 ## 相关文档
 

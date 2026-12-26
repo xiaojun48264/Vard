@@ -10,6 +10,7 @@
 #![deny(unsafe_code)]
 
 pub mod auth_dialog;
+pub mod bench;
 pub mod danger_dialog;
 pub mod ffi;
 pub mod headless_scenes;
@@ -4942,6 +4943,9 @@ pub fn is_headless_cli_invocation(args: &[String]) -> bool {
 /// completion or a formatted error message on CLI / headless / window startup failure.
 pub fn run_native_with_args(raw_args: impl IntoIterator<Item = String>) -> Result<(), String> {
     let args = normalize_cli_args(raw_args);
+    if let Some(bench_mode) = bench::parse_bench_mode(&args)? {
+        return bench::run_bench_mode(bench_mode);
+    }
     let headless = is_headless_cli_invocation(&args);
     let plugin_launch = PluginLaunchConfig::parse_from(&args, |var| std::env::var(var).ok());
 
