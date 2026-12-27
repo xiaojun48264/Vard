@@ -19,7 +19,9 @@ use rune::{
 use rune_kit::diff::{DiffMode, DiffView};
 use rune_kit::{Button, ButtonVariant, Cell, Dialog, Table, TableColumn, TextInput};
 
-use crate::{SftpBrowserState, SftpEditSessionUi, SftpNamePromptKind, format_symbolic_mode};
+use crate::{
+    SftpBrowserState, SftpEditSessionUi, SftpNamePromptKind, SftpPeerTarget, format_symbolic_mode,
+};
 
 type CommandCallback<S> = Rc<dyn Fn(&mut S, AppCommand, &mut Tx)>;
 
@@ -59,6 +61,16 @@ pub fn sftp_chmod_bit_key(bit: u32) -> &'static str {
 pub const SFTP_REFRESH_BTN_KEY: &str = "vard-sftp-refresh-btn";
 pub const SFTP_SHOW_HIDDEN_BTN_KEY: &str = "vard-sftp-show-hidden-btn";
 pub const SFTP_FOLLOW_CWD_BTN_KEY: &str = "vard-sftp-follow-cwd-btn";
+pub const SFTP_DUAL_PANE_BTN_KEY: &str = "vard-sftp-dual-pane-btn";
+pub const SFTP_PEER_PANE_KEY: &str = "vard-sftp-peer-pane";
+pub const SFTP_PEER_LOCAL_BTN_KEY: &str = "vard-sftp-peer-local-btn";
+pub const SFTP_PEER_UP_BTN_KEY: &str = "vard-sftp-peer-up-btn";
+pub const SFTP_PEER_TRANSFER_OUT_KEY: &str = "vard-sftp-peer-transfer-out";
+pub const SFTP_PEER_TRANSFER_IN_KEY: &str = "vard-sftp-peer-transfer-in";
+
+pub fn sftp_peer_host_btn_key(host_id: app_kernel::HostId) -> String {
+    format!("vard-sftp-peer-host-{}", host_id.0)
+}
 pub const SFTP_MKDIR_BTN_KEY: &str = "vard-sftp-mkdir-btn";
 pub const SFTP_RENAME_BTN_KEY: &str = "vard-sftp-rename-btn";
 pub const SFTP_NAME_PROMPT_KEY: &str = "vard-sftp-name-prompt";
@@ -372,11 +384,58 @@ pub fn build_sftp_panel_with_context<S: 'static>(
         )
         .child(follow_switch);
 
+    let dual_pane = sftp.dual_pane();
+    let get_mut_dual = Rc::clone(&get_mut);
+    let on_cmd_dual = Rc::clone(&on_command);
+    let dual_pane_btn = el()
+        .key(SFTP_DUAL_PANE_BTN_KEY)
+        .role("button")
+        .label(if dual_pane {
+            "关闭双栏传输"
+        } else {
+            "开启双栏传输"
+        })
+        .h(26.0)
+        .px(7.0)
+        .radius(6.0)
+        .items_center()
+        .justify_center()
+        .fill(if dual_pane {
+            tokens.active_bg
+        } else {
+            tokens.surface_bg
+        })
+        .border(
+            1.0,
+            if dual_pane {
+                tokens.border_strong
+            } else {
+                tokens.border_hairline
+            },
+        )
+        .hover_fill(tokens.hover_bg)
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            if let Some(cmd) = get_mut_dual(s).toggle_dual_pane() {
+                on_cmd_dual(s, cmd, tx);
+            }
+        })
+        .child(
+            text("双栏")
+                .font(TextStyle::new(10.0, if dual_pane { 600.0 } else { 500.0 }))
+                .color(if dual_pane {
+                    tokens.terminal_fg
+                } else {
+                    tokens.fg_muted
+                })
+                .single_line(),
+        );
+
     let path_header = row()
         .w_full()
         .items_center()
         .gap(6.0)
         .child(breadcrumb_row)
+        .child(dual_pane_btn)
         .child(follow_btn);
 
     // ---- Row 2: Compact Carbon Icon Toolbar ----
@@ -980,7 +1039,23 @@ pub fn build_sftp_panel_with_context<S: 'static>(
     );
 
     // ---- Transfer Queue Footer ----
-    let transfer_section = build_transfer_queue(sftp.transfers(), tokens, on_command);
+    let transfer_section = build_transfer_queue(
+        sftp.transfers(),
+        tokens,
+        Rc::clone(&on_command) as CommandCallback<S>,
+    );
+
+    let peer_pane_section = if sftp.dual_pane() {
+        Some(build_peer_pane(
+            sftp,
+            tokens,
+            Rc::clone(&get) as Rc<dyn Fn(&S) -> &SftpBrowserState>,
+            Rc::clone(&get_mut) as Rc<dyn Fn(&mut S) -> &mut SftpBrowserState>,
+            Rc::clone(&on_command) as CommandCallback<S>,
+        ))
+    } else {
+        None
+    };
 
     let mut panel = col()
         .key(SFTP_PANEL_KEY)
@@ -1016,11 +1091,306 @@ pub fn build_sftp_panel_with_context<S: 'static>(
         );
     }
 
+    let mut panel = panel
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(table_frame);
+    if let Some(peer_pane) = peer_pane_section {
+        panel = panel
+            .child(el().w_full().h(1.0).fill(tokens.border_strong))
+            .child(peer_pane);
+    }
     panel
         .child(el().w_full().h(1.0).fill(tokens.border_hairline))
-        .child(table_frame)
-        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
         .child(transfer_section)
+}
+
+fn build_peer_pane<S: 'static>(
+    sftp: &SftpBrowserState,
+    tokens: &EnvironmentTokens,
+    get: Rc<dyn Fn(&S) -> &SftpBrowserState>,
+    get_mut: Rc<dyn Fn(&mut S) -> &mut SftpBrowserState>,
+    on_command: CommandCallback<S>,
+) -> El {
+    let is_local = matches!(sftp.peer_target(), SftpPeerTarget::Local { .. });
+    let peer_host_id = match sftp.peer_target() {
+        SftpPeerTarget::Remote { host_id, .. } => Some(*host_id),
+        SftpPeerTarget::Local { .. } => None,
+    };
+    let peer_path_label = match sftp.peer_target() {
+        SftpPeerTarget::Local { path } => format!("本机 · {}", path.display()),
+        SftpPeerTarget::Remote {
+            host_label, path, ..
+        } => format!("{host_label} · {path}"),
+    };
+
+    let get_mut_local = Rc::clone(&get_mut);
+    let on_cmd_local = Rc::clone(&on_command);
+    let mut target_bar = row().w_full().gap(4.0).items_center().scroll_x().child(
+        el().key(SFTP_PEER_LOCAL_BTN_KEY)
+            .role("button")
+            .label("切换对端为本机")
+            .h(22.0)
+            .px(7.0)
+            .radius(4.0)
+            .items_center()
+            .justify_center()
+            .fill(if is_local {
+                tokens.active_bg
+            } else {
+                tokens.surface_bg
+            })
+            .border(
+                1.0,
+                if is_local {
+                    tokens.border_strong
+                } else {
+                    tokens.border_hairline
+                },
+            )
+            .hover_fill(tokens.hover_bg)
+            .on_press(move |s: &mut S, tx: &mut Tx| {
+                let cmd = get_mut_local(s).select_peer_local(None);
+                on_cmd_local(s, cmd, tx);
+            })
+            .child(
+                text("本机")
+                    .font(TextStyle::new(10.0, if is_local { 600.0 } else { 400.0 }))
+                    .color(tokens.terminal_fg)
+                    .single_line(),
+            ),
+    );
+
+    let active_primary = sftp.active_host_id();
+    for (hid, hlabel) in sftp
+        .available_hosts()
+        .iter()
+        .filter(|(hid, _)| Some(*hid) != active_primary)
+    {
+        let hid = *hid;
+        let hlabel = hlabel.clone();
+        let active = peer_host_id == Some(hid);
+        let get_mut_h = Rc::clone(&get_mut);
+        let on_cmd_h = Rc::clone(&on_command);
+        let label_for_cb = hlabel.clone();
+        target_bar = target_bar.child(
+            el().key(sftp_peer_host_btn_key(hid))
+                .role("button")
+                .label(format!("切换对端主机 {hlabel}"))
+                .h(22.0)
+                .px(7.0)
+                .radius(4.0)
+                .items_center()
+                .justify_center()
+                .fill(if active {
+                    tokens.active_bg
+                } else {
+                    tokens.surface_bg
+                })
+                .border(
+                    1.0,
+                    if active {
+                        tokens.border_strong
+                    } else {
+                        tokens.border_hairline
+                    },
+                )
+                .hover_fill(tokens.hover_bg)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    let cmd = get_mut_h(s).select_peer_remote(hid, label_for_cb.clone());
+                    on_cmd_h(s, cmd, tx);
+                })
+                .child(
+                    text(hlabel)
+                        .font(TextStyle::new(10.0, if active { 600.0 } else { 400.0 }))
+                        .color(tokens.terminal_fg)
+                        .single_line(),
+                ),
+        );
+    }
+
+    let get_mut_up = Rc::clone(&get_mut);
+    let on_cmd_up = Rc::clone(&on_command);
+    let peer_up_btn = el()
+        .key(SFTP_PEER_UP_BTN_KEY)
+        .role("button")
+        .label("对端上级目录")
+        .h(22.0)
+        .px(6.0)
+        .radius(4.0)
+        .items_center()
+        .justify_center()
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .hover_fill(tokens.hover_bg)
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            if let Some(cmd) = get_mut_up(s).peer_navigate_up() {
+                on_cmd_up(s, cmd, tx);
+            }
+        })
+        .child(
+            text("..")
+                .font(TextStyle::new(10.0, 500.0).mono())
+                .color(tokens.fg_secondary)
+                .single_line(),
+        );
+
+    let get_out = Rc::clone(&get);
+    let on_cmd_out = Rc::clone(&on_command);
+    let out_btn = el()
+        .key(SFTP_PEER_TRANSFER_OUT_KEY)
+        .role("button")
+        .label("主栏传输至对端")
+        .h(22.0)
+        .px(7.0)
+        .radius(4.0)
+        .items_center()
+        .justify_center()
+        .fill(tokens.btn_primary_bg)
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            if let Some(cmd) = get_out(s).transfer_primary_to_peer() {
+                on_cmd_out(s, cmd, tx);
+            }
+        })
+        .child(
+            text("↓ 传至对端")
+                .font(TextStyle::new(10.0, 600.0))
+                .color(tokens.btn_primary_fg)
+                .single_line(),
+        );
+
+    let get_in = Rc::clone(&get);
+    let on_cmd_in = Rc::clone(&on_command);
+    let in_btn = el()
+        .key(SFTP_PEER_TRANSFER_IN_KEY)
+        .role("button")
+        .label("对端传输至主栏")
+        .h(22.0)
+        .px(7.0)
+        .radius(4.0)
+        .items_center()
+        .justify_center()
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_strong)
+        .hover_fill(tokens.hover_bg)
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            if let Some(cmd) = get_in(s).transfer_peer_to_primary() {
+                on_cmd_in(s, cmd, tx);
+            }
+        })
+        .child(
+            text("↑ 传至主栏")
+                .font(TextStyle::new(10.0, 600.0))
+                .color(tokens.terminal_fg)
+                .single_line(),
+        );
+
+    let action_row = row()
+        .w_full()
+        .gap(5.0)
+        .items_center()
+        .child(peer_up_btn)
+        .child(
+            text(peer_path_label)
+                .font(TextStyle::new(10.0, 400.0).mono())
+                .color(tokens.fg_muted)
+                .truncate()
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(out_btn)
+        .child(in_btn);
+
+    let mut list_col = col()
+        .w_full()
+        .h(0.0)
+        .grow(1.0)
+        .min_h(0.0)
+        .gap(1.0)
+        .scroll(ScrollSpec::default());
+    if let Some(err) = sftp.peer_error() {
+        list_col = list_col.child(
+            text(err.to_owned())
+                .font(TextStyle::new(10.0, 400.0))
+                .color(tokens.err_fg)
+                .w_full()
+                .wrap(),
+        );
+    } else if sftp.peer_loading() && sftp.peer_entries().is_empty() {
+        list_col = list_col.child(
+            text("正在读取对端目录…")
+                .font(TextStyle::new(10.5, 400.0))
+                .color(tokens.fg_muted),
+        );
+    } else if sftp.peer_entries().is_empty() {
+        list_col = list_col.child(
+            text("目录为空")
+                .font(TextStyle::new(10.5, 400.0))
+                .color(tokens.fg_muted),
+        );
+    } else {
+        for (idx, entry) in sftp.peer_entries().iter().take(200).enumerate() {
+            let selected = sftp.peer_selected_path() == Some(entry.path.as_str());
+            let entry_clone = entry.clone();
+            let get_mut_row = Rc::clone(&get_mut);
+            let on_cmd_row = Rc::clone(&on_command);
+            let (glyph, glyph_color) = sftp_entry_icon(entry, tokens);
+            list_col = list_col.child(
+                row()
+                    .key(format!("vard-sftp-peer-row-{idx}"))
+                    .role("button")
+                    .label(entry.name.clone())
+                    .w_full()
+                    .h(23.0)
+                    .px(6.0)
+                    .gap(6.0)
+                    .items_center()
+                    .radius(4.0)
+                    .fill(if selected {
+                        tokens.active_bg
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover_fill(tokens.hover_bg)
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        let st = get_mut_row(s);
+                        if entry_clone.is_dir()
+                            && st.peer_selected_path() == Some(entry_clone.path.as_str())
+                        {
+                            if let Some(cmd) = st.peer_open_entry(&entry_clone) {
+                                on_cmd_row(s, cmd, tx);
+                            }
+                        } else {
+                            st.select_peer_entry(entry_clone.path.clone());
+                        }
+                    })
+                    .child(icon(glyph, 11.0).color(glyph_color))
+                    .child(
+                        text(entry.name.clone())
+                            .font(TextStyle::new(10.5, 400.0).mono())
+                            .color(tokens.terminal_fg)
+                            .truncate()
+                            .w(0.0)
+                            .grow(1.0)
+                            .min_w(0.0),
+                    ),
+            );
+        }
+    }
+
+    col()
+        .key(SFTP_PEER_PANE_KEY)
+        .w_full()
+        .h(0.0)
+        .grow(0.85)
+        .min_h(120.0)
+        .px(10.0)
+        .py(6.0)
+        .gap(5.0)
+        .fill(tokens.chrome_bg)
+        .child(target_bar)
+        .child(action_row)
+        .child(list_col)
 }
 
 /// Mounts the pre-upload `rune_kit::diff::DiffView` modal overlay styled in Carbon minimalism.
@@ -1884,6 +2254,7 @@ fn build_transfer_queue<S: 'static>(
         let dir_glyph = match item.direction {
             SftpTransferDirection::Upload => "↑",
             SftpTransferDirection::Download => "↓",
+            SftpTransferDirection::HostToHost => "⇄",
         };
         let frac = item.progress_fraction().clamp(0.0, 1.0);
         let pct = (frac * 100.0).round() as u32;

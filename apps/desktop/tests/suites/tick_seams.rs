@@ -18,26 +18,30 @@ use vt_core::{
     ViewportRow, VtControl, VtEffectEvent,
 };
 
-struct FakeHost {
+pub(super) struct FakeHost {
+    pub(super) policy: app_kernel::Osc52ClipboardPolicy,
+    pending_output: Option<Receiver<Option<String>>>,
     owned_pane_id: PaneId,
     focused_pane_id: Option<PaneId>,
-    summary: PaneSummary,
+    pub(super) summary: PaneSummary,
     dirty_snapshot: Option<RenderSnapshot>,
     snapshot_take_calls: usize,
-    pending_vt_events: Vec<VtEffectEvent>,
-    sent_vt_controls: Vec<VtControl>,
-    sent_pty_outbounds: Vec<PtyOutbound>,
+    pub(super) pending_vt_events: Vec<VtEffectEvent>,
+    pub(super) sent_vt_controls: Vec<VtControl>,
+    pub(super) sent_pty_outbounds: Vec<PtyOutbound>,
     pending_copy_replies: VecDeque<(PaneId, Receiver<String>)>,
     pty_send_mode: PtySendResult,
     commands: VecDeque<AppCommand>,
-    events: Vec<AppEvent>,
+    pub(super) events: Vec<AppEvent>,
     layout_dirty: bool,
     persist_dispatches: usize,
 }
 
 impl FakeHost {
-    fn new(pane_id: PaneId, environment: Environment) -> Self {
+    pub(super) fn new(pane_id: PaneId, environment: Environment) -> Self {
         Self {
+            policy: Default::default(),
+            pending_output: None,
             owned_pane_id: pane_id,
             focused_pane_id: Some(pane_id),
             summary: PaneSummary {
@@ -128,6 +132,10 @@ impl WorkspaceHost for FakeHost {
 }
 
 impl VaultHost for FakeHost {
+    fn osc52_clipboard_policy(&self) -> app_kernel::Osc52ClipboardPolicy {
+        self.policy
+    }
+
     fn vault_status(&self) -> VaultStatusProjection {
         VaultStatusProjection {
             lock_state: VaultLockState::Unlocked {
@@ -233,6 +241,21 @@ impl app_kernel::SnippetsHost for FakeHost {
 }
 
 impl TickHost for FakeHost {
+    fn request_copy_last_command_output(&mut self, pane_id: PaneId) -> bool {
+        let (reply, rx) = crossbeam_channel::bounded(1);
+        self.pending_output = Some(rx);
+        self.send_vt_control(pane_id, VtControl::CopyLastCommandOutput { reply })
+    }
+
+    fn drain_completed_last_command_outputs(&mut self) -> Vec<(PaneId, Option<String>)> {
+        if let Some(Ok(text)) = self.pending_output.as_ref().map(Receiver::try_recv) {
+            self.pending_output = None;
+            vec![(self.owned_pane_id, text)]
+        } else {
+            vec![]
+        }
+    }
+
     fn send_vt_control(&mut self, pane_id: PaneId, ctrl: VtControl) -> bool {
         if pane_id != self.owned_pane_id {
             return false;

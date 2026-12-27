@@ -4,15 +4,18 @@
 //! (`docs/architecture.md` §5, §8).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 
 use app_kernel::{
     AppCommand, AppEvent, Bind, BindAction, CommandBatchSource, DEFAULT_BINDS, Environment,
     HostExplorerHost, HostId, KeyChord, KeyRouteOutcome, KeybindOverrides, MetricsHost,
-    OpenHostTarget, PaneId, PersistTarget, PluginKind, PluginSettings, PtySendResult,
-    RedactedString, SelectionExtractPurpose, SftpHost, SftpTargetContext, SnippetsHost, SplitAxis,
-    SplitId, TabId, TerminalAppearanceSettings, TerminalHost, TunnelHost, VaultHost,
-    VaultLockState, VaultStatusProjection, VaultUnlockMode, WorkspaceHost, WorkspaceLayout,
-    WorkspaceVisibilityDiff, effective_binds, resolve_bind_with, route_key_layered,
+    OpenHostTarget, Osc52ClipboardPolicy, PaneId, PersistTarget, PluginKind, PluginSafeAction,
+    PluginSettings, PluginTrustState, PtySendResult, RedactedString, SelectionExtractPurpose,
+    SftpHost, SftpTargetContext, SnippetsHost, SplitAxis, SplitId, TabId,
+    TerminalAppearanceSettings, TerminalHost, TunnelHost, UpdateEvent, UpdatePhase, UpdateSettings,
+    UpdateStatusProjection, VaultHost, VaultLockState, VaultStatusProjection, VaultUnlockMode,
+    WorkspaceHost, WorkspaceLayout, WorkspaceVisibilityDiff, effective_binds,
+    is_reserved_builtin_plugin_id, is_valid_plugin_id, resolve_bind_with, route_key_layered,
     validate_keybind_override,
 };
 use app_kit::EnvironmentTokens;
@@ -25,7 +28,8 @@ use feature_snippets::{SnippetsAction, SnippetsState};
 use feature_terminal_surface::{HoverLinkAction, TerminalSurfaceState};
 use plugin_runtime::{
     AutoExpectContext, AutoExpectDecision, AutoExpectStage, DangerCheckContext, DangerGuardVerdict,
-    DangerSeverity, HighlightCacheStats, PaneHighlightCache, PluginRuntime, PluginRuntimeConfig,
+    DangerSeverity, HighlightCacheStats, PaneHighlightCache, PluginCommandContext, PluginRuntime,
+    PluginRuntimeConfig, TerminalHoverContext, extract_hover_token_from_row,
 };
 use rune_kit::shell::{PaneState, TabDragState};
 use ssh_core::{AuthChallenge, SshEvent, TransportKey, TransportSessionState};
@@ -38,7 +42,8 @@ use crate::auth_dialog::{AuthDialogAction, AuthDialogState};
 use crate::danger_dialog::{
     BlockedCommandBatch, DangerDialogAction, DangerGuardDialogState, DangerTargetPane,
 };
-use crate::ui_overlays::{DesktopShellUi, RightDrawerTab};
+use crate::plugin_installer::PluginInstallerOutcome;
+use crate::ui_overlays::{DesktopShellUi, PluginTrustDialogState, RightDrawerTab};
 
 /// Default persistence debounce window (`docs/architecture.md` §5 Phase 4).
 pub const PERSIST_DEBOUNCE_SECS: f64 = 0.5;
@@ -69,6 +74,9 @@ pub enum TerminalFindAction {
 /// UI inputs buffered before `phase_react` runs.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TickInput {
+    SyncVault {
+        test: bool,
+    },
     PaneFind {
         pane_id: PaneId,
         action: TerminalFindAction,
@@ -98,6 +106,10 @@ pub enum TickInput {
     },
     SetVisible(bool),
     Paste(String),
+    Osc52Result {
+        request_id: u64,
+        text: Option<RedactedString>,
+    },
     ImePreedit {
         text: String,
         cursor_range: Option<(usize, usize)>,
@@ -181,6 +193,10 @@ pub enum TickInput {
         pane_id: PaneId,
         action: HoverLinkAction,
     },
+    PanePluginHoverAction {
+        pane_id: PaneId,
+        action_id: String,
+    },
     PointerSelectStart {
         x_pt: f32,
         y_pt: f32,
@@ -209,6 +225,9 @@ pub enum TickInput {
     SaveSelectionAsSnippet {
         text: String,
     },
+    ConfirmUpdateRestart,
+    CancelUpdateRestart,
+    WindowFocusChanged(bool),
     Command(AppCommand),
 }
 
@@ -222,6 +241,15 @@ pub struct OpenHostPaneOutcome {
     pub parent_pane_id: Option<PaneId>,
     pub split_axis: Option<SplitAxis>,
     pub created_tab: bool,
+    pub visibility: WorkspaceVisibilityDiff,
+}
+
+/// Result of instantiating a saved workspace layout preset as a new **Tab**.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchWorkspacePresetOutcome {
+    pub tab_id: TabId,
+    pub focused_pane_id: PaneId,
+    pub panes: Vec<(PaneId, HostId)>,
     pub visibility: WorkspaceVisibilityDiff,
 }
 
@@ -259,6 +287,16 @@ pub trait TickHost:
             .map(|(pane_id, text)| (pane_id, SelectionExtractPurpose::Clipboard, text))
             .collect()
     }
+    /// Requests the last completed OSC 133 command output from `pane_id`'s VT Worker.
+    fn request_copy_last_command_output(&mut self, _pane_id: PaneId) -> bool {
+        false
+    }
+    /// Non-blocking drain of completed `CopyLastCommandOutput` replies.
+    fn drain_completed_last_command_outputs(&mut self) -> Vec<(PaneId, Option<String>)> {
+        Vec::new()
+    }
+    /// Dispatches a non-blocking OS desktop notification for a completed background command.
+    fn send_desktop_notification(&mut self, _pane_id: PaneId, _title: String, _body: String) {}
     fn pop_command(&mut self) -> Option<AppCommand>;
     fn take_layout_dirty(&mut self) -> bool;
     /// Schedules asynchronous background persistence (never performs sync I/O on the UI thread).
@@ -292,6 +330,15 @@ pub trait TickHost:
     /// Opens a native OS local shell **Tab** (`ConPTY` / `openpty`) tagged `本地终端`.
     fn open_local_shell_tab(&mut self) -> Result<OpenHostPaneOutcome, String> {
         Err("opening local shell tab is not supported by this host".to_owned())
+    }
+
+    /// Creates a new **Tab** reproducing the exact split-pane topology from `preset` and connects
+    /// each leaf's assigned **Host**.
+    fn launch_workspace_preset_tab(
+        &mut self,
+        _preset: &app_kernel::WorkspacePresetRecord,
+    ) -> Result<LaunchWorkspacePresetOutcome, String> {
+        Err("launching workspace presets is not supported by this host".to_owned())
     }
 
     /// Manually starts or stops asciinema v2 (`.cast`) session recording for `pane_id`.
@@ -328,6 +375,16 @@ pub trait TickHost:
         false
     }
 
+    fn start_vault_sync(&mut self, _request: crate::vault_sync::Request) -> Result<(), String> {
+        Err("同步不可用".into())
+    }
+    fn poll_vault_sync(&mut self) -> Option<crate::vault_sync::Reply> {
+        None
+    }
+    fn last_vault_sync(&self) -> Option<u64> {
+        None
+    }
+
     /// Refreshes Vault idle timer on user activity while unlocked.
     fn record_vault_activity(&mut self, _now_secs: f64) {}
 
@@ -353,6 +410,15 @@ pub trait TickHost:
 
     /// Returns the most recent encrypted backup failure message from the background worker.
     fn vault_last_backup_error(&self) -> Option<String> {
+        None
+    }
+
+    fn certificate_preview(
+        &mut self,
+        _identity: &str,
+        _explicit: &str,
+        _now: f64,
+    ) -> Option<app_kernel::SshCertSummary> {
         None
     }
 
@@ -459,6 +525,82 @@ pub trait TickHost:
     fn is_pane_bastion_interaction(&self, _pane_id: PaneId) -> bool {
         false
     }
+
+    /// Non-blocking drain of off-UI-thread updater runtime events (`Ingest`).
+    fn drain_update_events(&mut self) -> Vec<UpdateEvent> {
+        Vec::new()
+    }
+
+    /// Synchronizes active trusted `host-provider` plugin inputs with the off-UI-thread refresh
+    /// worker whenever the trusted set or SHA-256 digests change.
+    fn sync_host_providers(
+        &mut self,
+        _providers: Vec<plugin_runtime::HostProviderInput>,
+        _limits: plugin_runtime::VmLimits,
+    ) -> bool {
+        false
+    }
+
+    /// Triggers a non-blocking background refresh of all trusted `host-provider` plugins.
+    fn trigger_host_provider_refresh(
+        &mut self,
+        _providers: Vec<plugin_runtime::HostProviderInput>,
+        _limits: plugin_runtime::VmLimits,
+    ) -> bool {
+        false
+    }
+
+    /// Non-blocking `Ingest` drain of completed `host-provider` background refresh batches.
+    fn ingest_host_providers(&mut self) -> bool {
+        false
+    }
+
+    /// Returns read-only per-provider status & diagnostic summaries.
+    fn host_provider_statuses(&self) -> Vec<app_kernel::HostProviderStatusSummary> {
+        Vec::new()
+    }
+
+    /// Promotes a read-only `host-provider` **Host** into the encrypted **Vault** without
+    /// modifying `~/.ssh/config`.
+    fn promote_provider_host_to_vault(
+        &mut self,
+        _host_id: HostId,
+    ) -> Result<(HostId, String), String> {
+        Err("host provider promotion is not supported by this host".to_owned())
+    }
+
+    /// Submits an off-UI-thread local plugin folder / `.zip` install job.
+    fn submit_plugin_install(&mut self, _source_path: PathBuf, _user_plugins_dir: PathBuf) -> bool {
+        false
+    }
+
+    /// Submits an off-UI-thread external plugin uninstall job.
+    fn submit_plugin_uninstall(&mut self, _plugin_id: String, _user_plugins_dir: PathBuf) -> bool {
+        false
+    }
+
+    /// Non-blocking `Ingest` drain of completed local plugin install/uninstall jobs.
+    fn drain_plugin_installer_outcomes(&mut self) -> Vec<PluginInstallerOutcome> {
+        Vec::new()
+    }
+
+    /// Dispatches an updater command (`CheckForUpdates`, `DownloadAvailableUpdate`,
+    /// `SkipUpdateVersion`, `ApplyStagedUpdateAndRestart`) off the UI thread (`React`).
+    fn handle_update_command(&mut self, _cmd: AppCommand) -> bool {
+        false
+    }
+
+    /// Non-blocking UI wake signal scheduling a reactive follow-up frame when Phase 3 (`React`)
+    /// invalidates projections that must refresh on the next `Ingest -> Derive` tick.
+    fn wake_ui(&self) {}
+
+    /// Returns the running thin-launcher version (`VARD_LAUNCHER_VERSION`), if present.
+    fn updater_launcher_version(&self) -> Option<String> {
+        None
+    }
+
+    /// Appends a redacted local audit event for `id` off the UI thread.
+    fn audit_event(&mut self, _id: HostId, _kind: app_kernel::audit::AuditKind) {}
 }
 
 /// Visible UI trigger notice emitted when `auto-expect` fires or rate-limits on a **Pane**.
@@ -516,6 +658,102 @@ pub fn format_command_alert_tooltip(alert: &TabCommandAlert) -> String {
     }
 }
 
+/// Visual severity tone for subtle terminal ergonomics toast notices (OSC 52 / OSC 133).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalNoticeTone {
+    Consent,
+    Info,
+    Warning,
+}
+
+/// Non-blocking transient notice banner surfaced above the terminal workspace.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TerminalErgonomicsNotice {
+    pub pane_id: PaneId,
+    pub tone: TerminalNoticeTone,
+    pub badge: String,
+    pub message: String,
+    pub created_at_secs: f64,
+}
+
+/// Auto-dismiss lifetime for subtle terminal ergonomics toast notices.
+pub const TERMINAL_NOTICE_LIFETIME_SECS: f64 = 5.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PluginHoverEvalKey {
+    pane_id: PaneId,
+    snapshot_revision: u64,
+    hover_generation: u64,
+    row: usize,
+    col: u16,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ClipboardConsent {
+    id: u64,
+    pane: PaneId,
+    host: HostId,
+    env: Environment,
+    approved: bool,
+    received_at: std::time::Instant,
+}
+
+impl AppState {
+    pub fn osc52_consent_id(&self) -> Option<u64> {
+        self.pending_osc52_clipboard_read
+            .filter(|r| !r.approved)
+            .map(|r| r.id)
+    }
+    pub(crate) fn awaiting_osc52_result(&self, request_id: u64) -> bool {
+        self.pending_osc52_clipboard_read.is_some_and(|r| {
+            r.approved
+                && r.id == request_id
+                && r.received_at.elapsed().as_secs_f64() < TERMINAL_NOTICE_LIFETIME_SECS
+        })
+    }
+
+    fn validate_consent(&mut self, host: &dyn TickHost, now: f64) {
+        let Some(r) = self.pending_osc52_clipboard_read else {
+            return;
+        };
+        if !self.window_focused
+            || r.received_at.elapsed().as_secs_f64() >= TERMINAL_NOTICE_LIFETIME_SECS
+            || !self
+                .terminals
+                .get(&r.pane)
+                .is_some_and(TerminalSurfaceState::visible)
+            || self.has_blocking_modal()
+            || !self.vault_status.lock_state.is_unlocked()
+            || host.focused_pane() != Some(r.pane)
+            || self.focused_pane_id != Some(r.pane)
+            || !host.osc52_clipboard_policy().allows_read(r.env)
+            || !host.pane_summary(r.pane).is_some_and(|s| {
+                s.connected
+                    && s.host_id == r.host
+                    && s.environment == r.env
+                    && s.tab_id == self.active_tab_id
+            })
+            || !self.terminal_notice.as_ref().is_some_and(|n| {
+                n.tone == TerminalNoticeTone::Consent
+                    && n.pane_id == r.pane
+                    && now - n.created_at_secs < TERMINAL_NOTICE_LIFETIME_SECS
+            })
+        {
+            self.cancel_consent();
+        }
+    }
+    fn cancel_consent(&mut self) {
+        self.pending_osc52_clipboard_read = None;
+        if self
+            .terminal_notice
+            .as_ref()
+            .is_some_and(|n| n.tone == TerminalNoticeTone::Consent)
+        {
+            self.terminal_notice = None;
+        }
+    }
+}
+
 /// Root desktop state aggregating `app-kernel` derived state and Tier-2 feature slices across
 /// multiple **Tabs** and nested **Pane** splits.
 #[derive(Debug)]
@@ -531,6 +769,12 @@ pub struct AppState {
     pub danger_dialog: DangerGuardDialogState,
     pub plugin_runtime: PluginRuntime,
     pub auto_expect_notice: Option<AutoExpectNotice>,
+    pub terminal_notice: Option<TerminalErgonomicsNotice>,
+    pub window_focused: bool,
+    pub osc52_clipboard_policy: Osc52ClipboardPolicy,
+    pub desktop_notify_on_command_finish: bool,
+    /// One explicit, single-use OSC 52 read consent awaiting a user paste action.
+    pending_osc52_clipboard_read: Option<ClipboardConsent>,
     pub transport_state: TransportSessionState,
     pub last_transport_error: Option<String>,
     pub host_transport_states: BTreeMap<HostId, TransportSessionState>,
@@ -543,9 +787,13 @@ pub struct AppState {
     pub port_forward: PortForwardState,
     pub snippets: SnippetsState,
     pub shell_ui: DesktopShellUi,
+    pub audit_view: crate::audit_view::AuditViewState,
     pub terminal_appearance: TerminalAppearanceSettings,
     pub keybind_overrides: KeybindOverrides,
     pub effective_binds: Vec<Bind>,
+    pub update_settings: UpdateSettings,
+    pub update_status: UpdateStatusProjection,
+    pub pending_update_restart: Option<String>,
     pub tab_command_alerts: BTreeMap<TabId, TabCommandAlert>,
     /// Per-**Tab** interactive multi-**Pane** broadcast targets (presence = broadcast active).
     pub broadcast_tabs: HashMap<TabId, std::collections::BTreeSet<PaneId>>,
@@ -562,15 +810,22 @@ pub struct AppState {
     vard_ssh_config_dirty_since: Option<f64>,
     strict_danger_guard_hosts: HashMap<HostId, bool>,
     highlight_caches: BTreeMap<PaneId, PaneHighlightCache>,
+    last_plugin_commands_key: Option<(u64, PluginCommandContext)>,
+    plugin_hover_eval_cache: BTreeMap<PaneId, PluginHoverEvalKey>,
     plugin_derive_dirty: bool,
+    host_providers_sync_needed: bool,
     last_host_plugin_settings: Option<PluginSettings>,
     last_host_terminal_appearance: Option<TerminalAppearanceSettings>,
     last_host_keybind_overrides: Option<KeybindOverrides>,
+    last_host_update_settings: Option<UpdateSettings>,
+    last_host_osc52_policy: Option<Osc52ClipboardPolicy>,
+    last_host_desktop_notify: Option<bool>,
     pending_terminal_appearance_sync: bool,
     auto_expect_hosts: HashMap<HostId, bool>,
     bastion_interaction_panes: HashSet<PaneId>,
     post_connect_bastion_panes: HashSet<PaneId>,
     synced_output_line_enabled: BTreeMap<PaneId, bool>,
+    synced_osc52_read_allowed: BTreeMap<PaneId, bool>,
 }
 
 impl AppState {
@@ -606,6 +861,11 @@ impl AppState {
             plugin_runtime: PluginRuntime::new(PluginRuntimeConfig::default())
                 .expect("bundled default Psychoscript plugins must always load"),
             auto_expect_notice: None,
+            terminal_notice: None,
+            window_focused: true,
+            osc52_clipboard_policy: Osc52ClipboardPolicy::default(),
+            desktop_notify_on_command_finish: true,
+            pending_osc52_clipboard_read: None,
             transport_state: TransportSessionState::Disconnected,
             last_transport_error: None,
             host_transport_states: BTreeMap::new(),
@@ -631,9 +891,13 @@ impl AppState {
             port_forward: PortForwardState::new(),
             snippets: SnippetsState::new(),
             shell_ui: DesktopShellUi::new(),
+            audit_view: crate::audit_view::AuditViewState::default(),
             terminal_appearance: TerminalAppearanceSettings::default(),
             keybind_overrides: KeybindOverrides::new(),
             effective_binds: DEFAULT_BINDS.to_vec(),
+            update_settings: UpdateSettings::default(),
+            update_status: UpdateStatusProjection::default(),
+            pending_update_restart: None,
             tab_command_alerts: BTreeMap::new(),
             broadcast_tabs: HashMap::new(),
             manual_reconnect_count: 0,
@@ -649,24 +913,36 @@ impl AppState {
             vard_ssh_config_dirty_since: None,
             strict_danger_guard_hosts: HashMap::new(),
             highlight_caches: BTreeMap::new(),
+            last_plugin_commands_key: None,
+            plugin_hover_eval_cache: BTreeMap::new(),
             plugin_derive_dirty: false,
+            host_providers_sync_needed: true,
             last_host_plugin_settings: None,
             last_host_terminal_appearance: None,
             last_host_keybind_overrides: None,
+            last_host_update_settings: None,
+            last_host_osc52_policy: None,
+            last_host_desktop_notify: None,
             pending_terminal_appearance_sync: false,
             auto_expect_hosts: HashMap::new(),
             bastion_interaction_panes: HashSet::new(),
             post_connect_bastion_panes: HashSet::new(),
             synced_output_line_enabled: BTreeMap::new(),
+            synced_osc52_read_allowed: BTreeMap::new(),
         }
     }
 
     /// Replaces the default `PluginRuntime` (e.g. with `--plugin-hot` / `--plugins-dir` config),
-    /// preserving any already-synced [`PluginSettings`].
+    /// preserving any already-synced [`PluginSettings`] from the host without clobbering settings
+    /// pre-applied on `plugin_runtime` when no host settings have been synced yet.
     pub fn with_plugin_runtime(mut self, mut plugin_runtime: PluginRuntime) -> Self {
-        let current = self.plugin_runtime.settings().clone();
-        plugin_runtime.apply_settings(current);
+        if let Some(synced) = self.last_host_plugin_settings.clone() {
+            plugin_runtime.apply_settings(synced);
+        }
         self.plugin_runtime = plugin_runtime;
+        self.last_plugin_commands_key = None;
+        self.plugin_hover_eval_cache.clear();
+        self.host_providers_sync_needed = true;
         self
     }
 
@@ -674,6 +950,9 @@ impl AppState {
     pub fn sync_plugin_settings(&mut self, settings: PluginSettings) {
         self.last_host_plugin_settings = Some(settings.clone());
         self.plugin_runtime.apply_settings(settings);
+        self.last_plugin_commands_key = None;
+        self.plugin_hover_eval_cache.clear();
+        self.host_providers_sync_needed = true;
     }
 
     /// Enables or disables per-**Host** strict screen-scraping mode on Alternate Screen (`ADR-0004`).
@@ -774,17 +1053,38 @@ impl AppState {
         self.last_key_handled
     }
 
-    /// Whether any full-screen/top-level modal currently blocks terminal viewport interactions.
-    pub fn has_blocking_modal(&self) -> bool {
+    /// Whether any high-priority security or destructive-confirmation modal is currently open
+    /// (`DangerGuardDialog`, `AuthDialog`, `PluginTrustDialog`, `DeleteConfirm`, or
+    /// `UpdateRestartConfirm`).
+    pub fn has_security_modal(&self) -> bool {
         self.danger_dialog.is_open()
             || self.auth_dialog.is_open()
-            || self.sftp.is_diff_modal_open()
-            || self.sftp.is_chmod_modal_open()
-            || self.host_explorer.is_modal_open()
+            || self.shell_ui.plugin_trust_dialog.is_some()
             || self.shell_ui.delete_confirm.is_some()
+            || self.shell_ui.update_restart_confirm.is_some()
+    }
+
+    /// Whether any shell-level modal (Settings, Vault backup, SSH diagnostics, delete
+    /// confirmation, plugin trust approval, or update restart confirmation) is open and must trap
+    /// clipboard/IME input.
+    pub fn has_shell_blocking_modal(&self) -> bool {
+        self.shell_ui.delete_confirm.is_some()
+            || self.shell_ui.plugin_trust_dialog.is_some()
+            || self.shell_ui.update_restart_confirm.is_some()
+            || self.shell_ui.workspace_preset_modal.is_some()
             || self.shell_ui.vault_backup.is_open()
             || self.shell_ui.settings_open
             || self.shell_ui.ssh_diag_open
+            || self.audit_view.open
+    }
+
+    /// Whether any full-screen/top-level modal currently blocks terminal viewport interactions.
+    pub fn has_blocking_modal(&self) -> bool {
+        self.has_security_modal()
+            || self.sftp.is_diff_modal_open()
+            || self.sftp.is_chmod_modal_open()
+            || self.host_explorer.is_modal_open()
+            || self.has_shell_blocking_modal()
     }
 
     /// Whether Phase 2 (`Derive`) has pending UI projection updates invalidated by Phase 3 (`React`).
@@ -792,6 +1092,7 @@ impl AppState {
         self.host_explorer.needs_derive()
             || self.snippets.needs_derive()
             || self.plugin_derive_dirty
+            || self.host_providers_sync_needed
     }
 
     /// Total backpressure drop counter aggregated across all live **Pane**s.
@@ -938,6 +1239,9 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
     // Non-blocking drain of SFTP directory listings, transfer progress, and error events.
     changed |= state.sftp.ingest(host);
 
+    // Non-blocking drain of local audit log queries, exports, recording lists, and .cast frames.
+    changed |= state.audit_view.poll();
+
     for (pane_id, purpose, text) in host.drain_completed_extracts() {
         if text.is_empty() {
             continue;
@@ -964,6 +1268,37 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         changed = true;
     }
 
+    for (pane_id, output) in host.drain_completed_last_command_outputs() {
+        match output {
+            Some(text) if !text.is_empty() => {
+                let bytes = text.len();
+                TerminalHost::emit_event(host, AppEvent::ClipboardCopyReady { pane_id, text });
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::LastCommandOutputCopied { pane_id, bytes },
+                );
+                state.terminal_notice = Some(TerminalErgonomicsNotice {
+                    pane_id,
+                    tone: TerminalNoticeTone::Info,
+                    badge: "命令输出".to_owned(),
+                    message: "已复制上一条命令输出".to_owned(),
+                    created_at_secs: frame.now_secs,
+                });
+            }
+            _ => {
+                TerminalHost::emit_event(host, AppEvent::LastCommandOutputUnavailable { pane_id });
+                state.terminal_notice = Some(TerminalErgonomicsNotice {
+                    pane_id,
+                    tone: TerminalNoticeTone::Info,
+                    badge: "命令输出".to_owned(),
+                    message: "当前窗格暂无可复制的命令输出".to_owned(),
+                    created_at_secs: frame.now_secs,
+                });
+            }
+        }
+        changed = true;
+    }
+
     for challenge in host.drain_auth_challenges() {
         changed |= state.auth_dialog.enqueue(challenge);
     }
@@ -974,6 +1309,32 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         .unwrap_or(PaneId(1));
     for event in host.drain_ssh_events() {
         changed = true;
+        // A replacement channel can reuse its PaneId. Resync the fresh worker and
+        // discard any authorization for the old channel, even within one tick.
+        let session_change = match &event {
+            SshEvent::ChannelOpened { host_id, pane_id }
+            | SshEvent::ChannelClosed {
+                host_id, pane_id, ..
+            } => Some((*host_id, *pane_id)),
+            SshEvent::TransportReconnected { host_id, .. }
+            | SshEvent::StateChanged { host_id, .. } => Some((*host_id, None)),
+            SshEvent::Error { .. } => None,
+        };
+        if let Some((host_id, pane_id)) = session_change {
+            if state
+                .pending_osc52_clipboard_read
+                .is_some_and(|r| r.host == host_id && pane_id.is_none_or(|id| id == r.pane))
+            {
+                state.cancel_consent();
+            }
+            if let Some(pane_id) = pane_id {
+                state.synced_osc52_read_allowed.remove(&pane_id);
+            } else {
+                state
+                    .synced_osc52_read_allowed
+                    .retain(|id, _| host.pane_summary(*id).is_some_and(|p| p.host_id != host_id));
+            }
+        }
         match event {
             SshEvent::StateChanged {
                 host_id,
@@ -1042,6 +1403,40 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
     changed |= sync_focused_transport_status(state, host);
 
     changed |= host.ingest_vault(frame.now_secs);
+    if let Some(reply) = host.poll_vault_sync() {
+        state.shell_ui.vault_security.sync.complete(reply);
+        changed = true;
+    }
+    state.shell_ui.vault_security.sync.last = host.last_vault_sync();
+    if state.vault_status.lock_state.is_unlocked()
+        && !state.shell_ui.vault_security.sync.target_hydrated
+        && let Some(saved_target) = host.sync_target_settings()
+    {
+        state
+            .shell_ui
+            .vault_security
+            .sync
+            .hydrate_target(&saved_target);
+        changed = true;
+    }
+    let editor = state.host_explorer.editor_mut();
+    let (identity, explicit) = if editor.open
+        && matches!(
+            editor.auth_mode,
+            app_kernel::HostAuthMode::PrivateKey | app_kernel::HostAuthMode::Fido2
+        ) {
+        (
+            editor.identity_file.as_str(),
+            editor.certificate_file.as_str(),
+        )
+    } else {
+        ("", "")
+    };
+    let preview = host.certificate_preview(identity, explicit, frame.now_secs);
+    if editor.certificate_preview != preview {
+        editor.certificate_preview = preview;
+        changed = true;
+    }
     let latest_vault = host.vault_status();
     if state.vault_status != latest_vault {
         let locked_transition =
@@ -1175,6 +1570,7 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         if state.last_host_plugin_settings.as_ref() != Some(&host_plugin_settings) {
             state.last_host_plugin_settings = Some(host_plugin_settings.clone());
             state.plugin_runtime.apply_settings(host_plugin_settings);
+            state.host_providers_sync_needed = true;
             changed = true;
         }
         let host_appearance = host.terminal_appearance().normalized();
@@ -1200,9 +1596,118 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
                 changed = true;
             }
         }
+        let host_update_settings = host.update_settings();
+        if state.last_host_update_settings.as_ref() != Some(&host_update_settings) {
+            state.last_host_update_settings = Some(host_update_settings.clone());
+            if state.update_settings != host_update_settings {
+                state.update_settings = host_update_settings.clone();
+                state.update_status.channel = host_update_settings.channel;
+                changed = true;
+            }
+        }
+        let host_osc52_policy = host.osc52_clipboard_policy();
+        if state.last_host_osc52_policy != Some(host_osc52_policy) {
+            state.last_host_osc52_policy = Some(host_osc52_policy);
+            if state.osc52_clipboard_policy != host_osc52_policy {
+                state.osc52_clipboard_policy = host_osc52_policy;
+                changed = true;
+            }
+        }
+        let host_desktop_notify = host.desktop_notify_on_command_finish();
+        if state.last_host_desktop_notify != Some(host_desktop_notify) {
+            state.last_host_desktop_notify = Some(host_desktop_notify);
+            if state.desktop_notify_on_command_finish != host_desktop_notify {
+                state.desktop_notify_on_command_finish = host_desktop_notify;
+                changed = true;
+            }
+        }
     }
+    let launcher_version = host.updater_launcher_version();
+    if state.update_status.launcher_version != launcher_version {
+        state.update_status.launcher_version = launcher_version;
+        changed = true;
+    }
+    for update_ev in host.drain_update_events() {
+        state.update_status.apply_event(&update_ev);
+        TerminalHost::emit_event(host, AppEvent::UpdateEvent(update_ev));
+        changed = true;
+    }
+    // Non-blocking drain of off-UI-thread plugin install/uninstall worker outcomes.
+    for outcome in host.drain_plugin_installer_outcomes() {
+        match outcome {
+            PluginInstallerOutcome::Installed(info) => {
+                state.shell_ui.plugin_settings_ui.install_in_flight = false;
+                state.shell_ui.plugin_settings_ui.manager_error = None;
+                state.shell_ui.plugin_settings_ui.manager_notice = Some(format!(
+                    "已安装扩展插件「{}」，请确认权限与 SHA-256 指纹后启用。",
+                    info.name
+                ));
+                state
+                    .shell_ui
+                    .plugin_settings_ui
+                    .pending_trust_dialog_target =
+                    Some((info.plugin_id.clone(), info.sha256.clone()));
+                let _ = state.plugin_runtime.trigger_manual_reload();
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::PluginInstalled {
+                        plugin_id: info.plugin_id,
+                        name: info.name,
+                        sha256: info.sha256,
+                    },
+                );
+            }
+            PluginInstallerOutcome::Uninstalled { plugin_id } => {
+                state.shell_ui.plugin_settings_ui.uninstall_in_flight = false;
+                state.shell_ui.plugin_settings_ui.manager_error = None;
+                state.shell_ui.plugin_settings_ui.manager_notice =
+                    Some(format!("已卸载扩展插件「{plugin_id}」。"));
+                if state
+                    .shell_ui
+                    .plugin_trust_dialog
+                    .as_ref()
+                    .is_some_and(|d| d.plugin_id == plugin_id)
+                {
+                    state.shell_ui.plugin_trust_dialog = None;
+                }
+                if state
+                    .shell_ui
+                    .plugin_settings_ui
+                    .pending_trust_dialog_target
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &plugin_id)
+                {
+                    state
+                        .shell_ui
+                        .plugin_settings_ui
+                        .pending_trust_dialog_target = None;
+                }
+                TerminalHost::push_command(
+                    host,
+                    AppCommand::RevokePluginTrust {
+                        plugin_id: plugin_id.clone(),
+                    },
+                );
+                let _ = state.plugin_runtime.trigger_manual_reload();
+                TerminalHost::emit_event(host, AppEvent::PluginUninstalled { plugin_id });
+            }
+            PluginInstallerOutcome::Failed { plugin_id, reason } => {
+                state.shell_ui.plugin_settings_ui.install_in_flight = false;
+                state.shell_ui.plugin_settings_ui.uninstall_in_flight = false;
+                state.shell_ui.plugin_settings_ui.manager_notice = None;
+                state.shell_ui.plugin_settings_ui.manager_error = Some(reason.clone());
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::PluginOperationFailed { plugin_id, reason },
+                );
+            }
+        }
+        changed = true;
+    }
+
     // Non-blocking drain of background `--plugin-hot` / manual reloaded JS sources (zero UI disk I/O).
     if state.plugin_runtime.ingest_hot_reloads() {
+        state.host_providers_sync_needed = true;
         state.shell_ui.plugin_settings_ui.reload_notice = None;
         if let Some(reason) = state.plugin_runtime.last_reload_error() {
             TerminalHost::emit_event(
@@ -1213,12 +1718,64 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
             );
         } else {
             let generation = state.plugin_runtime.reload_generation();
-            state.shell_ui.plugin_settings_ui.reload_notice =
-                Some(format!("已完成第 {generation} 次插件重载。"));
+            if generation > 0 {
+                state.shell_ui.plugin_settings_ui.reload_notice =
+                    Some(format!("已完成第 {generation} 次插件重载。"));
+            }
             TerminalHost::emit_event(host, AppEvent::PluginReloaded { generation });
         }
         changed = true;
     }
+
+    // Automatically open the Capability & SHA-256 Trust Approval Dialog once a newly installed or
+    // upgraded plugin matching the exact installed SHA-256 has been scanned into `PendingTrust`
+    // or `ModifiedNeedsReapproval`.
+    if let Some((target_id, expected_sha256)) = state
+        .shell_ui
+        .plugin_settings_ui
+        .pending_trust_dialog_target
+        .clone()
+    {
+        let status = state.plugin_runtime.status_projection();
+        if let Some(summary) = status.discovered_plugins.iter().find(|p| {
+            p.id == target_id
+                && p.sha256
+                    .as_deref()
+                    .is_some_and(|sha| sha.eq_ignore_ascii_case(&expected_sha256))
+        }) {
+            if matches!(
+                summary.trust_state,
+                PluginTrustState::PendingTrust | PluginTrustState::ModifiedNeedsReapproval
+            ) {
+                let prev_sha = state
+                    .plugin_runtime
+                    .settings()
+                    .trusted_plugins
+                    .get(&target_id)
+                    .map(|r| r.approved_sha256.clone());
+                if let Some(dialog) = PluginTrustDialogState::from_summary(summary, prev_sha) {
+                    state.shell_ui.plugin_trust_dialog = Some(dialog);
+                    state
+                        .shell_ui
+                        .plugin_settings_ui
+                        .pending_trust_dialog_target = None;
+                    changed = true;
+                }
+            } else {
+                state
+                    .shell_ui
+                    .plugin_settings_ui
+                    .pending_trust_dialog_target = None;
+            }
+        }
+    }
+    if state.host_providers_sync_needed {
+        state.host_providers_sync_needed = false;
+        let providers = state.plugin_runtime.trusted_host_provider_inputs();
+        let limits = state.plugin_runtime.vm_limits();
+        changed |= host.sync_host_providers(providers, limits);
+    }
+    changed |= host.ingest_host_providers();
     changed
 }
 
@@ -1264,6 +1821,7 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
     changed |= derive_active_environment_tokens(state, host, effective_dark);
 
     changed |= sync_focused_transport_status(state, host);
+    changed |= sync_plugin_commands(state, host);
     changed |= state.host_explorer.derive(host);
 
     let sftp_ctx = focused_summary
@@ -1275,6 +1833,12 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
             cwd: s.cwd,
             connected: s.connected,
         });
+    let available_sftp_hosts: Vec<(HostId, String)> = host
+        .host_summaries()
+        .into_iter()
+        .map(|h| (h.host_id, h.alias))
+        .collect();
+    changed |= state.sftp.set_available_hosts(available_sftp_hosts);
     changed |= state.sftp.derive_focused_pane(sftp_ctx.as_ref(), host);
 
     let any_drawer_open = state.shell_ui.right_drawer_tab.is_some()
@@ -1308,6 +1872,13 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
     changed |= state.port_forward.derive(host);
     changed |= state.snippets.derive(host);
     changed |= derive_pane_log_highlights(state);
+    changed |= sync_visible_plugin_hover_cards(state, host);
+    if let Some(notice) = state.terminal_notice.as_ref()
+        && frame.now_secs - notice.created_at_secs >= TERMINAL_NOTICE_LIFETIME_SECS
+    {
+        state.terminal_notice = None;
+        changed = true;
+    }
     state.plugin_derive_dirty = false;
 
     changed
@@ -1321,6 +1892,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
     // Apply any metrics target derived purely in Phase 2 (`Derive`) via side-effecting React sync.
     changed |= reconcile_metrics_collection(state, host);
     changed |= reconcile_auto_expect_output_streaming(state, host);
+    changed |= reconcile_osc52_read_gates(state, host);
     if state.pending_terminal_appearance_sync {
         state.pending_terminal_appearance_sync = false;
         let current = state.terminal_appearance.clone();
@@ -1328,6 +1900,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
         changed = true;
     }
 
+    state.validate_consent(host, frame.now_secs);
     // First drain any commands produced during Phase 1 (`Ingest`), e.g. title/CWD/bell updates.
     changed |= drain_commands(state, host, frame);
 
@@ -1375,10 +1948,29 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             TickInput::Key { key, mods } => {
                 let handled = if !vault_unlocked {
                     react_vault_lock_key(state, host, &key, mods)
+                } else if state.shell_ui.update_restart_confirm.is_some() {
+                    // Safe Restart Confirmation: Esc cancels; Enter NEVER auto-confirms.
+                    if key == TerminalKey::Escape {
+                        state.shell_ui.update_restart_confirm = None;
+                    }
+                    true
                 } else if state.shell_ui.delete_confirm.is_some() {
                     // Universal Secondary Delete Confirmation: Esc cancels; Enter NEVER confirms.
                     if key == TerminalKey::Escape {
                         state.shell_ui.delete_confirm = None;
+                    }
+                    true
+                } else if state.shell_ui.plugin_trust_dialog.is_some() {
+                    // Capability & SHA-256 Trust Approval: Esc cancels; Enter NEVER auto-trusts.
+                    if key == TerminalKey::Escape {
+                        state.shell_ui.plugin_trust_dialog = None;
+                    }
+                    true
+                } else if state.shell_ui.workspace_preset_modal.is_some() {
+                    // Workspace Preset Save Modal: trap all keys so background Panes never receive
+                    // stray input; Esc closes safely.
+                    if key == TerminalKey::Escape {
+                        state.shell_ui.workspace_preset_modal = None;
                     }
                     true
                 } else if state.shell_ui.context_menu.is_some() && key == TerminalKey::Escape {
@@ -1445,7 +2037,40 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     true
                 } else if state.auth_dialog.is_open() {
                     host.record_vault_activity(frame.now_secs);
-                    state.auth_dialog.handle_key(&key, mods)
+                    let handled = state.auth_dialog.handle_key(&key, mods);
+                    if let Some((host_id, kind)) = state.auth_dialog.approval.take() {
+                        host.audit_event(host_id, kind);
+                    }
+                    handled
+                } else if state.audit_view.open {
+                    host.record_vault_activity(frame.now_secs);
+                    match key {
+                        TerminalKey::Escape => {
+                            state.audit_view.close();
+                        }
+                        TerminalKey::Text(ref s)
+                            if s == " "
+                                && !mods.ctrl
+                                && !mods.alt
+                                && !mods.super_key
+                                && state.audit_view.tab
+                                    == crate::audit_view::AuditViewTab::Replay =>
+                        {
+                            state.audit_view.replay_toggle();
+                        }
+                        TerminalKey::Left
+                            if state.audit_view.tab == crate::audit_view::AuditViewTab::Replay =>
+                        {
+                            state.audit_view.replay_jump_prev_marker();
+                        }
+                        TerminalKey::Right
+                            if state.audit_view.tab == crate::audit_view::AuditViewTab::Replay =>
+                        {
+                            state.audit_view.replay_jump_next_marker();
+                        }
+                        _ => {}
+                    }
+                    true
                 } else if state.sftp.is_diff_modal_open() {
                     host.record_vault_activity(frame.now_secs);
                     if key == TerminalKey::Escape {
@@ -1554,6 +2179,26 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     changed |= surface.react_set_visible(visible, host);
                 }
             }
+            TickInput::Osc52Result { request_id, text } => {
+                if let Some(r) = state
+                    .pending_osc52_clipboard_read
+                    .filter(|r| r.id == request_id && r.approved)
+                {
+                    state.cancel_consent();
+                    if let Some(text) = text
+                        .filter(|value| value.expose().len() <= vt_core::MAX_OSC52_CLIPBOARD_BYTES)
+                    {
+                        use base64::Engine;
+                        let base64 =
+                            base64::engine::general_purpose::STANDARD.encode(text.expose());
+                        host.send_vt_control(
+                            r.pane,
+                            VtControl::ReplyOsc52(vt_core::Osc52Response { request_id, base64 }),
+                        );
+                    }
+                    changed = true;
+                }
+            }
             TickInput::Paste(text) => {
                 if !vault_unlocked {
                     if !matches!(
@@ -1564,11 +2209,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     ) {
                         changed |= append_vault_password_text(state, &text);
                     }
-                } else if state.shell_ui.settings_open
-                    || state.shell_ui.vault_backup.is_open()
-                    || state.shell_ui.ssh_diag_open
-                    || state.shell_ui.delete_confirm.is_some()
-                {
+                } else if state.has_shell_blocking_modal() {
                     // Trap paste while shell/backup modals are open so sensitive text never leaks to PTY.
                     host.record_vault_activity(frame.now_secs);
                 } else if state.danger_dialog.is_open() {
@@ -1629,11 +2270,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     ) {
                         changed |= append_vault_password_text(state, &text);
                     }
-                } else if state.shell_ui.settings_open
-                    || state.shell_ui.vault_backup.is_open()
-                    || state.shell_ui.ssh_diag_open
-                    || state.shell_ui.delete_confirm.is_some()
-                {
+                } else if state.has_shell_blocking_modal() {
                     // Trap IME commits while shell/backup modals are open so sensitive text never leaks to PTY.
                     host.record_vault_activity(frame.now_secs);
                 } else if state.danger_dialog.is_open() {
@@ -1721,9 +2358,11 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             TickInput::PointerMove { x_pt, y_pt, mods } => {
                 if vault_unlocked
                     && !state.has_blocking_modal()
-                    && let Some(surface) = state.focused_terminal_mut()
+                    && let Some(pane_id) = state.focused_pane_id
+                    && let Some(surface) = state.terminal_mut(pane_id)
                 {
                     changed |= surface.react_pointer_move(x_pt, y_pt, mods, host);
+                    changed |= sync_plugin_hover_for_pane(state, host, pane_id);
                 }
             }
             TickInput::Wheel {
@@ -1804,11 +2443,13 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     && let Some(surface) = state.terminal_mut(pane_id)
                 {
                     changed |= surface.react_pointer_move(x_pt, y_pt, mods, host);
+                    changed |= sync_plugin_hover_for_pane(state, host, pane_id);
                 }
             }
             TickInput::PanePointerLeave { pane_id } => {
                 if let Some(surface) = state.terminal_mut(pane_id) {
                     changed |= surface.react_pointer_leave();
+                    changed |= sync_plugin_hover_for_pane(state, host, pane_id);
                 }
             }
             TickInput::PaneWheel {
@@ -1831,6 +2472,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     surface.set_hover_card_hovered(hovered);
                     if !hovered {
                         changed |= surface.react_pointer_leave();
+                        changed |= sync_plugin_hover_for_pane(state, host, pane_id);
                     }
                 }
             }
@@ -1841,6 +2483,15 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 {
                     host.record_vault_activity(frame.now_secs);
                     changed |= surface.react_hover_card_action(action, host);
+                }
+            }
+            TickInput::PanePluginHoverAction { pane_id, action_id } => {
+                if vault_unlocked
+                    && !state.has_blocking_modal()
+                    && let Some(surface) = state.terminal_mut(pane_id)
+                {
+                    host.record_vault_activity(frame.now_secs);
+                    changed |= surface.react_plugin_hover_action(&action_id, host);
                 }
             }
             TickInput::PointerSelectStart { x_pt, y_pt } => {
@@ -1874,21 +2525,29 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             TickInput::PointerHover { x_pt, y_pt } => {
                 if vault_unlocked
                     && !state.has_blocking_modal()
-                    && let Some(surface) = state.focused_terminal_mut()
+                    && let Some(pane_id) = state.focused_pane_id
+                    && let Some(surface) = state.terminal_mut(pane_id)
                 {
                     changed |= surface.react_pointer_hover(x_pt, y_pt);
+                    changed |= sync_plugin_hover_for_pane(state, host, pane_id);
                 }
             }
             TickInput::PointerLeave => {
-                if let Some(surface) = state.focused_terminal_mut() {
+                if let Some(pane_id) = state.focused_pane_id
+                    && let Some(surface) = state.terminal_mut(pane_id)
+                {
                     changed |= surface.react_pointer_leave();
+                    changed |= sync_plugin_hover_for_pane(state, host, pane_id);
                 }
             }
             TickInput::HoverCardHovered(hovered) => {
-                if let Some(surface) = state.focused_terminal_mut() {
+                if let Some(pane_id) = state.focused_pane_id
+                    && let Some(surface) = state.terminal_mut(pane_id)
+                {
                     surface.set_hover_card_hovered(hovered);
                     if !hovered {
                         changed |= surface.react_pointer_leave();
+                        changed |= sync_plugin_hover_for_pane(state, host, pane_id);
                     }
                 }
             }
@@ -1905,6 +2564,9 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 if vault_unlocked {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.auth_dialog.apply_action(action);
+                    if let Some((host_id, kind)) = state.auth_dialog.approval.take() {
+                        host.audit_event(host_id, kind);
+                    }
                 }
             }
             TickInput::DangerDialog(action) => {
@@ -1914,8 +2576,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 }
             }
             TickInput::HostExplorer(action) => {
-                if vault_unlocked && !state.danger_dialog.is_open() && !state.auth_dialog.is_open()
-                {
+                if vault_unlocked && !state.has_security_modal() {
                     host.record_vault_activity(frame.now_secs);
                     let is_save = matches!(
                         action,
@@ -1933,27 +2594,65 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 }
             }
             TickInput::PortForward(action) => {
-                if vault_unlocked && !state.danger_dialog.is_open() && !state.auth_dialog.is_open()
-                {
+                if vault_unlocked && !state.has_security_modal() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.port_forward.react_action(action, host);
                 }
             }
             TickInput::Snippets(action) => {
-                if vault_unlocked && !state.danger_dialog.is_open() && !state.auth_dialog.is_open()
-                {
+                if vault_unlocked && !state.has_security_modal() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.snippets.react_action(action, host);
                 }
             }
             TickInput::SaveSelectionAsSnippet { text } => {
-                if vault_unlocked && !state.danger_dialog.is_open() && !state.auth_dialog.is_open()
-                {
+                if vault_unlocked && !state.has_security_modal() {
                     host.record_vault_activity(frame.now_secs);
                     set_active_right_drawer_tab(state, host, Some(RightDrawerTab::Snippets));
                     let _ = state
                         .snippets
                         .react_action(SnippetsAction::OpenNewEditorWithBody(text), host);
+                    changed = true;
+                }
+            }
+            TickInput::ConfirmUpdateRestart => {
+                if let Some(confirm) = state.shell_ui.update_restart_confirm.take() {
+                    changed |= execute_staged_update_restart(state, host, confirm.staged_version);
+                }
+            }
+            TickInput::CancelUpdateRestart => {
+                if state.shell_ui.update_restart_confirm.take().is_some() {
+                    changed = true;
+                }
+            }
+            TickInput::WindowFocusChanged(focused) => {
+                if state.window_focused != focused {
+                    state.window_focused = focused;
+                    changed = true;
+                }
+            }
+            TickInput::SyncVault { test } => {
+                let form = &mut state.shell_ui.vault_security.sync;
+                if !form.busy && state.vault_status.lock_state.is_unlocked() {
+                    let persisted = form.persisted_target();
+                    match form.request(test) {
+                        Ok(request) => {
+                            // Persist non-secret sync target BEFORE starting the sync worker so
+                            // `current_data_mut()` never cancels the newly spawned sync job.
+                            if host.set_sync_target_settings(Some(persisted)).is_ok() {
+                                host.mark_vault_dirty();
+                            }
+                            match host.start_vault_sync(request) {
+                                Ok(()) => {
+                                    form.busy = true;
+                                    form.error = None;
+                                    form.notice = None;
+                                }
+                                Err(e) => form.error = Some(e),
+                            }
+                        }
+                        Err(e) => form.error = Some(e),
+                    }
                     changed = true;
                 }
             }
@@ -1963,6 +2662,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             }
         }
 
+        state.validate_consent(host, frame.now_secs);
         // Drain commands causally after each input so focus/tab/split transitions apply before
         // subsequent inputs queued in the same frame.
         changed |= drain_commands(state, host, frame);
@@ -2003,7 +2703,16 @@ fn drain_commands(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameCt
     loop {
         let mut batch_changed = false;
         while let Some(cmd) = host.pop_command() {
+            if matches!(
+                cmd,
+                AppCommand::ReconnectHost { .. }
+                    | AppCommand::SetOsc52ClipboardPolicy(_)
+                    | AppCommand::LockVault
+            ) {
+                state.cancel_consent();
+            }
             batch_changed |= route_command(state, host, cmd, frame.now_secs);
+            state.validate_consent(host, frame.now_secs);
         }
         if !batch_changed {
             break;
@@ -2028,10 +2737,7 @@ fn sync_post_command_dependents(state: &mut AppState, host: &mut dyn TickHost, d
 
 fn derive_pane_log_highlights(state: &mut AppState) -> bool {
     let mut changed = false;
-    if !state
-        .plugin_runtime
-        .is_plugin_enabled(PluginKind::LogHighlighter)
-    {
+    if !state.plugin_runtime.has_active_log_highlighter() {
         for (&pane_id, surface) in &mut state.terminals {
             if !surface.row_highlights().is_empty() {
                 surface.clear_row_highlights();
@@ -2060,15 +2766,159 @@ fn derive_pane_log_highlights(state: &mut AppState) -> bool {
     changed
 }
 
+fn sync_plugin_commands(state: &mut AppState, host: &dyn TickHost) -> bool {
+    let focused_summary = state
+        .focused_pane_id
+        .and_then(|pane_id| host.pane_summary(pane_id));
+    let ctx = PluginCommandContext {
+        host_label: focused_summary.as_ref().map(|s| s.host_label.clone()),
+        environment: focused_summary.as_ref().map(|s| s.environment),
+        cwd: focused_summary.as_ref().and_then(|s| s.cwd.clone()),
+        connected: focused_summary.as_ref().is_some_and(|s| s.connected),
+    };
+    let generation = state.plugin_runtime.commands_generation();
+    let key = (generation, ctx);
+    if state.last_plugin_commands_key.as_ref() == Some(&key) {
+        return false;
+    }
+    let commands = if state.plugin_runtime.has_active_commands_plugins() {
+        state.plugin_runtime.collect_commands(&key.1)
+    } else {
+        Vec::new()
+    };
+    state.last_plugin_commands_key = Some(key);
+    state.host_explorer.set_plugin_commands(commands)
+}
+
+fn sync_visible_plugin_hover_cards(state: &mut AppState, host: &dyn TickHost) -> bool {
+    let pane_ids: Vec<PaneId> = state
+        .terminals
+        .iter()
+        .filter(|(_, surface)| {
+            surface.visible()
+                && (surface.hovered_cell().is_some() || surface.plugin_hover_card().is_some())
+        })
+        .map(|(&pane_id, _)| pane_id)
+        .collect();
+    let mut changed = false;
+    for pane_id in pane_ids {
+        changed |= sync_plugin_hover_for_pane(state, host, pane_id);
+    }
+    changed
+}
+
+fn sync_plugin_hover_for_pane(state: &mut AppState, host: &dyn TickHost, pane_id: PaneId) -> bool {
+    let Some(surface) = state.terminals.get_mut(&pane_id) else {
+        state.plugin_hover_eval_cache.remove(&pane_id);
+        return false;
+    };
+    if !state.plugin_runtime.has_active_terminal_hover_plugins() {
+        state.plugin_hover_eval_cache.remove(&pane_id);
+        return surface.clear_plugin_hover_card();
+    }
+    if surface.hover_card_hovered() && surface.plugin_hover_card().is_some() {
+        return false;
+    }
+    let Some((row, col)) = surface.hovered_cell() else {
+        state.plugin_hover_eval_cache.remove(&pane_id);
+        return surface.clear_plugin_hover_card();
+    };
+    let eval_key = PluginHoverEvalKey {
+        pane_id,
+        snapshot_revision: surface.snapshot_revision(),
+        hover_generation: state.plugin_runtime.terminal_hover_generation(),
+        row,
+        col,
+    };
+    if state.plugin_hover_eval_cache.get(&pane_id) == Some(&eval_key) {
+        return false;
+    }
+    state.plugin_hover_eval_cache.insert(pane_id, eval_key);
+
+    let extracted = surface
+        .snapshot()
+        .grid
+        .rows
+        .get(row)
+        .and_then(|vrow| extract_hover_token_from_row(vrow, col));
+    let Some((line, token, token_start_col, token_end_col)) = extracted else {
+        return surface.clear_plugin_hover_card();
+    };
+    let summary = host.pane_summary(pane_id);
+    let hover_ctx = TerminalHoverContext {
+        line,
+        token,
+        col,
+        token_start_col,
+        token_end_col,
+        host_label: summary.as_ref().map(|s| s.host_label.clone()),
+        environment: summary.map(|s| s.environment).unwrap_or(Environment::Dev),
+    };
+    let card = state.plugin_runtime.recognize_terminal_hover(&hover_ctx);
+    surface.set_plugin_hover_card(Some(row), card)
+}
+
+fn execute_plugin_safe_action(
+    state: &mut AppState,
+    host: &mut dyn TickHost,
+    pane_id: Option<PaneId>,
+    action: PluginSafeAction,
+) -> bool {
+    let Ok(safe_action) = action.validate_and_sanitize() else {
+        return false;
+    };
+    match safe_action {
+        PluginSafeAction::CopyText { text } => {
+            let target_pane = pane_id.or(state.focused_pane_id).unwrap_or(PaneId(1));
+            TerminalHost::emit_event(
+                host,
+                AppEvent::ClipboardCopyReady {
+                    pane_id: target_pane,
+                    text,
+                },
+            );
+            true
+        }
+        PluginSafeAction::OpenUrl { url } => {
+            TerminalHost::emit_event(host, AppEvent::OpenExternalUrlRequested { url });
+            true
+        }
+        PluginSafeAction::InsertSnippetDraft { text } => {
+            // Defense in depth: guarantee zero CR/LF bytes so a plugin can NEVER auto-execute
+            // remote commands without explicit human confirmation / Danger Guard (Red Line #6).
+            debug_assert!(!text.contains('\r') && !text.contains('\n'));
+            let target_pane = pane_id.or(state.focused_pane_id);
+            if let Some(pid) = target_pane
+                && let Some(surface) = state.terminals.get(&pid)
+                && (pane_id.is_some() || (!state.shell_ui.launch_mode && surface.visible()))
+                && !surface.snapshot().is_alt_screen
+                && host.pane_summary(pid).is_some_and(|s| s.connected)
+            {
+                send_pty_nonblocking(
+                    state,
+                    host,
+                    pid,
+                    PtyOutbound::Bytes(Bytes::from(text.into_bytes())),
+                );
+                return true;
+            }
+            // Alternate screen (vim/less/top) or no open Pane: prefill the Snippet draft editor
+            // without sending any bytes to the PTY.
+            set_active_right_drawer_tab(state, host, Some(RightDrawerTab::Snippets));
+            let _ = state
+                .snippets
+                .react_action(SnippetsAction::OpenNewEditorWithBody(text), host);
+            true
+        }
+    }
+}
+
 fn resolve_auto_expect_stage(
     state: &AppState,
     host: &dyn TickHost,
     pane_id: PaneId,
 ) -> AutoExpectStage {
-    if !state
-        .plugin_runtime
-        .is_plugin_enabled(PluginKind::AutoExpect)
-    {
+    if !state.plugin_runtime.has_active_auto_expect() {
         return AutoExpectStage::Inactive;
     }
     let Some(summary) = host.pane_summary(pane_id) else {
@@ -2155,11 +3005,35 @@ fn reconcile_auto_expect_output_streaming(state: &mut AppState, host: &mut dyn T
     changed
 }
 
+fn reconcile_osc52_read_gates(state: &mut AppState, host: &mut dyn TickHost) -> bool {
+    let policy = host.osc52_clipboard_policy();
+    let pane_ids: Vec<PaneId> = state.terminals.keys().copied().collect();
+    let mut changed = false;
+    for pane_id in pane_ids {
+        let desired = state.vault_status.lock_state.is_unlocked()
+            && host
+                .pane_summary(pane_id)
+                .is_some_and(|s| s.connected && policy.allows_read(s.environment));
+        let current = state.synced_osc52_read_allowed.get(&pane_id).copied();
+        if current != Some(desired) {
+            if host.send_vt_control(pane_id, VtControl::SetOsc52ReadAllowed(desired)) {
+                state.synced_osc52_read_allowed.insert(pane_id, desired);
+                changed = true;
+            } else {
+                state.synced_osc52_read_allowed.remove(&pane_id);
+            }
+        }
+    }
+    changed
+}
+
 fn cleanup_closed_pane_plugin_state(state: &mut AppState, pane_id: PaneId) {
     state.highlight_caches.remove(&pane_id);
+    state.plugin_hover_eval_cache.remove(&pane_id);
     state.bastion_interaction_panes.remove(&pane_id);
     state.post_connect_bastion_panes.remove(&pane_id);
     state.synced_output_line_enabled.remove(&pane_id);
+    state.synced_osc52_read_allowed.remove(&pane_id);
     state.plugin_runtime.clear_auto_expect_pane(pane_id);
 }
 
@@ -2321,14 +3195,25 @@ fn reset_ui_on_vault_lock(state: &mut AppState) {
     state.last_host_plugin_settings = None;
     state.last_host_terminal_appearance = None;
     state.last_host_keybind_overrides = None;
+    state.last_host_osc52_policy = None;
+    state.last_host_desktop_notify = None;
     state.pending_terminal_appearance_sync = false;
+    state.audit_view.reset_on_lock();
     state.shell_ui.close_all_popovers();
+    state.shell_ui.plugin_trust_dialog = None;
+    state.shell_ui.delete_confirm = None;
+    state.shell_ui.workspace_preset_modal = None;
     state.shell_ui.vault_security.reset_all();
     state.shell_ui.vault_backup.reset_all();
     state.shell_ui.ssh_key_manager.clear_transient();
     state.shell_ui.plugin_settings_ui.clear_transient();
+    state
+        .shell_ui
+        .plugin_settings_ui
+        .pending_trust_dialog_target = None;
     state.shell_ui.keybinds_ui.clear_transient();
     state.shell_ui.recording_toast = None;
+    state.shell_ui.update_restart_confirm = None;
 }
 
 /// Extracts the appropriate Vault unlock/initialization command for the current lock state,
@@ -2857,6 +3742,145 @@ fn route_command(
             }
             host.send_vt_control(pane_id, VtControl::ClearBuffer)
         }
+        AppCommand::JumpPanePrompt { pane_id, delta } => {
+            host.send_vt_control(pane_id, VtControl::ScrollByPrompt { delta })
+        }
+        AppCommand::CopyLastCommandOutput { pane_id } => {
+            host.request_copy_last_command_output(pane_id)
+        }
+        AppCommand::ToggleLastCommandFold { pane_id } => {
+            host.send_vt_control(pane_id, VtControl::ToggleLastCommandFold)
+        }
+        AppCommand::HandleOsc52ClipboardWrite {
+            pane_id,
+            text,
+            truncated,
+        } => {
+            let policy = host.osc52_clipboard_policy();
+            if policy.write_enabled
+                && state.vault_status.lock_state.is_unlocked()
+                && !text.is_empty()
+            {
+                let bytes = text.len();
+                TerminalHost::emit_event(host, AppEvent::ClipboardCopyReady { pane_id, text });
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::Osc52ClipboardWriteCopied {
+                        pane_id,
+                        bytes,
+                        truncated,
+                    },
+                );
+                let message = if truncated {
+                    "已通过 OSC 52 复制到剪贴板（超长内容已截断）".to_owned()
+                } else {
+                    "已通过 OSC 52 复制到剪贴板".to_owned()
+                };
+                state.terminal_notice = Some(TerminalErgonomicsNotice {
+                    pane_id,
+                    tone: TerminalNoticeTone::Info,
+                    badge: "OSC 52".to_owned(),
+                    message,
+                    created_at_secs: now_secs,
+                });
+            } else {
+                TerminalHost::emit_event(host, AppEvent::Osc52ClipboardWriteIgnored { pane_id });
+            }
+            true
+        }
+        AppCommand::ApproveOsc52ClipboardRead { request_id } => {
+            state.validate_consent(host, now_secs);
+            if let Some(r) = state.pending_osc52_clipboard_read.as_mut()
+                && r.id == request_id
+                && !r.approved
+            {
+                r.approved = true;
+                TerminalHost::emit_event(host, AppEvent::ReadOsc52Once { request_id });
+                return true;
+            }
+            false
+        }
+        AppCommand::HandleOsc52ClipboardRead {
+            pane_id,
+            request_id,
+        } => {
+            state.cancel_consent();
+            let summary = host.pane_summary(pane_id);
+            let env = summary
+                .as_ref()
+                .map_or(Environment::Prod, |s| s.environment);
+            if let (Some(id), Some(summary)) = (request_id, summary) {
+                state.pending_osc52_clipboard_read = Some(ClipboardConsent {
+                    id,
+                    pane: pane_id,
+                    host: summary.host_id,
+                    env,
+                    approved: false,
+                    received_at: std::time::Instant::now(),
+                });
+                state.terminal_notice = Some(TerminalErgonomicsNotice {
+                    pane_id,
+                    tone: TerminalNoticeTone::Consent,
+                    badge: "剪贴板授权".into(),
+                    message: format!(
+                        "{} 请求读取本地剪贴板，内容将发送到该主机",
+                        summary.host_label
+                    ),
+                    created_at_secs: now_secs,
+                });
+                state.validate_consent(host, now_secs);
+            }
+            if state.pending_osc52_clipboard_read.is_none() {
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::Osc52ClipboardReadBlocked {
+                        pane_id,
+                        environment: env,
+                    },
+                );
+                let message = if env == Environment::Prod {
+                    "已拦截生产主机读取本地剪贴板请求".to_owned()
+                } else {
+                    "已拦截远程主机读取本地剪贴板请求".to_owned()
+                };
+                state.terminal_notice = Some(TerminalErgonomicsNotice {
+                    pane_id,
+                    tone: TerminalNoticeTone::Warning,
+                    badge: "安全拦截".to_owned(),
+                    message,
+                    created_at_secs: now_secs,
+                });
+            } else {
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::Osc52ClipboardReadRequested {
+                        pane_id,
+                        environment: env,
+                    },
+                );
+            }
+            true
+        }
+        AppCommand::SetOsc52ClipboardPolicy(policy) => {
+            let updated =
+                host.handle_vault_command(AppCommand::SetOsc52ClipboardPolicy(policy), now_secs);
+            let effective = host.osc52_clipboard_policy();
+            state.osc52_clipboard_policy = effective;
+            state.last_host_osc52_policy = Some(effective);
+            let _ = reconcile_osc52_read_gates(state, host);
+            updated
+        }
+        AppCommand::SetDesktopNotifyOnCommandFinish { enabled } => {
+            let updated = host.handle_vault_command(
+                AppCommand::SetDesktopNotifyOnCommandFinish { enabled },
+                now_secs,
+            );
+            let effective = host.desktop_notify_on_command_finish();
+            state.desktop_notify_on_command_finish = effective;
+            state.last_host_desktop_notify = Some(effective);
+            updated
+        }
+        AppCommand::DismissTerminalErgonomicsNotice => state.terminal_notice.take().is_some(),
         AppCommand::NotifyPaneCommandFinished {
             pane_id,
             exit_code,
@@ -2864,27 +3888,52 @@ fn route_command(
             command_line,
         } => {
             let owning_tab = state.workspace_layout.tab_for_pane(pane_id);
+            let threshold_ms = host.command_alert_threshold_secs().saturating_mul(1_000);
+            let failed = exit_code.is_some_and(|code| code != 0);
+            let long_running = duration_ms >= threshold_ms;
             let mut alerted = false;
             if let Some(tab_id) = owning_tab
                 && tab_id != state.active_tab_id
+                && (failed || long_running)
             {
-                let threshold_ms = host.command_alert_threshold_secs().saturating_mul(1_000);
-                let failed = exit_code.is_some_and(|code| code != 0);
-                let long_running = duration_ms >= threshold_ms;
-                if failed || long_running {
-                    state.tab_alert_pulse_seq = state.tab_alert_pulse_seq.wrapping_add(1).max(1);
-                    state.tab_command_alerts.insert(
-                        tab_id,
-                        TabCommandAlert {
-                            pane_id,
-                            exit_code,
-                            duration_ms,
-                            command_line: command_line.clone(),
-                            pulse_seq: state.tab_alert_pulse_seq,
-                        },
-                    );
-                    alerted = true;
-                }
+                state.tab_alert_pulse_seq = state.tab_alert_pulse_seq.wrapping_add(1).max(1);
+                state.tab_command_alerts.insert(
+                    tab_id,
+                    TabCommandAlert {
+                        pane_id,
+                        exit_code,
+                        duration_ms,
+                        command_line: command_line.clone(),
+                        pulse_seq: state.tab_alert_pulse_seq,
+                    },
+                );
+                alerted = true;
+            }
+
+            // Stay quiet for all Panes on the active foreground Tab.
+            let is_focused_foreground =
+                state.window_focused && owning_tab == Some(state.active_tab_id);
+            if host.desktop_notify_on_command_finish()
+                && !is_focused_foreground
+                && owning_tab.is_some()
+                && long_running
+            {
+                let title = "Vard".to_owned();
+                let body = if failed {
+                    "命令已结束，但返回了错误状态".to_owned()
+                } else {
+                    "后台命令已完成".to_owned()
+                };
+                host.send_desktop_notification(pane_id, title.clone(), body.clone());
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::DesktopNotificationDispatched {
+                        pane_id,
+                        title,
+                        body,
+                    },
+                );
+                alerted = true;
             }
             TerminalHost::emit_event(
                 host,
@@ -3320,6 +4369,8 @@ fn route_command(
         | AppCommand::SftpUploadFiles { .. }
         | AppCommand::SftpDownloadFile { .. }
         | AppCommand::SftpDownloadDir { .. }
+        | AppCommand::SftpTransferHostToHost { .. }
+        | AppCommand::SftpListLocalDir { .. }
         | AppCommand::SftpResumeTransfer { .. }
         | AppCommand::SftpCancelTransfer { .. }
         | AppCommand::SftpOpenRemoteEdit { .. }
@@ -3362,6 +4413,192 @@ fn route_command(
                 other => other,
             };
             host.handle_sftp_command(cmd)
+        }
+        AppCommand::SaveCurrentTabAsWorkspacePreset { name, tunnel_ids } => {
+            let notice_pane = state.focused_pane_id.unwrap_or(PaneId(0));
+            let Some(active_tab) = state.workspace_layout.active_tab().cloned() else {
+                state.terminal_notice = Some(TerminalErgonomicsNotice {
+                    pane_id: notice_pane,
+                    tone: TerminalNoticeTone::Warning,
+                    badge: "工作区预设".to_owned(),
+                    message: "当前没有可保存的活动标签页".to_owned(),
+                    created_at_secs: now_secs,
+                });
+                return true;
+            };
+            let host_summaries = host.host_summaries();
+            let pane_ids = active_tab.root.pane_ids();
+            let focused_leaf_index = pane_ids
+                .iter()
+                .position(|&pid| pid == active_tab.focused_pane_id)
+                .unwrap_or(0);
+            let root = app_kernel::WorkspacePresetNode::from_split_node(
+                &active_tab.root,
+                &mut |pane_id| {
+                    if let Some(summary) = host.pane_summary(pane_id) {
+                        if summary.is_local_shell() {
+                            app_kernel::WorkspacePresetLeaf {
+                                host_id: None,
+                                initial_dir: summary.cwd,
+                                tmux_session: None,
+                            }
+                        } else {
+                            let tmux_session = host_summaries
+                                .iter()
+                                .find(|h| h.host_id == summary.host_id)
+                                .and_then(|h| h.auto_tmux_session.clone());
+                            app_kernel::WorkspacePresetLeaf {
+                                host_id: Some(summary.host_id),
+                                initial_dir: summary.cwd,
+                                tmux_session,
+                            }
+                        }
+                    } else {
+                        app_kernel::WorkspacePresetLeaf::default()
+                    }
+                },
+            );
+            let record = app_kernel::WorkspacePresetRecord {
+                id: app_kernel::WorkspacePresetId(0),
+                name: name.clone(),
+                root,
+                focused_leaf_index,
+                tunnel_ids,
+            };
+            match host.save_workspace_preset(record) {
+                Ok(_) => {
+                    host.mark_vault_dirty();
+                    state.shell_ui.workspace_preset_modal = None;
+                    state.terminal_notice = Some(TerminalErgonomicsNotice {
+                        pane_id: notice_pane,
+                        tone: TerminalNoticeTone::Info,
+                        badge: "工作区预设".to_owned(),
+                        message: format!("已保存工作区预设「{}」", name.trim()),
+                        created_at_secs: now_secs,
+                    });
+                }
+                Err(err) => {
+                    if let Some(modal) = state.shell_ui.workspace_preset_modal.as_mut() {
+                        modal.validation_error = Some(err);
+                    } else {
+                        state.terminal_notice = Some(TerminalErgonomicsNotice {
+                            pane_id: notice_pane,
+                            tone: TerminalNoticeTone::Warning,
+                            badge: "工作区预设".to_owned(),
+                            message: err,
+                            created_at_secs: now_secs,
+                        });
+                    }
+                }
+            }
+            true
+        }
+        AppCommand::LaunchWorkspacePreset { preset_id } => {
+            let notice_pane = state.focused_pane_id.unwrap_or(PaneId(0));
+            let Some(preset) = host
+                .workspace_presets()
+                .into_iter()
+                .find(|p| p.id == preset_id)
+            else {
+                state.terminal_notice = Some(TerminalErgonomicsNotice {
+                    pane_id: notice_pane,
+                    tone: TerminalNoticeTone::Warning,
+                    badge: "工作区预设".to_owned(),
+                    message: "未找到对应的工作区预设".to_owned(),
+                    created_at_secs: now_secs,
+                });
+                return true;
+            };
+            match host.launch_workspace_preset_tab(&preset) {
+                Ok(out) => {
+                    let appearance = state.terminal_appearance.clone();
+                    for &(pane_id, host_id) in &out.panes {
+                        let focused = pane_id == out.focused_pane_id;
+                        state.terminals.insert(
+                            pane_id,
+                            TerminalSurfaceState::with_initial_state_and_appearance(
+                                pane_id,
+                                true,
+                                focused,
+                                appearance.clone(),
+                            ),
+                        );
+                        let _ = host.send_vt_control(
+                            pane_id,
+                            VtControl::ApplyAppearance(Box::new(vt_appearance_config_from(
+                                &appearance,
+                            ))),
+                        );
+                        if host_id != app_kernel::LOCAL_SHELL_HOST_ID {
+                            state
+                                .host_transport_states
+                                .entry(host_id)
+                                .or_insert(TransportSessionState::Connecting);
+                        }
+                    }
+                    apply_visibility_diff(state, host, &out.visibility);
+                    sync_layout_projection(state, host);
+                    sync_focus_flags(state, Some(out.focused_pane_id));
+                    host.mark_layout_dirty();
+                    state.shell_ui.launch_mode = false;
+                    state.shell_ui.connection_stage = None;
+                    init_new_tab_right_drawer(state, host, out.tab_id);
+                    TerminalHost::emit_event(
+                        host,
+                        AppEvent::TabCreated {
+                            tab_id: out.tab_id,
+                            pane_id: out.focused_pane_id,
+                        },
+                    );
+                    for tunnel_id in preset.tunnel_ids {
+                        TerminalHost::push_command(host, AppCommand::TunnelStart { tunnel_id });
+                    }
+                    state.terminal_notice = Some(TerminalErgonomicsNotice {
+                        pane_id: out.focused_pane_id,
+                        tone: TerminalNoticeTone::Info,
+                        badge: "工作区预设".to_owned(),
+                        message: format!("已启动工作区预设「{}」", preset.name),
+                        created_at_secs: now_secs,
+                    });
+                }
+                Err(err) => {
+                    state.terminal_notice = Some(TerminalErgonomicsNotice {
+                        pane_id: notice_pane,
+                        tone: TerminalNoticeTone::Warning,
+                        badge: "工作区预设".to_owned(),
+                        message: err,
+                        created_at_secs: now_secs,
+                    });
+                }
+            }
+            true
+        }
+        AppCommand::RequestDeleteWorkspacePreset { preset_id } => {
+            if let Some(preset) = host
+                .workspace_presets()
+                .into_iter()
+                .find(|p| p.id == preset_id)
+            {
+                state.shell_ui.delete_confirm =
+                    Some(crate::ui_overlays::workspace_preset_delete_confirm_state(
+                        preset_id,
+                        preset.name,
+                    ));
+            }
+            true
+        }
+        AppCommand::DeleteWorkspacePreset { preset_id } => {
+            if let Ok(true) = host.delete_workspace_preset(preset_id) {
+                host.mark_vault_dirty();
+                state.terminal_notice = Some(TerminalErgonomicsNotice {
+                    pane_id: state.focused_pane_id.unwrap_or(PaneId(0)),
+                    tone: TerminalNoticeTone::Info,
+                    badge: "工作区预设".to_owned(),
+                    message: "已删除工作区预设".to_owned(),
+                    created_at_secs: now_secs,
+                });
+            }
+            true
         }
         AppCommand::SetMetricsEnabled(enabled) => {
             let _ = state.metrics_bar.set_enabled(enabled);
@@ -3457,6 +4694,7 @@ fn route_command(
                 TerminalHost::emit_event(host, AppEvent::PluginSettingsUpdated);
             }
             state.plugin_derive_dirty = true;
+            host.wake_ui();
             let _ = reconcile_auto_expect_output_streaming(state, host);
             true
         }
@@ -3583,6 +4821,7 @@ fn route_command(
                         .log_keyword_edit
                         .replace_text("");
                     state.plugin_derive_dirty = true;
+                    host.wake_ui();
                     true
                 }
             }
@@ -3607,6 +4846,7 @@ fn route_command(
             }
             state.shell_ui.plugin_settings_ui.log_error = None;
             state.plugin_derive_dirty = true;
+            host.wake_ui();
             true
         }
         AppCommand::TriggerPluginReload => {
@@ -3618,6 +4858,352 @@ fn route_command(
             }
             triggered
         }
+        AppCommand::ApprovePluginTrust {
+            plugin_id,
+            sha256,
+            capabilities,
+        } => {
+            if !is_valid_plugin_id(&plugin_id)
+                || is_reserved_builtin_plugin_id(&plugin_id)
+                || sha256.len() != 64
+                || !sha256.bytes().all(|b| b.is_ascii_hexdigit())
+                || capabilities.is_empty()
+            {
+                let reason = "插件信任授权参数无效，已拒绝保存。".to_owned();
+                state.shell_ui.plugin_settings_ui.manager_notice = None;
+                state.shell_ui.plugin_settings_ui.manager_error = Some(reason.clone());
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::PluginOperationFailed {
+                        plugin_id: Some(plugin_id),
+                        reason,
+                    },
+                );
+                return true;
+            }
+            let handled_by_vault = host.handle_vault_command(
+                AppCommand::ApprovePluginTrust {
+                    plugin_id: plugin_id.clone(),
+                    sha256: sha256.clone(),
+                    capabilities: capabilities.clone(),
+                },
+                now_secs,
+            );
+            if handled_by_vault {
+                let vault_status = host.vault_status();
+                let latest = host.plugin_settings();
+                let verified = vault_status.lock_state.is_unlocked()
+                    && latest.trusted_plugins.get(&plugin_id).is_some_and(|rec| {
+                        rec.approved_sha256.eq_ignore_ascii_case(&sha256)
+                            && rec.enabled
+                            && capabilities
+                                .iter()
+                                .all(|cap| rec.approved_capabilities.contains(cap))
+                    });
+                if !verified {
+                    let reason = if !vault_status.lock_state.is_unlocked() {
+                        "凭据库已锁定，请先解锁后再保存插件信任授权。".to_owned()
+                    } else {
+                        vault_status
+                            .last_error
+                            .as_deref()
+                            .map(crate::plugin_installer::format_plugin_error_zh)
+                            .unwrap_or_else(|| "保存插件信任授权失败，请重试。".to_owned())
+                    };
+                    state.shell_ui.plugin_settings_ui.manager_notice = None;
+                    state.shell_ui.plugin_settings_ui.manager_error = Some(reason.clone());
+                    TerminalHost::emit_event(
+                        host,
+                        AppEvent::PluginOperationFailed {
+                            plugin_id: Some(plugin_id),
+                            reason,
+                        },
+                    );
+                    return true;
+                }
+                state.last_host_plugin_settings = Some(latest.clone());
+                state.plugin_runtime.apply_settings(latest);
+            } else {
+                let mut next = state.plugin_runtime.settings().clone();
+                let record = plugin_runtime::approve_plugin_trust_record(
+                    &mut next,
+                    &plugin_id,
+                    &sha256,
+                    &capabilities,
+                );
+                state.plugin_runtime.apply_settings(next);
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::PluginTrustApproved {
+                        plugin_id: plugin_id.clone(),
+                        sha256: record.approved_sha256,
+                    },
+                );
+                TerminalHost::emit_event(host, AppEvent::PluginSettingsUpdated);
+            }
+            if state
+                .shell_ui
+                .plugin_trust_dialog
+                .as_ref()
+                .is_some_and(|d| d.plugin_id == plugin_id)
+            {
+                state.shell_ui.plugin_trust_dialog = None;
+            }
+            state.shell_ui.plugin_settings_ui.manager_error = None;
+            state.shell_ui.plugin_settings_ui.manager_notice =
+                Some(format!("已信任并启用扩展插件「{plugin_id}」。"));
+            state.host_providers_sync_needed = true;
+            sync_host_providers_if_needed(state, host);
+            state.plugin_derive_dirty = true;
+            host.wake_ui();
+            let _ = reconcile_auto_expect_output_streaming(state, host);
+            true
+        }
+        AppCommand::RevokePluginTrust { plugin_id } => {
+            let handled_by_vault = host.handle_vault_command(
+                AppCommand::RevokePluginTrust {
+                    plugin_id: plugin_id.clone(),
+                },
+                now_secs,
+            );
+            if handled_by_vault {
+                let vault_status = host.vault_status();
+                let latest = host.plugin_settings();
+                let verified = vault_status.lock_state.is_unlocked()
+                    && vault_status.last_error.is_none()
+                    && !latest.trusted_plugins.contains_key(&plugin_id);
+                if !verified {
+                    let reason = if !vault_status.lock_state.is_unlocked() {
+                        "凭据库已锁定，请先解锁后再撤销插件信任。".to_owned()
+                    } else {
+                        vault_status
+                            .last_error
+                            .as_deref()
+                            .map(crate::plugin_installer::format_plugin_error_zh)
+                            .unwrap_or_else(|| "撤销插件信任失败，请重试。".to_owned())
+                    };
+                    state.shell_ui.plugin_settings_ui.manager_notice = None;
+                    state.shell_ui.plugin_settings_ui.manager_error = Some(reason.clone());
+                    TerminalHost::emit_event(
+                        host,
+                        AppEvent::PluginOperationFailed {
+                            plugin_id: Some(plugin_id),
+                            reason,
+                        },
+                    );
+                    return true;
+                }
+                state.last_host_plugin_settings = Some(latest.clone());
+                state.plugin_runtime.apply_settings(latest);
+            } else {
+                let mut next = state.plugin_runtime.settings().clone();
+                if plugin_runtime::revoke_plugin_trust(&mut next, &plugin_id) {
+                    state.plugin_runtime.apply_settings(next);
+                    TerminalHost::emit_event(
+                        host,
+                        AppEvent::PluginTrustRevoked {
+                            plugin_id: plugin_id.clone(),
+                        },
+                    );
+                    TerminalHost::emit_event(host, AppEvent::PluginSettingsUpdated);
+                }
+            }
+            state.shell_ui.plugin_settings_ui.manager_error = None;
+            state.host_providers_sync_needed = true;
+            sync_host_providers_if_needed(state, host);
+            state.plugin_derive_dirty = true;
+            host.wake_ui();
+            let _ = reconcile_auto_expect_output_streaming(state, host);
+            true
+        }
+        AppCommand::SetExternalPluginEnabled { plugin_id, enabled } => {
+            let handled_by_vault = host.handle_vault_command(
+                AppCommand::SetExternalPluginEnabled {
+                    plugin_id: plugin_id.clone(),
+                    enabled,
+                },
+                now_secs,
+            );
+            if handled_by_vault {
+                let vault_status = host.vault_status();
+                let latest = host.plugin_settings();
+                let verified = vault_status.lock_state.is_unlocked()
+                    && latest
+                        .trusted_plugins
+                        .get(&plugin_id)
+                        .is_some_and(|rec| rec.enabled == enabled);
+                if !verified {
+                    let reason = if !vault_status.lock_state.is_unlocked() {
+                        "凭据库已锁定，请先解锁后再切换插件启停状态。".to_owned()
+                    } else {
+                        vault_status
+                            .last_error
+                            .as_deref()
+                            .map(crate::plugin_installer::format_plugin_error_zh)
+                            .unwrap_or_else(|| "更新插件启停状态失败，请重试。".to_owned())
+                    };
+                    state.shell_ui.plugin_settings_ui.manager_notice = None;
+                    state.shell_ui.plugin_settings_ui.manager_error = Some(reason.clone());
+                    TerminalHost::emit_event(
+                        host,
+                        AppEvent::PluginOperationFailed {
+                            plugin_id: Some(plugin_id),
+                            reason,
+                        },
+                    );
+                    return true;
+                }
+                state.last_host_plugin_settings = Some(latest.clone());
+                state.plugin_runtime.apply_settings(latest);
+            } else {
+                let mut next = state.plugin_runtime.settings().clone();
+                if plugin_runtime::set_trusted_plugin_enabled(&mut next, &plugin_id, enabled) {
+                    state.plugin_runtime.apply_settings(next);
+                    TerminalHost::emit_event(host, AppEvent::PluginSettingsUpdated);
+                }
+            }
+            state.shell_ui.plugin_settings_ui.manager_error = None;
+            state.host_providers_sync_needed = true;
+            sync_host_providers_if_needed(state, host);
+            state.plugin_derive_dirty = true;
+            host.wake_ui();
+            let _ = reconcile_auto_expect_output_streaming(state, host);
+            true
+        }
+        AppCommand::InstallLocalPlugin { source_path } => {
+            if state.shell_ui.plugin_settings_ui.install_in_flight
+                || state.shell_ui.plugin_settings_ui.uninstall_in_flight
+            {
+                return false;
+            }
+            let Some(user_plugins_dir) = state
+                .plugin_runtime
+                .user_plugins_dir()
+                .map(std::path::Path::to_path_buf)
+            else {
+                let reason = "未配置用户插件目录，无法安装本地扩展插件。".to_owned();
+                state.shell_ui.plugin_settings_ui.manager_error = Some(reason.clone());
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::PluginOperationFailed {
+                        plugin_id: None,
+                        reason,
+                    },
+                );
+                return true;
+            };
+            state.shell_ui.plugin_settings_ui.manager_error = None;
+            state.shell_ui.plugin_settings_ui.manager_notice = None;
+            if host.submit_plugin_install(source_path, user_plugins_dir) {
+                state.shell_ui.plugin_settings_ui.install_in_flight = true;
+                true
+            } else {
+                let reason = "无法提交后台插件安装任务，请稍后重试。".to_owned();
+                state.shell_ui.plugin_settings_ui.manager_error = Some(reason.clone());
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::PluginOperationFailed {
+                        plugin_id: None,
+                        reason,
+                    },
+                );
+                true
+            }
+        }
+        AppCommand::UninstallExternalPlugin { plugin_id } => {
+            if state.shell_ui.plugin_settings_ui.install_in_flight
+                || state.shell_ui.plugin_settings_ui.uninstall_in_flight
+            {
+                return false;
+            }
+            if !is_valid_plugin_id(&plugin_id) || is_reserved_builtin_plugin_id(&plugin_id) {
+                let reason = "该插件不支持卸载。".to_owned();
+                state.shell_ui.plugin_settings_ui.manager_error = Some(reason.clone());
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::PluginOperationFailed {
+                        plugin_id: Some(plugin_id),
+                        reason,
+                    },
+                );
+                return true;
+            }
+            let Some(user_plugins_dir) = state
+                .plugin_runtime
+                .user_plugins_dir()
+                .map(std::path::Path::to_path_buf)
+            else {
+                let reason = "未配置用户插件目录，无法卸载扩展插件。".to_owned();
+                state.shell_ui.plugin_settings_ui.manager_error = Some(reason.clone());
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::PluginOperationFailed {
+                        plugin_id: Some(plugin_id),
+                        reason,
+                    },
+                );
+                return true;
+            };
+            state.shell_ui.plugin_settings_ui.manager_error = None;
+            state.shell_ui.plugin_settings_ui.manager_notice = None;
+            if host.submit_plugin_uninstall(plugin_id.clone(), user_plugins_dir) {
+                state.shell_ui.plugin_settings_ui.uninstall_in_flight = true;
+                true
+            } else {
+                let reason = "无法提交后台插件卸载任务，请稍后重试。".to_owned();
+                state.shell_ui.plugin_settings_ui.manager_error = Some(reason.clone());
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::PluginOperationFailed {
+                        plugin_id: Some(plugin_id),
+                        reason,
+                    },
+                );
+                true
+            }
+        }
+        AppCommand::ExecutePluginSafeAction {
+            pane_id,
+            plugin_id: _,
+            action,
+        } => execute_plugin_safe_action(state, host, pane_id, action),
+        AppCommand::RefreshHostProviders => {
+            let providers = state.plugin_runtime.trusted_host_provider_inputs();
+            let limits = state.plugin_runtime.vm_limits();
+            host.trigger_host_provider_refresh(providers, limits)
+        }
+        AppCommand::PromoteProviderHostToVault { host_id } => {
+            match host.promote_provider_host_to_vault(host_id) {
+                Ok((vault_host_id, alias)) => {
+                    host.mark_vault_dirty();
+                    TerminalHost::emit_event(
+                        host,
+                        AppEvent::ProviderHostPromoted {
+                            source_host_id: host_id,
+                            vault_host_id,
+                            alias,
+                        },
+                    );
+                    TerminalHost::emit_event(
+                        host,
+                        AppEvent::HostSaved {
+                            host_id: vault_host_id,
+                        },
+                    );
+                    true
+                }
+                Err(reason) => {
+                    TerminalHost::emit_event(
+                        host,
+                        AppEvent::PluginOperationFailed {
+                            plugin_id: None,
+                            reason,
+                        },
+                    );
+                    true
+                }
+            }
+        }
         AppCommand::SetTerminalAppearance(settings) => {
             apply_terminal_appearance_command(state, host, settings, now_secs)
         }
@@ -3625,7 +5211,129 @@ fn route_command(
             let next = state.terminal_appearance.apply_zoom(op);
             apply_terminal_appearance_command(state, host, next, now_secs)
         }
+        AppCommand::CheckForUpdates => host.handle_update_command(AppCommand::CheckForUpdates),
+        AppCommand::DownloadAvailableUpdate => {
+            host.handle_update_command(AppCommand::DownloadAvailableUpdate)
+        }
+        AppCommand::SkipUpdateVersion { version } => {
+            let trimmed = version.trim().to_owned();
+            if trimmed.is_empty() {
+                return false;
+            }
+            let handled_by_vault = host.handle_vault_command(
+                AppCommand::SkipUpdateVersion {
+                    version: trimmed.clone(),
+                },
+                now_secs,
+            );
+            let effective = if handled_by_vault {
+                host.update_settings()
+            } else {
+                let mut next = state.update_settings.clone();
+                next.skipped_version = Some(trimmed.clone());
+                let _ = host.set_update_settings(next.clone());
+                TerminalHost::emit_event(host, AppEvent::UpdateSettingsUpdated(next.clone()));
+                next
+            };
+            state.update_settings = effective.clone();
+            state.last_host_update_settings = Some(effective.clone());
+            state.update_status.channel = effective.channel;
+            let _ = host.handle_update_command(AppCommand::SkipUpdateVersion {
+                version: trimmed.clone(),
+            });
+            if state
+                .update_status
+                .available_version
+                .as_deref()
+                .is_some_and(|v| {
+                    matches!(
+                        app_kernel::compare_versions(v, &trimmed),
+                        Ok(std::cmp::Ordering::Equal)
+                    ) || v.trim() == trimmed
+                })
+            {
+                state.update_status.available_version = None;
+                state.update_status.release_notes_md = None;
+                state.update_status.published_at = None;
+                state.update_status.update_kind = None;
+                state.update_status.installer_url = None;
+                state.update_status.downloaded_bytes = 0;
+                state.update_status.total_bytes = None;
+                if state.update_status.staged_version.is_none() {
+                    state.update_status.phase = UpdatePhase::UpToDate;
+                }
+            }
+            true
+        }
+        AppCommand::ApplyStagedUpdateAndRestart => {
+            let Some(staged_version) = state.update_status.staged_version.clone() else {
+                return false;
+            };
+            let (active_prod_panes, active_sftp_transfers) =
+                collect_update_restart_blockers(state, host);
+            if !active_prod_panes.is_empty() || !active_sftp_transfers.is_empty() {
+                state.shell_ui.update_restart_confirm =
+                    Some(crate::ui_overlays::UpdateRestartConfirmState {
+                        staged_version,
+                        active_prod_panes,
+                        active_sftp_transfers,
+                    });
+                return true;
+            }
+            execute_staged_update_restart(state, host, staged_version)
+        }
+        AppCommand::UpdateSettingsChanged(settings) => {
+            let prev_channel = state.update_settings.channel;
+            let prev_custom_manifest_url = state.update_settings.custom_manifest_url.clone();
+            let handled_by_vault = host.handle_vault_command(
+                AppCommand::UpdateSettingsChanged(settings.clone()),
+                now_secs,
+            );
+            let effective = if handled_by_vault {
+                host.update_settings()
+            } else {
+                let _ = host.set_update_settings(settings.clone());
+                TerminalHost::emit_event(host, AppEvent::UpdateSettingsUpdated(settings.clone()));
+                settings
+            };
+            let feed_changed = prev_channel != effective.channel
+                || prev_custom_manifest_url != effective.custom_manifest_url;
+            state.update_settings = effective.clone();
+            state.last_host_update_settings = Some(effective.clone());
+            state.update_status.channel = effective.channel;
+            if feed_changed {
+                let _ = host
+                    .handle_update_command(AppCommand::UpdateSettingsChanged(effective.clone()));
+                if state.update_status.staged_version.is_none()
+                    && matches!(
+                        state.update_status.phase,
+                        UpdatePhase::Available | UpdatePhase::InstallerRequired
+                    )
+                {
+                    state.update_status.phase = UpdatePhase::Idle;
+                    state.update_status.available_version = None;
+                    state.update_status.release_notes_md = None;
+                    state.update_status.published_at = None;
+                    state.update_status.update_kind = None;
+                    state.update_status.installer_url = None;
+                    state.update_status.downloaded_bytes = 0;
+                    state.update_status.total_bytes = None;
+                    state.update_status.last_error = None;
+                }
+            }
+            true
+        }
     }
+}
+
+fn sync_host_providers_if_needed(state: &mut AppState, host: &mut dyn TickHost) -> bool {
+    if !state.host_providers_sync_needed {
+        return false;
+    }
+    state.host_providers_sync_needed = false;
+    let providers = state.plugin_runtime.trusted_host_provider_inputs();
+    let limits = state.plugin_runtime.vm_limits();
+    host.sync_host_providers(providers, limits)
 }
 
 fn vt_appearance_config_from(settings: &TerminalAppearanceSettings) -> VtAppearanceConfig {
@@ -4279,6 +5987,64 @@ fn dispatch_approved_command_batch(
         payload_len,
         source,
     });
+    true
+}
+
+fn collect_update_restart_blockers(
+    state: &AppState,
+    host: &dyn TickHost,
+) -> (Vec<String>, Vec<String>) {
+    let mut prod_panes = Vec::new();
+    for pane_id in state.workspace_layout.all_pane_ids() {
+        if let Some(summary) = host.pane_summary(pane_id)
+            && summary.environment == Environment::Prod
+        {
+            prod_panes.push(summary.host_label);
+        }
+    }
+    let mut active_transfers = Vec::new();
+    for transfer in state.sftp.transfers() {
+        if transfer.status.is_active() {
+            let dir = match transfer.direction {
+                app_kernel::SftpTransferDirection::Upload => "上传",
+                app_kernel::SftpTransferDirection::Download => "下载",
+                app_kernel::SftpTransferDirection::HostToHost => "主机直传",
+            };
+            active_transfers.push(format!("{dir} {}", transfer.remote_path));
+        }
+    }
+    (prod_panes, active_transfers)
+}
+
+fn flush_all_pending_persistence(state: &mut AppState, host: &mut dyn TickHost) {
+    let layout_dirty = host.take_layout_dirty() || state.layout_dirty_since.take().is_some();
+    if layout_dirty {
+        host.schedule_async_persist_target(PersistTarget::Layout);
+    }
+
+    let vault_dirty = host.take_vault_dirty() || state.vault_dirty_since.take().is_some();
+    if vault_dirty {
+        host.schedule_async_persist_target(PersistTarget::Vault);
+    }
+
+    let vard_ssh_dirty =
+        host.take_vard_ssh_config_dirty() || state.vard_ssh_config_dirty_since.take().is_some();
+    if vard_ssh_dirty {
+        host.schedule_async_persist_target(PersistTarget::VardSshConfig);
+    }
+}
+
+fn execute_staged_update_restart(
+    state: &mut AppState,
+    host: &mut dyn TickHost,
+    staged_version: String,
+) -> bool {
+    state.shell_ui.update_restart_confirm = None;
+    state.shell_ui.close_settings();
+    flush_all_pending_persistence(state, host);
+    state.pending_update_restart = Some(staged_version.clone());
+    let _ = host.handle_update_command(AppCommand::ApplyStagedUpdateAndRestart);
+    TerminalHost::emit_event(host, AppEvent::UpdateRestartRequested { staged_version });
     true
 }
 

@@ -5,7 +5,7 @@ use std::fmt;
 
 use app_kernel::{
     Environment, GroupId, HostAuthMode, HostDraft, HostId, HostProxyMode, HostSource, HostSummary,
-    RedactedString, totp_preview_at, validate_totp_base32,
+    RedactedString, SshCertSummary, totp_preview_at, validate_totp_base32,
 };
 use rune::TextEdit;
 use rune_kit::ComboboxState;
@@ -48,6 +48,8 @@ pub struct HostEditorState {
     pub has_saved_totp: bool,
     pub clear_totp_secret: bool,
     pub identity_file: String,
+    pub certificate_file: String,
+    pub certificate_preview: Option<SshCertSummary>,
     pub fido2_application: String,
     pub fido2_require_pin: bool,
     pub password: String,
@@ -156,6 +158,8 @@ impl HostEditorState {
             has_saved_totp: false,
             clear_totp_secret: false,
             identity_file: String::new(),
+            certificate_file: String::new(),
+            certificate_preview: None,
             fido2_application: String::new(),
             fido2_require_pin: false,
             password: String::new(),
@@ -202,16 +206,17 @@ impl HostEditorState {
 
     pub fn open_existing(&mut self, host: &HostSummary) {
         self.zeroize_secrets();
-        // Editing a read-only `~/.ssh/config` host sets `editing_host_id: None` so saving creates
-        // a Vault override sharing the same alias (never modifying `~/.ssh/config`).
-        let editing_host_id = match host.source {
-            HostSource::SshConfigReadOnly => None,
-            HostSource::Vault | HostSource::VaultOverridingSshConfig => Some(host.host_id),
+        // Editing a read-only `~/.ssh/config` or plugin-provider host sets `editing_host_id: None`
+        // so saving creates a Vault entry sharing the same alias (never modifying `~/.ssh/config`).
+        let editing_host_id = if host.source.is_read_only() {
+            None
+        } else {
+            Some(host.host_id)
         };
         *self = Self {
             open: true,
             editing_host_id,
-            editing_source: Some(host.source),
+            editing_source: Some(host.source.clone()),
             alias: host.alias.clone(),
             label: host.label.clone(),
             hostname: host.hostname.clone(),
@@ -227,6 +232,8 @@ impl HostEditorState {
             has_saved_totp: host.has_saved_totp,
             clear_totp_secret: false,
             identity_file: host.identity_file.clone().unwrap_or_default(),
+            certificate_file: host.certificate_file.clone().unwrap_or_default(),
+            certificate_preview: host.certificate.clone(),
             fido2_application: host.fido2_application.clone().unwrap_or_default(),
             fido2_require_pin: host.fido2_require_pin,
             password: String::new(),
@@ -513,6 +520,8 @@ impl HostEditorState {
         self.clear_proxy_password = false;
         self.saved_totp_preview = None;
         self.live_totp_preview = None;
+        self.certificate_file.clear();
+        self.certificate_preview = None;
         self.zeroize_secrets();
         self.auto_tmux_session_edit.clear();
         self.proxy_host_edit.clear();
@@ -614,7 +623,12 @@ impl HostEditorState {
         }
 
         let hostname = self.hostname.trim().to_owned();
-        if hostname.is_empty() && self.editing_source != Some(HostSource::SshConfigReadOnly) {
+        if hostname.is_empty()
+            && !self
+                .editing_source
+                .as_ref()
+                .is_some_and(HostSource::is_read_only)
+        {
             return Err("请输入主机地址或 IP".to_owned());
         }
 
@@ -640,25 +654,34 @@ impl HostEditorState {
             let trimmed = self.user.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         };
-        let (identity_file, fido2_application, fido2_require_pin, password, passphrase) = match self
-            .auth_mode
-        {
+        let (
+            identity_file,
+            certificate_file,
+            fido2_application,
+            fido2_require_pin,
+            password,
+            passphrase,
+        ) = match self.auth_mode {
             HostAuthMode::Password => {
                 if self.password.is_empty() && !self.has_saved_password {
                     return Err("请输入登录密码，或切换为「询问密码」认证方式".to_owned());
                 }
                 let pw =
                     (!self.password.is_empty()).then(|| RedactedString::new(self.password.clone()));
-                (None, None, false, pw, None)
+                (None, None, None, false, pw, None)
             }
             HostAuthMode::PrivateKey => {
                 let idf = {
                     let trimmed = self.identity_file.trim();
                     (!trimmed.is_empty()).then(|| trimmed.to_owned())
                 };
+                let cert = {
+                    let trimmed = self.certificate_file.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                };
                 let pp = (!self.passphrase.is_empty())
                     .then(|| RedactedString::new(self.passphrase.clone()));
-                (idf, None, false, None, pp)
+                (idf, cert, None, false, None, pp)
             }
             HostAuthMode::Fido2 => {
                 let idf = self.identity_file.trim().to_owned();
@@ -667,15 +690,21 @@ impl HostEditorState {
                         "请选择 OpenSSH 硬件安全密钥句柄文件（例如 id_ed25519_sk）".to_owned()
                     );
                 }
+                let cert = {
+                    let trimmed = self.certificate_file.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                };
                 let app = {
                     let trimmed = self.fido2_application.trim();
                     (!trimmed.is_empty()).then(|| trimmed.to_owned())
                 };
                 let pp = (!self.passphrase.is_empty())
                     .then(|| RedactedString::new(self.passphrase.clone()));
-                (Some(idf), app, self.fido2_require_pin, None, pp)
+                (Some(idf), cert, app, self.fido2_require_pin, None, pp)
             }
-            HostAuthMode::PasswordPrompt | HostAuthMode::Agent => (None, None, false, None, None),
+            HostAuthMode::PasswordPrompt | HostAuthMode::Agent => {
+                (None, None, None, false, None, None)
+            }
         };
         let jump_hops: Vec<String> = self
             .jump_chain
@@ -759,6 +788,7 @@ impl HostEditorState {
             jump_chain,
             auth_mode: self.auth_mode,
             identity_file,
+            certificate_file,
             fido2_application,
             fido2_require_pin,
             password,

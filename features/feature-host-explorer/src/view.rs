@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use app_kernel::{
     Environment, GroupId, HostAuthMode, HostId, HostProxyMode, HostSource, HostSummary,
-    OpenHostTarget,
+    OpenHostTarget, PluginSafeAction, SshCertSummary,
 };
 use app_kit::{
     COMBOBOX_OPTION_SLOT_HEIGHT, EnvironmentTokens, QUICK_CONNECT_OPTION_PILL_HEIGHT,
@@ -29,7 +29,7 @@ use rune_kit::{Combobox, ComboboxOption, PopupItem, PopupList, TextInput};
 use crate::tree::build_group_paths;
 use crate::{
     ExplorerTreeRow, FilterPill, HostEditorField, HostExplorerAction, HostExplorerState,
-    TotpPreviewState, TreeSectionKind,
+    QuickConnectEntry, TotpPreviewState, TreeSectionKind,
 };
 
 pub const HOST_SIDEBAR_ROOT_KEY: &str = "host-explorer-sidebar";
@@ -38,6 +38,20 @@ pub const HOST_SIDEBAR_NEW_HOST_BTN_KEY: &str = "host-explorer-new-host-btn";
 pub const HOST_SIDEBAR_NEW_GROUP_BTN_KEY: &str = "host-explorer-new-group-btn";
 pub const HOST_SIDEBAR_FILTER_INPUT_KEY: &str = "host-explorer-filter-input";
 pub const HOST_SIDEBAR_VARD_CONF_BTN_KEY: &str = "host-explorer-vard-conf-btn";
+pub const WORKSPACE_PRESETS_SECTION_KEY: &str = "vard-workspace-presets-section";
+pub const WORKSPACE_PRESET_SAVE_BTN_KEY: &str = "vard-workspace-preset-save-btn";
+
+pub fn workspace_preset_row_key(preset_id: app_kernel::WorkspacePresetId) -> String {
+    format!("vard-workspace-preset-{}", preset_id.0)
+}
+
+pub fn workspace_preset_delete_btn_key(preset_id: app_kernel::WorkspacePresetId) -> String {
+    format!("vard-workspace-preset-del-{}", preset_id.0)
+}
+
+pub fn quick_connect_preset_item_id(preset_id: app_kernel::WorkspacePresetId) -> String {
+    format!("qc-preset-{}", preset_id.0)
+}
 pub const QUICK_CONNECT_OVERLAY_KEY: &str = "quick-connect-overlay";
 pub const QUICK_CONNECT_PANEL_KEY: &str = "quick-connect-panel";
 pub const QUICK_CONNECT_QUERY_KEY: &str = "quick-connect-query";
@@ -64,6 +78,11 @@ pub const HOST_EDITOR_IDENTITY_FIELD_KEY: &str = "host-editor-field-IdentityFile
 pub const HOST_EDITOR_KEY_PATH_DISPLAY_KEY: &str = "host-editor-key-path-display";
 pub const HOST_EDITOR_KEY_PICKER_BTN_KEY: &str = "host-editor-key-picker-btn";
 pub const HOST_EDITOR_KEY_CLEAR_BTN_KEY: &str = "host-editor-key-clear-btn";
+pub const HOST_EDITOR_CERT_FIELD_KEY: &str = "host-editor-field-CertificateFile";
+pub const HOST_EDITOR_CERT_PATH_DISPLAY_KEY: &str = "host-editor-cert-path-display";
+pub const HOST_EDITOR_CERT_PICKER_BTN_KEY: &str = "host-editor-cert-picker-btn";
+pub const HOST_EDITOR_CERT_CLEAR_BTN_KEY: &str = "host-editor-cert-clear-btn";
+pub const HOST_EDITOR_CERT_BADGE_KEY: &str = "host-editor-cert-badge";
 pub const HOST_EDITOR_EXPORT_TOGGLE_KEY: &str = "host-editor-export-toggle";
 pub const HOST_EDITOR_ADVANCED_TOGGLE_KEY: &str = "host-editor-advanced-toggle";
 pub const HOST_EDITOR_ADVANCED_BODY_KEY: &str = "host-editor-advanced-body";
@@ -105,6 +124,12 @@ pub enum HostTreeContextTarget {
         host_count: usize,
         collapsed: bool,
     },
+    ProviderSection {
+        provider_id: String,
+        provider_name: String,
+        host_count: usize,
+        collapsed: bool,
+    },
     EmptyArea,
 }
 
@@ -116,6 +141,7 @@ pub type HostTreeContextHandler<S> = Rc<dyn Fn(&mut S, HostTreeContextTarget, [f
 pub struct HostSidebarCallbacks<S: 'static> {
     pub on_context_menu: Option<HostTreeContextHandler<S>>,
     pub on_open_vard_conf_diag: Option<TxHandler>,
+    pub on_save_workspace_preset: Option<TxHandler>,
 }
 
 impl<S: 'static> Default for HostSidebarCallbacks<S> {
@@ -123,6 +149,7 @@ impl<S: 'static> Default for HostSidebarCallbacks<S> {
         Self {
             on_context_menu: None,
             on_open_vard_conf_diag: None,
+            on_save_workspace_preset: None,
         }
     }
 }
@@ -132,6 +159,9 @@ pub fn host_tree_row_key(row_item: &ExplorerTreeRow) -> String {
         ExplorerTreeRow::Group { group_id, .. } => format!("host-tree-group-{}", group_id.0),
         ExplorerTreeRow::Section { kind, .. } => match kind {
             TreeSectionKind::SshConfigReadOnly => "host-tree-section-ssh-ro".to_owned(),
+            TreeSectionKind::PluginProvider { provider_id, .. } => {
+                format!("host-tree-section-provider-{provider_id}")
+            }
         },
         ExplorerTreeRow::Host { host, .. } => format!("host-tree-host-{}", host.host_id.0),
     }
@@ -141,18 +171,30 @@ pub fn quick_connect_item_id(host_id: HostId) -> String {
     format!("qc-host-{}", host_id.0)
 }
 
-fn parse_quick_connect_item_id(id: &str) -> Option<HostId> {
-    id.strip_prefix("qc-host-")?.parse::<u64>().ok().map(HostId)
+/// Stable `PopupList` item identifier for a trusted external plugin's `Cmd/Ctrl+K` command.
+pub fn quick_connect_command_item_id(plugin_id: &str, command_id: &str) -> String {
+    format!("qc-cmd:{plugin_id}:{command_id}")
 }
 
 fn source_badge_style(
-    source: HostSource,
+    source: &HostSource,
     tokens: &EnvironmentTokens,
-) -> (&'static str, Color, Color) {
+) -> (Cow<'static, str>, Color, Color) {
     match source {
-        HostSource::Vault => ("VAULT", tokens.chrome_bg, tokens.fg_muted),
-        HostSource::SshConfigReadOnly => ("SSH·RO", tokens.chrome_bg, tokens.fg_muted),
-        HostSource::VaultOverridingSshConfig => ("OVERRIDE", tokens.chrome_bg, tokens.fg_secondary),
+        HostSource::Vault => (Cow::Borrowed("VAULT"), tokens.chrome_bg, tokens.fg_muted),
+        HostSource::SshConfigReadOnly => {
+            (Cow::Borrowed("SSH·RO"), tokens.chrome_bg, tokens.fg_muted)
+        }
+        HostSource::VaultOverridingSshConfig => (
+            Cow::Borrowed("OVERRIDE"),
+            tokens.chrome_bg,
+            tokens.fg_secondary,
+        ),
+        HostSource::PluginProvider { provider_name, .. } => (
+            Cow::Owned(format!("{provider_name}·只读")),
+            tokens.chrome_bg,
+            tokens.fg_secondary,
+        ),
     }
 }
 
@@ -413,6 +455,135 @@ pub fn build_host_sidebar_with_callbacks<S: 'static>(
         );
     }
 
+    // ---- Workspace Layout Presets Section ----
+    let presets = explorer.workspace_presets();
+    if callbacks.on_save_workspace_preset.is_some() || !presets.is_empty() {
+        let mut save_btn = el()
+            .key(WORKSPACE_PRESET_SAVE_BTN_KEY)
+            .role("button")
+            .label("保存当前布局为预设")
+            .px(6.0)
+            .py(2.0)
+            .radius(4.0)
+            .fill(tokens.surface_bg)
+            .border(1.0, tokens.border_hairline)
+            .hover_fill(tokens.hover_bg)
+            .child(
+                text("保存布局")
+                    .font(TextStyle::new(10.0, 500.0))
+                    .color(tokens.fg_secondary)
+                    .single_line(),
+            );
+        if let Some(h) = callbacks.on_save_workspace_preset {
+            save_btn = save_btn.on_press(h);
+        }
+
+        let mut presets_col = col()
+            .key(WORKSPACE_PRESETS_SECTION_KEY)
+            .w_full()
+            .px(10.0)
+            .py(6.0)
+            .gap(4.0)
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(6.0)
+                    .child(
+                        text("工作区预设")
+                            .font(TextStyle::new(10.5, 600.0))
+                            .color(tokens.fg_muted)
+                            .grow(1.0)
+                            .truncate(),
+                    )
+                    .child(save_btn),
+            );
+
+        for preset in presets.iter().take(6) {
+            let pid = preset.id;
+            let dispatch_launch = Rc::clone(&dispatch);
+            let dispatch_delete = Rc::clone(&dispatch);
+            let meta = if preset.tunnel_ids.is_empty() {
+                format!("{} 窗格", preset.pane_count)
+            } else {
+                format!(
+                    "{} 窗格 · {} 隧道",
+                    preset.pane_count,
+                    preset.tunnel_ids.len()
+                )
+            };
+            presets_col = presets_col.child(
+                row()
+                    .w_full()
+                    .h(24.0)
+                    .px(6.0)
+                    .gap(4.0)
+                    .items_center()
+                    .radius(4.0)
+                    .hover_fill(tokens.hover_bg)
+                    .child(
+                        row()
+                            .key(workspace_preset_row_key(pid))
+                            .role("button")
+                            .label(format!("启动预设 {}", preset.name))
+                            .w(0.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .h_full()
+                            .gap(6.0)
+                            .items_center()
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
+                                dispatch_launch(
+                                    s,
+                                    HostExplorerAction::LaunchWorkspacePreset(pid),
+                                    tx,
+                                );
+                            })
+                            .child(
+                                text(preset.name.clone())
+                                    .font(TextStyle::new(11.0, 500.0))
+                                    .color(tokens.terminal_fg)
+                                    .truncate()
+                                    .w(0.0)
+                                    .grow(1.0)
+                                    .min_w(0.0),
+                            )
+                            .child(
+                                text(meta)
+                                    .font(TextStyle::new(9.5, 400.0).mono())
+                                    .color(tokens.fg_muted)
+                                    .single_line(),
+                            ),
+                    )
+                    .child(
+                        el().key(workspace_preset_delete_btn_key(pid))
+                            .role("button")
+                            .label(format!("删除预设 {}", preset.name))
+                            .size(18.0, 18.0)
+                            .radius(3.0)
+                            .items_center()
+                            .justify_center()
+                            .hover_fill(tokens.active_bg)
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
+                                dispatch_delete(
+                                    s,
+                                    HostExplorerAction::DeleteWorkspacePreset(pid),
+                                    tx,
+                                );
+                            })
+                            .child(icon(&icons::CLOSE, 9.0).color(tokens.fg_muted)),
+                    ),
+            );
+        }
+
+        sidebar = sidebar.footer(
+            col()
+                .w_full()
+                .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+                .child(presets_col),
+        );
+    }
+
     let host_total = explorer.host_count();
     let mut vard_conf_btn = el()
         .key(HOST_SIDEBAR_VARD_CONF_BTN_KEY)
@@ -568,10 +739,10 @@ fn build_tree_row_el<S: 'static>(
             collapsed,
             host_count,
         } => {
-            let section_kind = *kind;
+            let section_kind = kind.clone();
             let dispatch_toggle = Rc::clone(dispatch);
             let glyph = if *collapsed { "▸" } else { "▾" };
-            let row_el = row()
+            let mut row_el = row()
                 .key(key)
                 .role("button")
                 .label(title.clone())
@@ -584,7 +755,11 @@ fn build_tree_row_el<S: 'static>(
                 .radius(5.0)
                 .hover_fill(tokens.hover_bg)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
-                    dispatch_toggle(s, HostExplorerAction::ToggleSection(section_kind), tx);
+                    dispatch_toggle(
+                        s,
+                        HostExplorerAction::ToggleSection(section_kind.clone()),
+                        tx,
+                    );
                 })
                 .child(
                     text(glyph)
@@ -599,12 +774,54 @@ fn build_tree_row_el<S: 'static>(
                         .truncate()
                         .grow(1.0)
                         .shrink(),
-                )
-                .child(
-                    text(host_count.to_string())
-                        .font(TextStyle::new(10.0, 400.0).mono())
-                        .color(tokens.fg_muted),
                 );
+            if let TreeSectionKind::PluginProvider {
+                provider_id,
+                provider_name,
+            } = kind
+            {
+                let dispatch_refresh = Rc::clone(dispatch);
+                let refresh_btn = el()
+                    .key(format!("host-tree-provider-refresh-{provider_id}"))
+                    .role("button")
+                    .label("刷新主机源")
+                    .size(20.0, 20.0)
+                    .radius(4.0)
+                    .items_center()
+                    .justify_center()
+                    .hover_fill(tokens.active_bg)
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        dispatch_refresh(s, HostExplorerAction::RefreshHostProviders, tx);
+                    })
+                    .child(icon(&icons::REFRESH, 11.5).color(tokens.fg_muted));
+                row_el = row_el.child(refresh_btn);
+                if let Some(cb) = on_context_menu.clone() {
+                    let pid = provider_id.clone();
+                    let pname = provider_name.clone();
+                    let count = *host_count;
+                    let is_collapsed = *collapsed;
+                    row_el = row_el.on_secondary_press(
+                        move |s: &mut S, p: PointerPress, tx: &mut Tx| {
+                            cb(
+                                s,
+                                HostTreeContextTarget::ProviderSection {
+                                    provider_id: pid.clone(),
+                                    provider_name: pname.clone(),
+                                    host_count: count,
+                                    collapsed: is_collapsed,
+                                },
+                                [p.x, p.y],
+                                tx,
+                            );
+                        },
+                    );
+                }
+            }
+            row_el = row_el.child(
+                text(host_count.to_string())
+                    .font(TextStyle::new(10.0, 400.0).mono())
+                    .color(tokens.fg_muted),
+            );
             el().w_full().h(SIDEBAR_ROW_HEIGHT).px(4.0).child(row_el)
         }
         ExplorerTreeRow::Host {
@@ -859,7 +1076,7 @@ pub fn build_quick_connect_overlay<S: 'static>(
             }
             Key::Down => {
                 let ex = rm_qc_key(s);
-                let len = ex.quick_connect_matches().len();
+                let len = ex.quick_connect_entries().len();
                 if len > 0 {
                     let next = (ex.quick_connect_active_index() + 1) % len;
                     d_qc_key(s, HostExplorerAction::SetQuickConnectActive(next), tx);
@@ -868,7 +1085,7 @@ pub fn build_quick_connect_overlay<S: 'static>(
             }
             Key::Up => {
                 let ex = rm_qc_key(s);
-                let len = ex.quick_connect_matches().len();
+                let len = ex.quick_connect_entries().len();
                 if len > 0 {
                     let next = (ex.quick_connect_active_index() + len - 1) % len;
                     d_qc_key(s, HostExplorerAction::SetQuickConnectActive(next), tx);
@@ -878,21 +1095,44 @@ pub fn build_quick_connect_overlay<S: 'static>(
             Key::Enter => {
                 let chosen = {
                     let ex = rm_qc_key(s);
-                    ex.quick_connect_matches()
+                    ex.quick_connect_entries()
                         .get(ex.quick_connect_active_index())
-                        .map(|m| m.host.host_id)
+                        .cloned()
                 };
-                if let Some(host_id) = chosen {
-                    let target = if ev.mods.shift {
-                        OpenHostTarget::CurrentTabSplit
-                    } else {
-                        OpenHostTarget::NewTab
-                    };
-                    d_qc_key(
-                        s,
-                        HostExplorerAction::ChooseQuickConnectHost { host_id, target },
-                        tx,
-                    );
+                match chosen {
+                    Some(QuickConnectEntry::Host(m)) => {
+                        let target = if ev.mods.shift {
+                            OpenHostTarget::CurrentTabSplit
+                        } else {
+                            OpenHostTarget::NewTab
+                        };
+                        d_qc_key(
+                            s,
+                            HostExplorerAction::ChooseQuickConnectHost {
+                                host_id: m.host.host_id,
+                                target,
+                            },
+                            tx,
+                        );
+                    }
+                    Some(QuickConnectEntry::PluginCommand(c)) => {
+                        d_qc_key(
+                            s,
+                            HostExplorerAction::ChooseQuickConnectPluginCommand {
+                                plugin_id: c.command.plugin_id,
+                                command_id: c.command.command_id,
+                            },
+                            tx,
+                        );
+                    }
+                    Some(QuickConnectEntry::WorkspacePreset(p)) => {
+                        d_qc_key(
+                            s,
+                            HostExplorerAction::LaunchWorkspacePreset(p.preset.id),
+                            tx,
+                        );
+                    }
+                    None => {}
                 }
                 true
             }
@@ -922,81 +1162,212 @@ pub fn build_quick_connect_overlay<S: 'static>(
 
     let active_idx = explorer.quick_connect_active_index();
     let items: Vec<PopupItem> = explorer
-        .quick_connect_matches()
+        .quick_connect_entries()
         .iter()
         .enumerate()
-        .map(|(idx, m)| {
-            let badge = EnvironmentTokens::badge_for(m.host.environment, tokens.dark);
-            let (src_label, src_bg, src_fg) = source_badge_style(m.host.source, tokens);
-            let mut trailing = row()
-                .gap(5.0)
-                .items_center()
-                .child(mini_pill(
-                    format!("qc-env-{}", m.host.host_id.0),
-                    badge.label,
-                    badge.bg,
-                    badge.fg,
-                ))
-                .child(mini_pill(
-                    format!("qc-src-{}", m.host.host_id.0),
-                    src_label,
-                    src_bg,
-                    src_fg,
-                ));
-            if !m.host.jump_chain.is_empty() {
-                trailing = trailing.child(mini_pill(
-                    format!("qc-jump-{}", m.host.host_id.0),
-                    "@jump",
-                    tokens.chrome_bg,
-                    tokens.fg_secondary,
-                ));
+        .map(|(idx, entry)| match entry {
+            QuickConnectEntry::Host(m) => {
+                let badge = EnvironmentTokens::badge_for(m.host.environment, tokens.dark);
+                let (src_label, src_bg, src_fg) = source_badge_style(&m.host.source, tokens);
+                let mut trailing = row()
+                    .gap(5.0)
+                    .items_center()
+                    .child(mini_pill(
+                        format!("qc-env-{}", m.host.host_id.0),
+                        badge.label,
+                        badge.bg,
+                        badge.fg,
+                    ))
+                    .child(mini_pill(
+                        format!("qc-src-{}", m.host.host_id.0),
+                        &src_label,
+                        src_bg,
+                        src_fg,
+                    ));
+                if !m.host.jump_chain.is_empty() {
+                    trailing = trailing.child(mini_pill(
+                        format!("qc-jump-{}", m.host.host_id.0),
+                        "@jump",
+                        tokens.chrome_bg,
+                        tokens.fg_secondary,
+                    ));
+                }
+                trailing = trailing.child(
+                    text("连接")
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(tokens.fg_muted),
+                );
+                let desc = match &m.group_path {
+                    Some(gp) => format!("{} · {gp}", format_endpoint_full(&m.host)),
+                    None => format_endpoint_full(&m.host),
+                };
+                let item_id = quick_connect_item_id(m.host.host_id);
+                let is_active = idx == active_idx;
+                let inner_pill = row()
+                    .key(EnvironmentTokens::popup_option_pill_key(
+                        QUICK_CONNECT_LIST_KEY,
+                        &item_id,
+                    ))
+                    .w_full()
+                    .min_w(0.0)
+                    .h(QUICK_CONNECT_OPTION_PILL_HEIGHT)
+                    .px(8.0)
+                    .gap(8.0)
+                    .items_center()
+                    .radius(tokens.kit.radius.sm)
+                    .fill(if is_active {
+                        tokens.hover_bg
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover_fill(tokens.hover_bg)
+                    .child(
+                        text(m.host.alias.clone())
+                            .font(TextStyle::new(12.5, 500.0))
+                            .color(tokens.terminal_fg)
+                            .shrink()
+                            .truncate(),
+                    )
+                    .child(
+                        text(desc)
+                            .font(TextStyle::new(11.5, 400.0))
+                            .color(tokens.fg_muted)
+                            .grow(1.0)
+                            .shrink()
+                            .truncate(),
+                    )
+                    .child(trailing);
+                PopupItem::new(item_id, &m.host.alias).label_with(inner_pill)
             }
-            trailing = trailing.child(
-                text("连接")
-                    .font(TextStyle::new(10.5, 400.0))
-                    .color(tokens.fg_muted),
-            );
-            let desc = match &m.group_path {
-                Some(gp) => format!("{} · {gp}", format_endpoint_full(&m.host)),
-                None => format_endpoint_full(&m.host),
-            };
-            let item_id = quick_connect_item_id(m.host.host_id);
-            let is_active = idx == active_idx;
-            let inner_pill = row()
-                .key(EnvironmentTokens::popup_option_pill_key(
-                    QUICK_CONNECT_LIST_KEY,
-                    &item_id,
-                ))
-                .w_full()
-                .min_w(0.0)
-                .h(QUICK_CONNECT_OPTION_PILL_HEIGHT)
-                .px(8.0)
-                .gap(8.0)
-                .items_center()
-                .radius(tokens.kit.radius.sm)
-                .fill(if is_active {
-                    tokens.hover_bg
+            QuickConnectEntry::PluginCommand(c) => {
+                let item_id =
+                    quick_connect_command_item_id(&c.command.plugin_id, &c.command.command_id);
+                let is_active = idx == active_idx;
+                let action_hint = match &c.command.action {
+                    PluginSafeAction::InsertSnippetDraft { .. } => "填入草稿",
+                    PluginSafeAction::CopyText { .. } => "复制",
+                    PluginSafeAction::OpenUrl { .. } => "打开链接",
+                };
+                let trailing = row()
+                    .gap(5.0)
+                    .items_center()
+                    .child(mini_pill(
+                        format!(
+                            "qc-cmd-badge-{}-{}",
+                            c.command.plugin_id, c.command.command_id
+                        ),
+                        "插件命令",
+                        tokens.active_bg,
+                        tokens.fg_secondary,
+                    ))
+                    .child(
+                        text(action_hint)
+                            .font(TextStyle::new(10.5, 400.0))
+                            .color(tokens.fg_muted),
+                    );
+                let subtitle = if c.command.subtitle.is_empty() {
+                    c.command.plugin_id.clone()
                 } else {
-                    Color::TRANSPARENT
-                })
-                .hover_fill(tokens.hover_bg)
-                .child(
-                    text(m.host.alias.clone())
-                        .font(TextStyle::new(12.5, 500.0))
-                        .color(tokens.terminal_fg)
-                        .shrink()
-                        .truncate(),
-                )
-                .child(
-                    text(desc)
-                        .font(TextStyle::new(11.5, 400.0))
-                        .color(tokens.fg_muted)
-                        .grow(1.0)
-                        .shrink()
-                        .truncate(),
-                )
-                .child(trailing);
-            PopupItem::new(item_id, &m.host.alias).label_with(inner_pill)
+                    c.command.subtitle.clone()
+                };
+                let inner_pill = row()
+                    .key(EnvironmentTokens::popup_option_pill_key(
+                        QUICK_CONNECT_LIST_KEY,
+                        &item_id,
+                    ))
+                    .w_full()
+                    .min_w(0.0)
+                    .h(QUICK_CONNECT_OPTION_PILL_HEIGHT)
+                    .px(8.0)
+                    .gap(8.0)
+                    .items_center()
+                    .radius(tokens.kit.radius.sm)
+                    .fill(if is_active {
+                        tokens.hover_bg
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover_fill(tokens.hover_bg)
+                    .child(
+                        text(c.command.title.clone())
+                            .font(TextStyle::new(12.5, 500.0))
+                            .color(tokens.terminal_fg)
+                            .shrink()
+                            .truncate(),
+                    )
+                    .child(
+                        text(subtitle)
+                            .font(TextStyle::new(11.5, 400.0))
+                            .color(tokens.fg_muted)
+                            .grow(1.0)
+                            .shrink()
+                            .truncate(),
+                    )
+                    .child(trailing);
+                PopupItem::new(item_id, &c.command.title).label_with(inner_pill)
+            }
+            QuickConnectEntry::WorkspacePreset(p) => {
+                let item_id = quick_connect_preset_item_id(p.preset.id);
+                let is_active = idx == active_idx;
+                let desc = if p.preset.tunnel_ids.is_empty() {
+                    format!("{} 个窗格", p.preset.pane_count)
+                } else {
+                    format!(
+                        "{} 个窗格 · {} 条隧道",
+                        p.preset.pane_count,
+                        p.preset.tunnel_ids.len()
+                    )
+                };
+                let trailing = row()
+                    .gap(5.0)
+                    .items_center()
+                    .child(mini_pill(
+                        format!("qc-preset-badge-{}", p.preset.id.0),
+                        "工作区预设",
+                        tokens.active_bg,
+                        tokens.fg_secondary,
+                    ))
+                    .child(
+                        text("启动")
+                            .font(TextStyle::new(10.5, 400.0))
+                            .color(tokens.fg_muted),
+                    );
+                let inner_pill = row()
+                    .key(EnvironmentTokens::popup_option_pill_key(
+                        QUICK_CONNECT_LIST_KEY,
+                        &item_id,
+                    ))
+                    .w_full()
+                    .min_w(0.0)
+                    .h(QUICK_CONNECT_OPTION_PILL_HEIGHT)
+                    .px(8.0)
+                    .gap(8.0)
+                    .items_center()
+                    .radius(tokens.kit.radius.sm)
+                    .fill(if is_active {
+                        tokens.hover_bg
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover_fill(tokens.hover_bg)
+                    .child(
+                        text(p.preset.name.clone())
+                            .font(TextStyle::new(12.5, 500.0))
+                            .color(tokens.terminal_fg)
+                            .shrink()
+                            .truncate(),
+                    )
+                    .child(
+                        text(desc)
+                            .font(TextStyle::new(11.5, 400.0))
+                            .color(tokens.fg_muted)
+                            .grow(1.0)
+                            .shrink()
+                            .truncate(),
+                    )
+                    .child(trailing);
+                PopupItem::new(item_id, &p.preset.name).label_with(inner_pill)
+            }
         })
         .collect();
 
@@ -1059,18 +1430,13 @@ pub fn build_quick_connect_overlay<S: 'static>(
         .footer(footer)
         .items(items)
         .active(active_opt)
-        .empty_message("未匹配到任何主机")
+        .empty_message("未匹配到任何主机或命令")
         .on_choose(move |s: &mut S, item_id: &str, tx: &mut Tx| {
-            if let Some(host_id) = parse_quick_connect_item_id(item_id) {
-                d_choose(
-                    s,
-                    HostExplorerAction::ChooseQuickConnectHost {
-                        host_id,
-                        target: OpenHostTarget::NewTab,
-                    },
-                    tx,
-                );
-            }
+            d_choose(
+                s,
+                HostExplorerAction::ChooseQuickConnectItemId(item_id.to_owned()),
+                tx,
+            );
         })
         .build_list(&qc_list_kit);
 
@@ -1119,6 +1485,137 @@ pub fn build_quick_connect_overlay<S: 'static>(
     overlays.push(layer_box);
 }
 
+fn build_editor_certificate_section<S: 'static>(
+    certificate_path: &str,
+    certificate_preview: Option<&SshCertSummary>,
+    default_dir: Option<std::path::PathBuf>,
+    tokens: &EnvironmentTokens,
+    dispatch: &Rc<impl Fn(&mut S, HostExplorerAction, &mut Tx) + 'static>,
+) -> El {
+    let current = if certificate_path.is_empty() {
+        "自动查找同名 -cert.pub 文件".to_owned()
+    } else {
+        certificate_path.to_owned()
+    };
+    let d_pick = Rc::clone(dispatch);
+    let d_clear = Rc::clone(dispatch);
+    let open = move |_s: &mut S, tx: &mut Tx| {
+        let options = FileDialogOptions {
+            title: "选择 OpenSSH 用户证书".to_owned(),
+            directory: default_dir.clone(),
+            ..Default::default()
+        }
+        .add_to_recent(false);
+        let d_ans = Rc::clone(&d_pick);
+        tx.open_file::<S>(options, move |s, result, tx| {
+            if let Ok(Some(path)) = result {
+                d_ans(
+                    s,
+                    HostExplorerAction::SetEditorCertificateFile(Some(
+                        path.to_string_lossy().into_owned(),
+                    )),
+                    tx,
+                );
+            }
+        });
+    };
+    let pick = el()
+        .key(HOST_EDITOR_CERT_PICKER_BTN_KEY)
+        .role("button")
+        .label("选择 SSH 用户证书")
+        .h(30.0)
+        .px(10.0)
+        .radius(6.0)
+        .items_center()
+        .justify_center()
+        .fill(tokens.chrome_bg)
+        .border(1.0, tokens.border_strong)
+        .hover_fill(tokens.hover_bg)
+        .on_press(open.clone())
+        .child(
+            text("选择文件...")
+                .font(TextStyle::new(11.0, 500.0))
+                .color(tokens.terminal_fg),
+        );
+    let mut row_view = row().w_full().h(30.0).gap(6.0).items_center().child(
+        row()
+            .key(HOST_EDITOR_CERT_PATH_DISPLAY_KEY)
+            .role("button")
+            .label("选择 SSH 用户证书")
+            .w(0.0)
+            .grow(1.0)
+            .min_w(0.0)
+            .h(30.0)
+            .px(8.0)
+            .gap(6.0)
+            .radius(6.0)
+            .items_center()
+            .fill(tokens.surface_bg)
+            .border(1.0, tokens.border_hairline)
+            .hover_fill(tokens.hover_bg)
+            .on_press(open)
+            .child(icon(&icons::FILE_KEY, 12.0).color(tokens.fg_muted))
+            .child(
+                text(current)
+                    .w(0.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .font(TextStyle::new(11.5, 400.0).mono())
+                    .color(if certificate_path.is_empty() {
+                        tokens.fg_muted
+                    } else {
+                        tokens.terminal_fg
+                    })
+                    .truncate(),
+            ),
+    );
+    if !certificate_path.is_empty() {
+        row_view = row_view.child(
+            el().key(HOST_EDITOR_CERT_CLEAR_BTN_KEY)
+                .role("button")
+                .label("清除证书路径")
+                .size(28.0, 30.0)
+                .items_center()
+                .justify_center()
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    d_clear(s, HostExplorerAction::SetEditorCertificateFile(None), tx);
+                })
+                .child(icon(&icons::CLOSE, 11.0).color(tokens.fg_muted)),
+        );
+    }
+    let mut body = col()
+        .key(HOST_EDITOR_CERT_FIELD_KEY)
+        .w_full()
+        .gap(4.0)
+        .child(
+            text("用户证书（可选）")
+                .font(TextStyle::new(11.0, 500.0))
+                .color(tokens.fg_secondary),
+        )
+        .child(row_view.child(pick));
+    if let Some(summary) = certificate_preview {
+        let label = summary.status_badge_label();
+        let color = match summary.validity {
+            app_kernel::SshCertValidity::Valid { .. } => tokens.ok_fg,
+            app_kernel::SshCertValidity::ExpiringSoon { .. } => tokens.warn_fg,
+            _ => tokens.err_fg,
+        };
+        body = body.child(
+            text(format!(
+                "{} · 适用用户：{}",
+                label,
+                summary.principals_display()
+            ))
+            .key(HOST_EDITOR_CERT_BADGE_KEY)
+            .w_full()
+            .wrap()
+            .font(TextStyle::new(10.5, 500.0))
+            .color(color),
+        );
+    }
+    body
+}
+
 /// Mounts the centered Host Editor (or Group Editor) overlay matching `ref_08a_host_editor_dark.png`.
 pub fn build_host_editor_overlay<S: 'static>(
     explorer: &HostExplorerState,
@@ -1140,10 +1637,16 @@ pub fn build_host_editor_overlay<S: 'static>(
     }
 
     let env_badge = EnvironmentTokens::badge_for(editor.environment, tokens.dark);
-    let is_ro_override = editor.editing_source == Some(HostSource::SshConfigReadOnly);
-    let title = match editor.editing_source {
+    let is_ro_override = editor
+        .editing_source
+        .as_ref()
+        .is_some_and(HostSource::is_read_only);
+    let title = match &editor.editing_source {
         Some(HostSource::SshConfigReadOnly) => {
             format!("覆盖只读主机 · {}", editor.alias)
+        }
+        Some(HostSource::PluginProvider { provider_name, .. }) => {
+            format!("导入只读主机 · {} ({provider_name})", editor.alias)
         }
         Some(_) => format!("编辑连接 · {}", editor.alias),
         None => "新建 SSH 连接".to_owned(),
@@ -1158,9 +1661,18 @@ pub fn build_host_editor_overlay<S: 'static>(
     if !jc.is_empty() {
         ssh_parts.push(format!("-J {jc}"));
     }
-    let idf = editor.identity_file.trim();
-    if editor.auth_mode == HostAuthMode::PrivateKey && !idf.is_empty() {
-        ssh_parts.push(format!("-i {idf}"));
+    if matches!(
+        editor.auth_mode,
+        HostAuthMode::PrivateKey | HostAuthMode::Fido2
+    ) {
+        let idf = editor.identity_file.trim();
+        if !idf.is_empty() {
+            ssh_parts.push(format!("-i {idf}"));
+        }
+        let cert = editor.certificate_file.trim();
+        if !cert.is_empty() {
+            ssh_parts.push(format!("-o CertificateFile=\"{cert}\""));
+        }
     }
     let port_trim = editor.port.trim();
     if !port_trim.is_empty() && port_trim != "22" {
@@ -1834,19 +2346,33 @@ pub fn build_host_editor_overlay<S: 'static>(
                 )
                 .child(picker_row);
 
-            row()
+            let cert_section = build_editor_certificate_section(
+                editor.certificate_file.trim(),
+                editor.certificate_preview.as_ref(),
+                explorer.default_ssh_key_dir().map(Path::to_path_buf),
+                tokens,
+                &dispatch,
+            );
+
+            col()
                 .key("host-editor-auth-detail-key")
                 .w_full()
-                .gap(10.0)
-                .child(key_picker_col)
-                .child(field_box_opts(
-                    "私钥口令",
-                    "Passphrase",
-                    HostEditorField::Passphrase,
-                    "无口令可留空",
-                    false,
-                    true,
-                ))
+                .gap(8.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .child(key_picker_col)
+                        .child(field_box_opts(
+                            "私钥口令",
+                            "Passphrase",
+                            HostEditorField::Passphrase,
+                            "无口令可留空",
+                            false,
+                            true,
+                        )),
+                )
+                .child(cert_section)
         }
         HostAuthMode::PasswordPrompt => row()
             .key("host-editor-auth-detail-prompt")
@@ -2011,6 +2537,14 @@ pub fn build_host_editor_overlay<S: 'static>(
                         .build(&tokens.kit),
                 );
 
+            let cert_section = build_editor_certificate_section(
+                editor.certificate_file.trim(),
+                editor.certificate_preview.as_ref(),
+                explorer.default_ssh_key_dir().map(Path::to_path_buf),
+                tokens,
+                &dispatch,
+            );
+
             col()
                 .key("host-editor-auth-detail-fido2")
                 .w_full()
@@ -2027,6 +2561,7 @@ pub fn build_host_editor_overlay<S: 'static>(
                         )
                         .child(picker_row),
                 )
+                .child(cert_section)
                 .child(
                     row()
                         .w_full()

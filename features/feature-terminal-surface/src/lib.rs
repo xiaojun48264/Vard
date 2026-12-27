@@ -11,12 +11,16 @@ mod links;
 mod render;
 
 pub use links::{DetectedLink, HoverLinkAction, LinkKind, detect_links_in_row, link_at_col};
-pub use render::{HOVER_CARD_KEY, HoverCardHandlers, IME_PREEDIT_KEY};
+pub use render::{
+    HOVER_CARD_KEY, HoverCardHandlers, IME_PREEDIT_KEY, PLUGIN_HOVER_CARD_BODY_KEY,
+    plugin_hover_action_btn_key,
+};
 
 use app_kernel::{
     AppCommand, AppEvent, Bind, BindAction, DEFAULT_BINDS, Environment, KeyRouteOutcome, PaneId,
-    PaneSummary, RowHighlightSpan, SelectionExtractPurpose, SplitAxis, TerminalAppearanceSettings,
-    TerminalColorScheme, TerminalHost, TerminalZoomOp, route_key_layered,
+    PaneSummary, PluginHoverCardProjection, RowHighlightSpan, SelectionExtractPurpose, SplitAxis,
+    SshCertSummary, SshCertValidity, TerminalAppearanceSettings, TerminalColorScheme, TerminalHost,
+    TerminalZoomOp, route_key_layered,
 };
 use app_kit::{EnvironmentTokens, icons};
 use bytes::Bytes;
@@ -24,9 +28,9 @@ use rune::{
     Color, El, Family, PointerButton, TextEdit, TextStyle, TxHandler, col, el, icon, row, text,
 };
 use vt_core::{
-    CellWidth, GridPos, KeyEncoder, MouseButton, MouseEncoder, MouseEvent, MouseEventKind,
-    MouseTrackingMode, RenderSnapshot, Rgb, SearchSnapshot, TerminalKey, TerminalModifiers,
-    VtEffectEvent, encode_paste,
+    CellWidth, CommandBlockSummary, GridPos, KeyEncoder, MouseButton, MouseEncoder, MouseEvent,
+    MouseEventKind, MouseTrackingMode, RenderSnapshot, Rgb, SearchSnapshot, TerminalKey,
+    TerminalModifiers, VtEffectEvent, encode_paste,
 };
 
 use crate::render::{
@@ -68,6 +72,11 @@ pub fn pane_grid_key(pane_id: PaneId) -> String {
 /// Returns a stable Rune element key for a specific **Pane**'s environment badge.
 pub fn pane_env_badge_key(pane_id: PaneId) -> String {
     format!("pane-{}-environment-badge", pane_id.0)
+}
+
+/// Returns a stable Rune element key for a specific **Pane**'s SSH user certificate validity badge.
+pub fn pane_cert_badge_key(pane_id: PaneId) -> String {
+    format!("pane-{}-cert-badge", pane_id.0)
 }
 
 /// Returns a stable Rune element key for a specific **Pane**'s title text.
@@ -121,6 +130,92 @@ fn measure_cell_metrics(appearance: &TerminalAppearanceSettings) -> (f32, f32) {
     let cell_h = appearance.cell_height_pt();
     let cell_w = rune::text::advance("M", terminal_mono_style(appearance, cell_h)).max(4.0);
     (cell_w, cell_h)
+}
+
+/// Renders an isolated, read-only terminal snapshot grid (for offline `.cast` session replay)
+/// with TrueColor, CJK alignment, and cursor rendering, with zero PTY or host callbacks.
+pub fn render_readonly_snapshot(
+    snapshot: &RenderSnapshot,
+    appearance: &TerminalAppearanceSettings,
+    tokens: &EnvironmentTokens,
+) -> El {
+    let mut replay_appearance = appearance.clone();
+    replay_appearance.font_size = replay_appearance.font_size.clamp(10, 13);
+    let (cell_w, cell_h) = measure_cell_metrics(&replay_appearance);
+    let mono_style = terminal_mono_style(&replay_appearance, cell_h);
+
+    let default_bg = snapshot.grid.default_bg;
+    let default_fg = snapshot.grid.default_fg;
+    let has_grid_palette = default_bg != Rgb::new(0, 0, 0) || default_fg != Rgb::new(0, 0, 0);
+    let bg_fill = if has_grid_palette {
+        rgb_to_color(default_bg)
+    } else {
+        tokens.terminal_bg
+    };
+    let fallback_fg = if has_grid_palette {
+        rgb_to_color(default_fg)
+    } else {
+        tokens.terminal_fg
+    };
+    let is_light_surface = is_light_color(bg_fill);
+
+    let row_style = RowRenderStyle {
+        cell_w,
+        cell_h,
+        default_bg,
+        has_grid_palette,
+        is_light_surface,
+        mono_style,
+        fallback_fg,
+        accent_color: tokens.accent_border,
+    };
+
+    let replay_pane_id = PaneId(u64::MAX - 1);
+    let grid_w = (f32::from(snapshot.cols.max(1)) * cell_w).ceil();
+    let grid_h = (snapshot.grid.rows.len().max(1) as f32 * cell_h).ceil();
+
+    let mut rows_col = col().key("cast-replay-terminal-grid").w(grid_w).h(grid_h);
+
+    for (row_idx, vrow) in snapshot.grid.rows.iter().enumerate() {
+        rows_col = rows_col.child(render_terminal_row(
+            replay_pane_id,
+            row_idx,
+            vrow,
+            &row_style,
+            RowOverlays::default(),
+        ));
+    }
+
+    let mut canvas_box = el()
+        .key("cast-replay-terminal-surface")
+        .size(grid_w, grid_h)
+        .clip_soft(0.0)
+        .child(rows_col);
+
+    let cursor = snapshot.grid.cursor;
+    if cursor.visible && cursor.in_viewport {
+        let cursor_color = snapshot
+            .grid
+            .cursor_color
+            .map(rgb_to_color)
+            .unwrap_or(tokens.cursor_color);
+        canvas_box = canvas_box.child(render_cursor(
+            replay_pane_id,
+            cursor,
+            cell_w,
+            cell_h,
+            false,
+            cursor_color,
+        ));
+    }
+
+    el().key("cast-replay-terminal-frame")
+        .px(10.0)
+        .py(8.0)
+        .radius(8.0)
+        .fill(bg_fill)
+        .border(1.0, tokens.border_hairline)
+        .child(canvas_box)
 }
 
 /// Active mouse/keyboard text selection stored in full-screen coordinates so drags survive scrolling.
@@ -186,6 +281,7 @@ pub struct PaneHeaderActions {
     pub recording_elapsed_secs: Option<u64>,
     pub rtt_label: Option<String>,
     pub jump_label: Option<String>,
+    pub cert_summary: Option<SshCertSummary>,
     pub on_toggle_broadcast: Option<TxHandler>,
     pub on_toggle_recording: Option<TxHandler>,
     pub on_find: Option<TxHandler>,
@@ -200,6 +296,8 @@ pub struct PaneHeaderActions {
     pub on_find_toggle_regex: Option<TxHandler>,
     pub on_find_close: Option<TxHandler>,
     pub find_input_el: Option<El>,
+    pub on_copy_last_command_output: Option<TxHandler>,
+    pub on_toggle_last_command_fold: Option<TxHandler>,
 }
 
 /// Private UI state slice owned by `feature-terminal-surface` for one Pane.
@@ -228,7 +326,10 @@ pub struct TerminalSurfaceState {
     remote_mouse_button: Option<MouseButton>,
     last_reported_mouse_cell: Option<(usize, u16)>,
     ime_preedit: Option<ImeComposition>,
+    hovered_cell: Option<(usize, u16)>,
     hovered_link: Option<DetectedLink>,
+    plugin_hover_row: Option<usize>,
+    plugin_hover_card: Option<PluginHoverCardProjection>,
     hover_card_hovered: bool,
     bell_count: u64,
     backpressure_drops: u64,
@@ -294,7 +395,10 @@ impl TerminalSurfaceState {
             remote_mouse_button: None,
             last_reported_mouse_cell: None,
             ime_preedit: None,
+            hovered_cell: None,
             hovered_link: None,
+            plugin_hover_row: None,
+            plugin_hover_card: None,
             hover_card_hovered: false,
             bell_count: 0,
             backpressure_drops: 0,
@@ -567,6 +671,11 @@ impl TerminalSurfaceState {
         &self.snapshot
     }
 
+    /// Summary of the most recently completed OSC 133 command output block, if any.
+    pub fn last_command_block(&self) -> Option<&CommandBlockSummary> {
+        self.snapshot.last_command_block.as_ref()
+    }
+
     /// Monotonic counter incremented each time a new dirty `RenderSnapshot` is ingested.
     pub fn snapshot_revision(&self) -> u64 {
         self.snapshot_revision
@@ -664,6 +773,42 @@ impl TerminalSurfaceState {
 
     pub fn hovered_link(&self) -> Option<&DetectedLink> {
         self.hovered_link.as_ref()
+    }
+
+    pub fn hovered_cell(&self) -> Option<(usize, u16)> {
+        self.hovered_cell
+    }
+
+    pub fn hover_card_hovered(&self) -> bool {
+        self.hover_card_hovered
+    }
+
+    pub fn plugin_hover_card(&self) -> Option<&PluginHoverCardProjection> {
+        self.plugin_hover_card.as_ref()
+    }
+
+    pub fn plugin_hover_row(&self) -> Option<usize> {
+        self.plugin_hover_row
+    }
+
+    /// Updates the read-only plugin `HoverCard` projection computed by Tier 4 (`apps/desktop`).
+    pub fn set_plugin_hover_card(
+        &mut self,
+        row: Option<usize>,
+        card: Option<PluginHoverCardProjection>,
+    ) -> bool {
+        let next_row = card.as_ref().and(row);
+        if self.plugin_hover_row == next_row && self.plugin_hover_card == card {
+            return false;
+        }
+        self.plugin_hover_row = next_row;
+        self.plugin_hover_card = card;
+        true
+    }
+
+    /// Clears any active plugin `HoverCard` projection.
+    pub fn clear_plugin_hover_card(&mut self) -> bool {
+        self.set_plugin_hover_card(None, None)
     }
 
     pub fn set_viewport_origin(&mut self, x: f32, y: f32) {
@@ -781,6 +926,25 @@ impl TerminalSurfaceState {
                         command_line,
                     });
                 }
+                VtEffectEvent::ClipboardWriteRequested { text, truncated } => {
+                    host.push_command(AppCommand::HandleOsc52ClipboardWrite {
+                        pane_id: self.pane_id,
+                        text,
+                        truncated,
+                    });
+                }
+                VtEffectEvent::ClipboardReadRequested { request_id } => {
+                    host.push_command(AppCommand::HandleOsc52ClipboardRead {
+                        pane_id: self.pane_id,
+                        request_id: Some(request_id),
+                    });
+                }
+                VtEffectEvent::ClipboardReadBlocked => {
+                    host.push_command(AppCommand::HandleOsc52ClipboardRead {
+                        pane_id: self.pane_id,
+                        request_id: None,
+                    });
+                }
             }
         }
 
@@ -794,7 +958,10 @@ impl TerminalSurfaceState {
         }
         self.visible = visible;
         if !visible {
+            self.hovered_cell = None;
             self.hovered_link = None;
+            self.plugin_hover_row = None;
+            self.plugin_hover_card = None;
             self.hover_card_hovered = false;
         }
         host.push_command(AppCommand::SetPaneVisibility {
@@ -836,7 +1003,10 @@ impl TerminalSurfaceState {
                     return false;
                 };
                 let _ = self.scroll_to_bottom(host);
+                self.hovered_cell = None;
                 self.hovered_link = None;
+                self.plugin_hover_row = None;
+                self.plugin_hover_card = None;
                 host.push_command(AppCommand::SendPtyBytes {
                     pane_id: self.pane_id,
                     bytes,
@@ -921,6 +1091,26 @@ impl TerminalSurfaceState {
             }
             BindAction::ZoomReset => {
                 host.push_command(AppCommand::ZoomTerminal(TerminalZoomOp::Reset));
+                true
+            }
+            BindAction::JumpPrevPrompt => {
+                host.push_command(AppCommand::JumpPanePrompt {
+                    pane_id: self.pane_id,
+                    delta: -1,
+                });
+                true
+            }
+            BindAction::JumpNextPrompt => {
+                host.push_command(AppCommand::JumpPanePrompt {
+                    pane_id: self.pane_id,
+                    delta: 1,
+                });
+                true
+            }
+            BindAction::CopyLastCommandOutput => {
+                host.push_command(AppCommand::CopyLastCommandOutput {
+                    pane_id: self.pane_id,
+                });
                 true
             }
         }
@@ -1011,7 +1201,10 @@ impl TerminalSurfaceState {
     ) -> bool {
         if self.should_forward_mouse(mods) {
             let (vrow, col) = self.point_to_viewport_cell(x_pt, y_pt);
+            self.hovered_cell = None;
             self.hovered_link = None;
+            self.plugin_hover_row = None;
+            self.plugin_hover_card = None;
             self.remote_mouse_button = Some(button);
             self.last_reported_mouse_cell = Some((vrow, col));
             if let Some(bytes) = MouseEncoder::encode(
@@ -1142,7 +1335,8 @@ impl TerminalSurfaceState {
             && self.remote_mouse_button.is_none()
         {
             let (vrow, col) = self.point_to_viewport_cell(x_pt, y_pt);
-            let cleared_hover = self.hovered_link.take().is_some();
+            self.hovered_cell = None;
+            let cleared_hover = self.hovered_link.take().is_some() | self.clear_plugin_hover_card();
             if self.last_reported_mouse_cell == Some((vrow, col)) {
                 return cleared_hover;
             }
@@ -1485,12 +1679,18 @@ impl TerminalSurfaceState {
         true
     }
 
-    /// Phase 3 (`React`): updates hovered interactive link (URL / file path / error location).
+    /// Phase 3 (`React`): updates hovered cell and built-in interactive link (URL / file path /
+    /// error location). External plugin `HoverCard` recognition is evaluated centrally by Tier 4
+    /// (`apps/desktop`) whenever `(pane_id, snapshot_revision, row, col)` changes.
     pub fn react_pointer_hover(&mut self, x_pt: f32, y_pt: f32) -> bool {
         if self.selection.is_some_and(|s| s.active_drag) {
-            return self.hovered_link.take().is_some();
+            self.hovered_cell = None;
+            let cleared_link = self.hovered_link.take().is_some();
+            let cleared_plugin = self.clear_plugin_hover_card();
+            return cleared_link || cleared_plugin;
         }
         let (vrow_idx, col) = self.point_to_viewport_cell(x_pt, y_pt);
+        self.hovered_cell = Some((vrow_idx, col));
         let next = self
             .snapshot
             .grid
@@ -1504,12 +1704,37 @@ impl TerminalSurfaceState {
         true
     }
 
-    /// Phase 3 (`React`): clears hovered link when pointer leaves the viewport (unless over card).
+    /// Phase 3 (`React`): clears hovered link and plugin `HoverCard` when pointer leaves the
+    /// viewport (unless the pointer is currently over the card itself).
     pub fn react_pointer_leave(&mut self) -> bool {
         if self.hover_card_hovered {
             return false;
         }
-        self.hovered_link.take().is_some()
+        self.hovered_cell = None;
+        let cleared_link = self.hovered_link.take().is_some();
+        let cleared_plugin = self.clear_plugin_hover_card();
+        cleared_link || cleared_plugin
+    }
+
+    /// Phase 3 (`React`): executes a safe action button from the active plugin `HoverCard`,
+    /// routing through `AppCommand::ExecutePluginSafeAction` (`ADR-0003`, Red Line #6).
+    pub fn react_plugin_hover_action(
+        &mut self,
+        action_id: &str,
+        host: &mut dyn TerminalHost,
+    ) -> bool {
+        let Some(card) = self.plugin_hover_card.as_ref() else {
+            return false;
+        };
+        let Some(act) = card.actions.iter().find(|a| a.id == action_id) else {
+            return false;
+        };
+        host.push_command(AppCommand::ExecutePluginSafeAction {
+            pane_id: Some(self.pane_id),
+            plugin_id: card.plugin_id.clone(),
+            action: act.action.clone(),
+        });
+        true
     }
 
     /// Phase 3 (`React`): executes a quick action from the active link `HoverCard`.
@@ -1571,7 +1796,10 @@ impl TerminalSurfaceState {
             return false;
         }
         self.scroll_offset = next;
+        self.hovered_cell = None;
         self.hovered_link = None;
+        self.plugin_hover_row = None;
+        self.plugin_hover_card = None;
         host.push_command(AppCommand::ScrollPane {
             pane_id: self.pane_id,
             offset_from_bottom: next,
@@ -1694,6 +1922,35 @@ impl TerminalSurfaceState {
                     .radius(3.0)
                     .fill(bc_bg)
                     .child(text("广播").font(badge_style).color(bc_fg)),
+            );
+        }
+
+        if let Some(cert) = actions.cert_summary.as_ref() {
+            let (cert_bg, cert_fg) = match cert.validity {
+                SshCertValidity::Valid { .. } => (tokens.ok_bg, tokens.ok_fg),
+                SshCertValidity::ExpiringSoon { .. } => (tokens.warn_bg, tokens.warn_fg),
+                SshCertValidity::NotYetValid { .. } | SshCertValidity::Expired { .. } => {
+                    (tokens.err_bg, tokens.err_fg)
+                }
+            };
+            let cert_a11y = format!(
+                "{} · 适用用户：{}",
+                cert.status_badge_label(),
+                cert.principals_display()
+            );
+            left_group = left_group.child(
+                el().key(pane_cert_badge_key(self.pane_id))
+                    .label(cert_a11y)
+                    .px(5.0)
+                    .py(1.5)
+                    .radius(3.0)
+                    .fill(cert_bg)
+                    .child(
+                        text(cert.pane_header_badge_label())
+                            .font(badge_style)
+                            .color(cert_fg)
+                            .single_line(),
+                    ),
             );
         }
 
@@ -2176,7 +2433,13 @@ impl TerminalSurfaceState {
                 .hovered_link
                 .as_ref()
                 .filter(|link| link.row == row_idx)
-                .map(|link| (usize::from(link.start_col), usize::from(link.end_col)));
+                .map(|link| (usize::from(link.start_col), usize::from(link.end_col)))
+                .or_else(|| {
+                    self.plugin_hover_card
+                        .as_ref()
+                        .filter(|_| self.plugin_hover_row == Some(row_idx))
+                        .map(|card| (usize::from(card.start_col), usize::from(card.end_col)))
+                });
 
             let highlight_spans = self
                 .row_highlights
@@ -2264,26 +2527,33 @@ impl TerminalSurfaceState {
             .child(surface)
     }
 
-    /// Appends the active link `HoverCard` (if any) into `overlay_layer` anchored to the hovered
-    /// link's window-point rect.
+    /// Appends the active link and/or trusted external plugin `HoverCard` (if any) into
+    /// `overlay_layer`, anchored to the hovered token's window-point rect.
     pub fn build_hover_card_overlay(
         &self,
         tokens: &EnvironmentTokens,
         handlers: HoverCardHandlers,
         overlay_layer: &mut Vec<El>,
     ) {
-        let Some(link) = self.hovered_link.as_ref() else {
+        let anchor_span = if let Some(link) = self.hovered_link.as_ref() {
+            Some((link.row, link.start_col, link.end_col))
+        } else if let (Some(row), Some(card)) =
+            (self.plugin_hover_row, self.plugin_hover_card.as_ref())
+        {
+            Some((row, card.start_col, card.end_col))
+        } else {
+            None
+        };
+        let Some((row, start_col, end_col)) = anchor_span else {
             return;
         };
-        let x = self.viewport_origin[0] + VIEWPORT_PAD_X + f32::from(link.start_col) * self.cell_w;
-        let y = self.viewport_origin[1] + VIEWPORT_PAD_Y + (link.row as f32) * self.cell_h;
-        let cols = link
-            .end_col
-            .saturating_sub(link.start_col)
-            .saturating_add(1);
+        let x = self.viewport_origin[0] + VIEWPORT_PAD_X + f32::from(start_col) * self.cell_w;
+        let y = self.viewport_origin[1] + VIEWPORT_PAD_Y + (row as f32) * self.cell_h;
+        let cols = end_col.saturating_sub(start_col).saturating_add(1);
         let w = f32::from(cols) * self.cell_w;
         build_link_hover_card_overlay(
-            link,
+            self.hovered_link.as_ref(),
+            self.plugin_hover_card.as_ref(),
             [x, y, w, self.cell_h],
             pane_viewport_key(self.pane_id),
             tokens,
@@ -2309,6 +2579,130 @@ impl TerminalSurfaceState {
         )
     }
 
+    /// Builds a compact status/folding pill for long completed OSC 133 command output blocks
+    /// (`>= 12` lines or actively folded) with one-click copy and fold/expand toggles.
+    pub fn build_command_block_bar(
+        &self,
+        tokens: &EnvironmentTokens,
+        on_copy_output: Option<TxHandler>,
+        on_toggle_fold: Option<TxHandler>,
+    ) -> Option<El> {
+        let block = self.snapshot.last_command_block.as_ref()?;
+        if block.output_lines == 0 || (!block.folded && block.output_lines < 12) {
+            return None;
+        }
+        let exit_ok = block.exit_code.is_none_or(|c| c == 0);
+        let (badge_bg, badge_fg, badge_text) = match block.exit_code {
+            Some(0) => (tokens.ok_bg, tokens.ok_fg, "退出 0".to_owned()),
+            Some(code) => (tokens.err_bg, tokens.err_fg, format!("退出 {code}")),
+            None => (tokens.active_bg, tokens.fg_secondary, "已完成".to_owned()),
+        };
+
+        let trunc_note = if block.truncated { " · 已截断" } else { "" };
+        let summary_text = if block.folded {
+            match block.preview_line.as_deref() {
+                Some(preview) => format!(
+                    "已折叠上次命令输出（{} 行{trunc_note}）：{preview}",
+                    block.output_lines
+                ),
+                None => format!(
+                    "已折叠上次命令输出（{} 行{trunc_note}）",
+                    block.output_lines
+                ),
+            }
+        } else {
+            format!("上次命令输出 {} 行{trunc_note}", block.output_lines)
+        };
+
+        let mut bar = row()
+            .key(format!("pane-{}-cmd-block-bar", self.pane_id.0))
+            .w_full()
+            .h(26.0)
+            .px(10.0)
+            .gap(8.0)
+            .items_center()
+            .fill(tokens.elevated_bg)
+            .child(
+                el().px(5.0).py(1.0).radius(3.0).fill(badge_bg).child(
+                    text(badge_text)
+                        .font(TextStyle::new(9.5, 600.0).mono())
+                        .color(badge_fg)
+                        .single_line(),
+                ),
+            )
+            .child(
+                text(summary_text)
+                    .font(TextStyle::new(10.5, 400.0).mono())
+                    .color(if exit_ok {
+                        tokens.fg_secondary
+                    } else {
+                        tokens.err_fg
+                    })
+                    .truncate()
+                    .shrink(),
+            );
+
+        if let Some(on_copy) = on_copy_output {
+            bar = bar.child(
+                el().key(format!("pane-{}-cmd-block-copy-btn", self.pane_id.0))
+                    .role("button")
+                    .label("复制上一条命令输出")
+                    .h(19.0)
+                    .px(7.0)
+                    .radius(4.0)
+                    .items_center()
+                    .justify_center()
+                    .fill(tokens.chrome_bg)
+                    .border(1.0, tokens.border_hairline)
+                    .hover_fill(tokens.hover_bg)
+                    .on_press(on_copy)
+                    .child(
+                        text("复制输出")
+                            .font(TextStyle::new(10.0, 500.0))
+                            .color(tokens.terminal_fg)
+                            .single_line(),
+                    ),
+            );
+        }
+        if let Some(on_fold) = on_toggle_fold {
+            bar = bar.child(
+                el().key(format!("pane-{}-cmd-block-fold-btn", self.pane_id.0))
+                    .role("button")
+                    .label(if block.folded {
+                        "展开上次命令输出"
+                    } else {
+                        "折叠上次命令输出"
+                    })
+                    .h(19.0)
+                    .px(7.0)
+                    .radius(4.0)
+                    .items_center()
+                    .justify_center()
+                    .fill(if block.folded {
+                        tokens.active_bg
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .border(1.0, tokens.border_hairline)
+                    .hover_fill(tokens.hover_bg)
+                    .on_press(on_fold)
+                    .child(
+                        text(if block.folded { "展开" } else { "折叠" })
+                            .font(TextStyle::new(10.0, 500.0))
+                            .color(tokens.fg_secondary)
+                            .single_line(),
+                    ),
+            );
+        }
+
+        Some(
+            col()
+                .w_full()
+                .child(bar)
+                .child(el().w_full().h(1.0).fill(tokens.border_hairline)),
+        )
+    }
+
     /// Composes the complete flush Pane frame with header actions, optional in-terminal find bar,
     /// and optional top inline banner (e.g. reconnecting / auto-expect / connected-fresh).
     pub fn build_pane_frame_with_chrome(
@@ -2320,6 +2714,8 @@ impl TerminalSurfaceState {
         inline_banner: Option<El>,
     ) -> El {
         let is_split = actions.is_split;
+        let on_copy_last_command_output = actions.on_copy_last_command_output.take();
+        let on_toggle_last_command_fold = actions.on_toggle_last_command_fold.take();
         let find_actions = FindBarActions {
             on_prev: actions.on_find_prev.take(),
             on_next: actions.on_find_next.take(),
@@ -2399,6 +2795,13 @@ impl TerminalSurfaceState {
 
         if let Some(find_bar) = self.build_find_bar(tokens, find_actions) {
             inner = inner.child(find_bar);
+        }
+        if let Some(cmd_block_bar) = self.build_command_block_bar(
+            tokens,
+            on_copy_last_command_output,
+            on_toggle_last_command_fold,
+        ) {
+            inner = inner.child(cmd_block_bar);
         }
         if let Some(banner) = inline_banner {
             inner = inner.child(banner);

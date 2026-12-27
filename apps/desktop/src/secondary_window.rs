@@ -101,8 +101,10 @@ fn ensure_detached_window_pane_focused(
     }
 }
 
-/// Ensures primary-window focus restores keyboard routing to the main window's active **Pane**.
+/// Ensures primary-window focus restores keyboard routing to the main window's active **Pane**
+/// and updates `AppState::window_focused` for quiet-when-focused completion notifications.
 pub fn main_on_focus(app: &mut DesktopApp, focused: bool, tx: &mut Tx) {
+    app.dispatch_input(TickInput::WindowFocusChanged(focused), tx);
     if !focused {
         return;
     }
@@ -120,6 +122,7 @@ pub fn main_on_focus(app: &mut DesktopApp, focused: bool, tx: &mut Tx) {
 }
 
 fn detached_on_focus(app: &mut DesktopApp, focused: bool, tx: &mut Tx) {
+    app.dispatch_input(TickInput::WindowFocusChanged(focused), tx);
     if !focused {
         return;
     }

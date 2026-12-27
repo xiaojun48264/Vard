@@ -42,8 +42,8 @@ impl VaultLockState {
     }
 }
 
-/// Provenance of a merged **Host** entry (`ADR-0002`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Provenance of a merged **Host** entry (`ADR-0002`, `ADR-0006`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum HostSource {
     /// Defined exclusively in the encrypted **Vault**.
     Vault,
@@ -51,6 +51,24 @@ pub enum HostSource {
     SshConfigReadOnly,
     /// Present in `~/.ssh/config` with **Vault** override fields taking precedence.
     VaultOverridingSshConfig,
+    /// Dynamically discovered read-only **Host** supplied by a trusted `host-provider` plugin.
+    PluginProvider {
+        provider_id: String,
+        provider_name: String,
+    },
+}
+
+impl HostSource {
+    /// Returns `true` when this **Host** originates from a read-only external inventory
+    /// (`~/.ssh/config` or a `host-provider` plugin) and must never be mutated or deleted directly.
+    pub fn is_read_only(&self) -> bool {
+        matches!(self, Self::SshConfigReadOnly | Self::PluginProvider { .. })
+    }
+
+    /// Returns `true` when this **Host** was discovered by a `host-provider` plugin.
+    pub fn is_plugin_provider(&self) -> bool {
+        matches!(self, Self::PluginProvider { .. })
+    }
 }
 
 /// Read-only hierarchical **Host** group projection shared across Tier-2 features.
@@ -130,6 +148,103 @@ impl HostProxySummary {
     }
 }
 
+/// Lifecycle validity state of a parsed OpenSSH user certificate (`*-cert.pub`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SshCertValidity {
+    /// Certificate is currently valid with >= 24h remaining (or `u64::MAX` if no expiry).
+    Valid { remaining_secs: u64 },
+    /// Certificate is currently valid but expires within 24 hours.
+    ExpiringSoon { remaining_secs: u64 },
+    /// Certificate `valid_after` timestamp is in the future.
+    NotYetValid { starts_in_secs: u64 },
+    /// Certificate `valid_before` timestamp has passed.
+    Expired { expired_ago_secs: u64 },
+}
+
+impl SshCertValidity {
+    pub fn is_usable(self) -> bool {
+        matches!(self, Self::Valid { .. } | Self::ExpiringSoon { .. })
+    }
+}
+
+/// Read-only parsed metadata for an OpenSSH user certificate (`*-cert.pub`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshCertSummary {
+    pub path: String,
+    pub key_id: String,
+    pub serial: u64,
+    pub principals: Vec<String>,
+    pub valid_after_epoch_secs: u64,
+    pub valid_before_epoch_secs: u64,
+    pub ca_fingerprint: String,
+    pub validity: SshCertValidity,
+}
+
+impl SshCertSummary {
+    /// Formats a concise Simplified Chinese validity badge for Host Editor & SSH Key Manager.
+    pub fn status_badge_label(&self) -> String {
+        match self.validity {
+            SshCertValidity::Valid { remaining_secs } => {
+                if self.valid_before_epoch_secs == u64::MAX {
+                    "证书有效 · 永久".to_owned()
+                } else {
+                    format!(
+                        "证书有效 · 剩余 {}",
+                        format_cert_duration_zh(remaining_secs)
+                    )
+                }
+            }
+            SshCertValidity::ExpiringSoon { remaining_secs } => {
+                format!(
+                    "证书即将过期 · 剩余 {}",
+                    format_cert_duration_zh(remaining_secs)
+                )
+            }
+            SshCertValidity::NotYetValid { .. } => "证书尚未生效".to_owned(),
+            SshCertValidity::Expired { .. } => "证书已过期".to_owned(),
+        }
+    }
+
+    /// Formats an ultra-compact Simplified Chinese badge for the 27px **Pane** header.
+    pub fn pane_header_badge_label(&self) -> String {
+        match self.validity {
+            SshCertValidity::Valid { remaining_secs } => {
+                if self.valid_before_epoch_secs == u64::MAX {
+                    "证书 · 永久".to_owned()
+                } else {
+                    format!("证书 · {}", format_cert_duration_zh(remaining_secs))
+                }
+            }
+            SshCertValidity::ExpiringSoon { remaining_secs } => {
+                format!("证书即将过期 · {}", format_cert_duration_zh(remaining_secs))
+            }
+            SshCertValidity::NotYetValid { .. } => "证书未生效".to_owned(),
+            SshCertValidity::Expired { .. } => "证书已过期".to_owned(),
+        }
+    }
+
+    /// Human-readable comma-separated principals list (or wildcard when empty).
+    pub fn principals_display(&self) -> String {
+        if self.principals.is_empty() {
+            "全部用户 (*)".to_owned()
+        } else {
+            self.principals.join(", ")
+        }
+    }
+}
+
+fn format_cert_duration_zh(secs: u64) -> String {
+    if secs >= 86_400 {
+        format!("{} 天", secs / 86_400)
+    } else if secs >= 3_600 {
+        format!("{} 小时", secs / 3_600)
+    } else if secs >= 60 {
+        format!("{} 分钟", secs / 60)
+    } else {
+        format!("{} 秒", secs.max(1))
+    }
+}
+
 /// Read-only **Host** summary projection shared across Tier-2 features.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostSummary {
@@ -146,6 +261,8 @@ pub struct HostSummary {
     pub has_saved_password: bool,
     pub has_saved_totp: bool,
     pub identity_file: Option<String>,
+    pub certificate_file: Option<String>,
+    pub certificate: Option<SshCertSummary>,
     pub fido2_application: Option<String>,
     pub fido2_require_pin: bool,
     pub forward_agent: bool,
@@ -177,6 +294,7 @@ pub struct HostDraft {
     pub jump_chain: Option<Vec<String>>,
     pub auth_mode: HostAuthMode,
     pub identity_file: Option<String>,
+    pub certificate_file: Option<String>,
     pub fido2_application: Option<String>,
     pub fido2_require_pin: bool,
     pub password: Option<RedactedString>,
@@ -239,6 +357,7 @@ pub struct SshKeySummary {
     pub fingerprint: String,
     pub comment: Option<String>,
     pub public_key_openssh: String,
+    pub certificate: Option<SshCertSummary>,
 }
 
 /// Read-only projection of a `~/.ssh/known_hosts` entry for `Settings → Vault 与安全`.
@@ -295,6 +414,19 @@ impl RedactedString {
     }
 }
 
+/// Non-secret Vault sync target configuration persisted in `VaultSettings` (never stores
+/// passwords, tokens, presigned query URLs, or sync passphrases).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultSyncTargetSettings {
+    pub backend: String,
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub region: String,
+}
+
 impl Drop for RedactedString {
     fn drop(&mut self) {
         self.0.zeroize();
@@ -310,6 +442,57 @@ impl fmt::Debug for RedactedString {
 /// Default threshold (seconds) for notifying when a background **Tab**'s command finishes.
 pub const DEFAULT_COMMAND_ALERT_THRESHOLD_SECS: u64 = 10;
 
+/// Policy mode governing remote terminal OSC 52 clipboard read queries (`OSC 52;c;?`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Osc52ReadMode {
+    /// Block silent remote reads of the local OS clipboard (safe default).
+    #[default]
+    Deny,
+    /// Allow remote OSC 52 clipboard read requests for the matching **Environment**.
+    Allow,
+}
+
+fn default_osc52_write_enabled() -> bool {
+    true
+}
+
+/// Persisted per-**Environment** OSC 52 clipboard write/read policy stored in `VaultSettings`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Osc52ClipboardPolicy {
+    /// Allow remote programs (e.g. `tmux`, Neovim) to copy text to the local OS clipboard.
+    #[serde(default = "default_osc52_write_enabled")]
+    pub write_enabled: bool,
+    /// Policy for remote OSC 52 clipboard read queries on `dev` and `staging` **Hosts**.
+    #[serde(default)]
+    pub read_policy_non_prod: Osc52ReadMode,
+    /// Policy for remote OSC 52 clipboard read queries on `prod` **Hosts** (defaults to `Deny`).
+    #[serde(default)]
+    pub read_policy_prod: Osc52ReadMode,
+}
+
+impl Default for Osc52ClipboardPolicy {
+    fn default() -> Self {
+        Self {
+            write_enabled: true,
+            read_policy_non_prod: Osc52ReadMode::Deny,
+            read_policy_prod: Osc52ReadMode::Deny,
+        }
+    }
+}
+
+impl Osc52ClipboardPolicy {
+    /// Returns `true` when remote OSC 52 clipboard read queries are permitted for `env`.
+    pub const fn allows_read(self, env: Environment) -> bool {
+        match env {
+            Environment::Prod => matches!(self.read_policy_prod, Osc52ReadMode::Allow),
+            Environment::Dev | Environment::Staging => {
+                matches!(self.read_policy_non_prod, Osc52ReadMode::Allow)
+            }
+        }
+    }
+}
+
 /// Narrow non-generic host interface for **Vault** status, **Host**/group CRUD, and dirty
 /// signaling (`ADR-0002`, `ADR-0003`).
 pub trait VaultHost {
@@ -322,6 +505,14 @@ pub trait VaultHost {
     }
     fn command_alert_threshold_secs(&self) -> u64 {
         DEFAULT_COMMAND_ALERT_THRESHOLD_SECS
+    }
+    /// Persisted per-**Environment** OSC 52 clipboard policy.
+    fn osc52_clipboard_policy(&self) -> Osc52ClipboardPolicy {
+        Osc52ClipboardPolicy::default()
+    }
+    /// Whether completed background long-running commands also emit native OS desktop notifications.
+    fn desktop_notify_on_command_finish(&self) -> bool {
+        true
     }
     /// Whether newly opened `prod` **Panes** automatically start `.cast` session recording
     /// (opt-in; defaults to `false` so recording is manual by default).
@@ -340,6 +531,15 @@ pub trait VaultHost {
     /// Persisted user keybind overrides overlaid onto `DEFAULT_BINDS`.
     fn keybind_overrides(&self) -> crate::KeybindOverrides {
         crate::KeybindOverrides::new()
+    }
+    /// Persisted in-app online updater preferences (`auto_check_enabled`, `channel`,
+    /// `skipped_version`, optional custom manifest URL and proxy override).
+    fn update_settings(&self) -> crate::UpdateSettings {
+        crate::UpdateSettings::default()
+    }
+    /// Persists updated online updater preferences in the **Vault**.
+    fn set_update_settings(&mut self, _settings: crate::UpdateSettings) -> Result<(), String> {
+        Err("vault update settings editing is not supported by this host".to_owned())
     }
     fn host_summaries(&self) -> Vec<HostSummary>;
     fn group_summaries(&self) -> Vec<HostGroupSummary> {
@@ -389,6 +589,30 @@ pub trait VaultHost {
     }
     fn delete_snippet(&mut self, _snippet_id: SnippetId) -> Result<bool, String> {
         Err("vault snippet deletion is not supported by this host".to_owned())
+    }
+    fn workspace_presets(&self) -> Vec<crate::WorkspacePresetRecord> {
+        Vec::new()
+    }
+    fn save_workspace_preset(
+        &mut self,
+        _preset: crate::WorkspacePresetRecord,
+    ) -> Result<crate::WorkspacePresetId, String> {
+        Err("workspace preset saving is not supported by this host".to_owned())
+    }
+    fn delete_workspace_preset(
+        &mut self,
+        _preset_id: crate::WorkspacePresetId,
+    ) -> Result<bool, String> {
+        Err("workspace preset deletion is not supported by this host".to_owned())
+    }
+    fn sync_target_settings(&self) -> Option<VaultSyncTargetSettings> {
+        None
+    }
+    fn set_sync_target_settings(
+        &mut self,
+        _target: Option<VaultSyncTargetSettings>,
+    ) -> Result<(), String> {
+        Err("sync target settings editing is not supported by this host".to_owned())
     }
     fn mark_vault_dirty(&mut self);
     fn mark_vard_ssh_config_dirty(&mut self);

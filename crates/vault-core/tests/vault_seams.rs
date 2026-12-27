@@ -22,6 +22,7 @@ fn sample_host() -> VaultHostEntry {
         jump_chain: Some(vec!["bastion-eu".to_owned(), "jump-internal".to_owned()]),
         auth_mode: None,
         identity_file: Some("~/.ssh/prod_ed25519".to_owned()),
+        certificate_file: None,
         fido2_application: None,
         fido2_require_pin: false,
         password: Some(SecretString::new("super-secret-prod-password")),
@@ -698,6 +699,8 @@ fn vault_data_merge_from_remaps_colliding_ids_deduplicates_and_preserves_local_s
 
     let mut local = VaultData {
         schema_version: 1,
+        sync: Default::default(),
+        workspace_presets: Vec::new(),
         groups: vec![
             HostGroup {
                 id: GroupId(1),
@@ -780,6 +783,8 @@ fn vault_data_merge_from_remaps_colliding_ids_deduplicates_and_preserves_local_s
 
     let incoming = VaultData {
         schema_version: 1,
+        sync: Default::default(),
+        workspace_presets: Vec::new(),
         groups: vec![
             // Deliberately put child BEFORE parent to prove topological resolution!
             HostGroup {
@@ -976,13 +981,16 @@ fn encrypted_backup_errors_are_localized_without_internal_jargon() {
 
 #[test]
 fn vault_plugin_settings_deserialize_backward_compatibly_and_roundtrip_encrypted_persistence() {
+    use std::collections::BTreeMap;
+
     use app_kernel::{
         CustomDangerRule, CustomLogHighlightRule, DangerSeverity, HighlightColorPreset,
-        PluginSettings,
+        PluginCapability, PluginSettings, PluginTrustRecord,
     };
     use vault_core::VaultData;
 
-    // 1. Legacy VaultData JSON without `settings.plugins` must default all 3 plugins to enabled.
+    // 1. Legacy VaultData JSON without `settings.plugins` must default all 3 plugins to enabled
+    //    and `trusted_plugins` to empty.
     let legacy_json = r#"{
         "schema_version": 1,
         "groups": [],
@@ -1009,13 +1017,57 @@ fn vault_plugin_settings_deserialize_backward_compatibly_and_roundtrip_encrypted
             .custom_log_highlight_rules
             .is_empty()
     );
+    assert!(decoded.settings.plugins.trusted_plugins.is_empty());
 
-    // 2. Modified plugin toggles and custom rules must persist cleanly across encrypted Vault save/open.
+    // 1b. Pre-Wave-6 VaultData JSON WITH `settings.plugins` but WITHOUT `trusted_plugins` must
+    //     remain 100% backwards-compatible.
+    let pre_wave6_json = r#"{
+        "schema_version": 1,
+        "groups": [],
+        "hosts": [],
+        "snippets": [],
+        "tunnels": [],
+        "settings": {
+            "plugins": {
+                "danger_guard_enabled": true,
+                "log_highlighter_enabled": false,
+                "auto_expect_enabled": true,
+                "custom_danger_rules": [],
+                "custom_log_highlight_rules": []
+            }
+        }
+    }"#;
+    let decoded_pre_wave6: VaultData = serde_json::from_str(pre_wave6_json)
+        .expect("pre-Wave-6 VaultData without trusted_plugins must deserialize");
+    assert!(!decoded_pre_wave6.settings.plugins.log_highlighter_enabled);
+    assert!(
+        decoded_pre_wave6
+            .settings
+            .plugins
+            .trusted_plugins
+            .is_empty()
+    );
+
+    // 2. Modified plugin toggles, custom rules, and SHA-256 TOFU trust records must persist
+    //    cleanly across encrypted Vault save/open.
     let dir = TempDir::new().expect("tempdir");
     let vault_path = dir.path().join("plugins-vault.vard");
     let store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
     let mut session =
         VaultSession::init_default(&vault_path, Arc::clone(&store), 0.0).expect("init vault");
+
+    let mut trusted_plugins = BTreeMap::new();
+    trusted_plugins.insert(
+        "acme-prod-guard".to_owned(),
+        PluginTrustRecord {
+            approved_sha256: "a".repeat(64),
+            approved_capabilities: vec![
+                PluginCapability::DangerGuard,
+                PluginCapability::LogHighlighter,
+            ],
+            enabled: true,
+        },
+    );
 
     let custom_settings = PluginSettings {
         danger_guard_enabled: false,
@@ -1034,6 +1086,7 @@ fn vault_plugin_settings_deserialize_backward_compatibly_and_roundtrip_encrypted
             case_sensitive: true,
             bold: true,
         }],
+        trusted_plugins,
     };
     session.data_mut().expect("unlocked").settings.plugins = custom_settings.clone();
     session.save().expect("save vault with plugin settings");
@@ -1271,4 +1324,47 @@ fn vault_persists_keybind_overrides_across_encrypted_reopen() {
             .copied(),
         Some(custom)
     );
+}
+
+#[test]
+fn vault_settings_update_defaults_deserializes_legacy_and_round_trips() {
+    use app_kernel::{UpdateChannel, UpdateSettings};
+
+    // 1. Default values match canonical UpdateSettings::default().
+    let defaults = vault_core::VaultSettings::default();
+    assert_eq!(defaults.update, UpdateSettings::default());
+    assert!(defaults.update.auto_check_enabled);
+    assert_eq!(defaults.update.channel, UpdateChannel::Stable);
+
+    // 2. Legacy VaultSettings JSON without `update` deserializes cleanly to defaults.
+    let legacy_json = r#"{
+        "auto_lock_timeout_secs": 300,
+        "managed_ssh_config_export_enabled": false
+    }"#;
+    let legacy: vault_core::VaultSettings =
+        serde_json::from_str(legacy_json).expect("legacy VaultSettings JSON must deserialize");
+    assert_eq!(legacy.update, UpdateSettings::default());
+
+    // 3. Encrypted save -> reopen round-trips customized UpdateSettings.
+    let dir = TempDir::new().expect("tempdir");
+    let vault_path = dir.path().join("vault-update-settings.vard");
+    let store: Arc<dyn SecretStore> = Arc::new(InMemorySecretStore::new());
+
+    let custom = UpdateSettings {
+        auto_check_enabled: false,
+        channel: UpdateChannel::Beta,
+        check_interval_hours: 12,
+        skipped_version: Some("0.2.0-beta.1".to_owned()),
+        custom_manifest_url: Some("https://mirror.internal/vard/latest.json".to_owned()),
+        proxy_url: Some("socks5h://127.0.0.1:1080".to_owned()),
+    };
+
+    let mut session =
+        VaultSession::init_default(&vault_path, Arc::clone(&store), 0.0).expect("init vault");
+    session.data_mut().expect("unlocked").settings.update = custom.clone();
+    session.save().expect("save vault with update settings");
+    drop(session);
+
+    let reopened = VaultSession::open(&vault_path, store, 5.0).expect("reopen vault");
+    assert_eq!(reopened.data().expect("unlocked").settings.update, custom);
 }

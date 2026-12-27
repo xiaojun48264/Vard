@@ -10,6 +10,20 @@ use std::path::{Path, PathBuf};
 /// Optional environment variable overriding the path to `vard_desktop.dll` (or `.so`/`.dylib`).
 pub const DLL_PATH_ENV: &str = "VARD_DESKTOP_DLL_PATH";
 
+/// Environment variable exported by `vard-desktop-thin` indicating its crate version.
+pub const LAUNCHER_VERSION_ENV: &str = "VARD_LAUNCHER_VERSION";
+
+/// Environment variable exported by `vard-desktop-thin` indicating the thin launcher executable
+/// path.
+pub const LAUNCHER_EXE_ENV: &str = "VARD_LAUNCHER_EXE";
+
+/// Optional environment variable exported by `vard-desktop-thin` when the current launch rolled
+/// back from a failed staged version.
+pub const ROLLED_BACK_FROM_ENV: &str = "VARD_ROLLED_BACK_FROM";
+
+/// Compile-time crate version of `vard-desktop-thin`.
+pub const CURRENT_LAUNCHER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// C ABI entry-point symbol exported by `apps/desktop/src/ffi.rs`.
 pub const ENTRY_SYMBOL_NAME: &str = "vard_desktop_run_native";
 
@@ -107,6 +121,45 @@ impl fmt::Display for LoaderError {
 }
 
 impl std::error::Error for LoaderError {}
+
+impl LoaderError {
+    /// Returns `true` when library loading failed before `vard_desktop_run_native` was invoked,
+    /// meaning it is safe to roll back `active-release.json` and retry a fallback library in the
+    /// same process launch.
+    pub const fn is_pre_invocation_error(&self) -> bool {
+        matches!(
+            self,
+            Self::MissingLibrary { .. }
+                | Self::InvalidPath { .. }
+                | Self::LoadFailed { .. }
+                | Self::MissingSymbol { .. }
+        )
+    }
+}
+
+/// Exports thin-launcher metadata environment variables before dynamically loading and invoking
+/// `vard_desktop_run_native`.
+#[allow(unsafe_code)]
+pub(crate) fn export_launcher_env(
+    launcher_version: &str,
+    exe_path: Option<&Path>,
+    rolled_back_from: Option<&str>,
+) {
+    // SAFETY: Invoked exclusively on the single-threaded thin-launcher startup path before
+    // loading `vard_desktop` or spawning any background threads, so no concurrent `std::env`
+    // reads or writes can race with these mutations.
+    unsafe {
+        std::env::set_var(LAUNCHER_VERSION_ENV, launcher_version);
+        if let Some(exe) = exe_path {
+            std::env::set_var(LAUNCHER_EXE_ENV, exe);
+        }
+        if let Some(failed) = rolled_back_from {
+            std::env::set_var(ROLLED_BACK_FROM_ENV, failed);
+        } else {
+            std::env::remove_var(ROLLED_BACK_FROM_ENV);
+        }
+    }
+}
 
 /// Resolves the path to `vard_desktop.dll` (or `.so`/`.dylib`):
 /// 1. If `env_override` (`VARD_DESKTOP_DLL_PATH`) is present and non-empty, requires that file.
@@ -295,6 +348,54 @@ mod platform {
     #[cfg(not(target_os = "macos"))]
     const RTLD_NOW_LOCAL: c_int = 0x2;
 
+    #[cfg(target_os = "macos")]
+    const RTLD_NOW_GLOBAL: c_int = 0x2 | 0x8;
+    #[cfg(not(target_os = "macos"))]
+    const RTLD_NOW_GLOBAL: c_int = 0x2 | 0x100;
+
+    fn find_sibling_ghostty_vt(lib_dir: &Path) -> Option<std::path::PathBuf> {
+        #[cfg(target_os = "macos")]
+        {
+            let direct = lib_dir.join("libghostty-vt.dylib");
+            if direct.is_file() {
+                return Some(direct);
+            }
+            let mut entries: Vec<_> = std::fs::read_dir(lib_dir)
+                .ok()?
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                            n.starts_with("libghostty-vt") && n.ends_with(".dylib")
+                        })
+                })
+                .collect();
+            entries.sort();
+            entries.into_iter().next()
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let direct = lib_dir.join("libghostty-vt.so");
+            if direct.is_file() {
+                return Some(direct);
+            }
+            let mut entries: Vec<_> = std::fs::read_dir(lib_dir)
+                .ok()?
+                .filter_map(Result::ok)
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.is_file()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .is_some_and(|n| n.starts_with("libghostty-vt.so"))
+                })
+                .collect();
+            entries.sort();
+            entries.into_iter().next()
+        }
+    }
+
     type RunNativeFn = unsafe extern "C" fn() -> i32;
 
     // SAFETY: Standard POSIX `dlopen`/`dlsym`/`dlclose`/`dlerror` C ABI declarations.
@@ -332,6 +433,31 @@ mod platform {
 
     pub(super) fn load_and_run_impl(lib_path: &Path) -> Result<i32, LoaderError> {
         let abs_path = std::path::absolute(lib_path).unwrap_or_else(|_| lib_path.to_path_buf());
+
+        // Preload a sibling `libghostty-vt.{so,dylib}` with `RTLD_NOW | RTLD_GLOBAL` when present
+        // in the activated version directory so `libvard_desktop` resolves its matching VT library.
+        let vt_handle = if let Some(parent) = abs_path.parent()
+            && let Some(vt_path) = find_sibling_ghostty_vt(parent)
+        {
+            let c_vt = CString::new(vt_path.as_os_str().as_bytes()).map_err(|_| {
+                LoaderError::InvalidPath {
+                    path: vt_path.clone(),
+                    detail: "sibling VT library path contains an interior NUL byte".to_owned(),
+                }
+            })?;
+            // SAFETY: `c_vt` is a valid NUL-terminated path string.
+            let raw_vt = unsafe { dlopen(c_vt.as_ptr(), RTLD_NOW_GLOBAL) };
+            if raw_vt.is_null() {
+                return Err(LoaderError::LoadFailed {
+                    path: vt_path,
+                    detail: last_dlerror(),
+                });
+            }
+            Some(LibraryHandle(raw_vt))
+        } else {
+            None
+        };
+
         let c_path = CString::new(abs_path.as_os_str().as_bytes()).map_err(|_| {
             LoaderError::InvalidPath {
                 path: abs_path.clone(),
@@ -360,13 +486,17 @@ mod platform {
         }
 
         // SAFETY: `vard_desktop_run_native` matches `extern "C" fn() -> i32` and catches all Rust
-        // panics internally. Once invoked, `handle` is intentionally leaked (`std::mem::forget`)
-        // rather than closed via `dlclose` because `vard_desktop` may leave detached background OS
-        // threads (such as `rt.shutdown_background()` or `vard-pane-reaper`) executing past return;
-        // unmapping the shared library while those threads run its code pages would be FFI UB,
-        // whereas the OS reclaims the mapping cleanly on process exit. Early errors before
-        // invocation (e.g. missing symbol) still drop `handle` and call `dlclose`.
+        // panics internally. Once invoked, `handle` (and any preloaded `vt_handle`) is intentionally
+        // leaked (`std::mem::forget`) rather than closed via `dlclose` because `vard_desktop` may
+        // leave detached background OS threads (such as `rt.shutdown_background()` or
+        // `vard-pane-reaper`) executing past return; unmapping the shared library while those
+        // threads run its code pages would be FFI UB, whereas the OS reclaims the mapping cleanly
+        // on process exit. Early errors before invocation (e.g. missing symbol) still drop handles
+        // and call `dlclose`.
         let entry: RunNativeFn = unsafe { std::mem::transmute::<*mut c_void, RunNativeFn>(sym) };
+        if let Some(vt) = vt_handle {
+            std::mem::forget(vt);
+        }
         std::mem::forget(handle);
         let exit_code = unsafe { entry() };
         Ok(exit_code)

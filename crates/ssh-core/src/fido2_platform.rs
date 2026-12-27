@@ -2,13 +2,16 @@
 //! `ssh-core` (strictly preserving the 15-crate Workspace boundary).
 //!
 //! - **Windows (`#[cfg(windows)]`)**: Dynamically loads `webauthn.dll` (`WebAuthNAuthenticatorGetAssertion` + `WebAuthNCancelCurrentOperation`) so Windows 10/11 Windows Hello & USB/NFC FIDO2 keys work natively with non-blocking cancellation and zero extra SDK `.lib` requirements.
-//! - **Unix (`#[cfg(not(windows))]`)**: CTAP2 HID discovery stub behind `#[cfg]` gates, returning actionable diagnostics when no physical FIDO2 HID authenticator is connected.
+//! - **Unix**: Loads libfido2 on demand for CTAP2 and U2F on macOS and Linux.
 
 use std::future::Future;
 use std::pin::Pin;
+#[cfg(not(unix))]
 use std::sync::Arc;
+#[cfg(not(unix))]
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use russh::keys::Algorithm;
 use russh::keys::ssh_encoding::Encode;
 
 use crate::error::SshError;
@@ -129,13 +132,184 @@ fn encode_ssh_mpint(raw: &[u8], out: &mut Vec<u8>) -> Result<(), SshError> {
     Ok(())
 }
 
+/// Validated, protocol-level CTAP2 `authenticatorGetAssertion` parameters derived from a
+/// [`Fido2SignRequest`] per OpenSSH `PROTOCOL.u2f` (`clientDataHash = SHA256(message)`).
+#[derive(PartialEq, Eq)]
+pub struct Ctap2SignParams<'a> {
+    pub rp_id: &'a str,
+    pub client_data_hash: [u8; 32],
+    pub credential_id: &'a [u8],
+    pub user_presence_required: bool,
+    pub user_verification_required: bool,
+    pub has_pin: bool,
+}
+
+/// Builds and validates CTAP2 `authenticatorGetAssertion` parameters from an OpenSSH
+/// [`Fido2SignRequest`]. Compiled cross-platform so CI verifies wire mapping on Windows and Unix.
+pub fn build_ctap2_sign_params(
+    request: &Fido2SignRequest,
+) -> Result<Ctap2SignParams<'_>, SshError> {
+    let rp_id = request.application.as_str();
+    if rp_id.contains('\0')
+        || rp_id.trim() != rp_id
+        || request
+            .pin
+            .as_ref()
+            .is_some_and(|p| p.expose().contains('\0'))
+    {
+        return Err(SshError::Fido2("硬件密钥应用标识或 PIN 格式无效".into()));
+    }
+    if rp_id.is_empty() {
+        return Err(SshError::Fido2(
+            "FIDO2 应用标识 (application) 不能为空".to_owned(),
+        ));
+    }
+    if let Some(pin) = &request.pin {
+        if pin.expose().chars().count() < 4 {
+            return Err(map_ctap2_status_error(Ctap2StatusErrorKind::PinTooShort));
+        }
+        if pin.expose().len() > 63 {
+            return Err(map_ctap2_status_error(Ctap2StatusErrorKind::PinTooLong {
+                max_len: Some(63),
+            }));
+        }
+    }
+    let key_handle = request.key_handle.as_deref().ok_or_else(|| {
+        SshError::Fido2("缺少硬件密钥句柄（请提供 OpenSSH sk-* 私钥句柄文件）".to_owned())
+    })?;
+    if key_handle.is_empty() {
+        return Err(SshError::Fido2(
+            "硬件密钥句柄为空，无法向 FIDO2 设备发起签名".to_owned(),
+        ));
+    }
+    Ok(Ctap2SignParams {
+        rp_id,
+        client_data_hash: request.message_hash,
+        credential_id: key_handle,
+        user_presence_required: request.user_presence_required,
+        user_verification_required: request.user_verification_required,
+        has_pin: request.pin.as_ref().is_some_and(|p| !p.expose().is_empty()),
+    })
+}
+
+/// Decodes a raw CTAP2/WebAuthn assertion (`authenticatorData` + `signature`) into an OpenSSH
+/// `PROTOCOL.u2f` [`Fido2Assertion`].
+pub fn decode_ctap2_assertion(
+    algorithm: &Algorithm,
+    auth_data: &[u8],
+    raw_signature: &[u8],
+) -> Result<Fido2Assertion, SshError> {
+    let (flags, counter) = parse_authenticator_data_flags_and_counter(auth_data)?;
+    decode_signature(algorithm, flags, counter, raw_signature)
+}
+
+fn decode_signature(
+    algorithm: &Algorithm,
+    flags: u8,
+    counter: u32,
+    raw_signature: &[u8],
+) -> Result<Fido2Assertion, SshError> {
+    let signature = match algorithm {
+        Algorithm::SkEcdsaSha2NistP256 => der_ecdsa_sig_to_ssh_mpints(raw_signature)?,
+        Algorithm::SkEd25519 => {
+            if raw_signature.len() != 64 {
+                return Err(SshError::Fido2(format!(
+                    "FIDO2 Ed25519 签名长度无效（收到 {} 字节，预期 64 字节）",
+                    raw_signature.len()
+                )));
+            }
+            raw_signature.to_vec()
+        }
+        other => {
+            return Err(SshError::Fido2(format!("不支持的 FIDO2 密钥算法：{other}")));
+        }
+    };
+    Ok(Fido2Assertion {
+        signature,
+        flags,
+        counter,
+    })
+}
+
+/// Platform-agnostic CTAP2 HID / PIN status error taxonomy mapped to actionable [`SshError`]s.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Ctap2StatusErrorKind {
+    Cancelled,
+    NoDevice,
+    NotAllowed,
+    PinRequired,
+    InvalidPin { retries: Option<u8> },
+    PinTooShort,
+    PinTooLong { max_len: Option<usize> },
+    PinAuthBlocked,
+    PinBlocked,
+    PinNotSet,
+    UvBlocked,
+    Timeout,
+    Other(String),
+}
+
+/// Maps a CTAP2 HID / PIN error kind into an actionable [`SshError`].
+pub fn map_ctap2_status_error(kind: Ctap2StatusErrorKind) -> SshError {
+    match kind {
+        Ctap2StatusErrorKind::Cancelled => SshError::HandshakeCancelled,
+        Ctap2StatusErrorKind::NoDevice => SshError::Fido2(
+            "未检测到可用的 CTAP2 HID 硬件安全密钥，请确认已插入 FIDO2 设备并具备 HID 访问权限"
+                .to_owned(),
+        ),
+        Ctap2StatusErrorKind::NotAllowed => SshError::Fido2(
+            "硬件安全密钥拒绝了本次签名（未匹配到对应密钥句柄或等待触控超时）".to_owned(),
+        ),
+        Ctap2StatusErrorKind::PinRequired => {
+            SshError::AuthenticationFailed("硬件安全密钥需要输入 FIDO2 PIN 码".to_owned())
+        }
+        Ctap2StatusErrorKind::InvalidPin { retries: Some(n) } => {
+            SshError::AuthenticationFailed(format!("硬件安全密钥 PIN 码错误，剩余尝试次数：{n}"))
+        }
+        Ctap2StatusErrorKind::InvalidPin { retries: None } => {
+            SshError::AuthenticationFailed("硬件安全密钥 PIN 码错误".to_owned())
+        }
+        Ctap2StatusErrorKind::PinTooShort => {
+            SshError::AuthenticationFailed("硬件安全密钥 PIN 码长度过短".to_owned())
+        }
+        Ctap2StatusErrorKind::PinTooLong { max_len: Some(max) } => {
+            SshError::AuthenticationFailed(format!("硬件安全密钥 PIN 码超过最大长度（{max} 字节）"))
+        }
+        Ctap2StatusErrorKind::PinTooLong { max_len: None } => {
+            SshError::AuthenticationFailed("硬件安全密钥 PIN 码长度过长".to_owned())
+        }
+        Ctap2StatusErrorKind::PinAuthBlocked => SshError::AuthenticationFailed(
+            "硬件安全密钥 PIN 连续输错次数过多，已临时锁定；请重新插拔设备后再试".to_owned(),
+        ),
+        Ctap2StatusErrorKind::PinBlocked => SshError::AuthenticationFailed(
+            "硬件安全密钥 PIN 已被永久锁定，请重置安全密钥后再使用".to_owned(),
+        ),
+        Ctap2StatusErrorKind::PinNotSet => SshError::Fido2(
+            "硬件安全密钥尚未设置 FIDO2 PIN 码，请先为设备配置 PIN 或关闭「要求硬件 PIN 验证」"
+                .to_owned(),
+        ),
+        Ctap2StatusErrorKind::UvBlocked => SshError::AuthenticationFailed(
+            "硬件安全密钥内置生物验证已锁定，请使用 PIN 或重新插拔设备".to_owned(),
+        ),
+        Ctap2StatusErrorKind::Timeout => {
+            SshError::Fido2("等待硬件安全密钥物理触控超时，请重试".to_owned())
+        }
+        Ctap2StatusErrorKind::Other(detail) => {
+            SshError::Fido2(format!("CTAP2 HID 硬件安全密钥签名失败：{detail}"))
+        }
+    }
+}
+
 /// Native OS FIDO2/U2F hardware authenticator backend (`Windows WebAuthn` on Windows;
-/// `CTAP2 HID` backend on Unix).
+/// native `CTAP2 HID` via IOKit / hidraw on Unix).
 pub struct PlatformFido2Authenticator {
     label: String,
+    #[cfg(not(unix))]
     cancelled: Arc<AtomicBool>,
     #[cfg(windows)]
     active_cancel_guid: Arc<parking_lot::Mutex<Option<win_webauthn::Guid>>>,
+    #[cfg(unix)]
+    active: parking_lot::Mutex<Option<tokio_util::sync::CancellationToken>>,
 }
 
 impl Default for PlatformFido2Authenticator {
@@ -153,9 +327,12 @@ impl PlatformFido2Authenticator {
 
         Self {
             label,
+            #[cfg(not(unix))]
             cancelled: Arc::new(AtomicBool::new(false)),
             #[cfg(windows)]
             active_cancel_guid: Arc::new(parking_lot::Mutex::new(None)),
+            #[cfg(unix)]
+            active: parking_lot::Mutex::new(None),
         }
     }
 
@@ -178,7 +355,12 @@ impl Fido2Authenticator for PlatformFido2Authenticator {
         cfg!(windows)
     }
 
+    fn runs_concurrent_touch_prompt(&self) -> bool {
+        cfg!(any(windows, unix))
+    }
+
     fn cancel_pending(&self) {
+        #[cfg(not(unix))]
         self.cancelled.store(true, Ordering::Release);
         #[cfg(windows)]
         {
@@ -186,14 +368,21 @@ impl Fido2Authenticator for PlatformFido2Authenticator {
                 win_webauthn::cancel_operation(&guid);
             }
         }
+        #[cfg(unix)]
+        if let Some(attempt) = self.active.lock().take() {
+            attempt.cancel();
+        }
     }
 
     fn sign_assertion(
         &self,
         request: Fido2SignRequest,
     ) -> Pin<Box<dyn Future<Output = Result<Fido2Assertion, SshError>> + Send + '_>> {
-        self.cancelled.store(false, Ordering::Release);
-        let cancelled = Arc::clone(&self.cancelled);
+        #[cfg(not(unix))]
+        let cancelled = {
+            self.cancelled.store(false, Ordering::Release);
+            Arc::clone(&self.cancelled)
+        };
 
         #[cfg(windows)]
         {
@@ -210,21 +399,30 @@ impl Fido2Authenticator for PlatformFido2Authenticator {
             })
         }
 
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        {
+            let token = tokio_util::sync::CancellationToken::new();
+            if let Some(previous) = self.active.lock().replace(token.clone()) {
+                previous.cancel();
+            }
+            Box::pin(unix_ctap2::sign(request, token))
+        }
+
+        #[cfg(not(any(windows, unix)))]
         {
             Box::pin(async move {
                 let _ = request;
                 if cancelled.load(Ordering::Acquire) {
                     return Err(SshError::HandshakeCancelled);
                 }
-                Err(SshError::Fido2(
-                    "未检测到可用的 CTAP2 HID 硬件安全密钥，请确认已插入 FIDO2 设备并具备 HID 访问权限"
-                        .to_owned(),
-                ))
+                Err(map_ctap2_status_error(Ctap2StatusErrorKind::NoDevice))
             })
         }
     }
 }
+
+#[cfg(unix)]
+mod unix_ctap2;
 
 #[cfg(windows)]
 mod win_webauthn {
@@ -625,6 +823,110 @@ mod tests {
         let auth = PlatformFido2Authenticator::new();
         assert!(!auth.label().is_empty());
         assert!(auth.requires_touch_prompt());
+        assert!(auth.runs_concurrent_touch_prompt());
         auth.cancel_pending();
+    }
+
+    pub(super) fn sample_request() -> Fido2SignRequest {
+        use crate::fido2::{Fido2Pin, SoftwareSkEd25519Authenticator};
+        use russh::keys::{Algorithm, PrivateKey};
+
+        let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("ed25519");
+        let sk_auth = SoftwareSkEd25519Authenticator::new(key, "ssh:prod", "test-sk").expect("sk");
+        Fido2SignRequest {
+            public_key: sk_auth.public_key().clone(),
+            application: "ssh:prod".to_owned(),
+            application_hash: [0x11u8; 32],
+            message_hash: [0xAB; 32],
+            message: b"ssh-userauth-message".to_vec(),
+            key_handle: Some(vec![1, 2, 3, 4]),
+            pin: Some(Fido2Pin::new("123456")),
+            user_presence_required: true,
+            user_verification_required: true,
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cancelled_signature_cannot_restart_on_next_attempt() {
+        let auth = PlatformFido2Authenticator::new();
+        let first = auth.sign_assertion(sample_request());
+        auth.cancel_pending();
+        let next = auth.sign_assertion(sample_request());
+        assert!(matches!(first.await, Err(SshError::HandshakeCancelled)));
+        drop(next);
+    }
+
+    #[test]
+    fn builds_ctap2_sign_params_and_validates_handle_and_application() {
+        use crate::fido2::Fido2Pin;
+        let req = sample_request();
+        let params = build_ctap2_sign_params(&req).expect("valid ctap2 params");
+        assert_eq!(params.rp_id, "ssh:prod");
+        assert_eq!(params.client_data_hash, [0xAB; 32]);
+        assert_eq!(params.credential_id, vec![1, 2, 3, 4]);
+        assert!(params.user_presence_required);
+        assert!(params.user_verification_required);
+        assert!(params.has_pin);
+
+        let mut invalid = req.clone();
+        invalid.application = "ssh:prod\0other".into();
+        assert!(build_ctap2_sign_params(&invalid).is_err());
+        invalid = req.clone();
+        invalid.pin = Some(Fido2Pin::new("1234\0truncated"));
+        assert!(build_ctap2_sign_params(&invalid).is_err());
+
+        let mut missing_handle = req.clone();
+        missing_handle.key_handle = None;
+        assert!(build_ctap2_sign_params(&missing_handle).is_err());
+
+        let mut empty_app = req;
+        empty_app.application = "   ".to_owned();
+        assert!(build_ctap2_sign_params(&empty_app).is_err());
+    }
+
+    #[test]
+    fn decodes_ctap2_ed25519_and_ecdsa_assertions_and_maps_status_errors() {
+        let mut auth_data = vec![0u8; 37];
+        auth_data[32] = 0x05; // UP | UV
+        auth_data[33..37].copy_from_slice(&99u32.to_be_bytes());
+
+        let ed_sig = vec![0x5Au8; 64];
+        let ed_assertion =
+            decode_ctap2_assertion(&Algorithm::SkEd25519, &auth_data, &ed_sig).expect("ed25519");
+        assert_eq!(ed_assertion.signature, ed_sig);
+        assert_eq!(
+            ed_assertion.flags,
+            SSH_SK_USER_PRESENCE_REQD | SSH_SK_USER_VERIFICATION_REQD
+        );
+        assert_eq!(ed_assertion.counter, 99);
+        assert!(decode_ctap2_assertion(&Algorithm::SkEd25519, &auth_data, &[0u8; 32]).is_err());
+
+        let der_sig = [0x30, 0x08, 0x02, 0x02, 0x00, 0x81, 0x02, 0x02, 0x01, 0x02];
+        let ecdsa_assertion =
+            decode_ctap2_assertion(&Algorithm::SkEcdsaSha2NistP256, &auth_data, &der_sig)
+                .expect("ecdsa");
+        assert_eq!(
+            ecdsa_assertion.signature,
+            vec![
+                0x00, 0x00, 0x00, 0x02, 0x00, 0x81, // mpint(r)
+                0x00, 0x00, 0x00, 0x02, 0x01, 0x02, // mpint(s)
+            ]
+        );
+        assert!(decode_ctap2_assertion(&Algorithm::Ed25519, &auth_data, &ed_sig).is_err());
+
+        assert!(matches!(
+            map_ctap2_status_error(Ctap2StatusErrorKind::Cancelled),
+            SshError::HandshakeCancelled
+        ));
+        let bad_pin = map_ctap2_status_error(Ctap2StatusErrorKind::InvalidPin { retries: Some(3) });
+        assert!(
+            matches!(bad_pin, SshError::AuthenticationFailed(_))
+                && bad_pin.to_string().contains('3')
+        );
+        let no_dev = map_ctap2_status_error(Ctap2StatusErrorKind::NoDevice);
+        assert!(matches!(no_dev, SshError::Fido2(_)) && no_dev.to_string().contains("CTAP2 HID"));
+        let blocked = map_ctap2_status_error(Ctap2StatusErrorKind::PinBlocked);
+        assert!(matches!(blocked, SshError::AuthenticationFailed(_)));
     }
 }

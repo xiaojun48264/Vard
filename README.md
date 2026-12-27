@@ -21,9 +21,10 @@ Vard 是一款使用 Rust（Edition 2024）编写的跨平台原生 SSH 工作�
 - **端口转发、命令片段与轻量监控**。端口转发面板管理 `-L`、`-R`、`-D` `Tunnel` 开关并展示连通状态与流量。`Snippet` 支持 `{{var}}` 参数胶囊填充与多 `Pane` 广播。轻量监控通过低频 Exec `Channel` 采集 CPU、内存、磁盘与进程信息，无需在远端安装 Agent，可一键关闭。
 - **嵌入式插件与薄壳启动器**。通过 `rune-psychoscript` 运行 `danger-guard`、脏行缓存 `log-highlighter` 与受控 `auto-expect` 三个同步 JS 插件，受步数、CPU 时间片和堆内存上限约束，支持 `--plugin-hot` 热重载。`vard-desktop-thin` 薄壳启动器动态加载 `vard_desktop.dll`（或平台对应共享库），用于降低 Windows 下的可执行文件冷扫描延迟。
 
+- **SSH 用户证书与硬件密钥**。自动发现私钥旁的 `-cert.pub` 用户证书，也可在主机编辑器中指定证书路径。Windows 使用原生 WebAuthn，macOS 与 Linux 按需加载 `libfido2`，支持 USB 安全密钥触摸和 PIN 验证。macOS 可运行 `brew install libfido2`，Ubuntu 可运行 `sudo apt install libfido2-1`，并确保当前用户具有设备的 HID 访问权限。使用 PIN 时请只连接目标安全密钥。
+
 ### 规划中与尚未接入的能力
 
-- **FIDO2 与 U2F 硬件密钥（Unix）**。`ssh-core` 已实现 OpenSSH `PROTOCOL.u2f` 签名逻辑与 Windows 原生 `webauthn.dll` 硬件密钥认证；macOS / Linux 的物理 CTAP2 HID 后端待接入。
 - **Web 前端**。`apps/web/`（wasm32 与 WebGPU）暂未纳入 Desktop v1 Cargo Workspace。
 
 ## 技术栈
@@ -45,7 +46,7 @@ Vard 是一款使用 Rust（Edition 2024）编写的跨平台原生 SSH 工作�
 - 支持 DirectX 12（Windows）、Metal（macOS）或 Vulkan（Linux）的 GPU 驱动。
 - **跨平台 CI 与构建矩阵**。GitHub Actions（`.github/workflows/ci.yml`）在 `windows-latest`（`x86_64-pc-windows-msvc`）、`macos-latest`（`aarch64-apple-darwin`）与 `ubuntu-latest`（`x86_64-unknown-linux-gnu`）上自动执行 `cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 与 `vard-desktop-thin` 薄壳加载验证。
   - Windows（`x86_64`、`aarch64`）与 macOS（`xcframework`）在首次构建时，由 `crates/vt-core/build.rs` 调用 `curl` 从 `https://release.files.ghostty.org/libghostty-vt/1.1.0/` 自动下载官方预编译归档、校验 SHA-256 并缓存到本地，无需安装 Zig。
-  - Linux 与 BSD 没有 Ghostty 1.1.0 官方预编译包。本地构建可参考 `.github/workflows/ci.yml` 使用 Zig `0.14.0` 从 Ghostty `v1.1.0` 构建 `libghostty-vt` 并通过 `GHOSTTY_VT_LIB_DIR` 指定目录（可选 `GHOSTTY_VT_PREFER_SHARED=1` 优先动态链接）。
+  - 在 Linux x86_64 上运行 `bash scripts/build-ghostty-vt-linux.sh`，脚本会下载并校验 Zig `0.17.0`、`libghostty-vt 1.1.0` 官方源码和依赖包，构建共享库并写入本地缓存。其他 Linux 架构和 BSD 可按[上游打包说明](https://github.com/ghostty-org/ghostty/blob/vt-1.1.0/PACKAGING-LIBGHOSTTY.md)构建，通过 `GHOSTTY_VT_LIB_DIR` 指定目录（可选 `GHOSTTY_VT_PREFER_SHARED=1` 优先动态链接）。
 
 ## 安装与快速开始
 
@@ -164,6 +165,7 @@ cargo run -p vard-desktop -- --headless-scene split-env-isolation --size 1120x70
 | `GHOSTTY_VT_LIB_DIR` 或 `GHOSTTY_VT_DIR` | 构建时手动指定本地 `libghostty-vt` 目录，跳过自动下载 |
 | `VARD_GHOSTTY_VT_CACHE_DIR` | 自定义 `libghostty-vt` 预编译包本地缓存根目录。Windows 默认 `%LOCALAPPDATA%\vard\ghostty-vt\1.1.0`，Unix 默认 `$XDG_CACHE_HOME/vard/ghostty-vt/1.1.0` 或 `~/.cache/vard/ghostty-vt/1.1.0` |
 | `VARD_DESKTOP_DLL_PATH` | 指定 `vard-desktop-thin` 加载的主共享库路径，默认查找同目录的 `vard_desktop.dll`、`libvard_desktop.dylib` 或 `libvard_desktop.so` |
+| `VARD_UPDATE_PUBLIC_KEY` | 编译期必需环境变量（正式发行版），用于向桌面端内置官方 Ed25519 更新清单验证公钥；未内置时在线更新将按 fail-closed 原则拒绝校验清单（仅 debug 构建支持运行时环境变量覆盖） |
 
 ## 项目结构
 
@@ -233,14 +235,48 @@ cargo test --workspace
 
 ### 跨平台发行版打包
 
-推送 `v*.*.*` 标签或手动触发 `.github/workflows/release.yml` 会自动产出 Windows、macOS、Linux 预编译包及统一校验文件 `SHA256SUMS.txt`：
+推送 `v*.*.*` 标签或手动触发 `.github/workflows/release.yml` 会自动产出 Windows、macOS、Linux 预编译包、用于薄壳 A/B 热更新的运行时增量包（`vard-<version>-<target>-runtime.zip`）、签名更新清单（`latest.json` / `latest.json.sig`）以及统一校验文件 `SHA256SUMS.txt`：
 
-- **Windows（x86_64）**：便携版 `.zip` + NSIS 安装程序 `.exe`（打包 `vard-desktop-thin.exe`、`vard_desktop.dll`、`ghostty-vt.dll`，保持 GUI 子系统无控制台黑框与 Style A 应用图标）。本地打包验证：
+- **Windows（x86_64）**：便携版 `.zip`、薄壳更新包 `vard-<version>-windows-x86_64-runtime.zip` 与 NSIS 安装程序 `.exe`（打包 `vard-desktop-thin.exe`、`vard_desktop.dll`、`ghostty-vt.dll`，保持 GUI 子系统无控制台黑框与 Style A 应用图标）。本地打包验证：
   ```powershell
   .\scripts\package-windows.ps1 -Profile release-quick
   ```
-- **macOS（arm64）**：`Vard.app`（内置 `vard.icns` 与 `Info.plist`，默认 ad-hoc 签名）打包为 `.dmg` 与 `.tar.gz`（`./scripts/package-macos.sh`）。
-- **Linux（x86_64）**：便携 `.tar.gz`、`.deb` 安装包及可选 `.AppImage`（打包 `libghostty-vt.so` 与桌面入口文件，`./scripts/package-linux.sh`）。
+- **macOS（arm64）**：`Vard.app`（内置 `vard.icns` 与 `Info.plist`，默认 ad-hoc 签名）打包为 `.dmg`、`.tar.gz` 与薄壳更新包 `vard-<version>-macos-arm64-runtime.zip`（`./scripts/package-macos.sh`）。
+- **Linux（x86_64）**：便携 `.tar.gz`、薄壳更新包 `vard-<version>-linux-x86_64-runtime.zip`、`.deb` 安装包及可选 `.AppImage`（打包 `libghostty-vt.so` 与桌面入口文件，`./scripts/package-linux.sh`）。
+
+### 更新清单生成与 Ed25519 签名验证
+
+仓库内置零第三方依赖的 Node.js 脚本 `scripts/release-manifest.mjs`（基于 `node:crypto` 原生 Ed25519），用于生成并签名 `latest.json`：
+
+1. **生成 Ed25519 签名密钥对**：
+   ```bash
+   node scripts/release-manifest.mjs keygen --out-private vard-update.key --out-public vard-update.pub --out-public-raw vard-update.pub.b64
+   ```
+   - 将私钥（`vard-update.key` 的完整 PKCS#8 PEM 内容，或单行 base64）配置到 GitHub Repository Secrets：`VARD_UPDATE_SIGNING_KEY`。
+   - **必需配置**：将原始 32 字节公钥（`vard-update.pub.b64`）配置到 Repository Variables：`VARD_UPDATE_PUBLIC_KEY`。CI 会在 Windows、macOS、Linux 三个打包阶段将其作为编译期环境变量内置到桌面端二进制，并在签名后自动复验其与 `VARD_UPDATE_SIGNING_KEY` 一致；未内置有效公钥的构建在检查更新时会直接拒绝校验（fail-closed）。
+   - 推送正式版本标签 `v*.*.*` 时，CI 强制要求 `VARD_UPDATE_SIGNING_KEY` 与 `VARD_UPDATE_PUBLIC_KEY` 同时存在且成对匹配；手动触发 `workflow_dispatch` 演练时若未配置密钥，则优雅跳过签名上传。
+   - **更新通道清单**：稳定版（`Stable`）默认拉取 `/releases/latest/download/latest.json`；测试版（`Beta`）默认拉取滚动预发布标签 `/releases/download/beta/latest-beta.json`（含对应 `.sig` 签名文件），预发布标签（如 `v0.2.0-beta.1`）发布时由 CI 自动同步更新。
+
+2. **本地生成、签名与校验 `latest.json`**：
+   ```bash
+   node scripts/release-manifest.mjs generate \
+     --assets-dir dist \
+     --version 0.2.0 \
+     --base-url https://github.com/xiaojun48264/Vard/releases/download/v0.2.0 \
+     --out dist/latest.json
+
+   node scripts/release-manifest.mjs sign \
+     --input dist/latest.json \
+     --output dist/latest.json.sig \
+     --key-file vard-update.key
+
+   node scripts/release-manifest.mjs verify \
+     --input dist/latest.json \
+     --signature dist/latest.json.sig \
+     --public-key-file vard-update.pub \
+     --assets-dir dist
+   ```
+   `latest.json.sig` 保存对 `latest.json` 原始字节计算的标准 64 字节 Ed25519 签名（单行 Base64 编码），可直接被客户端内嵌公钥校验。
 
 ### 启动、内存与高吞吐背压基准测试
 

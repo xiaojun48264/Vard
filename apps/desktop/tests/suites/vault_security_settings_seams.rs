@@ -357,6 +357,7 @@ fn enable_master_password_validates_inputs_switches_to_argon2_defaults_auto_lock
             jump_chain: None,
             auth_mode: HostAuthMode::Agent,
             identity_file: None,
+            certificate_file: None,
             fido2_application: None,
             fido2_require_pin: false,
             password: None,
@@ -1629,6 +1630,7 @@ fn encrypted_backup_export_modal_validates_enforces_click_outside_esc_layering_a
             jump_chain: None,
             auth_mode: HostAuthMode::Password,
             identity_file: None,
+            certificate_file: None,
             fido2_application: None,
             fido2_require_pin: false,
             password: Some(RedactedString::new("ultra-secret-backup-pw")),
@@ -1931,6 +1933,7 @@ fn encrypted_backup_import_modal_supports_merge_replace_wrong_password_recovery_
             jump_chain: None,
             auth_mode: HostAuthMode::Agent,
             identity_file: None,
+            certificate_file: None,
             fido2_application: None,
             fido2_require_pin: false,
             password: None,
@@ -2018,6 +2021,7 @@ fn encrypted_backup_import_modal_supports_merge_replace_wrong_password_recovery_
             jump_chain: None,
             auth_mode: HostAuthMode::Agent,
             identity_file: None,
+            certificate_file: None,
             fido2_application: None,
             fido2_require_pin: false,
             password: None,
@@ -2513,4 +2517,167 @@ fn ssh_key_manager_generates_ed25519_and_known_hosts_deletes_atomically_with_con
     assert!(final_kh.contains("# Keep this header comment"));
     assert!(final_kh.contains(hashed_line));
     assert!(!final_kh.contains("db-01.prod.internal"));
+}
+
+#[test]
+fn vault_sync_settings_test_then_create_encrypted_snapshot_and_clear_passphrase() {
+    let dir = TempDir::new().unwrap();
+    let config = make_vault_config(&dir, Arc::new(InMemorySecretStore::new()));
+    let mut rt = Runtime::new(
+        DesktopApp::new_with_vault(config),
+        view,
+        (1140., 740.),
+        Env::new(true, 1.),
+    );
+    let mut t = 0.;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+    click_key(&mut rt, SETTINGS_TRIGGER_BUTTON_KEY, &mut t);
+    click_key(&mut rt, SETTINGS_NAV_VAULT_KEY, &mut t);
+    click_key(&mut rt, "settings-vault-subtab-sync", &mut t);
+    assert!(rt.presented("sync-endpoint").is_some());
+    rt.update(|app, _| {
+        let sync = &mut app.app_state.shell_ui.vault_security.sync;
+        sync.endpoint.replace_text(dir.path().to_str().unwrap());
+        sync.password.replace_text("demo password 5637");
+        assert!(!format!("{sync:?}").contains("5637"));
+    });
+    rt.frame(t + 0.01);
+    assert!(!tree_contains_text(&rt, "demo password 5637"));
+    click_key(&mut rt, "sync-test", &mut t);
+    assert!(wait_until_runtime(&mut rt, &mut t, |app| !app
+        .app_state
+        .shell_ui
+        .vault_security
+        .sync
+        .busy));
+    assert!(!dir.path().join("vault.vard.sync").exists());
+    click_key(&mut rt, "sync-run", &mut t);
+    assert!(wait_until_runtime(&mut rt, &mut t, |app| app
+        .app_state
+        .shell_ui
+        .vault_security
+        .sync
+        .last
+        .is_some()));
+    assert!(dir.path().join("vault.vard.sync").is_file());
+    assert!(
+        rt.state
+            .app_state
+            .shell_ui
+            .vault_security
+            .sync
+            .password
+            .text
+            .is_empty()
+    );
+}
+
+#[test]
+fn vault_sync_settings_displays_side_by_side_conflicts_and_resolves_remote_choice() {
+    use app_kernel::GroupId;
+    use vault_core::{
+        SecretString, VaultData,
+        sync::{FolderTransport, synchronize},
+    };
+
+    let dir = TempDir::new().unwrap();
+    let sync_dir = dir.path().join("remote-sync");
+    std::fs::create_dir_all(&sync_dir).unwrap();
+    let config = make_vault_config(&dir, Arc::new(InMemorySecretStore::new()));
+    let mut rt = Runtime::new(
+        DesktopApp::new_with_vault(config),
+        view,
+        (1140., 740.),
+        Env::new(true, 1.),
+    );
+    let mut t = 0.;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+
+    // Create a group in the desktop Vault and perform initial sync to establish common ancestry.
+    rt.update(|app, _| {
+        let _ = app.host.create_group("Ops-Base".into(), None).unwrap();
+    });
+    click_key(&mut rt, SETTINGS_TRIGGER_BUTTON_KEY, &mut t);
+    click_key(&mut rt, SETTINGS_NAV_VAULT_KEY, &mut t);
+    click_key(&mut rt, "settings-vault-subtab-sync", &mut t);
+    rt.update(|app, _| {
+        let sync = &mut app.app_state.shell_ui.vault_security.sync;
+        sync.endpoint.replace_text(sync_dir.to_str().unwrap());
+        sync.password.replace_text("shared-sync-pass");
+    });
+    click_key(&mut rt, "sync-run", &mut t);
+    assert!(wait_until_runtime(&mut rt, &mut t, |app| {
+        !app.app_state.shell_ui.vault_security.sync.busy
+            && app.app_state.shell_ui.vault_security.sync.last.is_some()
+    }));
+
+    // Peer device pulls the snapshot, edits the same group, and pushes remotely.
+    let mut peer = VaultData::default();
+    let mut folder = FolderTransport::new(&sync_dir).unwrap();
+    let key = SecretString::new("shared-sync-pass");
+    assert!(
+        synchronize(&mut peer, &key, &mut folder, 100, &[])
+            .unwrap()
+            .is_empty()
+    );
+    let group_id = peer
+        .groups
+        .iter()
+        .find(|g| g.name == "Ops-Base")
+        .map(|g| g.id)
+        .unwrap_or(GroupId(1));
+    peer.groups
+        .iter_mut()
+        .find(|g| g.id == group_id)
+        .unwrap()
+        .name = "Ops-Remote".into();
+    assert!(
+        synchronize(&mut peer, &key, &mut folder, 200, &[])
+            .unwrap()
+            .is_empty()
+    );
+
+    // Local desktop deletes the exact same group to force a three-way delete-vs-edit conflict.
+    rt.update(|app, _| {
+        assert!(app.host.delete_group(group_id).unwrap());
+        let sync = &mut app.app_state.shell_ui.vault_security.sync;
+        sync.password.replace_text("shared-sync-pass");
+    });
+    click_key(&mut rt, "sync-run", &mut t);
+    assert!(wait_until_runtime(&mut rt, &mut t, |app| {
+        !app.app_state.shell_ui.vault_security.sync.busy
+    }));
+    rt.frame(t + 0.01);
+    assert!(rt.presented("sync-choice-0-false").is_some());
+    assert!(rt.presented("sync-choice-0-true").is_some());
+    assert!(tree_contains_text(&rt, "已删除"));
+    assert!(tree_contains_text(&rt, "Ops-Remote"));
+
+    // Choose the remote version side-by-side and re-sync.
+    click_key(&mut rt, "sync-choice-0-true", &mut t);
+    click_key(&mut rt, "sync-run", &mut t);
+    assert!(wait_until_runtime(&mut rt, &mut t, |app| {
+        !app.app_state.shell_ui.vault_security.sync.busy
+            && app.app_state.shell_ui.vault_security.sync.notice.as_deref() == Some("同步完成")
+    }));
+    let resolved_name = rt
+        .state
+        .host
+        .group_summaries()
+        .into_iter()
+        .find(|g| g.id == group_id)
+        .map(|g| g.name);
+    assert_eq!(resolved_name.as_deref(), Some("Ops-Remote"));
+    assert!(
+        rt.state
+            .app_state
+            .shell_ui
+            .vault_security
+            .sync
+            .password
+            .text
+            .is_empty()
+    );
 }

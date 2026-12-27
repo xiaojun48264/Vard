@@ -13,6 +13,7 @@ pub mod crypto;
 pub mod model;
 pub mod secret_store;
 pub mod ssh_config;
+pub mod sync;
 pub mod vault;
 
 pub use app_kernel::HostSource;

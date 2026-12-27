@@ -9,13 +9,17 @@
 
 #![deny(unsafe_code)]
 
+pub mod audit;
+pub mod audit_view;
 pub mod auth_dialog;
 pub mod bench;
 pub mod danger_dialog;
 pub mod ffi;
 pub mod headless_scenes;
 pub mod host;
+pub mod host_provider_runtime;
 pub mod metrics_runtime;
+pub mod plugin_installer;
 pub mod plugin_launch;
 pub mod reconnect_runtime;
 pub mod secondary_window;
@@ -26,7 +30,9 @@ pub mod ssh_launch;
 pub mod tick;
 pub mod tunnel_runtime;
 pub mod ui_overlays;
+pub mod updater_runtime;
 pub mod vault_runtime;
+pub mod vault_sync;
 
 pub use host::DesktopHost;
 pub use plugin_launch::PluginLaunchConfig;
@@ -105,6 +111,7 @@ pub const SIDEBAR_TOGGLE_BUTTON_KEY: &str = "vard-sidebar-toggle-btn";
 pub const CMDK_TRIGGER_BUTTON_KEY: &str = "vard-cmdk-trigger-btn";
 pub const VAULT_TRIGGER_BUTTON_KEY: &str = "vard-vault-trigger-btn";
 pub const SETTINGS_TRIGGER_BUTTON_KEY: &str = "vard-settings-trigger-btn";
+pub const TOPBAR_UPDATE_BADGE_KEY: &str = "vard-topbar-update-badge";
 pub const BOTTOM_FOOTER_KEY: &str = "vard-bottom-footer";
 pub const TRANSPORT_FOOTER_BTN_KEY: &str = "vard-transport-footer-btn";
 pub const RIGHT_DRAWER_KEY: &str = "vard-right-drawer";
@@ -130,6 +137,55 @@ pub fn split_node_key(split_id: app_kernel::SplitId) -> String {
     format!("split-node-{}", split_id.0)
 }
 
+/// Returns `true` when the non-intrusive workspace top-bar update pill should be shown
+/// (non-skipped available update or staged update ready to restart).
+pub fn should_show_topbar_update_badge(
+    status: &app_kernel::UpdateStatusProjection,
+    settings: &app_kernel::UpdateSettings,
+) -> bool {
+    match status.phase {
+        app_kernel::UpdatePhase::ReadyToRestart => status
+            .staged_version
+            .as_deref()
+            .or(status.available_version.as_deref())
+            .is_some(),
+        app_kernel::UpdatePhase::Available | app_kernel::UpdatePhase::InstallerRequired => {
+            let Some(ver) = status.available_version.as_deref().map(str::trim) else {
+                return false;
+            };
+            if ver.is_empty() {
+                return false;
+            }
+            !settings.skipped_version.as_deref().is_some_and(|skipped| {
+                fn norm(s: &str) -> &str {
+                    let t = s.trim();
+                    t.strip_prefix('v')
+                        .or_else(|| t.strip_prefix('V'))
+                        .unwrap_or(t)
+                }
+                norm(skipped) == norm(ver)
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Resolves the executable to relaunch after applying a staged update: prefers
+/// `VARD_LAUNCHER_EXE` (the thin launcher binary) and falls back to `std::env::current_exe()`.
+pub fn resolve_relaunch_executable(launcher_exe: Option<&std::path::Path>) -> Option<PathBuf> {
+    if let Some(path) = launcher_exe
+        && !path.as_os_str().is_empty()
+    {
+        return Some(path.to_path_buf());
+    }
+    if let Some(env_exe) = std::env::var_os(updater_runtime::VARD_LAUNCHER_EXE_ENV)
+        && !env_exe.is_empty()
+    {
+        return Some(PathBuf::from(env_exe));
+    }
+    std::env::current_exe().ok()
+}
+
 /// Root Rune application state pairing `AppState` with the live `DesktopHost`.
 pub struct DesktopApp {
     pub app_state: AppState,
@@ -139,6 +195,12 @@ pub struct DesktopApp {
     last_window_size: [f32; 2],
     last_pointer_pos: [f32; 2],
     native_multi_window_enabled: bool,
+    native_restart_enabled: bool,
+    update_restart_dispatched: bool,
+    boot_health_confirm_pending: bool,
+    auto_update_check_enabled: bool,
+    last_auto_update_check_secs: Option<f64>,
+    first_live_frame_rendered: std::sync::atomic::AtomicBool,
     pub(crate) secondary_windows:
         std::collections::BTreeMap<app_kernel::DetachedWindowId, rune::WindowHandle>,
 }
@@ -169,6 +231,69 @@ impl DesktopApp {
         self
     }
 
+    /// Enables or disables spawning the relaunch process + requesting clean app exit once
+    /// off-UI-thread persistence flush completes for a staged update restart (live runs only).
+    pub fn with_native_restart(mut self, enabled: bool) -> Self {
+        self.native_restart_enabled = enabled;
+        self
+    }
+
+    /// Returns `true` once pending persistence flush completed and update restart handoff fired.
+    pub fn update_restart_dispatched(&self) -> bool {
+        self.update_restart_dispatched
+    }
+
+    /// Enables or disables one-shot off-UI-thread post-boot A/B update health confirmation after
+    /// the first live frame renders (enabled only on live non-headless native runs).
+    pub fn with_boot_health_confirmation(mut self, enabled: bool) -> Self {
+        self.boot_health_confirm_pending = enabled;
+        self
+    }
+
+    /// Enables or disables automatic background update checks driven by
+    /// `UpdateSettings::{auto_check_enabled, check_interval_hours}` (enabled only on live
+    /// non-headless native runs; default `false` for headless/tests so tests make zero network
+    /// calls).
+    pub fn with_auto_update_check(mut self, enabled: bool) -> Self {
+        self.auto_update_check_enabled = enabled;
+        self
+    }
+
+    fn maybe_schedule_auto_update_check(&mut self, now_secs: f64) -> bool {
+        if !self.auto_update_check_enabled {
+            return false;
+        }
+        if !self.app_state.vault_status.lock_state.is_unlocked() {
+            return false;
+        }
+        if !self.app_state.update_settings.auto_check_enabled {
+            return false;
+        }
+        if self.host.updater_is_in_flight()
+            || self.app_state.update_status.staged_version.is_some()
+            || matches!(
+                self.app_state.update_status.phase,
+                app_kernel::UpdatePhase::Checking
+                    | app_kernel::UpdatePhase::Downloading
+                    | app_kernel::UpdatePhase::Verifying
+                    | app_kernel::UpdatePhase::ReadyToRestart
+            )
+        {
+            return false;
+        }
+        let interval_secs =
+            f64::from(self.app_state.update_settings.check_interval_hours.max(1)) * 3600.0;
+        let due = match self.last_auto_update_check_secs {
+            None => true,
+            Some(last) => (now_secs - last) >= interval_secs,
+        };
+        if !due {
+            return false;
+        }
+        self.last_auto_update_check_secs = Some(now_secs);
+        self.dispatch_input_no_tx(TickInput::Command(AppCommand::CheckForUpdates))
+    }
+
     /// Number of currently tracked native secondary OS windows.
     pub fn open_secondary_window_count(&self) -> usize {
         self.secondary_windows.len()
@@ -187,6 +312,12 @@ impl DesktopApp {
             last_window_size: [WINDOW_SIZE.0, WINDOW_SIZE.1],
             last_pointer_pos: [240.0, 160.0],
             native_multi_window_enabled: false,
+            native_restart_enabled: false,
+            update_restart_dispatched: false,
+            boot_health_confirm_pending: false,
+            auto_update_check_enabled: false,
+            last_auto_update_check_secs: None,
+            first_live_frame_rendered: std::sync::atomic::AtomicBool::new(false),
             secondary_windows: std::collections::BTreeMap::new(),
         }
     }
@@ -207,6 +338,12 @@ impl DesktopApp {
             last_window_size: [WINDOW_SIZE.0, WINDOW_SIZE.1],
             last_pointer_pos: [240.0, 160.0],
             native_multi_window_enabled: false,
+            native_restart_enabled: false,
+            update_restart_dispatched: false,
+            boot_health_confirm_pending: false,
+            auto_update_check_enabled: false,
+            last_auto_update_check_secs: None,
+            first_live_frame_rendered: std::sync::atomic::AtomicBool::new(false),
             secondary_windows: std::collections::BTreeMap::new(),
         }
     }
@@ -228,6 +365,12 @@ impl DesktopApp {
             last_window_size: [WINDOW_SIZE.0, WINDOW_SIZE.1],
             last_pointer_pos: [240.0, 160.0],
             native_multi_window_enabled: false,
+            native_restart_enabled: false,
+            update_restart_dispatched: false,
+            boot_health_confirm_pending: false,
+            auto_update_check_enabled: false,
+            last_auto_update_check_secs: None,
+            first_live_frame_rendered: std::sync::atomic::AtomicBool::new(false),
             secondary_windows: std::collections::BTreeMap::new(),
         }
     }
@@ -248,6 +391,12 @@ impl DesktopApp {
             last_window_size: [WINDOW_SIZE.0, WINDOW_SIZE.1],
             last_pointer_pos: [240.0, 160.0],
             native_multi_window_enabled: false,
+            native_restart_enabled: false,
+            update_restart_dispatched: false,
+            boot_health_confirm_pending: false,
+            auto_update_check_enabled: false,
+            last_auto_update_check_secs: None,
+            first_live_frame_rendered: std::sync::atomic::AtomicBool::new(false),
             secondary_windows: std::collections::BTreeMap::new(),
         }
     }
@@ -274,6 +423,12 @@ impl DesktopApp {
             last_window_size: [WINDOW_SIZE.0, WINDOW_SIZE.1],
             last_pointer_pos: [240.0, 160.0],
             native_multi_window_enabled: false,
+            native_restart_enabled: false,
+            update_restart_dispatched: false,
+            boot_health_confirm_pending: false,
+            auto_update_check_enabled: false,
+            last_auto_update_check_secs: None,
+            first_live_frame_rendered: std::sync::atomic::AtomicBool::new(false),
             secondary_windows: std::collections::BTreeMap::new(),
         }
     }
@@ -294,6 +449,12 @@ impl DesktopApp {
             last_window_size: [WINDOW_SIZE.0, WINDOW_SIZE.1],
             last_pointer_pos: [240.0, 160.0],
             native_multi_window_enabled: false,
+            native_restart_enabled: false,
+            update_restart_dispatched: false,
+            boot_health_confirm_pending: false,
+            auto_update_check_enabled: false,
+            last_auto_update_check_secs: None,
+            first_live_frame_rendered: std::sync::atomic::AtomicBool::new(false),
             secondary_windows: std::collections::BTreeMap::new(),
         }
     }
@@ -327,11 +488,15 @@ impl DesktopApp {
             self.app_state.push_input(input);
         }
         let changed = self.step_tick(self.last_now, self.last_dark);
-        if self.app_state.needs_derive()
+        let needs_followup_tick = self.app_state.needs_derive();
+        if needs_followup_tick
             || self.app_state.active_tokens.environment != prev_env
             || self.app_state.active_tokens.dark != prev_dark
         {
             tx.instant();
+        }
+        if needs_followup_tick {
+            self.host.wake_ui();
         }
         self.flush_platform_effects(tx);
         changed
@@ -432,6 +597,14 @@ impl DesktopApp {
                 | AppEvent::PluginReloadRequested
                 | AppEvent::PluginReloaded { .. }
                 | AppEvent::PluginReloadFailed { .. }
+                | AppEvent::PluginTrustApproved { .. }
+                | AppEvent::PluginTrustRevoked { .. }
+                | AppEvent::PluginInstalled { .. }
+                | AppEvent::PluginUninstalled { .. }
+                | AppEvent::PluginOperationFailed { .. }
+                | AppEvent::HostProvidersRefreshed { .. }
+                | AppEvent::HostProviderRefreshFailed { .. }
+                | AppEvent::ProviderHostPromoted { .. }
                 | AppEvent::TerminalAppearanceUpdated(_)
                 | AppEvent::SshKeyManagerRefreshed { .. }
                 | AppEvent::SshKeyGenerated { .. }
@@ -444,7 +617,29 @@ impl DesktopApp {
                 | AppEvent::PaneRecordingStopped { .. }
                 | AppEvent::SessionRecordingFailed { .. }
                 | AppEvent::KeybindsUpdated
-                | AppEvent::KeybindValidationFailed { .. } => {}
+                | AppEvent::KeybindValidationFailed { .. }
+                | AppEvent::UpdateEvent(_)
+                | AppEvent::UpdateSettingsUpdated(_)
+                | AppEvent::UpdateRestartRequested { .. } => {}
+                AppEvent::ReadOsc52Once { request_id } => {
+                    if self.app_state.awaiting_osc52_result(request_id) {
+                        tx.read_clipboard(move |app: &mut DesktopApp, content, tx| {
+                            let value = content.text();
+                            let text = (value.len() <= vt_core::MAX_OSC52_CLIPBOARD_BYTES)
+                                .then(|| app_kernel::RedactedString::new(value));
+                            app.dispatch_input(TickInput::Osc52Result { request_id, text }, tx);
+                        });
+                    }
+                }
+                AppEvent::Osc52ClipboardReadRequested { .. }
+                | AppEvent::Osc52ClipboardWriteCopied { .. }
+                | AppEvent::Osc52ClipboardWriteIgnored { .. }
+                | AppEvent::Osc52ClipboardReadBlocked { .. }
+                | AppEvent::LastCommandOutputCopied { .. }
+                | AppEvent::LastCommandOutputUnavailable { .. }
+                | AppEvent::DesktopNotificationDispatched { .. }
+                | AppEvent::Osc52ClipboardPolicyUpdated(_)
+                | AppEvent::DesktopNotifyOnCommandFinishUpdated { .. } => {}
             }
         }
 
@@ -505,6 +700,41 @@ impl DesktopApp {
                 handle.close();
             }
         }
+
+        // Complete staged update restart ONLY after off-UI-thread PersistWorker finishes flushing
+        // all pending Vault / layout / managed SSH config writes.
+        if self.app_state.pending_update_restart.is_some() && !self.update_restart_dispatched {
+            if let Some(err) = self.host.take_persist_flush_error() {
+                self.app_state.pending_update_restart = None;
+                self.app_state.update_status.phase = app_kernel::UpdatePhase::Error;
+                self.app_state.update_status.last_error = Some(err);
+            } else if self.host.take_persist_flush_completed() {
+                if self.native_restart_enabled {
+                    match resolve_relaunch_executable(self.host.updater_launcher_exe()) {
+                        Some(exe) => match std::process::Command::new(&exe).spawn() {
+                            Ok(_) => {
+                                self.update_restart_dispatched = true;
+                                tx.quit();
+                            }
+                            Err(err) => {
+                                self.app_state.pending_update_restart = None;
+                                self.app_state.update_status.phase = app_kernel::UpdatePhase::Error;
+                                self.app_state.update_status.last_error =
+                                    Some(format!("重启应用失败，请手动重新打开 Vard：{err}"));
+                            }
+                        },
+                        None => {
+                            self.app_state.pending_update_restart = None;
+                            self.app_state.update_status.phase = app_kernel::UpdatePhase::Error;
+                            self.app_state.update_status.last_error =
+                                Some("未找到可重启的程序路径，请手动重新打开 Vard。".to_owned());
+                        }
+                    }
+                } else {
+                    self.update_restart_dispatched = true;
+                }
+            }
+        }
     }
 
     /// Drives one 4-phase tick directly (used by Rune headless integration tests).
@@ -516,6 +746,25 @@ impl DesktopApp {
     /// theme regression tests).
     pub fn step_tick_with_dark_for_test(&mut self, now_secs: f64, dark: bool) -> bool {
         self.step_tick(now_secs, dark)
+    }
+
+    /// Opens the **审计日志与回放** viewer on the requested tab and queues async log/recording reads.
+    pub fn open_audit_viewer(&mut self, tab: audit_view::AuditViewTab) {
+        audit_view::open_viewer(self, tab);
+    }
+
+    /// Headless-testable seam to open a `.cast` file directly into the isolated replay worker.
+    pub fn open_cast_replay_file(&mut self, path: PathBuf) {
+        let wake = self.host.audit.waker();
+        self.app_state.audit_view.open_replay_file(path, wake);
+    }
+
+    /// Headless-testable seam to export the currently filtered audit log to `path`.
+    pub fn export_audit_log_to(&mut self, path: PathBuf, format: audit::Format) {
+        let audit = self.host.audit.clone();
+        self.app_state
+            .audit_view
+            .request_export(&audit, path, format);
     }
 
     fn close_right_drawer(&mut self, tx: &mut Tx) {
@@ -635,6 +884,34 @@ impl DesktopApp {
                     tx,
                 );
             }
+            ContextMenuAction::PromoteProviderHostToVault(host_id) => {
+                self.dispatch_input(
+                    TickInput::HostExplorer(HostExplorerAction::PromoteProviderHostToVault(
+                        host_id,
+                    )),
+                    tx,
+                );
+            }
+            ContextMenuAction::RefreshHostProviders => {
+                self.dispatch_input(
+                    TickInput::HostExplorer(HostExplorerAction::RefreshHostProviders),
+                    tx,
+                );
+            }
+            ContextMenuAction::ToggleProviderSection {
+                provider_id,
+                provider_name,
+            } => {
+                self.dispatch_input(
+                    TickInput::HostExplorer(HostExplorerAction::ToggleSection(
+                        feature_host_explorer::TreeSectionKind::PluginProvider {
+                            provider_id,
+                            provider_name,
+                        },
+                    )),
+                    tx,
+                );
+            }
             ContextMenuAction::RequestDeleteHost {
                 host_id,
                 label,
@@ -714,6 +991,34 @@ impl DesktopApp {
                 self.dispatch_input(TickInput::Command(AppCommand::FocusPane(pane_id)), tx);
                 self.dispatch_input(
                     TickInput::Command(AppCommand::RequestClipboardPaste { pane_id }),
+                    tx,
+                );
+            }
+            ContextMenuAction::PaneCopyLastCommandOutput(pane_id) => {
+                self.dispatch_input(TickInput::Command(AppCommand::FocusPane(pane_id)), tx);
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::CopyLastCommandOutput { pane_id }),
+                    tx,
+                );
+            }
+            ContextMenuAction::PaneJumpPrevPrompt(pane_id) => {
+                self.dispatch_input(TickInput::Command(AppCommand::FocusPane(pane_id)), tx);
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::JumpPanePrompt { pane_id, delta: -1 }),
+                    tx,
+                );
+            }
+            ContextMenuAction::PaneJumpNextPrompt(pane_id) => {
+                self.dispatch_input(TickInput::Command(AppCommand::FocusPane(pane_id)), tx);
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::JumpPanePrompt { pane_id, delta: 1 }),
+                    tx,
+                );
+            }
+            ContextMenuAction::PaneToggleLastCommandFold(pane_id) => {
+                self.dispatch_input(TickInput::Command(AppCommand::FocusPane(pane_id)), tx);
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::ToggleLastCommandFold { pane_id }),
                     tx,
                 );
             }
@@ -989,6 +1294,18 @@ impl DesktopApp {
                     tx,
                 );
             }
+            PendingDeleteTarget::ExternalPlugin { plugin_id } => {
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::UninstallExternalPlugin { plugin_id }),
+                    tx,
+                );
+            }
+            PendingDeleteTarget::WorkspacePreset(preset_id) => {
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::DeleteWorkspacePreset { preset_id }),
+                    tx,
+                );
+            }
         }
     }
 }
@@ -1008,6 +1325,14 @@ fn setup(app: &mut DesktopApp, waker: Waker) {
 }
 
 pub fn poll(app: &mut DesktopApp, now: f64, tx: &mut Tx) -> bool {
+    if app.boot_health_confirm_pending
+        && app
+            .first_live_frame_rendered
+            .load(std::sync::atomic::Ordering::Acquire)
+    {
+        app.boot_health_confirm_pending = false;
+        app.host.confirm_updater_boot_health_async();
+    }
     let prev_env = app.app_state.active_tokens.environment;
     let prev_dark = app.app_state.active_tokens.dark;
     let was_find_capturing = app
@@ -1015,7 +1340,14 @@ pub fn poll(app: &mut DesktopApp, now: f64, tx: &mut Tx) -> bool {
         .focused_terminal()
         .is_some_and(feature_terminal_surface::TerminalSurfaceState::is_find_capturing);
     let was_snippet_editor_open = app.app_state.snippets.is_editor_open();
-    let changed = app.step_tick(now, app.last_dark);
+    let mut changed = app.step_tick(now, app.last_dark);
+    if app.maybe_schedule_auto_update_check(now) {
+        changed = true;
+    }
+    if app.app_state.needs_derive() {
+        changed = true;
+        app.host.wake_ui();
+    }
     if app.app_state.active_tokens.environment != prev_env
         || app.app_state.active_tokens.dark != prev_dark
     {
@@ -1079,7 +1411,13 @@ pub fn on_key(app: &mut DesktopApp, event: &KeyEvent, tx: &mut Tx) -> bool {
 /// reach the active terminal PTY or custom modal editor unless a native Rune `TextInput`/`TextArea`
 /// currently owns text focus.
 pub fn on_key_capture(app: &mut DesktopApp, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if tx.text_focused() {
+    let escape_on_confirm_modal = event.key == Key::Escape
+        && (app.app_state.audit_view.open
+            || app.app_state.shell_ui.plugin_trust_dialog.is_some()
+            || app.app_state.shell_ui.delete_confirm.is_some()
+            || app.app_state.shell_ui.update_restart_confirm.is_some()
+            || app.app_state.shell_ui.workspace_preset_modal.is_some());
+    if tx.text_focused() && !escape_on_confirm_modal {
         return false;
     }
     on_key(app, event, tx)
@@ -1658,9 +1996,82 @@ fn build_workspace_tab_bar(
         .child(sftp_toggle_btn)
         .child(tunnels_toggle_btn)
         .child(snippets_toggle_btn)
-        .child(v_divider(tokens, 16.0))
-        .child(vault_btn)
-        .child(settings_btn);
+        .child(v_divider(tokens, 16.0));
+
+    if should_show_topbar_update_badge(&app.app_state.update_status, &app.app_state.update_settings)
+    {
+        let is_ready = app.app_state.update_status.phase == app_kernel::UpdatePhase::ReadyToRestart;
+        let target_ver = app
+            .app_state
+            .update_status
+            .staged_version
+            .as_deref()
+            .or(app.app_state.update_status.available_version.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (pill_label, pill_help, dot_color, bg_color, border_color, fg_color) = if is_ready {
+            let help = match target_ver {
+                Some(v) => format!("版本 v{v} 已准备就绪，点击打开设置重启并更新"),
+                None => "新版本已准备就绪，点击打开设置重启并更新".to_owned(),
+            };
+            (
+                "重启更新".to_owned(),
+                help,
+                tokens.ok_fg,
+                tokens.ok_bg,
+                tokens.ok_fg.alpha(0.35),
+                tokens.ok_fg,
+            )
+        } else {
+            let (lbl, help) = match target_ver {
+                Some(v) => (
+                    format!("新版本 v{v}"),
+                    format!("发现新版本 v{v}，点击查看更新详情"),
+                ),
+                None => (
+                    "发现更新".to_owned(),
+                    "发现新版本，点击查看更新详情".to_owned(),
+                ),
+            };
+            (
+                lbl,
+                help,
+                tokens.switch_on_bg,
+                tokens.switch_on_bg.alpha(0.14),
+                tokens.switch_on_bg.alpha(0.35),
+                tokens.switch_on_bg,
+            )
+        };
+        let update_badge = row()
+            .key(TOPBAR_UPDATE_BADGE_KEY)
+            .role("button")
+            .label(pill_label.clone())
+            .help(pill_help)
+            .no_window_drag()
+            .h(24.0)
+            .px(8.0)
+            .gap(5.0)
+            .radius(5.0)
+            .items_center()
+            .fill(bg_color)
+            .border(1.0, border_color)
+            .hover_fill(tokens.hover_bg)
+            .on_press(|app: &mut DesktopApp, _tx: &mut Tx| {
+                app.app_state.shell_ui.close_all_popovers();
+                app.app_state.shell_ui.settings_tab = SettingsTab::AboutUpdate;
+                app.app_state.shell_ui.settings_open = true;
+            })
+            .child(el().size(5.0, 5.0).radius(2.5).fill(dot_color))
+            .child(
+                text(pill_label)
+                    .font(TextStyle::new(10.5, 600.0).mono())
+                    .color(fg_color)
+                    .single_line(),
+            );
+        actions = actions.child(update_badge);
+    }
+
+    actions = actions.child(vault_btn).child(settings_btn);
 
     for detached in &layout.detached_windows {
         for tab in &detached.tabs {
@@ -1792,6 +2203,10 @@ pub(crate) fn build_pane_element(
         recording_elapsed_secs,
         jump_label,
         rtt_label: None,
+        cert_summary: all_hosts
+            .iter()
+            .find(|h| h.host_id == summary.host_id)
+            .and_then(|h| h.certificate.clone()),
         on_toggle_broadcast: is_split.then(|| {
             TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
                 app.dispatch_input(TickInput::Command(AppCommand::ToggleTabBroadcast), tx);
@@ -2142,6 +2557,24 @@ pub(crate) fn build_pane_element(
                 })
                 .build(&tokens.kit)
         }),
+        on_copy_last_command_output: Some(TxHandler::new(
+            move |app: &mut DesktopApp, tx: &mut Tx| {
+                app.dispatch_input(
+                    TickInput::Command(AppCommand::CopyLastCommandOutput { pane_id }),
+                    tx,
+                );
+                tx.instant();
+            },
+        )),
+        on_toggle_last_command_fold: Some(TxHandler::new(
+            move |app: &mut DesktopApp, tx: &mut Tx| {
+                app.dispatch_input(
+                    TickInput::Command(AppCommand::ToggleLastCommandFold { pane_id }),
+                    tx,
+                );
+                tx.instant();
+            },
+        )),
     };
 
     let viewport = surface
@@ -2215,70 +2648,113 @@ pub(crate) fn build_pane_element(
                 .app_state
                 .terminal(pane_id)
                 .is_some_and(feature_terminal_surface::TerminalSurfaceState::has_selection);
+            let last_cmd_block = app
+                .app_state
+                .terminal(pane_id)
+                .and_then(|s| s.last_command_block().cloned());
+            let has_last_cmd_output = last_cmd_block.as_ref().is_some_and(|b| b.output_lines > 0);
+            let last_cmd_folded = last_cmd_block.as_ref().is_some_and(|b| b.folded);
             app.app_state.shell_ui.close_all_popovers();
             app.app_state.shell_ui.context_menu_tab = None;
+            let mut items = vec![
+                ContextMenuEntry::Action {
+                    label: "复制".to_owned(),
+                    kbd: Some("Ctrl+Shift+C".to_owned()),
+                    danger: false,
+                    disabled: !has_selection,
+                    action: ContextMenuAction::PaneCopy(pane_id),
+                },
+                ContextMenuEntry::Action {
+                    label: "粘贴".to_owned(),
+                    kbd: Some("Ctrl+Shift+V".to_owned()),
+                    danger: false,
+                    disabled: false,
+                    action: ContextMenuAction::PanePaste(pane_id),
+                },
+                ContextMenuEntry::Action {
+                    label: "在终端中查找选中文本".to_owned(),
+                    kbd: None,
+                    danger: false,
+                    disabled: !has_selection,
+                    action: ContextMenuAction::PaneSearchSelection(pane_id),
+                },
+                ContextMenuEntry::Action {
+                    label: "保存选中内容为命令片段".to_owned(),
+                    kbd: None,
+                    danger: false,
+                    disabled: !has_selection,
+                    action: ContextMenuAction::PaneSaveSelectionAsSnippet(pane_id),
+                },
+                ContextMenuEntry::Divider,
+                ContextMenuEntry::Action {
+                    label: "清空终端缓冲".to_owned(),
+                    kbd: None,
+                    danger: false,
+                    disabled: false,
+                    action: ContextMenuAction::PaneClearBuffer(pane_id),
+                },
+                ContextMenuEntry::Divider,
+                ContextMenuEntry::Action {
+                    label: "水平分屏".to_owned(),
+                    kbd: Some("Ctrl+Shift+D".to_owned()),
+                    danger: false,
+                    disabled: false,
+                    action: ContextMenuAction::PaneSplitAxis {
+                        pane_id,
+                        axis: SplitAxis::Horizontal,
+                    },
+                },
+                ContextMenuEntry::Action {
+                    label: "垂直分屏".to_owned(),
+                    kbd: Some("Ctrl+Shift+E".to_owned()),
+                    danger: false,
+                    disabled: false,
+                    action: ContextMenuAction::PaneSplitAxis {
+                        pane_id,
+                        axis: SplitAxis::Vertical,
+                    },
+                },
+                ContextMenuEntry::Divider,
+                ContextMenuEntry::Action {
+                    label: "复制上一条命令输出".to_owned(),
+                    kbd: Some("Ctrl+Shift+O".to_owned()),
+                    danger: false,
+                    disabled: !has_last_cmd_output,
+                    action: ContextMenuAction::PaneCopyLastCommandOutput(pane_id),
+                },
+                ContextMenuEntry::Action {
+                    label: "跳到上一条命令".to_owned(),
+                    kbd: Some("Ctrl+Shift+Up".to_owned()),
+                    danger: false,
+                    disabled: false,
+                    action: ContextMenuAction::PaneJumpPrevPrompt(pane_id),
+                },
+                ContextMenuEntry::Action {
+                    label: "跳到下一条命令".to_owned(),
+                    kbd: Some("Ctrl+Shift+Down".to_owned()),
+                    danger: false,
+                    disabled: false,
+                    action: ContextMenuAction::PaneJumpNextPrompt(pane_id),
+                },
+            ];
+            if has_last_cmd_output {
+                items.push(ContextMenuEntry::Action {
+                    label: if last_cmd_folded {
+                        "展开上一条命令输出".to_owned()
+                    } else {
+                        "折叠上一条命令输出".to_owned()
+                    },
+                    kbd: None,
+                    danger: false,
+                    disabled: false,
+                    action: ContextMenuAction::PaneToggleLastCommandFold(pane_id),
+                });
+            }
+
             app.app_state.shell_ui.context_menu = Some(ContextMenuState {
                 x: p.x,
                 y: p.y,
-                items: vec![
-                    ContextMenuEntry::Action {
-                        label: "复制".to_owned(),
-                        kbd: Some("Ctrl+Shift+C".to_owned()),
-                        danger: false,
-                        disabled: !has_selection,
-                        action: ContextMenuAction::PaneCopy(pane_id),
-                    },
-                    ContextMenuEntry::Action {
-                        label: "粘贴".to_owned(),
-                        kbd: Some("Ctrl+Shift+V".to_owned()),
-                        danger: false,
-                        disabled: false,
-                        action: ContextMenuAction::PanePaste(pane_id),
-                    },
-                    ContextMenuEntry::Action {
-                        label: "在终端中查找选中文本".to_owned(),
-                        kbd: None,
-                        danger: false,
-                        disabled: !has_selection,
-                        action: ContextMenuAction::PaneSearchSelection(pane_id),
-                    },
-                    ContextMenuEntry::Action {
-                        label: "保存选中内容为命令片段".to_owned(),
-                        kbd: None,
-                        danger: false,
-                        disabled: !has_selection,
-                        action: ContextMenuAction::PaneSaveSelectionAsSnippet(pane_id),
-                    },
-                    ContextMenuEntry::Divider,
-                    ContextMenuEntry::Action {
-                        label: "清空终端缓冲".to_owned(),
-                        kbd: None,
-                        danger: false,
-                        disabled: false,
-                        action: ContextMenuAction::PaneClearBuffer(pane_id),
-                    },
-                    ContextMenuEntry::Divider,
-                    ContextMenuEntry::Action {
-                        label: "水平分屏".to_owned(),
-                        kbd: Some("Ctrl+Shift+D".to_owned()),
-                        danger: false,
-                        disabled: false,
-                        action: ContextMenuAction::PaneSplitAxis {
-                            pane_id,
-                            axis: SplitAxis::Horizontal,
-                        },
-                    },
-                    ContextMenuEntry::Action {
-                        label: "垂直分屏".to_owned(),
-                        kbd: Some("Ctrl+Shift+E".to_owned()),
-                        danger: false,
-                        disabled: false,
-                        action: ContextMenuAction::PaneSplitAxis {
-                            pane_id,
-                            axis: SplitAxis::Vertical,
-                        },
-                    },
-                ],
+                items,
             });
             tx.instant();
         })
@@ -2868,11 +3344,25 @@ fn build_bottom_status_footer(app: &DesktopApp, tokens: &EnvironmentTokens) -> E
                 .child(spacer())
                 .child(metrics_summary)
                 .child(v_divider(tokens, 12.0))
+                .child(audit_view::trigger(app, tokens))
+                .child(v_divider(tokens, 12.0))
                 .child(guard_cue),
         )
 }
 
 pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
+    let root = view_inner(app, cx);
+    if app.boot_health_confirm_pending
+        && !app
+            .first_live_frame_rendered
+            .swap(true, std::sync::atomic::Ordering::AcqRel)
+    {
+        app.host.wake_ui();
+    }
+    root
+}
+
+fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     let system_dark = cx.system_dark();
     let effective_dark = app.app_state.shell_ui.theme_mode.resolve(system_dark);
     let tokens_cow: Cow<'_, EnvironmentTokens> =
@@ -3028,6 +3518,43 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
              [x, y]: [f32; 2],
              _tx: &mut Tx| {
                 let items = match target {
+                    HostTreeContextTarget::Host(host) if host.source.is_plugin_provider() => vec![
+                        ContextMenuEntry::Action {
+                            label: "在新标签页连接".to_owned(),
+                            kbd: None,
+                            danger: false,
+                            disabled: false,
+                            action: ContextMenuAction::ConnectHost {
+                                host_id: host.host_id,
+                                in_split: false,
+                            },
+                        },
+                        ContextMenuEntry::Action {
+                            label: "在分屏窗格打开".to_owned(),
+                            kbd: None,
+                            danger: false,
+                            disabled: false,
+                            action: ContextMenuAction::ConnectHost {
+                                host_id: host.host_id,
+                                in_split: true,
+                            },
+                        },
+                        ContextMenuEntry::Divider,
+                        ContextMenuEntry::Action {
+                            label: "导入到 Vault".to_owned(),
+                            kbd: None,
+                            danger: false,
+                            disabled: false,
+                            action: ContextMenuAction::PromoteProviderHostToVault(host.host_id),
+                        },
+                        ContextMenuEntry::Action {
+                            label: "刷新主机源".to_owned(),
+                            kbd: None,
+                            danger: false,
+                            disabled: false,
+                            action: ContextMenuAction::RefreshHostProviders,
+                        },
+                    ],
                     HostTreeContextTarget::Host(host) => vec![
                         ContextMenuEntry::Action {
                             label: "在新标签页连接".to_owned(),
@@ -3069,6 +3596,34 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                                 endpoint: format!("{}:{}", host.hostname, host.port),
                                 env: host.environment,
                             },
+                        },
+                    ],
+                    HostTreeContextTarget::ProviderSection {
+                        provider_id,
+                        provider_name,
+                        collapsed,
+                        ..
+                    } => vec![
+                        ContextMenuEntry::Action {
+                            label: if collapsed {
+                                "展开主机源".to_owned()
+                            } else {
+                                "折叠主机源".to_owned()
+                            },
+                            kbd: None,
+                            danger: false,
+                            disabled: false,
+                            action: ContextMenuAction::ToggleProviderSection {
+                                provider_id,
+                                provider_name,
+                            },
+                        },
+                        ContextMenuEntry::Action {
+                            label: "刷新主机源".to_owned(),
+                            kbd: None,
+                            danger: false,
+                            disabled: false,
+                            action: ContextMenuAction::RefreshHostProviders,
                         },
                     ],
                     HostTreeContextTarget::Group {
@@ -3127,6 +3682,37 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         on_open_vard_conf_diag: Some(TxHandler::new(|app: &mut DesktopApp, _tx: &mut Tx| {
             app.app_state.shell_ui.close_all_popovers();
             app.app_state.shell_ui.ssh_diag_open = true;
+        })),
+        on_save_workspace_preset: Some(TxHandler::new(|app: &mut DesktopApp, _tx: &mut Tx| {
+            app.app_state.shell_ui.close_all_popovers();
+            let default_name = app
+                .app_state
+                .workspace_layout
+                .active_tab()
+                .map(|t| t.title.clone())
+                .unwrap_or_else(|| "工作区预设".to_owned());
+            let active_tab_hosts: Vec<app_kernel::HostId> = app
+                .app_state
+                .workspace_layout
+                .active_tab()
+                .map(|tab| {
+                    tab.root
+                        .pane_ids()
+                        .into_iter()
+                        .filter_map(|pid| app.host.pane_summary(pid).map(|s| s.host_id))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let default_tunnels: Vec<app_kernel::TunnelId> = app
+                .host
+                .tunnel_specs()
+                .into_iter()
+                .filter(|spec| active_tab_hosts.contains(&spec.host_id))
+                .map(|spec| spec.id)
+                .collect();
+            app.app_state.shell_ui.workspace_preset_modal = Some(
+                ui_overlays::WorkspacePresetModalState::open_for(default_name, default_tunnels),
+            );
         })),
     };
 
@@ -3213,6 +3799,10 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     }
     if let Some(rec_banner) = build_recording_notice_banner(&app.app_state, tokens) {
         base = base.child(rec_banner);
+    }
+    if let Some(ergonomics_banner) = build_terminal_ergonomics_notice_banner(&app.app_state, tokens)
+    {
+        base = base.child(ergonomics_banner);
     }
 
     let workspace_body = el()
@@ -3337,6 +3927,29 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         && let Some(surface) = app.app_state.terminal(focused_pane_id)
     {
         let mut hover_overlays = Vec::new();
+        let plugin_action_handlers = surface
+            .plugin_hover_card()
+            .map(|card| {
+                card.actions
+                    .iter()
+                    .map(|act| {
+                        let action_id = act.id.clone();
+                        (
+                            action_id.clone(),
+                            TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                app.dispatch_input(
+                                    TickInput::PanePluginHoverAction {
+                                        pane_id: focused_pane_id,
+                                        action_id: action_id.clone(),
+                                    },
+                                    tx,
+                                );
+                            }),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let hover_handlers = HoverCardHandlers {
             on_copy: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
                 app.dispatch_input(
@@ -3365,6 +3978,7 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                     tx,
                 );
             })),
+            plugin_action_handlers,
         };
         surface.build_hover_card_overlay(tokens, hover_handlers, &mut hover_overlays);
         for overlay in hover_overlays {
@@ -3383,7 +3997,7 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     }
 
     // Overlay layer 5: Quick Connect (⌘K), Host Editor, SFTP DiffView.
-    if !app.app_state.danger_dialog.is_open() && !app.app_state.auth_dialog.is_open() {
+    if !app.app_state.has_security_modal() {
         build_quick_connect_overlay(
             &app.app_state.host_explorer,
             tokens,
@@ -3422,11 +4036,16 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             },
             &mut overlays,
         );
+        if let Some(modal) = app.app_state.shell_ui.workspace_preset_modal.as_ref() {
+            let tunnels = app.host.tunnel_specs();
+            ui_overlays::build_workspace_preset_modal(modal, &tunnels, tokens, &mut overlays);
+        }
     }
 
     // Overlay layer 6: Settings Modal & ~/.ssh/config Diagnostics Modal.
     if app.app_state.shell_ui.settings_open {
-        let plugin_status = app.app_state.plugin_runtime.status_projection();
+        let mut plugin_status = app.app_state.plugin_runtime.status_projection();
+        plugin_status.host_providers = app.host.host_provider_statuses();
         let hosts = app.host.host_summaries();
         ui_overlays::build_settings_modal(
             ui_overlays::SettingsModalProps {
@@ -3436,6 +4055,8 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                 terminal_appearance: &app.app_state.terminal_appearance,
                 terminal_font_family_edit: &app.app_state.shell_ui.terminal_font_family_edit,
                 command_alert_threshold_secs: app.host.command_alert_threshold_secs(),
+                desktop_notify_on_command_finish: app.host.desktop_notify_on_command_finish(),
+                osc52_clipboard_policy: app.host.osc52_clipboard_policy(),
                 vault_status: &app.app_state.vault_status,
                 vault_security: &app.app_state.shell_ui.vault_security,
                 ssh_key_manager: &app.app_state.shell_ui.ssh_key_manager,
@@ -3446,6 +4067,8 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                 prod_auto_record_sessions: app.host.prod_auto_record_sessions(),
                 keybind_overrides: &app.app_state.keybind_overrides,
                 keybinds_ui: &app.app_state.shell_ui.keybinds_ui,
+                update_settings: &app.app_state.update_settings,
+                update_status: &app.app_state.update_status,
             },
             ui_overlays::SettingsModalCallbacks {
                 on_select_tab: |app: &mut DesktopApp, tab: SettingsTab, tx: &mut Tx| {
@@ -3500,6 +4123,20 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                             tx,
                         );
                     },
+                on_toggle_desktop_notify: |app: &mut DesktopApp, enabled: bool, tx: &mut Tx| {
+                    app.dispatch_input(
+                        TickInput::Command(AppCommand::SetDesktopNotifyOnCommandFinish { enabled }),
+                        tx,
+                    );
+                },
+                on_set_osc52_policy: |app: &mut DesktopApp,
+                                      policy: app_kernel::Osc52ClipboardPolicy,
+                                      tx: &mut Tx| {
+                    app.dispatch_input(
+                        TickInput::Command(AppCommand::SetOsc52ClipboardPolicy(policy)),
+                        tx,
+                    );
+                },
                 on_toggle_sync_right_drawer: |app: &mut DesktopApp, enabled: bool, tx: &mut Tx| {
                     app.dispatch_input(
                         TickInput::Command(AppCommand::SetSyncRightDrawerAcrossTabs { enabled }),
@@ -3507,6 +4144,13 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                     );
                 },
                 on_plugin_command: |app: &mut DesktopApp, cmd: AppCommand, tx: &mut Tx| {
+                    app.dispatch_input(TickInput::Command(cmd), tx);
+                },
+                on_install_plugin_archive: open_local_plugin_archive_picker,
+                on_install_plugin_folder: open_local_plugin_folder_picker,
+                on_open_plugin_trust_dialog: open_plugin_trust_dialog,
+                on_request_uninstall_plugin: request_uninstall_plugin,
+                on_update_command: |app: &mut DesktopApp, cmd: AppCommand, tx: &mut Tx| {
                     app.dispatch_input(TickInput::Command(cmd), tx);
                 },
                 on_submit_master_password: submit_settings_master_password,
@@ -3528,6 +4172,10 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                 on_deploy_ssh_public_key: deploy_ssh_public_key,
                 on_cycle_deploy_host: cycle_ssh_key_deploy_host,
                 on_request_delete_known_host: request_delete_known_host,
+                on_open_audit_view: |app: &mut DesktopApp, tx: &mut Tx| {
+                    audit_view::open_viewer(app, audit_view::AuditViewTab::AuditLog);
+                    tx.instant();
+                },
                 on_close: |app: &mut DesktopApp, _tx: &mut Tx| {
                     app.app_state.shell_ui.close_settings();
                 },
@@ -3557,6 +4205,31 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         );
     }
 
+    // Overlay layer 6c: Capability & SHA-256 Trust Approval Dialog (above Settings, blocking).
+    if let Some(trust_dialog) = app.app_state.shell_ui.plugin_trust_dialog.as_ref() {
+        ui_overlays::build_plugin_trust_dialog(
+            trust_dialog,
+            tokens,
+            |app: &mut DesktopApp, _tx: &mut Tx| {
+                app.app_state.shell_ui.plugin_trust_dialog = None;
+            },
+            |app: &mut DesktopApp, tx: &mut Tx| {
+                let Some(dialog) = app.app_state.shell_ui.plugin_trust_dialog.clone() else {
+                    return;
+                };
+                app.dispatch_input(
+                    TickInput::Command(AppCommand::ApprovePluginTrust {
+                        plugin_id: dialog.plugin_id,
+                        sha256: dialog.sha256,
+                        capabilities: dialog.capabilities,
+                    }),
+                    tx,
+                );
+            },
+            &mut overlays,
+        );
+    }
+
     if app.app_state.shell_ui.ssh_diag_open {
         ui_overlays::build_ssh_diag_modal(
             &app.app_state.vault_status.ssh_config_diagnostics,
@@ -3567,6 +4240,10 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             },
             &mut overlays,
         );
+    }
+
+    if app.app_state.audit_view.open && app.app_state.vault_status.lock_state.is_unlocked() {
+        audit_view::build(app, tokens, &mut overlays);
     }
 
     // Overlay layer 7: Auth Dialog (TOFU / Host Key Mismatch / Password / Passphrase).
@@ -3639,6 +4316,21 @@ pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             },
             |app: &mut DesktopApp, tx: &mut Tx| {
                 app.execute_pending_delete(tx);
+            },
+            &mut overlays,
+        );
+    }
+
+    // Overlay layer 11: Safe Update Restart Confirmation Modal (above Settings).
+    if let Some(restart_confirm) = app.app_state.shell_ui.update_restart_confirm.as_ref() {
+        ui_overlays::build_update_restart_confirm_overlay(
+            restart_confirm,
+            tokens,
+            |app: &mut DesktopApp, tx: &mut Tx| {
+                app.dispatch_input(TickInput::CancelUpdateRestart, tx);
+            },
+            |app: &mut DesktopApp, tx: &mut Tx| {
+                app.dispatch_input(TickInput::ConfirmUpdateRestart, tx);
             },
             &mut overlays,
         );
@@ -4062,6 +4754,96 @@ fn build_recording_notice_banner(state: &AppState, tokens: &EnvironmentTokens) -
     )
 }
 
+fn build_terminal_ergonomics_notice_banner(
+    state: &AppState,
+    tokens: &EnvironmentTokens,
+) -> Option<El> {
+    let notice = state.terminal_notice.as_ref()?;
+    let (bg, border, fg) = match notice.tone {
+        crate::tick::TerminalNoticeTone::Info => {
+            (tokens.ok_bg, tokens.ok_fg.alpha(0.32), tokens.ok_fg)
+        }
+        crate::tick::TerminalNoticeTone::Consent | crate::tick::TerminalNoticeTone::Warning => {
+            (tokens.warn_bg, tokens.warn_fg.alpha(0.35), tokens.warn_fg)
+        }
+    };
+
+    let dismiss_btn = el()
+        .key(ui_overlays::TERMINAL_ERGONOMICS_NOTICE_DISMISS_BTN_KEY)
+        .role("button")
+        .label("关闭终端提示")
+        .size(20.0, 20.0)
+        .radius(4.0)
+        .items_center()
+        .justify_center()
+        .hover_fill(tokens.hover_bg)
+        .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+            app.dispatch_input(
+                TickInput::Command(AppCommand::DismissTerminalErgonomicsNotice),
+                tx,
+            );
+            tx.instant();
+        })
+        .child(icon(&icons::CLOSE, 11.0).color(fg));
+
+    let approve_read_btn = state.osc52_consent_id().map(|request_id| {
+        el().key("vard-osc52-read-approve-btn")
+            .role("button")
+            .label("允许一次性读取剪贴板")
+            .h(20.0)
+            .px(8.0)
+            .radius(4.0)
+            .fill(tokens.chrome_bg)
+            .border(1.0, tokens.border_strong)
+            .hover_fill(tokens.hover_bg)
+            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                app.dispatch_input(
+                    TickInput::Command(AppCommand::ApproveOsc52ClipboardRead { request_id }),
+                    tx,
+                );
+                tx.instant();
+            })
+            .child(text("允许一次").font(TextStyle::new(10.0, 600.0)).color(fg))
+    });
+
+    let approve_read_btn = approve_read_btn.unwrap_or_else(el);
+
+    Some(
+        col()
+            .w_full()
+            .child(
+                row()
+                    .key(ui_overlays::TERMINAL_ERGONOMICS_NOTICE_BANNER_KEY)
+                    .role("status")
+                    .label(format!("{} {}", notice.badge, notice.message))
+                    .w_full()
+                    .h(28.0)
+                    .px(12.0)
+                    .gap(8.0)
+                    .fill(bg)
+                    .items_center()
+                    .child(
+                        el().px(5.5).py(1.5).radius(3.0).fill(fg.alpha(0.16)).child(
+                            text(notice.badge.clone())
+                                .font(TextStyle::new(9.5, 700.0).mono())
+                                .color(fg),
+                        ),
+                    )
+                    .child(
+                        text(notice.message.clone())
+                            .font(TextStyle::new(11.0, 500.0))
+                            .color(fg)
+                            .truncate()
+                            .shrink(),
+                    )
+                    .child(spacer())
+                    .child(approve_read_btn)
+                    .child(dismiss_btn),
+            )
+            .child(el().w_full().h(1.0).fill(border)),
+    )
+}
+
 fn translate_rune_mods(mods: Mods) -> TerminalModifiers {
     TerminalModifiers {
         ctrl: mods.ctrl,
@@ -4249,6 +5031,95 @@ fn request_delete_known_host(
         host_pattern,
         fingerprint,
         is_hashed,
+    ));
+}
+
+fn open_local_plugin_archive_picker(app: &mut DesktopApp, tx: &mut Tx) {
+    if app.app_state.shell_ui.plugin_settings_ui.install_in_flight
+        || app
+            .app_state
+            .shell_ui
+            .plugin_settings_ui
+            .uninstall_in_flight
+    {
+        return;
+    }
+    app.app_state.shell_ui.plugin_settings_ui.manager_error = None;
+    app.app_state.shell_ui.plugin_settings_ui.manager_notice = None;
+    let options = rune::FileDialogOptions {
+        title: "选择本地插件包（.zip 或 plugin.json）".to_owned(),
+        ..Default::default()
+    }
+    .filter("Vard 插件包", &["zip", "json"])
+    .add_to_recent(false);
+    tx.open_file::<DesktopApp>(options, |app: &mut DesktopApp, result, tx| match result {
+        Ok(Some(path)) => {
+            app.dispatch_input(
+                TickInput::Command(AppCommand::InstallLocalPlugin { source_path: path }),
+                tx,
+            );
+        }
+        Ok(None) => {}
+        Err(err) => {
+            app.app_state.shell_ui.plugin_settings_ui.manager_error =
+                Some(format!("无法打开文件选择框：{err}"));
+        }
+    });
+}
+
+fn open_local_plugin_folder_picker(app: &mut DesktopApp, tx: &mut Tx) {
+    if app.app_state.shell_ui.plugin_settings_ui.install_in_flight
+        || app
+            .app_state
+            .shell_ui
+            .plugin_settings_ui
+            .uninstall_in_flight
+    {
+        return;
+    }
+    app.app_state.shell_ui.plugin_settings_ui.manager_error = None;
+    app.app_state.shell_ui.plugin_settings_ui.manager_notice = None;
+    let options = rune::FileDialogOptions {
+        title: "选择本地插件目录（包含 plugin.json）".to_owned(),
+        ..Default::default()
+    }
+    .add_to_recent(false);
+    tx.open_folder::<DesktopApp>(options, |app: &mut DesktopApp, result, tx| match result {
+        Ok(Some(path)) => {
+            app.dispatch_input(
+                TickInput::Command(AppCommand::InstallLocalPlugin { source_path: path }),
+                tx,
+            );
+        }
+        Ok(None) => {}
+        Err(err) => {
+            app.app_state.shell_ui.plugin_settings_ui.manager_error =
+                Some(format!("无法打开目录选择框：{err}"));
+        }
+    });
+}
+
+fn open_plugin_trust_dialog(
+    app: &mut DesktopApp,
+    dialog: ui_overlays::PluginTrustDialogState,
+    tx: &mut Tx,
+) {
+    tx.instant();
+    app.app_state.shell_ui.plugin_trust_dialog = Some(dialog);
+}
+
+fn request_uninstall_plugin(
+    app: &mut DesktopApp,
+    plugin_id: String,
+    plugin_name: String,
+    root_dir_display: String,
+    tx: &mut Tx,
+) {
+    tx.instant();
+    app.app_state.shell_ui.delete_confirm = Some(ui_overlays::plugin_uninstall_confirm_state(
+        plugin_id,
+        plugin_name,
+        root_dir_display,
     ));
 }
 
@@ -4994,13 +5865,17 @@ pub fn run_native_with_args(raw_args: impl IntoIterator<Item = String>) -> Resul
                 DesktopApp::new_loopback().with_plugin_launch(&plugin_launch)
             } else {
                 let vault = VaultBootstrapConfig::os_default();
-                let app = if let Some(launch) = SshLaunchConfig::from_env_and_args() {
+                let mut app = if let Some(launch) = SshLaunchConfig::from_env_and_args() {
                     DesktopApp::new_ssh_with_vault(launch, vault)
                 } else {
                     DesktopApp::new_workspace_with_vault(vault)
                 }
                 .with_plugin_launch(&plugin_launch)
-                .with_native_multi_window(true);
+                .with_native_multi_window(true)
+                .with_native_restart(true)
+                .with_boot_health_confirmation(true)
+                .with_auto_update_check(true);
+                app.host.enable_native_notifications();
                 app.host.enable_sftp_system_editor_launcher();
                 app.host.trigger_sftp_stale_sweep();
                 app

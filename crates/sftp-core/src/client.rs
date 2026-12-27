@@ -5,7 +5,7 @@ use std::collections::{HashSet, VecDeque};
 use std::io::SeekFrom;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use app_kernel::{
     HostId, SessionId, SftpEntry, SftpEntryKind, join_remote_path, normalize_remote_path,
@@ -22,6 +22,26 @@ use crate::error::SftpError;
 
 /// Default streaming chunk size (64 KiB) for resumable uploads and downloads.
 pub const DEFAULT_TRANSFER_CHUNK_SIZE: usize = 64 * 1024;
+
+/// Strictly bounded per-chunk ceiling (`16 KiB`, Red Line #3) for direct Host-to-Host SFTP
+/// streaming transfers.
+pub const HOST_TO_HOST_CHUNK_SIZE: usize = 16 * 1024;
+
+/// Strictly bounded in-flight chunk queue capacity (`64` chunks, Red Line #3) for direct
+/// Host-to-Host SFTP streaming transfers (`<= 64 × 16 KiB = 1 MiB` per transfer).
+pub const HOST_TO_HOST_BUFFER_CHUNKS: usize = 64;
+
+/// Maximum in-memory bytes buffered in flight per Host-to-Host transfer (`64 × 16 KiB`).
+pub const HOST_TO_HOST_MAX_BUFFERED_BYTES: usize =
+    HOST_TO_HOST_CHUNK_SIZE * HOST_TO_HOST_BUFFER_CHUNKS;
+
+/// Summary returned by [`SftpClient::transfer_to_remote_with_metrics`], including the observed
+/// peak in-flight buffered memory for behavioral backpressure verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HostToHostTransferMetrics {
+    pub progress: TransferProgress,
+    pub peak_buffered_bytes: usize,
+}
 
 /// Maximum number of symbolic links eagerly resolved via SFTP `readlink` + `stat` in a single
 /// `list_dir` call so large system directories (e.g. `/usr/bin`) never stall the listing.
@@ -642,6 +662,232 @@ impl SftpClient {
             bytes_transferred: transferred,
             total_bytes,
             resumed_from_offset: start_offset,
+        })
+    }
+
+    /// Streams `source_path` on `self` directly to `dest_path` on `dest` without touching local
+    /// disk, enforcing strictly bounded in-memory chunk buffers (`<= 64 × 16 KiB`, Red Line #3).
+    pub async fn transfer_to_remote<F>(
+        &self,
+        source_path: &str,
+        dest: &SftpClient,
+        dest_path: &str,
+        options: TransferOptions,
+        cancel: &AtomicBool,
+        on_progress: F,
+    ) -> Result<TransferProgress, SftpError>
+    where
+        F: FnMut(TransferProgress),
+    {
+        let report = self
+            .transfer_to_remote_with_metrics(
+                source_path,
+                dest,
+                dest_path,
+                options,
+                cancel,
+                on_progress,
+            )
+            .await?;
+        Ok(report.progress)
+    }
+
+    /// Same as [`Self::transfer_to_remote`], returning [`HostToHostTransferMetrics`] with the
+    /// observed peak in-flight buffer occupancy (guaranteed `<= 64 × 16 KiB`).
+    pub async fn transfer_to_remote_with_metrics<F>(
+        &self,
+        source_path: &str,
+        dest: &SftpClient,
+        dest_path: &str,
+        options: TransferOptions,
+        cancel: &AtomicBool,
+        mut on_progress: F,
+    ) -> Result<HostToHostTransferMetrics, SftpError>
+    where
+        F: FnMut(TransferProgress),
+    {
+        if cancel.load(Ordering::Acquire) {
+            return Err(SftpError::Cancelled);
+        }
+
+        let normalized_source = normalize_remote_path(source_path);
+        let normalized_dest = normalize_remote_path(dest_path);
+        let source_meta = self.session.metadata(normalized_source.as_str()).await?;
+        let total_bytes = source_meta.size.unwrap_or(0);
+        // Clamp strictly to `<= 16 KiB` so `64` queued chunks never exceed `64 × 16 KiB`.
+        let chunk_size = options.chunk_size.clamp(1024, HOST_TO_HOST_CHUNK_SIZE);
+
+        let existing_dest_size = if options.resume {
+            match dest.session.metadata(normalized_dest.as_str()).await {
+                Ok(meta) => meta.size.unwrap_or(0),
+                Err(RawSftpError::Status(status))
+                    if status.status_code == StatusCode::NoSuchFile =>
+                {
+                    0
+                }
+                Err(err) => return Err(SftpError::Protocol(err)),
+            }
+        } else {
+            0
+        };
+
+        if options.resume && existing_dest_size == total_bytes && total_bytes > 0 {
+            let progress = TransferProgress {
+                bytes_transferred: total_bytes,
+                total_bytes,
+                resumed_from_offset: total_bytes,
+            };
+            on_progress(progress);
+            return Ok(HostToHostTransferMetrics {
+                progress,
+                peak_buffered_bytes: 0,
+            });
+        }
+
+        let (start_offset, dest_flags) =
+            if options.resume && existing_dest_size > 0 && existing_dest_size < total_bytes {
+                (existing_dest_size, OpenFlags::CREATE | OpenFlags::WRITE)
+            } else {
+                (
+                    0,
+                    OpenFlags::CREATE | OpenFlags::TRUNCATE | OpenFlags::WRITE,
+                )
+            };
+
+        let mut source_file = self.session.open(normalized_source.as_str()).await?;
+        if start_offset > 0 {
+            source_file.seek(SeekFrom::Start(start_offset)).await?;
+        }
+
+        let mut dest_file = dest
+            .session
+            .open_with_flags(normalized_dest.as_str(), dest_flags)
+            .await?;
+        if start_offset > 0 {
+            dest_file.seek(SeekFrom::Start(start_offset)).await?;
+        }
+
+        let mut transferred = start_offset;
+        on_progress(TransferProgress {
+            bytes_transferred: transferred,
+            total_bytes,
+            resumed_from_offset: start_offset,
+        });
+
+        let (tx, mut rx) =
+            tokio::sync::mpsc::channel::<Result<Vec<u8>, SftpError>>(HOST_TO_HOST_BUFFER_CHUNKS);
+        let in_flight_bytes = Arc::new(AtomicUsize::new(0));
+        let peak_buffered_bytes = Arc::new(AtomicUsize::new(0));
+        let reader_stop = Arc::new(AtomicBool::new(false));
+
+        let reader_in_flight = Arc::clone(&in_flight_bytes);
+        let reader_peak = Arc::clone(&peak_buffered_bytes);
+        let reader_stop_flag = Arc::clone(&reader_stop);
+
+        let reader_fut = async move {
+            loop {
+                if cancel.load(Ordering::Acquire) || reader_stop_flag.load(Ordering::Acquire) {
+                    let _ = source_file.close().await;
+                    return;
+                }
+                // Reserve a channel slot BEFORE reading the next <=16 KiB chunk so total
+                // live chunks (queued + in-progress read) never exceed `HOST_TO_HOST_BUFFER_CHUNKS` (64).
+                let Ok(permit) = tx.reserve().await else {
+                    let _ = source_file.close().await;
+                    return;
+                };
+                if cancel.load(Ordering::Acquire) || reader_stop_flag.load(Ordering::Acquire) {
+                    drop(permit);
+                    let _ = source_file.close().await;
+                    return;
+                }
+                let mut buf = vec![0u8; chunk_size];
+                match source_file.read(&mut buf).await {
+                    Ok(0) => {
+                        drop(permit);
+                        let _ = source_file.close().await;
+                        return;
+                    }
+                    Ok(n) => {
+                        buf.truncate(n);
+                        let now_buffered = reader_in_flight
+                            .fetch_add(n, Ordering::SeqCst)
+                            .saturating_add(n);
+                        reader_peak.fetch_max(now_buffered, Ordering::SeqCst);
+                        permit.send(Ok(buf));
+                    }
+                    Err(err) => {
+                        permit.send(Err(SftpError::Io(err)));
+                        let _ = source_file.close().await;
+                        return;
+                    }
+                }
+            }
+        };
+
+        let writer_in_flight = Arc::clone(&in_flight_bytes);
+        let writer_stop_flag = Arc::clone(&reader_stop);
+        let writer_fut = async move {
+            while let Some(chunk_result) = rx.recv().await {
+                let chunk = match chunk_result {
+                    Ok(c) => c,
+                    Err(err) => {
+                        writer_stop_flag.store(true, Ordering::Release);
+                        let _ = dest_file.flush().await;
+                        let _ = dest_file.close().await;
+                        return Err(err);
+                    }
+                };
+                let n = chunk.len();
+                writer_in_flight.fetch_sub(n, Ordering::SeqCst);
+
+                if cancel.load(Ordering::Acquire) {
+                    writer_stop_flag.store(true, Ordering::Release);
+                    let _ = dest_file.flush().await;
+                    let _ = dest_file.close().await;
+                    return Err(SftpError::Cancelled);
+                }
+
+                if let Err(err) = dest_file.write_all(&chunk).await {
+                    writer_stop_flag.store(true, Ordering::Release);
+                    let _ = dest_file.close().await;
+                    return Err(SftpError::Io(err));
+                }
+                if let Err(err) = dest_file.flush().await {
+                    writer_stop_flag.store(true, Ordering::Release);
+                    let _ = dest_file.close().await;
+                    return Err(SftpError::Io(err));
+                }
+                transferred = transferred.saturating_add(n as u64);
+                on_progress(TransferProgress {
+                    bytes_transferred: transferred,
+                    total_bytes,
+                    resumed_from_offset: start_offset,
+                });
+            }
+
+            if cancel.load(Ordering::Acquire) {
+                let _ = dest_file.flush().await;
+                let _ = dest_file.close().await;
+                return Err(SftpError::Cancelled);
+            }
+
+            dest_file.flush().await?;
+            dest_file.close().await?;
+
+            Ok(TransferProgress {
+                bytes_transferred: transferred,
+                total_bytes,
+                resumed_from_offset: start_offset,
+            })
+        };
+
+        let ((), write_result) = tokio::join!(reader_fut, writer_fut);
+        let progress = write_result?;
+        let peak = peak_buffered_bytes.load(Ordering::SeqCst);
+        Ok(HostToHostTransferMetrics {
+            progress,
+            peak_buffered_bytes: peak,
         })
     }
 

@@ -17,6 +17,8 @@ pub enum KeySpec {
     PageDown,
     Home,
     End,
+    Up,
+    Down,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -67,6 +69,8 @@ impl KeyChord {
             KeySpec::PageDown => "PageDown".to_owned(),
             KeySpec::Home => "Home".to_owned(),
             KeySpec::End => "End".to_owned(),
+            KeySpec::Up => "Up".to_owned(),
+            KeySpec::Down => "Down".to_owned(),
         };
         parts.push(key_str);
         parts.join(" + ")
@@ -148,6 +152,9 @@ pub enum BindAction {
     ZoomIn,
     ZoomOut,
     ZoomReset,
+    JumpPrevPrompt,
+    JumpNextPrompt,
+    CopyLastCommandOutput,
 }
 
 impl BindAction {
@@ -163,6 +170,9 @@ impl BindAction {
         Self::LockVault,
         Self::CopySelection,
         Self::PasteClipboard,
+        Self::CopyLastCommandOutput,
+        Self::JumpPrevPrompt,
+        Self::JumpNextPrompt,
         Self::ZoomIn,
         Self::ZoomOut,
         Self::ZoomReset,
@@ -185,6 +195,9 @@ impl BindAction {
             Self::LockVault => "锁定 Vault",
             Self::CopySelection => "复制选中终端文本",
             Self::PasteClipboard => "粘贴剪贴板内容",
+            Self::CopyLastCommandOutput => "复制上一条命令输出",
+            Self::JumpPrevPrompt => "跳到上一条命令",
+            Self::JumpNextPrompt => "跳到下一条命令",
             Self::ZoomIn => "放大终端字号",
             Self::ZoomOut => "缩小终端字号",
             Self::ZoomReset => "重置终端字号",
@@ -201,7 +214,9 @@ impl BindAction {
             Self::ScrollPageUp
             | Self::ScrollPageDown
             | Self::ScrollToTop
-            | Self::ScrollToBottom => BindLayer::BeforePlugins,
+            | Self::ScrollToBottom
+            | Self::JumpPrevPrompt
+            | Self::JumpNextPrompt => BindLayer::BeforePlugins,
             _ => BindLayer::WindowAccelerator,
         }
     }
@@ -560,7 +575,61 @@ pub const DEFAULT_BINDS: &[Bind] = &[
         layer: BindLayer::WindowAccelerator,
         takes_from_pane: true,
     },
-    // ---- BeforePlugins (scrollback navigation whitelisted from focused Pane) ----
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Char('o'),
+            mods: CTRL_SHIFT,
+        },
+        action: BindAction::CopyLastCommandOutput,
+        layer: BindLayer::WindowAccelerator,
+        takes_from_pane: true,
+    },
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Char('o'),
+            mods: SUPER_SHIFT,
+        },
+        action: BindAction::CopyLastCommandOutput,
+        layer: BindLayer::WindowAccelerator,
+        takes_from_pane: true,
+    },
+    // ---- BeforePlugins (scrollback & OSC 133 prompt navigation whitelisted from focused Pane) ----
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Up,
+            mods: CTRL_SHIFT,
+        },
+        action: BindAction::JumpPrevPrompt,
+        layer: BindLayer::BeforePlugins,
+        takes_from_pane: true,
+    },
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Up,
+            mods: SUPER_SHIFT,
+        },
+        action: BindAction::JumpPrevPrompt,
+        layer: BindLayer::BeforePlugins,
+        takes_from_pane: true,
+    },
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Down,
+            mods: CTRL_SHIFT,
+        },
+        action: BindAction::JumpNextPrompt,
+        layer: BindLayer::BeforePlugins,
+        takes_from_pane: true,
+    },
+    Bind {
+        chord: KeyChord {
+            key: KeySpec::Down,
+            mods: SUPER_SHIFT,
+        },
+        action: BindAction::JumpNextPrompt,
+        layer: BindLayer::BeforePlugins,
+        takes_from_pane: true,
+    },
     Bind {
         chord: KeyChord {
             key: KeySpec::PageUp,
@@ -605,6 +674,8 @@ fn key_to_spec(key: &TerminalKey) -> Option<KeySpec> {
         TerminalKey::PageDown => Some(KeySpec::PageDown),
         TerminalKey::Home => Some(KeySpec::Home),
         TerminalKey::End => Some(KeySpec::End),
+        TerminalKey::Up => Some(KeySpec::Up),
+        TerminalKey::Down => Some(KeySpec::Down),
         TerminalKey::Text(s) => {
             let mut chars = s.chars();
             let ch = chars.next()?;
@@ -758,10 +829,15 @@ fn is_pty_safe_chord(action: BindAction, chord: KeyChord) -> Result<(), String> 
             }
             Ok(())
         }
-        KeySpec::PageUp | KeySpec::PageDown | KeySpec::Home | KeySpec::End => {
+        KeySpec::PageUp
+        | KeySpec::PageDown
+        | KeySpec::Home
+        | KeySpec::End
+        | KeySpec::Up
+        | KeySpec::Down => {
             if !m.ctrl && !m.alt && !m.shift && !m.super_key {
                 return Err(
-                    "不能绑定无修饰键的导航键（PageUp / PageDown / Home / End），请搭配 Shift、Ctrl 或 ⌘ 使用。"
+                    "不能绑定无修饰键的导航键（PageUp / PageDown / Home / End / 方向键），请搭配 Shift、Ctrl 或 ⌘ 使用。"
                         .to_owned(),
                 );
             }

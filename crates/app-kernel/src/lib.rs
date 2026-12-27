@@ -1,6 +1,7 @@
 //! Core domain IDs, read-only summary projections, narrow dynamic `*Host` seams (ADR-0003),
 //! `AppCommand`/`AppEvent` queues, and the compile-time `Bind` shortcut whitelist.
 
+pub mod audit;
 mod binds;
 pub mod layout;
 
@@ -10,10 +11,12 @@ pub use binds::{
     validate_keybind_override,
 };
 pub use layout::{
-    ClosePaneOutcome, CloseTabOutcome, CreateTabOutcome, DetachedWindowId, DetachedWindowLayout,
-    LayoutDecodeError, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, ReattachTabOutcome, SplitAxis, SplitId,
-    SplitNode, SplitPaneOutcome, TabLayout, TabSummary, TearOffTabOutcome,
-    WORKSPACE_LAYOUT_VERSION, WorkspaceLayout, WorkspaceVisibilityDiff, clamp_split_ratio,
+    ClosePaneOutcome, CloseTabOutcome, CreatePresetTabOutcome, CreateTabOutcome, DetachedWindowId,
+    DetachedWindowLayout, LayoutDecodeError, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, ReattachTabOutcome,
+    SplitAxis, SplitId, SplitNode, SplitPaneOutcome, TabLayout, TabSummary, TearOffTabOutcome,
+    WORKSPACE_LAYOUT_VERSION, WorkspaceLayout, WorkspacePresetId, WorkspacePresetLeaf,
+    WorkspacePresetNode, WorkspacePresetRecord, WorkspacePresetSummary, WorkspaceVisibilityDiff,
+    clamp_split_ratio,
 };
 
 use std::path::PathBuf;
@@ -41,8 +44,9 @@ pub mod vault;
 pub use vault::{
     BackupImportMode, DEFAULT_COMMAND_ALERT_THRESHOLD_SECS, HostAuthMode, HostDraft,
     HostExplorerHost, HostGroupSummary, HostProxyMode, HostProxySummary, HostSource, HostSummary,
-    KnownHostEntrySummary, PersistTarget, RedactedString, SshKeySummary, VaultHost, VaultLockState,
-    VaultStatusProjection, VaultUnlockMode,
+    KnownHostEntrySummary, Osc52ClipboardPolicy, Osc52ReadMode, PersistTarget, RedactedString,
+    SshCertSummary, SshCertValidity, SshKeySummary, VaultHost, VaultLockState,
+    VaultStatusProjection, VaultSyncTargetSettings, VaultUnlockMode,
 };
 
 pub mod metrics;
@@ -61,8 +65,21 @@ pub use snippets::{CommandBatchSource, SnippetDraft, SnippetId, SnippetSummary, 
 
 pub mod plugins;
 pub use plugins::{
-    BuiltInRuleSummary, CustomDangerRule, CustomLogHighlightRule, DangerSeverity,
-    HighlightColorPreset, PluginKind, PluginRuntimeStatusProjection, PluginSettings,
+    BuiltInRuleSummary, CustomDangerRule, CustomLogHighlightRule, DEFAULT_PLUGIN_ENTRY,
+    DEFAULT_PLUGIN_PRIORITY, DangerSeverity, DiscoveredPluginSummary, HighlightColorPreset,
+    HostProviderRefreshResult, HostProviderStatusSummary, MAX_PLUGIN_ACTION_TEXT_LEN,
+    MAX_PLUGIN_ACTION_URL_LEN, MAX_PLUGIN_COMMAND_ID_LEN, MAX_PLUGIN_COMMANDS_PER_PLUGIN,
+    MAX_PLUGIN_HOVER_ACTION_LABEL_LEN, MAX_PLUGIN_HOVER_ACTIONS, MAX_PLUGIN_HOVER_BADGE_LEN,
+    MAX_PLUGIN_HOVER_DETAIL_LEN, MAX_PLUGIN_HOVER_DETAILS, MAX_PLUGIN_KEYWORD_LEN,
+    MAX_PLUGIN_KEYWORDS, MAX_PLUGIN_SUBTITLE_LEN, MAX_PLUGIN_TITLE_LEN,
+    PLUGIN_PROVIDER_HOST_ID_PREFIX, PluginCapability, PluginCommandContribution, PluginHostEntry,
+    PluginHoverAction, PluginHoverCardProjection, PluginKind, PluginManifest,
+    PluginManifestValidationError, PluginRuntimeStatusProjection, PluginSafeAction,
+    PluginSafeActionError, PluginSettings, PluginTrustRecord, PluginTrustState,
+    RESERVED_BUILTIN_PLUGIN_IDS, SUPPORTED_PLUGIN_API_VERSION, is_plugin_provider_host_id,
+    is_reserved_builtin_plugin_id, is_safe_plugin_entry, is_valid_plugin_https_url,
+    is_valid_plugin_id, sanitize_plugin_draft_text, synthetic_plugin_provider_host_id,
+    validate_plugin_manifest,
 };
 
 pub mod terminal_appearance;
@@ -73,9 +90,20 @@ pub use terminal_appearance::{
     TerminalZoomOp, is_light_rgb,
 };
 
+pub mod updater;
+pub use updater::{
+    ACTIVE_RELEASE_SCHEMA_VERSION, ActiveReleaseState, DEFAULT_BETA_UPDATE_MANIFEST_URL,
+    DEFAULT_UPDATE_CHECK_INTERVAL_HOURS, DEFAULT_UPDATE_MANIFEST_URL, TARGET_LINUX_X86_64,
+    TARGET_MACOS_ARM64, TARGET_WINDOWS_X86_64, UPDATE_MANIFEST_SCHEMA_VERSION, UpdateChannel,
+    UpdateEligibility, UpdateEvent, UpdateKind, UpdateManifest, UpdateManifestError, UpdatePhase,
+    UpdateSettings, UpdateStatusProjection, UpdateTargetEntry, compare_versions, current_target_id,
+    is_loopback_http_url, is_newer_version, is_valid_https_url, is_valid_update_url, parse_semver,
+    redact_url_credentials, target_id_for,
+};
+
 // ---- Canonical Domain IDs (GLOSSARY.md) ----
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct HostId(pub u64);
 
 /// Reserved sentinel [`HostId`] assigned to native local shell **Panes** (never backed by remote
@@ -98,7 +126,8 @@ pub struct SessionId(pub u64);
 pub struct ChallengeId(pub u64);
 
 /// Operational tier assigned to a Host governing visual isolation tokens and safety policies.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Environment {
     #[default]
     Dev,
@@ -253,6 +282,42 @@ pub enum AppCommand {
     ClearPaneBuffer {
         pane_id: PaneId,
     },
+    /// Navigates the viewport relative to OSC 133 prompt markers (`delta < 0` previous, `delta > 0` next).
+    JumpPanePrompt {
+        pane_id: PaneId,
+        delta: isize,
+    },
+    /// Requests copying the last completed OSC 133 command output from `pane_id`'s VT Worker.
+    CopyLastCommandOutput {
+        pane_id: PaneId,
+    },
+    /// Toggles folded display mode for the last completed OSC 133 command output block.
+    ToggleLastCommandFold {
+        pane_id: PaneId,
+    },
+    /// Handles an OSC 52 clipboard write request emitted by `pane_id`'s VT Worker.
+    HandleOsc52ClipboardWrite {
+        pane_id: PaneId,
+        text: String,
+        truncated: bool,
+    },
+    /// Handles an OSC 52 clipboard read query emitted by `pane_id`'s VT Worker.
+    HandleOsc52ClipboardRead {
+        pane_id: PaneId,
+        request_id: Option<u64>,
+    },
+    /// Explicitly approves one pending OSC 52 clipboard read after the user presses the consent button.
+    ApproveOsc52ClipboardRead {
+        request_id: u64,
+    },
+    /// Updates and persists the per-**Environment** OSC 52 clipboard policy in `VaultSettings`.
+    SetOsc52ClipboardPolicy(Osc52ClipboardPolicy),
+    /// Updates and persists whether background long-running commands dispatch OS notifications.
+    SetDesktopNotifyOnCommandFinish {
+        enabled: bool,
+    },
+    /// Dismisses the subtle terminal ergonomics notice banner (OSC 52 / command output copy).
+    DismissTerminalErgonomicsNotice,
     /// Reports that a command finished in `pane_id` (from OSC 133 `D`) for background Tab alerts.
     NotifyPaneCommandFinished {
         pane_id: PaneId,
@@ -397,6 +462,38 @@ pub enum AppCommand {
         remote_path: String,
         local_dir: PathBuf,
     },
+    /// Streams a single remote file directly from `source_host_id:source_path` to
+    /// `dest_host_id:dest_path` using strictly bounded in-memory chunk buffers (`<= 64 × 16 KiB`,
+    /// Red Line #3) and zero unencrypted local disk copies.
+    SftpTransferHostToHost {
+        source_host_id: HostId,
+        source_path: String,
+        dest_host_id: HostId,
+        dest_path: String,
+    },
+    /// Lists a local directory strictly off the Rune UI thread for dual-pane Local <-> Remote SFTP.
+    SftpListLocalDir {
+        path: PathBuf,
+    },
+    /// Saves the active **Tab**'s exact split-pane topology, assigned **Hosts**, working
+    /// directories / `tmux` sessions, and linked **Tunnels** as a named preset in the **Vault**.
+    SaveCurrentTabAsWorkspacePreset {
+        name: String,
+        tunnel_ids: Vec<TunnelId>,
+    },
+    /// Launches a saved workspace layout preset: creates a new **Tab** with its exact split
+    /// geometry, connects assigned **Hosts**, and starts linked **Tunnels**.
+    LaunchWorkspacePreset {
+        preset_id: WorkspacePresetId,
+    },
+    /// Requests secondary confirmation before deleting a saved workspace layout preset.
+    RequestDeleteWorkspacePreset {
+        preset_id: WorkspacePresetId,
+    },
+    /// Deletes a saved workspace layout preset from the **Vault**.
+    DeleteWorkspacePreset {
+        preset_id: WorkspacePresetId,
+    },
     SftpResumeTransfer {
         transfer_id: SftpTransferId,
     },
@@ -505,6 +602,47 @@ pub enum AppCommand {
     },
     /// Signals the background plugin loader thread to re-read local plugin scripts non-blockingly.
     TriggerPluginReload,
+    /// Approves explicit SHA-256 TOFU trust and declared capabilities for an external plugin in
+    /// the encrypted **Vault**, refreshes the plugin registry, and syncs host providers.
+    ApprovePluginTrust {
+        plugin_id: String,
+        sha256: String,
+        capabilities: Vec<PluginCapability>,
+    },
+    /// Revokes persisted SHA-256 TOFU trust for an external plugin, immediately unloading its VM.
+    RevokePluginTrust {
+        plugin_id: String,
+    },
+    /// Enables or disables an already-trusted external plugin and persists the flag in the **Vault**.
+    SetExternalPluginEnabled {
+        plugin_id: String,
+        enabled: bool,
+    },
+    /// Validates and installs a local plugin directory or `.zip` archive into `~/.vard/plugins/<id>/`
+    /// strictly off the UI thread without auto-trusting it.
+    InstallLocalPlugin {
+        source_path: PathBuf,
+    },
+    /// Removes an external plugin directory strictly inside `~/.vard/plugins/<id>/` off the UI
+    /// thread, revokes its trust record, and triggers a background rescan.
+    UninstallExternalPlugin {
+        plugin_id: String,
+    },
+    /// Executes a validated safe action emitted by a trusted external plugin (`Cmd/Ctrl+K` command
+    /// contribution or terminal `HoverCard` button) without ever auto-executing remote PTY commands
+    /// (`ADR-0004`, `ADR-0006`, Red Line #6).
+    ExecutePluginSafeAction {
+        pane_id: Option<PaneId>,
+        plugin_id: String,
+        action: PluginSafeAction,
+    },
+    /// Triggers a non-blocking background refresh of all enabled trusted `host-provider` plugins.
+    RefreshHostProviders,
+    /// Promotes a read-only `host-provider` **Host** into a customizable **Vault** entry without
+    /// modifying `~/.ssh/config`.
+    PromoteProviderHostToVault {
+        host_id: HostId,
+    },
     /// Applies and persists updated terminal typography, cursor, and color preset settings.
     SetTerminalAppearance(TerminalAppearanceSettings),
     /// Adjusts or resets live terminal font zoom (`Ctrl/Cmd + = / - / 0`) and persists it.
@@ -571,6 +709,20 @@ pub enum AppCommand {
     },
     /// Resets all customized shortcuts back to `DEFAULT_BINDS`.
     ResetAllKeybindOverrides,
+    /// Initiates a non-blocking release check against the configured update manifest off the UI
+    /// thread.
+    CheckForUpdates,
+    /// Downloads, verifies (SHA-256 + archive safety), and atomically stages the currently
+    /// available update off the UI thread.
+    DownloadAvailableUpdate,
+    /// Marks `version` as skipped in persisted [`UpdateSettings`] and dismisses the prompt.
+    SkipUpdateVersion {
+        version: String,
+    },
+    /// Requests applying a verified staged runtime update and restarting the application.
+    ApplyStagedUpdateAndRestart,
+    /// Persists updated [`UpdateSettings`] in the **Vault** and synchronizes the updater runtime.
+    UpdateSettingsChanged(UpdateSettings),
 }
 
 /// Observable events produced during a tick cycle for telemetry, UI feedback, and deterministic tests.
@@ -822,6 +974,38 @@ pub enum AppEvent {
     PluginReloadFailed {
         reason: String,
     },
+    PluginTrustApproved {
+        plugin_id: String,
+        sha256: String,
+    },
+    PluginTrustRevoked {
+        plugin_id: String,
+    },
+    PluginInstalled {
+        plugin_id: String,
+        name: String,
+        sha256: String,
+    },
+    PluginUninstalled {
+        plugin_id: String,
+    },
+    PluginOperationFailed {
+        plugin_id: Option<String>,
+        reason: String,
+    },
+    HostProvidersRefreshed {
+        provider_count: usize,
+        host_count: usize,
+    },
+    HostProviderRefreshFailed {
+        provider_id: String,
+        reason: String,
+    },
+    ProviderHostPromoted {
+        source_host_id: HostId,
+        vault_host_id: HostId,
+        alias: String,
+    },
     TerminalAppearanceUpdated(TerminalAppearanceSettings),
     PaneCommandFinished {
         pane_id: PaneId,
@@ -830,6 +1014,41 @@ pub enum AppEvent {
         duration_ms: u64,
         command_line: Option<String>,
         alerted: bool,
+    },
+    Osc52ClipboardWriteCopied {
+        pane_id: PaneId,
+        bytes: usize,
+        truncated: bool,
+    },
+    Osc52ClipboardWriteIgnored {
+        pane_id: PaneId,
+    },
+    Osc52ClipboardReadBlocked {
+        pane_id: PaneId,
+        environment: Environment,
+    },
+    ReadOsc52Once {
+        request_id: u64,
+    },
+    Osc52ClipboardReadRequested {
+        pane_id: PaneId,
+        environment: Environment,
+    },
+    LastCommandOutputCopied {
+        pane_id: PaneId,
+        bytes: usize,
+    },
+    LastCommandOutputUnavailable {
+        pane_id: PaneId,
+    },
+    DesktopNotificationDispatched {
+        pane_id: PaneId,
+        title: String,
+        body: String,
+    },
+    Osc52ClipboardPolicyUpdated(Osc52ClipboardPolicy),
+    DesktopNotifyOnCommandFinishUpdated {
+        enabled: bool,
     },
     SshKeyManagerRefreshed {
         key_count: usize,
@@ -874,6 +1093,11 @@ pub enum AppEvent {
     KeybindValidationFailed {
         action: BindAction,
         reason: String,
+    },
+    UpdateEvent(UpdateEvent),
+    UpdateSettingsUpdated(UpdateSettings),
+    UpdateRestartRequested {
+        staged_version: String,
     },
 }
 

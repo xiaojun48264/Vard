@@ -16,9 +16,9 @@ use std::thread::{self, JoinHandle};
 use app_kernel::{
     AppCommand, AppEvent, BackupImportMode, GroupId, HostAuthMode, HostDraft, HostGroupSummary,
     HostId, HostProxyMode, HostSummary, KnownHostEntrySummary, PersistTarget, PluginKind,
-    PluginSettings, RedactedString, SnippetDraft, SnippetId, SnippetSummary, SshKeySummary,
-    TerminalAppearanceSettings, TunnelDraft, TunnelId, TunnelKind, TunnelSpec, VaultLockState,
-    VaultStatusProjection, VaultUnlockMode,
+    PluginSettings, RedactedString, SnippetDraft, SnippetId, SnippetSummary, SshCertSummary,
+    SshKeySummary, TerminalAppearanceSettings, TunnelDraft, TunnelId, TunnelKind, TunnelSpec,
+    UpdateSettings, VaultLockState, VaultStatusProjection, VaultUnlockMode,
 };
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use parking_lot::Mutex;
@@ -52,7 +52,8 @@ impl VaultBootstrapConfig {
     /// Production OS paths (`~/.vard/vault.vard`, `~`) + real OS Keyring (`OsKeyringSecretStore`).
     pub fn os_default() -> Self {
         let home_dir = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()))
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("."));
         let vault_path = home_dir.join(".vard").join("vault.vard");
@@ -126,7 +127,7 @@ enum PersistJob {
     },
     ExportEncryptedBackup {
         path: PathBuf,
-        data: VaultData,
+        data: Box<VaultData>,
         password: RedactedString,
         params: Argon2Params,
     },
@@ -135,6 +136,7 @@ enum PersistJob {
         password: RedactedString,
         mode: BackupImportMode,
     },
+    InspectCertificates(Vec<PathBuf>),
     RefreshSshKeyManager {
         ssh_dir: PathBuf,
         known_hosts_path: PathBuf,
@@ -151,6 +153,9 @@ enum PersistJob {
         known_hosts_path: PathBuf,
         line_number: usize,
         expected_fingerprint: String,
+    },
+    FlushBarrier {
+        nonce: u64,
     },
     Shutdown,
 }
@@ -183,28 +188,38 @@ enum PersistOutcome {
     },
     BackupImported {
         mode: BackupImportMode,
-        result: Result<VaultData, String>,
+        result: Result<Box<VaultData>, String>,
     },
     BackupFailed {
         reason: String,
     },
+    CertificatesInspected(HashMap<PathBuf, SshCertSummary>),
     SshKeyManagerRefreshed {
         keys: Vec<SshKeySummary>,
         known_hosts: Result<Vec<KnownHostEntrySummary>, String>,
         default_ssh_key_dir: Option<PathBuf>,
     },
     Ed25519KeyGenerated {
-        result: Result<(SshKeySummary, Vec<SshKeySummary>), String>,
+        result: Result<(Box<SshKeySummary>, Vec<SshKeySummary>), String>,
         default_ssh_key_dir: Option<PathBuf>,
     },
     KnownHostEntryDeleted {
         line_number: usize,
         result: Result<(bool, Vec<KnownHostEntrySummary>), String>,
     },
+    FlushBarrierCompleted {
+        nonce: u64,
+    },
     Failed {
         target: PersistTarget,
         reason: String,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PersistSubmitError {
+    Full,
+    Disconnected,
 }
 
 struct PersistWorker {
@@ -346,9 +361,23 @@ impl PersistWorker {
                                 .map_err(|err| format_backup_io_error(&err, true))
                                 .and_then(|bytes| {
                                     VaultSession::import_encrypted_backup(&bytes, password.expose())
+                                        .map(Box::new)
                                         .map_err(|err| format_backup_vault_error(&err))
                                 });
                             PersistOutcome::BackupImported { mode, result }
+                        }
+                        PersistJob::InspectCertificates(paths) => {
+                            let now = ssh_core::current_epoch_secs();
+                            PersistOutcome::CertificatesInspected(
+                                paths
+                                    .into_iter()
+                                    .filter_map(|path| {
+                                        ssh_core::load_openssh_user_certificate(&path, now)
+                                            .ok()
+                                            .map(|(_, info)| (path, info.to_summary()))
+                                    })
+                                    .collect(),
+                            )
                         }
                         PersistJob::RefreshSshKeyManager {
                             ssh_dir,
@@ -396,7 +425,7 @@ impl PersistWorker {
                                         .into_iter()
                                         .map(map_ssh_key_summary)
                                         .collect();
-                                (created_summary, keys)
+                                (Box::new(created_summary), keys)
                             })
                             .map_err(|err| err.to_string());
                             let default_ssh_key_dir = ssh_dir.is_dir().then_some(ssh_dir);
@@ -430,6 +459,9 @@ impl PersistWorker {
                                 result,
                             }
                         }
+                        PersistJob::FlushBarrier { nonce } => {
+                            PersistOutcome::FlushBarrierCompleted { nonce }
+                        }
                         PersistJob::Shutdown => break,
                     };
 
@@ -448,13 +480,20 @@ impl PersistWorker {
         }
     }
 
-    fn try_submit(&self, job: PersistJob) -> Result<(), String> {
+    fn try_submit_raw(&self, job: PersistJob) -> Result<(), PersistSubmitError> {
         let Some(tx) = self.tx_jobs.as_ref() else {
-            return Err("后台持久化线程已停止".to_owned());
+            return Err(PersistSubmitError::Disconnected);
         };
         tx.try_send(job).map_err(|err| match err {
-            TrySendError::Full(_) => "持久化任务队列已满，请稍后重试".to_owned(),
-            TrySendError::Disconnected(_) => "后台持久化线程已停止".to_owned(),
+            TrySendError::Full(_) => PersistSubmitError::Full,
+            TrySendError::Disconnected(_) => PersistSubmitError::Disconnected,
+        })
+    }
+
+    fn try_submit(&self, job: PersistJob) -> Result<(), String> {
+        self.try_submit_raw(job).map_err(|err| match err {
+            PersistSubmitError::Full => "持久化任务队列已满，请稍后重试".to_owned(),
+            PersistSubmitError::Disconnected => "后台持久化线程已停止".to_owned(),
         })
     }
 
@@ -484,6 +523,7 @@ impl Drop for PersistWorker {
 
 /// Owns the desktop **Vault** session, read-only `~/.ssh/config` cache, and async `PersistWorker`.
 pub struct VaultRuntime {
+    sync_worker: crate::vault_sync::Worker,
     config: VaultBootstrapConfig,
     ephemeral: bool,
     ephemeral_data: VaultData,
@@ -499,6 +539,10 @@ pub struct VaultRuntime {
     envelope_switch_in_flight: bool,
     backup_in_flight: bool,
     last_backup_error: Option<String>,
+    certificates: HashMap<PathBuf, SshCertSummary>,
+    preview_path: Option<PathBuf>,
+    inspect_after: f64,
+    inspection_pending_until: f64,
     ssh_keys: Vec<SshKeySummary>,
     known_hosts: Vec<KnownHostEntrySummary>,
     ssh_keygen_in_flight: bool,
@@ -510,6 +554,11 @@ pub struct VaultRuntime {
     auto_lock_defaulted_for_switch: bool,
     jump_hop_labels: Mutex<HashMap<HostId, String>>,
     pending_events: Vec<AppEvent>,
+    persist_flush_nonce: u64,
+    pending_flush_barrier_nonce: Option<u64>,
+    flush_barrier_submitted_nonce: Option<u64>,
+    persist_flush_completed: bool,
+    persist_flush_error: Option<String>,
     persist_worker: PersistWorker,
 }
 
@@ -537,6 +586,10 @@ impl VaultRuntime {
             envelope_switch_in_flight: false,
             backup_in_flight: false,
             last_backup_error: None,
+            certificates: HashMap::new(),
+            preview_path: None,
+            inspect_after: 0.0,
+            inspection_pending_until: 0.0,
             ssh_keys: Vec::new(),
             known_hosts: Vec::new(),
             ssh_keygen_in_flight: false,
@@ -548,6 +601,12 @@ impl VaultRuntime {
             auto_lock_defaulted_for_switch: false,
             jump_hop_labels: Mutex::new(HashMap::new()),
             pending_events: Vec::new(),
+            persist_flush_nonce: 0,
+            pending_flush_barrier_nonce: None,
+            flush_barrier_submitted_nonce: None,
+            persist_flush_completed: false,
+            persist_flush_error: None,
+            sync_worker: crate::vault_sync::Worker::new(waker_slot.clone()),
             persist_worker: PersistWorker::spawn(waker_slot),
         }
     }
@@ -649,6 +708,10 @@ impl VaultRuntime {
             envelope_switch_in_flight: false,
             backup_in_flight: false,
             last_backup_error: None,
+            certificates: HashMap::new(),
+            preview_path: None,
+            inspect_after: 0.0,
+            inspection_pending_until: 0.0,
             ssh_keys: Vec::new(),
             known_hosts: Vec::new(),
             ssh_keygen_in_flight: false,
@@ -660,6 +723,12 @@ impl VaultRuntime {
             auto_lock_defaulted_for_switch: false,
             jump_hop_labels: Mutex::new(HashMap::new()),
             pending_events,
+            persist_flush_nonce: 0,
+            pending_flush_barrier_nonce: None,
+            flush_barrier_submitted_nonce: None,
+            persist_flush_completed: false,
+            persist_flush_error: None,
+            sync_worker: crate::vault_sync::Worker::new(waker_slot.clone()),
             persist_worker: PersistWorker::spawn(waker_slot),
         }
     }
@@ -746,7 +815,51 @@ impl VaultRuntime {
         }
     }
 
+    pub(crate) fn sync_last(&self) -> Option<u64> {
+        self.current_data()?.sync.last_synced
+    }
+
+    pub(crate) fn start_sync(&mut self, request: crate::vault_sync::Request) -> Result<(), String> {
+        if !self.lock_state.is_unlocked() {
+            return Err("请先解锁凭据库".into());
+        }
+        let data = if request.test {
+            None
+        } else {
+            self.current_data().cloned()
+        };
+        self.sync_worker.start(request, data)
+    }
+
+    pub(crate) fn poll_sync(&mut self) -> Option<crate::vault_sync::Reply> {
+        use crate::vault_sync::Outcome;
+        let result = self.sync_worker.poll()?;
+        if !self.lock_state.is_unlocked() {
+            return None;
+        }
+        Some(result.and_then(|result| match result {
+            Outcome::Synced(mut updated) => {
+                let current = self.current_data_mut()?;
+                std::mem::swap(&mut current.settings, &mut updated.settings);
+                std::mem::swap(
+                    &mut current.workspace_presets,
+                    &mut updated.workspace_presets,
+                );
+                let export = updated.settings.managed_ssh_config_export_enabled;
+                *current = *updated;
+                self.inspect_after = 0.0;
+                self.mark_vault_dirty();
+                if export {
+                    self.mark_vard_ssh_config_dirty();
+                }
+                Ok(Outcome::Applied)
+            }
+            other => Ok(other),
+        }))
+    }
+
     fn current_data_mut(&mut self) -> Result<&mut VaultData, String> {
+        self.sync_worker.cancel();
         if self.ephemeral {
             Ok(&mut self.ephemeral_data)
         } else {
@@ -821,6 +934,20 @@ impl VaultRuntime {
             .unwrap_or(app_kernel::DEFAULT_COMMAND_ALERT_THRESHOLD_SECS)
     }
 
+    /// Returns the persisted per-**Environment** OSC 52 clipboard policy.
+    pub fn osc52_clipboard_policy(&self) -> app_kernel::Osc52ClipboardPolicy {
+        self.current_data()
+            .map(|d| d.settings.osc52_clipboard_policy)
+            .unwrap_or_default()
+    }
+
+    /// Returns whether completed background long-running commands dispatch native OS notifications.
+    pub fn desktop_notify_on_command_finish(&self) -> bool {
+        self.current_data()
+            .map(|d| d.settings.desktop_notify_on_command_finish)
+            .unwrap_or(true)
+    }
+
     /// Returns whether opt-in automatic `.cast` recording is enabled for newly opened `prod` Panes.
     pub fn prod_auto_record_sessions(&self) -> bool {
         self.current_data()
@@ -831,6 +958,10 @@ impl VaultRuntime {
     pub fn session_log_dir(&self) -> Option<String> {
         self.current_data()
             .and_then(|d| d.settings.session_log_dir.clone())
+    }
+
+    pub(crate) fn audit_path(&self) -> Option<PathBuf> {
+        (!self.ephemeral).then(|| self.config.vault_path.with_file_name("audit.jsonl"))
     }
 
     /// Resolves the effective directory where `.cast` session recordings should be written.
@@ -859,6 +990,25 @@ impl VaultRuntime {
             .unwrap_or_default()
     }
 
+    /// Returns persisted online updater preferences from the unlocked **Vault** (or defaults
+    /// while locked).
+    pub fn update_settings(&self) -> UpdateSettings {
+        self.current_data()
+            .map(|d| d.settings.update.clone())
+            .unwrap_or_default()
+    }
+
+    /// Persists updated online updater preferences in the unlocked **Vault** and marks the
+    /// **Vault** dirty when changed.
+    pub fn set_update_settings(&mut self, settings: UpdateSettings) -> Result<(), String> {
+        let data = self.current_data_mut()?;
+        if data.settings.update != settings {
+            data.settings.update = settings;
+            self.mark_vault_dirty();
+        }
+        Ok(())
+    }
+
     fn merged_hosts(&self) -> Vec<MergedHost> {
         let vault_hosts: &[VaultHostEntry] = self
             .current_data()
@@ -867,10 +1017,85 @@ impl VaultRuntime {
         merge_vault_and_ssh_hosts(vault_hosts, &self.ssh_import.hosts)
     }
 
+    fn certificate_path(&self, identity: &str, explicit: &str) -> Option<PathBuf> {
+        if !explicit.trim().is_empty() {
+            Some(expand_tilde(explicit.trim(), &self.config.home_dir))
+        } else if !identity.trim().is_empty() {
+            Some(ssh_core::discover_sibling_cert_path(&expand_tilde(
+                identity.trim(),
+                &self.config.home_dir,
+            )))
+        } else {
+            None
+        }
+    }
+
+    fn host_certificate_path(&self, host: &MergedHost) -> Option<PathBuf> {
+        if !matches!(
+            host.auth_mode,
+            HostAuthMode::PrivateKey | HostAuthMode::Fido2
+        ) {
+            return None;
+        }
+        self.certificate_path(
+            host.identity_file.as_deref().unwrap_or_default(),
+            host.certificate_file.as_deref().unwrap_or_default(),
+        )
+    }
+
+    // Cache by path so a late worker response can never populate a different picker selection.
+    pub fn certificate_preview(
+        &mut self,
+        identity: &str,
+        explicit: &str,
+        now: f64,
+    ) -> Option<SshCertSummary> {
+        if !self.lock_state.is_unlocked() {
+            self.certificates.clear();
+            self.preview_path = None;
+            self.inspect_after = 0.0;
+            return None;
+        }
+        let path = self.certificate_path(identity, explicit);
+        if self.preview_path != path {
+            self.preview_path = path.clone();
+            self.inspect_after = 0.0;
+        }
+        if now >= self.inspect_after && now >= self.inspection_pending_until {
+            let mut paths: Vec<_> = self
+                .merged_hosts()
+                .iter()
+                .filter_map(|h| self.host_certificate_path(h))
+                .chain(path.clone())
+                .collect();
+            paths.sort_unstable();
+            paths.dedup();
+            if paths.is_empty() {
+                self.certificates.clear();
+                self.inspect_after = now + 60.0;
+            } else if self
+                .persist_worker
+                .try_submit(PersistJob::InspectCertificates(paths))
+                .is_ok()
+            {
+                // Recover even if a full bounded outcome queue dropped a best-effort scan.
+                self.inspection_pending_until = now + 60.0;
+                self.inspect_after = now + 60.0;
+            }
+        }
+        self.certificates.get(&path?).cloned()
+    }
+
     pub fn host_summaries(&self) -> Vec<HostSummary> {
         self.merged_hosts()
             .into_iter()
-            .map(|m| m.to_summary())
+            .map(|m| {
+                let mut summary = m.to_summary();
+                summary.certificate = self
+                    .host_certificate_path(&m)
+                    .and_then(|p| self.certificates.get(&p).cloned());
+                summary
+            })
             .collect()
     }
 
@@ -892,6 +1117,7 @@ impl VaultRuntime {
     /// Creates or updates a **Host** strictly inside the encrypted **Vault** (never touches
     /// `~/.ssh/config`, per ADR-0002 & Red Line #7).
     pub fn upsert_host(&mut self, draft: HostDraft) -> Result<HostId, String> {
+        self.inspect_after = 0.0;
         let alias = draft.alias.trim().to_owned();
         if alias.is_empty() {
             return Err("主机别名不能为空".to_owned());
@@ -946,6 +1172,7 @@ impl VaultRuntime {
             entry.jump_chain = draft.jump_chain;
             entry.auth_mode = Some(draft.auth_mode);
             entry.identity_file = draft.identity_file;
+            entry.certificate_file = draft.certificate_file;
             entry.fido2_application = if draft.auth_mode == HostAuthMode::Fido2 {
                 draft
                     .fido2_application
@@ -988,6 +1215,8 @@ impl VaultRuntime {
             entry.auto_expect = draft.auto_expect;
             entry.auto_tmux_session = auto_tmux_session;
             entry.proxy = next_proxy;
+            data.sync
+                .edited("host", entry.id.0, crate::vault_sync::now());
             return Ok(entry.id);
         }
 
@@ -1006,7 +1235,8 @@ impl VaultRuntime {
             .max()
             .unwrap_or(0)
             .saturating_add(1);
-        let id = HostId(next_id);
+        let id = HostId(data.sync.allocate(next_id));
+        data.sync.edited("host", id.0, crate::vault_sync::now());
         data.hosts.push(VaultHostEntry {
             id,
             alias,
@@ -1020,6 +1250,7 @@ impl VaultRuntime {
             jump_chain: draft.jump_chain,
             auth_mode: Some(draft.auth_mode),
             identity_file: draft.identity_file,
+            certificate_file: draft.certificate_file,
             fido2_application: if draft.auth_mode == HostAuthMode::Fido2 {
                 draft
                     .fido2_application
@@ -1066,6 +1297,10 @@ impl VaultRuntime {
         let data = self.current_data_mut()?;
         let before = data.hosts.len();
         data.hosts.retain(|h| h.id != host_id);
+        if before != data.hosts.len() {
+            data.sync
+                .edited("host", host_id.0, crate::vault_sync::now());
+        }
         Ok(data.hosts.len() != before)
     }
 
@@ -1086,7 +1321,8 @@ impl VaultRuntime {
             .max()
             .unwrap_or(0)
             .saturating_add(1);
-        let id = GroupId(next_id);
+        let id = GroupId(data.sync.allocate(next_id));
+        data.sync.edited("group", id.0, crate::vault_sync::now());
         data.groups.push(HostGroup {
             id,
             name: trimmed,
@@ -1102,14 +1338,27 @@ impl VaultRuntime {
         if data.groups.len() == before {
             return Ok(false);
         }
+        data.sync
+            .edited("group", group_id.0, crate::vault_sync::now());
+        for snippet in &mut data.snippets {
+            if snippet.group_id == Some(group_id) {
+                snippet.group_id = None;
+                data.sync
+                    .edited("snippet", snippet.id.0, crate::vault_sync::now());
+            }
+        }
         for group in &mut data.groups {
             if group.parent_id == Some(group_id) {
                 group.parent_id = None;
+                data.sync
+                    .edited("group", group.id.0, crate::vault_sync::now());
             }
         }
         for host in &mut data.hosts {
             if host.group_id == Some(group_id) {
                 host.group_id = None;
+                data.sync
+                    .edited("host", host.id.0, crate::vault_sync::now());
             }
         }
         Ok(true)
@@ -1144,8 +1393,9 @@ impl VaultRuntime {
                 .max()
                 .unwrap_or(0)
                 .saturating_add(1);
-            TunnelId(next_id)
+            TunnelId(data.sync.allocate(next_id))
         };
+        data.sync.edited("tunnel", id.0, crate::vault_sync::now());
         let spec = draft.into_spec(id);
         let record = spec_to_vault_record(&spec);
         if let Some(slot) = data.tunnels.iter_mut().find(|t| t.id.0 == id.0) {
@@ -1161,6 +1411,10 @@ impl VaultRuntime {
         let data = self.current_data_mut()?;
         let before = data.tunnels.len();
         data.tunnels.retain(|t| t.id.0 != tunnel_id.0);
+        if before != data.tunnels.len() {
+            data.sync
+                .edited("tunnel", tunnel_id.0, crate::vault_sync::now());
+        }
         Ok(data.tunnels.len() != before)
     }
 
@@ -1199,6 +1453,7 @@ impl VaultRuntime {
             existing.body = draft.body;
             existing.tags = draft.tags;
             existing.group_id = draft.group_id;
+            data.sync.edited("snippet", id.0, crate::vault_sync::now());
             return Ok(id);
         }
 
@@ -1209,7 +1464,8 @@ impl VaultRuntime {
             .max()
             .unwrap_or(0)
             .saturating_add(1);
-        let id = SnippetId(next_id);
+        let id = SnippetId(data.sync.allocate(next_id));
+        data.sync.edited("snippet", id.0, crate::vault_sync::now());
         data.snippets.push(SnippetRecord {
             id,
             name,
@@ -1224,7 +1480,73 @@ impl VaultRuntime {
         let data = self.current_data_mut()?;
         let before = data.snippets.len();
         data.snippets.retain(|s| s.id != snippet_id);
+        if before != data.snippets.len() {
+            data.sync
+                .edited("snippet", snippet_id.0, crate::vault_sync::now());
+        }
         Ok(data.snippets.len() != before)
+    }
+
+    pub fn workspace_presets(&self) -> Vec<app_kernel::WorkspacePresetRecord> {
+        self.current_data()
+            .map(|d| d.workspace_presets.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn save_workspace_preset(
+        &mut self,
+        mut preset: app_kernel::WorkspacePresetRecord,
+    ) -> Result<app_kernel::WorkspacePresetId, String> {
+        let name = preset.name.trim().to_owned();
+        if name.is_empty() {
+            return Err("工作区预设名称不能为空".to_owned());
+        }
+        preset.name = name;
+        let data = self.current_data_mut()?;
+        if preset.id.0 > 0
+            && let Some(existing) = data
+                .workspace_presets
+                .iter_mut()
+                .find(|p| p.id == preset.id)
+        {
+            *existing = preset.clone();
+            return Ok(preset.id);
+        }
+        let next_id = data
+            .workspace_presets
+            .iter()
+            .map(|p| p.id.0)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let id = app_kernel::WorkspacePresetId(data.sync.allocate(next_id));
+        preset.id = id;
+        data.workspace_presets.push(preset);
+        Ok(id)
+    }
+
+    pub fn delete_workspace_preset(
+        &mut self,
+        preset_id: app_kernel::WorkspacePresetId,
+    ) -> Result<bool, String> {
+        let data = self.current_data_mut()?;
+        let before = data.workspace_presets.len();
+        data.workspace_presets.retain(|p| p.id != preset_id);
+        Ok(data.workspace_presets.len() != before)
+    }
+
+    pub fn sync_target_settings(&self) -> Option<app_kernel::VaultSyncTargetSettings> {
+        self.current_data()
+            .and_then(|d| d.settings.sync_target.clone())
+    }
+
+    pub fn set_sync_target_settings(
+        &mut self,
+        target: Option<app_kernel::VaultSyncTargetSettings>,
+    ) -> Result<(), String> {
+        let data = self.current_data_mut()?;
+        data.settings.sync_target = target;
+        Ok(())
     }
 
     /// Resolves a merged **Host** (Vault + read-only `~/.ssh/config`) plus its Vault credentials
@@ -1342,6 +1664,162 @@ impl VaultRuntime {
             environment: target.environment,
             connect,
         })
+    }
+
+    /// Resolves a read-only `host-provider` [`app_kernel::PluginHostEntry`] into a ready-to-dial
+    /// [`SshLaunchConfig`] defaulting to SSH Agent / interactive auth without exposing any Vault
+    /// secrets to plugins or touching `~/.ssh/config`.
+    pub fn resolve_provider_host_launch(
+        &self,
+        host_id: HostId,
+        entry: &app_kernel::PluginHostEntry,
+    ) -> SshLaunchConfig {
+        let merged = self.merged_hosts();
+        let vault_hosts: &[VaultHostEntry] = self
+            .current_data()
+            .map(|d| d.hosts.as_slice())
+            .unwrap_or(&[]);
+        let vault_by_alias: HashMap<&str, &VaultHostEntry> =
+            vault_hosts.iter().map(|h| (h.alias.as_str(), h)).collect();
+        let merged_by_alias: HashMap<&str, &MergedHost> =
+            merged.iter().map(|h| (h.alias.as_str(), h)).collect();
+
+        let known_hosts_path = Some(self.config.home_dir.join(".ssh").join("known_hosts"));
+        let default_user = default_os_username();
+        let user = entry.user.clone().unwrap_or_else(|| default_user.clone());
+
+        let mut connect = SshConnectConfig::new(
+            host_id,
+            entry.hostname.clone(),
+            entry.port,
+            user.clone(),
+            SshAuthMethod::Agent(AgentConnector::System),
+        );
+        connect.known_hosts_path = known_hosts_path.clone();
+
+        for hop_spec in &entry.jump_chain {
+            let hop = if let Some(hop_merged) = merged_by_alias.get(hop_spec.as_str()) {
+                let (hop_auth, hop_2fa) = resolve_auth_for_host(
+                    hop_merged,
+                    vault_by_alias.get(hop_merged.alias.as_str()).copied(),
+                    &self.config.home_dir,
+                );
+                let hop_user = hop_merged
+                    .user
+                    .clone()
+                    .unwrap_or_else(|| default_user.clone());
+                let hop_label = if !hop_merged.label.is_empty() {
+                    hop_merged.label.clone()
+                } else {
+                    format!("{hop_user}@{}:{}", hop_merged.hostname, hop_merged.port)
+                };
+                self.jump_hop_labels
+                    .lock()
+                    .insert(hop_merged.host_id, hop_label);
+                let mut h = JumpHopConfig::new(
+                    hop_merged.host_id,
+                    hop_merged.hostname.clone(),
+                    hop_merged.port,
+                    hop_user,
+                    hop_auth,
+                );
+                h.second_factor = hop_2fa;
+                h.known_hosts_path = known_hosts_path.clone();
+                h.proxy = resolve_proxy_for_host(
+                    hop_merged,
+                    vault_by_alias.get(hop_merged.alias.as_str()).copied(),
+                );
+                h
+            } else {
+                let (hop_user, hop_host, hop_port) = parse_inline_hop(hop_spec, &default_user);
+                let hop_id = synthetic_inline_hop_host_id(&hop_user, &hop_host, hop_port);
+                let hop_label = if hop_port == 22 {
+                    format!("{hop_user}@{hop_host}")
+                } else {
+                    format!("{hop_user}@{hop_host}:{hop_port}")
+                };
+                self.jump_hop_labels.lock().insert(hop_id, hop_label);
+                let mut h = JumpHopConfig::new(
+                    hop_id,
+                    hop_host,
+                    hop_port,
+                    hop_user,
+                    SshAuthMethod::Agent(AgentConnector::System),
+                );
+                h.known_hosts_path = known_hosts_path.clone();
+                h
+            };
+            connect.jump_chain.push(hop);
+        }
+
+        let host_label = if !entry.label.is_empty() {
+            entry.label.clone()
+        } else if entry.port == 22 {
+            format!("{user}@{}", entry.hostname)
+        } else {
+            format!("{user}@{}:{}", entry.hostname, entry.port)
+        };
+
+        SshLaunchConfig {
+            host_label,
+            environment: entry.environment,
+            connect,
+        }
+    }
+
+    /// Promotes a read-only `host-provider` [`app_kernel::PluginHostEntry`] into a customizable
+    /// **Vault** entry cloning only non-sensitive fields (never mutating `~/.ssh/config`).
+    pub fn promote_provider_host_to_vault(
+        &mut self,
+        entry: &app_kernel::PluginHostEntry,
+    ) -> Result<(HostId, String), String> {
+        let group_id = entry.group_name.as_deref().and_then(|group_name| {
+            let needle = group_name.trim();
+            if needle.is_empty() {
+                return None;
+            }
+            self.current_data().and_then(|data| {
+                data.groups
+                    .iter()
+                    .find(|g| g.name.eq_ignore_ascii_case(needle))
+                    .map(|g| g.id)
+            })
+        });
+        let draft = HostDraft {
+            host_id: None,
+            alias: entry.alias.clone(),
+            label: Some(entry.label.clone()),
+            hostname: entry.hostname.clone(),
+            port: Some(entry.port),
+            user: entry.user.clone(),
+            environment: entry.environment,
+            group_id,
+            tags: entry.tags.clone(),
+            jump_chain: (!entry.jump_chain.is_empty()).then(|| entry.jump_chain.clone()),
+            auth_mode: HostAuthMode::Agent,
+            identity_file: None,
+            certificate_file: None,
+            fido2_application: None,
+            fido2_require_pin: false,
+            password: None,
+            passphrase: None,
+            totp_secret: None,
+            clear_totp_secret: false,
+            forward_agent: None,
+            export_to_ssh_config: false,
+            strict_danger_guard: false,
+            auto_expect: false,
+            auto_tmux_session: None,
+            proxy_mode: HostProxyMode::Direct,
+            proxy_host: None,
+            proxy_port: None,
+            proxy_username: None,
+            proxy_password: None,
+            clear_proxy_password: false,
+            proxy_command: None,
+        };
+        let vault_host_id = self.upsert_host(draft)?;
+        Ok((vault_host_id, entry.alias.clone()))
     }
 
     /// Resolves a human-readable host label for `host_id` from merged **Host** summaries or
@@ -1483,6 +1961,7 @@ impl VaultRuntime {
     /// Snapshots and enqueues encrypted Vault bytes to the background `PersistWorker` BEFORE
     /// dropping/zeroizing the in-memory DEK so edits within the 500ms debounce window are never lost.
     fn flush_dirty_vault_before_lock(&mut self, out_events: &mut Vec<AppEvent>) {
+        self.sync_worker.cancel();
         if self.ephemeral {
             self.vault_dirty = false;
             self.vault_persist_pending = false;
@@ -1514,6 +1993,12 @@ impl VaultRuntime {
         while let Ok(outcome) = self.persist_worker.rx_outcomes.try_recv() {
             changed = true;
             match outcome {
+                PersistOutcome::CertificatesInspected(certificates) => {
+                    self.inspection_pending_until = 0.0;
+                    if self.lock_state.is_unlocked() {
+                        self.certificates = certificates;
+                    }
+                }
                 PersistOutcome::LayoutSaved => {
                     out_events.push(AppEvent::LayoutPersisted);
                 }
@@ -1637,6 +2122,7 @@ impl VaultRuntime {
                 } => {
                     let host_count = imported.hosts.len();
                     self.ssh_import = imported;
+                    self.inspect_after = 0.0;
                     self.default_ssh_key_dir = default_ssh_key_dir;
                     out_events.push(AppEvent::SshConfigReloaded { host_count });
                 }
@@ -1649,33 +2135,37 @@ impl VaultRuntime {
                 PersistOutcome::BackupImported { mode, result } => {
                     self.backup_in_flight = false;
                     match result {
-                        Ok(imported_data) => match self.current_data_mut() {
-                            Ok(data) => {
-                                match mode {
-                                    BackupImportMode::Merge => {
-                                        data.merge_from(imported_data);
+                        Ok(imported_data) => {
+                            let imported_data = *imported_data;
+                            match self.current_data_mut() {
+                                Ok(data) => {
+                                    match mode {
+                                        BackupImportMode::Merge => {
+                                            data.merge_from(imported_data);
+                                        }
+                                        BackupImportMode::Replace => {
+                                            *data = imported_data;
+                                        }
                                     }
-                                    BackupImportMode::Replace => {
-                                        *data = imported_data;
+                                    let host_count = data.hosts.len();
+                                    let export_enabled =
+                                        data.settings.managed_ssh_config_export_enabled;
+                                    self.inspect_after = 0.0;
+                                    self.mark_vault_dirty();
+                                    if export_enabled {
+                                        self.mark_vard_ssh_config_dirty();
                                     }
+                                    self.last_backup_error = None;
+                                    self.last_error = None;
+                                    out_events.push(AppEvent::VaultBackupImported { host_count });
                                 }
-                                let host_count = data.hosts.len();
-                                let export_enabled =
-                                    data.settings.managed_ssh_config_export_enabled;
-                                self.mark_vault_dirty();
-                                if export_enabled {
-                                    self.mark_vard_ssh_config_dirty();
+                                Err(reason) => {
+                                    self.last_backup_error = Some(reason.clone());
+                                    self.last_error = Some(reason.clone());
+                                    out_events.push(AppEvent::VaultBackupFailed { reason });
                                 }
-                                self.last_backup_error = None;
-                                self.last_error = None;
-                                out_events.push(AppEvent::VaultBackupImported { host_count });
                             }
-                            Err(reason) => {
-                                self.last_backup_error = Some(reason.clone());
-                                self.last_error = Some(reason.clone());
-                                out_events.push(AppEvent::VaultBackupFailed { reason });
-                            }
-                        },
+                        }
                         Err(reason) => {
                             self.last_backup_error = Some(reason.clone());
                             self.last_error = Some(reason.clone());
@@ -1771,11 +2261,34 @@ impl VaultRuntime {
                         }
                     }
                 }
+                PersistOutcome::FlushBarrierCompleted { nonce } => {
+                    if self.pending_flush_barrier_nonce == Some(nonce)
+                        && self.flush_barrier_submitted_nonce == Some(nonce)
+                    {
+                        if self.envelope_switch_in_flight
+                            || self.vault_persist_pending
+                            || self.vault_dirty
+                        {
+                            self.persist_flush_nonce =
+                                self.persist_flush_nonce.wrapping_add(1).max(1);
+                            self.pending_flush_barrier_nonce = Some(self.persist_flush_nonce);
+                            self.flush_barrier_submitted_nonce = None;
+                        } else {
+                            self.pending_flush_barrier_nonce = None;
+                            self.flush_barrier_submitted_nonce = None;
+                            self.persist_flush_completed = true;
+                        }
+                    }
+                }
                 PersistOutcome::Failed { target, reason } => {
                     self.last_error = Some(reason.clone());
                     out_events.push(AppEvent::PersistFailed { target, reason });
                 }
             }
+        }
+
+        if self.pending_flush_barrier_nonce.is_some() {
+            changed |= self.try_advance_pending_flush_barrier(out_events);
         }
 
         if self
@@ -2100,6 +2613,38 @@ impl VaultRuntime {
                 }
                 true
             }
+            AppCommand::SetOsc52ClipboardPolicy(policy) => {
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        if data.settings.osc52_clipboard_policy != policy {
+                            data.settings.osc52_clipboard_policy = policy;
+                            self.mark_vault_dirty();
+                        }
+                        self.last_error = None;
+                        out_events.push(AppEvent::Osc52ClipboardPolicyUpdated(policy));
+                    }
+                    Err(reason) => {
+                        self.last_error = Some(reason);
+                    }
+                }
+                true
+            }
+            AppCommand::SetDesktopNotifyOnCommandFinish { enabled } => {
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        if data.settings.desktop_notify_on_command_finish != enabled {
+                            data.settings.desktop_notify_on_command_finish = enabled;
+                            self.mark_vault_dirty();
+                        }
+                        self.last_error = None;
+                        out_events.push(AppEvent::DesktopNotifyOnCommandFinishUpdated { enabled });
+                    }
+                    Err(reason) => {
+                        self.last_error = Some(reason);
+                    }
+                }
+                true
+            }
             AppCommand::SetProdAutoRecordSessions { enabled } => {
                 match self.current_data_mut() {
                     Ok(data) => {
@@ -2205,6 +2750,33 @@ impl VaultRuntime {
                             out_events.push(AppEvent::KeybindsUpdated);
                         }
                         self.last_error = None;
+                    }
+                    Err(reason) => {
+                        self.last_error = Some(reason);
+                    }
+                }
+                true
+            }
+            AppCommand::UpdateSettingsChanged(settings) => {
+                match self.set_update_settings(settings.clone()) {
+                    Ok(()) => {
+                        self.last_error = None;
+                        out_events.push(AppEvent::UpdateSettingsUpdated(settings));
+                    }
+                    Err(reason) => {
+                        self.last_error = Some(reason);
+                    }
+                }
+                true
+            }
+            AppCommand::SkipUpdateVersion { version } => {
+                let mut next = self.update_settings();
+                let trimmed = version.trim();
+                next.skipped_version = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                match self.set_update_settings(next.clone()) {
+                    Ok(()) => {
+                        self.last_error = None;
+                        out_events.push(AppEvent::UpdateSettingsUpdated(next));
                     }
                     Err(reason) => {
                         self.last_error = Some(reason);
@@ -2328,6 +2900,71 @@ impl VaultRuntime {
                 }
                 true
             }
+            AppCommand::ApprovePluginTrust {
+                plugin_id,
+                sha256,
+                capabilities,
+            } => {
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        let record = plugin_runtime::approve_plugin_trust_record(
+                            &mut data.settings.plugins,
+                            &plugin_id,
+                            &sha256,
+                            &capabilities,
+                        );
+                        self.mark_vault_dirty();
+                        self.last_error = None;
+                        out_events.push(AppEvent::PluginTrustApproved {
+                            plugin_id,
+                            sha256: record.approved_sha256,
+                        });
+                        out_events.push(AppEvent::PluginSettingsUpdated);
+                    }
+                    Err(err) => {
+                        self.last_error = Some(err);
+                    }
+                }
+                true
+            }
+            AppCommand::RevokePluginTrust { plugin_id } => {
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        if plugin_runtime::revoke_plugin_trust(
+                            &mut data.settings.plugins,
+                            &plugin_id,
+                        ) {
+                            self.mark_vault_dirty();
+                            out_events.push(AppEvent::PluginTrustRevoked { plugin_id });
+                            out_events.push(AppEvent::PluginSettingsUpdated);
+                        }
+                        self.last_error = None;
+                    }
+                    Err(err) => {
+                        self.last_error = Some(err);
+                    }
+                }
+                true
+            }
+            AppCommand::SetExternalPluginEnabled { plugin_id, enabled } => {
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        if plugin_runtime::set_trusted_plugin_enabled(
+                            &mut data.settings.plugins,
+                            &plugin_id,
+                            enabled,
+                        ) {
+                            self.mark_vault_dirty();
+                            out_events.push(AppEvent::PluginSettingsUpdated);
+                        }
+                        self.last_error = None;
+                    }
+                    Err(err) => {
+                        self.last_error = Some(err);
+                    }
+                }
+                true
+            }
             AppCommand::ExportEncryptedBackup { path, password } => {
                 if self.backup_in_flight {
                     return false;
@@ -2358,7 +2995,7 @@ impl VaultRuntime {
                 self.last_error = None;
                 let job = PersistJob::ExportEncryptedBackup {
                     path: PathBuf::from(path),
-                    data,
+                    data: Box::new(data),
                     password,
                     params: self.config.argon2_params,
                 };
@@ -2493,6 +3130,80 @@ impl VaultRuntime {
         }
     }
 
+    /// Enqueues a non-blocking FIFO flush barrier behind all pending `WriteLayout`, `WriteVault`,
+    /// and `ExportManagedSshConfig` jobs on the background `PersistWorker` so callers (such as
+    /// restart-to-update) can spawn the relaunched binary only after every atomic write finishes.
+    ///
+    /// Never fails open on a full worker queue or while an envelope switch / deferred `WriteVault`
+    /// is pending: records `pending_flush_barrier_nonce` and retries submission during `ingest`
+    /// once the deferred write has been queued (or reports a localized error if the worker thread
+    /// is disconnected).
+    pub fn request_persist_flush_barrier(&mut self, out_events: &mut Vec<AppEvent>) {
+        self.persist_flush_nonce = self.persist_flush_nonce.wrapping_add(1).max(1);
+        let nonce = self.persist_flush_nonce;
+        self.pending_flush_barrier_nonce = Some(nonce);
+        self.flush_barrier_submitted_nonce = None;
+        self.persist_flush_completed = false;
+        self.persist_flush_error = None;
+        let _ = self.try_advance_pending_flush_barrier(out_events);
+    }
+
+    fn try_advance_pending_flush_barrier(&mut self, out_events: &mut Vec<AppEvent>) -> bool {
+        let Some(nonce) = self.pending_flush_barrier_nonce else {
+            return false;
+        };
+        if self.flush_barrier_submitted_nonce == Some(nonce) {
+            return false;
+        }
+        if self.envelope_switch_in_flight {
+            return false;
+        }
+        if self.vault_persist_pending || self.vault_dirty {
+            self.vault_dirty = false;
+            self.schedule_async_persist(PersistTarget::Vault, out_events);
+            if self.vault_persist_pending {
+                return false;
+            }
+        }
+        match self
+            .persist_worker
+            .try_submit_raw(PersistJob::FlushBarrier { nonce })
+        {
+            Ok(()) => {
+                self.flush_barrier_submitted_nonce = Some(nonce);
+                true
+            }
+            Err(PersistSubmitError::Full) => {
+                // Keep pending_flush_barrier_nonce set and retry on the next ingest tick.
+                false
+            }
+            Err(PersistSubmitError::Disconnected) => {
+                self.pending_flush_barrier_nonce = None;
+                self.flush_barrier_submitted_nonce = None;
+                self.persist_flush_completed = false;
+                let reason = "后台持久化线程已停止，无法确认数据落盘，已取消重启。".to_owned();
+                self.persist_flush_error = Some(reason.clone());
+                self.last_error = Some(reason.clone());
+                out_events.push(AppEvent::PersistFailed {
+                    target: PersistTarget::Vault,
+                    reason,
+                });
+                true
+            }
+        }
+    }
+
+    /// Consumes the off-UI-thread persist flush completion flag once the barrier has cleared.
+    pub fn take_persist_flush_completed(&mut self) -> bool {
+        std::mem::take(&mut self.persist_flush_completed)
+    }
+
+    /// Consumes any fatal persist flush error (e.g. disconnected background worker) so update
+    /// restart can abort cleanly with a Simplified Chinese message.
+    pub fn take_persist_flush_error(&mut self) -> Option<String> {
+        self.persist_flush_error.take()
+    }
+
     /// Submits a serialized workspace layout snapshot to the background atomic `PersistWorker`
     /// non-blockingly (`try_send`, zero sync I/O on the UI thread).
     pub fn schedule_layout_persist(
@@ -2598,6 +3309,7 @@ fn map_ssh_key_summary(info: ssh_core::LocalSshKeyInfo) -> SshKeySummary {
         fingerprint: info.fingerprint,
         comment: info.comment,
         public_key_openssh: info.public_key_openssh,
+        certificate: info.certificate.map(|certificate| certificate.to_summary()),
     }
 }
 
@@ -2879,6 +3591,10 @@ fn resolve_auth_for_host(
                     SshAuthMethod::PrivateKeyFile {
                         path: expand_tilde(identity, home_dir),
                         passphrase,
+                        certificate_path: merged
+                            .certificate_file
+                            .as_deref()
+                            .map(|p| expand_tilde(p, home_dir)),
                     },
                     totp_mode,
                 )
@@ -2896,6 +3612,10 @@ fn resolve_auth_for_host(
                     SshAuthMethod::Fido2File {
                         path: expand_tilde(identity, home_dir),
                         passphrase,
+                        certificate_path: merged
+                            .certificate_file
+                            .as_deref()
+                            .map(|p| expand_tilde(p, home_dir)),
                         application_override: merged
                             .fido2_application
                             .as_deref()
@@ -2987,6 +3707,65 @@ mod tests {
         assert!(
             start.elapsed() < std::time::Duration::from_secs(3),
             "PersistWorker::drop must never deadlock when queue is saturated"
+        );
+    }
+
+    #[test]
+    fn persist_flush_barrier_never_fails_open_on_envelope_switch_or_disconnect() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let cfg = VaultBootstrapConfig {
+            vault_path: dir.path().join("vault.vard"),
+            home_dir: dir.path().join("home"),
+            secret_store: Arc::new(InMemorySecretStore::new()),
+            argon2_params: Argon2Params::fast_for_tests(),
+        };
+        let mut rt = VaultRuntime::bootstrap(cfg, Arc::new(Mutex::new(None)), 1.0);
+        let mut events = Vec::new();
+
+        // 1. Simulate active envelope switch + deferred WriteVault: FlushBarrier must NOT complete
+        //    or even be submitted until the envelope switch finishes!
+        rt.envelope_switch_in_flight = true;
+        rt.vault_persist_pending = true;
+        rt.request_persist_flush_barrier(&mut events);
+        assert!(rt.pending_flush_barrier_nonce.is_some());
+        assert_eq!(rt.flush_barrier_submitted_nonce, None);
+        assert!(!rt.take_persist_flush_completed());
+        assert!(rt.take_persist_flush_error().is_none());
+
+        // Even while ingest ticks run, barrier stays pending while envelope switch is in flight.
+        rt.ingest(2.0, &mut events);
+        assert!(!rt.take_persist_flush_completed());
+        assert_eq!(rt.flush_barrier_submitted_nonce, None);
+
+        // Once envelope switch clears, ingest flushes deferred WriteVault and submits FlushBarrier,
+        // which then completes cleanly!
+        rt.envelope_switch_in_flight = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut completed = false;
+        while !completed {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for deferred flush barrier"
+            );
+            rt.ingest(3.0, &mut events);
+            if rt.take_persist_flush_completed() {
+                completed = true;
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        assert!(!rt.vault_persist_pending);
+
+        // 2. Disconnected worker must NEVER fail open; must surface a Simplified Chinese error.
+        let _ = rt.persist_worker.tx_jobs.take();
+        rt.request_persist_flush_barrier(&mut events);
+        assert!(!rt.take_persist_flush_completed());
+        let err = rt
+            .take_persist_flush_error()
+            .expect("disconnected worker must report flush error");
+        assert!(
+            err.contains("后台持久化线程已停止"),
+            "expected localized flush error, got: {err}"
         );
     }
 }

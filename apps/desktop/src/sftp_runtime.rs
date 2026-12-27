@@ -123,6 +123,13 @@ impl DesktopSftpRuntime {
         self.host_configs.lock().insert(config.host_id, config);
     }
 
+    /// Returns `true` when `host_id` already has a registered `SshConnectConfig` and attached pool.
+    pub fn has_host_config(&self, host_id: HostId) -> bool {
+        self.tokio_handle.is_some()
+            && self.pool.is_some()
+            && self.host_configs.lock().contains_key(&host_id)
+    }
+
     /// Configures the isolated safe-edit manager (e.g. custom temp root & fast watch interval in
     /// tests).
     pub fn set_safe_edit_config(&self, config: SafeEditConfig) {
@@ -246,8 +253,29 @@ impl DesktopSftpRuntime {
         out
     }
 
+    /// Injects a synthetic `SftpEvent` into the bounded queue (used by integration tests).
+    pub fn inject_event_for_test(&self, event: SftpEvent) {
+        let _ = self.tx_events.try_send(event);
+    }
+
+    /// Emits a non-blocking SFTP error event (for example when a dual-pane peer host cannot be resolved).
+    pub fn emit_error(&self, host_id: HostId, message: String) {
+        let _ = self
+            .tx_events
+            .try_send(SftpEvent::Error { host_id, message });
+        (self.wake)();
+    }
+
     /// Non-blocking dispatch of SFTP `AppCommand`s onto the Tokio runtime during Phase 3 (`React`).
     pub fn handle_command(&mut self, cmd: AppCommand) -> bool {
+        self.handle_command_with_delete(cmd, || {})
+    }
+
+    pub(crate) fn handle_command_with_delete(
+        &mut self,
+        cmd: AppCommand,
+        on_delete: impl FnOnce() + Send + 'static,
+    ) -> bool {
         match cmd {
             AppCommand::SftpNavigate { host_id, path }
             | AppCommand::SftpRefresh { host_id, path } => self.spawn_list_dir(host_id, path),
@@ -266,7 +294,7 @@ impl DesktopSftpRuntime {
                 path,
                 is_dir,
                 recursive,
-            } => self.spawn_delete(host_id, path, is_dir, recursive),
+            } => self.spawn_delete(host_id, path, is_dir, recursive, on_delete),
             AppCommand::SftpChmod {
                 host_id,
                 path,
@@ -288,6 +316,18 @@ impl DesktopSftpRuntime {
                 remote_path,
                 local_dir,
             } => self.spawn_download_dir(host_id, remote_path, local_dir),
+            AppCommand::SftpTransferHostToHost {
+                source_host_id,
+                source_path,
+                dest_host_id,
+                dest_path,
+            } => self.spawn_host_to_host_transfer(
+                source_host_id,
+                source_path,
+                dest_host_id,
+                dest_path,
+            ),
+            AppCommand::SftpListLocalDir { path } => self.spawn_list_local_dir(path),
             AppCommand::SftpResumeTransfer { transfer_id } => {
                 let Some(item) = self
                     .transfer_manager
@@ -297,7 +337,13 @@ impl DesktopSftpRuntime {
                 else {
                     return false;
                 };
-                self.spawn_resume(item.host_id, transfer_id)
+                if item.direction == app_kernel::SftpTransferDirection::HostToHost
+                    && let Some(dest_host_id) = item.peer_host_id
+                {
+                    self.spawn_resume_host_to_host(item.host_id, dest_host_id, transfer_id)
+                } else {
+                    self.spawn_resume(item.host_id, transfer_id)
+                }
             }
             AppCommand::SftpCancelTransfer { transfer_id } => {
                 self.transfer_manager.cancel_transfer(transfer_id)
@@ -419,7 +465,14 @@ impl DesktopSftpRuntime {
         true
     }
 
-    fn spawn_delete(&self, host_id: HostId, path: String, is_dir: bool, recursive: bool) -> bool {
+    fn spawn_delete(
+        &self,
+        host_id: HostId,
+        path: String,
+        is_dir: bool,
+        recursive: bool,
+        on_delete: impl FnOnce() + Send + 'static,
+    ) -> bool {
         let Some((rt, pool, cfg)) = self.host_dispatch_context(host_id) else {
             return false;
         };
@@ -437,6 +490,9 @@ impl DesktopSftpRuntime {
                 }
             }
             .await;
+            if res.is_ok() {
+                on_delete();
+            }
             emit_mutation_result(&tx, &wake, host_id, refresh_path, res).await;
         });
         true
@@ -635,6 +691,158 @@ impl DesktopSftpRuntime {
             }
         });
         true
+    }
+
+    fn spawn_host_to_host_transfer(
+        &self,
+        source_host_id: HostId,
+        source_path: String,
+        dest_host_id: HostId,
+        dest_path: String,
+    ) -> bool {
+        let Some((rt, pool, source_cfg)) = self.host_dispatch_context(source_host_id) else {
+            return false;
+        };
+        let Some((_rt2, _pool2, dest_cfg)) = self.host_dispatch_context(dest_host_id) else {
+            return false;
+        };
+        let clients = Arc::clone(&self.clients);
+        let tx = self.tx_events.clone();
+        let wake = Arc::clone(&self.wake);
+        let manager = self.transfer_manager.clone();
+        let rt_inner = rt.clone();
+        rt.spawn(async move {
+            let source_res = get_or_open_client(&clients, &pool, &source_cfg, &tx, &wake).await;
+            let dest_res = get_or_open_client(&clients, &pool, &dest_cfg, &tx, &wake).await;
+            match (source_res, dest_res) {
+                (Ok(source_client), Ok(dest_client)) => {
+                    manager.enqueue_remote_to_remote(
+                        &rt_inner,
+                        source_client,
+                        source_path,
+                        dest_client,
+                        dest_path,
+                        TransferOptions::fresh(),
+                    );
+                }
+                (Err(err), _) => {
+                    emit_async(
+                        &tx,
+                        &wake,
+                        SftpEvent::Error {
+                            host_id: source_host_id,
+                            message: err.to_string(),
+                        },
+                    )
+                    .await;
+                }
+                (_, Err(err)) => {
+                    emit_async(
+                        &tx,
+                        &wake,
+                        SftpEvent::Error {
+                            host_id: dest_host_id,
+                            message: err.to_string(),
+                        },
+                    )
+                    .await;
+                }
+            }
+        });
+        true
+    }
+
+    fn spawn_resume_host_to_host(
+        &self,
+        source_host_id: HostId,
+        dest_host_id: HostId,
+        transfer_id: app_kernel::SftpTransferId,
+    ) -> bool {
+        let Some((rt, pool, source_cfg)) = self.host_dispatch_context(source_host_id) else {
+            return false;
+        };
+        let Some((_rt2, _pool2, dest_cfg)) = self.host_dispatch_context(dest_host_id) else {
+            return false;
+        };
+        let clients = Arc::clone(&self.clients);
+        let tx = self.tx_events.clone();
+        let wake = Arc::clone(&self.wake);
+        let manager = self.transfer_manager.clone();
+        let rt_inner = rt.clone();
+        rt.spawn(async move {
+            match (
+                get_or_open_client(&clients, &pool, &source_cfg, &tx, &wake).await,
+                get_or_open_client(&clients, &pool, &dest_cfg, &tx, &wake).await,
+            ) {
+                (Ok(source_client), Ok(dest_client)) => {
+                    if let Err(err) = manager.resume_remote_to_remote_transfer(
+                        &rt_inner,
+                        transfer_id,
+                        source_client,
+                        dest_client,
+                    ) {
+                        emit_async(
+                            &tx,
+                            &wake,
+                            SftpEvent::Error {
+                                host_id: source_host_id,
+                                message: err.to_string(),
+                            },
+                        )
+                        .await;
+                    }
+                }
+                (Err(err), _) => {
+                    emit_async(
+                        &tx,
+                        &wake,
+                        SftpEvent::Error {
+                            host_id: source_host_id,
+                            message: err.to_string(),
+                        },
+                    )
+                    .await;
+                }
+                (_, Err(err)) => {
+                    emit_async(
+                        &tx,
+                        &wake,
+                        SftpEvent::Error {
+                            host_id: dest_host_id,
+                            message: err.to_string(),
+                        },
+                    )
+                    .await;
+                }
+            }
+        });
+        true
+    }
+
+    fn spawn_list_local_dir(&self, path: PathBuf) -> bool {
+        let tx = self.tx_events.clone();
+        let wake = Arc::clone(&self.wake);
+        let run_blocking = move || {
+            let result = read_local_dir_entries(&path);
+            let event = match result {
+                Ok(entries) => SftpEvent::LocalDirectoryListed { path, entries },
+                Err(err) => SftpEvent::LocalError {
+                    path,
+                    message: format!("无法读取本地目录：{err}"),
+                },
+            };
+            let _ = tx.try_send(event);
+            (wake)();
+        };
+        if let Some(rt) = &self.tokio_handle {
+            rt.spawn_blocking(run_blocking);
+            true
+        } else {
+            std::thread::Builder::new()
+                .name("vard-sftp-local-ls".into())
+                .spawn(run_blocking)
+                .is_ok()
+        }
     }
 
     fn spawn_resume(&self, host_id: HostId, transfer_id: app_kernel::SftpTransferId) -> bool {
@@ -876,6 +1084,52 @@ async fn emit_async(
 ) {
     let _ = tx.send(event).await;
     wake();
+}
+
+fn read_local_dir_entries(path: &std::path::Path) -> std::io::Result<Vec<app_kernel::SftpEntry>> {
+    let mut entries = Vec::new();
+    for entry in std::fs::read_dir(path)? {
+        let Ok(entry) = entry else { continue };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.is_empty() || name == "." || name == ".." {
+            continue;
+        }
+        let full_path = entry.path();
+        let meta = match entry.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        let kind = if meta.is_dir() {
+            app_kernel::SftpEntryKind::Directory
+        } else if meta.is_file() {
+            app_kernel::SftpEntryKind::File
+        } else {
+            app_kernel::SftpEntryKind::Other
+        };
+        let modified_epoch_secs = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs());
+        entries.push(app_kernel::SftpEntry {
+            name,
+            path: full_path.to_string_lossy().into_owned(),
+            kind,
+            size: if meta.is_dir() { 0 } else { meta.len() },
+            modified_epoch_secs,
+            permissions: None,
+            symlink_target: None,
+            symlink_target_is_dir: None,
+        });
+    }
+    entries.sort_by(|a, b| {
+        b.is_dir().cmp(&a.is_dir()).then_with(|| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        })
+    });
+    Ok(entries)
 }
 
 fn make_wake(waker_slot: Arc<Mutex<Option<Waker>>>) -> Arc<dyn Fn() + Send + Sync> {

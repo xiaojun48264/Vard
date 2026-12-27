@@ -15,11 +15,21 @@
 
 mod auto_expect;
 mod danger_guard;
+pub mod extensions;
+pub mod host_provider;
 pub mod hot_reload;
 mod log_highlighter;
+pub mod manifest;
+pub mod registry;
 pub mod vm;
 
-pub use app_kernel::{DangerSeverity, PluginKind};
+pub use app_kernel::{
+    DangerSeverity, DiscoveredPluginSummary, HostProviderRefreshResult, HostProviderStatusSummary,
+    PluginCapability, PluginCommandContribution, PluginHostEntry, PluginHoverAction,
+    PluginHoverCardProjection, PluginKind, PluginManifest, PluginManifestValidationError,
+    PluginSafeAction, PluginSafeActionError, PluginTrustRecord, PluginTrustState,
+    validate_plugin_manifest,
+};
 pub use auto_expect::{
     AutoExpectContext, AutoExpectDecision, AutoExpectRateLimitConfig, AutoExpectStage,
     DEFAULT_AUTO_EXPECT_JS, built_in_auto_expect_rules,
@@ -28,29 +38,51 @@ pub use danger_guard::{
     DEFAULT_DANGER_GUARD_JS, DangerCheckContext, DangerGuardVerdict, built_in_danger_guard_rules,
     validate_custom_danger_pattern,
 };
-pub use hot_reload::{PluginHotReloader, ReloadedPluginSource};
+pub use extensions::{PluginCommandContext, TerminalHoverContext, extract_hover_token_from_row};
+pub use host_provider::{
+    HostProviderContext, HostProviderInput, MAX_HOSTS_PER_PROVIDER, MAX_PROVIDER_JUMP_HOPS,
+    MAX_PROVIDER_STRING_BYTES, MAX_PROVIDER_TAGS, evaluate_host_provider, evaluate_host_providers,
+    extract_trusted_host_providers,
+};
+pub use hot_reload::{PluginHotReloader, ReloadScanBatch, ReloadedPluginSource};
 pub use log_highlighter::{
     DEFAULT_LOG_HIGHLIGHTER_JS, HighlightCacheStats, PaneHighlightCache,
     built_in_log_highlighter_rules, validate_custom_log_keyword,
 };
-pub use vm::{SyncPluginVm, VmLimits};
+pub use manifest::{
+    DiscoveredPlugin, MAX_PLUGIN_ENTRY_BYTES, MAX_PLUGIN_MANIFEST_BYTES,
+    PLUGIN_DIGEST_DOMAIN_SEPARATOR, USER_PLUGINS_DIR_ENV, approve_plugin_trust,
+    approve_plugin_trust_record, compute_plugin_sha256, default_user_plugins_dir,
+    evaluate_trust_state, resolve_user_plugins_dir_with, revoke_plugin_trust,
+    scan_all_plugin_roots, scan_plugin_dir, scan_plugins_root, set_trusted_plugin_enabled,
+};
+pub use registry::{PluginRegistry, RegistrySyncOutcome};
+pub use vm::{SyncPluginVm, TERMINAL_HOVER_MAX_STEPS, TERMINAL_HOVER_SLICE_MS, VmLimits};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use app_kernel::{PaneId, PluginRuntimeStatusProjection, PluginSettings, RowHighlightSpan};
+use app_kernel::{
+    DEFAULT_PLUGIN_PRIORITY, PaneId, PluginRuntimeStatusProjection, PluginSettings,
+    RowHighlightSpan,
+};
 use thiserror::Error;
 use vt_core::ViewportRow;
 
-use crate::auto_expect::{AutoExpectPlugin, AutoExpectRateLimiter, RawAutoExpectMatch};
+use crate::auto_expect::{
+    AutoExpectPlugin, AutoExpectRateLimiter, RawAutoExpectMatch, decode_auto_expect,
+    is_openssh_host_key_tofu_prompt,
+};
 use crate::danger_guard::{
-    CompiledDangerRule, DangerGuardPlugin, check_custom_danger_rules, compile_custom_danger_rules,
+    CompiledDangerRule, DangerGuardPlugin, aggregate_danger_verdicts, check_custom_danger_rules,
+    compile_custom_danger_rules, decode_verdict,
 };
 use crate::log_highlighter::{
-    CompiledLogHighlightRule, LogHighlighterPlugin, compile_custom_log_rules,
-    extract_row_text_and_col_map, merge_custom_log_spans,
+    CompiledLogHighlightRule, LogHighlighterPlugin, build_highlight_row_arg,
+    collect_custom_log_spans, compile_custom_log_rules, decode_highlight_spans,
+    extract_row_text_and_col_map, merge_non_overlapping_spans,
 };
 
 /// Errors produced when compiling, loading, or invoking a Psychoscript plugin.
@@ -77,7 +109,10 @@ pub struct PluginRuntimeConfig {
     pub max_heap_bytes: usize,
     /// Optional root directory containing `<plugin>/index.js` (falls back to bundled defaults).
     pub plugins_dir: Option<PathBuf>,
-    /// Enable background `--plugin-hot` reload watching `plugins_dir`.
+    /// Optional user plugins root directory (`~/.vard/plugins` or `VARD_USER_PLUGINS_DIR`) scanned
+    /// strictly off the UI thread for `<id>/plugin.json` external plugins (`ADR-0006`).
+    pub user_plugins_dir: Option<PathBuf>,
+    /// Enable background `--plugin-hot` reload polling.
     pub hot_reload: bool,
     /// Background polling interval for `--plugin-hot` file change detection.
     pub hot_reload_poll_interval: Duration,
@@ -93,6 +128,7 @@ impl Default for PluginRuntimeConfig {
             slice_ms: vm.slice_ms,
             max_heap_bytes: vm.max_heap_bytes,
             plugins_dir: None,
+            user_plugins_dir: None,
             hot_reload: false,
             hot_reload_poll_interval: Duration::from_millis(120),
             auto_expect_rate_limit: AutoExpectRateLimitConfig::default(),
@@ -123,11 +159,16 @@ pub struct PluginRuntime {
     compiled_custom_danger_rules: Vec<CompiledDangerRule>,
     compiled_custom_log_rules: Vec<CompiledLogHighlightRule>,
     plugins_dir: Option<PathBuf>,
+    user_plugins_dir: Option<PathBuf>,
     hot_reload_active: bool,
     hot_reloader: Option<PluginHotReloader>,
+    discovered_plugins: Vec<DiscoveredPlugin>,
+    registry: PluginRegistry,
     reload_generation: u64,
     log_highlighter_generation: u64,
     auto_expect_generation: u64,
+    commands_generation: u64,
+    terminal_hover_generation: u64,
     last_reload_epoch_secs: Option<u64>,
     last_reload_error: Option<String>,
 }
@@ -198,17 +239,21 @@ impl PluginRuntime {
         }
 
         let plugins_dir = config.plugins_dir.clone();
+        let user_plugins_dir = config.user_plugins_dir.clone();
         let hot_reload_active = config.hot_reload && plugins_dir.is_some();
-        let hot_reloader = plugins_dir.clone().map(|dir| {
-            PluginHotReloader::spawn_with_mode(
-                dir,
+        let hot_reloader = if plugins_dir.is_some() || user_plugins_dir.is_some() {
+            Some(PluginHotReloader::spawn_with_discovery(
+                plugins_dir.clone(),
+                user_plugins_dir.clone(),
                 PluginKind::ALL.to_vec(),
                 config.hot_reload_poll_interval,
                 initial_map,
                 wake,
                 config.hot_reload,
-            )
-        });
+            ))
+        } else {
+            None
+        };
 
         Ok(Self {
             limits,
@@ -220,11 +265,16 @@ impl PluginRuntime {
             compiled_custom_danger_rules: Vec::new(),
             compiled_custom_log_rules: Vec::new(),
             plugins_dir,
+            user_plugins_dir,
             hot_reload_active,
             hot_reloader,
+            discovered_plugins: Vec::new(),
+            registry: PluginRegistry::new(),
             reload_generation: 0,
             log_highlighter_generation: 0,
             auto_expect_generation: 0,
+            commands_generation: 0,
+            terminal_hover_generation: 0,
             last_reload_epoch_secs: None,
             last_reload_error,
         })
@@ -250,30 +300,123 @@ impl PluginRuntime {
         self.plugins_dir.as_deref()
     }
 
-    /// Triggers a non-blocking background reload from `plugins_dir` over a bounded channel.
-    /// Returns `false` when using bundled defaults (no local plugin directory configured).
+    /// Configured user plugin directory (`~/.vard/plugins` or `VARD_USER_PLUGINS_DIR`), if any.
+    pub fn user_plugins_dir(&self) -> Option<&Path> {
+        self.user_plugins_dir.as_deref()
+    }
+
+    /// Raw background-discovered plugin candidates currently known to the runtime.
+    pub fn discovered_plugins(&self) -> &[DiscoveredPlugin] {
+        &self.discovered_plugins
+    }
+
+    /// Returns only valid external plugins that are explicitly trusted (SHA-256 + capabilities
+    /// match persisted [`PluginSettings`]) and currently enabled.
+    ///
+    /// Untrusted (`PendingTrust`), modified (`ModifiedNeedsReapproval`), or invalid plugins are
+    /// strictly excluded and are never compiled or evaluated in `SyncPluginVm`.
+    pub fn trusted_external_plugins(&self) -> Vec<&DiscoveredPlugin> {
+        self.discovered_plugins
+            .iter()
+            .filter(|plugin| plugin.is_trusted_external_and_enabled(&self.settings))
+            .collect()
+    }
+
+    /// Triggers a non-blocking background reload/rescan over a bounded channel.
+    /// Returns `false` when no local or user plugin directory is configured.
     pub fn trigger_manual_reload(&self) -> bool {
         self.hot_reloader
             .as_ref()
             .is_some_and(PluginHotReloader::trigger_manual_reload)
     }
 
+    /// Returns trusted, enabled external plugins declaring [`PluginCapability::HostProvider`]
+    /// packaged as credential-free [`HostProviderInput`]s for off-UI-thread background refresh.
+    pub fn trusted_host_provider_inputs(&self) -> Vec<HostProviderInput> {
+        extract_trusted_host_providers(&self.discovered_plugins, &self.settings)
+    }
+
+    /// Active VM execution limits applied to plugin sandboxes.
+    pub fn vm_limits(&self) -> VmLimits {
+        self.limits
+    }
+
     /// Read-only status projection for Settings → 插件与安全 UI.
     pub fn status_projection(&self) -> PluginRuntimeStatusProjection {
+        let discovered_plugins = self
+            .discovered_plugins
+            .iter()
+            .map(|plugin| {
+                let mut summary = plugin.to_summary(&self.settings);
+                summary.runtime_error = self.registry.plugin_error(&summary.id).map(str::to_owned);
+                summary
+            })
+            .collect();
         PluginRuntimeStatusProjection {
             plugins_dir: self.plugins_dir.clone(),
+            user_plugins_dir: self.user_plugins_dir.clone(),
             hot_reload_active: self.hot_reload_active,
             reload_generation: self.reload_generation,
             last_reload_epoch_secs: self.last_reload_epoch_secs,
             last_reload_error: self.last_reload_error.clone(),
+            discovered_plugins,
+            host_providers: Vec::new(),
         }
     }
 
-    /// Phase 1 (`Ingest`): non-blockingly drains reloaded JS sources produced by the background
-    /// `PluginHotReloader` thread and swaps VMs atomically.
+    /// Mounted external plugin IDs in deterministic `(priority, plugin_id)` order.
+    pub fn loaded_external_plugin_ids(&self) -> &[String] {
+        self.registry.ordered_plugin_ids()
+    }
+
+    /// Latest compile, export, runtime, or budget error recorded for external plugin `plugin_id`.
+    pub fn external_plugin_error(&self, plugin_id: &str) -> Option<&str> {
+        self.registry.plugin_error(plugin_id)
+    }
+
+    /// Replaces in-memory discovered plugins and optional synthetic runtime diagnostics for
+    /// hermetic headless scenes and UI tests without touching disk.
+    pub fn seed_discovered_plugins_for_scene(
+        &mut self,
+        user_plugins_dir: Option<PathBuf>,
+        discovered: Vec<DiscoveredPlugin>,
+        runtime_errors: &[(&str, &str)],
+    ) {
+        self.hot_reloader = None;
+        self.hot_reload_active = false;
+        self.user_plugins_dir = user_plugins_dir;
+        self.discovered_plugins = discovered;
+        let _ = self.sync_external_plugins();
+        for &(plugin_id, message) in runtime_errors {
+            self.registry.record_plugin_error(plugin_id, message);
+        }
+    }
+
+    fn sync_external_plugins(&mut self) -> RegistrySyncOutcome {
+        let outcome = self
+            .registry
+            .sync(&self.discovered_plugins, &self.settings, self.limits);
+        if outcome.log_highlighter_changed {
+            self.log_highlighter_generation = self.log_highlighter_generation.saturating_add(1);
+        }
+        if outcome.auto_expect_changed {
+            self.auto_expect_generation = self.auto_expect_generation.saturating_add(1);
+        }
+        if outcome.commands_changed {
+            self.commands_generation = self.commands_generation.saturating_add(1);
+        }
+        if outcome.terminal_hover_changed {
+            self.terminal_hover_generation = self.terminal_hover_generation.saturating_add(1);
+        }
+        outcome
+    }
+
+    /// Phase 1 (`Ingest`): non-blockingly drains reloaded built-in JS sources and discovered
+    /// external plugin metadata produced by the background `PluginHotReloader` thread.
     ///
-    /// Performs ZERO disk I/O on the calling (Rune UI) thread. Returns `true` if at least one
-    /// plugin reload event was processed (whether applied or recorded as a fail-safe error).
+    /// Performs ZERO disk I/O on the calling (Rune UI) thread, and NEVER compiles or executes
+    /// untrusted/modified external plugin scripts (`ADR-0006`). Returns `true` if at least one
+    /// background scan batch was processed.
     pub fn ingest_hot_reloads(&mut self) -> bool {
         let Some(reloader) = &self.hot_reloader else {
             return false;
@@ -284,6 +427,7 @@ impl PluginRuntime {
         }
         for batch in batches {
             let mut any_succeeded = false;
+            let had_sources = !batch.sources.is_empty();
             let mut batch_error = batch.error;
             for ev in batch.sources {
                 let res = match ev.kind {
@@ -311,17 +455,27 @@ impl PluginRuntime {
                     Err(err) => batch_error = Some(err.to_string()),
                 }
             }
+            if let Some(discovered) = batch.discovered_plugins {
+                self.discovered_plugins = discovered;
+                let sync_outcome = self.sync_external_plugins();
+                if sync_outcome.any_loaded {
+                    any_succeeded = true;
+                }
+            }
             if any_succeeded {
                 self.reload_generation = self.reload_generation.saturating_add(1);
                 self.last_reload_epoch_secs = Some(current_unix_epoch_secs());
             }
-            self.last_reload_error = batch_error;
+            if batch.manual || had_sources || batch_error.is_some() {
+                self.last_reload_error = batch_error;
+            }
         }
         true
     }
 
-    /// Applies persisted [`PluginSettings`] (enablement flags and custom rules), recompiling
-    /// custom rules and bumping `log_highlighter_generation` when highlighter config changes.
+    /// Applies persisted [`PluginSettings`] (enablement flags, custom rules, and SHA-256 TOFU
+    /// trust approvals), synchronizing mounted external plugins and bumping generations when active
+    /// highlighter or auto-expect pipelines change.
     pub fn apply_settings(&mut self, settings: PluginSettings) {
         let log_changed = self.settings.log_highlighter_enabled != settings.log_highlighter_enabled
             || self.settings.custom_log_highlight_rules != settings.custom_log_highlight_rules;
@@ -330,7 +484,8 @@ impl PluginRuntime {
         self.compiled_custom_log_rules =
             compile_custom_log_rules(&settings.custom_log_highlight_rules);
         self.settings = settings;
-        if log_changed {
+        let sync_outcome = self.sync_external_plugins();
+        if log_changed && !sync_outcome.log_highlighter_changed {
             self.log_highlighter_generation = self.log_highlighter_generation.saturating_add(1);
         }
     }
@@ -345,31 +500,182 @@ impl PluginRuntime {
         self.settings.is_enabled(kind)
     }
 
-    /// Synchronously evaluates **Danger Guard** for one outgoing command context.
+    /// Returns `true` if the built-in `log-highlighter` is enabled OR at least one trusted
+    /// external plugin declaring `PluginCapability::LogHighlighter` is mounted.
+    pub fn has_active_log_highlighter(&self) -> bool {
+        self.settings.log_highlighter_enabled
+            || self
+                .registry
+                .has_capability(PluginCapability::LogHighlighter)
+    }
+
+    /// Returns `true` if the built-in `auto-expect` is enabled OR at least one trusted
+    /// external plugin declaring `PluginCapability::AutoExpect` is mounted.
+    pub fn has_active_auto_expect(&self) -> bool {
+        self.settings.auto_expect_enabled
+            || self.registry.has_capability(PluginCapability::AutoExpect)
+    }
+
+    /// Returns `true` if at least one trusted enabled external plugin declaring
+    /// `PluginCapability::Commands` is mounted.
+    pub fn has_active_commands_plugins(&self) -> bool {
+        self.registry.has_capability(PluginCapability::Commands)
+    }
+
+    /// Returns `true` if at least one trusted enabled external plugin declaring
+    /// `PluginCapability::TerminalHover` is mounted.
+    pub fn has_active_terminal_hover_plugins(&self) -> bool {
+        self.registry
+            .has_capability(PluginCapability::TerminalHover)
+    }
+
+    /// Synchronously collects validated `Cmd/Ctrl+K` command contributions from all mounted
+    /// trusted external plugins declaring `PluginCapability::Commands` in deterministic
+    /// `(priority, plugin_id)` order.
+    pub fn collect_commands(
+        &mut self,
+        ctx: &PluginCommandContext,
+    ) -> Vec<PluginCommandContribution> {
+        let external_ids = self
+            .registry
+            .ids_with_capability(PluginCapability::Commands);
+        if external_ids.is_empty() {
+            return Vec::new();
+        }
+        let arg = ctx.to_data();
+        let mut out = Vec::new();
+        for (plugin_id, _priority) in external_ids {
+            if !self.registry.has_export(&plugin_id, "listCommands") {
+                continue;
+            }
+            match self.registry.call_export(&plugin_id, "listCommands", &arg) {
+                Ok(raw) => match extensions::decode_command_contributions(&raw, &plugin_id) {
+                    Ok((commands, item_err)) => {
+                        if let Some(err) = item_err {
+                            self.registry.record_plugin_error(&plugin_id, err);
+                        }
+                        out.extend(commands);
+                    }
+                    Err(err) => self
+                        .registry
+                        .record_plugin_error(&plugin_id, err.to_string()),
+                },
+                Err(_) => {
+                    // Fault isolated per plugin; diagnostic already recorded by PluginRegistry.
+                }
+            }
+        }
+        out
+    }
+
+    /// Synchronously evaluates all mounted trusted external plugins declaring
+    /// `PluginCapability::TerminalHover` in deterministic `(priority, plugin_id)` order using
+    /// each plugin's tight microsecond-scale VM budget (`max_steps <= 25_000`, `slice_ms <= 5`).
+    ///
+    /// Returns the first validated `HoverCard` projection matched, isolating errors and budget
+    /// violations per plugin.
+    pub fn recognize_terminal_hover(
+        &mut self,
+        ctx: &TerminalHoverContext,
+    ) -> Option<PluginHoverCardProjection> {
+        if ctx.token.trim().is_empty() {
+            return None;
+        }
+        let external_ids = self
+            .registry
+            .ids_with_capability(PluginCapability::TerminalHover);
+        if external_ids.is_empty() {
+            return None;
+        }
+        let arg = ctx.to_data();
+        for (plugin_id, _priority) in external_ids {
+            if !self.registry.has_hover_export(&plugin_id, "recognizeHover") {
+                continue;
+            }
+            match self
+                .registry
+                .call_hover_export(&plugin_id, "recognizeHover", &arg)
+            {
+                Ok(raw) => match extensions::decode_hover_card(
+                    &raw,
+                    &plugin_id,
+                    ctx.token_start_col,
+                    ctx.token_end_col,
+                ) {
+                    Ok(Some(card)) => return Some(card),
+                    Ok(None) => {}
+                    Err(err) => self
+                        .registry
+                        .record_plugin_error(&plugin_id, err.to_string()),
+                },
+                Err(_) => {
+                    // Fault isolated per plugin; diagnostic already recorded by PluginRegistry.
+                }
+            }
+        }
+        None
+    }
+
+    /// Synchronously evaluates the **Danger Guard** pipeline for one outgoing command context:
+    /// built-in safety floor (when enabled) + custom regex rules + all mounted trusted external
+    /// plugins declaring `PluginCapability::DangerGuard` in `(priority, plugin_id)` order.
+    ///
+    /// External plugins can ONLY add blocks or escalate [`DangerSeverity`]; they can NEVER
+    /// downgrade or bypass a built-in `Block` verdict (`ADR-0004`, `ADR-0006`, Red Line #6).
     pub fn check_danger(
         &mut self,
         ctx: &DangerCheckContext,
     ) -> Result<DangerGuardVerdict, PluginError> {
-        if !self.settings.danger_guard_enabled {
+        if !ctx.should_inspect() {
             return Ok(DangerGuardVerdict::Allow);
         }
-        let built_in = self.danger_guard.check(ctx)?;
-        if matches!(built_in, DangerGuardVerdict::Block { .. }) {
-            return Ok(built_in);
+
+        let mut blocks = Vec::new();
+        if self.settings.danger_guard_enabled {
+            let built_in = self.danger_guard.check(ctx)?;
+            if matches!(built_in, DangerGuardVerdict::Block { .. }) {
+                blocks.push(built_in);
+            }
+            blocks.extend(check_custom_danger_rules(
+                &self.compiled_custom_danger_rules,
+                ctx,
+            ));
         }
-        Ok(check_custom_danger_rules(
-            &self.compiled_custom_danger_rules,
-            ctx,
-        ))
+
+        let external_ids = self
+            .registry
+            .ids_with_capability(PluginCapability::DangerGuard);
+        if !external_ids.is_empty() {
+            let arg = ctx.to_data();
+            for (plugin_id, _priority) in external_ids {
+                match self.registry.call_export(&plugin_id, "checkCommand", &arg) {
+                    Ok(raw) => match decode_verdict(&raw, &plugin_id) {
+                        Ok(verdict @ DangerGuardVerdict::Block { .. }) => blocks.push(verdict),
+                        Ok(DangerGuardVerdict::Allow) => {}
+                        Err(err) => self
+                            .registry
+                            .record_plugin_error(&plugin_id, err.to_string()),
+                    },
+                    Err(_) => {
+                        // Error already recorded per plugin by PluginRegistry::call_export;
+                        // isolate fault so sibling plugins and built-in floor continue cleanly.
+                    }
+                }
+            }
+        }
+
+        Ok(aggregate_danger_verdicts(blocks))
     }
 
     /// Synchronously highlights one dirty visible terminal [`ViewportRow`] with column-bounded
-    /// [`RowHighlightSpan`]s (accounting for wide CJK cells).
+    /// [`RowHighlightSpan`]s (accounting for wide CJK cells), chaining custom keyword rules,
+    /// built-in `log-highlighter` (priority 100), and all mounted trusted external
+    /// `log-highlighter` plugins in deterministic `(priority, plugin_id)` order.
     pub fn highlight_viewport_row(
         &mut self,
         vrow: &ViewportRow,
     ) -> Result<Vec<RowHighlightSpan>, PluginError> {
-        if !self.settings.log_highlighter_enabled {
+        if !self.has_active_log_highlighter() {
             return Ok(Vec::new());
         }
         let (text, utf16_to_col) = extract_row_text_and_col_map(vrow);
@@ -377,32 +683,146 @@ impl PluginRuntime {
             return Ok(Vec::new());
         }
         let max_col = vrow.cells.len().min(usize::from(u16::MAX)) as u16;
-        let built_in = self
-            .log_highlighter
-            .highlight_extracted(&text, &utf16_to_col, max_col)?;
-        Ok(merge_custom_log_spans(
-            &text,
-            &utf16_to_col,
-            max_col,
-            built_in,
-            &self.compiled_custom_log_rules,
-        ))
+        let mut accepted = Vec::new();
+
+        if self.settings.log_highlighter_enabled {
+            let custom = collect_custom_log_spans(
+                &text,
+                &utf16_to_col,
+                max_col,
+                &self.compiled_custom_log_rules,
+            );
+            merge_non_overlapping_spans(&mut accepted, custom);
+        }
+
+        let external_ids = self
+            .registry
+            .ids_with_capability(PluginCapability::LogHighlighter);
+        let arg = (!external_ids.is_empty()).then(|| build_highlight_row_arg(&text, max_col));
+
+        for (plugin_id, priority) in &external_ids {
+            if *priority >= DEFAULT_PLUGIN_PRIORITY {
+                continue;
+            }
+            if let Some(arg) = arg.as_ref() {
+                self.run_external_highlighter(
+                    plugin_id,
+                    arg,
+                    &utf16_to_col,
+                    max_col,
+                    &mut accepted,
+                );
+            }
+        }
+
+        if self.settings.log_highlighter_enabled {
+            let built_in =
+                self.log_highlighter
+                    .highlight_extracted(&text, &utf16_to_col, max_col)?;
+            merge_non_overlapping_spans(&mut accepted, built_in);
+        }
+
+        for (plugin_id, priority) in &external_ids {
+            if *priority < DEFAULT_PLUGIN_PRIORITY {
+                continue;
+            }
+            if let Some(arg) = arg.as_ref() {
+                self.run_external_highlighter(
+                    plugin_id,
+                    arg,
+                    &utf16_to_col,
+                    max_col,
+                    &mut accepted,
+                );
+            }
+        }
+
+        accepted.sort_by_key(|s| (s.start_col, s.end_col));
+        Ok(accepted)
     }
 
-    /// Synchronously evaluates controlled `auto-expect` against one gated output line, enforcing
-    /// both the stage safety gate (`Inactive` -> immediate `NoMatch`) and anti-loop rate limits.
+    fn run_external_highlighter(
+        &mut self,
+        plugin_id: &str,
+        arg: &rune_psychoscript::Data,
+        utf16_to_col: &[u16],
+        max_col: u16,
+        accepted: &mut Vec<RowHighlightSpan>,
+    ) {
+        match self.registry.call_export(plugin_id, "highlightRow", arg) {
+            Ok(raw) => match decode_highlight_spans(&raw, utf16_to_col, max_col) {
+                Ok(spans) => merge_non_overlapping_spans(accepted, spans),
+                Err(err) => self
+                    .registry
+                    .record_plugin_error(plugin_id, err.to_string()),
+            },
+            Err(_) => {
+                // Fault isolated per plugin; error already recorded in PluginRegistry.
+            }
+        }
+    }
+
+    /// Synchronously evaluates controlled `auto-expect` across built-in (priority 100) and all
+    /// mounted trusted external `auto-expect` plugins in deterministic `(priority, plugin_id)`
+    /// order, strictly under the [`AutoExpectStage`] gate and shared [`AutoExpectRateLimiter`]
+    /// (first matching `Send` wins after rate-limit check).
     pub fn evaluate_auto_expect(
         &mut self,
         ctx: &AutoExpectContext,
         now_secs: f64,
     ) -> Result<AutoExpectDecision, PluginError> {
-        if !self.settings.auto_expect_enabled
+        // Hard Rust-side guard: NEVER auto-answer OpenSSH unknown host-key TOFU prompts
+        // (`yes/no`) in either built-in or external plugins (Red Line #7, ADR-0006).
+        if is_openssh_host_key_tofu_prompt(&ctx.line) {
+            return Ok(AutoExpectDecision::NoMatch);
+        }
+
+        if !self.has_active_auto_expect()
             || ctx.stage == AutoExpectStage::Inactive
             || ctx.line.trim().is_empty()
         {
             return Ok(AutoExpectDecision::NoMatch);
         }
-        match self.auto_expect.match_line(ctx)? {
+
+        let external_ids = self
+            .registry
+            .ids_with_capability(PluginCapability::AutoExpect);
+        // Vault-derived `totpCode` is strictly isolated to the bundled built-in `auto-expect`
+        // VM; external plugins receive credential-free context (`to_external_data`).
+        let arg = (!external_ids.is_empty()).then(|| ctx.to_external_data());
+
+        let mut matched = RawAutoExpectMatch::None;
+        for (plugin_id, priority) in &external_ids {
+            if *priority >= DEFAULT_PLUGIN_PRIORITY {
+                continue;
+            }
+            if let Some(arg) = arg.as_ref()
+                && let Some(found) = self.run_external_auto_expect(plugin_id, arg)
+            {
+                matched = found;
+                break;
+            }
+        }
+
+        if matches!(matched, RawAutoExpectMatch::None) && self.settings.auto_expect_enabled {
+            matched = self.auto_expect.match_line(ctx)?;
+        }
+
+        if matches!(matched, RawAutoExpectMatch::None) {
+            for (plugin_id, priority) in &external_ids {
+                if *priority < DEFAULT_PLUGIN_PRIORITY {
+                    continue;
+                }
+                if let Some(arg) = arg.as_ref()
+                    && let Some(found) = self.run_external_auto_expect(plugin_id, arg)
+                {
+                    matched = found;
+                    break;
+                }
+            }
+        }
+
+        match matched {
             RawAutoExpectMatch::None => Ok(AutoExpectDecision::NoMatch),
             RawAutoExpectMatch::Send {
                 rule_id,
@@ -423,6 +843,28 @@ impl PluginRuntime {
                     reason,
                 }),
             },
+        }
+    }
+
+    fn run_external_auto_expect(
+        &mut self,
+        plugin_id: &str,
+        arg: &rune_psychoscript::Data,
+    ) -> Option<RawAutoExpectMatch> {
+        match self.registry.call_export(plugin_id, "matchOutputLine", arg) {
+            Ok(raw) => match decode_auto_expect(&raw, plugin_id) {
+                Ok(found @ RawAutoExpectMatch::Send { .. }) => Some(found),
+                Ok(RawAutoExpectMatch::None) => None,
+                Err(err) => {
+                    self.registry
+                        .record_plugin_error(plugin_id, err.to_string());
+                    None
+                }
+            },
+            Err(_) => {
+                // Fault isolated per plugin; error already recorded in PluginRegistry.
+                None
+            }
         }
     }
 
@@ -498,6 +940,16 @@ impl PluginRuntime {
     /// Monotonic generation incremented whenever `auto-expect` is reloaded.
     pub fn auto_expect_generation(&self) -> u64 {
         self.auto_expect_generation
+    }
+
+    /// Monotonic generation incremented whenever mounted `commands` plugins change.
+    pub fn commands_generation(&self) -> u64 {
+        self.commands_generation
+    }
+
+    /// Monotonic generation incremented whenever mounted `terminal-hover` plugins change.
+    pub fn terminal_hover_generation(&self) -> u64 {
+        self.terminal_hover_generation
     }
 
     /// Unix timestamp (seconds) of the latest successful plugin reload, if any.

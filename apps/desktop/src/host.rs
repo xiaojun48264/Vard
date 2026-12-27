@@ -5,8 +5,9 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use app_kernel::audit::AuditKind;
 use app_kernel::{
     AppCommand, AppEvent, ClosePaneOutcome, CloseTabOutcome, CreateTabOutcome, DetachedWindowId,
     Environment, GroupId, HostDraft, HostExplorerHost, HostGroupSummary, HostId, HostSummary,
@@ -15,8 +16,9 @@ use app_kernel::{
     SelectionExtractPurpose, SftpEvent, SftpHost, SnippetDraft, SnippetId, SnippetSummary,
     SnippetsHost, SplitAxis, SplitId, SplitPaneOutcome, SshKeySummary, TabId, TabSummary,
     TearOffTabOutcome, TerminalAppearanceSettings, TerminalHost, TunnelDraft, TunnelEvent,
-    TunnelHost, TunnelId, TunnelSpec, VaultHost, VaultStatusProjection, WorkspaceHost,
-    WorkspaceLayout, WorkspaceSummary, WorkspaceVisibilityDiff,
+    TunnelHost, TunnelId, TunnelSpec, UpdateEvent, UpdateSettings, VaultHost,
+    VaultStatusProjection, WorkspaceHost, WorkspaceLayout, WorkspaceSummary,
+    WorkspaceVisibilityDiff,
 };
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use parking_lot::Mutex;
@@ -31,7 +33,9 @@ use vt_core::{
     spawn_vt_worker,
 };
 
+use crate::host_provider_runtime::DesktopHostProviderRuntime;
 use crate::metrics_runtime::DesktopMetricsRuntime;
+use crate::plugin_installer::{DesktopPluginInstallerRuntime, PluginInstallerOutcome};
 use crate::reconnect_runtime::{handle_host_reconnecting, handle_transport_reconnected};
 use crate::session_bridge::DesktopSessionBridge;
 use crate::session_recorder::{
@@ -40,9 +44,148 @@ use crate::session_recorder::{
 };
 use crate::sftp_runtime::DesktopSftpRuntime;
 use crate::ssh_launch::SshLaunchConfig;
-use crate::tick::{OpenHostPaneOutcome, TickHost};
+use crate::tick::{LaunchWorkspacePresetOutcome, OpenHostPaneOutcome, TickHost};
 use crate::tunnel_runtime::DesktopTunnelRuntime;
+use crate::updater_runtime::{DesktopUpdaterRuntime, UpdaterConfig};
 use crate::vault_runtime::{VaultBootstrapConfig, VaultRuntime};
+
+/// Pluggable non-blocking OS desktop notification seam (`Red Line #4`: never blocks UI thread,
+/// never fires during tests or headless runs unless explicitly replaced in tests).
+pub trait DesktopNotifier: Send + Sync {
+    fn notify(&self, title: &str, body: &str);
+}
+
+/// Default production OS desktop notification dispatcher.
+///
+/// Spawns a detached short-lived OS thread to invoke the native platform notification tool
+/// without ever interpolating untrusted strings into shell commands. Automatically stays silent
+/// under `#[cfg(test)]` or headless/CI runs.
+struct OsDesktopNotifier {
+    in_flight: Arc<AtomicUsize>,
+}
+
+impl Default for OsDesktopNotifier {
+    fn default() -> Self {
+        Self {
+            in_flight: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl OsDesktopNotifier {
+    fn is_suppressed() -> bool {
+        if cfg!(test) {
+            return true;
+        }
+        std::env::var_os("VARD_HEADLESS").is_some()
+            || std::env::var_os("VARD_DISABLE_OS_NOTIFICATIONS").is_some()
+            || std::env::args().any(|arg| {
+                arg == "--headless"
+                    || arg == "--snap"
+                    || arg == "--tree"
+                    || arg == "--script"
+                    || arg.starts_with("--scene")
+            })
+    }
+}
+
+impl DesktopNotifier for OsDesktopNotifier {
+    fn notify(&self, title: &str, body: &str) {
+        if Self::is_suppressed() {
+            return;
+        }
+        const MAX_IN_FLIGHT_NOTIFICATIONS: usize = 2;
+        let mut current = self.in_flight.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_IN_FLIGHT_NOTIFICATIONS {
+                return;
+            }
+            match self.in_flight.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(next) => current = next,
+            }
+        }
+        let title = title.to_owned();
+        let body = body.to_owned();
+        let in_flight = Arc::clone(&self.in_flight);
+        if std::thread::Builder::new()
+            .name("vard-os-notify".to_owned())
+            .spawn(move || {
+                dispatch_os_notification_blocking(&title, &body);
+                in_flight.fetch_sub(1, Ordering::AcqRel);
+            })
+            .is_err()
+        {
+            self.in_flight.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+fn dispatch_os_notification_blocking(title: &str, body: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // Pass title/body strictly via environment variables so untrusted remote output can never
+        // break out of PowerShell quoting or trigger script injection.
+        let script = r#"
+$t = [System.Security.SecurityElement]::Escape($env:VARD_NOTIFY_TITLE)
+$b = [System.Security.SecurityElement]::Escape($env:VARD_NOTIFY_BODY)
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
+$xml = New-Object Windows.Data.Xml.Dom.XmlDocument
+$xml.LoadXml("<toast><visual><binding template='ToastText02'><text id='1'>$t</text><text id='2'>$b</text></binding></visual></toast>")
+$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Vard').Show($toast)
+"#;
+        let _ = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                script,
+            ])
+            .env("VARD_NOTIFY_TITLE", title)
+            .env("VARD_NOTIFY_BODY", body)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("osascript")
+            .args([
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 2 of argv) with title (item 1 of argv)",
+                "-e",
+                "end run",
+                "--",
+                title,
+                body,
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("notify-send")
+            .args(["--app-name=Vard", "--", title, body])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
 
 enum TransportBackend {
     Loopback(LocalLoopbackPty),
@@ -115,6 +258,9 @@ fn spawn_record_tap_forwarder(
 
 /// Production host implementation for the multi-**Tab** / multi-**Pane** desktop shell.
 pub struct DesktopHost {
+    pub(crate) audit: crate::audit::AuditLog,
+    active_audit_tunnels: HashMap<TunnelId, HostId>,
+    recording_dir_override: Option<PathBuf>,
     layout: WorkspaceLayout,
     panes: BTreeMap<PaneId, PaneRuntime>,
     default_host_label: String,
@@ -125,14 +271,19 @@ pub struct DesktopHost {
     commands: VecDeque<AppCommand>,
     events: Vec<AppEvent>,
     pending_copy_replies: VecDeque<(PaneId, SelectionExtractPurpose, Receiver<String>)>,
+    pending_last_command_output_replies: VecDeque<(PaneId, Receiver<Option<String>>)>,
+    desktop_notifier: Option<Arc<dyn DesktopNotifier>>,
     layout_dirty: bool,
     persist_scheduled_count: Arc<AtomicU64>,
     vault: VaultRuntime,
+    host_providers: DesktopHostProviderRuntime,
+    plugin_installer: DesktopPluginInstallerRuntime,
     extra_host_labels: HashMap<HostId, String>,
     session_bridge: Option<DesktopSessionBridge>,
     sftp: DesktopSftpRuntime,
     metrics: DesktopMetricsRuntime,
     tunnel: DesktopTunnelRuntime,
+    updater: DesktopUpdaterRuntime,
     strict_danger_guard_overrides: HashMap<HostId, bool>,
     auto_expect_overrides: HashMap<HostId, bool>,
     scene_snapshots: BTreeMap<PaneId, RenderSnapshot>,
@@ -153,6 +304,9 @@ impl DesktopHost {
         let waker_for_metrics = Arc::clone(&waker_slot);
         let waker_for_sftp = Arc::clone(&waker_slot);
         let waker_for_tunnel = Arc::clone(&waker_slot);
+        let waker_for_updater = Arc::clone(&waker_slot);
+        let waker_for_host_providers = Arc::clone(&waker_slot);
+        let waker_for_plugin_installer = Arc::clone(&waker_slot);
         let (tx_key_deploy_done, rx_key_deploy_done) = bounded(8);
 
         let vault = VaultRuntime::bootstrap(vault_config, waker_for_vault, 0.0);
@@ -165,18 +319,26 @@ impl DesktopHost {
             default_environment: Environment::Dev,
             allow_loopback_tabs: false,
             layout_path,
+            audit: crate::audit::AuditLog::new(vault.audit_path(), waker_slot.clone()),
+            active_audit_tunnels: HashMap::new(),
+            recording_dir_override: None,
             waker_slot,
             commands: VecDeque::new(),
             events: Vec::new(),
             pending_copy_replies: VecDeque::new(),
+            pending_last_command_output_replies: VecDeque::new(),
+            desktop_notifier: None,
             layout_dirty: false,
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
             vault,
+            host_providers: DesktopHostProviderRuntime::new(waker_for_host_providers),
+            plugin_installer: DesktopPluginInstallerRuntime::new(waker_for_plugin_installer),
             extra_host_labels: HashMap::new(),
             session_bridge: None,
             sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
             metrics,
             tunnel: DesktopTunnelRuntime::new_disconnected(waker_for_tunnel),
+            updater: DesktopUpdaterRuntime::new(waker_for_updater),
             strict_danger_guard_overrides: HashMap::new(),
             auto_expect_overrides: HashMap::new(),
             scene_snapshots: BTreeMap::new(),
@@ -284,6 +446,9 @@ impl DesktopHost {
 
         let waker_for_sftp = Arc::clone(&waker_slot);
         let waker_for_tunnel = Arc::clone(&waker_slot);
+        let waker_for_updater = Arc::clone(&waker_slot);
+        let waker_for_host_providers = Arc::clone(&waker_slot);
+        let waker_for_plugin_installer = Arc::clone(&waker_slot);
         let (tx_key_deploy_done, rx_key_deploy_done) = bounded(8);
         Self {
             layout,
@@ -292,18 +457,26 @@ impl DesktopHost {
             default_environment: environment,
             allow_loopback_tabs: true,
             layout_path: Some(layout_path),
+            audit: crate::audit::AuditLog::new(vault.audit_path(), waker_slot.clone()),
+            active_audit_tunnels: HashMap::new(),
+            recording_dir_override: None,
             waker_slot,
             commands: VecDeque::new(),
             events: Vec::new(),
             pending_copy_replies: VecDeque::new(),
+            pending_last_command_output_replies: VecDeque::new(),
+            desktop_notifier: None,
             layout_dirty: false,
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
             vault,
+            host_providers: DesktopHostProviderRuntime::new(waker_for_host_providers),
+            plugin_installer: DesktopPluginInstallerRuntime::new(waker_for_plugin_installer),
             extra_host_labels: HashMap::new(),
             session_bridge: None,
             sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
             metrics,
             tunnel: DesktopTunnelRuntime::new_disconnected(waker_for_tunnel),
+            updater: DesktopUpdaterRuntime::new(waker_for_updater),
             strict_danger_guard_overrides: HashMap::new(),
             auto_expect_overrides: HashMap::new(),
             scene_snapshots: BTreeMap::new(),
@@ -376,10 +549,18 @@ impl DesktopHost {
         pane_id: PaneId,
         visible: bool,
         appearance: &TerminalAppearanceSettings,
+        initial_dir: Option<&str>,
     ) -> Result<PaneRuntime, String> {
         let waker_for_worker = Arc::clone(waker_slot);
+        let cfg = LocalShellConfig {
+            cwd: initial_dir
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .map(std::path::PathBuf::from),
+            ..LocalShellConfig::default()
+        };
         let (local_pty, rx_pty_out, tx_pty_in) =
-            LocalShellPty::spawn(LocalShellConfig::default()).map_err(|err| err.to_string())?;
+            LocalShellPty::spawn(cfg).map_err(|err| err.to_string())?;
         let shell_title = local_pty.shell_label().to_owned();
         let record_tap = new_pane_record_tap();
         let (rx_pty_out, tap_thread) =
@@ -459,6 +640,9 @@ impl DesktopHost {
         let layout = WorkspaceLayout::single_pane(TabId(1), pane_id, host_label.clone());
         let waker_for_sftp = Arc::clone(&waker_slot);
         let waker_for_tunnel = Arc::clone(&waker_slot);
+        let waker_for_updater = Arc::clone(&waker_slot);
+        let waker_for_host_providers = Arc::clone(&waker_slot);
+        let waker_for_plugin_installer = Arc::clone(&waker_slot);
         let (tx_key_deploy_done, rx_key_deploy_done) = bounded(8);
 
         Self {
@@ -468,18 +652,26 @@ impl DesktopHost {
             default_environment: environment,
             allow_loopback_tabs: true,
             layout_path,
+            audit: crate::audit::AuditLog::new(vault.audit_path(), waker_slot.clone()),
+            active_audit_tunnels: HashMap::new(),
+            recording_dir_override: None,
             waker_slot,
             commands: VecDeque::new(),
             events: Vec::new(),
             pending_copy_replies: VecDeque::new(),
+            pending_last_command_output_replies: VecDeque::new(),
+            desktop_notifier: None,
             layout_dirty: false,
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
             vault,
+            host_providers: DesktopHostProviderRuntime::new(waker_for_host_providers),
+            plugin_installer: DesktopPluginInstallerRuntime::new(waker_for_plugin_installer),
             extra_host_labels: HashMap::new(),
             session_bridge: None,
             sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
             metrics,
             tunnel: DesktopTunnelRuntime::new_disconnected(waker_for_tunnel),
+            updater: DesktopUpdaterRuntime::new(waker_for_updater),
             strict_danger_guard_overrides: HashMap::new(),
             auto_expect_overrides: HashMap::new(),
             scene_snapshots: BTreeMap::new(),
@@ -517,6 +709,7 @@ impl DesktopHost {
         let waker_for_sftp = Arc::clone(&waker_slot);
         let waker_for_metrics = Arc::clone(&waker_slot);
         let waker_for_tunnel = Arc::clone(&waker_slot);
+        let waker_for_updater = Arc::clone(&waker_slot);
         let (tx_key_deploy_done, rx_key_deploy_done) = bounded(8);
 
         let mut extra_host_labels = HashMap::new();
@@ -571,6 +764,8 @@ impl DesktopHost {
             },
         );
 
+        let waker_for_host_providers = Arc::clone(&waker_slot);
+        let waker_for_plugin_installer = Arc::clone(&waker_slot);
         let mut host = Self {
             layout,
             panes,
@@ -578,18 +773,26 @@ impl DesktopHost {
             default_environment: environment,
             allow_loopback_tabs: false,
             layout_path,
+            audit: crate::audit::AuditLog::new(vault.audit_path(), waker_slot.clone()),
+            active_audit_tunnels: HashMap::new(),
+            recording_dir_override: None,
             waker_slot,
             commands: VecDeque::new(),
             events: Vec::new(),
             pending_copy_replies: VecDeque::new(),
+            pending_last_command_output_replies: VecDeque::new(),
+            desktop_notifier: None,
             layout_dirty: false,
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
             vault,
+            host_providers: DesktopHostProviderRuntime::new(waker_for_host_providers),
+            plugin_installer: DesktopPluginInstallerRuntime::new(waker_for_plugin_installer),
             extra_host_labels,
             session_bridge: Some(bridge),
             sftp,
             metrics,
             tunnel,
+            updater: DesktopUpdaterRuntime::new(waker_for_updater),
             strict_danger_guard_overrides: HashMap::new(),
             auto_expect_overrides: HashMap::new(),
             scene_snapshots: BTreeMap::new(),
@@ -628,10 +831,65 @@ impl DesktopHost {
         initial_wake();
     }
 
+    /// Non-blocking UI wake signal (zero I/O, safe to invoke after first live frame render).
+    pub fn wake_ui(&self) {
+        if let Some(waker) = self.waker_slot.lock().as_ref() {
+            waker();
+        }
+    }
+
     /// Whether this host permits spawning local loopback demo tabs (enabled in tests/scenes,
     /// disabled in real-server native launches).
     pub fn allows_loopback_tabs(&self) -> bool {
         self.allow_loopback_tabs
+    }
+
+    /// Configures the off-UI-thread updater runtime (used by deterministic integration tests and
+    /// enterprise mirror overrides).
+    pub fn set_updater_config(&mut self, config: UpdaterConfig) {
+        self.updater.set_config(config);
+    }
+
+    /// Mutable reference to the off-UI-thread updater runtime.
+    pub fn updater_mut(&mut self) -> &mut DesktopUpdaterRuntime {
+        &mut self.updater
+    }
+
+    /// Triggers one-shot off-UI-thread post-boot health confirmation and obsolete version pruning.
+    pub fn confirm_updater_boot_health_async(&mut self) -> bool {
+        self.updater.confirm_boot_health_async()
+    }
+
+    /// Running thin-launcher executable path (`VARD_LAUNCHER_EXE`) when launched via
+    /// `vard-desktop-thin`.
+    pub fn updater_launcher_exe(&self) -> Option<&std::path::Path> {
+        self.updater.launcher_exe()
+    }
+
+    /// Returns `true` when an off-UI-thread update check or download task is currently running.
+    pub fn updater_is_in_flight(&self) -> bool {
+        self.updater.is_in_flight()
+    }
+
+    /// Consumes the off-UI-thread persist flush completion signal triggered prior to update
+    /// relaunch.
+    pub fn take_persist_flush_completed(&mut self) -> bool {
+        self.vault.take_persist_flush_completed()
+    }
+
+    /// Consumes any fatal persist flush error (e.g. disconnected background worker) so update
+    /// restart can abort cleanly instead of failing open.
+    pub fn take_persist_flush_error(&mut self) -> Option<String> {
+        self.vault.take_persist_flush_error()
+    }
+
+    pub(crate) fn enable_native_notifications(&mut self) {
+        self.desktop_notifier = Some(Arc::new(OsDesktopNotifier::default()));
+    }
+
+    /// Replaces the OS desktop notification sink with a deterministic test recorder.
+    pub fn set_desktop_notifier_for_test(&mut self, notifier: Arc<dyn DesktopNotifier>) {
+        self.desktop_notifier = Some(notifier);
     }
 
     /// Returns the summary for the currently focused **Pane** (or first available **Pane**), or
@@ -713,16 +971,81 @@ impl DesktopHost {
         if let Some(label) = self.vault.resolve_host_label(host_id) {
             return label;
         }
+        if let Some((_, _, entry)) = self.host_providers.find_host(host_id) {
+            return if !entry.label.is_empty() {
+                entry.label.clone()
+            } else {
+                entry.alias.clone()
+            };
+        }
         if let Some(label) = self.extra_host_labels.get(&host_id) {
             return label.clone();
         }
         format!("Host #{}", host_id.0)
     }
 
-    /// Resolves a merged **Host** into an [`SshLaunchConfig`] via the internal `VaultRuntime`
-    /// (used by integration tests verifying `ProxyJump` inline hop IDs & `TransportKey`s).
-    pub fn resolve_host_launch_for_test(&self, host_id: HostId) -> Result<SshLaunchConfig, String> {
+    fn audit_identity(&self, id: HostId) -> (String, Environment) {
+        if let Some(host) = self.host_summaries().into_iter().find(|h| h.host_id == id) {
+            return (host.alias, host.environment);
+        }
+        let env = self
+            .panes
+            .values()
+            .find(|p| p.summary.host_id == id)
+            .map_or(self.default_environment, |p| p.summary.environment);
+        (self.resolve_host_label(id), env)
+    }
+
+    pub(crate) fn recording_dir(&self) -> PathBuf {
+        self.recording_dir_override
+            .clone()
+            .unwrap_or_else(|| self.vault.effective_session_log_dir())
+    }
+
+    /// Overrides the `.cast` recording discovery directory (used by deterministic headless scenes
+    /// and integration tests so they never scan the developer's home directory).
+    pub fn set_recording_dir_override_for_test(&mut self, dir: Option<PathBuf>) {
+        self.recording_dir_override = dir;
+    }
+
+    /// Appends a deterministic timestamped audit entry directly onto the background audit queue
+    /// (used by headless scenes and integration tests).
+    pub fn record_audit_at_for_test(
+        &self,
+        timestamp: u64,
+        alias: &str,
+        env: Environment,
+        kind: AuditKind,
+    ) {
+        self.audit.record_at(timestamp, alias, env, kind);
+    }
+
+    /// Injects a synthetic SFTP event through the host's SFTP runtime (used by integration tests).
+    pub fn inject_sftp_event_for_test(&self, event: SftpEvent) {
+        self.sftp.inject_event_for_test(event);
+    }
+
+    fn resolve_host_launch(&self, host_id: HostId) -> Result<SshLaunchConfig, String> {
+        if app_kernel::is_plugin_provider_host_id(host_id) {
+            let (_, _, entry) = self
+                .host_providers
+                .find_host(host_id)
+                .ok_or_else(|| format!("host {} not found in active host providers", host_id.0))?;
+            return Ok(self.vault.resolve_provider_host_launch(host_id, entry));
+        }
         self.vault.resolve_host_launch(host_id)
+    }
+
+    /// Read-only status summaries for active `host-provider` plugins.
+    pub fn host_provider_statuses(&self) -> Vec<app_kernel::HostProviderStatusSummary> {
+        self.host_providers.status_summaries()
+    }
+
+    /// Resolves a merged **Host** into an [`SshLaunchConfig`] via the internal `VaultRuntime` or
+    /// active `host-provider` inventory (used by integration tests verifying `ProxyJump` inline
+    /// hop IDs, provider launches, and `TransportKey`s).
+    pub fn resolve_host_launch_for_test(&self, host_id: HostId) -> Result<SshLaunchConfig, String> {
+        self.resolve_host_launch(host_id)
     }
 
     /// Drains observable `AppEvent`s produced during ticks so the Rune shell can dispatch
@@ -1001,6 +1324,9 @@ impl Drop for DesktopHost {
     fn drop(&mut self) {
         self.sftp.close_all_edit_sessions_nonblocking();
         self.tunnel.stop_all_nonblocking();
+        for id in std::mem::take(&mut self.active_audit_tunnels).into_values() {
+            self.audit_event(id, AuditKind::TunnelStopped);
+        }
         self.metrics.stop_poller();
         let panes = std::mem::take(&mut self.panes);
         for (_, pane) in panes {
@@ -1060,6 +1386,25 @@ impl TerminalHost for DesktopHost {
     }
 
     fn emit_event(&mut self, event: AppEvent) {
+        let decision = match &event {
+            AppEvent::DangerGuardBlocked { targets, .. } => {
+                Some((targets, AuditKind::DangerBlocked))
+            }
+            AppEvent::DangerGuardConfirmed { targets, .. } => {
+                Some((targets, AuditKind::DangerOverride))
+            }
+            AppEvent::DangerGuardCancelled { targets, .. } => {
+                Some((targets, AuditKind::DangerCancelled))
+            }
+            _ => None,
+        };
+        if let Some((targets, kind)) = decision {
+            for pid in targets {
+                if let Some(pane) = self.panes.get(pid) {
+                    self.audit_event(pane.summary.host_id, kind);
+                }
+            }
+        }
         self.events.push(event);
     }
 }
@@ -1206,6 +1551,7 @@ impl WorkspaceHost for DesktopHost {
                 out.new_pane_id,
                 visible,
                 &appearance,
+                None,
             ) {
                 Ok(runtime) => {
                     self.panes.insert(out.new_pane_id, runtime);
@@ -1219,7 +1565,7 @@ impl WorkspaceHost for DesktopHost {
         }
         if !self.allow_loopback_tabs {
             let host_id = self.panes.get(&pane_id)?.summary.host_id;
-            let launch = self.vault.resolve_host_launch(host_id).ok()?;
+            let launch = self.resolve_host_launch(host_id).ok()?;
             let out = self.layout.split_pane(pane_id, axis)?;
             self.attach_pooled_pane(out.new_pane_id, out.tab_id, launch);
             self.refresh_focused_metrics_poller();
@@ -1291,6 +1637,14 @@ impl VaultHost for DesktopHost {
         self.vault.command_alert_threshold_secs()
     }
 
+    fn osc52_clipboard_policy(&self) -> app_kernel::Osc52ClipboardPolicy {
+        self.vault.osc52_clipboard_policy()
+    }
+
+    fn desktop_notify_on_command_finish(&self) -> bool {
+        self.vault.desktop_notify_on_command_finish()
+    }
+
     fn prod_auto_record_sessions(&self) -> bool {
         self.vault.prod_auto_record_sessions()
     }
@@ -1307,8 +1661,19 @@ impl VaultHost for DesktopHost {
         self.vault.keybind_overrides()
     }
 
+    fn update_settings(&self) -> UpdateSettings {
+        self.vault.update_settings()
+    }
+
+    fn set_update_settings(&mut self, settings: UpdateSettings) -> Result<(), String> {
+        self.vault.set_update_settings(settings)
+    }
+
     fn host_summaries(&self) -> Vec<HostSummary> {
-        self.vault.host_summaries()
+        let mut summaries = self.vault.host_summaries();
+        let taken_aliases: HashSet<String> = summaries.iter().map(|h| h.alias.clone()).collect();
+        summaries.extend(self.host_providers.host_summaries(&taken_aliases));
+        summaries
     }
 
     fn group_summaries(&self) -> Vec<HostGroupSummary> {
@@ -1376,6 +1741,35 @@ impl VaultHost for DesktopHost {
         self.vault.delete_snippet(snippet_id)
     }
 
+    fn workspace_presets(&self) -> Vec<app_kernel::WorkspacePresetRecord> {
+        self.vault.workspace_presets()
+    }
+
+    fn save_workspace_preset(
+        &mut self,
+        preset: app_kernel::WorkspacePresetRecord,
+    ) -> Result<app_kernel::WorkspacePresetId, String> {
+        self.vault.save_workspace_preset(preset)
+    }
+
+    fn delete_workspace_preset(
+        &mut self,
+        preset_id: app_kernel::WorkspacePresetId,
+    ) -> Result<bool, String> {
+        self.vault.delete_workspace_preset(preset_id)
+    }
+
+    fn sync_target_settings(&self) -> Option<app_kernel::VaultSyncTargetSettings> {
+        self.vault.sync_target_settings()
+    }
+
+    fn set_sync_target_settings(
+        &mut self,
+        target: Option<app_kernel::VaultSyncTargetSettings>,
+    ) -> Result<(), String> {
+        self.vault.set_sync_target_settings(target)
+    }
+
     fn mark_vault_dirty(&mut self) {
         self.vault.mark_vault_dirty();
     }
@@ -1397,7 +1791,32 @@ impl HostExplorerHost for DesktopHost {
 
 impl SftpHost for DesktopHost {
     fn drain_sftp_events(&mut self) -> Vec<SftpEvent> {
-        self.sftp.drain_events()
+        let events = self.sftp.drain_events();
+        for event in &events {
+            match event {
+                SftpEvent::TransferUpdated(item)
+                    if item.status == app_kernel::SftpTransferStatus::Completed
+                        && matches!(
+                            item.direction,
+                            app_kernel::SftpTransferDirection::Upload
+                                | app_kernel::SftpTransferDirection::HostToHost
+                        ) =>
+                {
+                    let audit_host =
+                        if item.direction == app_kernel::SftpTransferDirection::HostToHost {
+                            item.peer_host_id.unwrap_or(item.host_id)
+                        } else {
+                            item.host_id
+                        };
+                    self.audit_event(audit_host, AuditKind::SftpUpload)
+                }
+                SftpEvent::EditUploadCompleted { host_id, .. } => {
+                    self.audit_event(*host_id, AuditKind::SftpOverwrite)
+                }
+                _ => (),
+            }
+        }
+        events
     }
 
     fn push_sftp_command(&mut self, cmd: AppCommand) {
@@ -1435,7 +1854,34 @@ impl MetricsHost for DesktopHost {
 
 impl TunnelHost for DesktopHost {
     fn drain_tunnel_events(&mut self) -> Vec<TunnelEvent> {
-        self.tunnel.drain_events()
+        let events = self.tunnel.drain_events();
+        for event in &events {
+            if let TunnelEvent::StatusChanged {
+                host_id,
+                tunnel_id,
+                status,
+                ..
+            } = event
+            {
+                match status {
+                    app_kernel::TunnelStatus::Active => {
+                        self.active_audit_tunnels.insert(*tunnel_id, *host_id);
+                        self.audit_event(*host_id, AuditKind::TunnelStarted);
+                    }
+                    app_kernel::TunnelStatus::Stopped => {
+                        self.active_audit_tunnels.remove(tunnel_id);
+                        self.audit_event(*host_id, AuditKind::TunnelStopped);
+                    }
+                    app_kernel::TunnelStatus::Error(_)
+                        if self.active_audit_tunnels.remove(tunnel_id).is_some() =>
+                    {
+                        self.audit_event(*host_id, AuditKind::TunnelStopped)
+                    }
+                    _ => (),
+                }
+            }
+        }
+        events
     }
 
     fn focused_tunnel_host(&self) -> Option<(HostId, String)> {
@@ -1472,6 +1918,11 @@ impl SnippetsHost for DesktopHost {
 }
 
 impl TickHost for DesktopHost {
+    fn audit_event(&mut self, id: HostId, kind: AuditKind) {
+        let (alias, env) = self.audit_identity(id);
+        self.audit.record(&alias, env, kind);
+    }
+
     fn send_vt_control(&mut self, pane_id: PaneId, ctrl: VtControl) -> bool {
         let Some(pane) = self.panes.get(&pane_id) else {
             return false;
@@ -1580,6 +2031,45 @@ impl TickHost for DesktopHost {
         completed
     }
 
+    fn request_copy_last_command_output(&mut self, pane_id: PaneId) -> bool {
+        if !self.panes.contains_key(&pane_id)
+            || self
+                .pending_last_command_output_replies
+                .iter()
+                .any(|(id, _)| *id == pane_id)
+        {
+            return false;
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        if self.send_vt_control(pane_id, VtControl::CopyLastCommandOutput { reply: tx }) {
+            self.pending_last_command_output_replies
+                .push_back((pane_id, rx));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn drain_completed_last_command_outputs(&mut self) -> Vec<(PaneId, Option<String>)> {
+        let mut completed = Vec::new();
+        let mut remaining = VecDeque::with_capacity(self.pending_last_command_output_replies.len());
+        while let Some((pane_id, rx)) = self.pending_last_command_output_replies.pop_front() {
+            match rx.try_recv() {
+                Ok(output) => completed.push((pane_id, output)),
+                Err(TryRecvError::Empty) => remaining.push_back((pane_id, rx)),
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+        self.pending_last_command_output_replies = remaining;
+        completed
+    }
+
+    fn send_desktop_notification(&mut self, _pane_id: PaneId, title: String, body: String) {
+        if let Some(sink) = &self.desktop_notifier {
+            sink.notify(&title, &body);
+        }
+    }
+
     fn pop_command(&mut self) -> Option<AppCommand> {
         self.commands.pop_front()
     }
@@ -1645,8 +2135,90 @@ impl TickHost for DesktopHost {
         host_id: HostId,
         target: OpenHostTarget,
     ) -> Result<OpenHostPaneOutcome, String> {
-        let launch = self.vault.resolve_host_launch(host_id)?;
+        let launch = self.resolve_host_launch(host_id)?;
         self.open_pooled_pane_with_launch(launch, target)
+    }
+
+    fn launch_workspace_preset_tab(
+        &mut self,
+        preset: &app_kernel::WorkspacePresetRecord,
+    ) -> Result<LaunchWorkspacePresetOutcome, String> {
+        let out = self.layout.create_tab_from_preset(
+            preset.name.clone(),
+            &preset.root,
+            preset.focused_leaf_index,
+        );
+        let appearance = self.vault.terminal_appearance();
+        let mut panes = Vec::with_capacity(out.leaves.len());
+        for (pane_id, leaf) in out.leaves {
+            if let Some(host_id) = leaf.host_id {
+                match self.resolve_host_launch(host_id) {
+                    Ok(mut launch) => {
+                        if let Some(tmux) = leaf.tmux_session.clone() {
+                            launch.connect.auto_tmux_session = Some(tmux);
+                        }
+                        if let Some(dir) = leaf.initial_dir.clone() {
+                            launch.connect.initial_dir = Some(dir);
+                        }
+                        self.attach_pooled_pane(pane_id, out.tab_id, launch);
+                        if let Some(dir) = leaf.initial_dir
+                            && let Some(pane) = self.panes.get_mut(&pane_id)
+                        {
+                            pane.summary.cwd = Some(dir);
+                        }
+                        panes.push((pane_id, host_id));
+                    }
+                    Err(_) => {
+                        let mut runtime = Self::spawn_loopback_pane(
+                            &self.waker_slot,
+                            out.tab_id,
+                            pane_id,
+                            &self.default_host_label,
+                            self.default_environment,
+                            true,
+                            &appearance,
+                        );
+                        runtime.summary.host_id = host_id;
+                        runtime.summary.connected = false;
+                        runtime.summary.cwd = leaf.initial_dir;
+                        self.panes.insert(pane_id, runtime);
+                        panes.push((pane_id, host_id));
+                    }
+                }
+            } else {
+                let mut runtime = match Self::spawn_local_shell_pane(
+                    &self.waker_slot,
+                    out.tab_id,
+                    pane_id,
+                    true,
+                    &appearance,
+                    leaf.initial_dir.as_deref(),
+                ) {
+                    Ok(rt) => rt,
+                    Err(_) => Self::spawn_loopback_pane(
+                        &self.waker_slot,
+                        out.tab_id,
+                        pane_id,
+                        "本地终端",
+                        Environment::Dev,
+                        true,
+                        &appearance,
+                    ),
+                };
+                if let Some(dir) = leaf.initial_dir {
+                    runtime.summary.cwd = Some(dir);
+                }
+                self.panes.insert(pane_id, runtime);
+                panes.push((pane_id, LOCAL_SHELL_HOST_ID));
+            }
+        }
+        self.refresh_focused_metrics_poller();
+        Ok(LaunchWorkspacePresetOutcome {
+            tab_id: out.tab_id,
+            focused_pane_id: out.focused_pane_id,
+            panes,
+            visibility: out.visibility,
+        })
     }
 
     fn open_local_shell_tab(&mut self) -> Result<OpenHostPaneOutcome, String> {
@@ -1658,6 +2230,7 @@ impl TickHost for DesktopHost {
             out.pane_id,
             true,
             &appearance,
+            None,
         ) {
             Ok(runtime) => {
                 self.panes.insert(out.pane_id, runtime);
@@ -1735,6 +2308,16 @@ impl TickHost for DesktopHost {
         }
     }
 
+    fn start_vault_sync(&mut self, request: crate::vault_sync::Request) -> Result<(), String> {
+        self.vault.start_sync(request)
+    }
+    fn poll_vault_sync(&mut self) -> Option<crate::vault_sync::Reply> {
+        self.vault.poll_sync()
+    }
+    fn last_vault_sync(&self) -> Option<u64> {
+        self.vault.sync_last()
+    }
+
     fn ingest_vault(&mut self, now_secs: f64) -> bool {
         let mut changed = self.vault.ingest(now_secs, &mut self.events);
         while let Ok((host_id, result)) = self.rx_key_deploy_done.try_recv() {
@@ -1797,6 +2380,15 @@ impl TickHost for DesktopHost {
         self.vault.last_backup_error()
     }
 
+    fn certificate_preview(
+        &mut self,
+        identity: &str,
+        explicit: &str,
+        now: f64,
+    ) -> Option<app_kernel::SshCertSummary> {
+        self.vault.certificate_preview(identity, explicit, now)
+    }
+
     fn ssh_keys(&self) -> Vec<SshKeySummary> {
         self.vault.ssh_keys()
     }
@@ -1851,7 +2443,7 @@ impl TickHost for DesktopHost {
                 return true;
             }
         };
-        let launch = match self.vault.resolve_host_launch(host_id) {
+        let launch = match self.resolve_host_launch(host_id) {
             Ok(launch) => launch,
             Err(reason) => {
                 self.last_ssh_key_deploy_notice = None;
@@ -1889,6 +2481,57 @@ impl TickHost for DesktopHost {
     }
 
     fn handle_sftp_command(&mut self, cmd: AppCommand) -> bool {
+        // Lazily attach the shared SessionPool and register SshConnectConfig for any Vault Host
+        // referenced by an SFTP command (including dual-pane peer hosts that do not yet have an
+        // open terminal Pane).
+        let target_hosts: Vec<HostId> = match &cmd {
+            AppCommand::SftpNavigate { host_id, .. }
+            | AppCommand::SftpRefresh { host_id, .. }
+            | AppCommand::SftpCreateDir { host_id, .. }
+            | AppCommand::SftpRename { host_id, .. }
+            | AppCommand::SftpDelete { host_id, .. }
+            | AppCommand::SftpChmod { host_id, .. }
+            | AppCommand::SftpUploadFiles { host_id, .. }
+            | AppCommand::SftpDownloadFile { host_id, .. }
+            | AppCommand::SftpDownloadDir { host_id, .. }
+            | AppCommand::SftpOpenRemoteEdit { host_id, .. } => vec![*host_id],
+            AppCommand::SftpTransferHostToHost {
+                source_host_id,
+                dest_host_id,
+                ..
+            } => vec![*source_host_id, *dest_host_id],
+            _ => Vec::new(),
+        };
+        for host_id in target_hosts {
+            if self.sftp.has_host_config(host_id) {
+                continue;
+            }
+            match self.resolve_host_launch(host_id) {
+                Ok(launch) => {
+                    Self::record_jump_hop_labels(&mut self.extra_host_labels, &launch);
+                    let bridge = self.session_bridge.get_or_insert_with(|| {
+                        DesktopSessionBridge::new(Arc::clone(&self.waker_slot))
+                    });
+                    self.sftp
+                        .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
+                    self.sftp.register_host_config(launch.connect.clone());
+                    self.tunnel
+                        .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
+                    self.tunnel.register_host_config(launch.connect);
+                }
+                Err(reason) => {
+                    self.sftp.emit_error(host_id, reason);
+                    return false;
+                }
+            }
+        }
+        if let AppCommand::SftpDelete { host_id, .. } = &cmd {
+            let (alias, env) = self.audit_identity(*host_id);
+            let audit = self.audit.clone();
+            return self.sftp.handle_command_with_delete(cmd, move || {
+                audit.record(&alias, env, AuditKind::SftpDelete)
+            });
+        }
         self.sftp.handle_command(cmd)
     }
 
@@ -1898,7 +2541,7 @@ impl TickHost for DesktopHost {
                 let Some(spec) = self.vault.tunnel_spec(tunnel_id) else {
                     return false;
                 };
-                let fallback_cfg = match self.vault.resolve_host_launch(spec.host_id) {
+                let fallback_cfg = match self.resolve_host_launch(spec.host_id) {
                     Ok(launch) => {
                         Self::record_jump_hop_labels(&mut self.extra_host_labels, &launch);
                         let bridge = self.session_bridge.get_or_insert_with(|| {
@@ -1992,5 +2635,91 @@ impl TickHost for DesktopHost {
 
     fn current_totp_for_host(&self, host_id: HostId) -> Option<String> {
         self.vault.current_totp_for_host(host_id)
+    }
+
+    fn drain_update_events(&mut self) -> Vec<UpdateEvent> {
+        self.updater.drain_events()
+    }
+
+    fn handle_update_command(&mut self, cmd: AppCommand) -> bool {
+        match cmd {
+            AppCommand::CheckForUpdates => {
+                let settings = self.vault.update_settings();
+                self.updater.trigger_check(settings)
+            }
+            AppCommand::DownloadAvailableUpdate => self.updater.trigger_download(),
+            AppCommand::SkipUpdateVersion { version } => {
+                self.updater.clear_candidate_if_version(&version);
+                true
+            }
+            AppCommand::UpdateSettingsChanged(_) => {
+                self.updater.clear_candidate();
+                true
+            }
+            AppCommand::ApplyStagedUpdateAndRestart => {
+                self.vault.request_persist_flush_barrier(&mut self.events);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn updater_launcher_version(&self) -> Option<String> {
+        self.updater.launcher_version()
+    }
+
+    fn sync_host_providers(
+        &mut self,
+        providers: Vec<plugin_runtime::HostProviderInput>,
+        limits: plugin_runtime::VmLimits,
+    ) -> bool {
+        self.host_providers
+            .sync_providers_if_changed(providers, limits)
+    }
+
+    fn wake_ui(&self) {
+        DesktopHost::wake_ui(self);
+    }
+
+    fn trigger_host_provider_refresh(
+        &mut self,
+        providers: Vec<plugin_runtime::HostProviderInput>,
+        limits: plugin_runtime::VmLimits,
+    ) -> bool {
+        self.host_providers.trigger_refresh(providers, limits)
+    }
+
+    fn ingest_host_providers(&mut self) -> bool {
+        self.host_providers.ingest(&mut self.events)
+    }
+
+    fn host_provider_statuses(&self) -> Vec<app_kernel::HostProviderStatusSummary> {
+        self.host_providers.status_summaries()
+    }
+
+    fn promote_provider_host_to_vault(
+        &mut self,
+        host_id: HostId,
+    ) -> Result<(HostId, String), String> {
+        let (_, _, entry) = self
+            .host_providers
+            .find_host(host_id)
+            .ok_or_else(|| "未找到该只读主机源条目，请刷新主机源后重试".to_owned())?;
+        let entry_cloned = entry.clone();
+        self.vault.promote_provider_host_to_vault(&entry_cloned)
+    }
+
+    fn submit_plugin_install(&mut self, source_path: PathBuf, user_plugins_dir: PathBuf) -> bool {
+        self.plugin_installer
+            .submit_install(source_path, user_plugins_dir)
+    }
+
+    fn submit_plugin_uninstall(&mut self, plugin_id: String, user_plugins_dir: PathBuf) -> bool {
+        self.plugin_installer
+            .submit_uninstall(plugin_id, user_plugins_dir)
+    }
+
+    fn drain_plugin_installer_outcomes(&mut self) -> Vec<PluginInstallerOutcome> {
+        self.plugin_installer.drain_outcomes()
     }
 }

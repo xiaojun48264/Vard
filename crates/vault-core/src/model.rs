@@ -5,7 +5,8 @@ use std::fmt;
 
 use app_kernel::{
     DEFAULT_COMMAND_ALERT_THRESHOLD_SECS, Environment, HostAuthMode, HostId, HostProxyMode,
-    HostProxySummary, KeybindOverrides, PluginSettings, TerminalAppearanceSettings,
+    HostProxySummary, KeybindOverrides, Osc52ClipboardPolicy, PluginSettings,
+    TerminalAppearanceSettings, UpdateSettings,
 };
 pub use app_kernel::{GroupId, SnippetId, TunnelId};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -107,6 +108,10 @@ pub struct VaultHostEntry {
     pub auth_mode: Option<HostAuthMode>,
     /// Path to private key identity file (path only; passphrase is stored separately).
     pub identity_file: Option<String>,
+    /// Optional explicit OpenSSH user certificate path (`*-cert.pub`; `None` auto-discovers
+    /// `<identity_file>-cert.pub`).
+    #[serde(default)]
+    pub certificate_file: Option<String>,
     /// Optional FIDO2/U2F OpenSSH application override (e.g. `ssh:prod`; `None` uses key file's default).
     #[serde(default)]
     pub fido2_application: Option<String>,
@@ -244,6 +249,18 @@ pub struct VaultSettings {
     /// Validated PTY-safe user keybind overrides overlaid onto `DEFAULT_BINDS`.
     #[serde(default)]
     pub keybind_overrides: KeybindOverrides,
+    /// Persisted in-app online updater preferences (channel, auto-check, skipped version, mirror).
+    #[serde(default)]
+    pub update: UpdateSettings,
+    /// Persisted per-**Environment** OSC 52 clipboard write/read policy.
+    #[serde(default)]
+    pub osc52_clipboard_policy: Osc52ClipboardPolicy,
+    /// Whether completed background long-running commands also emit native OS desktop notifications.
+    #[serde(default = "default_true")]
+    pub desktop_notify_on_command_finish: bool,
+    /// Persisted non-secret sync target configuration (never stores credentials or passphrases).
+    #[serde(default)]
+    pub sync_target: Option<app_kernel::VaultSyncTargetSettings>,
 }
 
 impl Default for VaultSettings {
@@ -258,6 +275,10 @@ impl Default for VaultSettings {
             prod_auto_record_sessions: false,
             session_log_dir: None,
             keybind_overrides: KeybindOverrides::new(),
+            update: UpdateSettings::default(),
+            osc52_clipboard_policy: Osc52ClipboardPolicy::default(),
+            desktop_notify_on_command_finish: true,
+            sync_target: None,
         }
     }
 }
@@ -275,7 +296,11 @@ pub struct VaultData {
     #[serde(default)]
     pub tunnels: Vec<TunnelRecord>,
     #[serde(default)]
+    pub workspace_presets: Vec<app_kernel::WorkspacePresetRecord>,
+    #[serde(default)]
     pub settings: VaultSettings,
+    #[serde(default)]
+    pub sync: crate::sync::SyncState,
 }
 
 impl Default for VaultData {
@@ -286,7 +311,9 @@ impl Default for VaultData {
             hosts: Vec::new(),
             snippets: Vec::new(),
             tunnels: Vec::new(),
+            workspace_presets: Vec::new(),
             settings: VaultSettings::default(),
+            sync: crate::sync::SyncState::default(),
         }
     }
 }
@@ -310,6 +337,7 @@ impl VaultData {
         let incoming_hosts = std::mem::take(&mut incoming.hosts);
         let incoming_snippets = std::mem::take(&mut incoming.snippets);
         let incoming_tunnels = std::mem::take(&mut incoming.tunnels);
+        let incoming_presets = std::mem::take(&mut incoming.workspace_presets);
 
         // 1. Merge groups in parent-first waves so nested hierarchies remap deterministically.
         let mut used_group_ids: HashSet<u64> = self.groups.iter().map(|g| g.id.0).collect();
@@ -507,14 +535,17 @@ impl VaultData {
             .max()
             .unwrap_or(0)
             .saturating_add(1);
+        let mut tunnel_id_map: HashMap<TunnelId, TunnelId> = HashMap::new();
 
         for mut tunnel in incoming_tunnels {
+            let old_id = tunnel.id;
             if let Some(&mapped_host) = host_id_map.get(&tunnel.host_id) {
                 tunnel.host_id = mapped_host;
             }
-            if self.tunnels.iter().any(|t| {
+            if let Some(existing) = self.tunnels.iter().find(|t| {
                 t.host_id == tunnel.host_id && t.name == tunnel.name && t.kind == tunnel.kind
             }) {
+                tunnel_id_map.insert(old_id, existing.id);
                 continue;
             }
             let new_id = if tunnel.id.0 > 0 && !used_tunnel_ids.contains(&tunnel.id.0) {
@@ -528,8 +559,48 @@ impl VaultData {
                 allocated
             };
             used_tunnel_ids.insert(new_id.0);
+            tunnel_id_map.insert(old_id, new_id);
             tunnel.id = new_id;
             self.tunnels.push(tunnel);
+        }
+
+        // 5. Merge workspace presets: remap host_id & tunnel_id references and colliding IDs.
+        let mut used_preset_ids: HashSet<u64> =
+            self.workspace_presets.iter().map(|p| p.id.0).collect();
+        let mut next_preset_id = self
+            .workspace_presets
+            .iter()
+            .map(|p| p.id.0)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        for mut preset in incoming_presets {
+            preset.root.remap_host_ids(&host_id_map);
+            for tid in &mut preset.tunnel_ids {
+                if let Some(&mapped) = tunnel_id_map.get(tid) {
+                    *tid = mapped;
+                }
+            }
+            if self
+                .workspace_presets
+                .iter()
+                .any(|p| p.name == preset.name && p.root == preset.root)
+            {
+                continue;
+            }
+            let new_id = if preset.id.0 > 0 && !used_preset_ids.contains(&preset.id.0) {
+                preset.id
+            } else {
+                while used_preset_ids.contains(&next_preset_id) || next_preset_id == 0 {
+                    next_preset_id = next_preset_id.saturating_add(1);
+                }
+                let allocated = app_kernel::WorkspacePresetId(next_preset_id);
+                next_preset_id = next_preset_id.saturating_add(1);
+                allocated
+            };
+            used_preset_ids.insert(new_id.0);
+            preset.id = new_id;
+            self.workspace_presets.push(preset);
         }
     }
 }
@@ -541,8 +612,13 @@ impl Zeroize for VaultData {
         }
         self.hosts.clear();
         self.groups.clear();
+        for snippet in &mut self.snippets {
+            snippet.body.zeroize();
+        }
+        self.sync = Default::default();
         self.snippets.clear();
         self.tunnels.clear();
+        self.workspace_presets.clear();
     }
 }
 

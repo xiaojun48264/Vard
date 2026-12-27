@@ -2702,3 +2702,292 @@ async fn read_link_and_list_dir_populate_symlink_targets_with_cap_and_unsupporte
     pool.disconnect_all().await;
     server_task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_to_host_sftp_streams_large_file_with_bounded_buffer_and_zero_disk_copy() {
+    let root_a = TempDir::new().expect("host A tempdir");
+    let root_b = TempDir::new().expect("host B tempdir");
+    // 2.5 MiB payload (> 2.5x the 64 × 16 KiB bounded in-memory buffer ceiling).
+    let payload_len = 2_621_440usize;
+    let payload: Vec<u8> = (0..payload_len)
+        .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xff) as u8)
+        .collect();
+    fs::write(root_a.path().join("release.tar"), &payload).expect("seed host A file");
+
+    let (addr_a, metrics_a, server_a) = start_sftp_server(root_a.path()).await;
+    let (addr_b, metrics_b, server_b) = start_sftp_server(root_b.path()).await;
+    let kh_dir = TempDir::new().expect("kh tempdir");
+    let kh_path = kh_dir.path().join("known_hosts");
+
+    let mut cfg_a = SshConnectConfig::new(
+        HostId(951),
+        addr_a.ip().to_string(),
+        addr_a.port(),
+        "ops",
+        SshAuthMethod::Password("secret".to_owned()),
+    );
+    cfg_a.known_hosts_path = Some(kh_path.clone());
+    let mut cfg_b = SshConnectConfig::new(
+        HostId(952),
+        addr_b.ip().to_string(),
+        addr_b.port(),
+        "ops",
+        SshAuthMethod::Password("secret".to_owned()),
+    );
+    cfg_b.known_hosts_path = Some(kh_path);
+
+    let (pool, feed) = SessionPool::new(|| {});
+    spawn_auto_tofu(feed.rx_auth_challenges);
+
+    let transport_a = pool.acquire_session(&cfg_a).await.expect("acquire A");
+    let transport_b = pool.acquire_session(&cfg_b).await.expect("acquire B");
+    let sftp_a = SftpClient::open_from_transport(&transport_a)
+        .await
+        .expect("open sftp A");
+    let sftp_b = SftpClient::open_from_transport(&transport_b)
+        .await
+        .expect("open sftp B");
+
+    let cancel = AtomicBool::new(false);
+    let mut progress_samples = Vec::new();
+    let report = sftp_a
+        .transfer_to_remote_with_metrics(
+            "/release.tar",
+            &sftp_b,
+            "/release-copy.tar",
+            TransferOptions::fresh(),
+            &cancel,
+            |p| progress_samples.push(p),
+        )
+        .await
+        .expect("host-to-host transfer succeeds");
+
+    assert_eq!(report.progress.bytes_transferred, payload_len as u64);
+    assert_eq!(report.progress.total_bytes, payload_len as u64);
+    assert!(
+        report.peak_buffered_bytes <= sftp_core::HOST_TO_HOST_MAX_BUFFERED_BYTES,
+        "peak buffered bytes {} exceeded ceiling {}",
+        report.peak_buffered_bytes,
+        sftp_core::HOST_TO_HOST_MAX_BUFFERED_BYTES
+    );
+    assert!(progress_samples.len() >= 2);
+    assert!(
+        progress_samples
+            .windows(2)
+            .all(|w| w[0].bytes_transferred <= w[1].bytes_transferred)
+    );
+    assert_eq!(
+        fs::read(root_b.path().join("release-copy.tar")).expect("read host B file"),
+        payload
+    );
+    assert_eq!(metrics_a.auth_count.load(Ordering::SeqCst), 1);
+    assert_eq!(metrics_b.auth_count.load(Ordering::SeqCst), 1);
+
+    sftp_a.close().await.expect("close sftp A");
+    sftp_b.close().await.expect("close sftp B");
+    pool.disconnect_all().await;
+    server_a.abort();
+    server_b.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn host_to_host_sftp_transfer_manager_supports_progress_cancellation_and_error_recovery() {
+    let root_a = TempDir::new().expect("host A tempdir");
+    let root_b = TempDir::new().expect("host B tempdir");
+    fs::create_dir(root_b.path().join("dst")).expect("dst dir");
+
+    let small_payload: Vec<u8> = (0..524_288usize).map(|i| (i % 251) as u8).collect();
+    let large_payload: Vec<u8> = (0..2_097_152usize)
+        .map(|i| ((i * 13) % 241) as u8)
+        .collect();
+    fs::write(root_a.path().join("bundle.bin"), &small_payload).expect("seed small");
+    fs::write(root_a.path().join("large.bin"), &large_payload).expect("seed large");
+
+    let (addr_a, _metrics_a, server_a) = start_sftp_server(root_a.path()).await;
+    let (addr_b, _metrics_b, server_b) = start_sftp_server(root_b.path()).await;
+    let kh_dir = TempDir::new().expect("kh tempdir");
+    let kh_path = kh_dir.path().join("known_hosts");
+
+    let mut cfg_a = SshConnectConfig::new(
+        HostId(953),
+        addr_a.ip().to_string(),
+        addr_a.port(),
+        "ops",
+        SshAuthMethod::Password("secret".to_owned()),
+    );
+    cfg_a.known_hosts_path = Some(kh_path.clone());
+    let mut cfg_b = SshConnectConfig::new(
+        HostId(954),
+        addr_b.ip().to_string(),
+        addr_b.port(),
+        "ops",
+        SshAuthMethod::Password("secret".to_owned()),
+    );
+    cfg_b.known_hosts_path = Some(kh_path);
+
+    let (pool, feed) = SessionPool::new(|| {});
+    spawn_auto_tofu(feed.rx_auth_challenges);
+
+    let transport_a = pool.acquire_session(&cfg_a).await.expect("acquire A");
+    let transport_b = pool.acquire_session(&cfg_b).await.expect("acquire B");
+    let sftp_a = SftpClient::open_from_transport(&transport_a)
+        .await
+        .expect("open sftp A");
+    let sftp_b = SftpClient::open_from_transport(&transport_b)
+        .await
+        .expect("open sftp B");
+
+    let (manager, mut rx_events) = SftpTransferManager::new(2, || {});
+    let rt = tokio::runtime::Handle::current();
+
+    // 1. Progress updates + completion + destination MutationCompleted refresh + zero local path.
+    let tid1 = manager.enqueue_remote_to_remote(
+        &rt,
+        sftp_a.clone(),
+        "/bundle.bin".to_owned(),
+        sftp_b.clone(),
+        "/dst/bundle.bin".to_owned(),
+        TransferOptions::fresh(),
+    );
+    let mut saw_progress = false;
+    let mut saw_completed = false;
+    let mut saw_dest_refresh = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !(saw_completed && saw_dest_refresh) {
+        let ev = tokio::time::timeout_at(deadline, rx_events.recv())
+            .await
+            .expect("transfer 1 timeout")
+            .expect("event stream open");
+        match ev {
+            SftpEvent::TransferUpdated(item) if item.id == tid1 => {
+                assert_eq!(
+                    item.direction,
+                    app_kernel::SftpTransferDirection::HostToHost
+                );
+                assert!(item.local_path.as_os_str().is_empty());
+                assert_eq!(item.host_id, HostId(953));
+                assert_eq!(item.peer_host_id, Some(HostId(954)));
+                assert_eq!(item.peer_remote_path.as_deref(), Some("/dst/bundle.bin"));
+                if item.bytes_transferred > 0 {
+                    saw_progress = true;
+                }
+                if item.status == SftpTransferStatus::Completed {
+                    assert_eq!(item.bytes_transferred, small_payload.len() as u64);
+                    saw_completed = true;
+                }
+            }
+            SftpEvent::MutationCompleted {
+                host_id,
+                refresh_path,
+            } if host_id == HostId(954) && refresh_path == "/dst" => {
+                saw_dest_refresh = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_progress);
+    assert_eq!(
+        fs::read(root_b.path().join("dst").join("bundle.bin")).expect("read dst bundle"),
+        small_payload
+    );
+
+    // 2. Cancellation followed by clean resume to byte-for-byte completion.
+    let tid2 = manager.enqueue_remote_to_remote(
+        &rt,
+        sftp_a.clone(),
+        "/large.bin".to_owned(),
+        sftp_b.clone(),
+        "/dst/large.bin".to_owned(),
+        TransferOptions::fresh(),
+    );
+    assert!(manager.cancel_transfer(tid2));
+    let mut saw_cancelled = false;
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !saw_cancelled {
+        let ev = tokio::time::timeout_at(deadline2, rx_events.recv())
+            .await
+            .expect("cancel timeout")
+            .expect("event stream open");
+        if let SftpEvent::TransferUpdated(item) = ev
+            && item.id == tid2
+            && item.status == SftpTransferStatus::Cancelled
+        {
+            saw_cancelled = true;
+        }
+    }
+    manager
+        .resume_remote_to_remote_transfer(&rt, tid2, sftp_a.clone(), sftp_b.clone())
+        .expect("resume cancelled host-to-host transfer");
+    let mut saw_resumed_done = false;
+    let deadline3 = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !saw_resumed_done {
+        let ev = tokio::time::timeout_at(deadline3, rx_events.recv())
+            .await
+            .expect("resume timeout")
+            .expect("event stream open");
+        if let SftpEvent::TransferUpdated(item) = ev
+            && item.id == tid2
+            && item.status == SftpTransferStatus::Completed
+        {
+            assert_eq!(item.bytes_transferred, large_payload.len() as u64);
+            saw_resumed_done = true;
+        }
+    }
+    assert_eq!(
+        fs::read(root_b.path().join("dst").join("large.bin")).expect("read dst large"),
+        large_payload
+    );
+
+    // 3. Error recovery: fail against a missing destination directory, create it, and resume cleanly.
+    let tid3 = manager.enqueue_remote_to_remote(
+        &rt,
+        sftp_a.clone(),
+        "/bundle.bin".to_owned(),
+        sftp_b.clone(),
+        "/missing_dir/recovered.bin".to_owned(),
+        TransferOptions::fresh(),
+    );
+    let mut saw_failed = false;
+    let deadline4 = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !saw_failed {
+        let ev = tokio::time::timeout_at(deadline4, rx_events.recv())
+            .await
+            .expect("failure timeout")
+            .expect("event stream open");
+        if let SftpEvent::TransferUpdated(item) = ev
+            && item.id == tid3
+            && matches!(item.status, SftpTransferStatus::Failed(_))
+        {
+            saw_failed = true;
+        }
+    }
+    fs::create_dir(root_b.path().join("missing_dir")).expect("create missing_dir");
+    manager
+        .resume_remote_to_remote_transfer(&rt, tid3, sftp_a.clone(), sftp_b.clone())
+        .expect("resume failed host-to-host transfer");
+    let mut saw_recovered = false;
+    let deadline5 = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !saw_recovered {
+        let ev = tokio::time::timeout_at(deadline5, rx_events.recv())
+            .await
+            .expect("recovery timeout")
+            .expect("event stream open");
+        if let SftpEvent::TransferUpdated(item) = ev
+            && item.id == tid3
+            && item.status == SftpTransferStatus::Completed
+        {
+            assert_eq!(item.bytes_transferred, small_payload.len() as u64);
+            saw_recovered = true;
+        }
+    }
+    assert_eq!(
+        fs::read(root_b.path().join("missing_dir").join("recovered.bin")).expect("read recovered"),
+        small_payload
+    );
+
+    sftp_a.close().await.expect("close sftp A");
+    sftp_b.close().await.expect("close sftp B");
+    pool.disconnect_all().await;
+    server_a.abort();
+    server_b.abort();
+}

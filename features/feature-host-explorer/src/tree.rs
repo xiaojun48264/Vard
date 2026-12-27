@@ -1,6 +1,6 @@
 //! Pure `Derive`-phase hierarchical **Host** tree builder for `Sidebar::virtual_rows`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use app_kernel::{GroupId, HostGroupSummary, HostId, HostSource, HostSummary};
 
@@ -74,6 +74,8 @@ pub fn build_tree_rows(
     let mut hosts_by_group: HashMap<GroupId, Vec<&HostSummary>> = HashMap::new();
     let mut ungrouped_vault: Vec<&HostSummary> = Vec::new();
     let mut ungrouped_ssh_ro: Vec<&HostSummary> = Vec::new();
+    let mut plugin_provider_hosts: BTreeMap<(String, String), (String, Vec<&HostSummary>)> =
+        BTreeMap::new();
 
     for h in hosts {
         if filtering && !host_matches_sidebar_filter(h, &group_paths, &filter_terms) {
@@ -81,13 +83,25 @@ pub fn build_tree_rows(
         }
         if let Some(gid) = h.group_id
             && group_ids.contains(&gid)
+            && !h.source.is_plugin_provider()
         {
             hosts_by_group.entry(gid).or_default().push(h);
         } else {
-            match h.source {
+            match &h.source {
                 HostSource::SshConfigReadOnly => ungrouped_ssh_ro.push(h),
                 HostSource::Vault | HostSource::VaultOverridingSshConfig => {
                     ungrouped_vault.push(h);
+                }
+                HostSource::PluginProvider {
+                    provider_id,
+                    provider_name,
+                } => {
+                    let sort_key = (provider_name.to_ascii_lowercase(), provider_id.clone());
+                    plugin_provider_hosts
+                        .entry(sort_key)
+                        .or_insert_with(|| (provider_name.clone(), Vec::new()))
+                        .1
+                        .push(h);
                 }
             }
         }
@@ -98,6 +112,9 @@ pub fn build_tree_rows(
     }
     sort_hosts(&mut ungrouped_vault);
     sort_hosts(&mut ungrouped_ssh_ro);
+    for (_, list) in plugin_provider_hosts.values_mut() {
+        sort_hosts(list);
+    }
 
     let mut rows = Vec::new();
     let mut visited_groups = HashSet::new();
@@ -158,6 +175,32 @@ pub fn build_tree_rows(
         }
     }
 
+    for ((_, provider_id), (provider_name, provider_hosts)) in plugin_provider_hosts {
+        if provider_hosts.is_empty() {
+            continue;
+        }
+        let kind = TreeSectionKind::PluginProvider {
+            provider_id,
+            provider_name: provider_name.clone(),
+        };
+        let collapsed = !filtering && collapsed_sections.contains(&kind);
+        rows.push(ExplorerTreeRow::Section {
+            kind,
+            title: format!("{provider_name} (只读)"),
+            collapsed,
+            host_count: provider_hosts.len(),
+        });
+        if !collapsed {
+            for h in provider_hosts {
+                rows.push(ExplorerTreeRow::Host {
+                    selected: selected_host_id == Some(h.host_id),
+                    host: h.clone(),
+                    depth: 0,
+                });
+            }
+        }
+    }
+
     rows
 }
 
@@ -176,8 +219,15 @@ fn host_matches_sidebar_filter(
         .and_then(|gid| group_paths.get(&gid))
         .map(String::as_str)
         .unwrap_or("");
+    let provider_str = match &host.source {
+        HostSource::PluginProvider {
+            provider_id,
+            provider_name,
+        } => format!("{provider_id} {provider_name}"),
+        _ => String::new(),
+    };
     let haystack = format!(
-        "{} {} {} {} {} {} {} {} {}",
+        "{} {} {} {} {} {} {} {} {} {}",
         host.alias,
         host.label,
         host.hostname,
@@ -187,6 +237,7 @@ fn host_matches_sidebar_filter(
         host.jump_chain.join(" "),
         env_tag,
         group_str,
+        provider_str,
     )
     .to_ascii_lowercase();
     terms.iter().all(|term| {

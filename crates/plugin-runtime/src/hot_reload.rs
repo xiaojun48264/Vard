@@ -1,8 +1,10 @@
-//! Off-UI-thread background `--plugin-hot` file watcher/poller (`docs/architecture.md` Red Line #4).
+//! Off-UI-thread background `--plugin-hot` watcher and dynamic `~/.vard/plugins` manifest
+//! discovery scanner (`docs/architecture.md` Red Line #4, `ADR-0006`).
 //!
-//! All disk reads happen exclusively on the `vard-plugin-hot` background OS thread. Reloaded JS
-//! sources are delivered to the Rune UI thread over a bounded `crossbeam_channel` drained via
-//! non-blocking `try_recv` during Phase 1 (`Ingest`).
+//! All disk reads, manifest validation, and SHA-256 hashing happen exclusively on the
+//! `vard-plugin-hot` background OS thread. Reloaded built-in JS sources and discovered external
+//! plugin metadata are delivered to the Rune UI thread over a bounded `crossbeam_channel` drained
+//! via non-blocking `try_recv` during Phase 1 (`Ingest`).
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -14,14 +16,15 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender, TrySendError};
 
+use crate::manifest::{DiscoveredPlugin, scan_all_plugin_roots};
 use crate::{PluginKind, resolve_plugin_entry_path};
 
-/// Bounded channel capacity for hot-reload events delivered to UI `Ingest`.
+/// Bounded channel capacity for hot-reload and discovery events delivered to UI `Ingest`.
 const HOT_RELOAD_CHANNEL_CAPACITY: usize = 16;
 /// Bounded channel capacity for manual reload requests sent from the UI thread.
 const MANUAL_RELOAD_TRIGGER_CAPACITY: usize = 4;
 
-/// Reloaded plugin JS source delivered from the background hot-reload thread to UI `Ingest`.
+/// Reloaded built-in plugin JS source delivered from the background thread to UI `Ingest`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReloadedPluginSource {
     pub kind: PluginKind,
@@ -29,17 +32,20 @@ pub struct ReloadedPluginSource {
     pub source: String,
 }
 
-/// Result of a single background scan pass (automatic poll or explicit manual reload).
+/// Result of a single background scan pass (initial discovery, automatic poll, or explicit manual
+/// reload).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReloadScanBatch {
     pub sources: Vec<ReloadedPluginSource>,
+    pub discovered_plugins: Option<Vec<DiscoveredPlugin>>,
     pub manual: bool,
     pub error: Option<String>,
 }
 
 type WakeCallback = Arc<dyn Fn() + Send + Sync + 'static>;
 
-/// Background thread watcher for `--plugin-hot` and manual non-blocking plugin reloading.
+/// Background thread watcher for `--plugin-hot`, manual non-blocking plugin reloading, and
+/// dynamic `<plugins_dir>/<id>/plugin.json` discovery.
 pub struct PluginHotReloader {
     rx_batches: Receiver<ReloadScanBatch>,
     stop_flag: Arc<AtomicBool>,
@@ -89,6 +95,28 @@ impl PluginHotReloader {
         wake: Option<WakeCallback>,
         auto_poll: bool,
     ) -> Self {
+        Self::spawn_with_discovery(
+            Some(plugins_dir),
+            None,
+            watched_kinds,
+            poll_interval,
+            initial_sources,
+            wake,
+            auto_poll,
+        )
+    }
+
+    /// Spawns the `vard-plugin-hot` background scanner watching optional developer `plugins_dir`
+    /// and/or user `user_plugins_dir` (`~/.vard/plugins`) with zero UI-thread sync I/O.
+    pub fn spawn_with_discovery(
+        plugins_dir: Option<PathBuf>,
+        user_plugins_dir: Option<PathBuf>,
+        watched_kinds: Vec<PluginKind>,
+        poll_interval: Duration,
+        initial_sources: HashMap<PluginKind, String>,
+        wake: Option<WakeCallback>,
+        auto_poll: bool,
+    ) -> Self {
         let (tx_batches, rx_batches) = crossbeam_channel::bounded(HOT_RELOAD_CHANNEL_CAPACITY);
         let (tx_stop, rx_stop) = crossbeam_channel::bounded(1);
         let (tx_trigger, rx_trigger) = crossbeam_channel::bounded(MANUAL_RELOAD_TRIGGER_CAPACITY);
@@ -102,6 +130,28 @@ impl PluginHotReloader {
             .name("vard-plugin-hot".to_owned())
             .spawn(move || {
                 let mut last_seen = initial_sources;
+                let mut last_discovered: Vec<DiscoveredPlugin> = Vec::new();
+
+                // Perform one non-blocking initial manifest discovery scan off the UI thread so
+                // installed plugins under `~/.vard/plugins` appear on startup without requiring
+                // polling or manual reload.
+                if !stop_for_thread.load(Ordering::Acquire) {
+                    let initial_discovered =
+                        scan_all_plugin_roots(plugins_dir.as_deref(), user_plugins_dir.as_deref());
+                    if !initial_discovered.is_empty() {
+                        let batch = ReloadScanBatch {
+                            sources: Vec::new(),
+                            discovered_plugins: Some(initial_discovered.clone()),
+                            manual: false,
+                            error: None,
+                        };
+                        if tx_batches.try_send(batch).is_ok() {
+                            last_discovered = initial_discovered;
+                            notify_waker(&waker_for_thread);
+                        }
+                    }
+                }
+
                 loop {
                     let force_scan = if auto_poll {
                         let tick = crossbeam_channel::after(interval);
@@ -132,41 +182,57 @@ impl PluginHotReloader {
                     if stop_for_thread.load(Ordering::Acquire) {
                         break;
                     }
+
                     let mut batch_sources = Vec::new();
                     let mut read_error: Option<String> = None;
-                    for &kind in &watched_kinds {
-                        let Some(entry_path) = resolve_plugin_entry_path(&plugins_dir, kind) else {
-                            continue;
-                        };
-                        match std::fs::read_to_string(&entry_path) {
-                            Ok(source) => {
-                                let changed = force_scan
-                                    || last_seen.get(&kind).is_none_or(|prev| prev != &source);
-                                if changed {
-                                    batch_sources.push(ReloadedPluginSource {
-                                        kind,
-                                        path: entry_path,
-                                        source,
-                                    });
+                    if let Some(dev_dir) = plugins_dir.as_deref() {
+                        for &kind in &watched_kinds {
+                            let Some(entry_path) = resolve_plugin_entry_path(dev_dir, kind) else {
+                                continue;
+                            };
+                            match std::fs::read_to_string(&entry_path) {
+                                Ok(source) => {
+                                    let changed = force_scan
+                                        || last_seen.get(&kind).is_none_or(|prev| prev != &source);
+                                    if changed {
+                                        batch_sources.push(ReloadedPluginSource {
+                                            kind,
+                                            path: entry_path,
+                                            source,
+                                        });
+                                    }
                                 }
+                                Err(_) if force_scan && read_error.is_none() => {
+                                    read_error =
+                                        Some(format!("无法读取插件脚本：{}", entry_path.display()));
+                                }
+                                Err(_) => {}
                             }
-                            Err(_) if force_scan && read_error.is_none() => {
-                                read_error =
-                                    Some(format!("无法读取插件脚本：{}", entry_path.display()));
-                            }
-                            Err(_) => {}
                         }
                     }
-                    if force_scan && batch_sources.is_empty() && read_error.is_none() {
+
+                    let discovered =
+                        scan_all_plugin_roots(plugins_dir.as_deref(), user_plugins_dir.as_deref());
+                    let discovered_changed = force_scan || discovered != last_discovered;
+
+                    if force_scan
+                        && plugins_dir.is_some()
+                        && batch_sources.is_empty()
+                        && discovered.is_empty()
+                        && read_error.is_none()
+                    {
                         read_error = Some("本地插件目录中未找到可读的插件脚本。".to_owned());
                     }
-                    if !batch_sources.is_empty() || read_error.is_some() {
+
+                    if !batch_sources.is_empty() || discovered_changed || read_error.is_some() {
                         let delivered: Vec<(PluginKind, String)> = batch_sources
                             .iter()
                             .map(|ev| (ev.kind, ev.source.clone()))
                             .collect();
+                        let next_discovered = discovered_changed.then(|| discovered.clone());
                         let batch = ReloadScanBatch {
                             sources: batch_sources,
+                            discovered_plugins: next_discovered,
                             manual: force_scan,
                             error: read_error,
                         };
@@ -174,11 +240,10 @@ impl PluginHotReloader {
                             for (kind, source) in delivered {
                                 last_seen.insert(kind, source);
                             }
-                            if let Ok(guard) = waker_for_thread.lock()
-                                && let Some(waker) = guard.as_ref()
-                            {
-                                waker();
+                            if discovered_changed {
+                                last_discovered = discovered;
                             }
+                            notify_waker(&waker_for_thread);
                         }
                     }
                 }
@@ -207,7 +272,8 @@ impl PluginHotReloader {
         }
     }
 
-    /// Replaces the wake callback invoked when a background hot-reload event is enqueued.
+    /// Replaces the wake callback invoked when a background hot-reload or discovery event is
+    /// enqueued.
     pub fn set_waker<W>(&self, wake: W)
     where
         W: Fn() + Send + Sync + 'static,
@@ -232,6 +298,14 @@ impl PluginHotReloader {
             .into_iter()
             .flat_map(|b| b.sources)
             .collect()
+    }
+}
+
+fn notify_waker(waker_slot: &Arc<Mutex<Option<WakeCallback>>>) {
+    if let Ok(guard) = waker_slot.lock()
+        && let Some(waker) = guard.as_ref()
+    {
+        waker();
     }
 }
 

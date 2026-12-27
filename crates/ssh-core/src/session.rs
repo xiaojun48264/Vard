@@ -19,13 +19,19 @@ use bytes::Bytes;
 use parking_lot::Mutex as SyncMutex;
 use russh::client::{self, AuthResult, KeyboardInteractiveAuthResponse};
 use russh::keys::agent::client::AgentClient;
-use russh::keys::{PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key};
+use russh::keys::{
+    Certificate, PrivateKey, PrivateKeyWithHashAlg, PublicKeyOrCertificate, decode_secret_key,
+};
 use russh::{ChannelMsg, Disconnect, Sig};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use vt_core::{PTY_OUTPUT_CHANNEL_CAPACITY, PTY_OUTPUT_CHUNK_MAX_BYTES, PtyOutbound, PtySignal};
 use zeroize::Zeroizing;
 
+use crate::cert::{
+    current_epoch_secs, ensure_certificate_currently_valid, load_openssh_user_certificate,
+    parse_openssh_user_certificate, resolve_certificate_path,
+};
 use crate::error::SshError;
 use crate::fido2::{Fido2AuthConfig, Fido2Authenticator, authenticate_fido2};
 use crate::fido2_platform::PlatformFido2Authenticator;
@@ -37,7 +43,6 @@ use crate::pool::PtyChannelConfig;
 use crate::proxy::{ProxyConfig, connect_outer_transport};
 use crate::reconnect::{
     DEFAULT_KEEPALIVE_INTERVAL, DEFAULT_KEEPALIVE_MAX, DisconnectNotice, ReconnectPolicy,
-    build_tmux_attach_command,
 };
 use crate::totp::TotpAuthMode;
 use crate::{AuthChallenge, AuthChallengeKind, AuthResponse, TransportKey, TransportSessionState};
@@ -87,10 +92,12 @@ pub enum SshAuthMethod {
         pem: String,
         passphrase: Option<String>,
         key_label: String,
+        certificate_openssh: Option<String>,
     },
     PrivateKeyFile {
         path: PathBuf,
         passphrase: Option<String>,
+        certificate_path: Option<PathBuf>,
     },
     Agent(AgentConnector),
     KeyboardInteractive,
@@ -101,6 +108,7 @@ pub enum SshAuthMethod {
     Fido2File {
         path: PathBuf,
         passphrase: Option<String>,
+        certificate_path: Option<PathBuf>,
         application_override: Option<String>,
         user_verification_required: bool,
         authenticator: Option<Arc<dyn Fido2Authenticator>>,
@@ -117,23 +125,27 @@ impl PartialEq for SshAuthMethod {
                     pem: p1,
                     passphrase: pp1,
                     key_label: l1,
+                    certificate_openssh: c1,
                 },
                 Self::PrivateKeyPem {
                     pem: p2,
                     passphrase: pp2,
                     key_label: l2,
+                    certificate_openssh: c2,
                 },
-            ) => p1 == p2 && pp1 == pp2 && l1 == l2,
+            ) => p1 == p2 && pp1 == pp2 && l1 == l2 && c1 == c2,
             (
                 Self::PrivateKeyFile {
                     path: p1,
                     passphrase: pp1,
+                    certificate_path: c1,
                 },
                 Self::PrivateKeyFile {
                     path: p2,
                     passphrase: pp2,
+                    certificate_path: c2,
                 },
-            ) => p1 == p2 && pp1 == pp2,
+            ) => p1 == p2 && pp1 == pp2 && c1 == c2,
             (Self::Agent(a), Self::Agent(b)) => a == b,
             (Self::KeyboardInteractive, Self::KeyboardInteractive) => true,
             (Self::Totp(a), Self::Totp(b)) => a == b,
@@ -142,6 +154,7 @@ impl PartialEq for SshAuthMethod {
                 Self::Fido2File {
                     path: p1,
                     passphrase: pp1,
+                    certificate_path: c1,
                     application_override: ao1,
                     user_verification_required: uv1,
                     authenticator: a1,
@@ -149,6 +162,7 @@ impl PartialEq for SshAuthMethod {
                 Self::Fido2File {
                     path: p2,
                     passphrase: pp2,
+                    certificate_path: c2,
                     application_override: ao2,
                     user_verification_required: uv2,
                     authenticator: a2,
@@ -156,6 +170,7 @@ impl PartialEq for SshAuthMethod {
             ) => {
                 p1 == p2
                     && pp1 == pp2
+                    && c1 == c2
                     && ao1 == ao2
                     && uv1 == uv2
                     && match (a1, a2) {
@@ -179,17 +194,24 @@ impl fmt::Debug for SshAuthMethod {
             Self::PrivateKeyPem {
                 passphrase,
                 key_label,
+                certificate_openssh,
                 ..
             } => f
                 .debug_struct("PrivateKeyPem")
                 .field("pem", &"<redacted>")
                 .field("passphrase", &passphrase.as_ref().map(|_| "<redacted>"))
                 .field("key_label", key_label)
+                .field("has_certificate", &certificate_openssh.is_some())
                 .finish(),
-            Self::PrivateKeyFile { path, passphrase } => f
+            Self::PrivateKeyFile {
+                path,
+                passphrase,
+                certificate_path,
+            } => f
                 .debug_struct("PrivateKeyFile")
                 .field("path", path)
                 .field("passphrase", &passphrase.as_ref().map(|_| "<redacted>"))
+                .field("certificate_path", certificate_path)
                 .finish(),
             Self::Agent(connector) => f.debug_tuple("Agent").field(connector).finish(),
             Self::KeyboardInteractive => f.write_str("KeyboardInteractive"),
@@ -198,6 +220,7 @@ impl fmt::Debug for SshAuthMethod {
             Self::Fido2File {
                 path,
                 passphrase,
+                certificate_path,
                 application_override,
                 user_verification_required,
                 authenticator,
@@ -205,6 +228,7 @@ impl fmt::Debug for SshAuthMethod {
                 .debug_struct("Fido2File")
                 .field("path", path)
                 .field("passphrase", &passphrase.as_ref().map(|_| "<redacted>"))
+                .field("certificate_path", certificate_path)
                 .field("application_override", application_override)
                 .field("user_verification_required", user_verification_required)
                 .field("authenticator", &authenticator.as_ref().map(|a| a.label()))
@@ -306,6 +330,8 @@ pub struct SshConnectConfig {
     pub reconnect_policy: ReconnectPolicy,
     /// Optional `tmux` session name to automatically attach on newly opened and reconnected PTY channels.
     pub auto_tmux_session: Option<String>,
+    /// Optional initial working directory (from a saved Workspace Preset) to enter on shell start.
+    pub initial_dir: Option<String>,
     /// Whether to request OpenSSH SSH Agent forwarding (`auth-agent-req@openssh.com`) and proxy
     /// server-opened `auth-agent@openssh.com` channels to `forward_agent_connector`.
     /// Defaults to `false` for least-privilege security.
@@ -375,6 +401,7 @@ impl SshConnectConfig {
             keepalive_max: DEFAULT_KEEPALIVE_MAX,
             reconnect_policy: ReconnectPolicy::default(),
             auto_tmux_session: None,
+            initial_dir: None,
             forward_agent: false,
             forward_agent_connector: AgentConnector::System,
             proxy: None,
@@ -571,11 +598,11 @@ pub(crate) fn validate_jump_chain(
     Ok(())
 }
 
-pub(crate) fn initial_tmux_command(auto_tmux_session: Option<&str>) -> Option<String> {
-    auto_tmux_session
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(build_tmux_attach_command)
+pub(crate) fn initial_shell_command(
+    initial_dir: Option<&str>,
+    auto_tmux_session: Option<&str>,
+) -> Option<String> {
+    crate::reconnect::build_initial_shell_command(initial_dir, auto_tmux_session)
 }
 
 /// Notification context passed to `run_pty_channel_io` to emit `SshEvent::ChannelOpened`
@@ -1242,7 +1269,10 @@ async fn run_ssh_session_inner(
     .await;
 
     let pty = PtyChannelConfig::from_connect_config(config);
-    let initial_command = initial_tmux_command(config.auto_tmux_session.as_deref());
+    let initial_command = initial_shell_command(
+        config.initial_dir.as_deref(),
+        config.auto_tmux_session.as_deref(),
+    );
     let exit_status = run_pty_channel_io(
         channel,
         &pty,
@@ -1338,6 +1368,7 @@ pub(crate) async fn authenticate_credentials(
             pem,
             passphrase,
             key_label,
+            certificate_openssh,
         } => {
             let key = load_private_key_with_challenge(
                 host_id,
@@ -1348,15 +1379,23 @@ pub(crate) async fn authenticate_credentials(
                 wake,
             )
             .await?;
-            authenticate_private_key(handle, user, key).await?
+            let cert = match certificate_openssh.as_deref() {
+                Some(raw) => {
+                    let (cert, info) = parse_openssh_user_certificate(raw, current_epoch_secs())?;
+                    ensure_certificate_currently_valid(&info)?;
+                    Some(cert)
+                }
+                None => None,
+            };
+            authenticate_private_key(handle, user, key, cert).await?
         }
-        SshAuthMethod::PrivateKeyFile { path, passphrase } => {
-            let path_clone = path.clone();
-            let pem = Zeroizing::new(
-                tokio::task::spawn_blocking(move || std::fs::read_to_string(&path_clone))
-                    .await
-                    .map_err(|e| SshError::Io(std::io::Error::other(e.to_string())))??,
-            );
+        SshAuthMethod::PrivateKeyFile {
+            path,
+            passphrase,
+            certificate_path,
+        } => {
+            let (pem, resolved_cert) =
+                load_identity_files(path.clone(), certificate_path.clone()).await?;
             let key_label = path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -1371,7 +1410,7 @@ pub(crate) async fn authenticate_credentials(
                 wake,
             )
             .await?;
-            authenticate_private_key(handle, user, key).await?
+            authenticate_private_key(handle, user, key, resolved_cert).await?
         }
         SshAuthMethod::Agent(connector) => authenticate_with_agent(handle, user, connector).await?,
         SshAuthMethod::KeyboardInteractive => {
@@ -1383,6 +1422,10 @@ pub(crate) async fn authenticate_credentials(
             PrimaryAuthOutcome::Complete
         }
         SshAuthMethod::Fido2(fido_cfg) => {
+            if let Some(cert) = fido_cfg.certificate.as_deref() {
+                let info = crate::cert::inspect_user_certificate(cert, current_epoch_secs())?;
+                ensure_certificate_currently_valid(&info)?;
+            }
             let res =
                 authenticate_fido2(handle, host_id, user, fido_cfg, tx_challenges, wake).await?;
             eval_auth_result(res, "FIDO2 hardware key authentication rejected")?
@@ -1390,16 +1433,13 @@ pub(crate) async fn authenticate_credentials(
         SshAuthMethod::Fido2File {
             path,
             passphrase,
+            certificate_path,
             application_override,
             user_verification_required,
             authenticator,
         } => {
-            let path_clone = path.clone();
-            let pem = Zeroizing::new(
-                tokio::task::spawn_blocking(move || std::fs::read_to_string(&path_clone))
-                    .await
-                    .map_err(|e| SshError::Io(std::io::Error::other(e.to_string())))??,
-            );
+            let (pem, resolved_cert) =
+                load_identity_files(path.clone(), certificate_path.clone()).await?;
             let key_label = path
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -1417,12 +1457,13 @@ pub(crate) async fn authenticate_credentials(
             let dev: Arc<dyn Fido2Authenticator> = authenticator
                 .clone()
                 .unwrap_or_else(|| Arc::new(PlatformFido2Authenticator::new()));
-            let fido_cfg = Fido2AuthConfig::from_sk_private_key(
+            let mut fido_cfg = Fido2AuthConfig::from_sk_private_key(
                 &key,
                 application_override.as_deref(),
                 *user_verification_required,
                 dev,
             )?;
+            fido_cfg.certificate = resolved_cert.map(Box::new);
             let res =
                 authenticate_fido2(handle, host_id, user, &fido_cfg, tx_challenges, wake).await?;
             eval_auth_result(res, "FIDO2 hardware key authentication rejected")?
@@ -1462,6 +1503,26 @@ fn eval_auth_result(res: AuthResult, err_msg: &str) -> Result<PrimaryAuthOutcome
     }
 }
 
+async fn load_identity_files(
+    path: PathBuf,
+    explicit: Option<PathBuf>,
+) -> Result<(Zeroizing<String>, Option<Certificate>), SshError> {
+    tokio::task::spawn_blocking(move || {
+        let pem = Zeroizing::new(std::fs::read_to_string(&path)?);
+        let certificate = resolve_certificate_path(explicit.as_deref(), Some(&path))
+            .map(|p| {
+                load_openssh_user_certificate(&p, current_epoch_secs()).and_then(|(cert, info)| {
+                    ensure_certificate_currently_valid(&info)?;
+                    Ok(cert)
+                })
+            })
+            .transpose()?;
+        Ok((pem, certificate))
+    })
+    .await
+    .map_err(|e| SshError::Io(std::io::Error::other(e.to_string())))?
+}
+
 async fn load_private_key_with_challenge(
     host_id: HostId,
     pem: &str,
@@ -1497,16 +1558,33 @@ async fn authenticate_private_key(
     handle: &mut client::Handle<VardClientHandler>,
     user: &str,
     key: PrivateKey,
+    certificate: Option<Certificate>,
 ) -> Result<PrimaryAuthOutcome, SshError> {
     let hash_alg = if key.algorithm().is_rsa() {
         handle.best_supported_rsa_hash().await?.flatten()
     } else {
         None
     };
-    let res = handle
-        .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg))
-        .await?;
-    eval_auth_result(res, "public key authentication rejected")
+    if let Some(cert) = certificate {
+        if cert.public_key() != key.public_key().key_data() {
+            return Err(SshError::AuthenticationFailed(
+                "SSH 用户证书中的公钥与当前私钥不匹配，请核对证书路径".to_owned(),
+            ));
+        }
+        let res = handle
+            .authenticate_openssh_cert(
+                user,
+                PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg),
+                cert,
+            )
+            .await?;
+        eval_auth_result(res, "SSH certificate authentication rejected")
+    } else {
+        let res = handle
+            .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash_alg))
+            .await?;
+        eval_auth_result(res, "public key authentication rejected")
+    }
 }
 
 async fn authenticate_totp(

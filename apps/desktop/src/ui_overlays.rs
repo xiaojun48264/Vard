@@ -6,11 +6,14 @@ use std::fmt;
 
 use app_kernel::{
     AppCommand, BackupImportMode, BindAction, BuiltInRuleSummary, DEFAULT_TERMINAL_FONT_SIZE,
-    DEFAULT_TERMINAL_LINE_HEIGHT_PCT, DangerSeverity, Environment, GroupId, HighlightColorPreset,
-    HostId, HostSummary, KeybindOverrides, KnownHostEntrySummary, MAX_TERMINAL_FONT_SIZE,
-    MAX_TERMINAL_LINE_HEIGHT_PCT, MIN_TERMINAL_FONT_SIZE, MIN_TERMINAL_LINE_HEIGHT_PCT, PaneId,
-    PluginKind, PluginRuntimeStatusProjection, PluginSettings, SshKeySummary, TabId,
-    TerminalAppearanceSettings, TerminalColorScheme, TerminalCursorStyle, VaultHost,
+    DEFAULT_TERMINAL_LINE_HEIGHT_PCT, DangerSeverity, DiscoveredPluginSummary, Environment,
+    GroupId, HighlightColorPreset, HostId, HostProviderStatusSummary, HostSummary,
+    KeybindOverrides, KnownHostEntrySummary, MAX_TERMINAL_FONT_SIZE, MAX_TERMINAL_LINE_HEIGHT_PCT,
+    MIN_TERMINAL_FONT_SIZE, MIN_TERMINAL_LINE_HEIGHT_PCT, Osc52ClipboardPolicy, Osc52ReadMode,
+    PaneId, PluginCapability, PluginKind, PluginRuntimeStatusProjection, PluginSettings,
+    PluginTrustState, SshKeySummary, TabId, TerminalAppearanceSettings, TerminalColorScheme,
+    TerminalCursorStyle, UpdateChannel, UpdateKind, UpdatePhase, UpdateSettings,
+    UpdateStatusProjection, VaultHost,
 };
 use app_kit::{EnvironmentTokens, icons};
 use rune::{
@@ -31,6 +34,30 @@ pub const SETTINGS_MODAL_KEY: &str = "vard-settings-modal";
 pub const SETTINGS_NAV_INDICATOR_KEY: &str = "settings-nav-indicator";
 pub const SETTINGS_NAV_VAULT_KEY: &str = "settings-nav-vault";
 pub const SETTINGS_NAV_BINDS_KEY: &str = "settings-nav-binds";
+pub const SETTINGS_NAV_ABOUT_UPDATE_KEY: &str = "settings-nav-about-update";
+pub const SETTINGS_UPDATE_VERSION_KEY: &str = "settings-update-version";
+pub const SETTINGS_UPDATE_STATUS_BADGE_KEY: &str = "settings-update-status-badge";
+pub const SETTINGS_UPDATE_LAST_CHECKED_KEY: &str = "settings-update-last-checked";
+pub const SETTINGS_UPDATE_CHECK_BTN_KEY: &str = "settings-update-check-btn";
+pub const SETTINGS_UPDATE_DOWNLOAD_BTN_KEY: &str = "settings-update-download-btn";
+pub const SETTINGS_UPDATE_SKIP_BTN_KEY: &str = "settings-update-skip-btn";
+pub const SETTINGS_UPDATE_RESTART_BTN_KEY: &str = "settings-update-restart-btn";
+pub const SETTINGS_UPDATE_INSTALLER_BTN_KEY: &str = "settings-update-installer-btn";
+pub const SETTINGS_UPDATE_CLEAR_SKIPPED_BTN_KEY: &str = "settings-update-clear-skipped-btn";
+pub const SETTINGS_UPDATE_PROGRESS_CARD_KEY: &str = "settings-update-progress-card";
+pub const SETTINGS_UPDATE_PROGRESS_BAR_KEY: &str = "settings-update-progress-bar";
+pub const SETTINGS_UPDATE_NOTES_CARD_KEY: &str = "settings-update-notes-card";
+pub const SETTINGS_UPDATE_NOTES_SCROLL_KEY: &str = "settings-update-notes-scroll";
+pub const SETTINGS_UPDATE_ERROR_BANNER_KEY: &str = "settings-update-error-banner";
+pub const SETTINGS_UPDATE_ROLLBACK_BANNER_KEY: &str = "settings-update-rollback-banner";
+pub const SETTINGS_UPDATE_CHANNEL_SEGMENT_KEY: &str = "settings-update-channel-segment";
+pub const SETTINGS_UPDATE_CHANNEL_INDICATOR_KEY: &str = "settings-update-channel-indicator";
+pub const SETTINGS_UPDATE_CHANNEL_STABLE_BTN_KEY: &str = "settings-update-channel-stable";
+pub const SETTINGS_UPDATE_CHANNEL_BETA_BTN_KEY: &str = "settings-update-channel-beta";
+pub const SETTINGS_UPDATE_AUTO_CHECK_TOGGLE_KEY: &str = "settings-update-auto-check-toggle";
+pub const UPDATE_RESTART_CONFIRM_MODAL_KEY: &str = "vard-update-restart-confirm-modal";
+pub const UPDATE_RESTART_CONFIRM_CANCEL_BTN_KEY: &str = "vard-update-restart-confirm-cancel";
+pub const UPDATE_RESTART_CONFIRM_OK_BTN_KEY: &str = "vard-update-restart-confirm-ok";
 pub const SETTINGS_BINDS_ERROR_KEY: &str = "settings-binds-error";
 pub const SETTINGS_BINDS_NOTICE_KEY: &str = "settings-binds-notice";
 pub const SETTINGS_BINDS_RESET_ALL_BTN_KEY: &str = "settings-binds-reset-all-btn";
@@ -116,6 +143,21 @@ pub const SETTINGS_TERM_CURSOR_STYLE_SEGMENT_KEY: &str = "settings-term-cursor-s
 pub const SETTINGS_TERM_CURSOR_STYLE_INDICATOR_KEY: &str = "settings-term-cursor-style-indicator";
 pub const SETTINGS_TERM_CURSOR_BLINK_TOGGLE_KEY: &str = "settings-term-cursor-blink-toggle";
 pub const SETTINGS_CMD_ALERT_THRESHOLD_SEGMENT_KEY: &str = "settings-cmd-alert-threshold-segment";
+pub const SETTINGS_DESKTOP_NOTIFY_SWITCH_KEY: &str = "settings-desktop-notify-switch";
+pub const SETTINGS_OSC52_WRITE_SWITCH_KEY: &str = "settings-osc52-write-switch";
+pub const SETTINGS_OSC52_READ_NON_PROD_SWITCH_KEY: &str = "settings-osc52-read-non-prod-switch";
+pub const SETTINGS_OSC52_READ_PROD_SWITCH_KEY: &str = "settings-osc52-read-prod-switch";
+pub const TERMINAL_ERGONOMICS_NOTICE_BANNER_KEY: &str = "vard-terminal-ergonomics-notice";
+pub const TERMINAL_ERGONOMICS_NOTICE_DISMISS_BTN_KEY: &str =
+    "vard-terminal-ergonomics-notice-dismiss-btn";
+pub const WORKSPACE_PRESET_MODAL_KEY: &str = "vard-workspace-preset-modal";
+pub const WORKSPACE_PRESET_NAME_INPUT_KEY: &str = "vard-workspace-preset-name-input";
+pub const WORKSPACE_PRESET_CONFIRM_BTN_KEY: &str = "vard-workspace-preset-confirm-btn";
+pub const WORKSPACE_PRESET_CANCEL_BTN_KEY: &str = "vard-workspace-preset-cancel-btn";
+
+pub fn workspace_preset_tunnel_switch_key(tunnel_id: app_kernel::TunnelId) -> String {
+    format!("vard-workspace-preset-tunnel-{}", tunnel_id.0)
+}
 
 /// Returns the deterministic element key for a background command alert threshold option.
 pub fn settings_cmd_alert_threshold_btn_key(secs: u64) -> String {
@@ -159,6 +201,44 @@ pub const SETTINGS_PLUGIN_RELOAD_CARD_KEY: &str = "settings-plugin-reload-card";
 pub const SETTINGS_PLUGIN_RELOAD_BTN_KEY: &str = "settings-plugin-reload-btn";
 pub const SETTINGS_PLUGIN_RELOAD_ERROR_KEY: &str = "settings-plugin-reload-error";
 pub const SETTINGS_PLUGIN_RELOAD_NOTICE_KEY: &str = "settings-plugin-reload-notice";
+pub const SETTINGS_PLUGIN_BUILTIN_SECTION_KEY: &str = "settings-plugin-builtin-section";
+pub const SETTINGS_PLUGIN_EXTERNAL_SECTION_KEY: &str = "settings-plugin-external-section";
+pub const SETTINGS_PLUGIN_INSTALL_BTN_KEY: &str = "settings-plugin-install-btn";
+pub const SETTINGS_PLUGIN_INSTALL_FOLDER_BTN_KEY: &str = "settings-plugin-install-folder-btn";
+pub const SETTINGS_PLUGIN_REFRESH_PROVIDERS_BTN_KEY: &str = "settings-plugin-refresh-providers-btn";
+pub const SETTINGS_PLUGIN_RELOAD_EXT_BTN_KEY: &str = "settings-plugin-reload-ext-btn";
+pub const SETTINGS_PLUGIN_MANAGER_NOTICE_KEY: &str = "settings-plugin-manager-notice";
+pub const SETTINGS_PLUGIN_MANAGER_ERROR_KEY: &str = "settings-plugin-manager-error";
+pub const SETTINGS_PLUGIN_EXTERNAL_EMPTY_KEY: &str = "settings-plugin-external-empty";
+pub const PLUGIN_TRUST_MODAL_KEY: &str = "vard-plugin-trust-modal";
+pub const PLUGIN_TRUST_BODY_SCROLL_KEY: &str = "vard-plugin-trust-body-scroll";
+pub const PLUGIN_TRUST_SHA256_KEY: &str = "vard-plugin-trust-sha256";
+pub const PLUGIN_TRUST_CANCEL_BTN_KEY: &str = "vard-plugin-trust-cancel";
+pub const PLUGIN_TRUST_APPROVE_BTN_KEY: &str = "vard-plugin-trust-approve";
+
+pub fn settings_ext_plugin_card_key(plugin_id: &str) -> String {
+    format!("settings-ext-plugin-card-{plugin_id}")
+}
+
+pub fn settings_ext_plugin_toggle_key(plugin_id: &str) -> String {
+    format!("settings-ext-plugin-toggle-{plugin_id}")
+}
+
+pub fn settings_ext_plugin_trust_btn_key(plugin_id: &str) -> String {
+    format!("settings-ext-plugin-trust-{plugin_id}")
+}
+
+pub fn settings_ext_plugin_revoke_btn_key(plugin_id: &str) -> String {
+    format!("settings-ext-plugin-revoke-{plugin_id}")
+}
+
+pub fn settings_ext_plugin_uninstall_btn_key(plugin_id: &str) -> String {
+    format!("settings-ext-plugin-uninstall-{plugin_id}")
+}
+
+pub fn settings_ext_plugin_diag_key(plugin_id: &str) -> String {
+    format!("settings-ext-plugin-diag-{plugin_id}")
+}
 pub const SETTINGS_RECORDING_CARD_KEY: &str = "settings-session-recording-card";
 pub const SETTINGS_PROD_AUTO_RECORD_TOGGLE_KEY: &str = "settings-prod-auto-record-toggle";
 pub const SETTINGS_SESSION_LOG_DIR_INPUT_KEY: &str = "settings-session-log-dir-input";
@@ -274,7 +354,7 @@ impl ThemeMode {
     }
 }
 
-/// Active tab inside the 4-tab Settings modal.
+/// Active tab inside the 5-tab Settings modal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum SettingsTab {
     #[default]
@@ -282,6 +362,7 @@ pub enum SettingsTab {
     Plugins,
     Binds,
     VaultSecurity,
+    AboutUpdate,
 }
 
 /// Active off-thread envelope switch initiated from Settings → Vault & Security.
@@ -296,6 +377,7 @@ pub enum VaultSecurityPendingOp {
 /// submission, completion, tab switch, Settings close, and Vault lock).
 #[derive(Debug, Default)]
 pub struct VaultSecurityFormState {
+    pub sync: crate::vault_sync::SyncForm,
     pub new_password_edit: TextEdit,
     pub confirm_password_edit: TextEdit,
     pub validation_error: Option<String>,
@@ -309,6 +391,7 @@ pub struct VaultSecurityFormState {
 impl VaultSecurityFormState {
     /// Clears sensitive master-password text inputs without altering inline feedback or in-flight state.
     pub fn clear_sensitive_inputs(&mut self) {
+        self.sync.clear_secrets();
         self.new_password_edit.replace_text("");
         self.confirm_password_edit.replace_text("");
     }
@@ -326,6 +409,7 @@ impl VaultSecurityFormState {
     /// Resets all form fields, inline feedback, and in-flight operation tracking (used on Vault lock).
     pub fn reset_all(&mut self) {
         self.clear_form();
+        self.sync = Default::default();
         self.in_flight = false;
         self.pending_op = None;
     }
@@ -478,6 +562,12 @@ pub enum ContextMenuAction {
         in_split: bool,
     },
     EditHost(HostId),
+    PromoteProviderHostToVault(HostId),
+    RefreshHostProviders,
+    ToggleProviderSection {
+        provider_id: String,
+        provider_name: String,
+    },
     RequestDeleteHost {
         host_id: HostId,
         label: String,
@@ -494,6 +584,10 @@ pub enum ContextMenuAction {
     },
     PaneCopy(PaneId),
     PanePaste(PaneId),
+    PaneCopyLastCommandOutput(PaneId),
+    PaneJumpPrevPrompt(PaneId),
+    PaneJumpNextPrompt(PaneId),
+    PaneToggleLastCommandFold(PaneId),
     PaneSearchSelection(PaneId),
     PaneSaveSelectionAsSnippet(PaneId),
     PaneClearBuffer(PaneId),
@@ -566,6 +660,93 @@ pub enum PendingDeleteTarget {
         line_number: usize,
         expected_fingerprint: String,
     },
+    ExternalPlugin {
+        plugin_id: String,
+    },
+    WorkspacePreset(app_kernel::WorkspacePresetId),
+}
+
+/// Builds a Universal Secondary Delete Confirmation Modal (`click_outside = false`, `Enter`
+/// blocked) before removing a saved workspace layout preset from the **Vault**.
+pub fn workspace_preset_delete_confirm_state(
+    preset_id: app_kernel::WorkspacePresetId,
+    preset_name: String,
+) -> DeleteConfirmState {
+    DeleteConfirmState {
+        badge: "删除工作区预设".to_owned(),
+        env: None,
+        host_name: None,
+        title: format!("删除工作区预设「{preset_name}」？"),
+        desc: "删除后将从凭据库移除该分屏布局与关联隧道配置，不影响已保存的主机与隧道本身。"
+            .to_owned(),
+        target_text: preset_name,
+        target: PendingDeleteTarget::WorkspacePreset(preset_id),
+    }
+}
+
+/// Builds a Universal Secondary Delete Confirmation Modal (`click_outside = false`, `Enter`
+/// blocked) before removing an external plugin directory inside `~/.vard/plugins/`.
+pub fn plugin_uninstall_confirm_state(
+    plugin_id: String,
+    plugin_name: String,
+    root_dir_display: String,
+) -> DeleteConfirmState {
+    DeleteConfirmState {
+        badge: "卸载插件".to_owned(),
+        env: None,
+        host_name: None,
+        title: format!("确认卸载扩展插件「{plugin_name}」？"),
+        desc: "确认后将删除用户插件目录中的该插件文件夹，并同步撤销其信任授权与运行实例。内置核心插件不会受到影响。"
+            .to_owned(),
+        target_text: format!("{plugin_id}\n{root_dir_display}"),
+        target: PendingDeleteTarget::ExternalPlugin { plugin_id },
+    }
+}
+
+/// Modal state for the Capability & SHA-256 Fingerprint Trust Approval Dialog
+/// (`click_outside = false`, registered in `AppState::has_blocking_modal()`, `Escape` cancels,
+/// `Enter` NEVER auto-trusts).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginTrustDialogState {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub version: String,
+    pub description: String,
+    pub entry_display: String,
+    pub sha256: String,
+    pub previous_approved_sha256: Option<String>,
+    pub capabilities: Vec<PluginCapability>,
+    pub is_reapproval: bool,
+}
+
+impl PluginTrustDialogState {
+    /// Builds a trust approval dialog payload from a discovered external plugin summary.
+    pub fn from_summary(
+        summary: &DiscoveredPluginSummary,
+        previous_approved_sha256: Option<String>,
+    ) -> Option<Self> {
+        let sha256 = summary.sha256.clone()?;
+        if summary.capabilities.is_empty()
+            || matches!(
+                summary.trust_state,
+                PluginTrustState::BuiltIn | PluginTrustState::InvalidManifest
+            )
+        {
+            return None;
+        }
+        let entry_path = summary.root_dir.join(&summary.entry);
+        Some(Self {
+            plugin_id: summary.id.clone(),
+            plugin_name: summary.name.clone(),
+            version: summary.version.clone(),
+            description: summary.description.clone(),
+            entry_display: entry_path.display().to_string(),
+            sha256,
+            previous_approved_sha256,
+            capabilities: summary.capabilities.clone(),
+            is_reapproval: summary.trust_state == PluginTrustState::ModifiedNeedsReapproval,
+        })
+    }
 }
 
 /// Builds a Universal Secondary Delete Confirmation Modal (`click_outside = false`, `Enter`
@@ -600,6 +781,7 @@ pub fn known_host_delete_confirm_state(
 pub enum VaultSecuritySubTab {
     #[default]
     VaultProtection,
+    Sync,
     SshKeys,
     KnownHosts,
 }
@@ -673,8 +855,18 @@ pub struct DeleteConfirmState {
     pub target: PendingDeleteTarget,
 }
 
+/// Explicit confirmation modal state shown before restarting into a staged update while active
+/// production **Panes** or in-flight SFTP transfers exist (`click_outside = false`, `Enter` NEVER
+/// auto-confirms).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UpdateRestartConfirmState {
+    pub staged_version: String,
+    pub active_prod_panes: Vec<String>,
+    pub active_sftp_transfers: Vec<String>,
+}
+
 /// Transient UI state for Settings → 插件与安全 (collapsible rule inspectors, custom rule inputs,
-/// inline validation errors, and hot-reload status notice).
+/// inline validation errors, hot-reload status notice, and external plugin install/uninstall state).
 #[derive(Debug, Default)]
 pub struct PluginSettingsFormState {
     pub danger_rules_expanded: bool,
@@ -691,6 +883,11 @@ pub struct PluginSettingsFormState {
     pub reload_notice: Option<String>,
     pub session_log_dir_edit: TextEdit,
     pub recording_notice: Option<String>,
+    pub install_in_flight: bool,
+    pub uninstall_in_flight: bool,
+    pub manager_notice: Option<String>,
+    pub manager_error: Option<String>,
+    pub pending_trust_dialog_target: Option<(String, String)>,
 }
 
 impl PluginSettingsFormState {
@@ -702,6 +899,8 @@ impl PluginSettingsFormState {
         self.log_error = None;
         self.reload_notice = None;
         self.recording_notice = None;
+        self.manager_notice = None;
+        self.manager_error = None;
     }
 }
 
@@ -763,6 +962,9 @@ pub struct DesktopShellUi {
     pub context_menu: Option<ContextMenuState>,
     pub context_menu_tab: Option<TabId>,
     pub delete_confirm: Option<DeleteConfirmState>,
+    pub plugin_trust_dialog: Option<PluginTrustDialogState>,
+    pub update_restart_confirm: Option<UpdateRestartConfirmState>,
+    pub workspace_preset_modal: Option<WorkspacePresetModalState>,
     pub connection_stage: Option<ConnectionUiStage>,
     pub term_font_size: f32,
     pub terminal_font_family_edit: TextEdit,
@@ -797,7 +999,16 @@ impl DesktopShellUi {
     }
 
     pub fn close_topmost_overlay(&mut self) -> bool {
+        if self.update_restart_confirm.take().is_some() {
+            return true;
+        }
+        if self.workspace_preset_modal.take().is_some() {
+            return true;
+        }
         if self.delete_confirm.take().is_some() {
+            return true;
+        }
+        if self.plugin_trust_dialog.take().is_some() {
             return true;
         }
         if self.context_menu.take().is_some() {
@@ -2092,7 +2303,7 @@ pub fn build_ssh_diag_modal(
     push_centered_modal(card, tokens, on_close, overlays);
 }
 
-/// Bundled read-only inputs rendered inside the 4-tab Settings modal.
+/// Bundled read-only inputs rendered inside the 5-tab Settings modal.
 pub struct SettingsModalProps<'a> {
     pub active_tab: SettingsTab,
     pub theme_mode: ThemeMode,
@@ -2100,6 +2311,8 @@ pub struct SettingsModalProps<'a> {
     pub terminal_appearance: &'a TerminalAppearanceSettings,
     pub terminal_font_family_edit: &'a TextEdit,
     pub command_alert_threshold_secs: u64,
+    pub desktop_notify_on_command_finish: bool,
+    pub osc52_clipboard_policy: Osc52ClipboardPolicy,
     pub vault_status: &'a app_kernel::VaultStatusProjection,
     pub vault_security: &'a VaultSecurityFormState,
     pub ssh_key_manager: &'a SshKeyManagerUiState,
@@ -2110,17 +2323,26 @@ pub struct SettingsModalProps<'a> {
     pub prod_auto_record_sessions: bool,
     pub keybind_overrides: &'a KeybindOverrides,
     pub keybinds_ui: &'a KeybindsSettingsUiState,
+    pub update_settings: &'a UpdateSettings,
+    pub update_status: &'a UpdateStatusProjection,
 }
 
-/// Bundled action callbacks dispatched from the 4-tab Settings modal.
+/// Bundled action callbacks dispatched from the 5-tab Settings modal.
 #[derive(Clone, Copy)]
 pub struct SettingsModalCallbacks {
     pub on_select_tab: fn(&mut DesktopApp, SettingsTab, &mut Tx),
     pub on_select_theme: fn(&mut DesktopApp, ThemeMode, bool, &mut Tx),
     pub on_set_terminal_appearance: fn(&mut DesktopApp, TerminalAppearanceSettings, &mut Tx),
     pub on_set_command_alert_threshold: fn(&mut DesktopApp, u64, &mut Tx),
+    pub on_toggle_desktop_notify: fn(&mut DesktopApp, bool, &mut Tx),
+    pub on_set_osc52_policy: fn(&mut DesktopApp, Osc52ClipboardPolicy, &mut Tx),
     pub on_toggle_sync_right_drawer: fn(&mut DesktopApp, bool, &mut Tx),
     pub on_plugin_command: fn(&mut DesktopApp, AppCommand, &mut Tx),
+    pub on_install_plugin_archive: fn(&mut DesktopApp, &mut Tx),
+    pub on_install_plugin_folder: fn(&mut DesktopApp, &mut Tx),
+    pub on_open_plugin_trust_dialog: fn(&mut DesktopApp, PluginTrustDialogState, &mut Tx),
+    pub on_request_uninstall_plugin: fn(&mut DesktopApp, String, String, String, &mut Tx),
+    pub on_update_command: fn(&mut DesktopApp, AppCommand, &mut Tx),
     pub on_submit_master_password: fn(&mut DesktopApp, &mut Tx),
     pub on_disable_master_password: fn(&mut DesktopApp, &mut Tx),
     pub on_select_auto_lock_timeout: fn(&mut DesktopApp, Option<u64>, &mut Tx),
@@ -2132,11 +2354,12 @@ pub struct SettingsModalCallbacks {
     pub on_deploy_ssh_public_key: fn(&mut DesktopApp, HostId, String, &mut Tx),
     pub on_cycle_deploy_host: fn(&mut DesktopApp, &mut Tx),
     pub on_request_delete_known_host: fn(&mut DesktopApp, usize, String, String, bool, &mut Tx),
+    pub on_open_audit_view: fn(&mut DesktopApp, &mut Tx),
     pub on_close: fn(&mut DesktopApp, &mut Tx),
 }
 
 /// Builds the Settings Modal with a left navigation sidebar and right content panel
-/// (外观 / 插件与安全 / 快捷键 / Vault 与安全).
+/// (外观 / 插件与安全 / 快捷键 / Vault 与安全 / 关于与更新).
 pub fn build_settings_modal(
     props: SettingsModalProps<'_>,
     callbacks: SettingsModalCallbacks,
@@ -2150,6 +2373,8 @@ pub fn build_settings_modal(
         terminal_appearance,
         terminal_font_family_edit,
         command_alert_threshold_secs,
+        desktop_notify_on_command_finish,
+        osc52_clipboard_policy,
         vault_status,
         vault_security,
         ssh_key_manager,
@@ -2160,14 +2385,23 @@ pub fn build_settings_modal(
         prod_auto_record_sessions,
         keybind_overrides,
         keybinds_ui,
+        update_settings,
+        update_status,
     } = props;
     let SettingsModalCallbacks {
         on_select_tab,
         on_select_theme: on_select_theme_raw,
         on_set_terminal_appearance,
         on_set_command_alert_threshold,
+        on_toggle_desktop_notify,
+        on_set_osc52_policy,
         on_toggle_sync_right_drawer,
         on_plugin_command,
+        on_install_plugin_archive,
+        on_install_plugin_folder,
+        on_open_plugin_trust_dialog,
+        on_request_uninstall_plugin,
+        on_update_command,
         on_submit_master_password,
         on_disable_master_password,
         on_select_auto_lock_timeout,
@@ -2179,6 +2413,7 @@ pub fn build_settings_modal(
         on_deploy_ssh_public_key,
         on_cycle_deploy_host,
         on_request_delete_known_host,
+        on_open_audit_view,
         on_close,
     } = callbacks;
     let on_select_theme = move |app: &mut DesktopApp, mode: ThemeMode, tx: &mut Tx| {
@@ -2192,6 +2427,7 @@ pub fn build_settings_modal(
         SettingsTab::Plugins => 1usize,
         SettingsTab::Binds => 2usize,
         SettingsTab::VaultSecurity => 3usize,
+        SettingsTab::AboutUpdate => 4usize,
     };
     let nav_indicator = row()
         .key(SETTINGS_NAV_INDICATOR_KEY)
@@ -2262,6 +2498,11 @@ pub fn build_settings_modal(
             SettingsTab::VaultSecurity,
             SETTINGS_NAV_VAULT_KEY,
             "Vault 与安全",
+        ))
+        .child(nav_item(
+            SettingsTab::AboutUpdate,
+            SETTINGS_NAV_ABOUT_UPDATE_KEY,
+            "关于与更新",
         ));
 
     let sidebar = col()
@@ -2389,6 +2630,7 @@ pub fn build_settings_modal(
         SettingsTab::Plugins => "插件与安全",
         SettingsTab::Binds => "快捷键",
         SettingsTab::VaultSecurity => "Vault 与安全",
+        SettingsTab::AboutUpdate => "关于与更新",
     };
 
     let body = match active_tab {
@@ -2492,8 +2734,15 @@ pub fn build_settings_modal(
             ))
             .child(build_command_alert_threshold_card(
                 command_alert_threshold_secs,
+                desktop_notify_on_command_finish,
                 tokens,
                 on_set_command_alert_threshold,
+                on_toggle_desktop_notify,
+            ))
+            .child(build_osc52_clipboard_policy_card(
+                osc52_clipboard_policy,
+                tokens,
+                on_set_osc52_policy,
             )),
         SettingsTab::Plugins => build_plugins_settings_tab(
             plugin_settings,
@@ -2501,7 +2750,13 @@ pub fn build_settings_modal(
             plugin_ui,
             prod_auto_record_sessions,
             tokens,
-            on_plugin_command,
+            PluginTabCallbacks {
+                on_command: on_plugin_command,
+                on_install_archive: on_install_plugin_archive,
+                on_install_folder: on_install_plugin_folder,
+                on_open_trust_dialog: on_open_plugin_trust_dialog,
+                on_request_uninstall: on_request_uninstall_plugin,
+            },
         ),
         SettingsTab::Binds => build_keybinds_settings_tab(
             keybind_overrides,
@@ -2509,6 +2764,9 @@ pub fn build_settings_modal(
             tokens,
             on_plugin_command,
         ),
+        SettingsTab::AboutUpdate => {
+            build_about_update_settings_tab(update_settings, update_status, tokens, on_update_command)
+        }
         SettingsTab::VaultSecurity => {
             let unlock_mode = vault_status.lock_state.effective_mode();
             let (mode_label, mode_desc, mode_bg, mode_fg) = match unlock_mode {
@@ -3010,10 +3268,65 @@ pub fn build_settings_modal(
                 }
 
                 vault_tab_col = vault_tab_col.child(backup_card);
+
+                let audit_card = row()
+                    .key("settings-audit-card")
+                    .w_full()
+                    .px(12.0)
+                    .py(10.0)
+                    .gap(10.0)
+                    .items_center()
+                    .radius(8.0)
+                    .fill(tokens.chrome_bg)
+                    .border(1.0, tokens.border_hairline)
+                    .child(
+                        col()
+                            .w(0.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text("生产审计日志与会话回放")
+                                    .font(TextStyle::new(12.0, 600.0))
+                                    .color(tokens.terminal_fg)
+                                    .single_line(),
+                            )
+                            .child(
+                                text("查看自动脱敏的高危拦截、SFTP、隧道与主机密钥记录，或离线回放 .cast 录制。")
+                                    .font(TextStyle::new(10.5, 400.0).lh(14.5))
+                                    .color(tokens.fg_muted)
+                                    .w_full()
+                                    .wrap(),
+                            ),
+                    )
+                    .child(
+                        el().key("settings-open-audit-btn")
+                            .role("button")
+                            .label("打开审计日志与回放")
+                            .h(28.0)
+                            .px(10.0)
+                            .radius(6.0)
+                            .items_center()
+                            .justify_center()
+                            .fill(tokens.active_bg)
+                            .hover_fill(tokens.hover_bg)
+                            .border(1.0, tokens.border_strong)
+                            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                on_open_audit_view(app, tx);
+                            })
+                            .child(
+                                text("查看审计与回放")
+                                    .font(TextStyle::new(11.0, 500.0))
+                                    .color(tokens.terminal_fg)
+                                    .single_line(),
+                            ),
+                    );
+                vault_tab_col = vault_tab_col.child(audit_card);
             }
 
             match ssh_key_manager.active_sub_tab {
                 VaultSecuritySubTab::VaultProtection => vault_tab_col,
+                VaultSecuritySubTab::Sync => vault_security.sync.view(tokens),
                 VaultSecuritySubTab::SshKeys => col()
                     .key("settings-tab-body-ssh-keys")
                     .w_full()
@@ -3061,11 +3374,16 @@ pub fn build_settings_modal(
         );
 
     if active_tab == SettingsTab::VaultSecurity {
-        let sub_tabs: [(VaultSecuritySubTab, &'static str, &'static str); 3] = [
+        let sub_tabs: [(VaultSecuritySubTab, &'static str, &'static str); 4] = [
             (
                 VaultSecuritySubTab::VaultProtection,
                 SETTINGS_VAULT_SUBTAB_PROTECTION_KEY,
                 "凭据库",
+            ),
+            (
+                VaultSecuritySubTab::Sync,
+                "settings-vault-subtab-sync",
+                "同步",
             ),
             (
                 VaultSecuritySubTab::SshKeys,
@@ -3112,7 +3430,13 @@ pub fn build_settings_modal(
                     })
                     .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
                         app.app_state.shell_ui.ssh_key_manager.active_sub_tab = sub_tab;
-                        if sub_tab != VaultSecuritySubTab::VaultProtection {
+                        if sub_tab != VaultSecuritySubTab::Sync {
+                            app.app_state.shell_ui.vault_security.sync.clear_secrets();
+                        }
+                        if matches!(
+                            sub_tab,
+                            VaultSecuritySubTab::SshKeys | VaultSecuritySubTab::KnownHosts
+                        ) {
                             on_refresh_ssh_key_manager(app, tx);
                         }
                     })
@@ -3609,7 +3933,26 @@ fn build_ssh_key_manager_card(
                                 .font(TextStyle::new(10.0, 400.0).mono())
                                 .color(tokens.fg_secondary)
                                 .single_line(),
-                        ),
+                        )
+                        .child(if let Some(cert) = &key.certificate {
+                            let color = match cert.validity {
+                                app_kernel::SshCertValidity::Valid { .. } => tokens.ok_fg,
+                                app_kernel::SshCertValidity::ExpiringSoon { .. } => tokens.warn_fg,
+                                _ => tokens.err_fg,
+                            };
+                            text(format!(
+                                "{} · 适用用户：{}",
+                                cert.status_badge_label(),
+                                cert.principals_display()
+                            ))
+                            .key(format!("ssh-key-certificate-{}", key.public_key_path))
+                            .font(TextStyle::new(10.5, 500.0))
+                            .color(color)
+                            .w_full()
+                            .wrap()
+                        } else {
+                            el().key("ssh-key-without-certificate")
+                        }),
                 )
                 .child(
                     el().key(settings_ssh_key_copy_btn_key(&key.name))
@@ -4555,19 +4898,60 @@ pub fn build_vault_backup_modal(
     );
 }
 
+#[derive(Clone, Copy)]
+struct PluginTabCallbacks {
+    on_command: fn(&mut DesktopApp, AppCommand, &mut Tx),
+    on_install_archive: fn(&mut DesktopApp, &mut Tx),
+    on_install_folder: fn(&mut DesktopApp, &mut Tx),
+    on_open_trust_dialog: fn(&mut DesktopApp, PluginTrustDialogState, &mut Tx),
+    on_request_uninstall: fn(&mut DesktopApp, String, String, String, &mut Tx),
+}
+
 fn build_plugins_settings_tab(
     plugin_settings: &PluginSettings,
     plugin_status: &PluginRuntimeStatusProjection,
     plugin_ui: &PluginSettingsFormState,
     prod_auto_record_sessions: bool,
     tokens: &EnvironmentTokens,
-    on_plugin_command: impl Fn(&mut DesktopApp, AppCommand, &mut Tx) + Copy + 'static,
+    callbacks: PluginTabCallbacks,
 ) -> El {
+    let on_plugin_command = callbacks.on_command;
     let mut tab_col = col()
         .key("settings-tab-body-plugins")
         .w_full()
         .min_w(0.0)
-        .gap(10.0);
+        .gap(12.0);
+
+    // ---- Section 1: Built-in Security & Enhancement Plugins ----
+    let mut builtin_section = col()
+        .key(SETTINGS_PLUGIN_BUILTIN_SECTION_KEY)
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .items_center()
+                .child(
+                    text("内置安全与增强插件")
+                        .font(TextStyle::new(11.5, 600.0))
+                        .color(tokens.fg_secondary),
+                )
+                .child(
+                    el().px(6.0)
+                        .py(1.5)
+                        .radius(4.0)
+                        .fill(tokens.chrome_bg)
+                        .border(1.0, tokens.border_hairline)
+                        .child(
+                            text("3 个内置")
+                                .font(TextStyle::new(9.5, 600.0))
+                                .color(tokens.fg_muted),
+                        ),
+                ),
+        );
 
     // ---- 1. Danger Guard card ----
     let dg_enabled = plugin_settings.danger_guard_enabled;
@@ -4594,7 +4978,30 @@ fn build_plugins_settings_tab(
             },
             tokens,
             on_plugin_command,
-        ));
+        ))
+        .child(
+            row()
+                .key("settings-plugin-danger-floor-note")
+                .w_full()
+                .min_w(0.0)
+                .px(9.0)
+                .py(6.0)
+                .gap(6.0)
+                .radius(6.0)
+                .items_center()
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_hairline)
+                .child(icon(&icons::SHIELD, 12.0).color(tokens.fg_secondary))
+                .child(
+                    col().w(0.0).grow(1.0).min_w(0.0).child(
+                        text("安全底线保护：外部扩展插件仅可追加拦截或提高风险级别，无法绕过或削弱内置高危拦截。")
+                            .font(TextStyle::new(10.5, 400.0).lh(15.0))
+                            .color(tokens.fg_muted)
+                            .w_full()
+                            .wrap(),
+                    ),
+                ),
+        );
 
     if !dg_enabled {
         dg_card = dg_card.child(
@@ -4923,7 +5330,7 @@ fn build_plugins_settings_tab(
         dg_card = dg_card.child(rules_panel);
     }
 
-    tab_col = tab_col.child(dg_card);
+    builtin_section = builtin_section.child(dg_card);
 
     // ---- 2. Log Highlighter card ----
     let lh_enabled = plugin_settings.log_highlighter_enabled;
@@ -5242,7 +5649,7 @@ fn build_plugins_settings_tab(
         lh_card = lh_card.child(rules_panel);
     }
 
-    tab_col = tab_col.child(lh_card);
+    builtin_section = builtin_section.child(lh_card);
 
     // ---- 3. Auto-Expect card ----
     let ae_enabled = plugin_settings.auto_expect_enabled;
@@ -5288,9 +5695,19 @@ fn build_plugins_settings_tab(
     if plugin_ui.auto_expect_rules_expanded {
         ae_card = ae_card.child(built_in_rules_list("auto-expect", built_in_ae, tokens));
     }
-    tab_col = tab_col.child(ae_card);
+    builtin_section = builtin_section.child(ae_card);
+    tab_col = tab_col.child(builtin_section);
 
-    // ---- 4. Plugin source & hot-reload status card ----
+    // ---- Section 2: Installed External Plugins (~/.vard/plugins/) ----
+    tab_col = tab_col.child(build_external_plugins_section(
+        plugin_settings,
+        plugin_status,
+        plugin_ui,
+        tokens,
+        callbacks,
+    ));
+
+    // ---- Section 3: Plugin source & hot-reload status card ----
     let (source_badge, source_bg, source_fg, source_desc) = if let Some(dir) =
         plugin_status.plugins_dir.as_ref()
     {
@@ -5413,6 +5830,7 @@ fn build_plugins_settings_tab(
         .child(reload_header);
 
     if let Some(err) = plugin_status.last_reload_error.as_deref() {
+        let localized = crate::plugin_installer::format_plugin_error_zh(err);
         reload_card = reload_card.child(
             el().key(SETTINGS_PLUGIN_RELOAD_ERROR_KEY)
                 .w_full()
@@ -5421,7 +5839,7 @@ fn build_plugins_settings_tab(
                 .radius(6.0)
                 .fill(tokens.err_bg)
                 .child(
-                    text(format!("最近重载失败（已保留旧版规则）：{err}"))
+                    text(format!("最近重载失败（已保留旧版规则）：{localized}"))
                         .font(TextStyle::new(11.0, 500.0).lh(15.0))
                         .color(tokens.err_fg)
                         .w_full()
@@ -5591,6 +6009,1049 @@ fn build_plugins_settings_tab(
     }
 
     tab_col.child(reload_card).child(recording_card)
+}
+
+fn build_external_plugins_section(
+    plugin_settings: &PluginSettings,
+    plugin_status: &PluginRuntimeStatusProjection,
+    plugin_ui: &PluginSettingsFormState,
+    tokens: &EnvironmentTokens,
+    callbacks: PluginTabCallbacks,
+) -> El {
+    let external_plugins: Vec<&DiscoveredPluginSummary> = plugin_status
+        .discovered_plugins
+        .iter()
+        .filter(|p| p.trust_state != PluginTrustState::BuiltIn)
+        .collect();
+    let user_dir_label = plugin_status
+        .user_plugins_dir
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "~/.vard/plugins".to_owned());
+    let has_host_providers = !plugin_status.host_providers.is_empty()
+        || external_plugins.iter().any(|p| {
+            p.trust_state == PluginTrustState::Trusted
+                && p.enabled
+                && p.capabilities.contains(&PluginCapability::HostProvider)
+        });
+    let busy = plugin_ui.install_in_flight || plugin_ui.uninstall_in_flight;
+
+    let mut section = col()
+        .key(SETTINGS_PLUGIN_EXTERNAL_SECTION_KEY)
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .items_center()
+                        .child(
+                            text("已安装扩展插件")
+                                .font(TextStyle::new(11.5, 600.0))
+                                .color(tokens.fg_secondary),
+                        )
+                        .child(
+                            el().px(6.0)
+                                .py(1.5)
+                                .radius(4.0)
+                                .fill(tokens.chrome_bg)
+                                .border(1.0, tokens.border_hairline)
+                                .child(
+                                    text(format!("{} 个扩展", external_plugins.len()))
+                                        .font(TextStyle::new(9.5, 600.0))
+                                        .color(tokens.fg_muted),
+                                ),
+                        )
+                        .child(spacer())
+                        .child(
+                            text(user_dir_label)
+                                .font(TextStyle::new(10.0, 400.0).mono())
+                                .color(tokens.fg_muted)
+                                .truncate()
+                                .shrink(),
+                        ),
+                )
+                .child(
+                    row()
+                        .key("settings-plugin-external-toolbar")
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .items_center()
+                        .child(
+                            el().key(SETTINGS_PLUGIN_INSTALL_BTN_KEY)
+                                .role("button")
+                                .label("安装本地插件")
+                                .disabled(busy)
+                                .h(26.0)
+                                .px(10.0)
+                                .radius(5.0)
+                                .items_center()
+                                .justify_center()
+                                .fill(tokens.btn_primary_bg)
+                                .opacity(if busy { 0.55 } else { 1.0 })
+                                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                    (callbacks.on_install_archive)(app, tx);
+                                })
+                                .child(
+                                    text("安装本地插件")
+                                        .font(TextStyle::new(11.0, 600.0))
+                                        .color(tokens.btn_primary_fg)
+                                        .single_line(),
+                                ),
+                        )
+                        .child(
+                            el().key(SETTINGS_PLUGIN_INSTALL_FOLDER_BTN_KEY)
+                                .role("button")
+                                .label("选择插件目录")
+                                .disabled(busy)
+                                .h(26.0)
+                                .px(9.0)
+                                .radius(5.0)
+                                .items_center()
+                                .justify_center()
+                                .fill(tokens.chrome_bg)
+                                .border(1.0, tokens.border_strong)
+                                .hover_fill(tokens.hover_bg)
+                                .opacity(if busy { 0.55 } else { 1.0 })
+                                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                    (callbacks.on_install_folder)(app, tx);
+                                })
+                                .child(
+                                    text("选择目录")
+                                        .font(TextStyle::new(11.0, 500.0))
+                                        .color(tokens.terminal_fg)
+                                        .single_line(),
+                                ),
+                        )
+                        .child(spacer())
+                        .child(
+                            el().key(SETTINGS_PLUGIN_REFRESH_PROVIDERS_BTN_KEY)
+                                .role("button")
+                                .label("刷新主机源")
+                                .disabled(!has_host_providers)
+                                .h(26.0)
+                                .px(9.0)
+                                .radius(5.0)
+                                .items_center()
+                                .justify_center()
+                                .fill(tokens.chrome_bg)
+                                .border(1.0, tokens.border_strong)
+                                .hover_fill(tokens.hover_bg)
+                                .opacity(if has_host_providers { 1.0 } else { 0.45 })
+                                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                    (callbacks.on_command)(
+                                        app,
+                                        AppCommand::RefreshHostProviders,
+                                        tx,
+                                    );
+                                })
+                                .child(
+                                    text("刷新主机源")
+                                        .font(TextStyle::new(10.5, 500.0))
+                                        .color(tokens.terminal_fg)
+                                        .single_line(),
+                                ),
+                        )
+                        .child(
+                            el().key(SETTINGS_PLUGIN_RELOAD_EXT_BTN_KEY)
+                                .role("button")
+                                .label("重新加载")
+                                .h(26.0)
+                                .px(9.0)
+                                .radius(5.0)
+                                .items_center()
+                                .justify_center()
+                                .fill(tokens.chrome_bg)
+                                .border(1.0, tokens.border_strong)
+                                .hover_fill(tokens.hover_bg)
+                                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                    (callbacks.on_command)(
+                                        app,
+                                        AppCommand::TriggerPluginReload,
+                                        tx,
+                                    );
+                                })
+                                .child(
+                                    text("重新加载")
+                                        .font(TextStyle::new(10.5, 500.0))
+                                        .color(tokens.terminal_fg)
+                                        .single_line(),
+                                ),
+                        ),
+                ),
+        );
+
+    if busy {
+        let busy_text = if plugin_ui.install_in_flight {
+            "正在校验并安装本地插件..."
+        } else {
+            "正在卸载扩展插件..."
+        };
+        section = section.child(
+            row()
+                .key("settings-plugin-manager-busy")
+                .w_full()
+                .min_w(0.0)
+                .px(10.0)
+                .py(7.0)
+                .gap(8.0)
+                .radius(6.0)
+                .items_center()
+                .fill(tokens.surface_bg)
+                .border(1.0, tokens.border_hairline)
+                .child(Spinner::new().size(12.0).build(&tokens.kit))
+                .child(
+                    text(busy_text)
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(tokens.fg_secondary),
+                ),
+        );
+    }
+
+    if let Some(err) = plugin_ui.manager_error.as_deref() {
+        section = section.child(
+            el().key(SETTINGS_PLUGIN_MANAGER_ERROR_KEY)
+                .w_full()
+                .px(10.0)
+                .py(7.0)
+                .radius(6.0)
+                .fill(tokens.err_bg)
+                .child(
+                    text(err)
+                        .font(TextStyle::new(11.0, 500.0).lh(15.0))
+                        .color(tokens.err_fg)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    } else if let Some(notice) = plugin_ui.manager_notice.as_deref() {
+        section = section.child(
+            el().key(SETTINGS_PLUGIN_MANAGER_NOTICE_KEY)
+                .w_full()
+                .px(10.0)
+                .py(7.0)
+                .radius(6.0)
+                .fill(tokens.ok_bg)
+                .child(
+                    text(notice)
+                        .font(TextStyle::new(11.0, 500.0).lh(15.0))
+                        .color(tokens.ok_fg)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    }
+
+    if external_plugins.is_empty() {
+        section = section.child(
+            col()
+                .key(SETTINGS_PLUGIN_EXTERNAL_EMPTY_KEY)
+                .w_full()
+                .min_w(0.0)
+                .px(12.0)
+                .py(12.0)
+                .gap(4.0)
+                .radius(8.0)
+                .fill(tokens.surface_bg)
+                .border(1.0, tokens.border_hairline)
+                .child(
+                    text("尚未安装外部扩展插件")
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(tokens.terminal_fg),
+                )
+                .child(
+                    text("点击上方「安装本地插件」选择 .zip 插件包，或点击「选择目录」安装包含 plugin.json 的本地目录。所有外部插件均需审核权限与 SHA-256 指纹后才会运行。")
+                        .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                        .color(tokens.fg_muted)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    } else {
+        let provider_map: HashMap<&str, &HostProviderStatusSummary> = plugin_status
+            .host_providers
+            .iter()
+            .map(|hp| (hp.provider_id.as_str(), hp))
+            .collect();
+        for plugin in external_plugins {
+            let previous_sha = plugin_settings
+                .trusted_plugins
+                .get(&plugin.id)
+                .map(|r| r.approved_sha256.clone());
+            let provider_status = provider_map.get(plugin.id.as_str()).copied();
+            let can_uninstall = plugin_status
+                .user_plugins_dir
+                .as_ref()
+                .is_some_and(|user_dir| plugin.root_dir.starts_with(user_dir));
+            section = section.child(build_external_plugin_card(
+                plugin,
+                previous_sha,
+                provider_status,
+                can_uninstall,
+                busy,
+                tokens,
+                callbacks,
+            ));
+        }
+    }
+
+    section
+}
+
+fn build_external_plugin_card(
+    plugin: &DiscoveredPluginSummary,
+    previous_approved_sha256: Option<String>,
+    provider_status: Option<&HostProviderStatusSummary>,
+    can_uninstall: bool,
+    busy: bool,
+    tokens: &EnvironmentTokens,
+    callbacks: PluginTabCallbacks,
+) -> El {
+    let has_runtime_error =
+        plugin.runtime_error.is_some() || provider_status.is_some_and(|hp| hp.last_error.is_some());
+    let (status_label, status_bg, status_fg) = match plugin.trust_state {
+        PluginTrustState::Trusted if plugin.enabled && has_runtime_error => {
+            ("运行异常", tokens.err_bg, tokens.err_fg)
+        }
+        PluginTrustState::Trusted if plugin.enabled => ("已启用", tokens.ok_bg, tokens.ok_fg),
+        PluginTrustState::Trusted => ("已禁用", tokens.chrome_bg, tokens.fg_secondary),
+        PluginTrustState::PendingTrust => ("待信任确认", tokens.warn_bg, tokens.warn_fg),
+        PluginTrustState::ModifiedNeedsReapproval => ("文件已变更", tokens.warn_bg, tokens.warn_fg),
+        PluginTrustState::InvalidManifest => ("清单无效", tokens.err_bg, tokens.err_fg),
+        PluginTrustState::BuiltIn => ("内置", tokens.chrome_bg, tokens.fg_secondary),
+    };
+
+    let version_text = if plugin.version.trim().is_empty() {
+        "v0.0.0".to_owned()
+    } else if plugin.version.starts_with('v') {
+        plugin.version.clone()
+    } else {
+        format!("v{}", plugin.version)
+    };
+
+    let title_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .items_center()
+        .child(
+            text(plugin.name.clone())
+                .font(TextStyle::new(12.0, 600.0))
+                .color(tokens.terminal_fg)
+                .truncate()
+                .shrink(),
+        )
+        .child(
+            el().px(5.0)
+                .py(1.5)
+                .radius(4.0)
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_hairline)
+                .child(
+                    text(version_text)
+                        .font(TextStyle::new(9.5, 500.0).mono())
+                        .color(tokens.fg_secondary)
+                        .single_line(),
+                ),
+        )
+        .child(
+            el().px(5.0)
+                .py(1.5)
+                .radius(4.0)
+                .fill(tokens.chrome_bg)
+                .child(
+                    text(format!("P{}", plugin.priority))
+                        .font(TextStyle::new(9.5, 600.0).mono())
+                        .color(tokens.fg_muted)
+                        .single_line(),
+                ),
+        )
+        .child(
+            el().px(6.0).py(1.5).radius(4.0).fill(status_bg).child(
+                text(status_label)
+                    .font(TextStyle::new(9.5, 600.0))
+                    .color(status_fg)
+                    .single_line(),
+            ),
+        );
+
+    let mut header_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .items_center()
+        .child(col().w(0.0).grow(1.0).min_w(0.0).gap(3.0).child(title_row));
+
+    if plugin.trust_state == PluginTrustState::Trusted {
+        let plugin_id_for_toggle = plugin.id.clone();
+        let next_enabled = !plugin.enabled;
+        header_row = header_row.child(
+            app_kit::square_switch(plugin.enabled, tokens)
+                .key(settings_ext_plugin_toggle_key(&plugin.id))
+                .label(format!("切换插件 {}", plugin.name))
+                .hide_label()
+                .on_toggle_tx(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    (callbacks.on_command)(
+                        app,
+                        AppCommand::SetExternalPluginEnabled {
+                            plugin_id: plugin_id_for_toggle.clone(),
+                            enabled: next_enabled,
+                        },
+                        tx,
+                    );
+                })
+                .build(&tokens.kit),
+        );
+    }
+
+    let short_sha = plugin
+        .sha256
+        .as_deref()
+        .map(|h| {
+            let prefix: String = h.chars().take(12).collect();
+            format!("SHA-256: {prefix}…")
+        })
+        .unwrap_or_else(|| "SHA-256: 未校验".to_owned());
+
+    let mut card = col()
+        .key(settings_ext_plugin_card_key(&plugin.id))
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(10.0)
+        .gap(7.0)
+        .radius(8.0)
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .child(header_row)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .items_center()
+                .child(
+                    text(plugin.id.clone())
+                        .font(TextStyle::new(10.5, 500.0).mono())
+                        .color(tokens.fg_secondary)
+                        .truncate()
+                        .shrink(),
+                )
+                .child(
+                    text("·")
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(tokens.fg_muted),
+                )
+                .child(
+                    text(short_sha)
+                        .font(TextStyle::new(10.0, 400.0).mono())
+                        .color(tokens.fg_muted)
+                        .truncate()
+                        .shrink(),
+                ),
+        );
+
+    if !plugin.description.trim().is_empty() {
+        card = card.child(
+            text(plugin.description.clone())
+                .font(TextStyle::new(11.0, 400.0).lh(15.5))
+                .color(tokens.fg_muted)
+                .w_full()
+                .wrap(),
+        );
+    }
+
+    if !plugin.capabilities.is_empty() {
+        let mut cap_row = row()
+            .key(format!("settings-ext-plugin-caps-{}", plugin.id))
+            .w_full()
+            .min_w(0.0)
+            .gap(5.0)
+            .items_center();
+        for cap in &plugin.capabilities {
+            cap_row = cap_row.child(
+                el().key(format!(
+                    "settings-ext-plugin-cap-{}-{}",
+                    plugin.id,
+                    cap.as_str()
+                ))
+                .px(6.0)
+                .py(2.0)
+                .radius(4.0)
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_hairline)
+                .child(
+                    text(cap.label_zh())
+                        .font(TextStyle::new(10.0, 500.0))
+                        .color(tokens.fg_secondary)
+                        .single_line(),
+                ),
+            );
+        }
+        card = card.child(cap_row);
+    }
+
+    // Inline diagnostic / error banner when manifest error, runtime error, or host-provider status exists.
+    if let Some(err) = plugin.error.as_deref() {
+        let localized = crate::plugin_installer::format_plugin_error_zh(err);
+        card = card.child(
+            el().key(settings_ext_plugin_diag_key(&plugin.id))
+                .w_full()
+                .px(9.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(tokens.err_bg)
+                .child(
+                    text(format!("清单校验异常：{localized}"))
+                        .font(TextStyle::new(10.5, 500.0).lh(15.0))
+                        .color(tokens.err_fg)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    } else {
+        let mut diag_key_used = false;
+        if let Some(rt_err) = plugin.runtime_error.as_deref() {
+            let localized = crate::plugin_installer::format_plugin_error_zh(rt_err);
+            diag_key_used = true;
+            card = card.child(
+                el().key(settings_ext_plugin_diag_key(&plugin.id))
+                    .w_full()
+                    .px(9.0)
+                    .py(6.0)
+                    .radius(6.0)
+                    .fill(tokens.err_bg)
+                    .child(
+                        text(format!("运行异常（已隔离，不影响其他插件）：{localized}"))
+                            .font(TextStyle::new(10.5, 500.0).lh(15.0))
+                            .color(tokens.err_fg)
+                            .w_full()
+                            .wrap(),
+                    ),
+            );
+        }
+        if let Some(hp) = provider_status {
+            let hp_key = if diag_key_used {
+                format!("{}-provider", settings_ext_plugin_diag_key(&plugin.id))
+            } else {
+                settings_ext_plugin_diag_key(&plugin.id)
+            };
+            if let Some(hp_err) = hp.last_error.as_deref() {
+                let localized = crate::plugin_installer::format_plugin_error_zh(hp_err);
+                card = card.child(
+                    el().key(hp_key)
+                        .w_full()
+                        .px(9.0)
+                        .py(6.0)
+                        .radius(6.0)
+                        .fill(tokens.err_bg)
+                        .child(
+                            text(format!("主机发现异常：{localized}"))
+                                .font(TextStyle::new(10.5, 500.0).lh(15.0))
+                                .color(tokens.err_fg)
+                                .w_full()
+                                .wrap(),
+                        ),
+                );
+            } else {
+                let hp_text = if hp.refreshing {
+                    "正在后台刷新主机源...".to_owned()
+                } else if let Some(ts) = hp.last_refreshed_epoch_secs {
+                    format!(
+                        "主机发现：已同步 {} 台只读主机 · 最近刷新 {}",
+                        hp.host_count,
+                        format_utc_hms(ts)
+                    )
+                } else {
+                    format!("主机发现：已就绪（{} 台只读主机）", hp.host_count)
+                };
+                card = card.child(
+                    el().key(hp_key)
+                        .w_full()
+                        .px(9.0)
+                        .py(5.0)
+                        .radius(6.0)
+                        .fill(tokens.chrome_bg)
+                        .child(
+                            text(hp_text)
+                                .font(TextStyle::new(10.5, 400.0).mono())
+                                .color(tokens.fg_secondary)
+                                .w_full()
+                                .wrap(),
+                        ),
+                );
+            }
+        }
+    }
+
+    // Action footer row inside the external plugin card.
+    let mut actions_row = row()
+        .key(format!("settings-ext-plugin-actions-{}", plugin.id))
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .items_center();
+
+    if matches!(
+        plugin.trust_state,
+        PluginTrustState::PendingTrust | PluginTrustState::ModifiedNeedsReapproval
+    ) && let Some(dialog_state) =
+        PluginTrustDialogState::from_summary(plugin, previous_approved_sha256)
+    {
+        let label = if plugin.trust_state == PluginTrustState::ModifiedNeedsReapproval {
+            "重新授权"
+        } else {
+            "审核并信任"
+        };
+        actions_row = actions_row.child(
+            el().key(settings_ext_plugin_trust_btn_key(&plugin.id))
+                .role("button")
+                .label(format!("{label} {}", plugin.name))
+                .h(24.0)
+                .px(10.0)
+                .radius(5.0)
+                .items_center()
+                .justify_center()
+                .fill(tokens.btn_primary_bg)
+                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    (callbacks.on_open_trust_dialog)(app, dialog_state.clone(), tx);
+                })
+                .child(
+                    text(label)
+                        .font(TextStyle::new(10.5, 600.0))
+                        .color(tokens.btn_primary_fg)
+                        .single_line(),
+                ),
+        );
+    } else if plugin.trust_state == PluginTrustState::Trusted {
+        let plugin_id_for_revoke = plugin.id.clone();
+        actions_row = actions_row.child(
+            el().key(settings_ext_plugin_revoke_btn_key(&plugin.id))
+                .role("button")
+                .label(format!("撤销信任 {}", plugin.name))
+                .h(24.0)
+                .px(9.0)
+                .radius(5.0)
+                .items_center()
+                .justify_center()
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_strong)
+                .hover_fill(tokens.hover_bg)
+                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    (callbacks.on_command)(
+                        app,
+                        AppCommand::RevokePluginTrust {
+                            plugin_id: plugin_id_for_revoke.clone(),
+                        },
+                        tx,
+                    );
+                })
+                .child(
+                    text("撤销信任")
+                        .font(TextStyle::new(10.5, 500.0))
+                        .color(tokens.fg_secondary)
+                        .single_line(),
+                ),
+        );
+    }
+
+    actions_row = actions_row.child(spacer());
+
+    if can_uninstall {
+        let uninstall_id = plugin.id.clone();
+        let uninstall_name = plugin.name.clone();
+        let uninstall_dir = plugin.root_dir.display().to_string();
+        actions_row = actions_row.child(
+            el().key(settings_ext_plugin_uninstall_btn_key(&plugin.id))
+                .role("button")
+                .label(format!("卸载插件 {}", plugin.name))
+                .disabled(busy)
+                .h(24.0)
+                .px(9.0)
+                .radius(5.0)
+                .items_center()
+                .justify_center()
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_strong)
+                .hover_fill(tokens.err_bg)
+                .opacity(if busy { 0.45 } else { 1.0 })
+                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    (callbacks.on_request_uninstall)(
+                        app,
+                        uninstall_id.clone(),
+                        uninstall_name.clone(),
+                        uninstall_dir.clone(),
+                        tx,
+                    );
+                })
+                .child(
+                    text("卸载")
+                        .font(TextStyle::new(10.5, 500.0))
+                        .color(tokens.err_fg)
+                        .single_line(),
+                ),
+        );
+    }
+
+    card.child(actions_row)
+}
+
+/// Builds the Capability & SHA-256 Fingerprint Trust Approval Dialog
+/// (`click_outside = false`, `.clip_soft(12.0)`, `16px` margin + scrollable body, `Escape`
+/// cancels, `Enter` NEVER auto-trusts).
+pub fn build_plugin_trust_dialog(
+    spec: &PluginTrustDialogState,
+    tokens: &EnvironmentTokens,
+    on_cancel: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    on_approve: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    overlays: &mut Vec<El>,
+) {
+    let (badge_label, badge_bg, badge_fg, title_text) = if spec.is_reapproval {
+        (
+            "文件已变更 · 重新授权",
+            tokens.warn_bg,
+            tokens.warn_fg,
+            format!("重新审核并信任插件「{}」？", spec.plugin_name),
+        )
+    } else {
+        (
+            "首次信任确认",
+            tokens.warn_bg,
+            tokens.warn_fg,
+            format!("审核权限并信任插件「{}」？", spec.plugin_name),
+        )
+    };
+    let version_text = if spec.version.trim().is_empty() {
+        "v0.0.0".to_owned()
+    } else if spec.version.starts_with('v') {
+        spec.version.clone()
+    } else {
+        format!("v{}", spec.version)
+    };
+
+    let header = col()
+        .w_full()
+        .min_w(0.0)
+        .px(20.0)
+        .pt(16.0)
+        .pb(12.0)
+        .gap(6.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .items_center()
+                .child(
+                    el().px(6.0).py(2.0).radius(4.0).fill(badge_bg).child(
+                        text(badge_label)
+                            .font(TextStyle::new(9.5, 600.0))
+                            .color(badge_fg)
+                            .single_line(),
+                    ),
+                )
+                .child(
+                    el().px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(tokens.chrome_bg)
+                        .border(1.0, tokens.border_hairline)
+                        .child(
+                            text(version_text)
+                                .font(TextStyle::new(9.5, 600.0).mono())
+                                .color(tokens.fg_secondary)
+                                .single_line(),
+                        ),
+                )
+                .child(spacer())
+                .child(
+                    el().role("button")
+                        .label("关闭信任确认弹窗")
+                        .size(24.0, 24.0)
+                        .radius(4.0)
+                        .items_center()
+                        .justify_center()
+                        .hover_fill(tokens.hover_bg)
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_cancel(app, tx);
+                        })
+                        .child(icon(&icons::CLOSE, 12.0).color(tokens.fg_muted)),
+                ),
+        )
+        .child(
+            text(title_text)
+                .font(TextStyle::new(14.0, 600.0))
+                .color(tokens.terminal_fg)
+                .w_full()
+                .wrap(),
+        )
+        .child(
+            text(if spec.description.trim().is_empty() {
+                format!("插件标识：{}", spec.plugin_id)
+            } else {
+                format!("{} · {}", spec.plugin_id, spec.description)
+            })
+            .font(TextStyle::new(11.0, 400.0).lh(16.0))
+            .color(tokens.fg_secondary)
+            .w_full()
+            .wrap(),
+        );
+
+    let mut body_content = col().w_full().min_w(0.0).px(20.0).py(12.0).gap(10.0);
+
+    if spec.is_reapproval {
+        let prev_hint = spec
+            .previous_approved_sha256
+            .as_deref()
+            .map(|h| {
+                let short: String = h.chars().take(12).collect();
+                format!("上次信任指纹：{short}…。")
+            })
+            .unwrap_or_default();
+        body_content = body_content.child(
+            el().key("vard-plugin-trust-reapproval-warning")
+                .w_full()
+                .px(11.0)
+                .py(8.0)
+                .radius(8.0)
+                .fill(tokens.warn_bg)
+                .child(
+                    text(format!(
+                        "检测到插件清单、申请权限或脚本内容已发生变化，当前已隔离暂停运行。{prev_hint}请核对下方新指纹与权限后再决定是否重新授权。"
+                    ))
+                    .font(TextStyle::new(11.0, 500.0).lh(16.0))
+                    .color(tokens.warn_fg)
+                    .w_full()
+                    .wrap(),
+                ),
+        );
+    }
+
+    // Entry path & full SHA-256 fingerprint box.
+    let meta_box = col()
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text("入口脚本路径")
+                        .font(TextStyle::new(10.0, 600.0))
+                        .color(tokens.fg_muted),
+                )
+                .child(
+                    text(spec.entry_display.clone())
+                        .font(TextStyle::new(11.0, 400.0).mono().lh(16.0))
+                        .color(tokens.terminal_fg)
+                        .w_full()
+                        .wrap(),
+                ),
+        )
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(3.0)
+                .child(
+                    text("SHA-256 完整性指纹")
+                        .font(TextStyle::new(10.0, 600.0))
+                        .color(tokens.fg_muted),
+                )
+                .child(
+                    el().key(PLUGIN_TRUST_SHA256_KEY)
+                        .w_full()
+                        .px(8.0)
+                        .py(6.0)
+                        .radius(5.0)
+                        .fill(tokens.chrome_bg)
+                        .border(1.0, tokens.border_hairline)
+                        .child(
+                            text(spec.sha256.clone())
+                                .font(TextStyle::new(10.5, 500.0).mono().lh(15.5))
+                                .color(tokens.terminal_fg)
+                                .w_full()
+                                .wrap(),
+                        ),
+                ),
+        );
+    body_content = body_content.child(meta_box);
+
+    // Requested capabilities list with plain Simplified Chinese explanations.
+    let mut caps_box = col()
+        .key("vard-plugin-trust-capabilities")
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .child(
+            text(format!("申请的权限（{} 项）", spec.capabilities.len()))
+                .font(TextStyle::new(11.0, 600.0))
+                .color(tokens.terminal_fg),
+        );
+    for cap in &spec.capabilities {
+        caps_box = caps_box.child(
+            row()
+                .key(format!("vard-plugin-trust-cap-{}", cap.as_str()))
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .items_start()
+                .child(
+                    el().px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(tokens.chrome_bg)
+                        .border(1.0, tokens.border_hairline)
+                        .child(
+                            text(cap.label_zh())
+                                .font(TextStyle::new(10.0, 600.0))
+                                .color(tokens.terminal_fg)
+                                .single_line(),
+                        ),
+                )
+                .child(
+                    col().w(0.0).grow(1.0).min_w(0.0).child(
+                        text(cap.permission_desc_zh())
+                            .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                            .color(tokens.fg_secondary)
+                            .w_full()
+                            .wrap(),
+                    ),
+                ),
+        );
+    }
+    body_content = body_content.child(caps_box);
+
+    // Concise sandbox boundary note.
+    body_content = body_content.child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .px(10.0)
+            .py(7.0)
+            .gap(7.0)
+            .radius(6.0)
+            .items_center()
+            .fill(tokens.chrome_bg)
+            .border(1.0, tokens.border_hairline)
+            .child(icon(&icons::SHIELD, 12.0).color(tokens.fg_secondary))
+            .child(
+                col().w(0.0).grow(1.0).min_w(0.0).child(
+                    text("外部插件运行在受限沙箱中，无法读取凭据库密码或私钥，也无法绕过内置高危确认保护。")
+                        .font(TextStyle::new(10.5, 400.0).lh(15.0))
+                        .color(tokens.fg_muted)
+                        .w_full()
+                        .wrap(),
+                ),
+            ),
+    );
+
+    let body_scroll = col()
+        .key(PLUGIN_TRUST_BODY_SCROLL_KEY)
+        .w_full()
+        .min_w(0.0)
+        .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(body_content);
+
+    let card = col()
+        .key(PLUGIN_TRUST_MODAL_KEY)
+        .w_full()
+        .max_w(500.0)
+        .shrink()
+        .min_h(0.0)
+        .radius(12.0)
+        .fill(tokens.elevated_bg)
+        .border(1.0, tokens.border_strong)
+        .clip_soft(12.0)
+        .child(header)
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(body_scroll)
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(
+            row()
+                .w_full()
+                .px(20.0)
+                .py(12.0)
+                .gap(8.0)
+                .items_center()
+                .fill(tokens.chrome_bg)
+                .child(spacer())
+                .child(
+                    el().key(PLUGIN_TRUST_CANCEL_BTN_KEY)
+                        .role("button")
+                        .label("取消")
+                        .h(30.0)
+                        .px(14.0)
+                        .radius(6.0)
+                        .items_center()
+                        .justify_center()
+                        .fill(tokens.hover_bg)
+                        .border(1.0, tokens.border_hairline)
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_cancel(app, tx);
+                        })
+                        .child(
+                            text("取消")
+                                .font(TextStyle::new(11.5, 500.0))
+                                .color(tokens.fg_secondary)
+                                .single_line(),
+                        ),
+                )
+                .child(
+                    el().key(PLUGIN_TRUST_APPROVE_BTN_KEY)
+                        .role("button")
+                        .label("信任并启用")
+                        .h(30.0)
+                        .px(14.0)
+                        .radius(6.0)
+                        .items_center()
+                        .justify_center()
+                        .fill(tokens.btn_primary_bg)
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_approve(app, tx);
+                        })
+                        .child(
+                            text("信任并启用")
+                                .font(TextStyle::new(11.5, 600.0))
+                                .color(tokens.btn_primary_fg)
+                                .single_line(),
+                        ),
+                ),
+        );
+
+    push_centered_modal_opts(
+        "vard-plugin-trust",
+        card,
+        tokens,
+        false,
+        on_cancel,
+        overlays,
+    );
 }
 
 fn build_keybinds_settings_tab(
@@ -6142,8 +7603,10 @@ fn severity_chip(
 
 fn build_command_alert_threshold_card(
     threshold_secs: u64,
+    desktop_notify_on_command_finish: bool,
     tokens: &EnvironmentTokens,
     on_set_command_alert_threshold: fn(&mut DesktopApp, u64, &mut Tx),
+    on_toggle_desktop_notify: fn(&mut DesktopApp, bool, &mut Tx),
 ) -> El {
     let presets: [(u64, &str); 4] = [(5, "5 秒"), (10, "10 秒"), (30, "30 秒"), (60, "60 秒")];
     let mut seg_row = row()
@@ -6186,36 +7649,241 @@ fn build_command_alert_threshold_card(
             );
         seg_row = seg_row.child(btn);
     }
-    row()
+    col()
         .w_full()
         .min_w(0.0)
         .px(14.0)
         .py(11.0)
-        .gap(12.0)
+        .gap(10.0)
         .radius(8.0)
-        .items_center()
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .items_center()
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(3.0)
+                        .child(
+                            text("后台长耗时命令完成提醒")
+                                .font(TextStyle::new(12.0, 500.0))
+                                .color(tokens.terminal_fg),
+                        )
+                        .child(
+                            text("后台标签页命令耗时达到阈值或非零退出时，在标签栏显示完成/错误状态提示。")
+                                .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                                .color(tokens.fg_muted)
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(seg_row),
+        )
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .items_center()
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("后台完成时发送桌面系统通知")
+                                .font(TextStyle::new(11.5, 500.0))
+                                .color(tokens.terminal_fg),
+                        )
+                        .child(
+                            text("命令耗时达到阈值，且窗口未聚焦或标签页在后台时发送桌面通知。")
+                                .font(TextStyle::new(10.5, 400.0).lh(15.0))
+                                .color(tokens.fg_muted)
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    app_kit::square_switch(desktop_notify_on_command_finish, tokens)
+                        .key(SETTINGS_DESKTOP_NOTIFY_SWITCH_KEY)
+                        .label("后台完成时发送桌面系统通知")
+                        .hide_label()
+                        .on_toggle_tx(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_toggle_desktop_notify(app, !desktop_notify_on_command_finish, tx);
+                        })
+                        .build(&tokens.kit),
+                ),
+        )
+}
+
+fn build_osc52_clipboard_policy_card(
+    policy: Osc52ClipboardPolicy,
+    tokens: &EnvironmentTokens,
+    on_set_osc52_policy: fn(&mut DesktopApp, Osc52ClipboardPolicy, &mut Tx),
+) -> El {
+    let allow_read_non_prod = matches!(policy.read_policy_non_prod, Osc52ReadMode::Allow);
+    let allow_read_prod = matches!(policy.read_policy_prod, Osc52ReadMode::Allow);
+
+    col()
+        .w_full()
+        .min_w(0.0)
+        .px(14.0)
+        .py(11.0)
+        .gap(10.0)
+        .radius(8.0)
         .fill(tokens.surface_bg)
         .border(1.0, tokens.border_hairline)
         .child(
             col()
-                .w(0.0)
-                .grow(1.0)
+                .w_full()
                 .min_w(0.0)
-                .gap(3.0)
+                .gap(2.0)
                 .child(
-                    text("后台长耗时命令完成提醒")
+                    text("远程剪贴板策略 (OSC 52)")
                         .font(TextStyle::new(12.0, 500.0))
                         .color(tokens.terminal_fg),
                 )
                 .child(
-                    text("后台标签页命令耗时达到阈值或非零退出时，在标签栏显示完成/错误状态提示。")
+                    text("按环境控制远程终端程序（如 tmux / Neovim）写入或读取本地剪贴板的权限。")
                         .font(TextStyle::new(11.0, 400.0).lh(16.0))
                         .color(tokens.fg_muted)
                         .w_full()
                         .wrap(),
                 ),
         )
-        .child(seg_row)
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .items_center()
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("允许远程写入本地剪贴板")
+                                .font(TextStyle::new(11.5, 500.0))
+                                .color(tokens.terminal_fg),
+                        )
+                        .child(
+                            text("开启后，tmux / Neovim 等远程复制请求会同步到本地剪贴板并显示轻提示。")
+                                .font(TextStyle::new(10.5, 400.0).lh(15.0))
+                                .color(tokens.fg_muted)
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    app_kit::square_switch(policy.write_enabled, tokens)
+                        .key(SETTINGS_OSC52_WRITE_SWITCH_KEY)
+                        .label("允许远程写入本地剪贴板")
+                        .hide_label()
+                        .on_toggle_tx(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            let mut next = policy;
+                            next.write_enabled = !policy.write_enabled;
+                            on_set_osc52_policy(app, next, tx);
+                        })
+                        .build(&tokens.kit),
+                ),
+        )
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .items_center()
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("允许非生产主机读取本地剪贴板")
+                                .font(TextStyle::new(11.5, 500.0))
+                                .color(tokens.terminal_fg),
+                        )
+                        .child(
+                            text("默认关闭。开启后，每次读取都需要你点击“允许一次”。")
+                                .font(TextStyle::new(10.5, 400.0).lh(15.0))
+                                .color(tokens.fg_muted)
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    app_kit::square_switch(allow_read_non_prod, tokens)
+                        .key(SETTINGS_OSC52_READ_NON_PROD_SWITCH_KEY)
+                        .label("允许非生产主机读取本地剪贴板")
+                        .hide_label()
+                        .on_toggle_tx(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            let mut next = policy;
+                            next.read_policy_non_prod = if allow_read_non_prod {
+                                Osc52ReadMode::Deny
+                            } else {
+                                Osc52ReadMode::Allow
+                            };
+                            on_set_osc52_policy(app, next, tx);
+                        })
+                        .build(&tokens.kit),
+                ),
+        )
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .items_center()
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("允许生产主机读取本地剪贴板（高风险）")
+                                .font(TextStyle::new(11.5, 500.0))
+                                .color(tokens.err_fg),
+                        )
+                        .child(
+                            text("建议保持关闭。开启后，每次读取都需要你点击“允许一次”。")
+                                .font(TextStyle::new(10.5, 400.0).lh(15.0))
+                                .color(tokens.fg_muted)
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    app_kit::square_switch(allow_read_prod, tokens)
+                        .key(SETTINGS_OSC52_READ_PROD_SWITCH_KEY)
+                        .label("允许生产主机读取本地剪贴板")
+                        .hide_label()
+                        .on_toggle_tx(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            let mut next = policy;
+                            next.read_policy_prod = if allow_read_prod {
+                                Osc52ReadMode::Deny
+                            } else {
+                                Osc52ReadMode::Allow
+                            };
+                            on_set_osc52_policy(app, next, tx);
+                        })
+                        .build(&tokens.kit),
+                ),
+        )
 }
 
 fn build_terminal_font_card(
@@ -7227,6 +8895,1245 @@ pub fn build_delete_confirm_overlay(
     );
 }
 
+const DEFAULT_RELEASES_DOWNLOAD_URL: &str = "https://github.com/xiaojun48264/Vard/releases/latest";
+
+/// Formats a UTC Unix timestamp (seconds) as `YYYY-MM-DD HH:MM UTC` using pure integer arithmetic.
+pub fn format_unix_epoch_utc(unix_secs: u64) -> String {
+    let days = (unix_secs / 86_400) as i64;
+    let secs_of_day = unix_secs % 86_400;
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02} UTC")
+}
+
+/// Formats byte counts cleanly for update download progress (`B` / `KB` / `MB` / `GB`).
+pub fn format_update_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+fn format_version_display(ver: &str) -> String {
+    let trimmed = ver.trim();
+    if trimmed.is_empty() {
+        format!("v{}", env!("CARGO_PKG_VERSION"))
+    } else if trimmed.starts_with('v') || trimmed.starts_with('V') {
+        trimmed.to_owned()
+    } else {
+        format!("v{trimmed}")
+    }
+}
+
+fn build_release_notes_lines(notes_md: &str, tokens: &EnvironmentTokens) -> El {
+    let mut list = col().w_full().min_w(0.0).gap(5.0);
+    for (idx, raw_line) in notes_md.lines().enumerate() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            list = list.child(el().key(format!("update-note-gap-{idx}")).h(4.0));
+            continue;
+        }
+        if let Some(heading) = trimmed
+            .strip_prefix("### ")
+            .or_else(|| trimmed.strip_prefix("## "))
+            .or_else(|| trimmed.strip_prefix("# "))
+        {
+            list = list.child(
+                col()
+                    .key(format!("update-note-h-{idx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .pt(if idx == 0 { 0.0 } else { 4.0 })
+                    .child(
+                        text(heading.trim().to_owned())
+                            .font(TextStyle::new(11.5, 600.0).lh(16.0))
+                            .color(tokens.terminal_fg)
+                            .w_full()
+                            .wrap(),
+                    ),
+            );
+        } else if let Some(item) = trimmed
+            .strip_prefix("- ")
+            .or_else(|| trimmed.strip_prefix("* "))
+            .or_else(|| trimmed.strip_prefix("• "))
+        {
+            list = list.child(
+                row()
+                    .key(format!("update-note-li-{idx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .items_start()
+                    .child(
+                        text("•")
+                            .font(TextStyle::new(11.0, 600.0).lh(16.0))
+                            .color(tokens.fg_muted),
+                    )
+                    .child(
+                        col().w(0.0).grow(1.0).min_w(0.0).child(
+                            text(item.trim().to_owned())
+                                .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                                .color(tokens.fg_secondary)
+                                .w_full()
+                                .wrap(),
+                        ),
+                    ),
+            );
+        } else {
+            list = list.child(
+                col()
+                    .key(format!("update-note-p-{idx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .child(
+                        text(trimmed.to_owned())
+                            .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                            .color(tokens.fg_secondary)
+                            .w_full()
+                            .wrap(),
+                    ),
+            );
+        }
+    }
+    list
+}
+
+fn build_about_update_settings_tab(
+    update_settings: &UpdateSettings,
+    update_status: &UpdateStatusProjection,
+    tokens: &EnvironmentTokens,
+    on_update_command: fn(&mut DesktopApp, AppCommand, &mut Tx),
+) -> El {
+    let current_ver = format_version_display(&update_status.current_version);
+    let launcher_ver = update_status
+        .launcher_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(format_version_display);
+    let last_checked_text = match (
+        update_status.last_checked_epoch_secs,
+        launcher_ver.as_deref(),
+    ) {
+        (Some(ts), Some(lv)) if lv != current_ver => {
+            format!("启动器 {lv} · 上次检查：{}", format_unix_epoch_utc(ts))
+        }
+        (Some(ts), _) => format!("上次检查：{}", format_unix_epoch_utc(ts)),
+        (None, Some(lv)) if lv != current_ver => format!("启动器 {lv} · 尚未检查更新"),
+        (None, _) => "尚未检查更新".to_owned(),
+    };
+
+    let requires_installer = update_status.phase == UpdatePhase::InstallerRequired
+        || (update_status.phase == UpdatePhase::Available
+            && update_status.update_kind == Some(UpdateKind::Installer));
+    let is_busy = matches!(
+        update_status.phase,
+        UpdatePhase::Checking | UpdatePhase::Downloading | UpdatePhase::Verifying
+    );
+
+    let (badge_label, badge_bg, badge_fg) = match update_status.phase {
+        UpdatePhase::Idle => ("未检查".to_owned(), tokens.chrome_bg, tokens.fg_muted),
+        UpdatePhase::Checking => ("检查中…".to_owned(), tokens.chrome_bg, tokens.fg_secondary),
+        UpdatePhase::UpToDate => ("已是最新版本".to_owned(), tokens.ok_bg, tokens.ok_fg),
+        UpdatePhase::Available if requires_installer => {
+            ("需安装包升级".to_owned(), tokens.warn_bg, tokens.warn_fg)
+        }
+        UpdatePhase::Available => {
+            let lbl = match update_status.available_version.as_deref() {
+                Some(v) => format!("新版本 {}", format_version_display(v)),
+                None => "发现新版本".to_owned(),
+            };
+            (lbl, tokens.switch_on_bg.alpha(0.16), tokens.switch_on_bg)
+        }
+        UpdatePhase::Downloading => (
+            "正在下载".to_owned(),
+            tokens.switch_on_bg.alpha(0.16),
+            tokens.switch_on_bg,
+        ),
+        UpdatePhase::Verifying => ("正在校验".to_owned(), tokens.warn_bg, tokens.warn_fg),
+        UpdatePhase::ReadyToRestart => ("已就绪 · 待重启".to_owned(), tokens.ok_bg, tokens.ok_fg),
+        UpdatePhase::InstallerRequired => {
+            ("需安装包升级".to_owned(), tokens.warn_bg, tokens.warn_fg)
+        }
+        UpdatePhase::Error => ("更新异常".to_owned(), tokens.err_bg, tokens.err_fg),
+    };
+
+    let mut action_row = row().w_full().gap(8.0).items_center();
+    match update_status.phase {
+        UpdatePhase::Checking => {
+            action_row = action_row.child(
+                row()
+                    .key(SETTINGS_UPDATE_CHECK_BTN_KEY)
+                    .h(28.0)
+                    .px(12.0)
+                    .gap(6.0)
+                    .radius(6.0)
+                    .items_center()
+                    .fill(tokens.hover_bg)
+                    .border(1.0, tokens.border_hairline)
+                    .child(
+                        Spinner::new()
+                            .size(12.0)
+                            .color(tokens.fg_secondary)
+                            .build(&tokens.kit),
+                    )
+                    .child(
+                        text("正在检查更新…")
+                            .font(TextStyle::new(11.5, 500.0))
+                            .color(tokens.fg_secondary)
+                            .single_line(),
+                    ),
+            );
+        }
+        UpdatePhase::Downloading | UpdatePhase::Verifying => {
+            let busy_text = if update_status.phase == UpdatePhase::Verifying {
+                "正在校验签名与完整性…"
+            } else {
+                "正在后台下载更新…"
+            };
+            action_row = action_row.child(
+                row()
+                    .key(SETTINGS_UPDATE_CHECK_BTN_KEY)
+                    .h(28.0)
+                    .px(12.0)
+                    .gap(6.0)
+                    .radius(6.0)
+                    .items_center()
+                    .fill(tokens.hover_bg)
+                    .border(1.0, tokens.border_hairline)
+                    .child(
+                        Spinner::new()
+                            .size(12.0)
+                            .color(tokens.switch_on_bg)
+                            .build(&tokens.kit),
+                    )
+                    .child(
+                        text(busy_text)
+                            .font(TextStyle::new(11.5, 500.0))
+                            .color(tokens.fg_secondary)
+                            .single_line(),
+                    ),
+            );
+        }
+        UpdatePhase::ReadyToRestart => {
+            action_row = action_row
+                .child(
+                    el().key(SETTINGS_UPDATE_RESTART_BTN_KEY)
+                        .role("button")
+                        .label("立即重启并更新")
+                        .h(28.0)
+                        .px(13.0)
+                        .radius(6.0)
+                        .items_center()
+                        .justify_center()
+                        .fill(tokens.btn_primary_bg)
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_update_command(app, AppCommand::ApplyStagedUpdateAndRestart, tx);
+                        })
+                        .child(
+                            text("立即重启并更新")
+                                .font(TextStyle::new(11.5, 600.0))
+                                .color(tokens.btn_primary_fg)
+                                .single_line(),
+                        ),
+                )
+                .child(
+                    el().key(SETTINGS_UPDATE_CHECK_BTN_KEY)
+                        .role("button")
+                        .label("检查更新")
+                        .h(28.0)
+                        .px(11.0)
+                        .radius(6.0)
+                        .items_center()
+                        .justify_center()
+                        .fill(tokens.chrome_bg)
+                        .border(1.0, tokens.border_strong)
+                        .hover_fill(tokens.hover_bg)
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_update_command(app, AppCommand::CheckForUpdates, tx);
+                        })
+                        .child(
+                            text("检查更新")
+                                .font(TextStyle::new(11.5, 500.0))
+                                .color(tokens.fg_secondary)
+                                .single_line(),
+                        ),
+                );
+        }
+        UpdatePhase::Available if !requires_installer => {
+            action_row = action_row.child(
+                el().key(SETTINGS_UPDATE_DOWNLOAD_BTN_KEY)
+                    .role("button")
+                    .label("下载更新")
+                    .h(28.0)
+                    .px(13.0)
+                    .radius(6.0)
+                    .items_center()
+                    .justify_center()
+                    .fill(tokens.btn_primary_bg)
+                    .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                        on_update_command(app, AppCommand::DownloadAvailableUpdate, tx);
+                    })
+                    .child(
+                        text("下载更新")
+                            .font(TextStyle::new(11.5, 600.0))
+                            .color(tokens.btn_primary_fg)
+                            .single_line(),
+                    ),
+            );
+            if let Some(ver) = update_status.available_version.clone() {
+                action_row = action_row.child(
+                    el().key(SETTINGS_UPDATE_SKIP_BTN_KEY)
+                        .role("button")
+                        .label("跳过此版本")
+                        .h(28.0)
+                        .px(11.0)
+                        .radius(6.0)
+                        .items_center()
+                        .justify_center()
+                        .fill(tokens.chrome_bg)
+                        .border(1.0, tokens.border_strong)
+                        .hover_fill(tokens.hover_bg)
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_update_command(
+                                app,
+                                AppCommand::SkipUpdateVersion {
+                                    version: ver.clone(),
+                                },
+                                tx,
+                            );
+                        })
+                        .child(
+                            text("跳过此版本")
+                                .font(TextStyle::new(11.5, 500.0))
+                                .color(tokens.fg_secondary)
+                                .single_line(),
+                        ),
+                );
+            }
+            action_row = action_row.child(
+                el().key(SETTINGS_UPDATE_CHECK_BTN_KEY)
+                    .role("button")
+                    .label("检查更新")
+                    .h(28.0)
+                    .px(10.0)
+                    .radius(6.0)
+                    .items_center()
+                    .justify_center()
+                    .fill(Color::TRANSPARENT)
+                    .hover_fill(tokens.hover_bg)
+                    .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                        on_update_command(app, AppCommand::CheckForUpdates, tx);
+                    })
+                    .child(
+                        text("检查更新")
+                            .font(TextStyle::new(11.0, 500.0))
+                            .color(tokens.fg_muted)
+                            .single_line(),
+                    ),
+            );
+        }
+        UpdatePhase::InstallerRequired | UpdatePhase::Available => {
+            let download_url = update_status
+                .installer_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| app_kernel::is_valid_https_url(u))
+                .unwrap_or(DEFAULT_RELEASES_DOWNLOAD_URL)
+                .to_owned();
+            action_row = action_row.child(
+                el().key(SETTINGS_UPDATE_INSTALLER_BTN_KEY)
+                    .role("button")
+                    .label("前往下载安装包")
+                    .h(28.0)
+                    .px(13.0)
+                    .radius(6.0)
+                    .items_center()
+                    .justify_center()
+                    .fill(tokens.btn_primary_bg)
+                    .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                        on_update_command(
+                            app,
+                            AppCommand::OpenExternalUrl {
+                                url: download_url.clone(),
+                            },
+                            tx,
+                        );
+                    })
+                    .child(
+                        text("前往下载安装包")
+                            .font(TextStyle::new(11.5, 600.0))
+                            .color(tokens.btn_primary_fg)
+                            .single_line(),
+                    ),
+            );
+            if let Some(ver) = update_status.available_version.clone() {
+                action_row = action_row.child(
+                    el().key(SETTINGS_UPDATE_SKIP_BTN_KEY)
+                        .role("button")
+                        .label("跳过此版本")
+                        .h(28.0)
+                        .px(11.0)
+                        .radius(6.0)
+                        .items_center()
+                        .justify_center()
+                        .fill(tokens.chrome_bg)
+                        .border(1.0, tokens.border_strong)
+                        .hover_fill(tokens.hover_bg)
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_update_command(
+                                app,
+                                AppCommand::SkipUpdateVersion {
+                                    version: ver.clone(),
+                                },
+                                tx,
+                            );
+                        })
+                        .child(
+                            text("跳过此版本")
+                                .font(TextStyle::new(11.5, 500.0))
+                                .color(tokens.fg_secondary)
+                                .single_line(),
+                        ),
+                );
+            }
+            action_row = action_row.child(
+                el().key(SETTINGS_UPDATE_CHECK_BTN_KEY)
+                    .role("button")
+                    .label("检查更新")
+                    .h(28.0)
+                    .px(10.0)
+                    .radius(6.0)
+                    .items_center()
+                    .justify_center()
+                    .fill(Color::TRANSPARENT)
+                    .hover_fill(tokens.hover_bg)
+                    .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                        on_update_command(app, AppCommand::CheckForUpdates, tx);
+                    })
+                    .child(
+                        text("检查更新")
+                            .font(TextStyle::new(11.0, 500.0))
+                            .color(tokens.fg_muted)
+                            .single_line(),
+                    ),
+            );
+        }
+        UpdatePhase::Idle | UpdatePhase::UpToDate | UpdatePhase::Error => {
+            action_row = action_row.child(
+                el().key(SETTINGS_UPDATE_CHECK_BTN_KEY)
+                    .role("button")
+                    .label("检查更新")
+                    .h(28.0)
+                    .px(13.0)
+                    .radius(6.0)
+                    .items_center()
+                    .justify_center()
+                    .fill(tokens.btn_primary_bg)
+                    .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                        on_update_command(app, AppCommand::CheckForUpdates, tx);
+                    })
+                    .child(
+                        text("检查更新")
+                            .font(TextStyle::new(11.5, 600.0))
+                            .color(tokens.btn_primary_fg)
+                            .single_line(),
+                    ),
+            );
+        }
+    }
+
+    let summary_card = col()
+        .key("settings-update-overview-card")
+        .w_full()
+        .min_w(0.0)
+        .px(14.0)
+        .py(12.0)
+        .gap(10.0)
+        .radius(8.0)
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(10.0)
+                .items_center()
+                .child(
+                    el().size(32.0, 32.0)
+                        .radius(7.0)
+                        .fill(Color::srgb(0x131317))
+                        .border(1.0, Color::srgb(0x3F3F46))
+                        .items_center()
+                        .justify_center()
+                        .child(icon(&icons::BRAND_MARK, 18.0).color(Color::srgb(0xF4F4F5))),
+                )
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            row()
+                                .gap(6.0)
+                                .items_center()
+                                .child(
+                                    text("Vard")
+                                        .font(TextStyle::new(13.0, 600.0))
+                                        .color(tokens.terminal_fg)
+                                        .single_line(),
+                                )
+                                .child(
+                                    text(current_ver)
+                                        .key(SETTINGS_UPDATE_VERSION_KEY)
+                                        .font(TextStyle::new(11.5, 500.0).mono())
+                                        .color(tokens.fg_secondary)
+                                        .single_line(),
+                                ),
+                        )
+                        .child(
+                            text(last_checked_text)
+                                .key(SETTINGS_UPDATE_LAST_CHECKED_KEY)
+                                .font(TextStyle::new(10.5, 400.0).mono())
+                                .color(tokens.fg_muted)
+                                .truncate(),
+                        ),
+                )
+                .child(
+                    el().key(SETTINGS_UPDATE_STATUS_BADGE_KEY)
+                        .px(7.0)
+                        .py(3.0)
+                        .radius(4.0)
+                        .fill(badge_bg)
+                        .child(
+                            text(badge_label)
+                                .font(TextStyle::new(10.0, 600.0).mono())
+                                .color(badge_fg)
+                                .single_line(),
+                        ),
+                ),
+        )
+        .child(action_row);
+
+    let mut body = col()
+        .key("settings-tab-body-about-update")
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .child(summary_card);
+
+    // Rollback notice banner when thin-launcher recovered from a failed staged boot.
+    if let Some(failed_ver) = update_status.rolled_back_from_version.as_deref()
+        && !failed_ver.trim().is_empty()
+    {
+        body = body.child(
+            row()
+                .key(SETTINGS_UPDATE_ROLLBACK_BANNER_KEY)
+                .w_full()
+                .min_w(0.0)
+                .px(12.0)
+                .py(9.0)
+                .gap(8.0)
+                .radius(8.0)
+                .items_start()
+                .fill(tokens.warn_bg)
+                .border(1.0, tokens.warn_fg.alpha(0.35))
+                .child(
+                    col().w(0.0).grow(1.0).min_w(0.0).child(
+                        text(format!(
+                            "检测到版本 {} 启动异常，已自动回滚至当前稳定版本。",
+                            format_version_display(failed_ver)
+                        ))
+                        .font(TextStyle::new(11.0, 500.0).lh(16.0))
+                        .color(tokens.warn_fg)
+                        .w_full()
+                        .wrap(),
+                    ),
+                ),
+        );
+    }
+
+    // Actionable Simplified Chinese error notice banner.
+    if let Some(err_msg) = update_status.last_error.as_deref()
+        && !err_msg.trim().is_empty()
+    {
+        body = body.child(
+            row()
+                .key(SETTINGS_UPDATE_ERROR_BANNER_KEY)
+                .w_full()
+                .min_w(0.0)
+                .px(12.0)
+                .py(9.0)
+                .gap(8.0)
+                .radius(8.0)
+                .items_start()
+                .fill(tokens.err_bg)
+                .border(1.0, tokens.err_fg.alpha(0.35))
+                .child(
+                    col().w(0.0).grow(1.0).min_w(0.0).child(
+                        text(err_msg.to_owned())
+                            .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                            .color(tokens.err_fg)
+                            .w_full()
+                            .wrap(),
+                    ),
+                ),
+        );
+    }
+
+    // Determinate progress bar during Downloading / Verifying.
+    if matches!(
+        update_status.phase,
+        UpdatePhase::Downloading | UpdatePhase::Verifying
+    ) {
+        let target_ver = update_status
+            .available_version
+            .as_deref()
+            .map(format_version_display)
+            .unwrap_or_else(|| "新版本".to_owned());
+        let (frac, left_lbl, right_lbl, bar_color) =
+            if update_status.phase == UpdatePhase::Verifying {
+                (
+                    1.0_f32,
+                    format!("正在校验 {target_ver} 签名与文件完整性…"),
+                    "100%".to_owned(),
+                    tokens.warn_fg,
+                )
+            } else {
+                let total = update_status.total_bytes.unwrap_or(0);
+                let frac = if total > 0 {
+                    (update_status.downloaded_bytes as f64 / total as f64).clamp(0.0, 1.0) as f32
+                } else {
+                    0.08
+                };
+                let pct = (frac * 100.0).round() as u32;
+                let detail = if total > 0 {
+                    format!(
+                        "{} / {} · {pct}%",
+                        format_update_bytes(update_status.downloaded_bytes),
+                        format_update_bytes(total)
+                    )
+                } else {
+                    format_update_bytes(update_status.downloaded_bytes)
+                };
+                (
+                    frac,
+                    format!("正在下载 {target_ver}"),
+                    detail,
+                    tokens.switch_on_bg,
+                )
+            };
+
+        let bar_track = row()
+            .key(SETTINGS_UPDATE_PROGRESS_BAR_KEY)
+            .w_full()
+            .h(6.0)
+            .radius(3.0)
+            .fill(tokens.hover_bg)
+            .clip_soft(3.0)
+            .child(el().w(0.0).grow(frac.max(0.02)).h_full().fill(bar_color))
+            .child(el().w(0.0).grow((1.0 - frac).max(0.0)).h_full());
+
+        body = body.child(
+            col()
+                .key(SETTINGS_UPDATE_PROGRESS_CARD_KEY)
+                .w_full()
+                .min_w(0.0)
+                .px(14.0)
+                .py(11.0)
+                .gap(7.0)
+                .radius(8.0)
+                .fill(tokens.surface_bg)
+                .border(1.0, tokens.border_hairline)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(8.0)
+                        .items_center()
+                        .child(
+                            text(left_lbl)
+                                .font(TextStyle::new(11.5, 500.0))
+                                .color(tokens.terminal_fg)
+                                .truncate()
+                                .grow(1.0)
+                                .shrink(),
+                        )
+                        .child(
+                            text(right_lbl)
+                                .font(TextStyle::new(10.5, 500.0).mono())
+                                .color(tokens.fg_secondary)
+                                .single_line(),
+                        ),
+                )
+                .child(bar_track),
+        );
+    }
+
+    // Release notes card when an update or staged release has release notes.
+    if matches!(
+        update_status.phase,
+        UpdatePhase::Available
+            | UpdatePhase::Downloading
+            | UpdatePhase::Verifying
+            | UpdatePhase::ReadyToRestart
+            | UpdatePhase::InstallerRequired
+    ) && let Some(notes_md) = update_status
+        .release_notes_md
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let notes_ver = update_status
+            .staged_version
+            .as_deref()
+            .or(update_status.available_version.as_deref())
+            .map(format_version_display)
+            .unwrap_or_default();
+        let published_date = update_status
+            .published_at
+            .as_deref()
+            .and_then(|s| s.split('T').next())
+            .filter(|s| !s.trim().is_empty())
+            .map(str::to_owned);
+
+        let mut notes_header = row().w_full().gap(6.0).items_center().child(
+            text("更新说明")
+                .font(TextStyle::new(12.0, 600.0))
+                .color(tokens.terminal_fg)
+                .single_line(),
+        );
+        if !notes_ver.is_empty() {
+            notes_header = notes_header.child(
+                el().px(5.0)
+                    .py(1.5)
+                    .radius(4.0)
+                    .fill(tokens.chrome_bg)
+                    .border(1.0, tokens.border_hairline)
+                    .child(
+                        text(notes_ver)
+                            .font(TextStyle::new(10.0, 500.0).mono())
+                            .color(tokens.fg_secondary)
+                            .single_line(),
+                    ),
+            );
+        }
+        if let Some(date_str) = published_date {
+            notes_header = notes_header.child(spacer()).child(
+                text(date_str)
+                    .font(TextStyle::new(10.0, 400.0).mono())
+                    .color(tokens.fg_muted)
+                    .single_line(),
+            );
+        }
+
+        let notes_scroll = col()
+            .key(SETTINGS_UPDATE_NOTES_SCROLL_KEY)
+            .w_full()
+            .min_w(0.0)
+            .max_h(140.0)
+            .min_h(0.0)
+            .px(10.0)
+            .py(8.0)
+            .radius(6.0)
+            .fill(tokens.chrome_bg)
+            .border(1.0, tokens.border_hairline)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(build_release_notes_lines(notes_md, tokens));
+
+        body = body.child(
+            col()
+                .key(SETTINGS_UPDATE_NOTES_CARD_KEY)
+                .w_full()
+                .min_w(0.0)
+                .px(14.0)
+                .py(12.0)
+                .gap(8.0)
+                .radius(8.0)
+                .fill(tokens.surface_bg)
+                .border(1.0, tokens.border_hairline)
+                .child(notes_header)
+                .child(notes_scroll),
+        );
+    }
+
+    // Update preferences card: Channel segmented control + Auto-check square switch.
+    let channel_idx = match update_settings.channel {
+        UpdateChannel::Stable => 0usize,
+        UpdateChannel::Beta => 1usize,
+    };
+    let channel_indicator = el()
+        .key(SETTINGS_UPDATE_CHANNEL_INDICATOR_KEY)
+        .h(22.0)
+        .radius(5.0)
+        .fill(tokens.active_bg)
+        .motion(tokens.kit.motion.control)
+        .a11y_hidden()
+        .grid_cell(channel_idx);
+
+    let channel_options: [(usize, UpdateChannel, &'static str); 2] = [
+        (
+            0,
+            UpdateChannel::Stable,
+            SETTINGS_UPDATE_CHANNEL_STABLE_BTN_KEY,
+        ),
+        (1, UpdateChannel::Beta, SETTINGS_UPDATE_CHANNEL_BETA_BTN_KEY),
+    ];
+    let mut channel_segment = row()
+        .key(SETTINGS_UPDATE_CHANNEL_SEGMENT_KEY)
+        .h(28.0)
+        .px(2.0)
+        .py(2.0)
+        .gap(2.0)
+        .radius(6.0)
+        .fill(tokens.chrome_bg)
+        .border(1.0, tokens.border_hairline)
+        .items_center()
+        .equal_columns(2)
+        .child(channel_indicator);
+
+    for (idx, chan, key) in channel_options {
+        let active = update_settings.channel == chan;
+        let label = chan.label_zh();
+        let next_settings = UpdateSettings {
+            channel: chan,
+            ..update_settings.clone()
+        };
+        channel_segment = channel_segment.child(
+            el().key(key)
+                .role("tab")
+                .label(label)
+                .h(22.0)
+                .px(10.0)
+                .radius(5.0)
+                .items_center()
+                .justify_center()
+                .fill(Color::TRANSPARENT)
+                .hover_fill(if active || is_busy {
+                    Color::TRANSPARENT
+                } else {
+                    tokens.hover_bg
+                })
+                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    if !active && !is_busy {
+                        on_update_command(
+                            app,
+                            AppCommand::UpdateSettingsChanged(next_settings.clone()),
+                            tx,
+                        );
+                    }
+                })
+                .grid_cell(idx)
+                .child(
+                    text(label)
+                        .font(TextStyle::new(11.0, if active { 600.0 } else { 400.0 }))
+                        .color(if active {
+                            tokens.terminal_fg
+                        } else {
+                            tokens.fg_secondary
+                        })
+                        .single_line(),
+                ),
+        );
+    }
+
+    let auto_check_enabled = update_settings.auto_check_enabled;
+    let toggled_auto_settings = UpdateSettings {
+        auto_check_enabled: !auto_check_enabled,
+        ..update_settings.clone()
+    };
+
+    let mut prefs_card = col()
+        .key("settings-update-prefs-card")
+        .w_full()
+        .min_w(0.0)
+        .px(14.0)
+        .py(12.0)
+        .gap(12.0)
+        .radius(8.0)
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .items_center()
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(3.0)
+                        .child(
+                            text("更新通道")
+                                .font(TextStyle::new(12.0, 500.0))
+                                .color(tokens.terminal_fg),
+                        )
+                        .child(
+                            text("稳定版仅接收正式发布版本；测试版可提前体验预发布更新。")
+                                .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                                .color(tokens.fg_muted)
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(channel_segment),
+        )
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .items_center()
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(3.0)
+                        .child(
+                            text("自动检查更新")
+                                .font(TextStyle::new(12.0, 500.0))
+                                .color(tokens.terminal_fg),
+                        )
+                        .child(
+                            text("启动后定期在后台检查新版本，不打断当前终端输入。")
+                                .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                                .color(tokens.fg_muted)
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    app_kit::square_switch(auto_check_enabled, tokens)
+                        .key(SETTINGS_UPDATE_AUTO_CHECK_TOGGLE_KEY)
+                        .label("自动检查更新")
+                        .hide_label()
+                        .on_toggle_tx(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_update_command(
+                                app,
+                                AppCommand::UpdateSettingsChanged(toggled_auto_settings.clone()),
+                                tx,
+                            );
+                        })
+                        .build(&tokens.kit),
+                ),
+        );
+
+    if let Some(skipped) = update_settings
+        .skipped_version
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let cleared_settings = UpdateSettings {
+            skipped_version: None,
+            ..update_settings.clone()
+        };
+        prefs_card = prefs_card
+            .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .items_center()
+                    .child(
+                        text(format!("已跳过版本：{}", format_version_display(skipped)))
+                            .font(TextStyle::new(11.0, 400.0).mono())
+                            .color(tokens.fg_muted)
+                            .truncate()
+                            .grow(1.0)
+                            .shrink(),
+                    )
+                    .child(
+                        el().key(SETTINGS_UPDATE_CLEAR_SKIPPED_BTN_KEY)
+                            .role("button")
+                            .label("恢复提示")
+                            .px(8.0)
+                            .py(4.0)
+                            .radius(5.0)
+                            .fill(tokens.chrome_bg)
+                            .border(1.0, tokens.border_hairline)
+                            .hover_fill(tokens.hover_bg)
+                            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                on_update_command(
+                                    app,
+                                    AppCommand::UpdateSettingsChanged(cleared_settings.clone()),
+                                    tx,
+                                );
+                            })
+                            .child(
+                                text("恢复提示")
+                                    .font(TextStyle::new(10.5, 500.0))
+                                    .color(tokens.fg_secondary)
+                                    .single_line(),
+                            ),
+                    ),
+            );
+    }
+
+    body.child(prefs_card)
+}
+
+/// Builds the Safe Restart Confirmation Modal (`click_outside = false`, `.clip_soft(12.0)`,
+/// `Enter` NEVER auto-confirms) shown before restarting into a staged update while active
+/// production **Panes** or in-flight SFTP transfers exist.
+pub fn build_update_restart_confirm_overlay(
+    spec: &UpdateRestartConfirmState,
+    tokens: &EnvironmentTokens,
+    on_cancel: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    on_confirm: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    overlays: &mut Vec<El>,
+) {
+    let prod_b = EnvironmentTokens::badge_for(Environment::Prod, tokens.dark);
+    let warn_b = EnvironmentTokens::badge_for(Environment::Staging, tokens.dark);
+    let target_ver = format_version_display(&spec.staged_version);
+
+    let mut content = col()
+        .w_full()
+        .min_w(0.0)
+        .px(20.0)
+        .pt(18.0)
+        .pb(14.0)
+        .gap(12.0)
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .child(
+                    row()
+                        .gap(6.0)
+                        .items_center()
+                        .child(
+                            el().px(6.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(warn_b.bg)
+                                .child(
+                                    text("重启更新确认")
+                                        .font(TextStyle::new(9.5, 600.0).mono())
+                                        .color(warn_b.fg),
+                                ),
+                        )
+                        .child(
+                            el().px(6.0)
+                                .py(2.0)
+                                .radius(4.0)
+                                .fill(tokens.chrome_bg)
+                                .border(1.0, tokens.border_hairline)
+                                .child(
+                                    text(target_ver.clone())
+                                        .font(TextStyle::new(9.5, 600.0).mono())
+                                        .color(tokens.fg_secondary),
+                                ),
+                        ),
+                )
+                .child(
+                    text(format!("确认立即重启并升级至 {target_ver}？"))
+                        .font(TextStyle::new(14.0, 600.0))
+                        .color(tokens.terminal_fg)
+                        .w_full()
+                        .wrap(),
+                )
+                .child(
+                    text("重启前将自动保存所有未落盘的凭据与工作区布局，但当前活动会话与文件传输将被中断。")
+                        .font(TextStyle::new(11.5, 400.0).lh(17.0))
+                        .color(tokens.fg_secondary)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+
+    if !spec.active_prod_panes.is_empty() {
+        let mut prod_box = col()
+            .w_full()
+            .min_w(0.0)
+            .px(12.0)
+            .py(9.0)
+            .gap(6.0)
+            .radius(8.0)
+            .fill(tokens.surface_bg)
+            .border(1.0, prod_b.dot.alpha(0.35))
+            .child(
+                row()
+                    .gap(6.0)
+                    .items_center()
+                    .child(
+                        el().px(5.0).py(1.5).radius(3.0).fill(prod_b.bg).child(
+                            text(prod_b.label)
+                                .font(TextStyle::new(9.5, 600.0).mono())
+                                .color(prod_b.fg),
+                        ),
+                    )
+                    .child(
+                        text(format!(
+                            "活动生产环境窗格（{}）",
+                            spec.active_prod_panes.len()
+                        ))
+                        .font(TextStyle::new(11.0, 600.0))
+                        .color(tokens.terminal_fg),
+                    ),
+            );
+        for (idx, label) in spec.active_prod_panes.iter().enumerate() {
+            prod_box = prod_box.child(
+                row()
+                    .key(format!("update-restart-prod-pane-{idx}"))
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .items_center()
+                    .child(el().size(5.0, 5.0).radius(2.5).fill(prod_b.dot))
+                    .child(
+                        text(label.clone())
+                            .font(TextStyle::new(11.0, 500.0).mono())
+                            .color(tokens.terminal_fg)
+                            .truncate()
+                            .grow(1.0)
+                            .shrink(),
+                    ),
+            );
+        }
+        content = content.child(prod_box);
+    }
+
+    if !spec.active_sftp_transfers.is_empty() {
+        let mut sftp_box = col()
+            .w_full()
+            .min_w(0.0)
+            .px(12.0)
+            .py(9.0)
+            .gap(6.0)
+            .radius(8.0)
+            .fill(tokens.surface_bg)
+            .border(1.0, warn_b.dot.alpha(0.35))
+            .child(
+                text(format!(
+                    "进行中的 SFTP 传输（{}）",
+                    spec.active_sftp_transfers.len()
+                ))
+                .font(TextStyle::new(11.0, 600.0))
+                .color(tokens.warn_fg),
+            );
+        for (idx, item) in spec.active_sftp_transfers.iter().enumerate() {
+            sftp_box = sftp_box.child(
+                text(item.clone())
+                    .key(format!("update-restart-sftp-{idx}"))
+                    .font(TextStyle::new(11.0, 400.0).mono())
+                    .color(tokens.fg_secondary)
+                    .w_full()
+                    .truncate(),
+            );
+        }
+        content = content.child(sftp_box);
+    }
+
+    let confirm_body = col()
+        .key("vard-update-restart-confirm-body-scroll")
+        .w_full()
+        .min_w(0.0)
+        .max_h(320.0)
+        .shrink()
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(content);
+
+    let card = col()
+        .key(UPDATE_RESTART_CONFIRM_MODAL_KEY)
+        .w_full()
+        .max_w(460.0)
+        .shrink()
+        .min_h(0.0)
+        .radius(12.0)
+        .fill(tokens.elevated_bg)
+        .border(1.0, tokens.border_strong)
+        .clip_soft(12.0)
+        .child(confirm_body)
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(
+            row()
+                .w_full()
+                .px(20.0)
+                .py(12.0)
+                .gap(8.0)
+                .items_center()
+                .fill(tokens.chrome_bg)
+                .child(spacer())
+                .child(
+                    el().key(UPDATE_RESTART_CONFIRM_CANCEL_BTN_KEY)
+                        .role("button")
+                        .label("取消重启")
+                        .px(13.0)
+                        .py(6.5)
+                        .radius(6.0)
+                        .fill(tokens.btn_primary_bg)
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_cancel(app, tx);
+                        })
+                        .child(
+                            text("取消 (Esc)")
+                                .font(TextStyle::new(11.5, 600.0))
+                                .color(tokens.btn_primary_fg)
+                                .single_line(),
+                        ),
+                )
+                .child(
+                    el().key(UPDATE_RESTART_CONFIRM_OK_BTN_KEY)
+                        .role("button")
+                        .label("确认重启并更新")
+                        .px(13.0)
+                        .py(6.5)
+                        .radius(6.0)
+                        .fill(Color::srgb(0xEF4444).alpha(0.18))
+                        .border(1.0, Color::srgb(0xEF4444).alpha(0.45))
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_confirm(app, tx);
+                        })
+                        .child(
+                            text("确认重启并更新")
+                                .font(TextStyle::new(11.5, 600.0))
+                                .color(tokens.err_fg)
+                                .single_line(),
+                        ),
+                ),
+        );
+
+    push_centered_modal_opts(
+        "vard-update-restart-confirm",
+        card,
+        tokens,
+        false,
+        on_cancel,
+        overlays,
+    );
+}
+
 fn push_centered_modal(
     card: El,
     tokens: &EnvironmentTokens,
@@ -7243,7 +10150,7 @@ fn push_centered_modal(
     );
 }
 
-fn push_centered_modal_opts(
+pub(crate) fn push_centered_modal_opts(
     key_prefix: &'static str,
     card: El,
     tokens: &EnvironmentTokens,
@@ -7282,4 +10189,264 @@ fn push_centered_modal_opts(
 
     overlays.push(scrim);
     overlays.push(layer_box);
+}
+
+/// Modal state for saving the active **Tab** layout as a named Vault workspace preset.
+#[derive(Clone, Debug, Default)]
+pub struct WorkspacePresetModalState {
+    pub name_edit: TextEdit,
+    pub selected_tunnels: Vec<app_kernel::TunnelId>,
+    pub validation_error: Option<String>,
+}
+
+impl WorkspacePresetModalState {
+    pub fn open_for(default_name: String, default_tunnels: Vec<app_kernel::TunnelId>) -> Self {
+        let mut name_edit = TextEdit::default();
+        name_edit.replace_text(&default_name);
+        Self {
+            name_edit,
+            selected_tunnels: default_tunnels,
+            validation_error: None,
+        }
+    }
+}
+
+pub fn build_workspace_preset_modal(
+    modal: &WorkspacePresetModalState,
+    tunnels: &[app_kernel::TunnelSpec],
+    tokens: &EnvironmentTokens,
+    overlays: &mut Vec<El>,
+) {
+    let name_input = TextInput::new(&modal.name_edit)
+        .label("预设名称")
+        .placeholder("例如：生产巡检三联屏")
+        .plain()
+        .width(None)
+        .height(24.0)
+        .text_style(TextStyle::new(12.0, 400.0).lh(18.0))
+        .on_edit(|app: &mut DesktopApp| {
+            &mut app
+                .app_state
+                .shell_ui
+                .workspace_preset_modal
+                .as_mut()
+                .expect("workspace preset modal open")
+                .name_edit
+        })
+        .on_change(|app: &mut DesktopApp, _tx: &mut Tx| {
+            if let Some(m) = app.app_state.shell_ui.workspace_preset_modal.as_mut() {
+                m.validation_error = None;
+            }
+        })
+        .on_submit(|app: &mut DesktopApp, tx: &mut Tx| {
+            if let Some(m) = app.app_state.shell_ui.workspace_preset_modal.as_ref() {
+                let name = m.name_edit.text.trim().to_owned();
+                let tunnel_ids = m.selected_tunnels.clone();
+                app.dispatch_input(
+                    crate::TickInput::Command(AppCommand::SaveCurrentTabAsWorkspacePreset {
+                        name,
+                        tunnel_ids,
+                    }),
+                    tx,
+                );
+            }
+        })
+        .build(&tokens.kit);
+
+    let mut body = col()
+        .w_full()
+        .gap(10.0)
+        .child(
+            text("将当前标签页的精确分屏拓扑、已分配主机及关联隧道保存到凭据库，支持从侧边栏或 Cmd+K 一键启动。")
+                .font(TextStyle::new(11.5, 400.0))
+                .color(tokens.fg_muted)
+                .w_full()
+                .wrap(),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(
+                    text("预设名称")
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(tokens.fg_secondary),
+                )
+                .child(
+                    el().key(WORKSPACE_PRESET_NAME_INPUT_KEY)
+                        .w_full()
+                        .h(30.0)
+                        .px(8.0)
+                        .radius(5.0)
+                        .fill(tokens.chrome_bg)
+                        .border(1.0, tokens.border_strong)
+                        .child(name_input),
+                ),
+        );
+
+    if !tunnels.is_empty() {
+        let mut tunnel_list = col().w_full().gap(6.0);
+        for spec in tunnels.iter().take(8) {
+            let tid = spec.id;
+            let checked = modal.selected_tunnels.contains(&tid);
+            let sw = app_kit::square_switch(checked, tokens)
+                .key(workspace_preset_tunnel_switch_key(tid))
+                .label(format!("关联隧道 {}", spec.name))
+                .hide_label()
+                .on_toggle_tx(move |app: &mut DesktopApp, _tx: &mut Tx| {
+                    if let Some(m) = app.app_state.shell_ui.workspace_preset_modal.as_mut() {
+                        if let Some(pos) = m.selected_tunnels.iter().position(|&id| id == tid) {
+                            m.selected_tunnels.remove(pos);
+                        } else {
+                            m.selected_tunnels.push(tid);
+                        }
+                    }
+                })
+                .build(&tokens.kit);
+            tunnel_list = tunnel_list.child(
+                row()
+                    .w_full()
+                    .h(26.0)
+                    .px(8.0)
+                    .gap(8.0)
+                    .items_center()
+                    .radius(5.0)
+                    .fill(tokens.chrome_bg)
+                    .border(1.0, tokens.border_hairline)
+                    .child(sw)
+                    .child(
+                        text(spec.name.clone())
+                            .font(TextStyle::new(11.5, 500.0))
+                            .color(tokens.terminal_fg)
+                            .truncate()
+                            .w(0.0)
+                            .grow(1.0)
+                            .min_w(0.0),
+                    ),
+            );
+        }
+        body = body.child(
+            col()
+                .w_full()
+                .gap(5.0)
+                .child(
+                    text("启动时自动开启的关联隧道")
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(tokens.fg_secondary),
+                )
+                .child(tunnel_list),
+        );
+    }
+
+    if let Some(err) = &modal.validation_error {
+        body = body.child(
+            text(err.clone())
+                .font(TextStyle::new(11.0, 500.0))
+                .color(tokens.err_fg)
+                .w_full()
+                .wrap(),
+        );
+    }
+
+    let cancel_btn = el()
+        .key(WORKSPACE_PRESET_CANCEL_BTN_KEY)
+        .role("button")
+        .label("取消")
+        .h(28.0)
+        .px(12.0)
+        .radius(6.0)
+        .items_center()
+        .justify_center()
+        .fill(tokens.chrome_bg)
+        .border(1.0, tokens.border_strong)
+        .hover_fill(tokens.hover_bg)
+        .on_press(|app: &mut DesktopApp, _tx: &mut Tx| {
+            app.app_state.shell_ui.workspace_preset_modal = None;
+        })
+        .child(
+            text("取消")
+                .font(TextStyle::new(11.5, 500.0))
+                .color(tokens.terminal_fg),
+        );
+
+    let confirm_btn = el()
+        .key(WORKSPACE_PRESET_CONFIRM_BTN_KEY)
+        .role("button")
+        .label("保存预设")
+        .h(28.0)
+        .px(14.0)
+        .radius(6.0)
+        .items_center()
+        .justify_center()
+        .fill(tokens.btn_primary_bg)
+        .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+            if let Some(m) = app.app_state.shell_ui.workspace_preset_modal.as_ref() {
+                let name = m.name_edit.text.trim().to_owned();
+                let tunnel_ids = m.selected_tunnels.clone();
+                app.dispatch_input(
+                    crate::TickInput::Command(AppCommand::SaveCurrentTabAsWorkspacePreset {
+                        name,
+                        tunnel_ids,
+                    }),
+                    tx,
+                );
+            }
+        })
+        .child(
+            text("保存预设")
+                .font(TextStyle::new(11.5, 600.0))
+                .color(tokens.btn_primary_fg),
+        );
+
+    let card = col()
+        .key(WORKSPACE_PRESET_MODAL_KEY)
+        .w(440.0)
+        .max_h(520.0)
+        .shrink()
+        .min_h(0.0)
+        .radius(12.0)
+        .fill(tokens.elevated_bg)
+        .border(1.0, tokens.border_strong)
+        .clip_soft(12.0)
+        .child(
+            row().w_full().h(44.0).px(16.0).items_center().child(
+                text("保存当前布局为预设")
+                    .font(TextStyle::new(13.5, 600.0))
+                    .color(tokens.terminal_fg)
+                    .grow(1.0),
+            ),
+        )
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(
+            el().w_full()
+                .shrink()
+                .min_h(0.0)
+                .px(16.0)
+                .py(12.0)
+                .scroll(ScrollSpec::default())
+                .child(body),
+        )
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(
+            row()
+                .w_full()
+                .h(46.0)
+                .px(16.0)
+                .gap(8.0)
+                .items_center()
+                .justify_end()
+                .child(cancel_btn)
+                .child(confirm_btn),
+        );
+
+    push_centered_modal_opts(
+        WORKSPACE_PRESET_MODAL_KEY,
+        card,
+        tokens,
+        false,
+        |app, _tx| {
+            app.app_state.shell_ui.workspace_preset_modal = None;
+        },
+        overlays,
+    );
 }

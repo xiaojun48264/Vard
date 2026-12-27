@@ -38,6 +38,7 @@ for f in "$THIN_BIN" "$DESKTOP_SO"; do
 done
 
 mkdir -p "$OUT_DIR"
+OUT_DIR="$(cd "$OUT_DIR" && pwd)"
 BUNDLE_NAME="vard-${VERSION}-linux-${ARCH}"
 STAGE_DIR="$OUT_DIR/${BUNDLE_NAME}"
 rm -rf "$STAGE_DIR"
@@ -95,6 +96,59 @@ TAR_PATH="$OUT_DIR/${BUNDLE_NAME}.tar.gz"
 rm -f "$TAR_PATH"
 tar -C "$OUT_DIR" -czf "$TAR_PATH" "$BUNDLE_NAME"
 ARTIFACTS=("$(basename "$TAR_PATH")")
+
+# 1b. Thin-launcher runtime update payload (.zip)
+RUNTIME_STAGE="$OUT_DIR/${BUNDLE_NAME}-runtime-stage"
+RUNTIME_ZIP="$OUT_DIR/${BUNDLE_NAME}-runtime.zip"
+rm -rf "$RUNTIME_STAGE" "$RUNTIME_ZIP"
+mkdir -p "$RUNTIME_STAGE"
+cp -L "$STAGE_DIR/libvard_desktop.so" "$RUNTIME_STAGE/"
+shopt -s nullglob
+vt_candidates=("$STAGE_DIR"/libghostty-vt.so*)
+shopt -u nullglob
+if [[ "${#vt_candidates[@]}" -gt 0 ]]; then
+  soname=""
+  if command -v readelf >/dev/null 2>&1; then
+    soname="$(readelf -d "$STAGE_DIR/libvard_desktop.so" 2>/dev/null | sed -n 's/.*Shared library: \[\(libghostty-vt\.so[^]]*\)\].*/\1/p' | head -n 1 || true)"
+  fi
+  if [[ -n "$soname" && -e "$STAGE_DIR/$soname" ]]; then
+    cp -L "$STAGE_DIR/$soname" "$RUNTIME_STAGE/$soname"
+  else
+    picked=""
+    for so in "${vt_candidates[@]}"; do
+      if [[ ! -L "$so" ]]; then
+        picked="$so"
+        break
+      fi
+    done
+    picked="${picked:-${vt_candidates[0]}}"
+    soname="$(basename "$picked")"
+    cp -L "$picked" "$RUNTIME_STAGE/$soname"
+  fi
+  if [[ "$soname" != "libghostty-vt.so" && -e "$STAGE_DIR/libghostty-vt.so" ]]; then
+    if [[ "$(readlink -f "$STAGE_DIR/libghostty-vt.so")" != "$(readlink -f "$STAGE_DIR/$soname")" ]]; then
+      cp -L "$STAGE_DIR/libghostty-vt.so" "$RUNTIME_STAGE/libghostty-vt.so"
+    fi
+  fi
+fi
+if command -v zip >/dev/null 2>&1; then
+  (
+    cd "$RUNTIME_STAGE"
+    zip -q -r "$RUNTIME_ZIP" .
+  )
+else
+  python3 - "$RUNTIME_STAGE" "$RUNTIME_ZIP" <<'PY'
+import os, sys, zipfile
+src, dst = sys.argv[1], sys.argv[2]
+with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for name in sorted(os.listdir(src)):
+        full = os.path.join(src, name)
+        if os.path.isfile(full):
+            zf.write(full, arcname=name)
+PY
+fi
+rm -rf "$RUNTIME_STAGE"
+ARTIFACTS+=("$(basename "$RUNTIME_ZIP")")
 
 # 2. Debian package (.deb)
 if command -v dpkg-deb >/dev/null 2>&1; then

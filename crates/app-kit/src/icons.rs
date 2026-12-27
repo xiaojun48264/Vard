@@ -266,3 +266,45 @@ pub static FILE_SYMLINK: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M6.8 9.2L9.2 6.8M5.8 6.4L4.3 7.9a2.3 2.3 0 0 0 3.25 3.25l1.5-1.5M10.2 9.6l1.5-1.5A2.3 2.3 0 0 0 8.45 4.85l-1.5 1.5" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
+
+/// Audit log & session replay history icon.
+pub static AUDIT_LOG: Icon = Icon {
+    name: "vard-audit-log",
+    view: 16.0,
+    body: r#"<path d="M3.5 2.5h9a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-9a1 1 0 0 1-1-1v-9a1 1 0 0 1 1-1Z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/><path d="M5.5 6h5M5.5 8.5h5M5.5 11h3" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>"#,
+};
+
+/// Play triangle icon (`.cast` session replay).
+pub static PLAY: Icon = Icon {
+    name: "vard-play",
+    view: 16.0,
+    body: r#"<path d="M5 3.4L12.6 8L5 12.6V3.4Z" fill="currentColor" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round"/>"#,
+};
+
+/// Pause bars icon (`.cast` session replay).
+pub static PAUSE: Icon = Icon {
+    name: "vard-pause",
+    view: 16.0,
+    body: r#"<rect x="4.2" y="3.5" width="2.6" height="9" rx="0.6" fill="currentColor"/><rect x="9.2" y="3.5" width="2.6" height="9" rx="0.6" fill="currentColor"/>"#,
+};
+
+/// Jump to previous marker icon.
+pub static SKIP_BACK: Icon = Icon {
+    name: "vard-skip-back",
+    view: 16.0,
+    body: r#"<path d="M4 3.8v8.4M12 4L6.8 8L12 12V4Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Jump to next marker icon.
+pub static SKIP_FORWARD: Icon = Icon {
+    name: "vard-skip-forward",
+    view: 16.0,
+    body: r#"<path d="M12 3.8v8.4M4 4L9.2 8L4 12V4Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Download / export icon.
+pub static DOWNLOAD: Icon = Icon {
+    name: "vard-download",
+    view: 16.0,
+    body: r#"<path d="M8 3v7.5M5 8L8 11L11 8M3 12.8h10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};

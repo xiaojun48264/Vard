@@ -85,7 +85,7 @@ pub struct AutoExpectContext {
 }
 
 impl AutoExpectContext {
-    fn to_data(&self) -> Data {
+    fn to_data_inner(&self, include_totp: bool) -> Data {
         let mut map = BTreeMap::new();
         map.insert("line".to_owned(), Data::String(self.line.clone()));
         map.insert("paneId".to_owned(), Data::Integer(self.pane_id.0 as i64));
@@ -106,11 +106,31 @@ impl AutoExpectContext {
             "boundHost".to_owned(),
             Data::Bool(self.stage == AutoExpectStage::BoundHost),
         );
-        if let Some(code) = &self.totp_code {
+        if include_totp && let Some(code) = &self.totp_code {
             map.insert("totpCode".to_owned(), Data::String(code.clone()));
         }
         Data::Map(map)
     }
+
+    pub(crate) fn to_data(&self) -> Data {
+        self.to_data_inner(true)
+    }
+
+    /// Credential-free context passed to external `auto-expect` plugins: strictly omits
+    /// Vault-derived `totpCode` (`ADR-0006`).
+    pub(crate) fn to_external_data(&self) -> Data {
+        self.to_data_inner(false)
+    }
+}
+
+/// Hard Rust-side security guard rejecting OpenSSH unknown host-key TOFU prompts (`yes/no`) before
+/// any built-in or external `auto-expect` VM is invoked (Red Line #7, `ADR-0006`).
+pub(crate) fn is_openssh_host_key_tofu_prompt(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("are you sure you want to continue connecting")
+        || lower.contains("authenticity of host")
+        || lower.contains("key fingerprint is")
+        || lower.contains("(yes/no")
 }
 
 fn env_to_js(env: Environment) -> &'static str {
@@ -272,11 +292,14 @@ impl AutoExpectPlugin {
     ) -> Result<RawAutoExpectMatch, PluginError> {
         let arg = ctx.to_data();
         let raw = self.vm.call_export_data("matchOutputLine", &arg)?;
-        decode_auto_expect(&raw)
+        decode_auto_expect(&raw, "auto-expect-rule")
     }
 }
 
-fn decode_auto_expect(val: &Data) -> Result<RawAutoExpectMatch, PluginError> {
+pub(crate) fn decode_auto_expect(
+    val: &Data,
+    default_rule_id: &str,
+) -> Result<RawAutoExpectMatch, PluginError> {
     match val {
         Data::Nil | Data::Bool(false) => Ok(RawAutoExpectMatch::None),
         Data::Map(_) => {
@@ -297,7 +320,8 @@ fn decode_auto_expect(val: &Data) -> Result<RawAutoExpectMatch, PluginError> {
                 .get("ruleId")
                 .as_str()
                 .or_else(|| val.get("rule_id").as_str())
-                .unwrap_or("auto-expect-rule")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(default_rule_id)
                 .to_owned();
             let summary = val
                 .get("summary")

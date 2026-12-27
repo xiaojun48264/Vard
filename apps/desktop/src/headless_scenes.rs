@@ -8,21 +8,26 @@ use std::path::PathBuf;
 
 use app_kernel::{
     AppCommand, ChallengeId, CommandBatchSource, DiskUsageSample, Environment, GroupId, HostDraft,
-    HostId, MetricsSample, MetricsStatus, PaneId, ProcessSample, SftpEditConflict, SftpEditId,
-    SftpEditStatus, SftpEntry, SftpEntryKind, SftpTransferDirection, SftpTransferId,
-    SftpTransferItem, SftpTransferStatus, SnippetDraft, SplitAxis, TabId, TunnelDraft, TunnelKind,
-    VaultHost, VaultLockState, VaultUnlockMode, WorkspaceHost,
+    HostId, MetricsSample, MetricsStatus, PaneId, PluginCapability, PluginManifest, ProcessSample,
+    SftpEditConflict, SftpEditId, SftpEditStatus, SftpEntry, SftpEntryKind, SftpTransferDirection,
+    SftpTransferId, SftpTransferItem, SftpTransferStatus, SnippetDraft, SplitAxis, TabId,
+    TunnelDraft, TunnelKind, UpdateChannel, UpdateKind, UpdatePhase, UpdateSettings, VaultHost,
+    VaultLockState, VaultUnlockMode, WorkspaceHost,
 };
 use bytes::Bytes;
 use feature_host_explorer::HostExplorerAction;
 use feature_sftp_browser::SftpEditSessionUi;
+use plugin_runtime::DiscoveredPlugin;
 use ssh_core::{AuthChallenge, AuthChallengeKind, TransportSessionState};
 use tokio::sync::oneshot;
 use vt_core::{Cell, CellStyle, CursorSnapshot, RenderSnapshot, Rgb, ViewportGrid, ViewportRow};
 
 use crate::DesktopApp;
 use crate::tick::TickInput;
-use crate::ui_overlays::{ConnectionUiStage, DeleteConfirmState, PendingDeleteTarget, ThemeMode};
+use crate::ui_overlays::{
+    ConnectionUiStage, DeleteConfirmState, PendingDeleteTarget, PluginTrustDialogState,
+    SettingsTab, ThemeMode, UpdateRestartConfirmState,
+};
 
 /// Named deterministic scene setup entry registered on `AppSpec::scenes`.
 pub type HeadlessSceneEntry = (&'static str, fn(&mut DesktopApp));
@@ -58,6 +63,42 @@ pub static HEADLESS_SCENES: &[HeadlessSceneEntry] = &[
     ("design-metrics-popover", scene_design_metrics_popover),
     ("design-confirm-delete", scene_design_confirm_delete),
     ("design-settings", scene_design_settings),
+    ("design-settings-sync", |app| {
+        scene_design_settings(app);
+        app.app_state.shell_ui.settings_tab = SettingsTab::VaultSecurity;
+        app.app_state.shell_ui.ssh_key_manager.active_sub_tab =
+            crate::ui_overlays::VaultSecuritySubTab::Sync;
+        app.app_state.shell_ui.vault_security.sync.backend = crate::vault_sync::Backend::S3;
+    }),
+    (
+        "design-settings-update-available",
+        scene_design_settings_update_available,
+    ),
+    (
+        "design-settings-update-ready",
+        scene_design_settings_update_ready,
+    ),
+    (
+        "design-update-restart-confirm",
+        scene_design_update_restart_confirm,
+    ),
+    (
+        "design-settings-plugin-manager",
+        scene_design_settings_plugin_manager,
+    ),
+    (
+        "design-plugin-trust-dialog",
+        scene_design_plugin_trust_dialog,
+    ),
+    ("audit-log-viewer", scene_audit_log_viewer),
+    ("audit-log-viewer-light", scene_audit_log_viewer_light),
+    ("cast-session-replay", scene_cast_session_replay),
+    ("cast-session-replay-light", scene_cast_session_replay_light),
+    (
+        "design-workspace-preset-modal",
+        scene_design_workspace_preset_modal,
+    ),
+    ("design-sftp-dual-pane", scene_design_sftp_dual_pane),
 ];
 
 /// Path 1: Multi-**Tab** `TabStrip` + nested `SplitPane` (`dev` | (`prod` / `staging`)) inside
@@ -214,6 +255,7 @@ pub fn scene_cmdk_quick_connect(app: &mut DesktopApp) {
                 .map(|j| j.iter().map(|s| (*s).to_owned()).collect()),
             auth_mode: app_kernel::HostAuthMode::Agent,
             identity_file: None,
+            certificate_file: None,
             fido2_application: None,
             fido2_require_pin: false,
             password: None,
@@ -651,6 +693,7 @@ fn seed_design_fleet(app: &mut DesktopApp) -> Vec<HostId> {
                 .map(|j| j.iter().map(|s| (*s).to_owned()).collect()),
             auth_mode: app_kernel::HostAuthMode::PrivateKey,
             identity_file: Some("~/.ssh/id_ed25519".to_owned()),
+            certificate_file: None,
             fido2_application: None,
             fido2_require_pin: false,
             password: None,
@@ -1109,6 +1152,8 @@ pub fn scene_design_drawer_sftp(app: &mut DesktopApp) {
             direction: SftpTransferDirection::Upload,
             local_path: PathBuf::from("nginx.conf"),
             remote_path: "/etc/nginx/nginx.conf".to_owned(),
+            peer_host_id: None,
+            peer_remote_path: None,
             bytes_transferred: 1_920,
             total_bytes: Some(2_840),
             resumed_from_offset: 0,
@@ -1226,4 +1271,495 @@ pub fn scene_design_settings(app: &mut DesktopApp) {
     app.app_state.shell_ui.theme_mode = ThemeMode::System;
     app.app_state.shell_ui.settings_open = true;
     app.step_tick_for_test(2.0 / 60.0);
+}
+
+/// Deterministic in-memory scene: Settings → 关于与更新 showing an available `v0.2.0` update,
+/// scrollable changelog, download/skip buttons, and non-intrusive top-bar update badge.
+pub fn scene_design_settings_update_available(app: &mut DesktopApp) {
+    scene_design_main(app);
+    app.app_state.update_settings = UpdateSettings {
+        auto_check_enabled: true,
+        channel: UpdateChannel::Stable,
+        skipped_version: None,
+        ..UpdateSettings::default()
+    };
+    app.app_state.update_status.current_version = env!("CARGO_PKG_VERSION").to_owned();
+    app.app_state.update_status.launcher_version = Some(env!("CARGO_PKG_VERSION").to_owned());
+    app.app_state.update_status.channel = UpdateChannel::Stable;
+    app.app_state.update_status.phase = UpdatePhase::Available;
+    app.app_state.update_status.available_version = Some("0.2.0".to_owned());
+    app.app_state.update_status.published_at = Some("2026-04-01T12:00:00Z".to_owned());
+    app.app_state.update_status.update_kind = Some(UpdateKind::ThinRuntime);
+    app.app_state.update_status.total_bytes = Some(14_680_064);
+    app.app_state.update_status.last_checked_epoch_secs = Some(1_775_044_800);
+    app.app_state.update_status.release_notes_md = Some(
+        "## 新增功能\n\
+         - 支持应用内安全检查更新与后台流式下载，全程不阻塞终端输入\n\
+         - 引入数字签名与 SHA-256 双重完整性校验，防篡改与断点重下\n\
+         - 支持双版本原子切换与启动异常自动回滚，保障升级可靠性\n\
+         \n\
+         ## 体验优化\n\
+         - 优化高分屏下终端渲染清晰度与分屏滚动流畅度\n\
+         - 改进 SFTP 并发传输队列进度显示与异常重试策略\n\
+         - 修复弱网环境下端口转发重连时的状态同步延迟"
+            .to_owned(),
+    );
+    app.app_state.shell_ui.settings_tab = SettingsTab::AboutUpdate;
+    app.app_state.shell_ui.settings_open = true;
+    app.step_tick_for_test(2.0 / 60.0);
+}
+
+/// Deterministic in-memory scene: Settings → 关于与更新 showing a staged `v0.2.0` update ready to
+/// restart alongside the top-bar `重启更新` pill.
+pub fn scene_design_settings_update_ready(app: &mut DesktopApp) {
+    setup_design_split_prod(app, true);
+    app.app_state.update_settings = UpdateSettings {
+        auto_check_enabled: true,
+        channel: UpdateChannel::Stable,
+        skipped_version: None,
+        ..UpdateSettings::default()
+    };
+    app.app_state.update_status.current_version = env!("CARGO_PKG_VERSION").to_owned();
+    app.app_state.update_status.launcher_version = Some(env!("CARGO_PKG_VERSION").to_owned());
+    app.app_state.update_status.channel = UpdateChannel::Stable;
+    app.app_state.update_status.phase = UpdatePhase::ReadyToRestart;
+    app.app_state.update_status.available_version = Some("0.2.0".to_owned());
+    app.app_state.update_status.staged_version = Some("0.2.0".to_owned());
+    app.app_state.update_status.published_at = Some("2026-04-01T12:00:00Z".to_owned());
+    app.app_state.update_status.update_kind = Some(UpdateKind::ThinRuntime);
+    app.app_state.update_status.last_checked_epoch_secs = Some(1_775_044_800);
+    app.app_state.update_status.release_notes_md = Some(
+        "## 版本 0.2.0 已就绪\n\
+         - 更新包已通过签名与完整性校验并完成暂存\n\
+         - 点击「立即重启并更新」即可切换至新版本，若启动异常将自动回滚"
+            .to_owned(),
+    );
+    app.app_state.shell_ui.settings_tab = SettingsTab::AboutUpdate;
+    app.app_state.shell_ui.settings_open = true;
+    app.step_tick_for_test(3.0 / 60.0);
+}
+
+/// Deterministic in-memory scene: Safe Update Restart Confirmation modal triggered while an active
+/// production Pane (`prod-db-01`) and an in-flight SFTP upload exist.
+pub fn scene_design_update_restart_confirm(app: &mut DesktopApp) {
+    scene_design_settings_update_ready(app);
+    app.app_state.shell_ui.update_restart_confirm = Some(UpdateRestartConfirmState {
+        staged_version: "0.2.0".to_owned(),
+        active_prod_panes: vec!["prod-db-01".to_owned()],
+        active_sftp_transfers: vec!["上传 /etc/nginx/nginx.conf".to_owned()],
+    });
+    app.step_tick_for_test(4.0 / 60.0);
+}
+
+/// Deterministic in-memory scene: `Settings → 插件与安全` showing built-in security plugins
+/// alongside mixed external plugins (trusted enabled, pending trust, modified hash, runtime error).
+pub fn scene_design_settings_plugin_manager(app: &mut DesktopApp) {
+    scene_design_main(app);
+    let user_root = PathBuf::from("/home/ops/.vard/plugins");
+
+    let k8s_sha = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90".to_owned();
+    let tailscale_sha =
+        "9f8e7d6c5b4a392817160504030201ff9f8e7d6c5b4a392817160504030201ff".to_owned();
+    let corp_old_sha =
+        "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff".to_owned();
+    let corp_new_sha =
+        "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_owned();
+    let broken_sha = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff".to_owned();
+
+    // Persist trust approvals through the normal AppCommand seam so Vault and PluginRuntime stay
+    // 100% consistent across subsequent interactive ticks.
+    for (plugin_id, sha256, capabilities) in [
+        (
+            "k8s-ops-pack",
+            k8s_sha.clone(),
+            vec![
+                PluginCapability::Commands,
+                PluginCapability::TerminalHover,
+                PluginCapability::LogHighlighter,
+            ],
+        ),
+        (
+            "corp-danger-rules",
+            corp_old_sha,
+            vec![PluginCapability::DangerGuard],
+        ),
+        (
+            "legacy-highlighter",
+            broken_sha.clone(),
+            vec![PluginCapability::LogHighlighter],
+        ),
+    ] {
+        app.app_state
+            .push_input(TickInput::Command(AppCommand::ApprovePluginTrust {
+                plugin_id: plugin_id.to_owned(),
+                sha256,
+                capabilities,
+            }));
+    }
+    app.step_tick_for_test(2.0 / 60.0);
+    app.app_state.shell_ui.plugin_settings_ui.clear_transient();
+
+    let discovered = vec![
+        DiscoveredPlugin {
+            fallback_id: "corp-danger-rules".to_owned(),
+            root_dir: user_root.join("corp-danger-rules"),
+            entry_path: Some(user_root.join("corp-danger-rules").join("index.js")),
+            manifest: Some(PluginManifest {
+                id: "corp-danger-rules".to_owned(),
+                name: "企业数据库保护规则".to_owned(),
+                version: "1.4.0".to_owned(),
+                api_version: 1,
+                entry: "index.js".to_owned(),
+                capabilities: vec![PluginCapability::DangerGuard],
+                priority: 40,
+                description: "补充生产库 DROP / TRUNCATE 与 Redis FLUSHALL 拦截规则。".to_owned(),
+            }),
+            sha256: Some(corp_new_sha),
+            source: Some(
+                "module.exports = { checkCommand() { return { action: 'allow' }; } };".to_owned(),
+            ),
+            is_builtin_override: false,
+            error: None,
+        },
+        DiscoveredPlugin {
+            fallback_id: "k8s-ops-pack".to_owned(),
+            root_dir: user_root.join("k8s-ops-pack"),
+            entry_path: Some(user_root.join("k8s-ops-pack").join("index.js")),
+            manifest: Some(PluginManifest {
+                id: "k8s-ops-pack".to_owned(),
+                name: "Kubernetes 运维增强包".to_owned(),
+                version: "2.1.0".to_owned(),
+                api_version: 1,
+                entry: "index.js".to_owned(),
+                capabilities: vec![
+                    PluginCapability::Commands,
+                    PluginCapability::TerminalHover,
+                    PluginCapability::LogHighlighter,
+                ],
+                priority: 50,
+                description: "提供 Pod 悬停识别卡片、常用 kubectl 草稿命令与日志着色。".to_owned(),
+            }),
+            sha256: Some(k8s_sha),
+            source: Some(
+                "module.exports = { highlightRow() { return []; }, listCommands() { return []; }, recognizeHover() { return null; } };".to_owned(),
+            ),
+            is_builtin_override: false,
+            error: None,
+        },
+        DiscoveredPlugin {
+            fallback_id: "tailscale-hosts".to_owned(),
+            root_dir: user_root.join("tailscale-hosts"),
+            entry_path: Some(user_root.join("tailscale-hosts").join("index.js")),
+            manifest: Some(PluginManifest {
+                id: "tailscale-hosts".to_owned(),
+                name: "Tailscale 主机发现".to_owned(),
+                version: "0.9.2".to_owned(),
+                api_version: 1,
+                entry: "index.js".to_owned(),
+                capabilities: vec![PluginCapability::HostProvider],
+                priority: 80,
+                description: "自动同步组网内在线节点为侧边栏只读主机条目。".to_owned(),
+            }),
+            sha256: Some(tailscale_sha),
+            source: Some("module.exports = { discoverHosts() { return []; } };".to_owned()),
+            is_builtin_override: false,
+            error: None,
+        },
+        DiscoveredPlugin {
+            fallback_id: "legacy-highlighter".to_owned(),
+            root_dir: user_root.join("legacy-highlighter"),
+            entry_path: Some(user_root.join("legacy-highlighter").join("index.js")),
+            manifest: Some(PluginManifest {
+                id: "legacy-highlighter".to_owned(),
+                name: "自定义日志正则包".to_owned(),
+                version: "0.4.1".to_owned(),
+                api_version: 1,
+                entry: "index.js".to_owned(),
+                capabilities: vec![PluginCapability::LogHighlighter],
+                priority: 120,
+                description: "为旧版网关访问日志添加状态码与耗时标记。".to_owned(),
+            }),
+            sha256: Some(broken_sha),
+            source: Some("module.exports = { highlightRow() { return []; } };".to_owned()),
+            is_builtin_override: false,
+            error: None,
+        },
+    ];
+
+    app.app_state
+        .plugin_runtime
+        .seed_discovered_plugins_for_scene(
+            Some(user_root),
+            discovered,
+            &[(
+                "legacy-highlighter",
+                "执行超出单次步数配额上限（100000 步），已安全中止",
+            )],
+        );
+    app.app_state.shell_ui.settings_tab = SettingsTab::Plugins;
+    app.app_state.shell_ui.settings_open = true;
+    app.step_tick_for_test(3.0 / 60.0);
+}
+
+/// Deterministic in-memory scene: Capability & SHA-256 Trust Approval Dialog open over the
+/// production split workspace.
+pub fn scene_design_plugin_trust_dialog(app: &mut DesktopApp) {
+    setup_design_split_prod(app, true);
+    app.app_state.shell_ui.plugin_trust_dialog = Some(PluginTrustDialogState {
+        plugin_id: "tailscale-ops".to_owned(),
+        plugin_name: "Tailscale 集群运维扩展".to_owned(),
+        version: "1.2.0".to_owned(),
+        description: "发现组网内在线节点，并在快速面板与终端悬停卡片中提供只读排障动作。"
+            .to_owned(),
+        entry_display: "~/.vard/plugins/tailscale-ops/index.js".to_owned(),
+        sha256: "9f8e7d6c5b4a392817160504030201ff9f8e7d6c5b4a392817160504030201ff".to_owned(),
+        previous_approved_sha256: None,
+        capabilities: vec![
+            PluginCapability::HostProvider,
+            PluginCapability::Commands,
+            PluginCapability::TerminalHover,
+        ],
+        is_reapproval: false,
+    });
+    app.step_tick_for_test(3.0 / 60.0);
+}
+
+fn ensure_deterministic_scene_cast_dir() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join("vard-headless-audit-replay-scene");
+    let _ = std::fs::create_dir_all(&dir);
+    let sample_path = dir.join("prod-db-eu-20260410-p1.cast");
+    let payload = concat!(
+        "{\"version\":2,\"width\":76,\"height\":14,\"timestamp\":1744279200,\"title\":\"Vard · prod-db-eu\"}\n",
+        "[0.0,\"o\",\"\\u001b]133;A\\u0007\\u001b[32mops@prod-db-eu\\u001b[0m:\\u001b[34m~\\u001b[0m$ \"]\n",
+        "[0.4,\"o\",\"\\u001b]133;B\\u0007pg_isready -h 127.0.0.1 -p 5432\\r\\n\"]\n",
+        "[0.9,\"o\",\"\\u001b]133;C\\u0007127.0.0.1:5432 - \\u001b[32maccepting connections\\u001b[0m\\r\\n\"]\n",
+        "[1.6,\"o\",\"\\u001b]133;D;0\\u0007\\u001b]133;A\\u0007\\u001b[32mops@prod-db-eu\\u001b[0m:\\u001b[34m~\\u001b[0m$ \"]\n",
+        "[2.2,\"o\",\"\\u001b]133;B\\u0007systemctl status postgresql --no-pager\\r\\n\"]\n",
+        "[2.8,\"o\",\"\\u001b]133;C\\u0007● postgresql.service - PostgreSQL RDBMS\\r\\n   Active: \\u001b[32mactive (running)\\u001b[0m since Fri 2026-04-10 08:00:00 UTC\\r\\n   Main PID: 1842 (postgres)\\r\\n\"]\n",
+        "[3.8,\"o\",\"\\u001b]133;D;0\\u0007\"]\n",
+        "[4.2,\"m\",\"健康检查通过\"]\n"
+    );
+    let _ = std::fs::write(&sample_path, payload);
+    dir
+}
+
+fn setup_audit_log_scene(app: &mut DesktopApp, dark: bool) {
+    setup_design_split_prod(app, dark);
+    let rec_dir = ensure_deterministic_scene_cast_dir();
+    app.host.set_recording_dir_override_for_test(Some(rec_dir));
+
+    use app_kernel::audit::AuditKind;
+    let base_ts = 1_744_279_200_u64;
+    let entries = [
+        (
+            base_ts,
+            "dev-app-01",
+            Environment::Dev,
+            AuditKind::TunnelStarted,
+        ),
+        (
+            base_ts + 45,
+            "staging-api",
+            Environment::Staging,
+            AuditKind::SftpUpload,
+        ),
+        (
+            base_ts + 110,
+            "prod-web-01",
+            Environment::Prod,
+            AuditKind::SftpOverwrite,
+        ),
+        (
+            base_ts + 185,
+            "prod-db-eu",
+            Environment::Prod,
+            AuditKind::DangerBlocked,
+        ),
+        (
+            base_ts + 220,
+            "prod-db-eu",
+            Environment::Prod,
+            AuditKind::DangerOverride,
+        ),
+        (
+            base_ts + 275,
+            "prod-bastion",
+            Environment::Prod,
+            AuditKind::KnownHostOverride,
+        ),
+        (
+            base_ts + 310,
+            "password=hunter2",
+            Environment::Prod,
+            AuditKind::SftpDelete,
+        ),
+        (
+            base_ts + 360,
+            "dev-app-01",
+            Environment::Dev,
+            AuditKind::TunnelStopped,
+        ),
+    ];
+    for (ts, alias, env, kind) in entries {
+        app.host.record_audit_at_for_test(ts, alias, env, kind);
+    }
+
+    app.open_audit_viewer(crate::audit_view::AuditViewTab::AuditLog);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut t = 3.0 / 60.0;
+    while std::time::Instant::now() < deadline {
+        app.step_tick_with_dark_for_test(t, dark);
+        if !app.app_state.audit_view.has_pending_work() && !app.app_state.audit_view.rows.is_empty()
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        t += 1.0 / 60.0;
+    }
+}
+
+/// Deterministic in-memory scene: **审计日志与回放** viewer (dark mode) showing all 4 event
+/// families, redacted host alias, filter controls, and one-click `.cast` recording launch.
+pub fn scene_audit_log_viewer(app: &mut DesktopApp) {
+    setup_audit_log_scene(app, true);
+}
+
+/// Deterministic in-memory scene: **审计日志与回放** viewer (light mode).
+pub fn scene_audit_log_viewer_light(app: &mut DesktopApp) {
+    setup_audit_log_scene(app, false);
+}
+
+fn setup_cast_replay_scene(app: &mut DesktopApp, dark: bool) {
+    setup_audit_log_scene(app, dark);
+    let sample_path = ensure_deterministic_scene_cast_dir().join("prod-db-eu-20260410-p1.cast");
+    app.open_cast_replay_file(sample_path);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut t = 10.0 / 60.0;
+    while std::time::Instant::now() < deadline {
+        app.step_tick_with_dark_for_test(t, dark);
+        if app.app_state.audit_view.replay_frame.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        t += 1.0 / 60.0;
+    }
+
+    // Seek to 2.8s so both command blocks and OSC 133 markers are rendered clearly.
+    let target = std::time::Duration::from_millis(2800);
+    app.app_state.audit_view.replay_seek(target);
+    let seek_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < seek_deadline {
+        app.step_tick_with_dark_for_test(t, dark);
+        if app
+            .app_state
+            .audit_view
+            .replay_frame
+            .as_ref()
+            .is_some_and(|f| f.position == target)
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        t += 1.0 / 60.0;
+    }
+}
+
+/// Deterministic in-memory scene: isolated `.cast` session replay player (dark mode) with
+/// rendered terminal frame, timeline scrubber, speed controls, and OSC 133 marker chips.
+pub fn scene_cast_session_replay(app: &mut DesktopApp) {
+    setup_cast_replay_scene(app, true);
+}
+
+/// Deterministic in-memory scene: isolated `.cast` session replay player (light mode).
+pub fn scene_cast_session_replay_light(app: &mut DesktopApp) {
+    setup_cast_replay_scene(app, false);
+}
+
+/// Deterministic in-memory scene: Workspace Layout Presets sidebar + Save Preset modal with linked
+/// Tunnels.
+pub fn scene_design_workspace_preset_modal(app: &mut DesktopApp) {
+    setup_design_split_prod(app, true);
+    let hid = app.host.summary().host_id;
+    seed_design_tunnels(app, hid);
+    let _ = app
+        .host
+        .save_workspace_preset(app_kernel::WorkspacePresetRecord {
+            id: app_kernel::WorkspacePresetId(0),
+            name: "生产巡检双联屏".to_owned(),
+            root: app_kernel::WorkspacePresetNode::Split {
+                axis: app_kernel::SplitAxis::Horizontal,
+                ratio: 0.45,
+                first: Box::new(app_kernel::WorkspacePresetNode::Leaf(
+                    app_kernel::WorkspacePresetLeaf {
+                        host_id: Some(hid),
+                        initial_dir: Some("/srv/vard-api".to_owned()),
+                        tmux_session: None,
+                    },
+                )),
+                second: Box::new(app_kernel::WorkspacePresetNode::Leaf(
+                    app_kernel::WorkspacePresetLeaf {
+                        host_id: Some(hid),
+                        initial_dir: Some("/var/log".to_owned()),
+                        tmux_session: None,
+                    },
+                )),
+            },
+            focused_leaf_index: 0,
+            tunnel_ids: app
+                .host
+                .tunnel_specs()
+                .into_iter()
+                .take(1)
+                .map(|t| t.id)
+                .collect(),
+        });
+    app.step_tick_for_test(2.0 / 60.0);
+    let default_tunnels = app
+        .host
+        .tunnel_specs()
+        .into_iter()
+        .take(1)
+        .map(|t| t.id)
+        .collect();
+    app.app_state.shell_ui.workspace_preset_modal =
+        Some(crate::ui_overlays::WorkspacePresetModalState::open_for(
+            "核心集群排障".to_owned(),
+            default_tunnels,
+        ));
+    app.step_tick_for_test(3.0 / 60.0);
+}
+
+/// Deterministic in-memory scene: Dual-Pane SFTP browser (Host A <-> Host B) inside the right
+/// drawer with transfer queue visible.
+pub fn scene_design_sftp_dual_pane(app: &mut DesktopApp) {
+    scene_design_drawer_sftp(app);
+    let _ = app.app_state.sftp.toggle_dual_pane();
+    let _ = app
+        .app_state
+        .sftp
+        .select_peer_remote(app_kernel::HostId(999), "prod-db-01".to_owned());
+    app.app_state.sftp.set_peer_entries_for_test(vec![
+        SftpEntry {
+            name: "backups".to_owned(),
+            path: "/var/backups".to_owned(),
+            kind: SftpEntryKind::Directory,
+            size: 0,
+            modified_epoch_secs: Some(1_760_000_000),
+            permissions: Some(0o755),
+            symlink_target: None,
+            symlink_target_is_dir: None,
+        },
+        SftpEntry {
+            name: "pg-dump-2026.sql.gz".to_owned(),
+            path: "/var/backups/pg-dump-2026.sql.gz".to_owned(),
+            kind: SftpEntryKind::File,
+            size: 48_234_496,
+            modified_epoch_secs: Some(1_760_000_100),
+            permissions: Some(0o640),
+            symlink_target: None,
+            symlink_target_is_dir: None,
+        },
+    ]);
+    app.step_tick_for_test(4.0 / 60.0);
 }

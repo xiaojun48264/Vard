@@ -8,7 +8,11 @@ pub mod error;
 pub mod safe_edit;
 pub mod transfer;
 
-pub use client::{RecursiveTransferProgress, SftpClient, TransferOptions, TransferProgress};
+pub use client::{
+    HOST_TO_HOST_BUFFER_CHUNKS, HOST_TO_HOST_CHUNK_SIZE, HOST_TO_HOST_MAX_BUFFERED_BYTES,
+    HostToHostTransferMetrics, RecursiveTransferProgress, SftpClient, TransferOptions,
+    TransferProgress,
+};
 pub use error::SftpError;
 pub use safe_edit::{
     DEFAULT_WATCH_INTERVAL, EditorLauncher, SafeEditConfig, SafeEditManager, SweepReport,

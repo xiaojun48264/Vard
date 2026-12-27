@@ -95,6 +95,36 @@ pub fn build_tmux_attach_command(session_name: &str) -> String {
     format!("tmux attach -t {quoted} || tmux new -s {quoted}\n")
 }
 
+/// Builds a POSIX-safe initial shell command combining optional workspace preset `initial_dir`
+/// and optional `auto_tmux_session` (`cd -- <dir>` and/or `tmux attach || tmux new`).
+/// Rejects control characters (`\0`, `\r`, `\n`) in `initial_dir`.
+pub fn build_initial_shell_command(
+    initial_dir: Option<&str>,
+    auto_tmux_session: Option<&str>,
+) -> Option<String> {
+    let clean_dir = initial_dir
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && !d.chars().any(|c| c.is_control()));
+    let clean_tmux = auto_tmux_session
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()));
+    match (clean_dir, clean_tmux) {
+        (Some(dir), Some(tmux)) => {
+            let qdir = posix_single_quote(dir);
+            let qtmux = posix_single_quote(tmux);
+            Some(format!(
+                "cd -- {qdir} && (tmux attach -t {qtmux} || tmux new -s {qtmux} -c {qdir})\n"
+            ))
+        }
+        (Some(dir), None) => {
+            let qdir = posix_single_quote(dir);
+            Some(format!("cd -- {qdir}\n"))
+        }
+        (None, Some(tmux)) => Some(build_tmux_attach_command(tmux)),
+        (None, None) => None,
+    }
+}
+
 fn posix_single_quote(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 2);
     out.push('\'');

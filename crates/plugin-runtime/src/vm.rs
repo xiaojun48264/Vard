@@ -7,6 +7,11 @@ use rune_psychoscript::{Data, FnHandle, Session, Val, ValHandle};
 
 use crate::PluginError;
 
+/// Maximum VM steps permitted per synchronous `terminal-hover` evaluation (60+ fps budget).
+pub const TERMINAL_HOVER_MAX_STEPS: u64 = 25_000;
+/// Maximum thread-CPU slice (ms) permitted per synchronous `terminal-hover` evaluation.
+pub const TERMINAL_HOVER_SLICE_MS: u64 = 5;
+
 /// Execution sandbox limits applied to every synchronous plugin invocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VmLimits {
@@ -28,6 +33,16 @@ impl Default for VmLimits {
 }
 
 impl VmLimits {
+    /// Tight microsecond-scale budget applied to `terminal-hover` recognizers so mouse movement
+    /// stays responsive at 60+ fps even under buggy third-party scripts.
+    pub fn for_terminal_hover(self) -> Self {
+        Self {
+            max_steps: self.max_steps.min(TERMINAL_HOVER_MAX_STEPS),
+            slice_ms: self.slice_ms.min(TERMINAL_HOVER_SLICE_MS),
+            ..self
+        }
+    }
+
     fn to_psychoscript_limits(self) -> Limits {
         Limits {
             clock: Clock::ThreadCpu,
@@ -70,6 +85,19 @@ impl SyncPluginVm {
         limits: VmLimits,
         required_exports: &[&str],
     ) -> Result<Self, PluginError> {
+        Self::load_with_optional_exports(module_name, source, limits, required_exports, &[])
+    }
+
+    /// Compiles and evaluates a CommonJS Psychoscript plugin module (`module.exports = { ... }`)
+    /// under strict step/CPU/heap limits, requiring all `required_exports` to be functions and
+    /// additionally pinning any present callable `optional_exports` inside the same isolated VM.
+    pub fn load_with_optional_exports(
+        module_name: impl Into<String>,
+        source: &str,
+        limits: VmLimits,
+        required_exports: &[&str],
+        optional_exports: &[&str],
+    ) -> Result<Self, PluginError> {
         let module_name = module_name.into();
         let mut session =
             Session::start(limits.to_psychoscript_limits()).map_err(map_diagnostic)?;
@@ -105,11 +133,32 @@ impl SyncPluginVm {
 
                     let mut pinned = BTreeMap::new();
                     for &fn_name in required_exports {
+                        if pinned.contains_key(fn_name) {
+                            continue;
+                        }
                         let val = ctx.obj_get_str(exported, fn_name).ok_or_else(|| {
                             PluginError::InvalidExports(format!(
                                 "plugin `{module_name}` missing required export `{fn_name}`"
                             ))
                         })?;
+                        let handle = ctx.pin_fn(val).ok_or_else(|| {
+                            PluginError::InvalidExports(format!(
+                                "plugin `{module_name}` export `{fn_name}` must be a function"
+                            ))
+                        })?;
+                        pinned.insert(fn_name.to_owned(), handle);
+                    }
+
+                    for &fn_name in optional_exports {
+                        if pinned.contains_key(fn_name) {
+                            continue;
+                        }
+                        let Some(val) = ctx.obj_get_str(exported, fn_name) else {
+                            continue;
+                        };
+                        if val.is_undefined() || val.is_null() {
+                            continue;
+                        }
                         let handle = ctx.pin_fn(val).ok_or_else(|| {
                             PluginError::InvalidExports(format!(
                                 "plugin `{module_name}` export `{fn_name}` must be a function"
@@ -130,6 +179,16 @@ impl SyncPluginVm {
             exports,
             pinned_fns,
         })
+    }
+
+    /// Returns `true` if `fn_name` was pinned as a callable export on this VM.
+    pub fn has_export(&self, fn_name: &str) -> bool {
+        self.pinned_fns.contains_key(fn_name)
+    }
+
+    /// Logical module name attached to this isolated VM for diagnostics.
+    pub fn module_name(&self) -> &str {
+        &self.module_name
     }
 
     /// Calls a pinned exported function synchronously with `arg`, bounded by this VM's `max_steps`
