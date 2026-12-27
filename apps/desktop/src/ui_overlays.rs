@@ -254,6 +254,8 @@ pub fn settings_ext_plugin_diag_key(plugin_id: &str) -> String {
 }
 pub const SETTINGS_RECORDING_CARD_KEY: &str = "settings-session-recording-card";
 pub const SETTINGS_PROD_AUTO_RECORD_TOGGLE_KEY: &str = "settings-prod-auto-record-toggle";
+pub const SETTINGS_PROD_READONLY_CARD_KEY: &str = "settings-prod-readonly-card";
+pub const SETTINGS_PROD_READONLY_DEFAULT_TOGGLE_KEY: &str = "settings-prod-readonly-default-toggle";
 pub const SETTINGS_SESSION_LOG_DIR_INPUT_KEY: &str = "settings-session-log-dir-input";
 pub const SETTINGS_SESSION_LOG_DIR_SAVE_BTN_KEY: &str = "settings-session-log-dir-save-btn";
 pub const LAUNCH_LOCAL_SHELL_BTN_KEY: &str = "vard-launch-local-shell-btn";
@@ -613,6 +615,11 @@ pub enum ContextMenuAction {
     PaneOpenTransportInspector,
     PaneToggleBroadcast,
     PaneToggleRecording(PaneId),
+    PaneToggleReadOnlyLock(PaneId),
+    PaneTimedUnlockWrites {
+        pane_id: PaneId,
+        duration_secs: u64,
+    },
     PaneToggleHostAutoRecord {
         host_id: HostId,
         next_policy: Option<bool>,
@@ -2340,6 +2347,7 @@ pub struct SettingsModalProps<'a> {
     pub plugin_status: &'a PluginRuntimeStatusProjection,
     pub plugin_ui: &'a PluginSettingsFormState,
     pub prod_auto_record_sessions: bool,
+    pub prod_read_only_default: bool,
     pub keybind_overrides: &'a KeybindOverrides,
     pub keybinds_ui: &'a KeybindsSettingsUiState,
     pub update_settings: &'a UpdateSettings,
@@ -2404,6 +2412,7 @@ pub fn build_settings_modal(
         plugin_status,
         plugin_ui,
         prod_auto_record_sessions,
+        prod_read_only_default,
         keybind_overrides,
         keybinds_ui,
         update_settings,
@@ -2772,6 +2781,7 @@ pub fn build_settings_modal(
             plugin_status,
             plugin_ui,
             prod_auto_record_sessions,
+            prod_read_only_default,
             tokens,
             PluginTabCallbacks {
                 on_command: on_plugin_command,
@@ -4941,6 +4951,7 @@ fn build_plugins_settings_tab(
     plugin_status: &PluginRuntimeStatusProjection,
     plugin_ui: &PluginSettingsFormState,
     prod_auto_record_sessions: bool,
+    prod_read_only_default: bool,
     tokens: &EnvironmentTokens,
     callbacks: PluginTabCallbacks,
 ) -> El {
@@ -6037,7 +6048,61 @@ fn build_plugins_settings_tab(
         );
     }
 
-    tab_col.child(reload_card).child(recording_card)
+    let prod_readonly_card = col()
+        .key(SETTINGS_PROD_READONLY_CARD_KEY)
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(10.0)
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("prod 环境窗格默认只读")
+                                .font(TextStyle::new(12.0, 600.0))
+                                .color(tokens.terminal_fg),
+                        )
+                        .child(
+                            text("开启后，新打开的生产环境窗格默认进入只读锁定，阻止键盘输入、粘贴与命令片段广播写入；仍可查看回滚输出、复制文本、查看监控与只读浏览 SFTP，并可在窗格标题栏或右键菜单中临时解锁 10 分钟。")
+                                .font(TextStyle::new(11.0, 400.0).lh(15.0))
+                                .color(tokens.fg_muted)
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    app_kit::square_switch(prod_read_only_default, tokens)
+                        .key(SETTINGS_PROD_READONLY_DEFAULT_TOGGLE_KEY)
+                        .label("prod 环境窗格默认只读")
+                        .hide_label()
+                        .on_toggle_tx(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            let next = !app.host.prod_read_only_default();
+                            on_plugin_command(
+                                app,
+                                AppCommand::SetProdReadOnlyDefault { enabled: next },
+                                tx,
+                            );
+                        })
+                        .build(&tokens.kit),
+                ),
+        );
+
+    tab_col
+        .child(reload_card)
+        .child(recording_card)
+        .child(prod_readonly_card)
 }
 
 fn build_external_plugins_section(

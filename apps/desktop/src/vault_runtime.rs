@@ -954,6 +954,13 @@ impl VaultRuntime {
             .is_some_and(|d| d.settings.prod_auto_record_sessions)
     }
 
+    /// Returns whether newly opened `prod` Panes start read-only locked by default (default `true`).
+    pub fn prod_read_only_default(&self) -> bool {
+        self.current_data()
+            .map(|d| d.settings.prod_read_only_default)
+            .unwrap_or(true)
+    }
+
     /// Returns the configured `.cast` session recording directory override (`None` = default).
     pub fn session_log_dir(&self) -> Option<String> {
         self.current_data()
@@ -2671,6 +2678,21 @@ impl VaultRuntime {
                     Ok(data) => {
                         if data.settings.prod_auto_record_sessions != enabled {
                             data.settings.prod_auto_record_sessions = enabled;
+                            self.mark_vault_dirty();
+                        }
+                        self.last_error = None;
+                    }
+                    Err(reason) => {
+                        self.last_error = Some(reason);
+                    }
+                }
+                true
+            }
+            AppCommand::SetProdReadOnlyDefault { enabled } => {
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        if data.settings.prod_read_only_default != enabled {
+                            data.settings.prod_read_only_default = enabled;
                             self.mark_vault_dirty();
                         }
                         self.last_error = None;

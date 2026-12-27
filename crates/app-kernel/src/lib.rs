@@ -685,6 +685,20 @@ pub enum AppCommand {
     TogglePaneRecording {
         pane_id: PaneId,
     },
+    /// Toggles the per-**Pane** read-only lock (blocks keyboard input, paste, and **Snippet**
+    /// broadcast writes while preserving scrollback, selection/copy, metrics, and SFTP browsing).
+    TogglePaneReadOnlyLock {
+        pane_id: PaneId,
+    },
+    /// Grants a timed write unlock for a locked **Pane**; re-engages read-only lock on expiry.
+    TimedUnlockPaneWrites {
+        pane_id: PaneId,
+        duration_secs: u64,
+    },
+    /// Updates and persists the default-on read-only lock policy for newly opened `prod` **Panes**.
+    SetProdReadOnlyDefault {
+        enabled: bool,
+    },
     /// Updates and persists the opt-in `"prod 环境自动记录"` session recording policy (default `false`).
     SetProdAutoRecordSessions {
         enabled: bool,

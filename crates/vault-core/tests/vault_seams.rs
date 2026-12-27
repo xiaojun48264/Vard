@@ -619,6 +619,39 @@ fn vault_settings_sync_right_drawer_defaults_false_deserializes_legacy_and_round
 }
 
 #[test]
+fn vault_settings_prod_read_only_default_defaults_on_and_round_trips() {
+    let defaults = vault_core::VaultSettings::default();
+    assert!(
+        defaults.prod_read_only_default,
+        "prod_read_only_default must default to true (zero-trust default-on)"
+    );
+    let legacy: vault_core::VaultSettings =
+        serde_json::from_str("{}").expect("empty VaultSettings JSON must deserialize");
+    assert!(
+        legacy.prod_read_only_default,
+        "legacy VaultSettings JSON without prod_read_only_default must default to true"
+    );
+    let explicit: vault_core::VaultSettings =
+        serde_json::from_str(r#"{"prod_read_only_default": false}"#).expect("explicit false");
+    assert!(!explicit.prod_read_only_default);
+
+    let dir = TempDir::new().expect("tempdir");
+    let vault_path = dir.path().join("vault-prod-readonly.vard");
+    let store = Arc::new(InMemorySecretStore::new());
+    let mut session = VaultSession::init_default(&vault_path, store.clone(), 0.0).expect("init");
+    assert!(session.data().unwrap().settings.prod_read_only_default);
+    session.data_mut().unwrap().settings.prod_read_only_default = false;
+    session.save().expect("save");
+    drop(session);
+
+    let reopened = VaultSession::open(&vault_path, store, 1.0).expect("reopen");
+    assert!(
+        !reopened.data().unwrap().settings.prod_read_only_default,
+        "prod_read_only_default must persist across encrypted Vault reopen"
+    );
+}
+
+#[test]
 fn keyring_vault_defaults_auto_lock_off_and_honors_explicit_auto_lock_and_keyring_unlock() {
     assert_eq!(
         vault_core::VaultSettings::default().auto_lock_timeout_secs,

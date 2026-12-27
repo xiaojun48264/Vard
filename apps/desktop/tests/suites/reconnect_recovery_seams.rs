@@ -702,6 +702,9 @@ fn full_multiplexed_reconnect_recovers_two_pty_panes_tunnel_sftp_and_metrics_wit
         feature_terminal_surface::TerminalSurfaceState::with_initial_state(pane2_id, true, false),
     );
     state.workspace_layout = host.workspace_layout();
+    // Operator explicitly unlocked both prod Panes for this reconnect-recovery scenario.
+    state.set_pane_read_only_lock(PaneId(1), false);
+    state.set_pane_read_only_lock(pane2_id, false);
 
     // Wait for BOTH Panes to receive initial gen-1 shell banner and initial metrics sample.
     pump_until(

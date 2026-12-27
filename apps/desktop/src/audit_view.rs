@@ -56,6 +56,8 @@ pub fn audit_kind_btn_key(kind: AuditKind) -> &'static str {
         AuditKind::TunnelStopped => "vard-audit-kind-tunnel-stopped",
         AuditKind::KnownHostApproved => "vard-audit-kind-known-host-approved",
         AuditKind::KnownHostOverride => "vard-audit-kind-known-host-override",
+        AuditKind::AgentForwardApproved => "vard-audit-kind-agent-forward-approved",
+        AuditKind::AgentForwardRejected => "vard-audit-kind-agent-forward-rejected",
     }
 }
 
@@ -1781,10 +1783,11 @@ fn kind_badge_colors(kind: AuditKind, tokens: &EnvironmentTokens) -> (Color, Col
         AuditKind::DangerBlocked | AuditKind::DangerOverride | AuditKind::KnownHostOverride => {
             (tokens.err_bg, tokens.err_fg)
         }
-        AuditKind::DangerCancelled | AuditKind::SftpDelete | AuditKind::SftpOverwrite => {
-            (tokens.warn_bg, tokens.warn_fg)
-        }
-        AuditKind::SftpUpload | AuditKind::KnownHostApproved => {
+        AuditKind::DangerCancelled
+        | AuditKind::SftpDelete
+        | AuditKind::SftpOverwrite
+        | AuditKind::AgentForwardRejected => (tokens.warn_bg, tokens.warn_fg),
+        AuditKind::SftpUpload | AuditKind::KnownHostApproved | AuditKind::AgentForwardApproved => {
             (tokens.switch_on_bg.alpha(0.14), tokens.switch_on_bg)
         }
         AuditKind::TunnelStarted => (tokens.ok_bg, tokens.ok_fg),

@@ -1305,6 +1305,11 @@ impl SessionPool {
             tx_disconnect: Some(tx_disconnect),
             forward_agent: config.forward_agent,
             forward_agent_connector: config.forward_agent_connector.clone(),
+            forward_agent_confirm: config.forward_agent_confirm,
+            forward_agent_confirm_timeout: config.forward_agent_confirm_timeout,
+            agent_forward_approvals: Arc::new(parking_lot::Mutex::new(
+                std::collections::HashSet::new(),
+            )),
             agent_forward_cancel: watch::channel(false).0,
         };
 

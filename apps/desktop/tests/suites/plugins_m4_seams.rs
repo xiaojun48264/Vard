@@ -179,6 +179,9 @@ impl WorkspaceHost for FakePluginsHost {
 }
 
 impl VaultHost for FakePluginsHost {
+    fn prod_read_only_default(&self) -> bool {
+        false
+    }
     fn vault_status(&self) -> VaultStatusProjection {
         VaultStatusProjection {
             lock_state: VaultLockState::Unlocked {

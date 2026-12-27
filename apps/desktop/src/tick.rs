@@ -50,6 +50,35 @@ use crate::ui_overlays::{DesktopShellUi, PluginTrustDialogState, RightDrawerTab}
 pub const PERSIST_DEBOUNCE_SECS: f64 = 0.5;
 /// Bounded UI-side retry queue capacity when `tx_pty_input` returns `PtySendResult::Full`.
 pub const PENDING_PTY_OUTBOUND_CAPACITY: usize = 64;
+/// Default timed write-unlock duration for a read-only locked **Pane** (10 minutes).
+pub const PANE_TIMED_UNLOCK_DURATION_SECS: u64 = 600;
+
+/// Per-**Pane** production read-only lock state with optional timed write unlock.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PaneReadOnlyLock {
+    /// Whether the **Pane** is locked read-only (persists even while a timed unlock is active).
+    pub locked: bool,
+    /// Deadline (in `FrameCtx.now_secs` seconds) until which PTY writes are temporarily allowed.
+    pub timed_unlock_until_secs: Option<f64>,
+}
+
+impl PaneReadOnlyLock {
+    /// Returns `true` when PTY writes must currently be blocked for this **Pane**.
+    pub fn is_write_locked(&self, now_secs: f64) -> bool {
+        self.locked
+            && match self.timed_unlock_until_secs {
+                Some(until) => now_secs >= until,
+                None => true,
+            }
+    }
+
+    /// Remaining whole seconds of an active timed write unlock (`ceil` for live countdown badges).
+    pub fn unlock_remaining_secs(&self, now_secs: f64) -> Option<u64> {
+        self.timed_unlock_until_secs
+            .filter(|until| *until > now_secs)
+            .map(|until| ((until - now_secs).ceil() as u64).max(1))
+    }
+}
 
 /// Per-frame timing and appearance context passed into `run_tick`.
 #[derive(Clone, Copy, Debug)]
@@ -823,6 +852,12 @@ pub struct AppState {
     pub tab_command_alerts: BTreeMap<TabId, TabCommandAlert>,
     /// Per-**Tab** interactive multi-**Pane** broadcast targets (presence = broadcast active).
     pub broadcast_tabs: HashMap<TabId, std::collections::BTreeSet<PaneId>>,
+    /// Per-**Pane** production read-only lock state + timed write unlock deadlines.
+    pub pane_locks: HashMap<PaneId, PaneReadOnlyLock>,
+    /// Derived live countdown seconds (`ceil`) for active timed write unlocks.
+    pub pane_unlock_countdowns: HashMap<PaneId, u64>,
+    /// Persisted `prod` default read-only lock policy for newly opened **Panes**.
+    pub prod_read_only_default: bool,
     pub manual_reconnect_count: u64,
     active_tab_id: TabId,
     tab_alert_pulse_seq: u32,
@@ -846,6 +881,7 @@ pub struct AppState {
     last_host_update_settings: Option<UpdateSettings>,
     last_host_osc52_policy: Option<Osc52ClipboardPolicy>,
     last_host_desktop_notify: Option<bool>,
+    last_host_prod_read_only_default: Option<bool>,
     pending_terminal_appearance_sync: bool,
     auto_expect_hosts: HashMap<HostId, bool>,
     bastion_interaction_panes: HashSet<PaneId>,
@@ -926,6 +962,9 @@ impl AppState {
             pending_update_restart: None,
             tab_command_alerts: BTreeMap::new(),
             broadcast_tabs: HashMap::new(),
+            pane_locks: HashMap::new(),
+            pane_unlock_countdowns: HashMap::new(),
+            prod_read_only_default: true,
             manual_reconnect_count: 0,
             active_tab_id: layout.active_tab_id,
             tab_alert_pulse_seq: 0,
@@ -949,6 +988,7 @@ impl AppState {
             last_host_update_settings: None,
             last_host_osc52_policy: None,
             last_host_desktop_notify: None,
+            last_host_prod_read_only_default: None,
             pending_terminal_appearance_sync: false,
             auto_expect_hosts: HashMap::new(),
             bastion_interaction_panes: HashSet::new(),
@@ -1120,6 +1160,102 @@ impl AppState {
             || self.snippets.needs_derive()
             || self.plugin_derive_dirty
             || self.host_providers_sync_needed
+    }
+
+    /// Returns `true` when PTY writes (keyboard input, paste, **Snippet** broadcast) must be
+    /// blocked for `pane_id` at `now_secs` because its read-only lock is engaged and no timed
+    /// write unlock is currently active.
+    pub fn is_pane_write_locked(&self, pane_id: PaneId, now_secs: f64) -> bool {
+        self.pane_locks
+            .get(&pane_id)
+            .is_some_and(|lock| lock.is_write_locked(now_secs))
+    }
+
+    /// Returns `true` when `pane_id` has its read-only lock engaged (even during a timed unlock).
+    pub fn is_pane_read_only_locked(&self, pane_id: PaneId) -> bool {
+        self.pane_locks
+            .get(&pane_id)
+            .is_some_and(|lock| lock.locked)
+    }
+
+    /// Remaining whole seconds of `pane_id`'s active timed write unlock, if any.
+    pub fn pane_write_unlock_remaining(&self, pane_id: PaneId, now_secs: f64) -> Option<u64> {
+        self.pane_locks
+            .get(&pane_id)
+            .and_then(|lock| lock.unlock_remaining_secs(now_secs))
+    }
+
+    /// Cached countdown seconds for `pane_id` derived during `Derive`/`React`.
+    pub fn pane_unlock_countdown_secs(&self, pane_id: PaneId) -> Option<u64> {
+        self.pane_unlock_countdowns.get(&pane_id).copied()
+    }
+
+    /// Explicitly sets `pane_id`'s read-only lock state (clearing any timed write unlock).
+    pub fn set_pane_read_only_lock(&mut self, pane_id: PaneId, locked: bool) -> bool {
+        let next = PaneReadOnlyLock {
+            locked,
+            timed_unlock_until_secs: None,
+        };
+        let prev = self.pane_locks.insert(pane_id, next);
+        let countdown_changed = self.pane_unlock_countdowns.remove(&pane_id).is_some();
+        prev != Some(next) || countdown_changed
+    }
+
+    /// Toggles `pane_id`'s read-only lock (clearing any timed write unlock).
+    pub fn toggle_pane_read_only_lock(&mut self, pane_id: PaneId) -> bool {
+        let next_locked = !self.is_pane_read_only_locked(pane_id);
+        self.set_pane_read_only_lock(pane_id, next_locked)
+    }
+
+    /// Temporarily allows PTY writes to a locked `pane_id` for `duration_secs`, automatically
+    /// re-engaging the read-only lock when the deadline expires.
+    pub fn timed_unlock_pane_writes(
+        &mut self,
+        pane_id: PaneId,
+        now_secs: f64,
+        duration_secs: u64,
+    ) -> bool {
+        let Some(lock) = self.pane_locks.get_mut(&pane_id) else {
+            return false;
+        };
+        if !lock.locked || duration_secs == 0 {
+            return false;
+        }
+        let deadline = now_secs + duration_secs as f64;
+        lock.timed_unlock_until_secs = Some(deadline);
+        self.pane_unlock_countdowns.insert(pane_id, duration_secs);
+        true
+    }
+
+    /// Deterministically clears expired timed write unlocks during `React`, restoring read-only
+    /// lock with zero PTY bytes transmitted.
+    pub fn expire_pane_write_unlocks(&mut self, now_secs: f64) -> bool {
+        let mut changed = false;
+        let mut expired = Vec::new();
+        for (&pane_id, lock) in &mut self.pane_locks {
+            if let Some(until) = lock.timed_unlock_until_secs
+                && now_secs >= until
+            {
+                lock.timed_unlock_until_secs = None;
+                expired.push(pane_id);
+                changed = true;
+            }
+        }
+        for pane_id in expired {
+            self.pane_unlock_countdowns.remove(&pane_id);
+        }
+        changed
+    }
+
+    /// Seconds until the next timed write unlock countdown/expiry boundary, used to schedule a
+    /// bounded `Tx::wake_after` poll without busy spinning.
+    pub fn next_timed_unlock_wake_secs(&self, now_secs: f64) -> Option<f64> {
+        self.pane_locks
+            .values()
+            .filter_map(|lock| lock.timed_unlock_until_secs)
+            .filter(|until| *until > now_secs)
+            .map(|until| until - now_secs)
+            .min_by(f64::total_cmp)
     }
 
     /// Total backpressure drop counter aggregated across all live **Pane**s.
@@ -1660,6 +1796,14 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
                 changed = true;
             }
         }
+        let host_prod_read_only_default = host.prod_read_only_default();
+        if state.last_host_prod_read_only_default != Some(host_prod_read_only_default) {
+            state.last_host_prod_read_only_default = Some(host_prod_read_only_default);
+            if state.prod_read_only_default != host_prod_read_only_default {
+                state.prod_read_only_default = host_prod_read_only_default;
+                changed = true;
+            }
+        }
     }
     let launcher_version = host.updater_launcher_version();
     if state.update_status.launcher_version != launcher_version {
@@ -1854,6 +1998,7 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         sync_focus_flags(state, host_focused);
         changed = true;
     }
+    changed |= sync_pane_read_only_locks(state, host, frame.now_secs);
 
     let focused_summary = host_focused.and_then(|id| host.pane_summary(id));
     let effective_dark = state.shell_ui.theme_mode.resolve(frame.dark);
@@ -1926,7 +2071,8 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
 /// Phase 3 (`React`): process inputs, emit `VtControl` / non-blocking `try_send` PTY traffic,
 /// and route queued `AppCommand`s deterministically.
 pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameCtx) -> bool {
-    let mut changed = flush_pending_pty_outbound(state, host);
+    let mut changed = flush_pending_pty_outbound(state, host, frame.now_secs);
+    changed |= state.expire_pane_write_unlocks(frame.now_secs);
 
     // Apply any metrics target derived purely in Phase 2 (`Derive`) via side-effecting React sync.
     changed |= reconcile_metrics_collection(state, host);
@@ -2077,7 +2223,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.danger_dialog.is_open() {
                     host.record_vault_activity(frame.now_secs);
                     if let Some(action) = state.danger_dialog.handle_key(&key, mods) {
-                        apply_danger_dialog_action(state, host, action);
+                        apply_danger_dialog_action(state, host, action, frame.now_secs);
                     }
                     // Always consume keys while Danger Guard modal is open so nothing leaks to PTY.
                     true
@@ -2175,7 +2321,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     }
                 } else {
                     host.record_vault_activity(frame.now_secs);
-                    react_focused_terminal_key(state, host, &key, mods)
+                    react_focused_terminal_key(state, host, &key, mods, frame.now_secs)
                 };
                 state.last_key_handled = handled;
                 changed |= handled;
@@ -2289,7 +2435,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     host.record_vault_activity(frame.now_secs);
                 } else {
                     host.record_vault_activity(frame.now_secs);
-                    changed |= react_focused_terminal_paste(state, host, &text);
+                    changed |= react_focused_terminal_paste(state, host, &text, frame.now_secs);
                 }
             }
             TickInput::ImePreedit { text, cursor_range } => {
@@ -2349,7 +2495,8 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     host.record_vault_activity(frame.now_secs);
                 } else {
                     host.record_vault_activity(frame.now_secs);
-                    changed |= react_focused_terminal_ime_commit(state, host, &text);
+                    changed |=
+                        react_focused_terminal_ime_commit(state, host, &text, frame.now_secs);
                 }
             }
             TickInput::ImeCancel => {
@@ -2618,7 +2765,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             TickInput::DangerDialog(action) => {
                 if vault_unlocked {
                     host.record_vault_activity(frame.now_secs);
-                    changed |= apply_danger_dialog_action(state, host, action);
+                    changed |= apply_danger_dialog_action(state, host, action, frame.now_secs);
                 }
             }
             TickInput::ClientImport(input) => {
@@ -2969,6 +3116,7 @@ fn execute_plugin_safe_action(
     host: &mut dyn TickHost,
     pane_id: Option<PaneId>,
     action: PluginSafeAction,
+    now_secs: f64,
 ) -> bool {
     let Ok(safe_action) = action.validate_and_sanitize() else {
         return false;
@@ -2999,12 +3147,14 @@ fn execute_plugin_safe_action(
                 && (pane_id.is_some() || (!state.shell_ui.launch_mode && surface.visible()))
                 && !surface.snapshot().is_alt_screen
                 && host.pane_summary(pid).is_some_and(|s| s.connected)
+                && !state.is_pane_write_locked(pid, now_secs)
             {
-                send_pty_nonblocking(
+                send_pty_bytes_nonblocking(
                     state,
                     host,
                     pid,
-                    PtyOutbound::Bytes(Bytes::from(text.into_bytes())),
+                    Bytes::from(text.into_bytes()),
+                    now_secs,
                 );
                 return true;
             }
@@ -3140,7 +3290,56 @@ fn cleanup_closed_pane_plugin_state(state: &mut AppState, pane_id: PaneId) {
     state.post_connect_bastion_panes.remove(&pane_id);
     state.synced_output_line_enabled.remove(&pane_id);
     state.synced_osc52_read_allowed.remove(&pane_id);
+    state.pane_locks.remove(&pane_id);
+    state.pane_unlock_countdowns.remove(&pane_id);
     state.plugin_runtime.clear_auto_expect_pane(pane_id);
+}
+
+/// Initializes default read-only locks for newly observed **Panes** (default-on for `prod`
+/// **Environments** when enabled) and derives live timed-unlock countdowns purely from `now_secs`.
+fn sync_pane_read_only_locks(state: &mut AppState, host: &dyn TickHost, now_secs: f64) -> bool {
+    let mut changed = false;
+    let mut live: HashSet<PaneId> = state.workspace_layout.all_pane_ids().into_iter().collect();
+    for summary in host.snippet_pane_summaries() {
+        live.insert(summary.pane_id);
+    }
+    let before_locks = state.pane_locks.len();
+    state.pane_locks.retain(|pid, _| live.contains(pid));
+    state
+        .pane_unlock_countdowns
+        .retain(|pid, _| live.contains(pid));
+    if state.pane_locks.len() != before_locks {
+        changed = true;
+    }
+    for pane_id in live {
+        if state.pane_locks.contains_key(&pane_id) {
+            continue;
+        }
+        if let Some(summary) = host.pane_summary(pane_id) {
+            let locked = state.prod_read_only_default
+                && summary.environment == Environment::Prod
+                && !summary.is_local_shell();
+            state.pane_locks.insert(
+                pane_id,
+                PaneReadOnlyLock {
+                    locked,
+                    timed_unlock_until_secs: None,
+                },
+            );
+            changed = true;
+        }
+    }
+    let mut next_countdowns = HashMap::new();
+    for (&pane_id, lock) in &state.pane_locks {
+        if let Some(remaining) = lock.unlock_remaining_secs(now_secs) {
+            next_countdowns.insert(pane_id, remaining);
+        }
+    }
+    if state.pane_unlock_countdowns != next_countdowns {
+        state.pane_unlock_countdowns = next_countdowns;
+        changed = true;
+    }
+    changed
 }
 
 fn sync_focus_flags(state: &mut AppState, focused: Option<PaneId>) {
@@ -3240,13 +3439,24 @@ fn apply_visibility_diff(
     }
 }
 
-fn flush_pending_pty_outbound(state: &mut AppState, host: &mut dyn TickHost) -> bool {
+fn flush_pending_pty_outbound(
+    state: &mut AppState,
+    host: &mut dyn TickHost,
+    now_secs: f64,
+) -> bool {
     let mut changed = false;
     let mut remaining = VecDeque::with_capacity(state.pending_pty_outbound.len());
     let mut full_panes: HashSet<PaneId> = HashSet::new();
     let mut disconnected_panes: HashSet<PaneId> = HashSet::new();
 
     while let Some((pane_id, outbound)) = state.pending_pty_outbound.pop_front() {
+        if matches!(&outbound, PtyOutbound::Bytes(_))
+            && state.is_pane_write_locked(pane_id, now_secs)
+        {
+            // A Pane locked while bytes were queued behind backpressure must never leak them.
+            changed = true;
+            continue;
+        }
         if disconnected_panes.contains(&pane_id) {
             continue;
         }
@@ -3303,6 +3513,7 @@ fn reset_ui_on_vault_lock(state: &mut AppState) {
     state.last_host_keybind_overrides = None;
     state.last_host_osc52_policy = None;
     state.last_host_desktop_notify = None;
+    state.last_host_prod_read_only_default = None;
     state.pending_terminal_appearance_sync = false;
     state.audit_view.reset_on_lock();
     state.shell_ui.close_all_popovers();
@@ -3444,6 +3655,28 @@ fn send_pty_nonblocking(
             TerminalHost::emit_event(host, AppEvent::PtyDisconnected { pane_id });
         }
     }
+}
+
+/// Sends PTY bytes only when `pane_id` is not read-only write-locked at `now_secs`.
+/// Single defense-in-depth sink for all keyboard / paste / **Snippet** / plugin byte writes.
+fn send_pty_bytes_nonblocking(
+    state: &mut AppState,
+    host: &mut dyn TickHost,
+    pane_id: PaneId,
+    bytes: Bytes,
+    now_secs: f64,
+) {
+    if state.is_pane_write_locked(pane_id, now_secs) {
+        return;
+    }
+    send_pty_nonblocking(state, host, pane_id, PtyOutbound::Bytes(bytes));
+}
+
+fn writable_targets(state: &AppState, targets: Vec<PaneId>, now_secs: f64) -> Vec<PaneId> {
+    targets
+        .into_iter()
+        .filter(|pane_id| !state.is_pane_write_locked(*pane_id, now_secs))
+        .collect()
 }
 
 fn enqueue_pending_pty_outbound(
@@ -3807,9 +4040,14 @@ fn route_command(
             true
         }
         AppCommand::SendPtyBytes { pane_id, bytes } => {
-            send_pty_nonblocking(state, host, pane_id, PtyOutbound::Bytes(bytes));
+            send_pty_bytes_nonblocking(state, host, pane_id, bytes, now_secs);
             true
         }
+        AppCommand::TogglePaneReadOnlyLock { pane_id } => state.toggle_pane_read_only_lock(pane_id),
+        AppCommand::TimedUnlockPaneWrites {
+            pane_id,
+            duration_secs,
+        } => state.timed_unlock_pane_writes(pane_id, now_secs, duration_secs),
         AppCommand::SendPtySignal { pane_id, signal } => {
             send_pty_nonblocking(state, host, pane_id, PtyOutbound::Signal(signal));
             true
@@ -4335,6 +4573,7 @@ fn route_command(
         | AppCommand::GenerateEd25519Key { .. }
         | AppCommand::DeleteKnownHostEntry { .. }
         | AppCommand::SetProdAutoRecordSessions { .. }
+        | AppCommand::SetProdReadOnlyDefault { .. }
         | AppCommand::SetSessionLogDir { .. }
         | AppCommand::SetHostAutoRecordSession { .. }
         | AppCommand::SetKeybindOverride { .. }
@@ -4369,6 +4608,11 @@ fn route_command(
             let handled = host.handle_vault_command(cmd, now_secs);
             state.vault_status = host.vault_status();
             state.vault_unlock_in_flight = host.vault_unlock_in_flight();
+            let latest_prod_read_only_default = host.prod_read_only_default();
+            if state.prod_read_only_default != latest_prod_read_only_default {
+                state.prod_read_only_default = latest_prod_read_only_default;
+                state.last_host_prod_read_only_default = Some(latest_prod_read_only_default);
+            }
             let updated_keybinds = host.keybind_overrides();
             if state.keybind_overrides != updated_keybinds {
                 state.keybind_overrides = updated_keybinds.clone();
@@ -4740,7 +4984,7 @@ fn route_command(
             targets,
             payload,
             source,
-        } => dispatch_command_batch(state, host, targets, payload, source),
+        } => dispatch_command_batch(state, host, targets, payload, source, now_secs),
         AppCommand::SetHostStrictDangerGuard { host_id, enabled } => {
             if host.set_host_strict_danger_guard(host_id, enabled) {
                 state.strict_danger_guard_hosts.remove(&host_id);
@@ -5272,7 +5516,7 @@ fn route_command(
             pane_id,
             plugin_id: _,
             action,
-        } => execute_plugin_safe_action(state, host, pane_id, action),
+        } => execute_plugin_safe_action(state, host, pane_id, action, now_secs),
         AppCommand::RefreshHostProviders => {
             let providers = state.plugin_runtime.trusted_host_provider_inputs();
             let limits = state.plugin_runtime.vm_limits();
@@ -5625,6 +5869,7 @@ fn process_pane_output_line_auto_expect(
                 vec![pane_id],
                 Bytes::from(response),
                 CommandBatchSource::AutoExpect,
+                now_secs,
             )
         }
         AutoExpectDecision::RateLimited {
@@ -5670,6 +5915,7 @@ fn react_focused_terminal_key(
     host: &mut dyn TickHost,
     key: &TerminalKey,
     mods: TerminalModifiers,
+    now_secs: f64,
 ) -> bool {
     let (pane_id, is_focused) = match state.focused_terminal() {
         Some(surface) => (surface.pane_id(), surface.focused()),
@@ -5691,12 +5937,20 @@ fn react_focused_terminal_key(
     let passes_to_terminal = is_focused
         && route_key_layered(&state.effective_binds, key, mods, true, |_, _| false)
             == KeyRouteOutcome::PassToTerminal;
+    let focused_locked = state.is_pane_write_locked(pane_id, now_secs);
     let broadcast_targets = state.active_broadcast_targets();
     if is_terminal_enter_key(key, mods)
         && passes_to_terminal
         && let Some(bytes) = KeyEncoder::encode(key, mods)
     {
-        let targets = broadcast_targets.unwrap_or_else(|| vec![pane_id]);
+        let targets = writable_targets(
+            state,
+            broadcast_targets.unwrap_or_else(|| vec![pane_id]),
+            now_secs,
+        );
+        if targets.is_empty() {
+            return true;
+        }
         for &target_id in &targets {
             disarm_post_connect_bastion(state, host, target_id);
             if state
@@ -5726,6 +5980,10 @@ fn react_focused_terminal_key(
         && let Some(targets) = broadcast_targets
         && let Some(encoded) = KeyEncoder::encode(key, mods)
     {
+        let targets = writable_targets(state, targets, now_secs);
+        if targets.is_empty() {
+            return true;
+        }
         let mut any_sent = false;
         for target_id in targets {
             disarm_post_connect_bastion(state, host, target_id);
@@ -5752,6 +6010,10 @@ fn react_focused_terminal_key(
         }
         return any_sent;
     }
+    if focused_locked && passes_to_terminal {
+        // Read-only locked Pane: consume keystroke with zero PTY bytes transmitted.
+        return true;
+    }
     let binds_snapshot = state.effective_binds.clone();
     let handled = state
         .terminal_mut(pane_id)
@@ -5762,7 +6024,12 @@ fn react_focused_terminal_key(
     handled
 }
 
-fn react_focused_terminal_paste(state: &mut AppState, host: &mut dyn TickHost, text: &str) -> bool {
+fn react_focused_terminal_paste(
+    state: &mut AppState,
+    host: &mut dyn TickHost,
+    text: &str,
+    now_secs: f64,
+) -> bool {
     let (pane_id, bracketed) = match state.focused_terminal() {
         Some(surface) if surface.focused() && !text.is_empty() => {
             (surface.pane_id(), surface.snapshot().bracketed_paste_mode)
@@ -5773,9 +6040,16 @@ fn react_focused_terminal_paste(state: &mut AppState, host: &mut dyn TickHost, t
     if encoded.is_empty() {
         return false;
     }
-    let targets = state
-        .active_broadcast_targets()
-        .unwrap_or_else(|| vec![pane_id]);
+    let targets = writable_targets(
+        state,
+        state
+            .active_broadcast_targets()
+            .unwrap_or_else(|| vec![pane_id]),
+        now_secs,
+    );
+    if targets.is_empty() {
+        return true;
+    }
     for &target_id in &targets {
         disarm_post_connect_bastion(state, host, target_id);
         if state
@@ -5806,12 +6080,24 @@ fn react_focused_terminal_ime_commit(
     state: &mut AppState,
     host: &mut dyn TickHost,
     text: &str,
+    now_secs: f64,
 ) -> bool {
+    let focused_locked = state
+        .focused_terminal()
+        .filter(|surface| surface.focused())
+        .map(TerminalSurfaceState::pane_id)
+        .is_some_and(|pane_id| state.is_pane_write_locked(pane_id, now_secs));
+    if focused_locked {
+        if let Some(surface) = state.focused_terminal_mut() {
+            let _ = surface.react_ime_cancel();
+        }
+        return true;
+    }
     if text.contains(['\r', '\n']) {
         let cleared = state
             .focused_terminal_mut()
             .is_some_and(TerminalSurfaceState::react_ime_cancel);
-        let sent = react_focused_terminal_paste(state, host, text);
+        let sent = react_focused_terminal_paste(state, host, text, now_secs);
         return cleared || sent;
     }
     if let Some(targets) = state.active_broadcast_targets()
@@ -5824,6 +6110,7 @@ fn react_focused_terminal_ime_commit(
             .focused_terminal_mut()
             .map(TerminalSurfaceState::react_ime_cancel);
         let payload = Bytes::from(text.as_bytes().to_vec());
+        let targets = writable_targets(state, targets, now_secs);
         for target_id in targets {
             disarm_post_connect_bastion(state, host, target_id);
             TerminalHost::push_command(
@@ -5858,6 +6145,7 @@ fn apply_danger_dialog_action(
     state: &mut AppState,
     host: &mut dyn TickHost,
     action: DangerDialogAction,
+    now_secs: f64,
 ) -> bool {
     let Some(batch) = state.danger_dialog.take_active() else {
         return false;
@@ -5890,6 +6178,7 @@ fn apply_danger_dialog_action(
                 batch.skipped_targets,
                 batch.payload,
                 batch.source,
+                now_secs,
             )
         }
     }
@@ -5918,6 +6207,7 @@ fn dispatch_command_batch(
     targets: Vec<PaneId>,
     payload: Bytes,
     source: CommandBatchSource,
+    now_secs: f64,
 ) -> bool {
     if payload.is_empty() {
         return false;
@@ -5929,6 +6219,11 @@ fn dispatch_command_batch(
 
     for pane_id in targets {
         if !seen.insert(pane_id) {
+            continue;
+        }
+        // Read-only locked Panes are skipped with ZERO bytes before Danger Guard evaluation.
+        if state.is_pane_write_locked(pane_id, now_secs) {
+            skipped_targets.push(pane_id);
             continue;
         }
         match host.pane_summary(pane_id) {
@@ -6063,7 +6358,15 @@ fn dispatch_command_batch(
     }
 
     let live_pane_ids: Vec<PaneId> = live_targets.into_iter().map(|s| s.pane_id).collect();
-    dispatch_approved_command_batch(state, host, live_pane_ids, skipped_targets, payload, source)
+    dispatch_approved_command_batch(
+        state,
+        host,
+        live_pane_ids,
+        skipped_targets,
+        payload,
+        source,
+        now_secs,
+    )
 }
 
 fn dispatch_approved_command_batch(
@@ -6073,17 +6376,19 @@ fn dispatch_approved_command_batch(
     mut skipped_targets: Vec<PaneId>,
     payload: Bytes,
     source: CommandBatchSource,
+    now_secs: f64,
 ) -> bool {
     let mut dispatched_targets = Vec::with_capacity(targets.len());
     let payload_len = payload.len();
 
     for pane_id in targets {
-        // Re-check liveness (e.g. a Pane could have closed while DangerGuardDialog was open).
-        if host.pane_summary(pane_id).is_none() {
+        // Re-check liveness and lock state (a Pane could close or lock while DangerGuardDialog
+        // was open).
+        if host.pane_summary(pane_id).is_none() || state.is_pane_write_locked(pane_id, now_secs) {
             skipped_targets.push(pane_id);
             continue;
         }
-        send_pty_nonblocking(state, host, pane_id, PtyOutbound::Bytes(payload.clone()));
+        send_pty_bytes_nonblocking(state, host, pane_id, payload.clone(), now_secs);
         dispatched_targets.push(pane_id);
     }
 

@@ -15,6 +15,7 @@ mod plugin_extensions_seams;
 mod plugin_manager_ui_seams;
 mod plugins_m4_seams;
 mod pooled_session_seams;
+mod prod_guardrails_seams;
 mod reconnect_recovery_seams;
 mod sftp_headless_seams;
 mod sftp_safe_edit_seams;

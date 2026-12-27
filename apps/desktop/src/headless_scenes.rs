@@ -40,6 +40,8 @@ pub static HEADLESS_SCENES: &[HeadlessSceneEntry] = &[
     ("sftp-diff-conflict", scene_sftp_diff_conflict),
     ("auth-host-key-tofu", scene_auth_host_key_tofu),
     ("auth-host-key-mismatch", scene_auth_host_key_mismatch),
+    ("auth-agent-sign-confirm", scene_auth_agent_sign_confirm),
+    ("prod-readonly-lock", scene_prod_readonly_lock),
     (
         "danger-guard-primary-enter",
         scene_danger_guard_primary_enter,
@@ -500,11 +502,59 @@ pub fn scene_auth_host_key_mismatch(app: &mut DesktopApp) {
     app.step_tick_for_test(0.0);
 }
 
+/// Path 4a2: Forwarded SSH Agent signing confirmation (`AuthChallengeKind::AgentSignRequest`).
+pub fn scene_auth_agent_sign_confirm(app: &mut DesktopApp) {
+    app.host
+        .set_pane_host_profile_for_test(PaneId(1), "prod-db-01", Environment::Prod);
+    let host_id = app.host.summary().host_id;
+    let (tx_reply, _rx_reply) = oneshot::channel();
+    app.app_state.auth_dialog.enqueue(AuthChallenge {
+        id: ChallengeId(43),
+        host_id,
+        kind: AuthChallengeKind::AgentSignRequest {
+            key_fingerprint: "SHA256:9xK2vTAgentSignFingerprintProdBastion01".to_owned(),
+            key_comment: Some("prod-deploy@ops-laptop".to_owned()),
+        },
+        reply: tx_reply,
+    });
+    app.step_tick_for_test(0.0);
+}
+
+/// Path 4a3: `prod` read-only Pane lock indicator + timed write unlock countdown.
+///
+/// Split layout shows Pane 1 locked read-only (`只读` pill) and Pane 2 under a live 10-minute
+/// timed write unlock (`临时解锁 09:58` pill) with the footer status cue matching the focused Pane.
+pub fn scene_prod_readonly_lock(app: &mut DesktopApp) {
+    app.step_tick_for_test(0.0);
+    app.app_state
+        .push_input(TickInput::Command(AppCommand::SplitPane {
+            pane_id: PaneId(1),
+            axis: SplitAxis::Horizontal,
+        }));
+    app.step_tick_for_test(1.0 / 60.0);
+    app.host
+        .set_pane_host_profile_for_test(PaneId(1), "prod-db-01", Environment::Prod);
+    app.host
+        .set_pane_host_profile_for_test(PaneId(2), "prod-api-01", Environment::Prod);
+    app.step_tick_for_test(2.0 / 60.0);
+
+    app.app_state
+        .push_input(TickInput::Command(AppCommand::TimedUnlockPaneWrites {
+            pane_id: PaneId(2),
+            duration_secs: crate::tick::PANE_TIMED_UNLOCK_DURATION_SECS,
+        }));
+    app.step_tick_for_test(2.0);
+    app.step_tick_for_test(4.0);
+}
+
 /// Path 4c: Primary screen high-risk command (`rm -rf /`) staged on `prod-db-01` ready for Enter
 /// interception by **Danger Guard**.
 pub fn scene_danger_guard_primary_enter(app: &mut DesktopApp) {
     app.host
         .set_pane_host_profile_for_test(PaneId(1), "prod-db-01", Environment::Prod);
+    // Operator has explicitly unlocked the prod Pane so Danger Guard (not read-only lock) is
+    // exercised by this scene.
+    app.app_state.set_pane_read_only_lock(PaneId(1), false);
     let snap = build_scene_snapshot(
         &[
             "Connected to prod-db-01 (PostgreSQL 16 primary)",
@@ -525,6 +575,7 @@ pub fn scene_danger_guard_primary_enter(app: &mut DesktopApp) {
 pub fn scene_danger_guard_tmux_paste(app: &mut DesktopApp) {
     app.host
         .set_pane_host_profile_for_test(PaneId(1), "prod-db-01", Environment::Prod);
+    app.app_state.set_pane_read_only_lock(PaneId(1), false);
     let snap = build_scene_snapshot(
         &[
             "[tmux 0:prod-ops] ops@prod-db-01:/var/lib/postgresql$ ",
@@ -555,6 +606,9 @@ pub fn scene_danger_guard_broadcast(app: &mut DesktopApp) {
         .set_pane_host_profile_for_test(PaneId(1), "dev-api-01", Environment::Dev);
     app.host
         .set_pane_host_profile_for_test(PaneId(2), "prod-db-01", Environment::Prod);
+    // Operator unlocked the prod Pane so the broadcast reaches Danger Guard instead of being
+    // filtered out by the read-only lock.
+    app.app_state.set_pane_read_only_lock(PaneId(2), false);
     app.step_tick_for_test(2.0 / 60.0);
 
     app.app_state
