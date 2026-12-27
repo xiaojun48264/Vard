@@ -13,6 +13,7 @@ pub mod audit;
 pub mod audit_view;
 pub mod auth_dialog;
 pub mod bench;
+pub mod client_import;
 pub mod danger_dialog;
 pub mod ffi;
 pub mod headless_scenes;
@@ -4166,6 +4167,8 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                     },
                 on_open_backup_export: open_vault_backup_export_modal,
                 on_open_backup_import: open_vault_backup_import_picker,
+                on_open_client_import_xshell: open_client_import_xshell_picker,
+                on_open_client_import_finalshell: open_client_import_finalshell_picker,
                 on_refresh_ssh_key_manager: refresh_ssh_key_manager,
                 on_generate_ed25519_key: submit_generate_ed25519_key,
                 on_copy_ssh_public_key: copy_ssh_public_key,
@@ -4186,6 +4189,34 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     }
 
     // Overlay layer 6b: Encrypted Vault Backup Export / Import modal (above Settings).
+    if app.app_state.shell_ui.client_import.is_open() {
+        crate::client_import::build_client_import_modal(
+            &app.app_state.shell_ui.client_import,
+            tokens,
+            |app: &mut DesktopApp, policy, tx: &mut Tx| {
+                app.dispatch_input(
+                    TickInput::ClientImport(crate::client_import::ClientImportInput::SetPolicy(
+                        policy,
+                    )),
+                    tx,
+                );
+            },
+            |app: &mut DesktopApp, tx: &mut Tx| {
+                app.dispatch_input(
+                    TickInput::ClientImport(crate::client_import::ClientImportInput::ConfirmApply),
+                    tx,
+                );
+            },
+            |app: &mut DesktopApp, tx: &mut Tx| {
+                app.dispatch_input(
+                    TickInput::ClientImport(crate::client_import::ClientImportInput::Cancel),
+                    tx,
+                );
+            },
+            &mut overlays,
+        );
+    }
+
     if app.app_state.shell_ui.vault_backup.is_open() {
         ui_overlays::build_vault_backup_modal(
             &app.app_state.shell_ui.vault_backup,
@@ -5300,6 +5331,56 @@ fn open_vault_backup_export_modal(app: &mut DesktopApp, tx: &mut Tx) {
     app.app_state.shell_ui.vault_security.backup_notice = None;
     app.app_state.shell_ui.vault_backup.open_export();
     tx.focus_when_shown_in(ui_overlays::VAULT_BACKUP_PASSWORD_KEY, "input", false);
+}
+
+fn open_client_import_xshell_picker(app: &mut DesktopApp, tx: &mut Tx) {
+    open_client_import_folder_picker(app, tx, vault_core::ClientImportSource::Xshell);
+}
+
+fn open_client_import_finalshell_picker(app: &mut DesktopApp, tx: &mut Tx) {
+    open_client_import_folder_picker(app, tx, vault_core::ClientImportSource::FinalShell);
+}
+
+fn open_client_import_folder_picker(
+    app: &mut DesktopApp,
+    tx: &mut Tx,
+    source: vault_core::ClientImportSource,
+) {
+    if !app.app_state.vault_status.lock_state.is_unlocked() {
+        return;
+    }
+    let title = match source {
+        vault_core::ClientImportSource::Xshell => "选择 Xshell 会话目录（包含 .xsh 文件）",
+        vault_core::ClientImportSource::FinalShell => {
+            "选择 FinalShell 连接目录（包含 conn 文件夹）"
+        }
+    };
+    let options = rune::FileDialogOptions {
+        title: title.to_owned(),
+        ..Default::default()
+    }
+    .add_to_recent(false);
+    tx.open_folder::<DesktopApp>(
+        options,
+        move |app: &mut DesktopApp, result, tx| match result {
+            Ok(Some(path)) => {
+                app.dispatch_input(
+                    TickInput::ClientImport(crate::client_import::ClientImportInput::StartParse {
+                        source,
+                        root_dir: path,
+                    }),
+                    tx,
+                );
+            }
+            Ok(None) => {}
+            Err(err) => {
+                app.app_state.shell_ui.client_import.error =
+                    Some(format!("无法打开目录选择器：{err}"));
+                app.app_state.shell_ui.client_import.open = true;
+                tx.instant();
+            }
+        },
+    );
 }
 
 fn open_vault_backup_import_picker(app: &mut DesktopApp, tx: &mut Tx) {

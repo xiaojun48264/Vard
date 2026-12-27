@@ -39,6 +39,7 @@ use vt_core::{
 };
 
 use crate::auth_dialog::{AuthDialogAction, AuthDialogState};
+use crate::client_import::{ClientImportInput, ClientImportParseOutcome};
 use crate::danger_dialog::{
     BlockedCommandBatch, DangerDialogAction, DangerGuardDialogState, DangerTargetPane,
 };
@@ -219,6 +220,7 @@ pub enum TickInput {
     HoverLinkAction(HoverLinkAction),
     AuthDialog(AuthDialogAction),
     DangerDialog(DangerDialogAction),
+    ClientImport(ClientImportInput),
     HostExplorer(HostExplorerAction),
     PortForward(PortForwardAction),
     Snippets(SnippetsAction),
@@ -597,6 +599,30 @@ pub trait TickHost:
     /// Returns the running thin-launcher version (`VARD_LAUNCHER_VERSION`), if present.
     fn updater_launcher_version(&self) -> Option<String> {
         None
+    }
+
+    /// Submits a non-blocking background local legacy-client import parse request.
+    fn start_client_import_parse(
+        &mut self,
+        _source: vault_core::ClientImportSource,
+        _root_dir: PathBuf,
+    ) -> Result<(), String> {
+        Err("local client import is not supported by this host".to_owned())
+    }
+
+    /// Non-blocking drain of completed background local client import parse outcomes.
+    fn drain_client_import_outcomes(&mut self) -> Vec<ClientImportParseOutcome> {
+        Vec::new()
+    }
+
+    /// Applies a parsed local client import report into the in-memory Vault (Phase 4 persists).
+    fn apply_client_import(
+        &mut self,
+        _report: &vault_core::ClientImportReport,
+        _policy: vault_core::ClientImportConflictPolicy,
+        _now_secs: f64,
+    ) -> Result<vault_core::ClientImportApplySummary, String> {
+        Err("local client import is not supported by this host".to_owned())
     }
 
     /// Appends a redacted local audit event for `id` off the UI thread.
@@ -1072,6 +1098,7 @@ impl AppState {
             || self.shell_ui.plugin_trust_dialog.is_some()
             || self.shell_ui.update_restart_confirm.is_some()
             || self.shell_ui.workspace_preset_modal.is_some()
+            || self.shell_ui.client_import.is_open()
             || self.shell_ui.vault_backup.is_open()
             || self.shell_ui.settings_open
             || self.shell_ui.ssh_diag_open
@@ -1241,6 +1268,18 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
 
     // Non-blocking drain of local audit log queries, exports, recording lists, and .cast frames.
     changed |= state.audit_view.poll();
+
+    for outcome in host.drain_client_import_outcomes() {
+        if state.shell_ui.client_import.complete_outcome(outcome) {
+            let aliases: HashSet<String> = host
+                .host_summaries()
+                .into_iter()
+                .map(|summary| summary.alias.to_ascii_lowercase())
+                .collect();
+            state.shell_ui.client_import.set_existing_aliases(aliases);
+            changed = true;
+        }
+    }
 
     for (pane_id, purpose, text) in host.drain_completed_extracts() {
         if text.is_empty() {
@@ -1982,6 +2021,13 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                         state.shell_ui.vault_backup.close();
                     }
                     true
+                } else if state.shell_ui.client_import.is_open() {
+                    // Client import preview modal traps all keys; Escape closes safely, Enter never
+                    // auto-confirms import.
+                    if key == TerminalKey::Escape {
+                        state.shell_ui.client_import.close();
+                    }
+                    true
                 } else if state.shell_ui.settings_open || state.shell_ui.ssh_diag_open {
                     if state.shell_ui.settings_open
                         && state.shell_ui.settings_tab == crate::ui_overlays::SettingsTab::Binds
@@ -2573,6 +2619,66 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 if vault_unlocked {
                     host.record_vault_activity(frame.now_secs);
                     changed |= apply_danger_dialog_action(state, host, action);
+                }
+            }
+            TickInput::ClientImport(input) => {
+                if vault_unlocked {
+                    host.record_vault_activity(frame.now_secs);
+                    match input {
+                        ClientImportInput::StartParse { source, root_dir } => {
+                            let aliases: HashSet<String> = host
+                                .host_summaries()
+                                .into_iter()
+                                .map(|summary| summary.alias.to_ascii_lowercase())
+                                .collect();
+                            state
+                                .shell_ui
+                                .client_import
+                                .open_scanning(source, &root_dir);
+                            state.shell_ui.client_import.set_existing_aliases(aliases);
+                            match host.start_client_import_parse(source, root_dir) {
+                                Ok(()) => {
+                                    changed = true;
+                                }
+                                Err(err) => {
+                                    state.shell_ui.client_import.busy = false;
+                                    state.shell_ui.client_import.error = Some(err);
+                                    changed = true;
+                                }
+                            }
+                        }
+                        ClientImportInput::SetPolicy(policy) => {
+                            changed |= state.shell_ui.client_import.set_policy(policy);
+                        }
+                        ClientImportInput::ConfirmApply => {
+                            if let Some(report) = state.shell_ui.client_import.report.clone() {
+                                let policy = state.shell_ui.client_import.policy;
+                                let source = state
+                                    .shell_ui
+                                    .client_import
+                                    .source
+                                    .unwrap_or(vault_core::ClientImportSource::Xshell);
+                                match host.apply_client_import(&report, policy, frame.now_secs) {
+                                    Ok(summary) => {
+                                        let notice = crate::client_import::format_import_summary(
+                                            source, summary,
+                                        );
+                                        state.shell_ui.client_import.close();
+                                        state.shell_ui.vault_security.status_notice = Some(notice);
+                                        changed = true;
+                                    }
+                                    Err(err) => {
+                                        state.shell_ui.client_import.error = Some(err);
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        }
+                        ClientImportInput::Cancel => {
+                            state.shell_ui.client_import.close();
+                            changed = true;
+                        }
+                    }
                 }
             }
             TickInput::HostExplorer(action) => {

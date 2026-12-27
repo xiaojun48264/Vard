@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 pub mod atomic_io;
+pub mod client_import;
 pub mod crypto;
 pub mod model;
 pub mod secret_store;
@@ -18,6 +19,12 @@ pub mod vault;
 
 pub use app_kernel::HostSource;
 pub use atomic_io::atomic_write_private;
+pub use client_import::{
+    ClientImportApplySummary, ClientImportConflictPolicy, ClientImportReport, ClientImportSource,
+    ImportCredentialStatus, ImportedHost, ImportedTunnel, alias_conflicts_with_vault,
+    apply_client_import, existing_alias_set, parse_client_import_directory,
+    parse_finalshell_directory, parse_xshell_directory,
+};
 pub use crypto::{Argon2Params, UnlockMode, VaultEnvelope, VaultFile};
 pub use model::{
     DEFAULT_ARGON2_AUTO_LOCK_TIMEOUT_SECS, GroupId, HostGroup, SecretString, SnippetId,
