@@ -74,6 +74,9 @@ pub enum TerminalFindAction {
 /// UI inputs buffered before `phase_react` runs.
 #[derive(Clone, Debug, PartialEq)]
 pub enum TickInput {
+    SyncVault {
+        test: bool,
+    },
     PaneFind {
         pane_id: PaneId,
         action: TerminalFindAction,
@@ -352,6 +355,16 @@ pub trait TickHost:
     /// Non-blocking Vault/layout persist `Ingest` hook (persist completions + auto-lock evaluation).
     fn ingest_vault(&mut self, _now_secs: f64) -> bool {
         false
+    }
+
+    fn start_vault_sync(&mut self, _request: crate::vault_sync::Request) -> Result<(), String> {
+        Err("同步不可用".into())
+    }
+    fn poll_vault_sync(&mut self) -> Option<crate::vault_sync::Reply> {
+        None
+    }
+    fn last_vault_sync(&self) -> Option<u64> {
+        None
     }
 
     /// Refreshes Vault idle timer on user activity while unlocked.
@@ -1362,6 +1375,11 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
     changed |= sync_focused_transport_status(state, host);
 
     changed |= host.ingest_vault(frame.now_secs);
+    if let Some(reply) = host.poll_vault_sync() {
+        state.shell_ui.vault_security.sync.complete(reply);
+        changed = true;
+    }
+    state.shell_ui.vault_security.sync.last = host.last_vault_sync();
     let editor = state.host_explorer.editor_mut();
     let (identity, explicit) = if editor.open
         && matches!(
@@ -2522,6 +2540,23 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             TickInput::WindowFocusChanged(focused) => {
                 if state.window_focused != focused {
                     state.window_focused = focused;
+                    changed = true;
+                }
+            }
+            TickInput::SyncVault { test } => {
+                let form = &mut state.shell_ui.vault_security.sync;
+                if !form.busy && state.vault_status.lock_state.is_unlocked() {
+                    match form
+                        .request(test)
+                        .and_then(|request| host.start_vault_sync(request))
+                    {
+                        Ok(()) => {
+                            form.busy = true;
+                            form.error = None;
+                            form.notice = None;
+                        }
+                        Err(e) => form.error = Some(e),
+                    }
                     changed = true;
                 }
             }

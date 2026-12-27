@@ -33,3 +33,5 @@ mod vault_security_settings_seams;
 mod wave3_ops_local_shell_seams;
 mod workspace_headless_seams;
 mod workspace_layout_seams;
+
+mod vault_sync_seams;

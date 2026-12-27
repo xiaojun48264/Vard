@@ -293,6 +293,8 @@ pub struct VaultData {
     pub tunnels: Vec<TunnelRecord>,
     #[serde(default)]
     pub settings: VaultSettings,
+    #[serde(default)]
+    pub sync: crate::sync::SyncState,
 }
 
 impl Default for VaultData {
@@ -304,6 +306,7 @@ impl Default for VaultData {
             snippets: Vec::new(),
             tunnels: Vec::new(),
             settings: VaultSettings::default(),
+            sync: crate::sync::SyncState::default(),
         }
     }
 }
@@ -558,6 +561,10 @@ impl Zeroize for VaultData {
         }
         self.hosts.clear();
         self.groups.clear();
+        for snippet in &mut self.snippets {
+            snippet.body.zeroize();
+        }
+        self.sync = Default::default();
         self.snippets.clear();
         self.tunnels.clear();
     }

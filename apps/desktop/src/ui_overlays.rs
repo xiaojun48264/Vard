@@ -369,6 +369,7 @@ pub enum VaultSecurityPendingOp {
 /// submission, completion, tab switch, Settings close, and Vault lock).
 #[derive(Debug, Default)]
 pub struct VaultSecurityFormState {
+    pub sync: crate::vault_sync::SyncForm,
     pub new_password_edit: TextEdit,
     pub confirm_password_edit: TextEdit,
     pub validation_error: Option<String>,
@@ -382,6 +383,7 @@ pub struct VaultSecurityFormState {
 impl VaultSecurityFormState {
     /// Clears sensitive master-password text inputs without altering inline feedback or in-flight state.
     pub fn clear_sensitive_inputs(&mut self) {
+        self.sync.clear_secrets();
         self.new_password_edit.replace_text("");
         self.confirm_password_edit.replace_text("");
     }
@@ -399,6 +401,7 @@ impl VaultSecurityFormState {
     /// Resets all form fields, inline feedback, and in-flight operation tracking (used on Vault lock).
     pub fn reset_all(&mut self) {
         self.clear_form();
+        self.sync = Default::default();
         self.in_flight = false;
         self.pending_op = None;
     }
@@ -751,6 +754,7 @@ pub fn known_host_delete_confirm_state(
 pub enum VaultSecuritySubTab {
     #[default]
     VaultProtection,
+    Sync,
     SshKeys,
     KnownHosts,
 }
@@ -3235,6 +3239,7 @@ pub fn build_settings_modal(
 
             match ssh_key_manager.active_sub_tab {
                 VaultSecuritySubTab::VaultProtection => vault_tab_col,
+                VaultSecuritySubTab::Sync => vault_security.sync.view(tokens),
                 VaultSecuritySubTab::SshKeys => col()
                     .key("settings-tab-body-ssh-keys")
                     .w_full()
@@ -3282,11 +3287,16 @@ pub fn build_settings_modal(
         );
 
     if active_tab == SettingsTab::VaultSecurity {
-        let sub_tabs: [(VaultSecuritySubTab, &'static str, &'static str); 3] = [
+        let sub_tabs: [(VaultSecuritySubTab, &'static str, &'static str); 4] = [
             (
                 VaultSecuritySubTab::VaultProtection,
                 SETTINGS_VAULT_SUBTAB_PROTECTION_KEY,
                 "凭据库",
+            ),
+            (
+                VaultSecuritySubTab::Sync,
+                "settings-vault-subtab-sync",
+                "同步",
             ),
             (
                 VaultSecuritySubTab::SshKeys,
@@ -3333,7 +3343,13 @@ pub fn build_settings_modal(
                     })
                     .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
                         app.app_state.shell_ui.ssh_key_manager.active_sub_tab = sub_tab;
-                        if sub_tab != VaultSecuritySubTab::VaultProtection {
+                        if sub_tab != VaultSecuritySubTab::Sync {
+                            app.app_state.shell_ui.vault_security.sync.clear_secrets();
+                        }
+                        if matches!(
+                            sub_tab,
+                            VaultSecuritySubTab::SshKeys | VaultSecuritySubTab::KnownHosts
+                        ) {
                             on_refresh_ssh_key_manager(app, tx);
                         }
                     })

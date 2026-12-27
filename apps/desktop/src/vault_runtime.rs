@@ -127,7 +127,7 @@ enum PersistJob {
     },
     ExportEncryptedBackup {
         path: PathBuf,
-        data: VaultData,
+        data: Box<VaultData>,
         password: RedactedString,
         params: Argon2Params,
     },
@@ -522,6 +522,7 @@ impl Drop for PersistWorker {
 
 /// Owns the desktop **Vault** session, read-only `~/.ssh/config` cache, and async `PersistWorker`.
 pub struct VaultRuntime {
+    sync_worker: crate::vault_sync::Worker,
     config: VaultBootstrapConfig,
     ephemeral: bool,
     ephemeral_data: VaultData,
@@ -604,6 +605,7 @@ impl VaultRuntime {
             flush_barrier_submitted_nonce: None,
             persist_flush_completed: false,
             persist_flush_error: None,
+            sync_worker: crate::vault_sync::Worker::new(waker_slot.clone()),
             persist_worker: PersistWorker::spawn(waker_slot),
         }
     }
@@ -725,6 +727,7 @@ impl VaultRuntime {
             flush_barrier_submitted_nonce: None,
             persist_flush_completed: false,
             persist_flush_error: None,
+            sync_worker: crate::vault_sync::Worker::new(waker_slot.clone()),
             persist_worker: PersistWorker::spawn(waker_slot),
         }
     }
@@ -811,7 +814,46 @@ impl VaultRuntime {
         }
     }
 
+    pub(crate) fn sync_last(&self) -> Option<u64> {
+        self.current_data()?.sync.last_synced
+    }
+
+    pub(crate) fn start_sync(&mut self, request: crate::vault_sync::Request) -> Result<(), String> {
+        if !self.lock_state.is_unlocked() {
+            return Err("请先解锁凭据库".into());
+        }
+        let data = if request.test {
+            None
+        } else {
+            self.current_data().cloned()
+        };
+        self.sync_worker.start(request, data)
+    }
+
+    pub(crate) fn poll_sync(&mut self) -> Option<crate::vault_sync::Reply> {
+        use crate::vault_sync::Outcome;
+        let result = self.sync_worker.poll()?;
+        if !self.lock_state.is_unlocked() {
+            return None;
+        }
+        Some(result.and_then(|result| match result {
+            Outcome::Synced(mut updated) => {
+                let current = self.current_data_mut()?;
+                std::mem::swap(&mut current.settings, &mut updated.settings);
+                let export = updated.settings.managed_ssh_config_export_enabled;
+                *current = *updated;
+                self.mark_vault_dirty();
+                if export {
+                    self.mark_vard_ssh_config_dirty();
+                }
+                Ok(Outcome::Applied)
+            }
+            other => Ok(other),
+        }))
+    }
+
     fn current_data_mut(&mut self) -> Result<&mut VaultData, String> {
+        self.sync_worker.cancel();
         if self.ephemeral {
             Ok(&mut self.ephemeral_data)
         } else {
@@ -1163,6 +1205,8 @@ impl VaultRuntime {
             entry.auto_expect = draft.auto_expect;
             entry.auto_tmux_session = auto_tmux_session;
             entry.proxy = next_proxy;
+            data.sync
+                .edited("host", entry.id.0, crate::vault_sync::now());
             return Ok(entry.id);
         }
 
@@ -1181,7 +1225,8 @@ impl VaultRuntime {
             .max()
             .unwrap_or(0)
             .saturating_add(1);
-        let id = HostId(next_id);
+        let id = HostId(data.sync.allocate(next_id));
+        data.sync.edited("host", id.0, crate::vault_sync::now());
         data.hosts.push(VaultHostEntry {
             id,
             alias,
@@ -1242,6 +1287,10 @@ impl VaultRuntime {
         let data = self.current_data_mut()?;
         let before = data.hosts.len();
         data.hosts.retain(|h| h.id != host_id);
+        if before != data.hosts.len() {
+            data.sync
+                .edited("host", host_id.0, crate::vault_sync::now());
+        }
         Ok(data.hosts.len() != before)
     }
 
@@ -1262,7 +1311,8 @@ impl VaultRuntime {
             .max()
             .unwrap_or(0)
             .saturating_add(1);
-        let id = GroupId(next_id);
+        let id = GroupId(data.sync.allocate(next_id));
+        data.sync.edited("group", id.0, crate::vault_sync::now());
         data.groups.push(HostGroup {
             id,
             name: trimmed,
@@ -1277,6 +1327,15 @@ impl VaultRuntime {
         data.groups.retain(|g| g.id != group_id);
         if data.groups.len() == before {
             return Ok(false);
+        }
+        data.sync
+            .edited("group", group_id.0, crate::vault_sync::now());
+        for snippet in &mut data.snippets {
+            if snippet.group_id == Some(group_id) {
+                snippet.group_id = None;
+                data.sync
+                    .edited("snippet", snippet.id.0, crate::vault_sync::now());
+            }
         }
         for group in &mut data.groups {
             if group.parent_id == Some(group_id) {
@@ -1320,8 +1379,9 @@ impl VaultRuntime {
                 .max()
                 .unwrap_or(0)
                 .saturating_add(1);
-            TunnelId(next_id)
+            TunnelId(data.sync.allocate(next_id))
         };
+        data.sync.edited("tunnel", id.0, crate::vault_sync::now());
         let spec = draft.into_spec(id);
         let record = spec_to_vault_record(&spec);
         if let Some(slot) = data.tunnels.iter_mut().find(|t| t.id.0 == id.0) {
@@ -1337,6 +1397,10 @@ impl VaultRuntime {
         let data = self.current_data_mut()?;
         let before = data.tunnels.len();
         data.tunnels.retain(|t| t.id.0 != tunnel_id.0);
+        if before != data.tunnels.len() {
+            data.sync
+                .edited("tunnel", tunnel_id.0, crate::vault_sync::now());
+        }
         Ok(data.tunnels.len() != before)
     }
 
@@ -1375,6 +1439,7 @@ impl VaultRuntime {
             existing.body = draft.body;
             existing.tags = draft.tags;
             existing.group_id = draft.group_id;
+            data.sync.edited("snippet", id.0, crate::vault_sync::now());
             return Ok(id);
         }
 
@@ -1385,7 +1450,8 @@ impl VaultRuntime {
             .max()
             .unwrap_or(0)
             .saturating_add(1);
-        let id = SnippetId(next_id);
+        let id = SnippetId(data.sync.allocate(next_id));
+        data.sync.edited("snippet", id.0, crate::vault_sync::now());
         data.snippets.push(SnippetRecord {
             id,
             name,
@@ -1400,6 +1466,10 @@ impl VaultRuntime {
         let data = self.current_data_mut()?;
         let before = data.snippets.len();
         data.snippets.retain(|s| s.id != snippet_id);
+        if before != data.snippets.len() {
+            data.sync
+                .edited("snippet", snippet_id.0, crate::vault_sync::now());
+        }
         Ok(data.snippets.len() != before)
     }
 
@@ -1815,6 +1885,7 @@ impl VaultRuntime {
     /// Snapshots and enqueues encrypted Vault bytes to the background `PersistWorker` BEFORE
     /// dropping/zeroizing the in-memory DEK so edits within the 500ms debounce window are never lost.
     fn flush_dirty_vault_before_lock(&mut self, out_events: &mut Vec<AppEvent>) {
+        self.sync_worker.cancel();
         if self.ephemeral {
             self.vault_dirty = false;
             self.vault_persist_pending = false;
@@ -2845,7 +2916,7 @@ impl VaultRuntime {
                 self.last_error = None;
                 let job = PersistJob::ExportEncryptedBackup {
                     path: PathBuf::from(path),
-                    data,
+                    data: Box::new(data),
                     password,
                     params: self.config.argon2_params,
                 };
