@@ -106,14 +106,15 @@ pub fn evaluate_trust_state(
     }
 }
 
-/// Records explicit user trust approval for a validated external plugin manifest and its
-/// canonical SHA-256 digest in [`PluginSettings`].
-pub fn approve_plugin_trust(
+/// Records explicit user trust approval for a validated external plugin ID, canonical SHA-256
+/// digest, and approved capability set in [`PluginSettings`].
+pub fn approve_plugin_trust_record(
     settings: &mut PluginSettings,
-    manifest: &PluginManifest,
+    plugin_id: &str,
     sha256: &str,
+    capabilities: &[app_kernel::PluginCapability],
 ) -> PluginTrustRecord {
-    let mut approved_capabilities = manifest.capabilities.clone();
+    let mut approved_capabilities = capabilities.to_vec();
     approved_capabilities.sort();
     approved_capabilities.dedup();
     let record = PluginTrustRecord {
@@ -123,8 +124,18 @@ pub fn approve_plugin_trust(
     };
     settings
         .trusted_plugins
-        .insert(manifest.id.clone(), record.clone());
+        .insert(plugin_id.to_owned(), record.clone());
     record
+}
+
+/// Records explicit user trust approval for a validated external plugin manifest and its
+/// canonical SHA-256 digest in [`PluginSettings`].
+pub fn approve_plugin_trust(
+    settings: &mut PluginSettings,
+    manifest: &PluginManifest,
+    sha256: &str,
+) -> PluginTrustRecord {
+    approve_plugin_trust_record(settings, &manifest.id, sha256, &manifest.capabilities)
 }
 
 /// Revokes persisted trust for `plugin_id`, returning `true` if a trust record was removed.

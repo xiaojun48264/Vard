@@ -34,6 +34,7 @@ use vt_core::{
 
 use crate::host_provider_runtime::DesktopHostProviderRuntime;
 use crate::metrics_runtime::DesktopMetricsRuntime;
+use crate::plugin_installer::{DesktopPluginInstallerRuntime, PluginInstallerOutcome};
 use crate::reconnect_runtime::{handle_host_reconnecting, handle_transport_reconnected};
 use crate::session_bridge::DesktopSessionBridge;
 use crate::session_recorder::{
@@ -132,6 +133,7 @@ pub struct DesktopHost {
     persist_scheduled_count: Arc<AtomicU64>,
     vault: VaultRuntime,
     host_providers: DesktopHostProviderRuntime,
+    plugin_installer: DesktopPluginInstallerRuntime,
     extra_host_labels: HashMap<HostId, String>,
     session_bridge: Option<DesktopSessionBridge>,
     sftp: DesktopSftpRuntime,
@@ -160,6 +162,7 @@ impl DesktopHost {
         let waker_for_tunnel = Arc::clone(&waker_slot);
         let waker_for_updater = Arc::clone(&waker_slot);
         let waker_for_host_providers = Arc::clone(&waker_slot);
+        let waker_for_plugin_installer = Arc::clone(&waker_slot);
         let (tx_key_deploy_done, rx_key_deploy_done) = bounded(8);
 
         let vault = VaultRuntime::bootstrap(vault_config, waker_for_vault, 0.0);
@@ -180,6 +183,7 @@ impl DesktopHost {
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
             vault,
             host_providers: DesktopHostProviderRuntime::new(waker_for_host_providers),
+            plugin_installer: DesktopPluginInstallerRuntime::new(waker_for_plugin_installer),
             extra_host_labels: HashMap::new(),
             session_bridge: None,
             sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
@@ -295,6 +299,7 @@ impl DesktopHost {
         let waker_for_tunnel = Arc::clone(&waker_slot);
         let waker_for_updater = Arc::clone(&waker_slot);
         let waker_for_host_providers = Arc::clone(&waker_slot);
+        let waker_for_plugin_installer = Arc::clone(&waker_slot);
         let (tx_key_deploy_done, rx_key_deploy_done) = bounded(8);
         Self {
             layout,
@@ -311,6 +316,7 @@ impl DesktopHost {
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
             vault,
             host_providers: DesktopHostProviderRuntime::new(waker_for_host_providers),
+            plugin_installer: DesktopPluginInstallerRuntime::new(waker_for_plugin_installer),
             extra_host_labels: HashMap::new(),
             session_bridge: None,
             sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
@@ -474,6 +480,7 @@ impl DesktopHost {
         let waker_for_tunnel = Arc::clone(&waker_slot);
         let waker_for_updater = Arc::clone(&waker_slot);
         let waker_for_host_providers = Arc::clone(&waker_slot);
+        let waker_for_plugin_installer = Arc::clone(&waker_slot);
         let (tx_key_deploy_done, rx_key_deploy_done) = bounded(8);
 
         Self {
@@ -491,6 +498,7 @@ impl DesktopHost {
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
             vault,
             host_providers: DesktopHostProviderRuntime::new(waker_for_host_providers),
+            plugin_installer: DesktopPluginInstallerRuntime::new(waker_for_plugin_installer),
             extra_host_labels: HashMap::new(),
             session_bridge: None,
             sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
@@ -590,6 +598,7 @@ impl DesktopHost {
         );
 
         let waker_for_host_providers = Arc::clone(&waker_slot);
+        let waker_for_plugin_installer = Arc::clone(&waker_slot);
         let mut host = Self {
             layout,
             panes,
@@ -605,6 +614,7 @@ impl DesktopHost {
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
             vault,
             host_providers: DesktopHostProviderRuntime::new(waker_for_host_providers),
+            plugin_installer: DesktopPluginInstallerRuntime::new(waker_for_plugin_installer),
             extra_host_labels,
             session_bridge: Some(bridge),
             sftp,
@@ -2162,5 +2172,19 @@ impl TickHost for DesktopHost {
             .ok_or_else(|| "未找到该只读主机源条目，请刷新主机源后重试".to_owned())?;
         let entry_cloned = entry.clone();
         self.vault.promote_provider_host_to_vault(&entry_cloned)
+    }
+
+    fn submit_plugin_install(&mut self, source_path: PathBuf, user_plugins_dir: PathBuf) -> bool {
+        self.plugin_installer
+            .submit_install(source_path, user_plugins_dir)
+    }
+
+    fn submit_plugin_uninstall(&mut self, plugin_id: String, user_plugins_dir: PathBuf) -> bool {
+        self.plugin_installer
+            .submit_uninstall(plugin_id, user_plugins_dir)
+    }
+
+    fn drain_plugin_installer_outcomes(&mut self) -> Vec<PluginInstallerOutcome> {
+        self.plugin_installer.drain_outcomes()
     }
 }

@@ -8,15 +8,16 @@ use std::path::PathBuf;
 
 use app_kernel::{
     AppCommand, ChallengeId, CommandBatchSource, DiskUsageSample, Environment, GroupId, HostDraft,
-    HostId, MetricsSample, MetricsStatus, PaneId, ProcessSample, SftpEditConflict, SftpEditId,
-    SftpEditStatus, SftpEntry, SftpEntryKind, SftpTransferDirection, SftpTransferId,
-    SftpTransferItem, SftpTransferStatus, SnippetDraft, SplitAxis, TabId, TunnelDraft, TunnelKind,
-    UpdateChannel, UpdateKind, UpdatePhase, UpdateSettings, VaultHost, VaultLockState,
-    VaultUnlockMode, WorkspaceHost,
+    HostId, MetricsSample, MetricsStatus, PaneId, PluginCapability, PluginManifest, ProcessSample,
+    SftpEditConflict, SftpEditId, SftpEditStatus, SftpEntry, SftpEntryKind, SftpTransferDirection,
+    SftpTransferId, SftpTransferItem, SftpTransferStatus, SnippetDraft, SplitAxis, TabId,
+    TunnelDraft, TunnelKind, UpdateChannel, UpdateKind, UpdatePhase, UpdateSettings, VaultHost,
+    VaultLockState, VaultUnlockMode, WorkspaceHost,
 };
 use bytes::Bytes;
 use feature_host_explorer::HostExplorerAction;
 use feature_sftp_browser::SftpEditSessionUi;
+use plugin_runtime::DiscoveredPlugin;
 use ssh_core::{AuthChallenge, AuthChallengeKind, TransportSessionState};
 use tokio::sync::oneshot;
 use vt_core::{Cell, CellStyle, CursorSnapshot, RenderSnapshot, Rgb, ViewportGrid, ViewportRow};
@@ -24,8 +25,8 @@ use vt_core::{Cell, CellStyle, CursorSnapshot, RenderSnapshot, Rgb, ViewportGrid
 use crate::DesktopApp;
 use crate::tick::TickInput;
 use crate::ui_overlays::{
-    ConnectionUiStage, DeleteConfirmState, PendingDeleteTarget, SettingsTab, ThemeMode,
-    UpdateRestartConfirmState,
+    ConnectionUiStage, DeleteConfirmState, PendingDeleteTarget, PluginTrustDialogState,
+    SettingsTab, ThemeMode, UpdateRestartConfirmState,
 };
 
 /// Named deterministic scene setup entry registered on `AppSpec::scenes`.
@@ -73,6 +74,14 @@ pub static HEADLESS_SCENES: &[HeadlessSceneEntry] = &[
     (
         "design-update-restart-confirm",
         scene_design_update_restart_confirm,
+    ),
+    (
+        "design-settings-plugin-manager",
+        scene_design_settings_plugin_manager,
+    ),
+    (
+        "design-plugin-trust-dialog",
+        scene_design_plugin_trust_dialog,
     ),
 ];
 
@@ -1320,4 +1329,177 @@ pub fn scene_design_update_restart_confirm(app: &mut DesktopApp) {
         active_sftp_transfers: vec!["上传 /etc/nginx/nginx.conf".to_owned()],
     });
     app.step_tick_for_test(4.0 / 60.0);
+}
+
+/// Deterministic in-memory scene: `Settings → 插件与安全` showing built-in security plugins
+/// alongside mixed external plugins (trusted enabled, pending trust, modified hash, runtime error).
+pub fn scene_design_settings_plugin_manager(app: &mut DesktopApp) {
+    scene_design_main(app);
+    let user_root = PathBuf::from("/home/ops/.vard/plugins");
+
+    let k8s_sha = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90".to_owned();
+    let tailscale_sha =
+        "9f8e7d6c5b4a392817160504030201ff9f8e7d6c5b4a392817160504030201ff".to_owned();
+    let corp_old_sha =
+        "1111222233334444555566667777888899990000aaaabbbbccccddddeeeeffff".to_owned();
+    let corp_new_sha =
+        "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210".to_owned();
+    let broken_sha = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff".to_owned();
+
+    // Persist trust approvals through the normal AppCommand seam so Vault and PluginRuntime stay
+    // 100% consistent across subsequent interactive ticks.
+    for (plugin_id, sha256, capabilities) in [
+        (
+            "k8s-ops-pack",
+            k8s_sha.clone(),
+            vec![
+                PluginCapability::Commands,
+                PluginCapability::TerminalHover,
+                PluginCapability::LogHighlighter,
+            ],
+        ),
+        (
+            "corp-danger-rules",
+            corp_old_sha,
+            vec![PluginCapability::DangerGuard],
+        ),
+        (
+            "legacy-highlighter",
+            broken_sha.clone(),
+            vec![PluginCapability::LogHighlighter],
+        ),
+    ] {
+        app.app_state
+            .push_input(TickInput::Command(AppCommand::ApprovePluginTrust {
+                plugin_id: plugin_id.to_owned(),
+                sha256,
+                capabilities,
+            }));
+    }
+    app.step_tick_for_test(2.0 / 60.0);
+    app.app_state.shell_ui.plugin_settings_ui.clear_transient();
+
+    let discovered = vec![
+        DiscoveredPlugin {
+            fallback_id: "corp-danger-rules".to_owned(),
+            root_dir: user_root.join("corp-danger-rules"),
+            entry_path: Some(user_root.join("corp-danger-rules").join("index.js")),
+            manifest: Some(PluginManifest {
+                id: "corp-danger-rules".to_owned(),
+                name: "企业数据库保护规则".to_owned(),
+                version: "1.4.0".to_owned(),
+                api_version: 1,
+                entry: "index.js".to_owned(),
+                capabilities: vec![PluginCapability::DangerGuard],
+                priority: 40,
+                description: "补充生产库 DROP / TRUNCATE 与 Redis FLUSHALL 拦截规则。".to_owned(),
+            }),
+            sha256: Some(corp_new_sha),
+            source: Some(
+                "module.exports = { checkCommand() { return { action: 'allow' }; } };".to_owned(),
+            ),
+            is_builtin_override: false,
+            error: None,
+        },
+        DiscoveredPlugin {
+            fallback_id: "k8s-ops-pack".to_owned(),
+            root_dir: user_root.join("k8s-ops-pack"),
+            entry_path: Some(user_root.join("k8s-ops-pack").join("index.js")),
+            manifest: Some(PluginManifest {
+                id: "k8s-ops-pack".to_owned(),
+                name: "Kubernetes 运维增强包".to_owned(),
+                version: "2.1.0".to_owned(),
+                api_version: 1,
+                entry: "index.js".to_owned(),
+                capabilities: vec![
+                    PluginCapability::Commands,
+                    PluginCapability::TerminalHover,
+                    PluginCapability::LogHighlighter,
+                ],
+                priority: 50,
+                description: "提供 Pod 悬停识别卡片、常用 kubectl 草稿命令与日志着色。".to_owned(),
+            }),
+            sha256: Some(k8s_sha),
+            source: Some(
+                "module.exports = { highlightRow() { return []; }, listCommands() { return []; }, recognizeHover() { return null; } };".to_owned(),
+            ),
+            is_builtin_override: false,
+            error: None,
+        },
+        DiscoveredPlugin {
+            fallback_id: "tailscale-hosts".to_owned(),
+            root_dir: user_root.join("tailscale-hosts"),
+            entry_path: Some(user_root.join("tailscale-hosts").join("index.js")),
+            manifest: Some(PluginManifest {
+                id: "tailscale-hosts".to_owned(),
+                name: "Tailscale 主机发现".to_owned(),
+                version: "0.9.2".to_owned(),
+                api_version: 1,
+                entry: "index.js".to_owned(),
+                capabilities: vec![PluginCapability::HostProvider],
+                priority: 80,
+                description: "自动同步组网内在线节点为侧边栏只读主机条目。".to_owned(),
+            }),
+            sha256: Some(tailscale_sha),
+            source: Some("module.exports = { discoverHosts() { return []; } };".to_owned()),
+            is_builtin_override: false,
+            error: None,
+        },
+        DiscoveredPlugin {
+            fallback_id: "legacy-highlighter".to_owned(),
+            root_dir: user_root.join("legacy-highlighter"),
+            entry_path: Some(user_root.join("legacy-highlighter").join("index.js")),
+            manifest: Some(PluginManifest {
+                id: "legacy-highlighter".to_owned(),
+                name: "自定义日志正则包".to_owned(),
+                version: "0.4.1".to_owned(),
+                api_version: 1,
+                entry: "index.js".to_owned(),
+                capabilities: vec![PluginCapability::LogHighlighter],
+                priority: 120,
+                description: "为旧版网关访问日志添加状态码与耗时标记。".to_owned(),
+            }),
+            sha256: Some(broken_sha),
+            source: Some("module.exports = { highlightRow() { return []; } };".to_owned()),
+            is_builtin_override: false,
+            error: None,
+        },
+    ];
+
+    app.app_state
+        .plugin_runtime
+        .seed_discovered_plugins_for_scene(
+            Some(user_root),
+            discovered,
+            &[(
+                "legacy-highlighter",
+                "执行超出单次步数配额上限（100000 步），已安全中止",
+            )],
+        );
+    app.app_state.shell_ui.settings_tab = SettingsTab::Plugins;
+    app.app_state.shell_ui.settings_open = true;
+    app.step_tick_for_test(3.0 / 60.0);
+}
+
+/// Deterministic in-memory scene: Capability & SHA-256 Trust Approval Dialog open over the
+/// production split workspace.
+pub fn scene_design_plugin_trust_dialog(app: &mut DesktopApp) {
+    setup_design_split_prod(app, true);
+    app.app_state.shell_ui.plugin_trust_dialog = Some(PluginTrustDialogState {
+        plugin_id: "tailscale-ops".to_owned(),
+        plugin_name: "Tailscale 集群运维扩展".to_owned(),
+        version: "1.2.0".to_owned(),
+        description: "发现组网内在线节点，并在快速面板与终端悬停卡片中提供只读排障动作。"
+            .to_owned(),
+        entry_display: "~/.vard/plugins/tailscale-ops/index.js".to_owned(),
+        sha256: "9f8e7d6c5b4a392817160504030201ff9f8e7d6c5b4a392817160504030201ff".to_owned(),
+        previous_approved_sha256: None,
+        capabilities: vec![
+            PluginCapability::HostProvider,
+            PluginCapability::Commands,
+            PluginCapability::TerminalHover,
+        ],
+        is_reapproval: false,
+    });
+    app.step_tick_for_test(3.0 / 60.0);
 }

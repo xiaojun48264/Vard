@@ -52,9 +52,9 @@ pub use log_highlighter::{
 pub use manifest::{
     DiscoveredPlugin, MAX_PLUGIN_ENTRY_BYTES, MAX_PLUGIN_MANIFEST_BYTES,
     PLUGIN_DIGEST_DOMAIN_SEPARATOR, USER_PLUGINS_DIR_ENV, approve_plugin_trust,
-    compute_plugin_sha256, default_user_plugins_dir, evaluate_trust_state,
-    resolve_user_plugins_dir_with, revoke_plugin_trust, scan_all_plugin_roots, scan_plugin_dir,
-    scan_plugins_root, set_trusted_plugin_enabled,
+    approve_plugin_trust_record, compute_plugin_sha256, default_user_plugins_dir,
+    evaluate_trust_state, resolve_user_plugins_dir_with, revoke_plugin_trust,
+    scan_all_plugin_roots, scan_plugin_dir, scan_plugins_root, set_trusted_plugin_enabled,
 };
 pub use registry::{PluginRegistry, RegistrySyncOutcome};
 pub use vm::{SyncPluginVm, TERMINAL_HOVER_MAX_STEPS, TERMINAL_HOVER_SLICE_MS, VmLimits};
@@ -371,6 +371,22 @@ impl PluginRuntime {
     /// Latest compile, export, runtime, or budget error recorded for external plugin `plugin_id`.
     pub fn external_plugin_error(&self, plugin_id: &str) -> Option<&str> {
         self.registry.plugin_error(plugin_id)
+    }
+
+    /// Replaces in-memory discovered plugins and optional synthetic runtime diagnostics for
+    /// hermetic headless scenes and UI tests without touching disk.
+    pub fn seed_discovered_plugins_for_scene(
+        &mut self,
+        user_plugins_dir: Option<PathBuf>,
+        discovered: Vec<DiscoveredPlugin>,
+        runtime_errors: &[(&str, &str)],
+    ) {
+        self.user_plugins_dir = user_plugins_dir;
+        self.discovered_plugins = discovered;
+        let _ = self.sync_external_plugins();
+        for &(plugin_id, message) in runtime_errors {
+            self.registry.record_plugin_error(plugin_id, message);
+        }
     }
 
     fn sync_external_plugins(&mut self) -> RegistrySyncOutcome {
