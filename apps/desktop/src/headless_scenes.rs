@@ -63,6 +63,13 @@ pub static HEADLESS_SCENES: &[HeadlessSceneEntry] = &[
     ("design-metrics-popover", scene_design_metrics_popover),
     ("design-confirm-delete", scene_design_confirm_delete),
     ("design-settings", scene_design_settings),
+    ("design-settings-sync", |app| {
+        scene_design_settings(app);
+        app.app_state.shell_ui.settings_tab = SettingsTab::VaultSecurity;
+        app.app_state.shell_ui.ssh_key_manager.active_sub_tab =
+            crate::ui_overlays::VaultSecuritySubTab::Sync;
+        app.app_state.shell_ui.vault_security.sync.backend = crate::vault_sync::Backend::S3;
+    }),
     (
         "design-settings-update-available",
         scene_design_settings_update_available,

@@ -24,7 +24,8 @@ futures-util = "0.3"
 hex = "0.4"
 parking_lot.workspace = true
 plugin-runtime.workspace = true
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "socks"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "socks", "blocking"] }
+rusty-s3 = { version = "0.12", default-features = false, features = ["rustcrypto"] }
 ring = "0.17"
 rune.workspace = true
 rune-kit.workspace = true

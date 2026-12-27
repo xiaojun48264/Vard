@@ -30,6 +30,7 @@ pub mod tunnel_runtime;
 pub mod ui_overlays;
 pub mod updater_runtime;
 pub mod vault_runtime;
+pub mod vault_sync;
 
 pub use host::DesktopHost;
 pub use plugin_launch::PluginLaunchConfig;

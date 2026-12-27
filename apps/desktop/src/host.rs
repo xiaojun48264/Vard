@@ -1847,6 +1847,16 @@ impl TickHost for DesktopHost {
         }
     }
 
+    fn start_vault_sync(&mut self, request: crate::vault_sync::Request) -> Result<(), String> {
+        self.vault.start_sync(request)
+    }
+    fn poll_vault_sync(&mut self) -> Option<crate::vault_sync::Reply> {
+        self.vault.poll_sync()
+    }
+    fn last_vault_sync(&self) -> Option<u64> {
+        self.vault.sync_last()
+    }
+
     fn ingest_vault(&mut self, now_secs: f64) -> bool {
         let mut changed = self.vault.ingest(now_secs, &mut self.events);
         while let Ok((host_id, result)) = self.rx_key_deploy_done.try_recv() {
