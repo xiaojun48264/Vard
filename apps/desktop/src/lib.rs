@@ -17,6 +17,7 @@ pub mod headless_scenes;
 pub mod host;
 pub mod host_provider_runtime;
 pub mod metrics_runtime;
+pub mod plugin_installer;
 pub mod plugin_launch;
 pub mod reconnect_runtime;
 pub mod secondary_window;
@@ -589,6 +590,11 @@ impl DesktopApp {
                 | AppEvent::PluginReloadRequested
                 | AppEvent::PluginReloaded { .. }
                 | AppEvent::PluginReloadFailed { .. }
+                | AppEvent::PluginTrustApproved { .. }
+                | AppEvent::PluginTrustRevoked { .. }
+                | AppEvent::PluginInstalled { .. }
+                | AppEvent::PluginUninstalled { .. }
+                | AppEvent::PluginOperationFailed { .. }
                 | AppEvent::HostProvidersRefreshed { .. }
                 | AppEvent::HostProviderRefreshFailed { .. }
                 | AppEvent::ProviderHostPromoted { .. }
@@ -1212,6 +1218,12 @@ impl DesktopApp {
                         line_number,
                         expected_fingerprint,
                     }),
+                    tx,
+                );
+            }
+            PendingDeleteTarget::ExternalPlugin { plugin_id } => {
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::UninstallExternalPlugin { plugin_id }),
                     tx,
                 );
             }
@@ -3794,7 +3806,10 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     }
 
     // Overlay layer 5: Quick Connect (⌘K), Host Editor, SFTP DiffView.
-    if !app.app_state.danger_dialog.is_open() && !app.app_state.auth_dialog.is_open() {
+    if !app.app_state.danger_dialog.is_open()
+        && !app.app_state.auth_dialog.is_open()
+        && app.app_state.shell_ui.plugin_trust_dialog.is_none()
+    {
         build_quick_connect_overlay(
             &app.app_state.host_explorer,
             tokens,
@@ -3923,6 +3938,10 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                 on_plugin_command: |app: &mut DesktopApp, cmd: AppCommand, tx: &mut Tx| {
                     app.dispatch_input(TickInput::Command(cmd), tx);
                 },
+                on_install_plugin_archive: open_local_plugin_archive_picker,
+                on_install_plugin_folder: open_local_plugin_folder_picker,
+                on_open_plugin_trust_dialog: open_plugin_trust_dialog,
+                on_request_uninstall_plugin: request_uninstall_plugin,
                 on_update_command: |app: &mut DesktopApp, cmd: AppCommand, tx: &mut Tx| {
                     app.dispatch_input(TickInput::Command(cmd), tx);
                 },
@@ -3969,6 +3988,31 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                 if !app.app_state.shell_ui.vault_backup.in_flight {
                     app.app_state.shell_ui.vault_backup.close();
                 }
+            },
+            &mut overlays,
+        );
+    }
+
+    // Overlay layer 6c: Capability & SHA-256 Trust Approval Dialog (above Settings, blocking).
+    if let Some(trust_dialog) = app.app_state.shell_ui.plugin_trust_dialog.as_ref() {
+        ui_overlays::build_plugin_trust_dialog(
+            trust_dialog,
+            tokens,
+            |app: &mut DesktopApp, _tx: &mut Tx| {
+                app.app_state.shell_ui.plugin_trust_dialog = None;
+            },
+            |app: &mut DesktopApp, tx: &mut Tx| {
+                let Some(dialog) = app.app_state.shell_ui.plugin_trust_dialog.clone() else {
+                    return;
+                };
+                app.dispatch_input(
+                    TickInput::Command(AppCommand::ApprovePluginTrust {
+                        plugin_id: dialog.plugin_id,
+                        sha256: dialog.sha256,
+                        capabilities: dialog.capabilities,
+                    }),
+                    tx,
+                );
             },
             &mut overlays,
         );
@@ -4681,6 +4725,95 @@ fn request_delete_known_host(
         host_pattern,
         fingerprint,
         is_hashed,
+    ));
+}
+
+fn open_local_plugin_archive_picker(app: &mut DesktopApp, tx: &mut Tx) {
+    if app.app_state.shell_ui.plugin_settings_ui.install_in_flight
+        || app
+            .app_state
+            .shell_ui
+            .plugin_settings_ui
+            .uninstall_in_flight
+    {
+        return;
+    }
+    app.app_state.shell_ui.plugin_settings_ui.manager_error = None;
+    app.app_state.shell_ui.plugin_settings_ui.manager_notice = None;
+    let options = rune::FileDialogOptions {
+        title: "选择本地插件包（.zip 或 plugin.json）".to_owned(),
+        ..Default::default()
+    }
+    .filter("Vard 插件包", &["zip", "json"])
+    .add_to_recent(false);
+    tx.open_file::<DesktopApp>(options, |app: &mut DesktopApp, result, tx| match result {
+        Ok(Some(path)) => {
+            app.dispatch_input(
+                TickInput::Command(AppCommand::InstallLocalPlugin { source_path: path }),
+                tx,
+            );
+        }
+        Ok(None) => {}
+        Err(err) => {
+            app.app_state.shell_ui.plugin_settings_ui.manager_error =
+                Some(format!("无法打开文件选择框：{err}"));
+        }
+    });
+}
+
+fn open_local_plugin_folder_picker(app: &mut DesktopApp, tx: &mut Tx) {
+    if app.app_state.shell_ui.plugin_settings_ui.install_in_flight
+        || app
+            .app_state
+            .shell_ui
+            .plugin_settings_ui
+            .uninstall_in_flight
+    {
+        return;
+    }
+    app.app_state.shell_ui.plugin_settings_ui.manager_error = None;
+    app.app_state.shell_ui.plugin_settings_ui.manager_notice = None;
+    let options = rune::FileDialogOptions {
+        title: "选择本地插件目录（包含 plugin.json）".to_owned(),
+        ..Default::default()
+    }
+    .add_to_recent(false);
+    tx.open_folder::<DesktopApp>(options, |app: &mut DesktopApp, result, tx| match result {
+        Ok(Some(path)) => {
+            app.dispatch_input(
+                TickInput::Command(AppCommand::InstallLocalPlugin { source_path: path }),
+                tx,
+            );
+        }
+        Ok(None) => {}
+        Err(err) => {
+            app.app_state.shell_ui.plugin_settings_ui.manager_error =
+                Some(format!("无法打开目录选择框：{err}"));
+        }
+    });
+}
+
+fn open_plugin_trust_dialog(
+    app: &mut DesktopApp,
+    dialog: ui_overlays::PluginTrustDialogState,
+    tx: &mut Tx,
+) {
+    tx.instant();
+    app.app_state.shell_ui.plugin_trust_dialog = Some(dialog);
+}
+
+fn request_uninstall_plugin(
+    app: &mut DesktopApp,
+    plugin_id: String,
+    plugin_name: String,
+    root_dir_display: String,
+    tx: &mut Tx,
+) {
+    tx.instant();
+    app.app_state.shell_ui.delete_confirm = Some(ui_overlays::plugin_uninstall_confirm_state(
+        plugin_id,
+        plugin_name,
+        root_dir_display,
     ));
 }
 

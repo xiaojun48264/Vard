@@ -530,6 +530,32 @@ pub enum AppCommand {
     },
     /// Signals the background plugin loader thread to re-read local plugin scripts non-blockingly.
     TriggerPluginReload,
+    /// Approves explicit SHA-256 TOFU trust and declared capabilities for an external plugin in
+    /// the encrypted **Vault**, refreshes the plugin registry, and syncs host providers.
+    ApprovePluginTrust {
+        plugin_id: String,
+        sha256: String,
+        capabilities: Vec<PluginCapability>,
+    },
+    /// Revokes persisted SHA-256 TOFU trust for an external plugin, immediately unloading its VM.
+    RevokePluginTrust {
+        plugin_id: String,
+    },
+    /// Enables or disables an already-trusted external plugin and persists the flag in the **Vault**.
+    SetExternalPluginEnabled {
+        plugin_id: String,
+        enabled: bool,
+    },
+    /// Validates and installs a local plugin directory or `.zip` archive into `~/.vard/plugins/<id>/`
+    /// strictly off the UI thread without auto-trusting it.
+    InstallLocalPlugin {
+        source_path: PathBuf,
+    },
+    /// Removes an external plugin directory strictly inside `~/.vard/plugins/<id>/` off the UI
+    /// thread, revokes its trust record, and triggers a background rescan.
+    UninstallExternalPlugin {
+        plugin_id: String,
+    },
     /// Executes a validated safe action emitted by a trusted external plugin (`Cmd/Ctrl+K` command
     /// contribution or terminal `HoverCard` button) without ever auto-executing remote PTY commands
     /// (`ADR-0004`, `ADR-0006`, Red Line #6).
@@ -874,6 +900,25 @@ pub enum AppEvent {
         generation: u64,
     },
     PluginReloadFailed {
+        reason: String,
+    },
+    PluginTrustApproved {
+        plugin_id: String,
+        sha256: String,
+    },
+    PluginTrustRevoked {
+        plugin_id: String,
+    },
+    PluginInstalled {
+        plugin_id: String,
+        name: String,
+        sha256: String,
+    },
+    PluginUninstalled {
+        plugin_id: String,
+    },
+    PluginOperationFailed {
+        plugin_id: Option<String>,
         reason: String,
     },
     HostProvidersRefreshed {

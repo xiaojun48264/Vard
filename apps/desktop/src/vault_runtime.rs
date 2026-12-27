@@ -2590,6 +2590,71 @@ impl VaultRuntime {
                 }
                 true
             }
+            AppCommand::ApprovePluginTrust {
+                plugin_id,
+                sha256,
+                capabilities,
+            } => {
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        let record = plugin_runtime::approve_plugin_trust_record(
+                            &mut data.settings.plugins,
+                            &plugin_id,
+                            &sha256,
+                            &capabilities,
+                        );
+                        self.mark_vault_dirty();
+                        self.last_error = None;
+                        out_events.push(AppEvent::PluginTrustApproved {
+                            plugin_id,
+                            sha256: record.approved_sha256,
+                        });
+                        out_events.push(AppEvent::PluginSettingsUpdated);
+                    }
+                    Err(err) => {
+                        self.last_error = Some(err);
+                    }
+                }
+                true
+            }
+            AppCommand::RevokePluginTrust { plugin_id } => {
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        if plugin_runtime::revoke_plugin_trust(
+                            &mut data.settings.plugins,
+                            &plugin_id,
+                        ) {
+                            self.mark_vault_dirty();
+                            out_events.push(AppEvent::PluginTrustRevoked { plugin_id });
+                            out_events.push(AppEvent::PluginSettingsUpdated);
+                        }
+                        self.last_error = None;
+                    }
+                    Err(err) => {
+                        self.last_error = Some(err);
+                    }
+                }
+                true
+            }
+            AppCommand::SetExternalPluginEnabled { plugin_id, enabled } => {
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        if plugin_runtime::set_trusted_plugin_enabled(
+                            &mut data.settings.plugins,
+                            &plugin_id,
+                            enabled,
+                        ) {
+                            self.mark_vault_dirty();
+                            out_events.push(AppEvent::PluginSettingsUpdated);
+                        }
+                        self.last_error = None;
+                    }
+                    Err(err) => {
+                        self.last_error = Some(err);
+                    }
+                }
+                true
+            }
             AppCommand::ExportEncryptedBackup { path, password } => {
                 if self.backup_in_flight {
                     return false;

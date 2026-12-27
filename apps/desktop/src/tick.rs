@@ -4,17 +4,18 @@
 //! (`docs/architecture.md` §5, §8).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::path::PathBuf;
 
 use app_kernel::{
     AppCommand, AppEvent, Bind, BindAction, CommandBatchSource, DEFAULT_BINDS, Environment,
     HostExplorerHost, HostId, KeyChord, KeyRouteOutcome, KeybindOverrides, MetricsHost,
     OpenHostTarget, PaneId, PersistTarget, PluginKind, PluginSafeAction, PluginSettings,
-    PtySendResult, RedactedString, SelectionExtractPurpose, SftpHost, SftpTargetContext,
-    SnippetsHost, SplitAxis, SplitId, TabId, TerminalAppearanceSettings, TerminalHost, TunnelHost,
-    UpdateEvent, UpdatePhase, UpdateSettings, UpdateStatusProjection, VaultHost, VaultLockState,
-    VaultStatusProjection, VaultUnlockMode, WorkspaceHost, WorkspaceLayout,
-    WorkspaceVisibilityDiff, effective_binds, resolve_bind_with, route_key_layered,
-    validate_keybind_override,
+    PluginTrustState, PtySendResult, RedactedString, SelectionExtractPurpose, SftpHost,
+    SftpTargetContext, SnippetsHost, SplitAxis, SplitId, TabId, TerminalAppearanceSettings,
+    TerminalHost, TunnelHost, UpdateEvent, UpdatePhase, UpdateSettings, UpdateStatusProjection,
+    VaultHost, VaultLockState, VaultStatusProjection, VaultUnlockMode, WorkspaceHost,
+    WorkspaceLayout, WorkspaceVisibilityDiff, effective_binds, is_reserved_builtin_plugin_id,
+    is_valid_plugin_id, resolve_bind_with, route_key_layered, validate_keybind_override,
 };
 use app_kit::EnvironmentTokens;
 use bytes::Bytes;
@@ -40,7 +41,8 @@ use crate::auth_dialog::{AuthDialogAction, AuthDialogState};
 use crate::danger_dialog::{
     BlockedCommandBatch, DangerDialogAction, DangerGuardDialogState, DangerTargetPane,
 };
-use crate::ui_overlays::{DesktopShellUi, RightDrawerTab};
+use crate::plugin_installer::PluginInstallerOutcome;
+use crate::ui_overlays::{DesktopShellUi, PluginTrustDialogState, RightDrawerTab};
 
 /// Default persistence debounce window (`docs/architecture.md` §5 Phase 4).
 pub const PERSIST_DEBOUNCE_SECS: f64 = 0.5;
@@ -511,6 +513,21 @@ pub trait TickHost:
         Err("host provider promotion is not supported by this host".to_owned())
     }
 
+    /// Submits an off-UI-thread local plugin folder / `.zip` install job.
+    fn submit_plugin_install(&mut self, _source_path: PathBuf, _user_plugins_dir: PathBuf) -> bool {
+        false
+    }
+
+    /// Submits an off-UI-thread external plugin uninstall job.
+    fn submit_plugin_uninstall(&mut self, _plugin_id: String, _user_plugins_dir: PathBuf) -> bool {
+        false
+    }
+
+    /// Non-blocking `Ingest` drain of completed local plugin install/uninstall jobs.
+    fn drain_plugin_installer_outcomes(&mut self) -> Vec<PluginInstallerOutcome> {
+        Vec::new()
+    }
+
     /// Dispatches an updater command (`CheckForUpdates`, `DownloadAvailableUpdate`,
     /// `SkipUpdateVersion`, `ApplyStagedUpdateAndRestart`) off the UI thread (`React`).
     fn handle_update_command(&mut self, _cmd: AppCommand) -> bool {
@@ -868,9 +885,11 @@ impl AppState {
     }
 
     /// Whether any shell-level modal (Settings, Vault backup, SSH diagnostics, delete
-    /// confirmation, or update restart confirmation) is open and must trap clipboard/IME input.
+    /// confirmation, plugin trust approval, or update restart confirmation) is open and must trap
+    /// clipboard/IME input.
     pub fn has_shell_blocking_modal(&self) -> bool {
         self.shell_ui.delete_confirm.is_some()
+            || self.shell_ui.plugin_trust_dialog.is_some()
             || self.shell_ui.update_restart_confirm.is_some()
             || self.shell_ui.vault_backup.is_open()
             || self.shell_ui.settings_open
@@ -1321,6 +1340,78 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         TerminalHost::emit_event(host, AppEvent::UpdateEvent(update_ev));
         changed = true;
     }
+    // Non-blocking drain of off-UI-thread plugin install/uninstall worker outcomes.
+    for outcome in host.drain_plugin_installer_outcomes() {
+        match outcome {
+            PluginInstallerOutcome::Installed(info) => {
+                state.shell_ui.plugin_settings_ui.install_in_flight = false;
+                state.shell_ui.plugin_settings_ui.manager_error = None;
+                state.shell_ui.plugin_settings_ui.manager_notice = Some(format!(
+                    "已安装扩展插件「{}」，请确认权限与 SHA-256 指纹后启用。",
+                    info.name
+                ));
+                state
+                    .shell_ui
+                    .plugin_settings_ui
+                    .pending_trust_dialog_plugin_id = Some(info.plugin_id.clone());
+                let _ = state.plugin_runtime.trigger_manual_reload();
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::PluginInstalled {
+                        plugin_id: info.plugin_id,
+                        name: info.name,
+                        sha256: info.sha256,
+                    },
+                );
+            }
+            PluginInstallerOutcome::Uninstalled { plugin_id } => {
+                state.shell_ui.plugin_settings_ui.uninstall_in_flight = false;
+                state.shell_ui.plugin_settings_ui.manager_error = None;
+                state.shell_ui.plugin_settings_ui.manager_notice =
+                    Some(format!("已卸载扩展插件「{plugin_id}」。"));
+                if state
+                    .shell_ui
+                    .plugin_trust_dialog
+                    .as_ref()
+                    .is_some_and(|d| d.plugin_id == plugin_id)
+                {
+                    state.shell_ui.plugin_trust_dialog = None;
+                }
+                if state
+                    .shell_ui
+                    .plugin_settings_ui
+                    .pending_trust_dialog_plugin_id
+                    .as_deref()
+                    == Some(plugin_id.as_str())
+                {
+                    state
+                        .shell_ui
+                        .plugin_settings_ui
+                        .pending_trust_dialog_plugin_id = None;
+                }
+                TerminalHost::push_command(
+                    host,
+                    AppCommand::RevokePluginTrust {
+                        plugin_id: plugin_id.clone(),
+                    },
+                );
+                let _ = state.plugin_runtime.trigger_manual_reload();
+                TerminalHost::emit_event(host, AppEvent::PluginUninstalled { plugin_id });
+            }
+            PluginInstallerOutcome::Failed { plugin_id, reason } => {
+                state.shell_ui.plugin_settings_ui.install_in_flight = false;
+                state.shell_ui.plugin_settings_ui.uninstall_in_flight = false;
+                state.shell_ui.plugin_settings_ui.manager_notice = None;
+                state.shell_ui.plugin_settings_ui.manager_error = Some(reason.clone());
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::PluginOperationFailed { plugin_id, reason },
+                );
+            }
+        }
+        changed = true;
+    }
+
     // Non-blocking drain of background `--plugin-hot` / manual reloaded JS sources (zero UI disk I/O).
     if state.plugin_runtime.ingest_hot_reloads() {
         state.host_providers_sync_needed = true;
@@ -1339,6 +1430,43 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
             TerminalHost::emit_event(host, AppEvent::PluginReloaded { generation });
         }
         changed = true;
+    }
+
+    // Automatically open the Capability & SHA-256 Trust Approval Dialog once a newly installed
+    // plugin has been scanned into `PendingTrust` / `ModifiedNeedsReapproval`.
+    if let Some(target_id) = state
+        .shell_ui
+        .plugin_settings_ui
+        .pending_trust_dialog_plugin_id
+        .clone()
+    {
+        let status = state.plugin_runtime.status_projection();
+        if let Some(summary) = status.discovered_plugins.iter().find(|p| p.id == target_id) {
+            if matches!(
+                summary.trust_state,
+                PluginTrustState::PendingTrust | PluginTrustState::ModifiedNeedsReapproval
+            ) {
+                let prev_sha = state
+                    .plugin_runtime
+                    .settings()
+                    .trusted_plugins
+                    .get(&target_id)
+                    .map(|r| r.approved_sha256.clone());
+                if let Some(dialog) = PluginTrustDialogState::from_summary(summary, prev_sha) {
+                    state.shell_ui.plugin_trust_dialog = Some(dialog);
+                    state
+                        .shell_ui
+                        .plugin_settings_ui
+                        .pending_trust_dialog_plugin_id = None;
+                    changed = true;
+                }
+            } else {
+                state
+                    .shell_ui
+                    .plugin_settings_ui
+                    .pending_trust_dialog_plugin_id = None;
+            }
+        }
     }
     if state.host_providers_sync_needed {
         state.host_providers_sync_needed = false;
@@ -1515,6 +1643,12 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     // Universal Secondary Delete Confirmation: Esc cancels; Enter NEVER confirms.
                     if key == TerminalKey::Escape {
                         state.shell_ui.delete_confirm = None;
+                    }
+                    true
+                } else if state.shell_ui.plugin_trust_dialog.is_some() {
+                    // Capability & SHA-256 Trust Approval: Esc cancels; Enter NEVER auto-trusts.
+                    if key == TerminalKey::Escape {
+                        state.shell_ui.plugin_trust_dialog = None;
                     }
                     true
                 } else if state.shell_ui.context_menu.is_some() && key == TerminalKey::Escape {
@@ -2064,7 +2198,10 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 }
             }
             TickInput::HostExplorer(action) => {
-                if vault_unlocked && !state.danger_dialog.is_open() && !state.auth_dialog.is_open()
+                if vault_unlocked
+                    && !state.danger_dialog.is_open()
+                    && !state.auth_dialog.is_open()
+                    && state.shell_ui.plugin_trust_dialog.is_none()
                 {
                     host.record_vault_activity(frame.now_secs);
                     let is_save = matches!(
@@ -2083,21 +2220,30 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 }
             }
             TickInput::PortForward(action) => {
-                if vault_unlocked && !state.danger_dialog.is_open() && !state.auth_dialog.is_open()
+                if vault_unlocked
+                    && !state.danger_dialog.is_open()
+                    && !state.auth_dialog.is_open()
+                    && state.shell_ui.plugin_trust_dialog.is_none()
                 {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.port_forward.react_action(action, host);
                 }
             }
             TickInput::Snippets(action) => {
-                if vault_unlocked && !state.danger_dialog.is_open() && !state.auth_dialog.is_open()
+                if vault_unlocked
+                    && !state.danger_dialog.is_open()
+                    && !state.auth_dialog.is_open()
+                    && state.shell_ui.plugin_trust_dialog.is_none()
                 {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.snippets.react_action(action, host);
                 }
             }
             TickInput::SaveSelectionAsSnippet { text } => {
-                if vault_unlocked && !state.danger_dialog.is_open() && !state.auth_dialog.is_open()
+                if vault_unlocked
+                    && !state.danger_dialog.is_open()
+                    && !state.auth_dialog.is_open()
+                    && state.shell_ui.plugin_trust_dialog.is_none()
                 {
                     host.record_vault_activity(frame.now_secs);
                     set_active_right_drawer_tab(state, host, Some(RightDrawerTab::Snippets));
@@ -3918,6 +4064,221 @@ fn route_command(
                 TerminalHost::emit_event(host, AppEvent::PluginReloadRequested);
             }
             triggered
+        }
+        AppCommand::ApprovePluginTrust {
+            plugin_id,
+            sha256,
+            capabilities,
+        } => {
+            if !is_valid_plugin_id(&plugin_id)
+                || is_reserved_builtin_plugin_id(&plugin_id)
+                || sha256.len() != 64
+                || !sha256.bytes().all(|b| b.is_ascii_hexdigit())
+                || capabilities.is_empty()
+            {
+                let reason = "插件信任授权参数无效，已拒绝保存。".to_owned();
+                state.shell_ui.plugin_settings_ui.manager_error = Some(reason.clone());
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::PluginOperationFailed {
+                        plugin_id: Some(plugin_id),
+                        reason,
+                    },
+                );
+                return true;
+            }
+            let handled_by_vault = host.handle_vault_command(
+                AppCommand::ApprovePluginTrust {
+                    plugin_id: plugin_id.clone(),
+                    sha256: sha256.clone(),
+                    capabilities: capabilities.clone(),
+                },
+                now_secs,
+            );
+            if handled_by_vault {
+                let latest = host.plugin_settings();
+                state.last_host_plugin_settings = Some(latest.clone());
+                state.plugin_runtime.apply_settings(latest);
+            } else {
+                let mut next = state.plugin_runtime.settings().clone();
+                let record = plugin_runtime::approve_plugin_trust_record(
+                    &mut next,
+                    &plugin_id,
+                    &sha256,
+                    &capabilities,
+                );
+                state.plugin_runtime.apply_settings(next);
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::PluginTrustApproved {
+                        plugin_id: plugin_id.clone(),
+                        sha256: record.approved_sha256,
+                    },
+                );
+                TerminalHost::emit_event(host, AppEvent::PluginSettingsUpdated);
+            }
+            if state
+                .shell_ui
+                .plugin_trust_dialog
+                .as_ref()
+                .is_some_and(|d| d.plugin_id == plugin_id)
+            {
+                state.shell_ui.plugin_trust_dialog = None;
+            }
+            state.shell_ui.plugin_settings_ui.manager_error = None;
+            state.shell_ui.plugin_settings_ui.manager_notice =
+                Some(format!("已信任并启用扩展插件「{plugin_id}」。"));
+            state.host_providers_sync_needed = true;
+            state.plugin_derive_dirty = true;
+            let _ = reconcile_auto_expect_output_streaming(state, host);
+            true
+        }
+        AppCommand::RevokePluginTrust { plugin_id } => {
+            let handled_by_vault = host.handle_vault_command(
+                AppCommand::RevokePluginTrust {
+                    plugin_id: plugin_id.clone(),
+                },
+                now_secs,
+            );
+            if handled_by_vault {
+                let latest = host.plugin_settings();
+                state.last_host_plugin_settings = Some(latest.clone());
+                state.plugin_runtime.apply_settings(latest);
+            } else {
+                let mut next = state.plugin_runtime.settings().clone();
+                if plugin_runtime::revoke_plugin_trust(&mut next, &plugin_id) {
+                    state.plugin_runtime.apply_settings(next);
+                    TerminalHost::emit_event(
+                        host,
+                        AppEvent::PluginTrustRevoked {
+                            plugin_id: plugin_id.clone(),
+                        },
+                    );
+                    TerminalHost::emit_event(host, AppEvent::PluginSettingsUpdated);
+                }
+            }
+            state.shell_ui.plugin_settings_ui.manager_error = None;
+            state.host_providers_sync_needed = true;
+            state.plugin_derive_dirty = true;
+            let _ = reconcile_auto_expect_output_streaming(state, host);
+            true
+        }
+        AppCommand::SetExternalPluginEnabled { plugin_id, enabled } => {
+            let handled_by_vault = host.handle_vault_command(
+                AppCommand::SetExternalPluginEnabled {
+                    plugin_id: plugin_id.clone(),
+                    enabled,
+                },
+                now_secs,
+            );
+            if handled_by_vault {
+                let latest = host.plugin_settings();
+                state.last_host_plugin_settings = Some(latest.clone());
+                state.plugin_runtime.apply_settings(latest);
+            } else {
+                let mut next = state.plugin_runtime.settings().clone();
+                if plugin_runtime::set_trusted_plugin_enabled(&mut next, &plugin_id, enabled) {
+                    state.plugin_runtime.apply_settings(next);
+                    TerminalHost::emit_event(host, AppEvent::PluginSettingsUpdated);
+                }
+            }
+            state.shell_ui.plugin_settings_ui.manager_error = None;
+            state.host_providers_sync_needed = true;
+            state.plugin_derive_dirty = true;
+            let _ = reconcile_auto_expect_output_streaming(state, host);
+            true
+        }
+        AppCommand::InstallLocalPlugin { source_path } => {
+            if state.shell_ui.plugin_settings_ui.install_in_flight
+                || state.shell_ui.plugin_settings_ui.uninstall_in_flight
+            {
+                return false;
+            }
+            let Some(user_plugins_dir) = state
+                .plugin_runtime
+                .user_plugins_dir()
+                .map(std::path::Path::to_path_buf)
+            else {
+                let reason = "未配置用户插件目录，无法安装本地扩展插件。".to_owned();
+                state.shell_ui.plugin_settings_ui.manager_error = Some(reason.clone());
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::PluginOperationFailed {
+                        plugin_id: None,
+                        reason,
+                    },
+                );
+                return true;
+            };
+            state.shell_ui.plugin_settings_ui.manager_error = None;
+            state.shell_ui.plugin_settings_ui.manager_notice = None;
+            if host.submit_plugin_install(source_path, user_plugins_dir) {
+                state.shell_ui.plugin_settings_ui.install_in_flight = true;
+                true
+            } else {
+                let reason = "无法提交后台插件安装任务，请稍后重试。".to_owned();
+                state.shell_ui.plugin_settings_ui.manager_error = Some(reason.clone());
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::PluginOperationFailed {
+                        plugin_id: None,
+                        reason,
+                    },
+                );
+                true
+            }
+        }
+        AppCommand::UninstallExternalPlugin { plugin_id } => {
+            if state.shell_ui.plugin_settings_ui.install_in_flight
+                || state.shell_ui.plugin_settings_ui.uninstall_in_flight
+            {
+                return false;
+            }
+            if !is_valid_plugin_id(&plugin_id) || is_reserved_builtin_plugin_id(&plugin_id) {
+                let reason = "该插件不支持卸载。".to_owned();
+                state.shell_ui.plugin_settings_ui.manager_error = Some(reason.clone());
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::PluginOperationFailed {
+                        plugin_id: Some(plugin_id),
+                        reason,
+                    },
+                );
+                return true;
+            }
+            let Some(user_plugins_dir) = state
+                .plugin_runtime
+                .user_plugins_dir()
+                .map(std::path::Path::to_path_buf)
+            else {
+                let reason = "未配置用户插件目录，无法卸载扩展插件。".to_owned();
+                state.shell_ui.plugin_settings_ui.manager_error = Some(reason.clone());
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::PluginOperationFailed {
+                        plugin_id: Some(plugin_id),
+                        reason,
+                    },
+                );
+                return true;
+            };
+            state.shell_ui.plugin_settings_ui.manager_error = None;
+            state.shell_ui.plugin_settings_ui.manager_notice = None;
+            if host.submit_plugin_uninstall(plugin_id.clone(), user_plugins_dir) {
+                state.shell_ui.plugin_settings_ui.uninstall_in_flight = true;
+                true
+            } else {
+                let reason = "无法提交后台插件卸载任务，请稍后重试。".to_owned();
+                state.shell_ui.plugin_settings_ui.manager_error = Some(reason.clone());
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::PluginOperationFailed {
+                        plugin_id: Some(plugin_id),
+                        reason,
+                    },
+                );
+                true
+            }
         }
         AppCommand::ExecutePluginSafeAction {
             pane_id,

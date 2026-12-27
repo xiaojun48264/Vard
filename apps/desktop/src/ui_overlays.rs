@@ -6,10 +6,11 @@ use std::fmt;
 
 use app_kernel::{
     AppCommand, BackupImportMode, BindAction, BuiltInRuleSummary, DEFAULT_TERMINAL_FONT_SIZE,
-    DEFAULT_TERMINAL_LINE_HEIGHT_PCT, DangerSeverity, Environment, GroupId, HighlightColorPreset,
-    HostId, HostSummary, KeybindOverrides, KnownHostEntrySummary, MAX_TERMINAL_FONT_SIZE,
-    MAX_TERMINAL_LINE_HEIGHT_PCT, MIN_TERMINAL_FONT_SIZE, MIN_TERMINAL_LINE_HEIGHT_PCT, PaneId,
-    PluginKind, PluginRuntimeStatusProjection, PluginSettings, SshKeySummary, TabId,
+    DEFAULT_TERMINAL_LINE_HEIGHT_PCT, DangerSeverity, DiscoveredPluginSummary, Environment,
+    GroupId, HighlightColorPreset, HostId, HostProviderStatusSummary, HostSummary,
+    KeybindOverrides, KnownHostEntrySummary, MAX_TERMINAL_FONT_SIZE, MAX_TERMINAL_LINE_HEIGHT_PCT,
+    MIN_TERMINAL_FONT_SIZE, MIN_TERMINAL_LINE_HEIGHT_PCT, PaneId, PluginCapability, PluginKind,
+    PluginRuntimeStatusProjection, PluginSettings, PluginTrustState, SshKeySummary, TabId,
     TerminalAppearanceSettings, TerminalColorScheme, TerminalCursorStyle, UpdateChannel,
     UpdateKind, UpdatePhase, UpdateSettings, UpdateStatusProjection, VaultHost,
 };
@@ -184,6 +185,44 @@ pub const SETTINGS_PLUGIN_RELOAD_CARD_KEY: &str = "settings-plugin-reload-card";
 pub const SETTINGS_PLUGIN_RELOAD_BTN_KEY: &str = "settings-plugin-reload-btn";
 pub const SETTINGS_PLUGIN_RELOAD_ERROR_KEY: &str = "settings-plugin-reload-error";
 pub const SETTINGS_PLUGIN_RELOAD_NOTICE_KEY: &str = "settings-plugin-reload-notice";
+pub const SETTINGS_PLUGIN_BUILTIN_SECTION_KEY: &str = "settings-plugin-builtin-section";
+pub const SETTINGS_PLUGIN_EXTERNAL_SECTION_KEY: &str = "settings-plugin-external-section";
+pub const SETTINGS_PLUGIN_INSTALL_BTN_KEY: &str = "settings-plugin-install-btn";
+pub const SETTINGS_PLUGIN_INSTALL_FOLDER_BTN_KEY: &str = "settings-plugin-install-folder-btn";
+pub const SETTINGS_PLUGIN_REFRESH_PROVIDERS_BTN_KEY: &str = "settings-plugin-refresh-providers-btn";
+pub const SETTINGS_PLUGIN_RELOAD_EXT_BTN_KEY: &str = "settings-plugin-reload-ext-btn";
+pub const SETTINGS_PLUGIN_MANAGER_NOTICE_KEY: &str = "settings-plugin-manager-notice";
+pub const SETTINGS_PLUGIN_MANAGER_ERROR_KEY: &str = "settings-plugin-manager-error";
+pub const SETTINGS_PLUGIN_EXTERNAL_EMPTY_KEY: &str = "settings-plugin-external-empty";
+pub const PLUGIN_TRUST_MODAL_KEY: &str = "vard-plugin-trust-modal";
+pub const PLUGIN_TRUST_BODY_SCROLL_KEY: &str = "vard-plugin-trust-body-scroll";
+pub const PLUGIN_TRUST_SHA256_KEY: &str = "vard-plugin-trust-sha256";
+pub const PLUGIN_TRUST_CANCEL_BTN_KEY: &str = "vard-plugin-trust-cancel";
+pub const PLUGIN_TRUST_APPROVE_BTN_KEY: &str = "vard-plugin-trust-approve";
+
+pub fn settings_ext_plugin_card_key(plugin_id: &str) -> String {
+    format!("settings-ext-plugin-card-{plugin_id}")
+}
+
+pub fn settings_ext_plugin_toggle_key(plugin_id: &str) -> String {
+    format!("settings-ext-plugin-toggle-{plugin_id}")
+}
+
+pub fn settings_ext_plugin_trust_btn_key(plugin_id: &str) -> String {
+    format!("settings-ext-plugin-trust-{plugin_id}")
+}
+
+pub fn settings_ext_plugin_revoke_btn_key(plugin_id: &str) -> String {
+    format!("settings-ext-plugin-revoke-{plugin_id}")
+}
+
+pub fn settings_ext_plugin_uninstall_btn_key(plugin_id: &str) -> String {
+    format!("settings-ext-plugin-uninstall-{plugin_id}")
+}
+
+pub fn settings_ext_plugin_diag_key(plugin_id: &str) -> String {
+    format!("settings-ext-plugin-diag-{plugin_id}")
+}
 pub const SETTINGS_RECORDING_CARD_KEY: &str = "settings-session-recording-card";
 pub const SETTINGS_PROD_AUTO_RECORD_TOGGLE_KEY: &str = "settings-prod-auto-record-toggle";
 pub const SETTINGS_SESSION_LOG_DIR_INPUT_KEY: &str = "settings-session-log-dir-input";
@@ -598,6 +637,74 @@ pub enum PendingDeleteTarget {
         line_number: usize,
         expected_fingerprint: String,
     },
+    ExternalPlugin {
+        plugin_id: String,
+    },
+}
+
+/// Builds a Universal Secondary Delete Confirmation Modal (`click_outside = false`, `Enter`
+/// blocked) before removing an external plugin directory inside `~/.vard/plugins/`.
+pub fn plugin_uninstall_confirm_state(
+    plugin_id: String,
+    plugin_name: String,
+    root_dir_display: String,
+) -> DeleteConfirmState {
+    DeleteConfirmState {
+        badge: "卸载插件".to_owned(),
+        env: None,
+        host_name: None,
+        title: format!("确认卸载扩展插件「{plugin_name}」？"),
+        desc: "确认后将删除用户插件目录中的该插件文件夹，并同步撤销其信任授权与运行实例。内置核心插件不会受到影响。"
+            .to_owned(),
+        target_text: format!("{plugin_id}\n{root_dir_display}"),
+        target: PendingDeleteTarget::ExternalPlugin { plugin_id },
+    }
+}
+
+/// Modal state for the Capability & SHA-256 Fingerprint Trust Approval Dialog
+/// (`click_outside = false`, registered in `AppState::has_blocking_modal()`, `Escape` cancels,
+/// `Enter` NEVER auto-trusts).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginTrustDialogState {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub version: String,
+    pub description: String,
+    pub entry_display: String,
+    pub sha256: String,
+    pub previous_approved_sha256: Option<String>,
+    pub capabilities: Vec<PluginCapability>,
+    pub is_reapproval: bool,
+}
+
+impl PluginTrustDialogState {
+    /// Builds a trust approval dialog payload from a discovered external plugin summary.
+    pub fn from_summary(
+        summary: &DiscoveredPluginSummary,
+        previous_approved_sha256: Option<String>,
+    ) -> Option<Self> {
+        let sha256 = summary.sha256.clone()?;
+        if summary.capabilities.is_empty()
+            || matches!(
+                summary.trust_state,
+                PluginTrustState::BuiltIn | PluginTrustState::InvalidManifest
+            )
+        {
+            return None;
+        }
+        let entry_path = summary.root_dir.join(&summary.entry);
+        Some(Self {
+            plugin_id: summary.id.clone(),
+            plugin_name: summary.name.clone(),
+            version: summary.version.clone(),
+            description: summary.description.clone(),
+            entry_display: entry_path.display().to_string(),
+            sha256,
+            previous_approved_sha256,
+            capabilities: summary.capabilities.clone(),
+            is_reapproval: summary.trust_state == PluginTrustState::ModifiedNeedsReapproval,
+        })
+    }
 }
 
 /// Builds a Universal Secondary Delete Confirmation Modal (`click_outside = false`, `Enter`
@@ -716,7 +823,7 @@ pub struct UpdateRestartConfirmState {
 }
 
 /// Transient UI state for Settings → 插件与安全 (collapsible rule inspectors, custom rule inputs,
-/// inline validation errors, and hot-reload status notice).
+/// inline validation errors, hot-reload status notice, and external plugin install/uninstall state).
 #[derive(Debug, Default)]
 pub struct PluginSettingsFormState {
     pub danger_rules_expanded: bool,
@@ -733,6 +840,11 @@ pub struct PluginSettingsFormState {
     pub reload_notice: Option<String>,
     pub session_log_dir_edit: TextEdit,
     pub recording_notice: Option<String>,
+    pub install_in_flight: bool,
+    pub uninstall_in_flight: bool,
+    pub manager_notice: Option<String>,
+    pub manager_error: Option<String>,
+    pub pending_trust_dialog_plugin_id: Option<String>,
 }
 
 impl PluginSettingsFormState {
@@ -744,6 +856,8 @@ impl PluginSettingsFormState {
         self.log_error = None;
         self.reload_notice = None;
         self.recording_notice = None;
+        self.manager_notice = None;
+        self.manager_error = None;
     }
 }
 
@@ -805,6 +919,7 @@ pub struct DesktopShellUi {
     pub context_menu: Option<ContextMenuState>,
     pub context_menu_tab: Option<TabId>,
     pub delete_confirm: Option<DeleteConfirmState>,
+    pub plugin_trust_dialog: Option<PluginTrustDialogState>,
     pub update_restart_confirm: Option<UpdateRestartConfirmState>,
     pub connection_stage: Option<ConnectionUiStage>,
     pub term_font_size: f32,
@@ -844,6 +959,9 @@ impl DesktopShellUi {
             return true;
         }
         if self.delete_confirm.take().is_some() {
+            return true;
+        }
+        if self.plugin_trust_dialog.take().is_some() {
             return true;
         }
         if self.context_menu.take().is_some() {
@@ -2169,6 +2287,10 @@ pub struct SettingsModalCallbacks {
     pub on_set_command_alert_threshold: fn(&mut DesktopApp, u64, &mut Tx),
     pub on_toggle_sync_right_drawer: fn(&mut DesktopApp, bool, &mut Tx),
     pub on_plugin_command: fn(&mut DesktopApp, AppCommand, &mut Tx),
+    pub on_install_plugin_archive: fn(&mut DesktopApp, &mut Tx),
+    pub on_install_plugin_folder: fn(&mut DesktopApp, &mut Tx),
+    pub on_open_plugin_trust_dialog: fn(&mut DesktopApp, PluginTrustDialogState, &mut Tx),
+    pub on_request_uninstall_plugin: fn(&mut DesktopApp, String, String, String, &mut Tx),
     pub on_update_command: fn(&mut DesktopApp, AppCommand, &mut Tx),
     pub on_submit_master_password: fn(&mut DesktopApp, &mut Tx),
     pub on_disable_master_password: fn(&mut DesktopApp, &mut Tx),
@@ -2219,6 +2341,10 @@ pub fn build_settings_modal(
         on_set_command_alert_threshold,
         on_toggle_sync_right_drawer,
         on_plugin_command,
+        on_install_plugin_archive,
+        on_install_plugin_folder,
+        on_open_plugin_trust_dialog,
+        on_request_uninstall_plugin,
         on_update_command,
         on_submit_master_password,
         on_disable_master_password,
@@ -2560,7 +2686,13 @@ pub fn build_settings_modal(
             plugin_ui,
             prod_auto_record_sessions,
             tokens,
-            on_plugin_command,
+            PluginTabCallbacks {
+                on_command: on_plugin_command,
+                on_install_archive: on_install_plugin_archive,
+                on_install_folder: on_install_plugin_folder,
+                on_open_trust_dialog: on_open_plugin_trust_dialog,
+                on_request_uninstall: on_request_uninstall_plugin,
+            },
         ),
         SettingsTab::Binds => build_keybinds_settings_tab(
             keybind_overrides,
@@ -4617,19 +4749,60 @@ pub fn build_vault_backup_modal(
     );
 }
 
+#[derive(Clone, Copy)]
+struct PluginTabCallbacks {
+    on_command: fn(&mut DesktopApp, AppCommand, &mut Tx),
+    on_install_archive: fn(&mut DesktopApp, &mut Tx),
+    on_install_folder: fn(&mut DesktopApp, &mut Tx),
+    on_open_trust_dialog: fn(&mut DesktopApp, PluginTrustDialogState, &mut Tx),
+    on_request_uninstall: fn(&mut DesktopApp, String, String, String, &mut Tx),
+}
+
 fn build_plugins_settings_tab(
     plugin_settings: &PluginSettings,
     plugin_status: &PluginRuntimeStatusProjection,
     plugin_ui: &PluginSettingsFormState,
     prod_auto_record_sessions: bool,
     tokens: &EnvironmentTokens,
-    on_plugin_command: impl Fn(&mut DesktopApp, AppCommand, &mut Tx) + Copy + 'static,
+    callbacks: PluginTabCallbacks,
 ) -> El {
+    let on_plugin_command = callbacks.on_command;
     let mut tab_col = col()
         .key("settings-tab-body-plugins")
         .w_full()
         .min_w(0.0)
-        .gap(10.0);
+        .gap(12.0);
+
+    // ---- Section 1: Built-in Security & Enhancement Plugins ----
+    let mut builtin_section = col()
+        .key(SETTINGS_PLUGIN_BUILTIN_SECTION_KEY)
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .items_center()
+                .child(
+                    text("内置安全与增强插件")
+                        .font(TextStyle::new(11.5, 600.0))
+                        .color(tokens.fg_secondary),
+                )
+                .child(
+                    el().px(6.0)
+                        .py(1.5)
+                        .radius(4.0)
+                        .fill(tokens.chrome_bg)
+                        .border(1.0, tokens.border_hairline)
+                        .child(
+                            text("3 个内置")
+                                .font(TextStyle::new(9.5, 600.0))
+                                .color(tokens.fg_muted),
+                        ),
+                ),
+        );
 
     // ---- 1. Danger Guard card ----
     let dg_enabled = plugin_settings.danger_guard_enabled;
@@ -4656,7 +4829,30 @@ fn build_plugins_settings_tab(
             },
             tokens,
             on_plugin_command,
-        ));
+        ))
+        .child(
+            row()
+                .key("settings-plugin-danger-floor-note")
+                .w_full()
+                .min_w(0.0)
+                .px(9.0)
+                .py(6.0)
+                .gap(6.0)
+                .radius(6.0)
+                .items_center()
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_hairline)
+                .child(icon(&icons::SHIELD, 12.0).color(tokens.fg_secondary))
+                .child(
+                    col().w(0.0).grow(1.0).min_w(0.0).child(
+                        text("安全底线保护：外部扩展插件仅可追加拦截或提高风险级别，无法绕过或削弱内置高危拦截。")
+                            .font(TextStyle::new(10.5, 400.0).lh(15.0))
+                            .color(tokens.fg_muted)
+                            .w_full()
+                            .wrap(),
+                    ),
+                ),
+        );
 
     if !dg_enabled {
         dg_card = dg_card.child(
@@ -4985,7 +5181,7 @@ fn build_plugins_settings_tab(
         dg_card = dg_card.child(rules_panel);
     }
 
-    tab_col = tab_col.child(dg_card);
+    builtin_section = builtin_section.child(dg_card);
 
     // ---- 2. Log Highlighter card ----
     let lh_enabled = plugin_settings.log_highlighter_enabled;
@@ -5304,7 +5500,7 @@ fn build_plugins_settings_tab(
         lh_card = lh_card.child(rules_panel);
     }
 
-    tab_col = tab_col.child(lh_card);
+    builtin_section = builtin_section.child(lh_card);
 
     // ---- 3. Auto-Expect card ----
     let ae_enabled = plugin_settings.auto_expect_enabled;
@@ -5350,9 +5546,19 @@ fn build_plugins_settings_tab(
     if plugin_ui.auto_expect_rules_expanded {
         ae_card = ae_card.child(built_in_rules_list("auto-expect", built_in_ae, tokens));
     }
-    tab_col = tab_col.child(ae_card);
+    builtin_section = builtin_section.child(ae_card);
+    tab_col = tab_col.child(builtin_section);
 
-    // ---- 4. Plugin source & hot-reload status card ----
+    // ---- Section 2: Installed External Plugins (~/.vard/plugins/) ----
+    tab_col = tab_col.child(build_external_plugins_section(
+        plugin_settings,
+        plugin_status,
+        plugin_ui,
+        tokens,
+        callbacks,
+    ));
+
+    // ---- Section 3: Plugin source & hot-reload status card ----
     let (source_badge, source_bg, source_fg, source_desc) = if let Some(dir) =
         plugin_status.plugins_dir.as_ref()
     {
@@ -5653,6 +5859,1034 @@ fn build_plugins_settings_tab(
     }
 
     tab_col.child(reload_card).child(recording_card)
+}
+
+fn build_external_plugins_section(
+    plugin_settings: &PluginSettings,
+    plugin_status: &PluginRuntimeStatusProjection,
+    plugin_ui: &PluginSettingsFormState,
+    tokens: &EnvironmentTokens,
+    callbacks: PluginTabCallbacks,
+) -> El {
+    let external_plugins: Vec<&DiscoveredPluginSummary> = plugin_status
+        .discovered_plugins
+        .iter()
+        .filter(|p| p.trust_state != PluginTrustState::BuiltIn)
+        .collect();
+    let user_dir_label = plugin_status
+        .user_plugins_dir
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "~/.vard/plugins".to_owned());
+    let has_host_providers = !plugin_status.host_providers.is_empty()
+        || external_plugins.iter().any(|p| {
+            p.trust_state == PluginTrustState::Trusted
+                && p.enabled
+                && p.capabilities.contains(&PluginCapability::HostProvider)
+        });
+    let busy = plugin_ui.install_in_flight || plugin_ui.uninstall_in_flight;
+
+    let mut section = col()
+        .key(SETTINGS_PLUGIN_EXTERNAL_SECTION_KEY)
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .child(
+                    row()
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .items_center()
+                        .child(
+                            text("已安装扩展插件")
+                                .font(TextStyle::new(11.5, 600.0))
+                                .color(tokens.fg_secondary),
+                        )
+                        .child(
+                            el().px(6.0)
+                                .py(1.5)
+                                .radius(4.0)
+                                .fill(tokens.chrome_bg)
+                                .border(1.0, tokens.border_hairline)
+                                .child(
+                                    text(format!("{} 个扩展", external_plugins.len()))
+                                        .font(TextStyle::new(9.5, 600.0))
+                                        .color(tokens.fg_muted),
+                                ),
+                        )
+                        .child(spacer())
+                        .child(
+                            text(user_dir_label)
+                                .font(TextStyle::new(10.0, 400.0).mono())
+                                .color(tokens.fg_muted)
+                                .truncate()
+                                .shrink(),
+                        ),
+                )
+                .child(
+                    row()
+                        .key("settings-plugin-external-toolbar")
+                        .w_full()
+                        .min_w(0.0)
+                        .gap(6.0)
+                        .items_center()
+                        .child(
+                            el().key(SETTINGS_PLUGIN_INSTALL_BTN_KEY)
+                                .role("button")
+                                .label("安装本地插件")
+                                .disabled(busy)
+                                .h(26.0)
+                                .px(10.0)
+                                .radius(5.0)
+                                .items_center()
+                                .justify_center()
+                                .fill(tokens.btn_primary_bg)
+                                .opacity(if busy { 0.55 } else { 1.0 })
+                                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                    (callbacks.on_install_archive)(app, tx);
+                                })
+                                .child(
+                                    text("安装本地插件")
+                                        .font(TextStyle::new(11.0, 600.0))
+                                        .color(tokens.btn_primary_fg)
+                                        .single_line(),
+                                ),
+                        )
+                        .child(
+                            el().key(SETTINGS_PLUGIN_INSTALL_FOLDER_BTN_KEY)
+                                .role("button")
+                                .label("选择插件目录")
+                                .disabled(busy)
+                                .h(26.0)
+                                .px(9.0)
+                                .radius(5.0)
+                                .items_center()
+                                .justify_center()
+                                .fill(tokens.chrome_bg)
+                                .border(1.0, tokens.border_strong)
+                                .hover_fill(tokens.hover_bg)
+                                .opacity(if busy { 0.55 } else { 1.0 })
+                                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                    (callbacks.on_install_folder)(app, tx);
+                                })
+                                .child(
+                                    text("选择目录")
+                                        .font(TextStyle::new(11.0, 500.0))
+                                        .color(tokens.terminal_fg)
+                                        .single_line(),
+                                ),
+                        )
+                        .child(spacer())
+                        .child(
+                            el().key(SETTINGS_PLUGIN_REFRESH_PROVIDERS_BTN_KEY)
+                                .role("button")
+                                .label("刷新主机源")
+                                .disabled(!has_host_providers)
+                                .h(26.0)
+                                .px(9.0)
+                                .radius(5.0)
+                                .items_center()
+                                .justify_center()
+                                .fill(tokens.chrome_bg)
+                                .border(1.0, tokens.border_strong)
+                                .hover_fill(tokens.hover_bg)
+                                .opacity(if has_host_providers { 1.0 } else { 0.45 })
+                                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                    (callbacks.on_command)(
+                                        app,
+                                        AppCommand::RefreshHostProviders,
+                                        tx,
+                                    );
+                                })
+                                .child(
+                                    text("刷新主机源")
+                                        .font(TextStyle::new(10.5, 500.0))
+                                        .color(tokens.terminal_fg)
+                                        .single_line(),
+                                ),
+                        )
+                        .child(
+                            el().key(SETTINGS_PLUGIN_RELOAD_EXT_BTN_KEY)
+                                .role("button")
+                                .label("重新加载")
+                                .h(26.0)
+                                .px(9.0)
+                                .radius(5.0)
+                                .items_center()
+                                .justify_center()
+                                .fill(tokens.chrome_bg)
+                                .border(1.0, tokens.border_strong)
+                                .hover_fill(tokens.hover_bg)
+                                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                    (callbacks.on_command)(
+                                        app,
+                                        AppCommand::TriggerPluginReload,
+                                        tx,
+                                    );
+                                })
+                                .child(
+                                    text("重新加载")
+                                        .font(TextStyle::new(10.5, 500.0))
+                                        .color(tokens.terminal_fg)
+                                        .single_line(),
+                                ),
+                        ),
+                ),
+        );
+
+    if busy {
+        let busy_text = if plugin_ui.install_in_flight {
+            "正在校验并安装本地插件..."
+        } else {
+            "正在卸载扩展插件..."
+        };
+        section = section.child(
+            row()
+                .key("settings-plugin-manager-busy")
+                .w_full()
+                .min_w(0.0)
+                .px(10.0)
+                .py(7.0)
+                .gap(8.0)
+                .radius(6.0)
+                .items_center()
+                .fill(tokens.surface_bg)
+                .border(1.0, tokens.border_hairline)
+                .child(Spinner::new().size(12.0).build(&tokens.kit))
+                .child(
+                    text(busy_text)
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(tokens.fg_secondary),
+                ),
+        );
+    }
+
+    if let Some(err) = plugin_ui.manager_error.as_deref() {
+        section = section.child(
+            el().key(SETTINGS_PLUGIN_MANAGER_ERROR_KEY)
+                .w_full()
+                .px(10.0)
+                .py(7.0)
+                .radius(6.0)
+                .fill(tokens.err_bg)
+                .child(
+                    text(err)
+                        .font(TextStyle::new(11.0, 500.0).lh(15.0))
+                        .color(tokens.err_fg)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    } else if let Some(notice) = plugin_ui.manager_notice.as_deref() {
+        section = section.child(
+            el().key(SETTINGS_PLUGIN_MANAGER_NOTICE_KEY)
+                .w_full()
+                .px(10.0)
+                .py(7.0)
+                .radius(6.0)
+                .fill(tokens.ok_bg)
+                .child(
+                    text(notice)
+                        .font(TextStyle::new(11.0, 500.0).lh(15.0))
+                        .color(tokens.ok_fg)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    }
+
+    if external_plugins.is_empty() {
+        section = section.child(
+            col()
+                .key(SETTINGS_PLUGIN_EXTERNAL_EMPTY_KEY)
+                .w_full()
+                .min_w(0.0)
+                .px(12.0)
+                .py(12.0)
+                .gap(4.0)
+                .radius(8.0)
+                .fill(tokens.surface_bg)
+                .border(1.0, tokens.border_hairline)
+                .child(
+                    text("尚未安装外部扩展插件")
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(tokens.terminal_fg),
+                )
+                .child(
+                    text("点击上方「安装本地插件」选择 .zip 插件包，或点击「选择目录」安装包含 plugin.json 的本地目录。所有外部插件均需审核权限与 SHA-256 指纹后才会运行。")
+                        .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                        .color(tokens.fg_muted)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    } else {
+        let provider_map: HashMap<&str, &HostProviderStatusSummary> = plugin_status
+            .host_providers
+            .iter()
+            .map(|hp| (hp.provider_id.as_str(), hp))
+            .collect();
+        for plugin in external_plugins {
+            let previous_sha = plugin_settings
+                .trusted_plugins
+                .get(&plugin.id)
+                .map(|r| r.approved_sha256.clone());
+            let provider_status = provider_map.get(plugin.id.as_str()).copied();
+            let can_uninstall = plugin_status
+                .user_plugins_dir
+                .as_ref()
+                .is_none_or(|user_dir| plugin.root_dir.starts_with(user_dir));
+            section = section.child(build_external_plugin_card(
+                plugin,
+                previous_sha,
+                provider_status,
+                can_uninstall,
+                busy,
+                tokens,
+                callbacks,
+            ));
+        }
+    }
+
+    section
+}
+
+fn build_external_plugin_card(
+    plugin: &DiscoveredPluginSummary,
+    previous_approved_sha256: Option<String>,
+    provider_status: Option<&HostProviderStatusSummary>,
+    can_uninstall: bool,
+    busy: bool,
+    tokens: &EnvironmentTokens,
+    callbacks: PluginTabCallbacks,
+) -> El {
+    let (status_label, status_bg, status_fg) = match plugin.trust_state {
+        PluginTrustState::Trusted if plugin.enabled && plugin.runtime_error.is_some() => {
+            ("运行异常", tokens.err_bg, tokens.err_fg)
+        }
+        PluginTrustState::Trusted if plugin.enabled => ("已启用", tokens.ok_bg, tokens.ok_fg),
+        PluginTrustState::Trusted => ("已禁用", tokens.chrome_bg, tokens.fg_secondary),
+        PluginTrustState::PendingTrust => ("待信任确认", tokens.warn_bg, tokens.warn_fg),
+        PluginTrustState::ModifiedNeedsReapproval => ("文件已变更", tokens.warn_bg, tokens.warn_fg),
+        PluginTrustState::InvalidManifest => ("清单无效", tokens.err_bg, tokens.err_fg),
+        PluginTrustState::BuiltIn => ("内置", tokens.chrome_bg, tokens.fg_secondary),
+    };
+
+    let version_text = if plugin.version.trim().is_empty() {
+        "v0.0.0".to_owned()
+    } else if plugin.version.starts_with('v') {
+        plugin.version.clone()
+    } else {
+        format!("v{}", plugin.version)
+    };
+
+    let title_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .items_center()
+        .child(
+            text(plugin.name.clone())
+                .font(TextStyle::new(12.0, 600.0))
+                .color(tokens.terminal_fg)
+                .truncate()
+                .shrink(),
+        )
+        .child(
+            el().px(5.0)
+                .py(1.5)
+                .radius(4.0)
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_hairline)
+                .child(
+                    text(version_text)
+                        .font(TextStyle::new(9.5, 500.0).mono())
+                        .color(tokens.fg_secondary)
+                        .single_line(),
+                ),
+        )
+        .child(
+            el().px(5.0)
+                .py(1.5)
+                .radius(4.0)
+                .fill(tokens.chrome_bg)
+                .child(
+                    text(format!("P{}", plugin.priority))
+                        .font(TextStyle::new(9.5, 600.0).mono())
+                        .color(tokens.fg_muted)
+                        .single_line(),
+                ),
+        )
+        .child(
+            el().px(6.0).py(1.5).radius(4.0).fill(status_bg).child(
+                text(status_label)
+                    .font(TextStyle::new(9.5, 600.0))
+                    .color(status_fg)
+                    .single_line(),
+            ),
+        );
+
+    let mut header_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(10.0)
+        .items_center()
+        .child(col().w(0.0).grow(1.0).min_w(0.0).gap(3.0).child(title_row));
+
+    if plugin.trust_state == PluginTrustState::Trusted {
+        let plugin_id_for_toggle = plugin.id.clone();
+        let next_enabled = !plugin.enabled;
+        header_row = header_row.child(
+            app_kit::square_switch(plugin.enabled, tokens)
+                .key(settings_ext_plugin_toggle_key(&plugin.id))
+                .label(format!("切换插件 {}", plugin.name))
+                .hide_label()
+                .on_toggle_tx(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    (callbacks.on_command)(
+                        app,
+                        AppCommand::SetExternalPluginEnabled {
+                            plugin_id: plugin_id_for_toggle.clone(),
+                            enabled: next_enabled,
+                        },
+                        tx,
+                    );
+                })
+                .build(&tokens.kit),
+        );
+    }
+
+    let short_sha = plugin
+        .sha256
+        .as_deref()
+        .map(|h| {
+            let prefix: String = h.chars().take(12).collect();
+            format!("SHA-256: {prefix}…")
+        })
+        .unwrap_or_else(|| "SHA-256: 未校验".to_owned());
+
+    let mut card = col()
+        .key(settings_ext_plugin_card_key(&plugin.id))
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(10.0)
+        .gap(7.0)
+        .radius(8.0)
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .child(header_row)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .items_center()
+                .child(
+                    text(plugin.id.clone())
+                        .font(TextStyle::new(10.5, 500.0).mono())
+                        .color(tokens.fg_secondary)
+                        .truncate()
+                        .shrink(),
+                )
+                .child(
+                    text("·")
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(tokens.fg_muted),
+                )
+                .child(
+                    text(short_sha)
+                        .font(TextStyle::new(10.0, 400.0).mono())
+                        .color(tokens.fg_muted)
+                        .truncate()
+                        .shrink(),
+                ),
+        );
+
+    if !plugin.description.trim().is_empty() {
+        card = card.child(
+            text(plugin.description.clone())
+                .font(TextStyle::new(11.0, 400.0).lh(15.5))
+                .color(tokens.fg_muted)
+                .w_full()
+                .wrap(),
+        );
+    }
+
+    if !plugin.capabilities.is_empty() {
+        let mut cap_row = row()
+            .key(format!("settings-ext-plugin-caps-{}", plugin.id))
+            .w_full()
+            .min_w(0.0)
+            .gap(5.0)
+            .items_center();
+        for cap in &plugin.capabilities {
+            cap_row = cap_row.child(
+                el().key(format!(
+                    "settings-ext-plugin-cap-{}-{}",
+                    plugin.id,
+                    cap.as_str()
+                ))
+                .px(6.0)
+                .py(2.0)
+                .radius(4.0)
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_hairline)
+                .child(
+                    text(cap.label_zh())
+                        .font(TextStyle::new(10.0, 500.0))
+                        .color(tokens.fg_secondary)
+                        .single_line(),
+                ),
+            );
+        }
+        card = card.child(cap_row);
+    }
+
+    // Inline diagnostic / error banner when manifest error, runtime error, or host-provider error exists.
+    if let Some(err) = plugin.error.as_deref() {
+        card = card.child(
+            el().key(settings_ext_plugin_diag_key(&plugin.id))
+                .w_full()
+                .px(9.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(tokens.err_bg)
+                .child(
+                    text(format!("清单校验异常：{err}"))
+                        .font(TextStyle::new(10.5, 500.0).lh(15.0))
+                        .color(tokens.err_fg)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    } else if let Some(rt_err) = plugin.runtime_error.as_deref() {
+        card = card.child(
+            el().key(settings_ext_plugin_diag_key(&plugin.id))
+                .w_full()
+                .px(9.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(tokens.err_bg)
+                .child(
+                    text(format!("运行异常（已隔离，不影响其他插件）：{rt_err}"))
+                        .font(TextStyle::new(10.5, 500.0).lh(15.0))
+                        .color(tokens.err_fg)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    } else if let Some(hp) = provider_status {
+        if let Some(hp_err) = hp.last_error.as_deref() {
+            card = card.child(
+                el().key(settings_ext_plugin_diag_key(&plugin.id))
+                    .w_full()
+                    .px(9.0)
+                    .py(6.0)
+                    .radius(6.0)
+                    .fill(tokens.err_bg)
+                    .child(
+                        text(format!("主机发现异常：{hp_err}"))
+                            .font(TextStyle::new(10.5, 500.0).lh(15.0))
+                            .color(tokens.err_fg)
+                            .w_full()
+                            .wrap(),
+                    ),
+            );
+        } else {
+            let hp_text = if hp.refreshing {
+                "正在后台刷新主机源...".to_owned()
+            } else if let Some(ts) = hp.last_refreshed_epoch_secs {
+                format!(
+                    "主机发现：已同步 {} 台只读主机 · 最近刷新 {}",
+                    hp.host_count,
+                    format_utc_hms(ts)
+                )
+            } else {
+                format!("主机发现：已就绪（{} 台只读主机）", hp.host_count)
+            };
+            card = card.child(
+                el().key(settings_ext_plugin_diag_key(&plugin.id))
+                    .w_full()
+                    .px(9.0)
+                    .py(5.0)
+                    .radius(6.0)
+                    .fill(tokens.chrome_bg)
+                    .child(
+                        text(hp_text)
+                            .font(TextStyle::new(10.5, 400.0).mono())
+                            .color(tokens.fg_secondary)
+                            .w_full()
+                            .wrap(),
+                    ),
+            );
+        }
+    }
+
+    // Action footer row inside the external plugin card.
+    let mut actions_row = row()
+        .key(format!("settings-ext-plugin-actions-{}", plugin.id))
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .items_center();
+
+    if matches!(
+        plugin.trust_state,
+        PluginTrustState::PendingTrust | PluginTrustState::ModifiedNeedsReapproval
+    ) && let Some(dialog_state) =
+        PluginTrustDialogState::from_summary(plugin, previous_approved_sha256)
+    {
+        let label = if plugin.trust_state == PluginTrustState::ModifiedNeedsReapproval {
+            "重新授权"
+        } else {
+            "审核并信任"
+        };
+        actions_row = actions_row.child(
+            el().key(settings_ext_plugin_trust_btn_key(&plugin.id))
+                .role("button")
+                .label(format!("{label} {}", plugin.name))
+                .h(24.0)
+                .px(10.0)
+                .radius(5.0)
+                .items_center()
+                .justify_center()
+                .fill(tokens.btn_primary_bg)
+                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    (callbacks.on_open_trust_dialog)(app, dialog_state.clone(), tx);
+                })
+                .child(
+                    text(label)
+                        .font(TextStyle::new(10.5, 600.0))
+                        .color(tokens.btn_primary_fg)
+                        .single_line(),
+                ),
+        );
+    } else if plugin.trust_state == PluginTrustState::Trusted {
+        let plugin_id_for_revoke = plugin.id.clone();
+        actions_row = actions_row.child(
+            el().key(settings_ext_plugin_revoke_btn_key(&plugin.id))
+                .role("button")
+                .label(format!("撤销信任 {}", plugin.name))
+                .h(24.0)
+                .px(9.0)
+                .radius(5.0)
+                .items_center()
+                .justify_center()
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_strong)
+                .hover_fill(tokens.hover_bg)
+                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    (callbacks.on_command)(
+                        app,
+                        AppCommand::RevokePluginTrust {
+                            plugin_id: plugin_id_for_revoke.clone(),
+                        },
+                        tx,
+                    );
+                })
+                .child(
+                    text("撤销信任")
+                        .font(TextStyle::new(10.5, 500.0))
+                        .color(tokens.fg_secondary)
+                        .single_line(),
+                ),
+        );
+    }
+
+    actions_row = actions_row.child(spacer());
+
+    if can_uninstall {
+        let uninstall_id = plugin.id.clone();
+        let uninstall_name = plugin.name.clone();
+        let uninstall_dir = plugin.root_dir.display().to_string();
+        actions_row = actions_row.child(
+            el().key(settings_ext_plugin_uninstall_btn_key(&plugin.id))
+                .role("button")
+                .label(format!("卸载插件 {}", plugin.name))
+                .disabled(busy)
+                .h(24.0)
+                .px(9.0)
+                .radius(5.0)
+                .items_center()
+                .justify_center()
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_strong)
+                .hover_fill(tokens.err_bg)
+                .opacity(if busy { 0.45 } else { 1.0 })
+                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    (callbacks.on_request_uninstall)(
+                        app,
+                        uninstall_id.clone(),
+                        uninstall_name.clone(),
+                        uninstall_dir.clone(),
+                        tx,
+                    );
+                })
+                .child(
+                    text("卸载")
+                        .font(TextStyle::new(10.5, 500.0))
+                        .color(tokens.err_fg)
+                        .single_line(),
+                ),
+        );
+    }
+
+    card.child(actions_row)
+}
+
+/// Builds the Capability & SHA-256 Fingerprint Trust Approval Dialog
+/// (`click_outside = false`, `.clip_soft(12.0)`, `16px` margin + scrollable body, `Escape`
+/// cancels, `Enter` NEVER auto-trusts).
+pub fn build_plugin_trust_dialog(
+    spec: &PluginTrustDialogState,
+    tokens: &EnvironmentTokens,
+    on_cancel: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    on_approve: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    overlays: &mut Vec<El>,
+) {
+    let (badge_label, badge_bg, badge_fg, title_text) = if spec.is_reapproval {
+        (
+            "文件已变更 · 重新授权",
+            tokens.warn_bg,
+            tokens.warn_fg,
+            format!("重新审核并信任插件「{}」？", spec.plugin_name),
+        )
+    } else {
+        (
+            "首次信任确认",
+            tokens.warn_bg,
+            tokens.warn_fg,
+            format!("审核权限并信任插件「{}」？", spec.plugin_name),
+        )
+    };
+    let version_text = if spec.version.trim().is_empty() {
+        "v0.0.0".to_owned()
+    } else if spec.version.starts_with('v') {
+        spec.version.clone()
+    } else {
+        format!("v{}", spec.version)
+    };
+
+    let header = col()
+        .w_full()
+        .min_w(0.0)
+        .px(20.0)
+        .pt(16.0)
+        .pb(12.0)
+        .gap(6.0)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(6.0)
+                .items_center()
+                .child(
+                    el().px(6.0).py(2.0).radius(4.0).fill(badge_bg).child(
+                        text(badge_label)
+                            .font(TextStyle::new(9.5, 600.0))
+                            .color(badge_fg)
+                            .single_line(),
+                    ),
+                )
+                .child(
+                    el().px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(tokens.chrome_bg)
+                        .border(1.0, tokens.border_hairline)
+                        .child(
+                            text(version_text)
+                                .font(TextStyle::new(9.5, 600.0).mono())
+                                .color(tokens.fg_secondary)
+                                .single_line(),
+                        ),
+                )
+                .child(spacer())
+                .child(
+                    el().role("button")
+                        .label("关闭信任确认弹窗")
+                        .size(24.0, 24.0)
+                        .radius(4.0)
+                        .items_center()
+                        .justify_center()
+                        .hover_fill(tokens.hover_bg)
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_cancel(app, tx);
+                        })
+                        .child(icon(&icons::CLOSE, 12.0).color(tokens.fg_muted)),
+                ),
+        )
+        .child(
+            text(title_text)
+                .font(TextStyle::new(14.0, 600.0))
+                .color(tokens.terminal_fg)
+                .w_full()
+                .wrap(),
+        )
+        .child(
+            text(if spec.description.trim().is_empty() {
+                format!("插件标识：{}", spec.plugin_id)
+            } else {
+                format!("{} · {}", spec.plugin_id, spec.description)
+            })
+            .font(TextStyle::new(11.0, 400.0).lh(16.0))
+            .color(tokens.fg_secondary)
+            .w_full()
+            .wrap(),
+        );
+
+    let mut body_content = col().w_full().min_w(0.0).px(20.0).py(12.0).gap(10.0);
+
+    if spec.is_reapproval {
+        let prev_hint = spec
+            .previous_approved_sha256
+            .as_deref()
+            .map(|h| {
+                let short: String = h.chars().take(12).collect();
+                format!("上次信任指纹：{short}…。")
+            })
+            .unwrap_or_default();
+        body_content = body_content.child(
+            el().key("vard-plugin-trust-reapproval-warning")
+                .w_full()
+                .px(11.0)
+                .py(8.0)
+                .radius(8.0)
+                .fill(tokens.warn_bg)
+                .child(
+                    text(format!(
+                        "检测到插件清单、申请权限或脚本内容已发生变化，当前已隔离暂停运行。{prev_hint}请核对下方新指纹与权限后再决定是否重新授权。"
+                    ))
+                    .font(TextStyle::new(11.0, 500.0).lh(16.0))
+                    .color(tokens.warn_fg)
+                    .w_full()
+                    .wrap(),
+                ),
+        );
+    }
+
+    // Entry path & full SHA-256 fingerprint box.
+    let meta_box = col()
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text("入口脚本路径")
+                        .font(TextStyle::new(10.0, 600.0))
+                        .color(tokens.fg_muted),
+                )
+                .child(
+                    text(spec.entry_display.clone())
+                        .font(TextStyle::new(11.0, 400.0).mono().lh(16.0))
+                        .color(tokens.terminal_fg)
+                        .w_full()
+                        .wrap(),
+                ),
+        )
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(
+            col()
+                .w_full()
+                .min_w(0.0)
+                .gap(3.0)
+                .child(
+                    text("SHA-256 完整性指纹")
+                        .font(TextStyle::new(10.0, 600.0))
+                        .color(tokens.fg_muted),
+                )
+                .child(
+                    el().key(PLUGIN_TRUST_SHA256_KEY)
+                        .w_full()
+                        .px(8.0)
+                        .py(6.0)
+                        .radius(5.0)
+                        .fill(tokens.chrome_bg)
+                        .border(1.0, tokens.border_hairline)
+                        .child(
+                            text(spec.sha256.clone())
+                                .font(TextStyle::new(10.5, 500.0).mono().lh(15.5))
+                                .color(tokens.terminal_fg)
+                                .w_full()
+                                .wrap(),
+                        ),
+                ),
+        );
+    body_content = body_content.child(meta_box);
+
+    // Requested capabilities list with plain Simplified Chinese explanations.
+    let mut caps_box = col()
+        .key("vard-plugin-trust-capabilities")
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .child(
+            text(format!("申请的权限（{} 项）", spec.capabilities.len()))
+                .font(TextStyle::new(11.0, 600.0))
+                .color(tokens.terminal_fg),
+        );
+    for cap in &spec.capabilities {
+        caps_box = caps_box.child(
+            row()
+                .key(format!("vard-plugin-trust-cap-{}", cap.as_str()))
+                .w_full()
+                .min_w(0.0)
+                .gap(8.0)
+                .items_start()
+                .child(
+                    el().px(6.0)
+                        .py(2.0)
+                        .radius(4.0)
+                        .fill(tokens.chrome_bg)
+                        .border(1.0, tokens.border_hairline)
+                        .child(
+                            text(cap.label_zh())
+                                .font(TextStyle::new(10.0, 600.0))
+                                .color(tokens.terminal_fg)
+                                .single_line(),
+                        ),
+                )
+                .child(
+                    col().w(0.0).grow(1.0).min_w(0.0).child(
+                        text(cap.permission_desc_zh())
+                            .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                            .color(tokens.fg_secondary)
+                            .w_full()
+                            .wrap(),
+                    ),
+                ),
+        );
+    }
+    body_content = body_content.child(caps_box);
+
+    // Concise sandbox boundary note.
+    body_content = body_content.child(
+        row()
+            .w_full()
+            .min_w(0.0)
+            .px(10.0)
+            .py(7.0)
+            .gap(7.0)
+            .radius(6.0)
+            .items_center()
+            .fill(tokens.chrome_bg)
+            .border(1.0, tokens.border_hairline)
+            .child(icon(&icons::SHIELD, 12.0).color(tokens.fg_secondary))
+            .child(
+                col().w(0.0).grow(1.0).min_w(0.0).child(
+                    text("外部插件运行在受限沙箱中，无法读取凭据库密码或私钥，也无法绕过内置高危确认保护。")
+                        .font(TextStyle::new(10.5, 400.0).lh(15.0))
+                        .color(tokens.fg_muted)
+                        .w_full()
+                        .wrap(),
+                ),
+            ),
+    );
+
+    let body_scroll = col()
+        .key(PLUGIN_TRUST_BODY_SCROLL_KEY)
+        .w_full()
+        .min_w(0.0)
+        .shrink()
+        .min_h(0.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .child(body_content);
+
+    let card = col()
+        .key(PLUGIN_TRUST_MODAL_KEY)
+        .w_full()
+        .max_w(500.0)
+        .shrink()
+        .min_h(0.0)
+        .radius(12.0)
+        .fill(tokens.elevated_bg)
+        .border(1.0, tokens.border_strong)
+        .clip_soft(12.0)
+        .child(header)
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(body_scroll)
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(
+            row()
+                .w_full()
+                .px(20.0)
+                .py(12.0)
+                .gap(8.0)
+                .items_center()
+                .fill(tokens.chrome_bg)
+                .child(spacer())
+                .child(
+                    el().key(PLUGIN_TRUST_CANCEL_BTN_KEY)
+                        .role("button")
+                        .label("取消")
+                        .h(30.0)
+                        .px(14.0)
+                        .radius(6.0)
+                        .items_center()
+                        .justify_center()
+                        .fill(tokens.hover_bg)
+                        .border(1.0, tokens.border_hairline)
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_cancel(app, tx);
+                        })
+                        .child(
+                            text("取消")
+                                .font(TextStyle::new(11.5, 500.0))
+                                .color(tokens.fg_secondary)
+                                .single_line(),
+                        ),
+                )
+                .child(
+                    el().key(PLUGIN_TRUST_APPROVE_BTN_KEY)
+                        .role("button")
+                        .label("信任并启用")
+                        .h(30.0)
+                        .px(14.0)
+                        .radius(6.0)
+                        .items_center()
+                        .justify_center()
+                        .fill(tokens.btn_primary_bg)
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_approve(app, tx);
+                        })
+                        .child(
+                            text("信任并启用")
+                                .font(TextStyle::new(11.5, 600.0))
+                                .color(tokens.btn_primary_fg)
+                                .single_line(),
+                        ),
+                ),
+        );
+
+    push_centered_modal_opts(
+        "vard-plugin-trust",
+        card,
+        tokens,
+        false,
+        on_cancel,
+        overlays,
+    );
 }
 
 fn build_keybinds_settings_tab(

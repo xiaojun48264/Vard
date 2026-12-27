@@ -146,6 +146,34 @@ impl PluginCapability {
             Self::HostProvider => "host-provider",
         }
     }
+
+    /// Localized Simplified Chinese pill label for UI display.
+    pub const fn label_zh(self) -> &'static str {
+        match self {
+            Self::DangerGuard => "高危拦截",
+            Self::LogHighlighter => "日志高亮",
+            Self::AutoExpect => "受控应答",
+            Self::Commands => "命令面板",
+            Self::TerminalHover => "悬停识别",
+            Self::HostProvider => "主机发现",
+        }
+    }
+
+    /// Plain Simplified Chinese permission explanation shown in the Trust Approval Dialog.
+    pub const fn permission_desc_zh(self) -> &'static str {
+        match self {
+            Self::DangerGuard => {
+                "检查即将发送的终端命令并可追加高危确认拦截规则（无法关闭或削弱内置高危保护）"
+            }
+            Self::LogHighlighter => "为终端可见行中的关键字与日志模式提供增量高亮着色",
+            Self::AutoExpect => "在受控交互阶段匹配提示输出并触发受速率限制的自动应答",
+            Self::Commands => "向快速命令面板（Cmd/Ctrl+K）注册快捷草稿、复制文本或 HTTPS 链接动作",
+            Self::TerminalHover => "在鼠标悬停于终端文本时识别目标内容并展示只读信息卡片",
+            Self::HostProvider => {
+                "在后台发现并展示只读主机列表（无法访问凭据库密钥或修改 SSH 配置）"
+            }
+        }
+    }
 }
 
 /// Versioned manifest parsed from `<plugin_dir>/plugin.json` (`ADR-0006`).
