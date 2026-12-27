@@ -43,7 +43,7 @@ use crate::session_recorder::{
 };
 use crate::sftp_runtime::DesktopSftpRuntime;
 use crate::ssh_launch::SshLaunchConfig;
-use crate::tick::{OpenHostPaneOutcome, TickHost};
+use crate::tick::{LaunchWorkspacePresetOutcome, OpenHostPaneOutcome, TickHost};
 use crate::tunnel_runtime::DesktopTunnelRuntime;
 use crate::updater_runtime::{DesktopUpdaterRuntime, UpdaterConfig};
 use crate::vault_runtime::{VaultBootstrapConfig, VaultRuntime};
@@ -1653,6 +1653,24 @@ impl VaultHost for DesktopHost {
         self.vault.delete_snippet(snippet_id)
     }
 
+    fn workspace_presets(&self) -> Vec<app_kernel::WorkspacePresetRecord> {
+        self.vault.workspace_presets()
+    }
+
+    fn save_workspace_preset(
+        &mut self,
+        preset: app_kernel::WorkspacePresetRecord,
+    ) -> Result<app_kernel::WorkspacePresetId, String> {
+        self.vault.save_workspace_preset(preset)
+    }
+
+    fn delete_workspace_preset(
+        &mut self,
+        preset_id: app_kernel::WorkspacePresetId,
+    ) -> Result<bool, String> {
+        self.vault.delete_workspace_preset(preset_id)
+    }
+
     fn mark_vault_dirty(&mut self) {
         self.vault.mark_vault_dirty();
     }
@@ -1963,6 +1981,84 @@ impl TickHost for DesktopHost {
     ) -> Result<OpenHostPaneOutcome, String> {
         let launch = self.resolve_host_launch(host_id)?;
         self.open_pooled_pane_with_launch(launch, target)
+    }
+
+    fn launch_workspace_preset_tab(
+        &mut self,
+        preset: &app_kernel::WorkspacePresetRecord,
+    ) -> Result<LaunchWorkspacePresetOutcome, String> {
+        let out = self.layout.create_tab_from_preset(
+            preset.name.clone(),
+            &preset.root,
+            preset.focused_leaf_index,
+        );
+        let appearance = self.vault.terminal_appearance();
+        let mut panes = Vec::with_capacity(out.leaves.len());
+        for (pane_id, leaf) in out.leaves {
+            if let Some(host_id) = leaf.host_id {
+                match self.resolve_host_launch(host_id) {
+                    Ok(mut launch) => {
+                        if let Some(tmux) = leaf.tmux_session.clone() {
+                            launch.connect.auto_tmux_session = Some(tmux);
+                        }
+                        self.attach_pooled_pane(pane_id, out.tab_id, launch);
+                        if let Some(dir) = leaf.initial_dir
+                            && let Some(pane) = self.panes.get_mut(&pane_id)
+                        {
+                            pane.summary.cwd = Some(dir);
+                        }
+                        panes.push((pane_id, host_id));
+                    }
+                    Err(_) => {
+                        let mut runtime = Self::spawn_loopback_pane(
+                            &self.waker_slot,
+                            out.tab_id,
+                            pane_id,
+                            &self.default_host_label,
+                            self.default_environment,
+                            true,
+                            &appearance,
+                        );
+                        runtime.summary.host_id = host_id;
+                        runtime.summary.connected = false;
+                        runtime.summary.cwd = leaf.initial_dir;
+                        self.panes.insert(pane_id, runtime);
+                        panes.push((pane_id, host_id));
+                    }
+                }
+            } else {
+                let mut runtime = match Self::spawn_local_shell_pane(
+                    &self.waker_slot,
+                    out.tab_id,
+                    pane_id,
+                    true,
+                    &appearance,
+                ) {
+                    Ok(rt) => rt,
+                    Err(_) => Self::spawn_loopback_pane(
+                        &self.waker_slot,
+                        out.tab_id,
+                        pane_id,
+                        "本地终端",
+                        Environment::Dev,
+                        true,
+                        &appearance,
+                    ),
+                };
+                if let Some(dir) = leaf.initial_dir {
+                    runtime.summary.cwd = Some(dir);
+                }
+                self.panes.insert(pane_id, runtime);
+                panes.push((pane_id, LOCAL_SHELL_HOST_ID));
+            }
+        }
+        self.refresh_focused_metrics_poller();
+        Ok(LaunchWorkspacePresetOutcome {
+            tab_id: out.tab_id,
+            focused_pane_id: out.focused_pane_id,
+            panes,
+            visibility: out.visibility,
+        })
     }
 
     fn open_local_shell_tab(&mut self) -> Result<OpenHostPaneOutcome, String> {

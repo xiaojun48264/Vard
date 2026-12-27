@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use app_kernel::{
     AppCommand, AppEvent, Environment, GroupId, HostAuthMode, HostDraft, HostExplorerHost,
     HostGroupSummary, HostId, HostProxyMode, HostSummary, OpenHostTarget,
-    PluginCommandContribution, VaultHost,
+    PluginCommandContribution, VaultHost, WorkspacePresetId, WorkspacePresetSummary,
 };
 use rune::TextEdit;
 use rune_kit::shell::PaneState;
@@ -48,9 +48,11 @@ pub use view::{
     QUICK_CONNECT_LIST_KEY, QUICK_CONNECT_OVERLAY_KEY, QUICK_CONNECT_PANEL_KEY,
     QUICK_CONNECT_PILL_DEV_KEY, QUICK_CONNECT_PILL_JUMP_KEY, QUICK_CONNECT_PILL_PROD_KEY,
     QUICK_CONNECT_PILL_STAGING_KEY, QUICK_CONNECT_QUERY_KEY, SIDEBAR_ROW_HEIGHT,
-    build_host_editor_overlay, build_host_sidebar, build_host_sidebar_with_callbacks,
-    build_quick_connect_overlay, host_group_delete_btn_key, host_tree_row_key,
-    quick_connect_command_item_id, quick_connect_item_id,
+    WORKSPACE_PRESET_SAVE_BTN_KEY, WORKSPACE_PRESETS_SECTION_KEY, build_host_editor_overlay,
+    build_host_sidebar, build_host_sidebar_with_callbacks, build_quick_connect_overlay,
+    host_group_delete_btn_key, host_tree_row_key, quick_connect_command_item_id,
+    quick_connect_item_id, quick_connect_preset_item_id, workspace_preset_delete_btn_key,
+    workspace_preset_row_key,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -107,10 +109,17 @@ pub struct QuickConnectCommandMatch {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuickConnectPresetMatch {
+    pub preset: WorkspacePresetSummary,
+    pub score: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 #[allow(clippy::large_enum_variant)]
 pub enum QuickConnectEntry {
     Host(QuickConnectMatch),
     PluginCommand(QuickConnectCommandMatch),
+    WorkspacePreset(QuickConnectPresetMatch),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -157,6 +166,8 @@ pub enum HostExplorerAction {
         plugin_id: String,
         command_id: String,
     },
+    LaunchWorkspacePreset(WorkspacePresetId),
+    DeleteWorkspacePreset(WorkspacePresetId),
     ChooseQuickConnectItemId(String),
     OpenNewHostEditor {
         group_id: Option<GroupId>,
@@ -205,6 +216,7 @@ pub struct HostExplorerState {
     pub sidebar_pane: PaneState,
     hosts: Vec<HostSummary>,
     groups: Vec<HostGroupSummary>,
+    workspace_presets: Vec<WorkspacePresetSummary>,
     managed_export_enabled: bool,
     default_ssh_key_dir: Option<PathBuf>,
     collapsed_groups: HashSet<GroupId>,
@@ -240,6 +252,7 @@ impl HostExplorerState {
             sidebar_pane: PaneState::new(232.0).range(180.0, 360.0),
             hosts: Vec::new(),
             groups: Vec::new(),
+            workspace_presets: Vec::new(),
             managed_export_enabled: false,
             default_ssh_key_dir: None,
             collapsed_groups: HashSet::new(),
@@ -269,6 +282,11 @@ impl HostExplorerState {
     pub fn derive(&mut self, host: &dyn VaultHost) -> bool {
         let latest_hosts = host.host_summaries();
         let latest_groups = host.group_summaries();
+        let latest_presets: Vec<WorkspacePresetSummary> = host
+            .workspace_presets()
+            .into_iter()
+            .map(|p| p.summary())
+            .collect();
         let latest_export = host.vault_status().managed_export_enabled;
         let latest_key_dir = host.default_ssh_key_dir();
         let filter_changed = self.sidebar_filter_edit.text != self.last_sidebar_filter;
@@ -306,6 +324,7 @@ impl HostExplorerState {
 
         let source_changed = latest_hosts != self.hosts
             || latest_groups != self.groups
+            || latest_presets != self.workspace_presets
             || latest_export != self.managed_export_enabled
             || latest_key_dir != self.default_ssh_key_dir
             || filter_changed
@@ -317,6 +336,7 @@ impl HostExplorerState {
 
         self.hosts = latest_hosts;
         self.groups = latest_groups;
+        self.workspace_presets = latest_presets;
         self.managed_export_enabled = latest_export;
         self.default_ssh_key_dir = latest_key_dir;
         self.last_sidebar_filter = self.sidebar_filter_edit.text.clone();
@@ -331,7 +351,7 @@ impl HostExplorerState {
             &self.last_sidebar_filter,
         );
         let group_paths = tree::build_group_paths(&self.groups);
-        let (next_matches, next_command_matches, next_entries) =
+        let (next_matches, next_command_matches, mut next_entries) =
             search::compute_quick_connect_entries(
                 &self.hosts,
                 &group_paths,
@@ -339,6 +359,16 @@ impl HostExplorerState {
                 &self.quick_connect_query,
                 &self.active_pills,
             );
+        if !self.workspace_presets.is_empty() {
+            let preset_matches = search::compute_quick_connect_preset_matches(
+                &self.workspace_presets,
+                &self.quick_connect_query,
+                &self.active_pills,
+            );
+            for pm in preset_matches {
+                next_entries.push(QuickConnectEntry::WorkspacePreset(pm));
+            }
+        }
 
         let clamped_active = if next_entries.is_empty() {
             0
@@ -360,6 +390,10 @@ impl HostExplorerState {
         self.quick_connect_active = clamped_active;
 
         changed
+    }
+
+    pub fn workspace_presets(&self) -> &[WorkspacePresetSummary] {
+        &self.workspace_presets
     }
 
     /// Opens the `Cmd/Ctrl+K` Quick Connect modal (resets query and active selection).
@@ -601,7 +635,28 @@ impl HostExplorerState {
                 });
                 true
             }
+            HostExplorerAction::LaunchWorkspacePreset(preset_id) => {
+                self.quick_connect_open = false;
+                self.derive_dirty = true;
+                host.push_command(AppCommand::LaunchWorkspacePreset { preset_id });
+                true
+            }
+            HostExplorerAction::DeleteWorkspacePreset(preset_id) => {
+                self.derive_dirty = true;
+                host.push_command(AppCommand::DeleteWorkspacePreset { preset_id });
+                true
+            }
             HostExplorerAction::ChooseQuickConnectItemId(item_id) => {
+                if let Some(preset_id) = item_id
+                    .strip_prefix("qc-preset-")
+                    .and_then(|rest| rest.parse::<u64>().ok())
+                    .map(WorkspacePresetId)
+                {
+                    self.quick_connect_open = false;
+                    self.derive_dirty = true;
+                    host.push_command(AppCommand::LaunchWorkspacePreset { preset_id });
+                    return true;
+                }
                 if let Some(host_id) = item_id
                     .strip_prefix("qc-host-")
                     .and_then(|rest| rest.parse::<u64>().ok())
@@ -1114,6 +1169,13 @@ impl HostExplorerState {
                             pane_id: None,
                             plugin_id: selected.command.plugin_id,
                             action: selected.command.action,
+                        });
+                    }
+                    Some(QuickConnectEntry::WorkspacePreset(selected)) => {
+                        self.quick_connect_open = false;
+                        self.derive_dirty = true;
+                        host.push_command(AppCommand::LaunchWorkspacePreset {
+                            preset_id: selected.preset.id,
                         });
                     }
                     None => {}

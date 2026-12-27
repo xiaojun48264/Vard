@@ -150,6 +150,14 @@ pub const SETTINGS_OSC52_READ_PROD_SWITCH_KEY: &str = "settings-osc52-read-prod-
 pub const TERMINAL_ERGONOMICS_NOTICE_BANNER_KEY: &str = "vard-terminal-ergonomics-notice";
 pub const TERMINAL_ERGONOMICS_NOTICE_DISMISS_BTN_KEY: &str =
     "vard-terminal-ergonomics-notice-dismiss-btn";
+pub const WORKSPACE_PRESET_MODAL_KEY: &str = "vard-workspace-preset-modal";
+pub const WORKSPACE_PRESET_NAME_INPUT_KEY: &str = "vard-workspace-preset-name-input";
+pub const WORKSPACE_PRESET_CONFIRM_BTN_KEY: &str = "vard-workspace-preset-confirm-btn";
+pub const WORKSPACE_PRESET_CANCEL_BTN_KEY: &str = "vard-workspace-preset-cancel-btn";
+
+pub fn workspace_preset_tunnel_switch_key(tunnel_id: app_kernel::TunnelId) -> String {
+    format!("vard-workspace-preset-tunnel-{}", tunnel_id.0)
+}
 
 /// Returns the deterministic element key for a background command alert threshold option.
 pub fn settings_cmd_alert_threshold_btn_key(secs: u64) -> String {
@@ -937,6 +945,7 @@ pub struct DesktopShellUi {
     pub delete_confirm: Option<DeleteConfirmState>,
     pub plugin_trust_dialog: Option<PluginTrustDialogState>,
     pub update_restart_confirm: Option<UpdateRestartConfirmState>,
+    pub workspace_preset_modal: Option<WorkspacePresetModalState>,
     pub connection_stage: Option<ConnectionUiStage>,
     pub term_font_size: f32,
     pub terminal_font_family_edit: TextEdit,
@@ -972,6 +981,9 @@ impl DesktopShellUi {
 
     pub fn close_topmost_overlay(&mut self) -> bool {
         if self.update_restart_confirm.take().is_some() {
+            return true;
+        }
+        if self.workspace_preset_modal.take().is_some() {
             return true;
         }
         if self.delete_confirm.take().is_some() {
@@ -10102,4 +10114,264 @@ fn push_centered_modal_opts(
 
     overlays.push(scrim);
     overlays.push(layer_box);
+}
+
+/// Modal state for saving the active **Tab** layout as a named Vault workspace preset.
+#[derive(Clone, Debug, Default)]
+pub struct WorkspacePresetModalState {
+    pub name_edit: TextEdit,
+    pub selected_tunnels: Vec<app_kernel::TunnelId>,
+    pub validation_error: Option<String>,
+}
+
+impl WorkspacePresetModalState {
+    pub fn open_for(default_name: String, default_tunnels: Vec<app_kernel::TunnelId>) -> Self {
+        let mut name_edit = TextEdit::default();
+        name_edit.replace_text(&default_name);
+        Self {
+            name_edit,
+            selected_tunnels: default_tunnels,
+            validation_error: None,
+        }
+    }
+}
+
+pub fn build_workspace_preset_modal(
+    modal: &WorkspacePresetModalState,
+    tunnels: &[app_kernel::TunnelSpec],
+    tokens: &EnvironmentTokens,
+    overlays: &mut Vec<El>,
+) {
+    let name_input = TextInput::new(&modal.name_edit)
+        .label("预设名称")
+        .placeholder("例如：生产巡检三联屏")
+        .plain()
+        .width(None)
+        .height(24.0)
+        .text_style(TextStyle::new(12.0, 400.0).lh(18.0))
+        .on_edit(|app: &mut DesktopApp| {
+            &mut app
+                .app_state
+                .shell_ui
+                .workspace_preset_modal
+                .as_mut()
+                .expect("workspace preset modal open")
+                .name_edit
+        })
+        .on_change(|app: &mut DesktopApp, _tx: &mut Tx| {
+            if let Some(m) = app.app_state.shell_ui.workspace_preset_modal.as_mut() {
+                m.validation_error = None;
+            }
+        })
+        .on_submit(|app: &mut DesktopApp, tx: &mut Tx| {
+            if let Some(m) = app.app_state.shell_ui.workspace_preset_modal.as_ref() {
+                let name = m.name_edit.text.trim().to_owned();
+                let tunnel_ids = m.selected_tunnels.clone();
+                app.dispatch_input(
+                    crate::TickInput::Command(AppCommand::SaveCurrentTabAsWorkspacePreset {
+                        name,
+                        tunnel_ids,
+                    }),
+                    tx,
+                );
+            }
+        })
+        .build(&tokens.kit);
+
+    let mut body = col()
+        .w_full()
+        .gap(10.0)
+        .child(
+            text("将当前标签页的精确分屏拓扑、已分配主机及关联隧道保存到凭据库，支持从侧边栏或 Cmd+K 一键启动。")
+                .font(TextStyle::new(11.5, 400.0))
+                .color(tokens.fg_muted)
+                .w_full()
+                .wrap(),
+        )
+        .child(
+            col()
+                .w_full()
+                .gap(4.0)
+                .child(
+                    text("预设名称")
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(tokens.fg_secondary),
+                )
+                .child(
+                    el().key(WORKSPACE_PRESET_NAME_INPUT_KEY)
+                        .w_full()
+                        .h(30.0)
+                        .px(8.0)
+                        .radius(5.0)
+                        .fill(tokens.chrome_bg)
+                        .border(1.0, tokens.border_strong)
+                        .child(name_input),
+                ),
+        );
+
+    if !tunnels.is_empty() {
+        let mut tunnel_list = col().w_full().gap(6.0);
+        for spec in tunnels.iter().take(8) {
+            let tid = spec.id;
+            let checked = modal.selected_tunnels.contains(&tid);
+            let sw = app_kit::square_switch(checked, tokens)
+                .key(workspace_preset_tunnel_switch_key(tid))
+                .label(format!("关联隧道 {}", spec.name))
+                .hide_label()
+                .on_toggle_tx(move |app: &mut DesktopApp, _tx: &mut Tx| {
+                    if let Some(m) = app.app_state.shell_ui.workspace_preset_modal.as_mut() {
+                        if let Some(pos) = m.selected_tunnels.iter().position(|&id| id == tid) {
+                            m.selected_tunnels.remove(pos);
+                        } else {
+                            m.selected_tunnels.push(tid);
+                        }
+                    }
+                })
+                .build(&tokens.kit);
+            tunnel_list = tunnel_list.child(
+                row()
+                    .w_full()
+                    .h(26.0)
+                    .px(8.0)
+                    .gap(8.0)
+                    .items_center()
+                    .radius(5.0)
+                    .fill(tokens.chrome_bg)
+                    .border(1.0, tokens.border_hairline)
+                    .child(sw)
+                    .child(
+                        text(spec.name.clone())
+                            .font(TextStyle::new(11.5, 500.0))
+                            .color(tokens.terminal_fg)
+                            .truncate()
+                            .w(0.0)
+                            .grow(1.0)
+                            .min_w(0.0),
+                    ),
+            );
+        }
+        body = body.child(
+            col()
+                .w_full()
+                .gap(5.0)
+                .child(
+                    text("启动时自动开启的关联隧道")
+                        .font(TextStyle::new(11.0, 500.0))
+                        .color(tokens.fg_secondary),
+                )
+                .child(tunnel_list),
+        );
+    }
+
+    if let Some(err) = &modal.validation_error {
+        body = body.child(
+            text(err.clone())
+                .font(TextStyle::new(11.0, 500.0))
+                .color(tokens.err_fg)
+                .w_full()
+                .wrap(),
+        );
+    }
+
+    let cancel_btn = el()
+        .key(WORKSPACE_PRESET_CANCEL_BTN_KEY)
+        .role("button")
+        .label("取消")
+        .h(28.0)
+        .px(12.0)
+        .radius(6.0)
+        .items_center()
+        .justify_center()
+        .fill(tokens.chrome_bg)
+        .border(1.0, tokens.border_strong)
+        .hover_fill(tokens.hover_bg)
+        .on_press(|app: &mut DesktopApp, _tx: &mut Tx| {
+            app.app_state.shell_ui.workspace_preset_modal = None;
+        })
+        .child(
+            text("取消")
+                .font(TextStyle::new(11.5, 500.0))
+                .color(tokens.terminal_fg),
+        );
+
+    let confirm_btn = el()
+        .key(WORKSPACE_PRESET_CONFIRM_BTN_KEY)
+        .role("button")
+        .label("保存预设")
+        .h(28.0)
+        .px(14.0)
+        .radius(6.0)
+        .items_center()
+        .justify_center()
+        .fill(tokens.btn_primary_bg)
+        .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+            if let Some(m) = app.app_state.shell_ui.workspace_preset_modal.as_ref() {
+                let name = m.name_edit.text.trim().to_owned();
+                let tunnel_ids = m.selected_tunnels.clone();
+                app.dispatch_input(
+                    crate::TickInput::Command(AppCommand::SaveCurrentTabAsWorkspacePreset {
+                        name,
+                        tunnel_ids,
+                    }),
+                    tx,
+                );
+            }
+        })
+        .child(
+            text("保存预设")
+                .font(TextStyle::new(11.5, 600.0))
+                .color(tokens.btn_primary_fg),
+        );
+
+    let card = col()
+        .key(WORKSPACE_PRESET_MODAL_KEY)
+        .w(440.0)
+        .max_h(520.0)
+        .shrink()
+        .min_h(0.0)
+        .radius(12.0)
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_strong)
+        .clip_soft(12.0)
+        .child(
+            row().w_full().h(44.0).px(16.0).items_center().child(
+                text("保存当前布局为预设")
+                    .font(TextStyle::new(13.5, 600.0))
+                    .color(tokens.terminal_fg)
+                    .grow(1.0),
+            ),
+        )
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(
+            el().w_full()
+                .shrink()
+                .min_h(0.0)
+                .px(16.0)
+                .py(12.0)
+                .scroll(ScrollSpec::default())
+                .child(body),
+        )
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(
+            row()
+                .w_full()
+                .h(46.0)
+                .px(16.0)
+                .gap(8.0)
+                .items_center()
+                .justify_end()
+                .child(cancel_btn)
+                .child(confirm_btn),
+        );
+
+    push_centered_modal_opts(
+        WORKSPACE_PRESET_MODAL_KEY,
+        card,
+        tokens,
+        false,
+        |app, _tx| {
+            app.app_state.shell_ui.workspace_preset_modal = None;
+        },
+        overlays,
+    );
 }

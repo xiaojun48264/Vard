@@ -2,9 +2,14 @@
 
 use std::collections::HashMap;
 
-use app_kernel::{Environment, GroupId, HostSummary, PluginCommandContribution};
+use app_kernel::{
+    Environment, GroupId, HostSummary, PluginCommandContribution, WorkspacePresetSummary,
+};
 
-use crate::{FilterPill, QuickConnectCommandMatch, QuickConnectEntry, QuickConnectMatch};
+use crate::{
+    FilterPill, QuickConnectCommandMatch, QuickConnectEntry, QuickConnectMatch,
+    QuickConnectPresetMatch,
+};
 
 #[derive(Debug, Default)]
 struct ParsedQuery {
@@ -213,11 +218,17 @@ pub fn compute_quick_connect_entries(
                 QuickConnectEntry::PluginCommand(c) => {
                     (c.score, 1u8, c.command.title.to_ascii_lowercase())
                 }
+                QuickConnectEntry::WorkspacePreset(p) => {
+                    (p.score, 2u8, p.preset.name.to_ascii_lowercase())
+                }
             };
             let (b_score, b_kind_rank, b_label) = match b {
                 QuickConnectEntry::Host(m) => (m.score, 0u8, m.host.label.to_ascii_lowercase()),
                 QuickConnectEntry::PluginCommand(c) => {
                     (c.score, 1u8, c.command.title.to_ascii_lowercase())
+                }
+                QuickConnectEntry::WorkspacePreset(p) => {
+                    (p.score, 2u8, p.preset.name.to_ascii_lowercase())
                 }
             };
             b_score
@@ -228,6 +239,57 @@ pub fn compute_quick_connect_entries(
     }
 
     (host_matches, command_matches, entries)
+}
+
+/// Computes fuzzy matches across Vault-persisted workspace layout presets for `Cmd/Ctrl+K`.
+pub fn compute_quick_connect_preset_matches(
+    presets: &[WorkspacePresetSummary],
+    query: &str,
+    active_pills: &[FilterPill],
+) -> Vec<QuickConnectPresetMatch> {
+    let parsed = parse_query(query, active_pills);
+    let host_only_filters = !parsed.environments.is_empty()
+        || parsed.require_jump_chain
+        || !parsed.tag_filters.is_empty();
+    if host_only_filters {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for preset in presets {
+        let mut total_score = 0i32;
+        let mut all_matched = true;
+        for term in &parsed.terms {
+            let best = fuzzy_score(term, &preset.name)
+                .map(|s| s + 60)
+                .or_else(|| fuzzy_score(term, "预设").map(|s| s + 30))
+                .or_else(|| fuzzy_score(term, "preset").map(|s| s + 30))
+                .or_else(|| fuzzy_score(term, "布局").map(|s| s + 30));
+            if let Some(s) = best {
+                total_score = total_score.saturating_add(s);
+            } else {
+                all_matched = false;
+                break;
+            }
+        }
+        if all_matched {
+            out.push(QuickConnectPresetMatch {
+                preset: preset.clone(),
+                score: total_score,
+            });
+        }
+    }
+    out.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| {
+                a.preset
+                    .name
+                    .to_ascii_lowercase()
+                    .cmp(&b.preset.name.to_ascii_lowercase())
+            })
+            .then_with(|| a.preset.id.cmp(&b.preset.id))
+    });
+    out
 }
 
 fn score_plugin_command_term(term: &str, cmd: &PluginCommandContribution) -> Option<i32> {

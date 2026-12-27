@@ -244,6 +244,15 @@ pub struct OpenHostPaneOutcome {
     pub visibility: WorkspaceVisibilityDiff,
 }
 
+/// Result of instantiating a saved workspace layout preset as a new **Tab**.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchWorkspacePresetOutcome {
+    pub tab_id: TabId,
+    pub focused_pane_id: PaneId,
+    pub panes: Vec<(PaneId, HostId)>,
+    pub visibility: WorkspaceVisibilityDiff,
+}
+
 /// Tier-4 host seam required by the 4-phase tick loop and central `AppCommand` router.
 ///
 /// Keeping `send_vt_control` and `try_send_pty` here (rather than on Tier-2 `TerminalHost`)
@@ -321,6 +330,15 @@ pub trait TickHost:
     /// Opens a native OS local shell **Tab** (`ConPTY` / `openpty`) tagged `本地终端`.
     fn open_local_shell_tab(&mut self) -> Result<OpenHostPaneOutcome, String> {
         Err("opening local shell tab is not supported by this host".to_owned())
+    }
+
+    /// Creates a new **Tab** reproducing the exact split-pane topology from `preset` and connects
+    /// each leaf's assigned **Host**.
+    fn launch_workspace_preset_tab(
+        &mut self,
+        _preset: &app_kernel::WorkspacePresetRecord,
+    ) -> Result<LaunchWorkspacePresetOutcome, String> {
+        Err("launching workspace presets is not supported by this host".to_owned())
     }
 
     /// Manually starts or stops asciinema v2 (`.cast`) session recording for `pane_id`.
@@ -1048,6 +1066,7 @@ impl AppState {
         self.shell_ui.delete_confirm.is_some()
             || self.shell_ui.plugin_trust_dialog.is_some()
             || self.shell_ui.update_restart_confirm.is_some()
+            || self.shell_ui.workspace_preset_modal.is_some()
             || self.shell_ui.vault_backup.is_open()
             || self.shell_ui.settings_open
             || self.shell_ui.ssh_diag_open
@@ -1794,6 +1813,12 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
             cwd: s.cwd,
             connected: s.connected,
         });
+    let available_sftp_hosts: Vec<(HostId, String)> = host
+        .host_summaries()
+        .into_iter()
+        .map(|h| (h.host_id, h.alias))
+        .collect();
+    changed |= state.sftp.set_available_hosts(available_sftp_hosts);
     changed |= state.sftp.derive_focused_pane(sftp_ctx.as_ref(), host);
 
     let any_drawer_open = state.shell_ui.right_drawer_tab.is_some()
@@ -4269,6 +4294,8 @@ fn route_command(
         | AppCommand::SftpUploadFiles { .. }
         | AppCommand::SftpDownloadFile { .. }
         | AppCommand::SftpDownloadDir { .. }
+        | AppCommand::SftpTransferHostToHost { .. }
+        | AppCommand::SftpListLocalDir { .. }
         | AppCommand::SftpResumeTransfer { .. }
         | AppCommand::SftpCancelTransfer { .. }
         | AppCommand::SftpOpenRemoteEdit { .. }
@@ -4311,6 +4338,178 @@ fn route_command(
                 other => other,
             };
             host.handle_sftp_command(cmd)
+        }
+        AppCommand::SaveCurrentTabAsWorkspacePreset { name, tunnel_ids } => {
+            let notice_pane = state.focused_pane_id.unwrap_or(PaneId(0));
+            let Some(active_tab) = state.workspace_layout.active_tab().cloned() else {
+                state.terminal_notice = Some(TerminalErgonomicsNotice {
+                    pane_id: notice_pane,
+                    tone: TerminalNoticeTone::Warning,
+                    badge: "工作区预设".to_owned(),
+                    message: "当前没有可保存的活动标签页".to_owned(),
+                    created_at_secs: now_secs,
+                });
+                return true;
+            };
+            let host_summaries = host.host_summaries();
+            let pane_ids = active_tab.root.pane_ids();
+            let focused_leaf_index = pane_ids
+                .iter()
+                .position(|&pid| pid == active_tab.focused_pane_id)
+                .unwrap_or(0);
+            let root = app_kernel::WorkspacePresetNode::from_split_node(
+                &active_tab.root,
+                &mut |pane_id| {
+                    if let Some(summary) = host.pane_summary(pane_id) {
+                        if summary.is_local_shell() {
+                            app_kernel::WorkspacePresetLeaf {
+                                host_id: None,
+                                initial_dir: summary.cwd,
+                                tmux_session: None,
+                            }
+                        } else {
+                            let tmux_session = host_summaries
+                                .iter()
+                                .find(|h| h.host_id == summary.host_id)
+                                .and_then(|h| h.auto_tmux_session.clone());
+                            app_kernel::WorkspacePresetLeaf {
+                                host_id: Some(summary.host_id),
+                                initial_dir: summary.cwd,
+                                tmux_session,
+                            }
+                        }
+                    } else {
+                        app_kernel::WorkspacePresetLeaf::default()
+                    }
+                },
+            );
+            let record = app_kernel::WorkspacePresetRecord {
+                id: app_kernel::WorkspacePresetId(0),
+                name: name.clone(),
+                root,
+                focused_leaf_index,
+                tunnel_ids,
+            };
+            match host.save_workspace_preset(record) {
+                Ok(_) => {
+                    host.mark_vault_dirty();
+                    state.shell_ui.workspace_preset_modal = None;
+                    state.terminal_notice = Some(TerminalErgonomicsNotice {
+                        pane_id: notice_pane,
+                        tone: TerminalNoticeTone::Info,
+                        badge: "工作区预设".to_owned(),
+                        message: format!("已保存工作区预设「{}」", name.trim()),
+                        created_at_secs: now_secs,
+                    });
+                }
+                Err(err) => {
+                    if let Some(modal) = state.shell_ui.workspace_preset_modal.as_mut() {
+                        modal.validation_error = Some(err);
+                    } else {
+                        state.terminal_notice = Some(TerminalErgonomicsNotice {
+                            pane_id: notice_pane,
+                            tone: TerminalNoticeTone::Warning,
+                            badge: "工作区预设".to_owned(),
+                            message: err,
+                            created_at_secs: now_secs,
+                        });
+                    }
+                }
+            }
+            true
+        }
+        AppCommand::LaunchWorkspacePreset { preset_id } => {
+            let notice_pane = state.focused_pane_id.unwrap_or(PaneId(0));
+            let Some(preset) = host
+                .workspace_presets()
+                .into_iter()
+                .find(|p| p.id == preset_id)
+            else {
+                state.terminal_notice = Some(TerminalErgonomicsNotice {
+                    pane_id: notice_pane,
+                    tone: TerminalNoticeTone::Warning,
+                    badge: "工作区预设".to_owned(),
+                    message: "未找到对应的工作区预设".to_owned(),
+                    created_at_secs: now_secs,
+                });
+                return true;
+            };
+            match host.launch_workspace_preset_tab(&preset) {
+                Ok(out) => {
+                    let appearance = state.terminal_appearance.clone();
+                    for &(pane_id, host_id) in &out.panes {
+                        let focused = pane_id == out.focused_pane_id;
+                        state.terminals.insert(
+                            pane_id,
+                            TerminalSurfaceState::with_initial_state_and_appearance(
+                                pane_id,
+                                true,
+                                focused,
+                                appearance.clone(),
+                            ),
+                        );
+                        let _ = host.send_vt_control(
+                            pane_id,
+                            VtControl::ApplyAppearance(Box::new(vt_appearance_config_from(
+                                &appearance,
+                            ))),
+                        );
+                        if host_id != app_kernel::LOCAL_SHELL_HOST_ID {
+                            state
+                                .host_transport_states
+                                .entry(host_id)
+                                .or_insert(TransportSessionState::Connecting);
+                        }
+                    }
+                    apply_visibility_diff(state, host, &out.visibility);
+                    sync_layout_projection(state, host);
+                    sync_focus_flags(state, Some(out.focused_pane_id));
+                    host.mark_layout_dirty();
+                    state.shell_ui.launch_mode = false;
+                    state.shell_ui.connection_stage = None;
+                    init_new_tab_right_drawer(state, host, out.tab_id);
+                    TerminalHost::emit_event(
+                        host,
+                        AppEvent::TabCreated {
+                            tab_id: out.tab_id,
+                            pane_id: out.focused_pane_id,
+                        },
+                    );
+                    for tunnel_id in preset.tunnel_ids {
+                        TerminalHost::push_command(host, AppCommand::TunnelStart { tunnel_id });
+                    }
+                    state.terminal_notice = Some(TerminalErgonomicsNotice {
+                        pane_id: out.focused_pane_id,
+                        tone: TerminalNoticeTone::Info,
+                        badge: "工作区预设".to_owned(),
+                        message: format!("已启动工作区预设「{}」", preset.name),
+                        created_at_secs: now_secs,
+                    });
+                }
+                Err(err) => {
+                    state.terminal_notice = Some(TerminalErgonomicsNotice {
+                        pane_id: notice_pane,
+                        tone: TerminalNoticeTone::Warning,
+                        badge: "工作区预设".to_owned(),
+                        message: err,
+                        created_at_secs: now_secs,
+                    });
+                }
+            }
+            true
+        }
+        AppCommand::DeleteWorkspacePreset { preset_id } => {
+            if let Ok(true) = host.delete_workspace_preset(preset_id) {
+                host.mark_vault_dirty();
+                state.terminal_notice = Some(TerminalErgonomicsNotice {
+                    pane_id: state.focused_pane_id.unwrap_or(PaneId(0)),
+                    tone: TerminalNoticeTone::Info,
+                    badge: "工作区预设".to_owned(),
+                    message: "已删除工作区预设".to_owned(),
+                    created_at_secs: now_secs,
+                });
+            }
+            true
         }
         AppCommand::SetMetricsEnabled(enabled) => {
             let _ = state.metrics_bar.set_enabled(enabled);
@@ -5720,6 +5919,7 @@ fn collect_update_restart_blockers(
             let dir = match transfer.direction {
                 app_kernel::SftpTransferDirection::Upload => "上传",
                 app_kernel::SftpTransferDirection::Download => "下载",
+                app_kernel::SftpTransferDirection::HostToHost => "主机直传",
             };
             active_transfers.push(format!("{dir} {}", transfer.remote_path));
         }

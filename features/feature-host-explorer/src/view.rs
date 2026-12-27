@@ -38,6 +38,20 @@ pub const HOST_SIDEBAR_NEW_HOST_BTN_KEY: &str = "host-explorer-new-host-btn";
 pub const HOST_SIDEBAR_NEW_GROUP_BTN_KEY: &str = "host-explorer-new-group-btn";
 pub const HOST_SIDEBAR_FILTER_INPUT_KEY: &str = "host-explorer-filter-input";
 pub const HOST_SIDEBAR_VARD_CONF_BTN_KEY: &str = "host-explorer-vard-conf-btn";
+pub const WORKSPACE_PRESETS_SECTION_KEY: &str = "vard-workspace-presets-section";
+pub const WORKSPACE_PRESET_SAVE_BTN_KEY: &str = "vard-workspace-preset-save-btn";
+
+pub fn workspace_preset_row_key(preset_id: app_kernel::WorkspacePresetId) -> String {
+    format!("vard-workspace-preset-{}", preset_id.0)
+}
+
+pub fn workspace_preset_delete_btn_key(preset_id: app_kernel::WorkspacePresetId) -> String {
+    format!("vard-workspace-preset-del-{}", preset_id.0)
+}
+
+pub fn quick_connect_preset_item_id(preset_id: app_kernel::WorkspacePresetId) -> String {
+    format!("qc-preset-{}", preset_id.0)
+}
 pub const QUICK_CONNECT_OVERLAY_KEY: &str = "quick-connect-overlay";
 pub const QUICK_CONNECT_PANEL_KEY: &str = "quick-connect-panel";
 pub const QUICK_CONNECT_QUERY_KEY: &str = "quick-connect-query";
@@ -127,6 +141,7 @@ pub type HostTreeContextHandler<S> = Rc<dyn Fn(&mut S, HostTreeContextTarget, [f
 pub struct HostSidebarCallbacks<S: 'static> {
     pub on_context_menu: Option<HostTreeContextHandler<S>>,
     pub on_open_vard_conf_diag: Option<TxHandler>,
+    pub on_save_workspace_preset: Option<TxHandler>,
 }
 
 impl<S: 'static> Default for HostSidebarCallbacks<S> {
@@ -134,6 +149,7 @@ impl<S: 'static> Default for HostSidebarCallbacks<S> {
         Self {
             on_context_menu: None,
             on_open_vard_conf_diag: None,
+            on_save_workspace_preset: None,
         }
     }
 }
@@ -436,6 +452,135 @@ pub fn build_host_sidebar_with_callbacks<S: 'static>(
                     .color(tokens.fg_secondary)
                     .truncate(),
             ),
+        );
+    }
+
+    // ---- Workspace Layout Presets Section ----
+    let presets = explorer.workspace_presets();
+    if callbacks.on_save_workspace_preset.is_some() || !presets.is_empty() {
+        let mut save_btn = el()
+            .key(WORKSPACE_PRESET_SAVE_BTN_KEY)
+            .role("button")
+            .label("保存当前布局为预设")
+            .px(6.0)
+            .py(2.0)
+            .radius(4.0)
+            .fill(tokens.surface_bg)
+            .border(1.0, tokens.border_hairline)
+            .hover_fill(tokens.hover_bg)
+            .child(
+                text("保存布局")
+                    .font(TextStyle::new(10.0, 500.0))
+                    .color(tokens.fg_secondary)
+                    .single_line(),
+            );
+        if let Some(h) = callbacks.on_save_workspace_preset {
+            save_btn = save_btn.on_press(h);
+        }
+
+        let mut presets_col = col()
+            .key(WORKSPACE_PRESETS_SECTION_KEY)
+            .w_full()
+            .px(10.0)
+            .py(6.0)
+            .gap(4.0)
+            .child(
+                row()
+                    .w_full()
+                    .items_center()
+                    .gap(6.0)
+                    .child(
+                        text("工作区预设")
+                            .font(TextStyle::new(10.5, 600.0))
+                            .color(tokens.fg_muted)
+                            .grow(1.0)
+                            .truncate(),
+                    )
+                    .child(save_btn),
+            );
+
+        for preset in presets.iter().take(6) {
+            let pid = preset.id;
+            let dispatch_launch = Rc::clone(&dispatch);
+            let dispatch_delete = Rc::clone(&dispatch);
+            let meta = if preset.tunnel_ids.is_empty() {
+                format!("{} 窗格", preset.pane_count)
+            } else {
+                format!(
+                    "{} 窗格 · {} 隧道",
+                    preset.pane_count,
+                    preset.tunnel_ids.len()
+                )
+            };
+            presets_col = presets_col.child(
+                row()
+                    .w_full()
+                    .h(24.0)
+                    .px(6.0)
+                    .gap(4.0)
+                    .items_center()
+                    .radius(4.0)
+                    .hover_fill(tokens.hover_bg)
+                    .child(
+                        row()
+                            .key(workspace_preset_row_key(pid))
+                            .role("button")
+                            .label(format!("启动预设 {}", preset.name))
+                            .w(0.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .h_full()
+                            .gap(6.0)
+                            .items_center()
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
+                                dispatch_launch(
+                                    s,
+                                    HostExplorerAction::LaunchWorkspacePreset(pid),
+                                    tx,
+                                );
+                            })
+                            .child(
+                                text(preset.name.clone())
+                                    .font(TextStyle::new(11.0, 500.0))
+                                    .color(tokens.terminal_fg)
+                                    .truncate()
+                                    .w(0.0)
+                                    .grow(1.0)
+                                    .min_w(0.0),
+                            )
+                            .child(
+                                text(meta)
+                                    .font(TextStyle::new(9.5, 400.0).mono())
+                                    .color(tokens.fg_muted)
+                                    .single_line(),
+                            ),
+                    )
+                    .child(
+                        el().key(workspace_preset_delete_btn_key(pid))
+                            .role("button")
+                            .label(format!("删除预设 {}", preset.name))
+                            .size(18.0, 18.0)
+                            .radius(3.0)
+                            .items_center()
+                            .justify_center()
+                            .hover_fill(tokens.active_bg)
+                            .on_press(move |s: &mut S, tx: &mut Tx| {
+                                dispatch_delete(
+                                    s,
+                                    HostExplorerAction::DeleteWorkspacePreset(pid),
+                                    tx,
+                                );
+                            })
+                            .child(icon(&icons::CLOSE, 9.0).color(tokens.fg_muted)),
+                    ),
+            );
+        }
+
+        sidebar = sidebar.footer(
+            col()
+                .w_full()
+                .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+                .child(presets_col),
         );
     }
 
@@ -980,6 +1125,13 @@ pub fn build_quick_connect_overlay<S: 'static>(
                             tx,
                         );
                     }
+                    Some(QuickConnectEntry::WorkspacePreset(p)) => {
+                        d_qc_key(
+                            s,
+                            HostExplorerAction::LaunchWorkspacePreset(p.preset.id),
+                            tx,
+                        );
+                    }
                     None => {}
                 }
                 true
@@ -1153,6 +1305,68 @@ pub fn build_quick_connect_overlay<S: 'static>(
                     )
                     .child(trailing);
                 PopupItem::new(item_id, &c.command.title).label_with(inner_pill)
+            }
+            QuickConnectEntry::WorkspacePreset(p) => {
+                let item_id = quick_connect_preset_item_id(p.preset.id);
+                let is_active = idx == active_idx;
+                let desc = if p.preset.tunnel_ids.is_empty() {
+                    format!("{} 个窗格", p.preset.pane_count)
+                } else {
+                    format!(
+                        "{} 个窗格 · {} 条隧道",
+                        p.preset.pane_count,
+                        p.preset.tunnel_ids.len()
+                    )
+                };
+                let trailing = row()
+                    .gap(5.0)
+                    .items_center()
+                    .child(mini_pill(
+                        format!("qc-preset-badge-{}", p.preset.id.0),
+                        "工作区预设",
+                        tokens.active_bg,
+                        tokens.fg_secondary,
+                    ))
+                    .child(
+                        text("启动")
+                            .font(TextStyle::new(10.5, 400.0))
+                            .color(tokens.fg_muted),
+                    );
+                let inner_pill = row()
+                    .key(EnvironmentTokens::popup_option_pill_key(
+                        QUICK_CONNECT_LIST_KEY,
+                        &item_id,
+                    ))
+                    .w_full()
+                    .min_w(0.0)
+                    .h(QUICK_CONNECT_OPTION_PILL_HEIGHT)
+                    .px(8.0)
+                    .gap(8.0)
+                    .items_center()
+                    .radius(tokens.kit.radius.sm)
+                    .fill(if is_active {
+                        tokens.hover_bg
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover_fill(tokens.hover_bg)
+                    .child(
+                        text(p.preset.name.clone())
+                            .font(TextStyle::new(12.5, 500.0))
+                            .color(tokens.terminal_fg)
+                            .shrink()
+                            .truncate(),
+                    )
+                    .child(
+                        text(desc)
+                            .font(TextStyle::new(11.5, 400.0))
+                            .color(tokens.fg_muted)
+                            .grow(1.0)
+                            .shrink()
+                            .truncate(),
+                    )
+                    .child(trailing);
+                PopupItem::new(item_id, &p.preset.name).label_with(inner_pill)
             }
         })
         .collect();

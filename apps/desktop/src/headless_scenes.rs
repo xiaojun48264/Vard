@@ -90,6 +90,11 @@ pub static HEADLESS_SCENES: &[HeadlessSceneEntry] = &[
         "design-plugin-trust-dialog",
         scene_design_plugin_trust_dialog,
     ),
+    (
+        "design-workspace-preset-modal",
+        scene_design_workspace_preset_modal,
+    ),
+    ("design-sftp-dual-pane", scene_design_sftp_dual_pane),
 ];
 
 /// Path 1: Multi-**Tab** `TabStrip` + nested `SplitPane` (`dev` | (`prod` / `staging`)) inside
@@ -1143,6 +1148,8 @@ pub fn scene_design_drawer_sftp(app: &mut DesktopApp) {
             direction: SftpTransferDirection::Upload,
             local_path: PathBuf::from("nginx.conf"),
             remote_path: "/etc/nginx/nginx.conf".to_owned(),
+            peer_host_id: None,
+            peer_remote_path: None,
             bytes_transferred: 1_920,
             total_bytes: Some(2_840),
             resumed_from_offset: 0,
@@ -1511,4 +1518,92 @@ pub fn scene_design_plugin_trust_dialog(app: &mut DesktopApp) {
         is_reapproval: false,
     });
     app.step_tick_for_test(3.0 / 60.0);
+}
+
+/// Deterministic in-memory scene: Workspace Layout Presets sidebar + Save Preset modal with linked
+/// Tunnels.
+pub fn scene_design_workspace_preset_modal(app: &mut DesktopApp) {
+    setup_design_split_prod(app, true);
+    let hid = app.host.summary().host_id;
+    seed_design_tunnels(app, hid);
+    let _ = app
+        .host
+        .save_workspace_preset(app_kernel::WorkspacePresetRecord {
+            id: app_kernel::WorkspacePresetId(0),
+            name: "生产巡检双联屏".to_owned(),
+            root: app_kernel::WorkspacePresetNode::Split {
+                axis: app_kernel::SplitAxis::Horizontal,
+                ratio: 0.45,
+                first: Box::new(app_kernel::WorkspacePresetNode::Leaf(
+                    app_kernel::WorkspacePresetLeaf {
+                        host_id: Some(hid),
+                        initial_dir: Some("/srv/vard-api".to_owned()),
+                        tmux_session: None,
+                    },
+                )),
+                second: Box::new(app_kernel::WorkspacePresetNode::Leaf(
+                    app_kernel::WorkspacePresetLeaf {
+                        host_id: Some(hid),
+                        initial_dir: Some("/var/log".to_owned()),
+                        tmux_session: None,
+                    },
+                )),
+            },
+            focused_leaf_index: 0,
+            tunnel_ids: app
+                .host
+                .tunnel_specs()
+                .into_iter()
+                .take(1)
+                .map(|t| t.id)
+                .collect(),
+        });
+    app.step_tick_for_test(2.0 / 60.0);
+    let default_tunnels = app
+        .host
+        .tunnel_specs()
+        .into_iter()
+        .take(1)
+        .map(|t| t.id)
+        .collect();
+    app.app_state.shell_ui.workspace_preset_modal =
+        Some(crate::ui_overlays::WorkspacePresetModalState::open_for(
+            "核心集群排障".to_owned(),
+            default_tunnels,
+        ));
+    app.step_tick_for_test(3.0 / 60.0);
+}
+
+/// Deterministic in-memory scene: Dual-Pane SFTP browser (Host A <-> Host B) inside the right
+/// drawer with transfer queue visible.
+pub fn scene_design_sftp_dual_pane(app: &mut DesktopApp) {
+    scene_design_drawer_sftp(app);
+    let _ = app.app_state.sftp.toggle_dual_pane();
+    let _ = app
+        .app_state
+        .sftp
+        .select_peer_remote(app_kernel::HostId(999), "prod-db-01".to_owned());
+    app.app_state.sftp.set_peer_entries_for_test(vec![
+        SftpEntry {
+            name: "backups".to_owned(),
+            path: "/var/backups".to_owned(),
+            kind: SftpEntryKind::Directory,
+            size: 0,
+            modified_epoch_secs: Some(1_760_000_000),
+            permissions: Some(0o755),
+            symlink_target: None,
+            symlink_target_is_dir: None,
+        },
+        SftpEntry {
+            name: "pg-dump-2026.sql.gz".to_owned(),
+            path: "/var/backups/pg-dump-2026.sql.gz".to_owned(),
+            kind: SftpEntryKind::File,
+            size: 48_234_496,
+            modified_epoch_secs: Some(1_760_000_100),
+            permissions: Some(0o640),
+            symlink_target: None,
+            symlink_target_is_dir: None,
+        },
+    ]);
+    app.step_tick_for_test(4.0 / 60.0);
 }

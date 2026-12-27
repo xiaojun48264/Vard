@@ -29,12 +29,15 @@ struct EnqueueRequest {
     direction: SftpTransferDirection,
     local_path: PathBuf,
     remote_path: String,
+    peer_client: Option<SftpClient>,
+    peer_remote_path: Option<String>,
     options: TransferOptions,
     is_recursive: bool,
 }
 
 struct TrackedTransfer {
     item: SftpTransferItem,
+    peer_client: Option<SftpClient>,
     options: TransferOptions,
     cancel: Arc<AtomicBool>,
     user_cancelled: bool,
@@ -136,6 +139,8 @@ impl SftpTransferManager {
                 direction: SftpTransferDirection::Upload,
                 local_path,
                 remote_path: normalize_remote_path(&remote_path),
+                peer_client: None,
+                peer_remote_path: None,
                 options,
                 is_recursive: false,
             },
@@ -158,6 +163,8 @@ impl SftpTransferManager {
                 direction: SftpTransferDirection::Upload,
                 local_path: local_dir,
                 remote_path: normalize_remote_path(&remote_dir),
+                peer_client: None,
+                peer_remote_path: None,
                 options,
                 is_recursive: true,
             },
@@ -180,6 +187,8 @@ impl SftpTransferManager {
                 direction: SftpTransferDirection::Download,
                 local_path,
                 remote_path: normalize_remote_path(&remote_path),
+                peer_client: None,
+                peer_remote_path: None,
                 options,
                 is_recursive: false,
             },
@@ -202,8 +211,36 @@ impl SftpTransferManager {
                 direction: SftpTransferDirection::Download,
                 local_path: local_dir,
                 remote_path: normalize_remote_path(&remote_dir),
+                peer_client: None,
+                peer_remote_path: None,
                 options,
                 is_recursive: true,
+            },
+        )
+    }
+
+    /// Non-blocking enqueue of a direct Host-to-Host streaming transfer using strictly bounded
+    /// in-memory chunk buffers (`<= 64 × 16 KiB`, Red Line #3) and zero local disk staging.
+    pub fn enqueue_remote_to_remote(
+        &self,
+        rt: &tokio::runtime::Handle,
+        source_client: SftpClient,
+        source_path: String,
+        dest_client: SftpClient,
+        dest_path: String,
+        options: TransferOptions,
+    ) -> SftpTransferId {
+        self.enqueue_transfer(
+            rt,
+            source_client,
+            EnqueueRequest {
+                direction: SftpTransferDirection::HostToHost,
+                local_path: PathBuf::new(),
+                remote_path: normalize_remote_path(&source_path),
+                peer_client: Some(dest_client),
+                peer_remote_path: Some(normalize_remote_path(&dest_path)),
+                options,
+                is_recursive: false,
             },
         )
     }
@@ -240,6 +277,48 @@ impl SftpTransferManager {
         id: SftpTransferId,
         client: SftpClient,
     ) -> Result<(), SftpError> {
+        let (item, peer_client, options, cancel, prev_task) = {
+            let mut map = self.inner.transfers.lock();
+            let entry = map.get_mut(&id).ok_or(SftpError::TransferNotFound(id))?;
+            if !entry.item.status.is_resumable() {
+                return Err(SftpError::TransferNotResumable);
+            }
+            let new_cancel = Arc::new(AtomicBool::new(false));
+            entry.cancel.store(true, Ordering::Release);
+            entry.cancel = Arc::clone(&new_cancel);
+            entry.user_cancelled = false;
+            entry.options.resume = true;
+            entry.item.status = SftpTransferStatus::Queued;
+            let prev_task = entry.task.take();
+            (
+                entry.item.clone(),
+                entry.peer_client.clone(),
+                entry.options.clone(),
+                new_cancel,
+                prev_task,
+            )
+        };
+        if let Some(prev) = prev_task {
+            prev.abort();
+        }
+
+        self.inner
+            .emit_event_nonblocking(SftpEvent::TransferUpdated(item.clone()));
+        let handle =
+            self.spawn_transfer_task(rt, client, peer_client, item, options, Arc::clone(&cancel));
+        self.store_task_if_current(id, &cancel, handle);
+        Ok(())
+    }
+
+    /// Resumes a paused, cancelled, or failed Host-to-Host transfer using fresh source and
+    /// destination [`SftpClient`] handles while preserving its [`SftpTransferId`].
+    pub fn resume_remote_to_remote_transfer(
+        &self,
+        rt: &tokio::runtime::Handle,
+        id: SftpTransferId,
+        source_client: SftpClient,
+        dest_client: SftpClient,
+    ) -> Result<(), SftpError> {
         let (item, options, cancel, prev_task) = {
             let mut map = self.inner.transfers.lock();
             let entry = map.get_mut(&id).ok_or(SftpError::TransferNotFound(id))?;
@@ -251,6 +330,7 @@ impl SftpTransferManager {
             entry.cancel = Arc::clone(&new_cancel);
             entry.user_cancelled = false;
             entry.options.resume = true;
+            entry.peer_client = Some(dest_client.clone());
             entry.item.status = SftpTransferStatus::Queued;
             let prev_task = entry.task.take();
             (
@@ -266,7 +346,14 @@ impl SftpTransferManager {
 
         self.inner
             .emit_event_nonblocking(SftpEvent::TransferUpdated(item.clone()));
-        let handle = self.spawn_transfer_task(rt, client, item, options, Arc::clone(&cancel));
+        let handle = self.spawn_transfer_task(
+            rt,
+            source_client,
+            Some(dest_client),
+            item,
+            options,
+            Arc::clone(&cancel),
+        );
         self.store_task_if_current(id, &cancel, handle);
         Ok(())
     }
@@ -316,6 +403,7 @@ impl SftpTransferManager {
                     to_resume.push((
                         id,
                         entry.item.clone(),
+                        entry.peer_client.clone(),
                         entry.options.clone(),
                         new_cancel,
                         prev_task,
@@ -325,14 +413,20 @@ impl SftpTransferManager {
         }
 
         let mut resumed_ids = Vec::with_capacity(to_resume.len());
-        for (id, item, options, cancel, prev_task) in to_resume {
+        for (id, item, peer_client, options, cancel, prev_task) in to_resume {
             if let Some(prev) = prev_task {
                 prev.abort();
             }
             self.inner
                 .emit_event_nonblocking(SftpEvent::TransferUpdated(item.clone()));
-            let handle =
-                self.spawn_transfer_task(rt, client.clone(), item, options, Arc::clone(&cancel));
+            let handle = self.spawn_transfer_task(
+                rt,
+                client.clone(),
+                peer_client,
+                item,
+                options,
+                Arc::clone(&cancel),
+            );
             self.store_task_if_current(id, &cancel, handle);
             resumed_ids.push(id);
         }
@@ -364,12 +458,15 @@ impl SftpTransferManager {
     ) -> SftpTransferId {
         let id = SftpTransferId(self.inner.next_id.fetch_add(1, Ordering::Relaxed));
         let cancel = Arc::new(AtomicBool::new(false));
+        let peer_host_id = req.peer_client.as_ref().map(SftpClient::host_id);
         let item = SftpTransferItem {
             id,
             host_id: client.host_id(),
             direction: req.direction,
             local_path: req.local_path,
             remote_path: req.remote_path,
+            peer_host_id,
+            peer_remote_path: req.peer_remote_path,
             bytes_transferred: 0,
             total_bytes: None,
             resumed_from_offset: 0,
@@ -386,6 +483,7 @@ impl SftpTransferManager {
                 id,
                 TrackedTransfer {
                     item: item.clone(),
+                    peer_client: req.peer_client.clone(),
                     options: req.options.clone(),
                     cancel: Arc::clone(&cancel),
                     user_cancelled: false,
@@ -396,7 +494,14 @@ impl SftpTransferManager {
 
         self.inner
             .emit_event_nonblocking(SftpEvent::TransferUpdated(item.clone()));
-        let handle = self.spawn_transfer_task(rt, client, item, req.options, Arc::clone(&cancel));
+        let handle = self.spawn_transfer_task(
+            rt,
+            client,
+            req.peer_client,
+            item,
+            req.options,
+            Arc::clone(&cancel),
+        );
         self.store_task_if_current(id, &cancel, handle);
         id
     }
@@ -421,6 +526,7 @@ impl SftpTransferManager {
         &self,
         rt: &tokio::runtime::Handle,
         client: SftpClient,
+        peer_client: Option<SftpClient>,
         initial_item: SftpTransferItem,
         options: TransferOptions,
         cancel: Arc<AtomicBool>,
@@ -517,6 +623,9 @@ impl SftpTransferManager {
                             )
                             .await
                     }
+                    SftpTransferDirection::HostToHost => Err(SftpError::InvalidPath(
+                        "recursive host-to-host directory transfer is not supported".to_owned(),
+                    )),
                 };
 
                 drop(_active_guard);
@@ -594,6 +703,27 @@ impl SftpTransferManager {
                             )
                             .await
                     }
+                    SftpTransferDirection::HostToHost => match (
+                        peer_client.as_ref(),
+                        initial_item.peer_remote_path.as_deref(),
+                    ) {
+                        (Some(dest_client), Some(dest_path)) => {
+                            client
+                                .transfer_to_remote(
+                                    &initial_item.remote_path,
+                                    dest_client,
+                                    dest_path,
+                                    options,
+                                    &cancel,
+                                    on_progress,
+                                )
+                                .await
+                        }
+                        _ => Err(SftpError::InvalidPath(
+                            "missing destination host or remote path for host-to-host transfer"
+                                .to_owned(),
+                        )),
+                    },
                 };
 
                 drop(_active_guard);
@@ -620,13 +750,25 @@ impl SftpTransferManager {
             };
 
             if let Some(item) = final_item {
-                let completed_upload_refresh = (item.direction == SftpTransferDirection::Upload
-                    && item.status == SftpTransferStatus::Completed)
-                    .then(|| (item.host_id, parent_remote_path(&item.remote_path)));
+                let completed_refresh = if item.status == SftpTransferStatus::Completed {
+                    match item.direction {
+                        SftpTransferDirection::Upload => {
+                            Some((item.host_id, parent_remote_path(&item.remote_path)))
+                        }
+                        SftpTransferDirection::HostToHost => {
+                            item.peer_host_id.zip(item.peer_remote_path.as_deref()).map(
+                                |(dest_host, dest_path)| (dest_host, parent_remote_path(dest_path)),
+                            )
+                        }
+                        SftpTransferDirection::Download => None,
+                    }
+                } else {
+                    None
+                };
                 inner
                     .emit_event_async(SftpEvent::TransferUpdated(item))
                     .await;
-                if let Some((host_id, refresh_path)) = completed_upload_refresh {
+                if let Some((host_id, refresh_path)) = completed_refresh {
                     inner
                         .emit_event_async(SftpEvent::MutationCompleted {
                             host_id,

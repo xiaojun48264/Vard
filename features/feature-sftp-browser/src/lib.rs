@@ -26,16 +26,30 @@ pub use view::{
     SFTP_DELETE_BTN_KEY, SFTP_DIFF_CANCEL_BTN_KEY, SFTP_DIFF_CLOSE_SESSION_BTN_KEY,
     SFTP_DIFF_CONFIRM_BTN_KEY, SFTP_DIFF_CONFLICT_BANNER_KEY, SFTP_DIFF_DIALOG_KEY,
     SFTP_DIFF_DIALOG_PANEL_KEY, SFTP_DIFF_FORCE_BTN_KEY, SFTP_DIFF_MODE_BTN_KEY,
-    SFTP_DIFF_RELOAD_BTN_KEY, SFTP_DIFF_VIEW_KEY, SFTP_DOWNLOAD_BTN_KEY, SFTP_EDIT_BANNER_KEY,
-    SFTP_EDIT_BTN_KEY, SFTP_FILE_TABLE_KEY, SFTP_FILTER_BAR_KEY, SFTP_FILTER_CLEAR_BTN_KEY,
-    SFTP_FILTER_INPUT_KEY, SFTP_FOLLOW_CWD_BTN_KEY, SFTP_MKDIR_BTN_KEY,
+    SFTP_DIFF_RELOAD_BTN_KEY, SFTP_DIFF_VIEW_KEY, SFTP_DOWNLOAD_BTN_KEY, SFTP_DUAL_PANE_BTN_KEY,
+    SFTP_EDIT_BANNER_KEY, SFTP_EDIT_BTN_KEY, SFTP_FILE_TABLE_KEY, SFTP_FILTER_BAR_KEY,
+    SFTP_FILTER_CLEAR_BTN_KEY, SFTP_FILTER_INPUT_KEY, SFTP_FOLLOW_CWD_BTN_KEY, SFTP_MKDIR_BTN_KEY,
     SFTP_NAME_PROMPT_CANCEL_BTN_KEY, SFTP_NAME_PROMPT_CONFIRM_BTN_KEY, SFTP_NAME_PROMPT_INPUT_KEY,
     SFTP_NAME_PROMPT_KEY, SFTP_PANEL_KEY, SFTP_PATH_BAR_KEY, SFTP_PATH_CANCEL_BTN_KEY,
-    SFTP_PATH_INPUT_KEY, SFTP_REFRESH_BTN_KEY, SFTP_RENAME_BTN_KEY, SFTP_SHOW_HIDDEN_BTN_KEY,
-    SFTP_TRANSFER_QUEUE_KEY, SFTP_UP_BTN_KEY, SftpContextHandler, SftpContextTarget,
-    build_sftp_chmod_overlay, build_sftp_diff_overlay, build_sftp_panel,
-    build_sftp_panel_with_context, sftp_chmod_bit_key,
+    SFTP_PATH_INPUT_KEY, SFTP_PEER_LOCAL_BTN_KEY, SFTP_PEER_PANE_KEY, SFTP_PEER_TRANSFER_IN_KEY,
+    SFTP_PEER_TRANSFER_OUT_KEY, SFTP_PEER_UP_BTN_KEY, SFTP_REFRESH_BTN_KEY, SFTP_RENAME_BTN_KEY,
+    SFTP_SHOW_HIDDEN_BTN_KEY, SFTP_TRANSFER_QUEUE_KEY, SFTP_UP_BTN_KEY, SftpContextHandler,
+    SftpContextTarget, build_sftp_chmod_overlay, build_sftp_diff_overlay, build_sftp_panel,
+    build_sftp_panel_with_context, sftp_chmod_bit_key, sftp_peer_host_btn_key,
 };
+
+/// Secondary pane target when dual-pane SFTP mode is enabled (Local <-> Remote or Host A <-> Host B).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SftpPeerTarget {
+    Local {
+        path: PathBuf,
+    },
+    Remote {
+        host_id: HostId,
+        host_label: String,
+        path: String,
+    },
+}
 
 /// Active `chmod` POSIX permissions modal state (`click_outside = false`, `12px` radius).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -127,6 +141,13 @@ pub struct SftpBrowserState {
     chmod_modal: Option<SftpChmodModalState>,
     chmod_octal_edit: TextEdit,
     chmod_octal_focused: bool,
+    dual_pane: bool,
+    peer_target: SftpPeerTarget,
+    peer_entries: Vec<SftpEntry>,
+    peer_selected_path: Option<String>,
+    peer_loading: bool,
+    peer_error: Option<String>,
+    available_hosts: Vec<(HostId, String)>,
 }
 
 impl fmt::Debug for SftpBrowserState {
@@ -190,7 +211,7 @@ impl SftpBrowserState {
             sort_col: "name".to_owned(),
             sort_dir: SortDir::Ascending,
             drop_hovered: false,
-            default_download_dir,
+            default_download_dir: default_download_dir.clone(),
             mkdir_counter: 0,
             name_prompt: None,
             name_prompt_edit: TextEdit::default(),
@@ -204,6 +225,239 @@ impl SftpBrowserState {
             chmod_modal: None,
             chmod_octal_edit: TextEdit::default(),
             chmod_octal_focused: false,
+            dual_pane: false,
+            peer_target: SftpPeerTarget::Local {
+                path: default_download_dir.clone(),
+            },
+            peer_entries: Vec::new(),
+            peer_selected_path: None,
+            peer_loading: false,
+            peer_error: None,
+            available_hosts: Vec::new(),
+        }
+    }
+
+    pub fn dual_pane(&self) -> bool {
+        self.dual_pane
+    }
+
+    pub fn peer_target(&self) -> &SftpPeerTarget {
+        &self.peer_target
+    }
+
+    pub fn peer_entries(&self) -> &[SftpEntry] {
+        &self.peer_entries
+    }
+
+    pub fn peer_selected_path(&self) -> Option<&str> {
+        self.peer_selected_path.as_deref()
+    }
+
+    pub fn peer_loading(&self) -> bool {
+        self.peer_loading
+    }
+
+    pub fn peer_error(&self) -> Option<&str> {
+        self.peer_error.as_deref()
+    }
+
+    pub fn available_hosts(&self) -> &[(HostId, String)] {
+        &self.available_hosts
+    }
+
+    pub fn set_available_hosts(&mut self, hosts: Vec<(HostId, String)>) -> bool {
+        if self.available_hosts == hosts {
+            return false;
+        }
+        self.available_hosts = hosts;
+        true
+    }
+
+    pub fn set_peer_entries_for_test(&mut self, entries: Vec<SftpEntry>) {
+        self.peer_entries = entries;
+        self.peer_loading = false;
+        self.peer_error = None;
+    }
+
+    /// Toggles optional dual-pane SFTP mode, returning the initial off-UI directory listing
+    /// command when turning dual-pane on.
+    pub fn toggle_dual_pane(&mut self) -> Option<AppCommand> {
+        self.dual_pane = !self.dual_pane;
+        if self.dual_pane {
+            self.peer_refresh_command()
+        } else {
+            None
+        }
+    }
+
+    /// Switches the secondary pane to Local filesystem browsing (`Local <-> Remote`).
+    pub fn select_peer_local(&mut self, path: Option<PathBuf>) -> AppCommand {
+        let next = path.unwrap_or_else(|| self.default_download_dir.clone());
+        self.peer_target = SftpPeerTarget::Local { path: next.clone() };
+        self.peer_entries.clear();
+        self.peer_selected_path = None;
+        self.peer_loading = true;
+        self.peer_error = None;
+        AppCommand::SftpListLocalDir { path: next }
+    }
+
+    /// Switches the secondary pane to another remote **Host** (`Host A <-> Host B`).
+    pub fn select_peer_remote(&mut self, host_id: HostId, host_label: String) -> AppCommand {
+        let path = "/".to_owned();
+        self.peer_target = SftpPeerTarget::Remote {
+            host_id,
+            host_label,
+            path: path.clone(),
+        };
+        self.peer_entries.clear();
+        self.peer_selected_path = None;
+        self.peer_loading = true;
+        self.peer_error = None;
+        AppCommand::SftpNavigate { host_id, path }
+    }
+
+    pub fn select_peer_entry(&mut self, path: String) {
+        self.peer_selected_path = Some(path);
+    }
+
+    pub fn selected_peer_entry(&self) -> Option<&SftpEntry> {
+        let selected = self.peer_selected_path.as_deref()?;
+        self.peer_entries.iter().find(|e| e.path == selected)
+    }
+
+    pub fn peer_refresh_command(&mut self) -> Option<AppCommand> {
+        self.peer_loading = true;
+        self.peer_error = None;
+        match &self.peer_target {
+            SftpPeerTarget::Local { path } => {
+                Some(AppCommand::SftpListLocalDir { path: path.clone() })
+            }
+            SftpPeerTarget::Remote { host_id, path, .. } => Some(AppCommand::SftpRefresh {
+                host_id: *host_id,
+                path: path.clone(),
+            }),
+        }
+    }
+
+    pub fn peer_navigate_up(&mut self) -> Option<AppCommand> {
+        match &mut self.peer_target {
+            SftpPeerTarget::Local { path } => {
+                let parent = path.parent().map(Path::to_path_buf)?;
+                *path = parent.clone();
+                self.peer_selected_path = None;
+                self.peer_loading = true;
+                self.peer_error = None;
+                Some(AppCommand::SftpListLocalDir { path: parent })
+            }
+            SftpPeerTarget::Remote { host_id, path, .. } => {
+                let parent = parent_remote_path(path);
+                *path = parent.clone();
+                self.peer_selected_path = None;
+                self.peer_loading = true;
+                self.peer_error = None;
+                Some(AppCommand::SftpNavigate {
+                    host_id: *host_id,
+                    path: parent,
+                })
+            }
+        }
+    }
+
+    pub fn peer_open_entry(&mut self, entry: &SftpEntry) -> Option<AppCommand> {
+        if !entry.is_dir() {
+            self.peer_selected_path = Some(entry.path.clone());
+            return None;
+        }
+        match &mut self.peer_target {
+            SftpPeerTarget::Local { path } => {
+                let next = PathBuf::from(&entry.path);
+                *path = next.clone();
+                self.peer_selected_path = None;
+                self.peer_loading = true;
+                self.peer_error = None;
+                Some(AppCommand::SftpListLocalDir { path: next })
+            }
+            SftpPeerTarget::Remote { host_id, path, .. } => {
+                let next = normalize_remote_path(&entry.path);
+                *path = next.clone();
+                self.peer_selected_path = None;
+                self.peer_loading = true;
+                self.peer_error = None;
+                Some(AppCommand::SftpNavigate {
+                    host_id: *host_id,
+                    path: next,
+                })
+            }
+        }
+    }
+
+    /// Emits a transfer command from the primary remote pane to the secondary peer pane
+    /// (Remote -> Local download, or Host A -> Host B bounded streaming transfer).
+    pub fn transfer_primary_to_peer(&self) -> Option<AppCommand> {
+        let source_host_id = self.active_host_id?;
+        let entry = self.selected_entry()?;
+        match &self.peer_target {
+            SftpPeerTarget::Local { path } => {
+                let local_target = path.join(sanitize_local_filename(&entry.name));
+                if entry.is_dir() {
+                    Some(AppCommand::SftpDownloadDir {
+                        host_id: source_host_id,
+                        remote_path: entry.path.clone(),
+                        local_dir: local_target,
+                    })
+                } else {
+                    Some(AppCommand::SftpDownloadFile {
+                        host_id: source_host_id,
+                        remote_path: entry.path.clone(),
+                        local_path: local_target,
+                    })
+                }
+            }
+            SftpPeerTarget::Remote {
+                host_id: dest_host_id,
+                path: dest_dir,
+                ..
+            } => {
+                if entry.is_dir() {
+                    return None;
+                }
+                let dest_path = join_remote_path(dest_dir, &entry.name);
+                Some(AppCommand::SftpTransferHostToHost {
+                    source_host_id,
+                    source_path: entry.path.clone(),
+                    dest_host_id: *dest_host_id,
+                    dest_path,
+                })
+            }
+        }
+    }
+
+    /// Emits a transfer command from the secondary peer pane to the primary remote pane
+    /// (Local -> Remote upload, or Host B -> Host A bounded streaming transfer).
+    pub fn transfer_peer_to_primary(&self) -> Option<AppCommand> {
+        let dest_host_id = self.active_host_id?;
+        let entry = self.selected_peer_entry()?;
+        match &self.peer_target {
+            SftpPeerTarget::Local { .. } => Some(AppCommand::SftpUploadFiles {
+                host_id: dest_host_id,
+                local_paths: vec![PathBuf::from(&entry.path)],
+                remote_dir: self.current_path.clone(),
+            }),
+            SftpPeerTarget::Remote {
+                host_id: source_host_id,
+                ..
+            } => {
+                if entry.is_dir() {
+                    return None;
+                }
+                let dest_path = join_remote_path(&self.current_path, &entry.name);
+                Some(AppCommand::SftpTransferHostToHost {
+                    source_host_id: *source_host_id,
+                    source_path: entry.path.clone(),
+                    dest_host_id,
+                    dest_path,
+                })
+            }
         }
     }
 
@@ -1092,8 +1346,26 @@ impl SftpBrowserState {
                     path,
                     entries,
                 } => {
-                    if self.active_host_id.is_none() || self.active_host_id == Some(host_id) {
-                        let normalized = normalize_remote_path(&path);
+                    let normalized = normalize_remote_path(&path);
+                    let mut peer_matched = false;
+                    if let SftpPeerTarget::Remote {
+                        host_id: peer_hid,
+                        path: peer_path,
+                        ..
+                    } = &mut self.peer_target
+                        && *peer_hid == host_id
+                        && self.active_host_id != Some(host_id)
+                    {
+                        *peer_path = normalized.clone();
+                        self.peer_entries = entries.clone();
+                        self.peer_loading = false;
+                        self.peer_error = None;
+                        peer_matched = true;
+                        changed = true;
+                    }
+                    if !peer_matched
+                        && (self.active_host_id.is_none() || self.active_host_id == Some(host_id))
+                    {
                         let entry_count = entries.len();
                         if self.current_path != normalized {
                             self.clear_filter_state_only();
@@ -1120,6 +1392,15 @@ impl SftpBrowserState {
                     if self.active_host_id == Some(host_id) {
                         let path = normalize_remote_path(&refresh_path);
                         self.loading = true;
+                        host.push_sftp_command(AppCommand::SftpRefresh { host_id, path });
+                        changed = true;
+                    } else if let SftpPeerTarget::Remote {
+                        host_id: peer_hid, ..
+                    } = &self.peer_target
+                        && *peer_hid == host_id
+                    {
+                        let path = normalize_remote_path(&refresh_path);
+                        self.peer_loading = true;
                         host.push_sftp_command(AppCommand::SftpRefresh { host_id, path });
                         changed = true;
                     }
@@ -1327,11 +1608,37 @@ impl SftpBrowserState {
                     changed = true;
                 }
                 SftpEvent::Error { host_id, message } => {
-                    if self.active_host_id.is_none() || self.active_host_id == Some(host_id) {
+                    if let SftpPeerTarget::Remote {
+                        host_id: peer_hid, ..
+                    } = &self.peer_target
+                        && *peer_hid == host_id
+                        && self.active_host_id != Some(host_id)
+                    {
+                        self.peer_loading = false;
+                        self.peer_error = Some(message.clone());
+                        changed = true;
+                    } else if self.active_host_id.is_none() || self.active_host_id == Some(host_id)
+                    {
                         self.loading = false;
                         self.last_error = Some(message.clone());
                         self.status = SftpConnectionStatus::Error(message.clone());
                         host.emit_sftp_event(AppEvent::SftpError { host_id, message });
+                        changed = true;
+                    }
+                }
+                SftpEvent::LocalDirectoryListed { path, entries } => {
+                    if let SftpPeerTarget::Local { path: current } = &mut self.peer_target {
+                        *current = path;
+                        self.peer_entries = entries;
+                        self.peer_loading = false;
+                        self.peer_error = None;
+                        changed = true;
+                    }
+                }
+                SftpEvent::LocalError { message, .. } => {
+                    if matches!(self.peer_target, SftpPeerTarget::Local { .. }) {
+                        self.peer_loading = false;
+                        self.peer_error = Some(message);
                         changed = true;
                     }
                 }
