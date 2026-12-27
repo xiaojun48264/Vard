@@ -202,16 +202,17 @@ impl HostEditorState {
 
     pub fn open_existing(&mut self, host: &HostSummary) {
         self.zeroize_secrets();
-        // Editing a read-only `~/.ssh/config` host sets `editing_host_id: None` so saving creates
-        // a Vault override sharing the same alias (never modifying `~/.ssh/config`).
-        let editing_host_id = match host.source {
-            HostSource::SshConfigReadOnly => None,
-            HostSource::Vault | HostSource::VaultOverridingSshConfig => Some(host.host_id),
+        // Editing a read-only `~/.ssh/config` or plugin-provider host sets `editing_host_id: None`
+        // so saving creates a Vault entry sharing the same alias (never modifying `~/.ssh/config`).
+        let editing_host_id = if host.source.is_read_only() {
+            None
+        } else {
+            Some(host.host_id)
         };
         *self = Self {
             open: true,
             editing_host_id,
-            editing_source: Some(host.source),
+            editing_source: Some(host.source.clone()),
             alias: host.alias.clone(),
             label: host.label.clone(),
             hostname: host.hostname.clone(),
@@ -614,7 +615,12 @@ impl HostEditorState {
         }
 
         let hostname = self.hostname.trim().to_owned();
-        if hostname.is_empty() && self.editing_source != Some(HostSource::SshConfigReadOnly) {
+        if hostname.is_empty()
+            && !self
+                .editing_source
+                .as_ref()
+                .is_some_and(HostSource::is_read_only)
+        {
             return Err("请输入主机地址或 IP".to_owned());
         }
 

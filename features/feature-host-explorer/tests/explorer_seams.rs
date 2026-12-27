@@ -1553,3 +1553,105 @@ fn host_editor_fido2_mode_validates_and_saves_sk_handle_application_and_pin_flag
     assert_eq!(draft.fido2_application.as_deref(), Some("ssh:prod"));
     assert!(draft.fido2_require_pin);
 }
+
+#[test]
+fn plugin_provider_hosts_render_in_collapsible_readonly_section_and_route_refresh_and_promote() {
+    let mut host = FakeHostExplorerHost::new();
+    let provider_host_id = app_kernel::synthetic_plugin_provider_host_id("tailscale", "ts-prod-1");
+    host.ssh_readonly_hosts.push(HostSummary {
+        host_id: provider_host_id,
+        alias: "ts-prod-1".to_owned(),
+        label: "Tailscale Prod 1".to_owned(),
+        hostname: "100.64.0.10".to_owned(),
+        port: 22,
+        user: Some("ops".to_owned()),
+        environment: Environment::Prod,
+        group_id: None,
+        jump_chain: Vec::new(),
+        auth_mode: HostAuthMode::Agent,
+        has_saved_password: false,
+        has_saved_totp: false,
+        identity_file: None,
+        fido2_application: None,
+        fido2_require_pin: false,
+        forward_agent: false,
+        export_to_ssh_config: false,
+        strict_danger_guard: false,
+        auto_expect: false,
+        auto_tmux_session: None,
+        proxy: app_kernel::HostProxySummary::default(),
+        tags: vec!["tailscale".to_owned()],
+        source: HostSource::PluginProvider {
+            provider_id: "tailscale".to_owned(),
+            provider_name: "Tailscale".to_owned(),
+        },
+    });
+
+    let mut explorer = HostExplorerState::new();
+    explorer.derive(&host);
+
+    let rows = explorer.tree_rows();
+    assert_eq!(rows.len(), 2);
+    let expected_section = TreeSectionKind::PluginProvider {
+        provider_id: "tailscale".to_owned(),
+        provider_name: "Tailscale".to_owned(),
+    };
+    assert!(matches!(
+        &rows[0],
+        ExplorerTreeRow::Section {
+            kind,
+            title,
+            collapsed: false,
+            host_count: 1,
+        } if *kind == expected_section && title == "Tailscale (只读)"
+    ));
+    assert!(matches!(
+        &rows[1],
+        ExplorerTreeRow::Host { host: h, .. } if h.host_id == provider_host_id
+    ));
+
+    // Collapsing the provider section hides its read-only hosts cleanly.
+    assert!(explorer.react_action(
+        HostExplorerAction::ToggleSection(expected_section.clone()),
+        &mut host,
+    ));
+    explorer.derive(&host);
+    assert_eq!(explorer.tree_rows().len(), 1);
+
+    // Quick Connect finds provider hosts by provider name as well as alias.
+    assert!(explorer.react_action(HostExplorerAction::OpenQuickConnect, &mut host));
+    assert!(explorer.react_action(
+        HostExplorerAction::SetQuickConnectQuery("Tailscale".to_owned()),
+        &mut host,
+    ));
+    explorer.derive(&host);
+    assert_eq!(explorer.quick_connect_matches().len(), 1);
+    assert_eq!(
+        explorer.quick_connect_matches()[0].host.host_id,
+        provider_host_id
+    );
+
+    // Direct deletion of a read-only plugin provider host is blocked.
+    assert!(explorer.react_action(HostExplorerAction::DeleteHost(provider_host_id), &mut host));
+    assert!(
+        explorer
+            .last_feedback()
+            .is_some_and(|msg| msg.contains("只读主机源")),
+        "expected read-only protection feedback, got {:?}",
+        explorer.last_feedback()
+    );
+
+    // Refresh & Promote route clean AppCommands across the narrow HostExplorerHost seam.
+    assert!(explorer.react_action(HostExplorerAction::RefreshHostProviders, &mut host));
+    assert!(explorer.react_action(
+        HostExplorerAction::PromoteProviderHostToVault(provider_host_id),
+        &mut host,
+    ));
+    assert!(host.commands.contains(&AppCommand::RefreshHostProviders));
+    assert!(
+        host.commands
+            .contains(&AppCommand::PromoteProviderHostToVault {
+                host_id: provider_host_id,
+            })
+    );
+}

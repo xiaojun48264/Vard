@@ -32,6 +32,7 @@ use vt_core::{
     spawn_vt_worker,
 };
 
+use crate::host_provider_runtime::DesktopHostProviderRuntime;
 use crate::metrics_runtime::DesktopMetricsRuntime;
 use crate::reconnect_runtime::{handle_host_reconnecting, handle_transport_reconnected};
 use crate::session_bridge::DesktopSessionBridge;
@@ -130,6 +131,7 @@ pub struct DesktopHost {
     layout_dirty: bool,
     persist_scheduled_count: Arc<AtomicU64>,
     vault: VaultRuntime,
+    host_providers: DesktopHostProviderRuntime,
     extra_host_labels: HashMap<HostId, String>,
     session_bridge: Option<DesktopSessionBridge>,
     sftp: DesktopSftpRuntime,
@@ -157,6 +159,7 @@ impl DesktopHost {
         let waker_for_sftp = Arc::clone(&waker_slot);
         let waker_for_tunnel = Arc::clone(&waker_slot);
         let waker_for_updater = Arc::clone(&waker_slot);
+        let waker_for_host_providers = Arc::clone(&waker_slot);
         let (tx_key_deploy_done, rx_key_deploy_done) = bounded(8);
 
         let vault = VaultRuntime::bootstrap(vault_config, waker_for_vault, 0.0);
@@ -176,6 +179,7 @@ impl DesktopHost {
             layout_dirty: false,
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
             vault,
+            host_providers: DesktopHostProviderRuntime::new(waker_for_host_providers),
             extra_host_labels: HashMap::new(),
             session_bridge: None,
             sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
@@ -290,6 +294,7 @@ impl DesktopHost {
         let waker_for_sftp = Arc::clone(&waker_slot);
         let waker_for_tunnel = Arc::clone(&waker_slot);
         let waker_for_updater = Arc::clone(&waker_slot);
+        let waker_for_host_providers = Arc::clone(&waker_slot);
         let (tx_key_deploy_done, rx_key_deploy_done) = bounded(8);
         Self {
             layout,
@@ -305,6 +310,7 @@ impl DesktopHost {
             layout_dirty: false,
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
             vault,
+            host_providers: DesktopHostProviderRuntime::new(waker_for_host_providers),
             extra_host_labels: HashMap::new(),
             session_bridge: None,
             sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
@@ -467,6 +473,7 @@ impl DesktopHost {
         let waker_for_sftp = Arc::clone(&waker_slot);
         let waker_for_tunnel = Arc::clone(&waker_slot);
         let waker_for_updater = Arc::clone(&waker_slot);
+        let waker_for_host_providers = Arc::clone(&waker_slot);
         let (tx_key_deploy_done, rx_key_deploy_done) = bounded(8);
 
         Self {
@@ -483,6 +490,7 @@ impl DesktopHost {
             layout_dirty: false,
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
             vault,
+            host_providers: DesktopHostProviderRuntime::new(waker_for_host_providers),
             extra_host_labels: HashMap::new(),
             session_bridge: None,
             sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
@@ -581,6 +589,7 @@ impl DesktopHost {
             },
         );
 
+        let waker_for_host_providers = Arc::clone(&waker_slot);
         let mut host = Self {
             layout,
             panes,
@@ -595,6 +604,7 @@ impl DesktopHost {
             layout_dirty: false,
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
             vault,
+            host_providers: DesktopHostProviderRuntime::new(waker_for_host_providers),
             extra_host_labels,
             session_bridge: Some(bridge),
             sftp,
@@ -770,16 +780,40 @@ impl DesktopHost {
         if let Some(label) = self.vault.resolve_host_label(host_id) {
             return label;
         }
+        if let Some((_, _, entry)) = self.host_providers.find_host(host_id) {
+            return if !entry.label.is_empty() {
+                entry.label.clone()
+            } else {
+                entry.alias.clone()
+            };
+        }
         if let Some(label) = self.extra_host_labels.get(&host_id) {
             return label.clone();
         }
         format!("Host #{}", host_id.0)
     }
 
-    /// Resolves a merged **Host** into an [`SshLaunchConfig`] via the internal `VaultRuntime`
-    /// (used by integration tests verifying `ProxyJump` inline hop IDs & `TransportKey`s).
-    pub fn resolve_host_launch_for_test(&self, host_id: HostId) -> Result<SshLaunchConfig, String> {
+    fn resolve_host_launch(&self, host_id: HostId) -> Result<SshLaunchConfig, String> {
+        if app_kernel::is_plugin_provider_host_id(host_id) {
+            let (_, _, entry) = self
+                .host_providers
+                .find_host(host_id)
+                .ok_or_else(|| format!("host {} not found in active host providers", host_id.0))?;
+            return Ok(self.vault.resolve_provider_host_launch(host_id, entry));
+        }
         self.vault.resolve_host_launch(host_id)
+    }
+
+    /// Read-only status summaries for active `host-provider` plugins.
+    pub fn host_provider_statuses(&self) -> Vec<app_kernel::HostProviderStatusSummary> {
+        self.host_providers.status_summaries()
+    }
+
+    /// Resolves a merged **Host** into an [`SshLaunchConfig`] via the internal `VaultRuntime` or
+    /// active `host-provider` inventory (used by integration tests verifying `ProxyJump` inline
+    /// hop IDs, provider launches, and `TransportKey`s).
+    pub fn resolve_host_launch_for_test(&self, host_id: HostId) -> Result<SshLaunchConfig, String> {
+        self.resolve_host_launch(host_id)
     }
 
     /// Drains observable `AppEvent`s produced during ticks so the Rune shell can dispatch
@@ -1276,7 +1310,7 @@ impl WorkspaceHost for DesktopHost {
         }
         if !self.allow_loopback_tabs {
             let host_id = self.panes.get(&pane_id)?.summary.host_id;
-            let launch = self.vault.resolve_host_launch(host_id).ok()?;
+            let launch = self.resolve_host_launch(host_id).ok()?;
             let out = self.layout.split_pane(pane_id, axis)?;
             self.attach_pooled_pane(out.new_pane_id, out.tab_id, launch);
             self.refresh_focused_metrics_poller();
@@ -1373,7 +1407,10 @@ impl VaultHost for DesktopHost {
     }
 
     fn host_summaries(&self) -> Vec<HostSummary> {
-        self.vault.host_summaries()
+        let mut summaries = self.vault.host_summaries();
+        let taken_aliases: HashSet<String> = summaries.iter().map(|h| h.alias.clone()).collect();
+        summaries.extend(self.host_providers.host_summaries(&taken_aliases));
+        summaries
     }
 
     fn group_summaries(&self) -> Vec<HostGroupSummary> {
@@ -1710,7 +1747,7 @@ impl TickHost for DesktopHost {
         host_id: HostId,
         target: OpenHostTarget,
     ) -> Result<OpenHostPaneOutcome, String> {
-        let launch = self.vault.resolve_host_launch(host_id)?;
+        let launch = self.resolve_host_launch(host_id)?;
         self.open_pooled_pane_with_launch(launch, target)
     }
 
@@ -1916,7 +1953,7 @@ impl TickHost for DesktopHost {
                 return true;
             }
         };
-        let launch = match self.vault.resolve_host_launch(host_id) {
+        let launch = match self.resolve_host_launch(host_id) {
             Ok(launch) => launch,
             Err(reason) => {
                 self.last_ssh_key_deploy_notice = None;
@@ -1963,7 +2000,7 @@ impl TickHost for DesktopHost {
                 let Some(spec) = self.vault.tunnel_spec(tunnel_id) else {
                     return false;
                 };
-                let fallback_cfg = match self.vault.resolve_host_launch(spec.host_id) {
+                let fallback_cfg = match self.resolve_host_launch(spec.host_id) {
                     Ok(launch) => {
                         Self::record_jump_hop_labels(&mut self.extra_host_labels, &launch);
                         let bridge = self.session_bridge.get_or_insert_with(|| {
@@ -2088,5 +2125,42 @@ impl TickHost for DesktopHost {
 
     fn updater_launcher_version(&self) -> Option<String> {
         self.updater.launcher_version()
+    }
+
+    fn sync_host_providers(
+        &mut self,
+        providers: Vec<plugin_runtime::HostProviderInput>,
+        limits: plugin_runtime::VmLimits,
+    ) -> bool {
+        self.host_providers
+            .sync_providers_if_changed(providers, limits)
+    }
+
+    fn trigger_host_provider_refresh(
+        &mut self,
+        providers: Vec<plugin_runtime::HostProviderInput>,
+        limits: plugin_runtime::VmLimits,
+    ) -> bool {
+        self.host_providers.trigger_refresh(providers, limits)
+    }
+
+    fn ingest_host_providers(&mut self) -> bool {
+        self.host_providers.ingest(&mut self.events)
+    }
+
+    fn host_provider_statuses(&self) -> Vec<app_kernel::HostProviderStatusSummary> {
+        self.host_providers.status_summaries()
+    }
+
+    fn promote_provider_host_to_vault(
+        &mut self,
+        host_id: HostId,
+    ) -> Result<(HostId, String), String> {
+        let (_, _, entry) = self
+            .host_providers
+            .find_host(host_id)
+            .ok_or_else(|| "未找到该只读主机源条目，请刷新主机源后重试".to_owned())?;
+        let entry_cloned = entry.clone();
+        self.vault.promote_provider_host_to_vault(&entry_cloned)
     }
 }

@@ -15,6 +15,7 @@
 
 mod auto_expect;
 mod danger_guard;
+pub mod host_provider;
 pub mod hot_reload;
 mod log_highlighter;
 pub mod manifest;
@@ -22,8 +23,9 @@ pub mod registry;
 pub mod vm;
 
 pub use app_kernel::{
-    DangerSeverity, DiscoveredPluginSummary, PluginCapability, PluginKind, PluginManifest,
-    PluginManifestValidationError, PluginTrustRecord, PluginTrustState, validate_plugin_manifest,
+    DangerSeverity, DiscoveredPluginSummary, HostProviderRefreshResult, HostProviderStatusSummary,
+    PluginCapability, PluginHostEntry, PluginKind, PluginManifest, PluginManifestValidationError,
+    PluginTrustRecord, PluginTrustState, validate_plugin_manifest,
 };
 pub use auto_expect::{
     AutoExpectContext, AutoExpectDecision, AutoExpectRateLimitConfig, AutoExpectStage,
@@ -32,6 +34,11 @@ pub use auto_expect::{
 pub use danger_guard::{
     DEFAULT_DANGER_GUARD_JS, DangerCheckContext, DangerGuardVerdict, built_in_danger_guard_rules,
     validate_custom_danger_pattern,
+};
+pub use host_provider::{
+    HostProviderContext, HostProviderInput, MAX_HOSTS_PER_PROVIDER, MAX_PROVIDER_JUMP_HOPS,
+    MAX_PROVIDER_STRING_BYTES, MAX_PROVIDER_TAGS, evaluate_host_provider, evaluate_host_providers,
+    extract_trusted_host_providers,
 };
 pub use hot_reload::{PluginHotReloader, ReloadScanBatch, ReloadedPluginSource};
 pub use log_highlighter::{
@@ -314,6 +321,17 @@ impl PluginRuntime {
             .is_some_and(PluginHotReloader::trigger_manual_reload)
     }
 
+    /// Returns trusted, enabled external plugins declaring [`PluginCapability::HostProvider`]
+    /// packaged as credential-free [`HostProviderInput`]s for off-UI-thread background refresh.
+    pub fn trusted_host_provider_inputs(&self) -> Vec<HostProviderInput> {
+        extract_trusted_host_providers(&self.discovered_plugins, &self.settings)
+    }
+
+    /// Active VM execution limits applied to plugin sandboxes.
+    pub fn vm_limits(&self) -> VmLimits {
+        self.limits
+    }
+
     /// Read-only status projection for Settings → 插件与安全 UI.
     pub fn status_projection(&self) -> PluginRuntimeStatusProjection {
         let discovered_plugins = self
@@ -333,6 +351,7 @@ impl PluginRuntime {
             last_reload_epoch_secs: self.last_reload_epoch_secs,
             last_reload_error: self.last_reload_error.clone(),
             discovered_plugins,
+            host_providers: Vec::new(),
         }
     }
 

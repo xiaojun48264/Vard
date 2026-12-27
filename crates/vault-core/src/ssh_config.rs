@@ -115,7 +115,7 @@ impl MergedHost {
             auto_tmux_session: self.auto_tmux_session.clone(),
             proxy: self.proxy.clone(),
             tags: self.tags.clone(),
-            source: self.source,
+            source: self.source.clone(),
         }
     }
 }
@@ -784,12 +784,13 @@ fn quote_ssh_arg(value: &str) -> String {
 }
 
 fn synthetic_readonly_host_id(alias: &str) -> HostId {
-    // Stable FNV-1a 64-bit hash with top bit set so synthetic read-only IDs never collide with
-    // sequential Vault HostIds.
+    // Stable FNV-1a 64-bit hash with bit 63 set and bit 62 cleared (`0b10...`) so synthetic
+    // read-only `~/.ssh/config` IDs never collide with Vault IDs (`< 1<<62`), inline ProxyJump
+    // hops (`bit 62`), plugin-provider hosts (`bits 63 & 62`), or `LOCAL_SHELL_HOST_ID` (`u64::MAX`).
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in alias.as_bytes() {
         hash ^= u64::from(*byte);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
-    HostId(hash | (1u64 << 63))
+    HostId((hash & ((1u64 << 62) - 1)) | (1u64 << 63))
 }

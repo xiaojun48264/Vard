@@ -51,9 +51,13 @@ pub use view::{
     quick_connect_item_id,
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TreeSectionKind {
     SshConfigReadOnly,
+    PluginProvider {
+        provider_id: String,
+        provider_name: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -156,6 +160,8 @@ pub enum HostExplorerAction {
     SaveHostEditor,
     SaveHostDraft(Box<HostDraft>),
     DeleteHost(HostId),
+    RefreshHostProviders,
+    PromoteProviderHostToVault(HostId),
     CreateGroup {
         name: String,
         parent_id: Option<GroupId>,
@@ -677,35 +683,57 @@ impl HostExplorerState {
                 }
             },
             HostExplorerAction::SaveHostDraft(draft) => self.save_host_draft(*draft, host),
-            HostExplorerAction::DeleteHost(host_id) => match host.delete_host(host_id) {
-                Ok(true) => {
-                    host.mark_vault_dirty();
-                    if host.vault_status().managed_export_enabled {
-                        host.mark_vard_ssh_config_dirty();
-                    }
-                    if self.selected_host_id == Some(host_id) {
-                        self.selected_host_id = None;
-                    }
-                    if self.editor.editing_host_id == Some(host_id) {
-                        self.editor.close();
-                    }
-                    self.last_feedback = Some("主机已从凭据库移除".to_owned());
-                    self.derive_dirty = true;
-                    host.emit_event(AppEvent::HostDeleted { host_id });
-                    true
+            HostExplorerAction::DeleteHost(host_id) => {
+                if self
+                    .hosts
+                    .iter()
+                    .find(|h| h.host_id == host_id)
+                    .is_some_and(|h| h.source.is_plugin_provider())
+                {
+                    self.last_feedback =
+                        Some("只读主机源条目不可直接删除，可导入到 Vault".to_owned());
+                    return true;
                 }
-                Ok(false) => {
-                    self.last_feedback = Some("只读的 ~/.ssh/config 条目不可删除".to_owned());
-                    true
-                }
-                Err(err) => {
-                    self.last_feedback = Some(err.clone());
-                    if self.editor.open {
-                        self.editor.validation_error = Some(err);
+                match host.delete_host(host_id) {
+                    Ok(true) => {
+                        host.mark_vault_dirty();
+                        if host.vault_status().managed_export_enabled {
+                            host.mark_vard_ssh_config_dirty();
+                        }
+                        if self.selected_host_id == Some(host_id) {
+                            self.selected_host_id = None;
+                        }
+                        if self.editor.editing_host_id == Some(host_id) {
+                            self.editor.close();
+                        }
+                        self.last_feedback = Some("主机已从凭据库移除".to_owned());
+                        self.derive_dirty = true;
+                        host.emit_event(AppEvent::HostDeleted { host_id });
+                        true
                     }
-                    true
+                    Ok(false) => {
+                        self.last_feedback = Some("只读的 ~/.ssh/config 条目不可删除".to_owned());
+                        true
+                    }
+                    Err(err) => {
+                        self.last_feedback = Some(err.clone());
+                        if self.editor.open {
+                            self.editor.validation_error = Some(err);
+                        }
+                        true
+                    }
                 }
-            },
+            }
+            HostExplorerAction::RefreshHostProviders => {
+                host.push_command(AppCommand::RefreshHostProviders);
+                self.last_feedback = Some("正在刷新主机源…".to_owned());
+                true
+            }
+            HostExplorerAction::PromoteProviderHostToVault(host_id) => {
+                host.push_command(AppCommand::PromoteProviderHostToVault { host_id });
+                self.derive_dirty = true;
+                true
+            }
             HostExplorerAction::CreateGroup { name, parent_id } => {
                 match host.create_group(name, parent_id) {
                     Ok(_) => {

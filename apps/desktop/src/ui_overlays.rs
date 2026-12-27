@@ -504,6 +504,12 @@ pub enum ContextMenuAction {
         in_split: bool,
     },
     EditHost(HostId),
+    PromoteProviderHostToVault(HostId),
+    RefreshHostProviders,
+    ToggleProviderSection {
+        provider_id: String,
+        provider_name: String,
+    },
     RequestDeleteHost {
         host_id: HostId,
         label: String,
