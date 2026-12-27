@@ -388,8 +388,7 @@ async fn disabling_metrics_poller_aborts_immediately_and_sends_zero_further_exec
     let _ = recv_pty_until(&mut pty.rx_pty_output, "PTY-READY", Duration::from_secs(3)).await;
     let transport = pool.acquire_session(&cfg).await.expect("acquire pooled");
 
-    let wakes = Arc::new(AtomicUsize::new(0));
-    let wakes_bg = Arc::clone(&wakes);
+    let (wake_tx, mut wakes) = tokio::sync::mpsc::channel(2);
     let (mut poller, mut rx_samples) = spawn_metrics_poller(
         &tokio::runtime::Handle::current(),
         transport.clone(),
@@ -400,7 +399,7 @@ async fn disabling_metrics_poller_aborts_immediately_and_sends_zero_further_exec
             channel_capacity: 16,
         },
         move || {
-            wakes_bg.fetch_add(1, Ordering::SeqCst);
+            let _ = wake_tx.try_send(());
         },
     );
 
@@ -415,7 +414,14 @@ async fn disabling_metrics_poller_aborts_immediately_and_sends_zero_further_exec
         .expect("sample 2");
     assert_eq!(first.status, MetricsStatus::Active);
     assert_eq!(second.cpu_tenths, Some(250));
-    assert!(wakes.load(Ordering::SeqCst) >= 2);
+    // The poller publishes each sample before invoking the wake callback. A receiver
+    // on another executor thread may have already drained the second sample.
+    for _ in 0..2 {
+        tokio::time::timeout(Duration::from_secs(3), wakes.recv())
+            .await
+            .expect("wake timeout")
+            .expect("poller stopped before waking");
+    }
 
     // Hard one-click disable: stop() aborts the task immediately.
     poller.stop();
