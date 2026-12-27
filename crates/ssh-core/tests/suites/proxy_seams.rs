@@ -651,7 +651,19 @@ finally:
     let pid = stream.child_id().expect("child pid");
     drop(stream);
     tokio::time::sleep(Duration::from_millis(150)).await;
-    // Verify child process is no longer alive (best-effort cross-platform check).
+    // Signal zero checks whether the process still exists without sending it a signal.
+    #[cfg(unix)]
+    {
+        let check = std::process::Command::new(python_bin)
+            .args([
+                "-c",
+                "import os, sys\ntry: os.kill(int(sys.argv[1]), 0)\nexcept ProcessLookupError: sys.exit(0)\nsys.exit(1)",
+                &pid.to_string(),
+            ])
+            .status()
+            .expect("check child process");
+        assert!(check.success(), "ProxyCommand child pid {pid} still exists");
+    }
     #[cfg(windows)]
     {
         let out = std::process::Command::new("tasklist")
