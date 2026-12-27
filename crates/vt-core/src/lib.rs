@@ -33,6 +33,10 @@ use tokio::sync::mpsc;
 pub const PTY_OUTPUT_CHANNEL_CAPACITY: usize = 64;
 /// Maximum byte chunk size per message on the bounded output channel.
 pub const PTY_OUTPUT_CHUNK_MAX_BYTES: usize = 16 * 1024;
+/// Maximum decoded UTF-8 byte length accepted from an OSC 52 clipboard write request.
+pub const MAX_OSC52_CLIPBOARD_BYTES: usize = 256 * 1024;
+/// Maximum UTF-8 byte length retained for the last completed OSC 133 command output block.
+pub const MAX_COMMAND_OUTPUT_BYTES: usize = 256 * 1024;
 
 /// RGB color tuple used across terminal snapshots.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -198,6 +202,27 @@ pub struct SearchSnapshot {
     pub visible_row_matches: Vec<Vec<SearchMatchSpan>>,
 }
 
+/// Summary of the most recently completed OSC 133 command output block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommandBlockSummary {
+    /// Command line text if reported by OSC 133 or observed at prompt input.
+    pub command_line: Option<String>,
+    /// Exit code reported by OSC 133 `D`, if any.
+    pub exit_code: Option<i32>,
+    /// Duration of the command in milliseconds.
+    pub duration_ms: u64,
+    /// Number of output lines captured in the last command block.
+    pub output_lines: usize,
+    /// Byte size of the captured output text.
+    pub output_bytes: usize,
+    /// Whether the captured output was truncated at [`MAX_COMMAND_OUTPUT_BYTES`].
+    pub truncated: bool,
+    /// Whether the user has toggled folded display mode for this command block.
+    pub folded: bool,
+    /// Concise preview (first non-empty output line) shown in compact status/fold pills.
+    pub preview_line: Option<String>,
+}
+
 /// Thread-safe snapshot published by a Pane's VT Worker for microsecond UI swap during `Ingest`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RenderSnapshot {
@@ -221,6 +246,8 @@ pub struct RenderSnapshot {
     pub grid: ViewportGrid,
     /// Active full-scrollback search state and visible row highlight spans.
     pub search: Option<SearchSnapshot>,
+    /// Summary of the most recently completed OSC 133 command output block, if any.
+    pub last_command_block: Option<CommandBlockSummary>,
 }
 
 /// Grid coordinate in full-screen space (0-indexed row from top of scrollback) for selection copy.
@@ -231,6 +258,17 @@ pub struct RenderSnapshot {
 pub struct GridPos {
     pub row: usize,
     pub col: u16,
+}
+
+/// The encoded payload is never printed by Debug or routed through recorded user input.
+pub struct Osc52Response {
+    pub request_id: u64,
+    pub base64: String,
+}
+impl std::fmt::Debug for Osc52Response {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Osc52Response([redacted])")
+    }
 }
 
 /// Control messages sent from the UI thread to a Pane's VT Worker.
@@ -271,6 +309,22 @@ pub enum VtControl {
     ApplyAppearance(Box<VtAppearanceConfig>),
     /// Clears both scrollback history and the active viewport screen (`ED 3` + `ED 2` + `CUP`).
     ClearBuffer,
+    /// Scrolls the viewport relative to OSC 133 prompt markers (`delta < 0` previous prompt,
+    /// `delta > 0` next prompt).
+    ScrollByPrompt {
+        delta: isize,
+    },
+    /// Extracts the bounded text of the last completed OSC 133 command output block without
+    /// blocking the UI thread (`wake()` is invoked even when `visual_change == false`).
+    CopyLastCommandOutput {
+        reply: Sender<Option<String>>,
+    },
+    /// Toggles the folded display flag on `RenderSnapshot::last_command_block`.
+    ToggleLastCommandFold,
+    /// Updates whether OSC 52 clipboard read queries (`OSC 52;c;?`) are allowed for this Pane
+    /// (defaults to `false` — fail-closed).
+    SetOsc52ReadAllowed(bool),
+    ReplyOsc52(Osc52Response),
 }
 
 /// Live terminal appearance configuration applied to a VT Worker (`ADR-0001`, zero `russh` deps).
@@ -335,6 +389,18 @@ pub enum VtEffectEvent {
         duration_ms: u64,
         command_line: Option<String>,
     },
+    /// Emitted when a remote program requests writing text to the local clipboard via OSC 52.
+    ClipboardWriteRequested {
+        text: String,
+        truncated: bool,
+    },
+    /// Emitted when a remote program requests reading the local clipboard (`OSC 52;c;?`) and the
+    /// Pane's VT-level read gate is allowed (subject to host-level per-Environment policy).
+    ClipboardReadRequested {
+        request_id: u64,
+    },
+    /// Emitted when a remote OSC 52 clipboard read query (`OSC 52;c;?`) was denied by VT policy.
+    ClipboardReadBlocked,
 }
 
 /// Bridge held by the UI thread for one terminal Pane.

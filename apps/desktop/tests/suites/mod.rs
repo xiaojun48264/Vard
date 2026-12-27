@@ -21,6 +21,7 @@ mod ssh_headless_seams;
 mod ssh_tick_seams;
 mod terminal_appearance_seams;
 mod terminal_find_seams;
+mod terminal_osc_ergonomics_seams;
 mod tick_seams;
 mod tunnel_tick_and_headless_seams;
 mod ui_polish_headless_seams;

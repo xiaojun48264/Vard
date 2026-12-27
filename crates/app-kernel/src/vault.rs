@@ -328,6 +328,57 @@ impl fmt::Debug for RedactedString {
 /// Default threshold (seconds) for notifying when a background **Tab**'s command finishes.
 pub const DEFAULT_COMMAND_ALERT_THRESHOLD_SECS: u64 = 10;
 
+/// Policy mode governing remote terminal OSC 52 clipboard read queries (`OSC 52;c;?`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Osc52ReadMode {
+    /// Block silent remote reads of the local OS clipboard (safe default).
+    #[default]
+    Deny,
+    /// Allow remote OSC 52 clipboard read requests for the matching **Environment**.
+    Allow,
+}
+
+fn default_osc52_write_enabled() -> bool {
+    true
+}
+
+/// Persisted per-**Environment** OSC 52 clipboard write/read policy stored in `VaultSettings`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Osc52ClipboardPolicy {
+    /// Allow remote programs (e.g. `tmux`, Neovim) to copy text to the local OS clipboard.
+    #[serde(default = "default_osc52_write_enabled")]
+    pub write_enabled: bool,
+    /// Policy for remote OSC 52 clipboard read queries on `dev` and `staging` **Hosts**.
+    #[serde(default)]
+    pub read_policy_non_prod: Osc52ReadMode,
+    /// Policy for remote OSC 52 clipboard read queries on `prod` **Hosts** (defaults to `Deny`).
+    #[serde(default)]
+    pub read_policy_prod: Osc52ReadMode,
+}
+
+impl Default for Osc52ClipboardPolicy {
+    fn default() -> Self {
+        Self {
+            write_enabled: true,
+            read_policy_non_prod: Osc52ReadMode::Deny,
+            read_policy_prod: Osc52ReadMode::Deny,
+        }
+    }
+}
+
+impl Osc52ClipboardPolicy {
+    /// Returns `true` when remote OSC 52 clipboard read queries are permitted for `env`.
+    pub const fn allows_read(self, env: Environment) -> bool {
+        match env {
+            Environment::Prod => matches!(self.read_policy_prod, Osc52ReadMode::Allow),
+            Environment::Dev | Environment::Staging => {
+                matches!(self.read_policy_non_prod, Osc52ReadMode::Allow)
+            }
+        }
+    }
+}
+
 /// Narrow non-generic host interface for **Vault** status, **Host**/group CRUD, and dirty
 /// signaling (`ADR-0002`, `ADR-0003`).
 pub trait VaultHost {
@@ -340,6 +391,14 @@ pub trait VaultHost {
     }
     fn command_alert_threshold_secs(&self) -> u64 {
         DEFAULT_COMMAND_ALERT_THRESHOLD_SECS
+    }
+    /// Persisted per-**Environment** OSC 52 clipboard policy.
+    fn osc52_clipboard_policy(&self) -> Osc52ClipboardPolicy {
+        Osc52ClipboardPolicy::default()
+    }
+    /// Whether completed background long-running commands also emit native OS desktop notifications.
+    fn desktop_notify_on_command_finish(&self) -> bool {
+        true
     }
     /// Whether newly opened `prod` **Panes** automatically start `.cast` session recording
     /// (opt-in; defaults to `false` so recording is manual by default).

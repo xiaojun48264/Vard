@@ -859,6 +859,20 @@ impl VaultRuntime {
             .unwrap_or(app_kernel::DEFAULT_COMMAND_ALERT_THRESHOLD_SECS)
     }
 
+    /// Returns the persisted per-**Environment** OSC 52 clipboard policy.
+    pub fn osc52_clipboard_policy(&self) -> app_kernel::Osc52ClipboardPolicy {
+        self.current_data()
+            .map(|d| d.settings.osc52_clipboard_policy)
+            .unwrap_or_default()
+    }
+
+    /// Returns whether completed background long-running commands dispatch native OS notifications.
+    pub fn desktop_notify_on_command_finish(&self) -> bool {
+        self.current_data()
+            .map(|d| d.settings.desktop_notify_on_command_finish)
+            .unwrap_or(true)
+    }
+
     /// Returns whether opt-in automatic `.cast` recording is enabled for newly opened `prod` Panes.
     pub fn prod_auto_record_sessions(&self) -> bool {
         self.current_data()
@@ -2328,6 +2342,38 @@ impl VaultRuntime {
                             self.mark_vault_dirty();
                         }
                         self.last_error = None;
+                    }
+                    Err(reason) => {
+                        self.last_error = Some(reason);
+                    }
+                }
+                true
+            }
+            AppCommand::SetOsc52ClipboardPolicy(policy) => {
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        if data.settings.osc52_clipboard_policy != policy {
+                            data.settings.osc52_clipboard_policy = policy;
+                            self.mark_vault_dirty();
+                        }
+                        self.last_error = None;
+                        out_events.push(AppEvent::Osc52ClipboardPolicyUpdated(policy));
+                    }
+                    Err(reason) => {
+                        self.last_error = Some(reason);
+                    }
+                }
+                true
+            }
+            AppCommand::SetDesktopNotifyOnCommandFinish { enabled } => {
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        if data.settings.desktop_notify_on_command_finish != enabled {
+                            data.settings.desktop_notify_on_command_finish = enabled;
+                            self.mark_vault_dirty();
+                        }
+                        self.last_error = None;
+                        out_events.push(AppEvent::DesktopNotifyOnCommandFinishUpdated { enabled });
                     }
                     Err(reason) => {
                         self.last_error = Some(reason);

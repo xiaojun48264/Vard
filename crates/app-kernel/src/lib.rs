@@ -41,8 +41,8 @@ pub mod vault;
 pub use vault::{
     BackupImportMode, DEFAULT_COMMAND_ALERT_THRESHOLD_SECS, HostAuthMode, HostDraft,
     HostExplorerHost, HostGroupSummary, HostProxyMode, HostProxySummary, HostSource, HostSummary,
-    KnownHostEntrySummary, PersistTarget, RedactedString, SshKeySummary, VaultHost, VaultLockState,
-    VaultStatusProjection, VaultUnlockMode,
+    KnownHostEntrySummary, Osc52ClipboardPolicy, Osc52ReadMode, PersistTarget, RedactedString,
+    SshKeySummary, VaultHost, VaultLockState, VaultStatusProjection, VaultUnlockMode,
 };
 
 pub mod metrics;
@@ -278,6 +278,42 @@ pub enum AppCommand {
     ClearPaneBuffer {
         pane_id: PaneId,
     },
+    /// Navigates the viewport relative to OSC 133 prompt markers (`delta < 0` previous, `delta > 0` next).
+    JumpPanePrompt {
+        pane_id: PaneId,
+        delta: isize,
+    },
+    /// Requests copying the last completed OSC 133 command output from `pane_id`'s VT Worker.
+    CopyLastCommandOutput {
+        pane_id: PaneId,
+    },
+    /// Toggles folded display mode for the last completed OSC 133 command output block.
+    ToggleLastCommandFold {
+        pane_id: PaneId,
+    },
+    /// Handles an OSC 52 clipboard write request emitted by `pane_id`'s VT Worker.
+    HandleOsc52ClipboardWrite {
+        pane_id: PaneId,
+        text: String,
+        truncated: bool,
+    },
+    /// Handles an OSC 52 clipboard read query emitted by `pane_id`'s VT Worker.
+    HandleOsc52ClipboardRead {
+        pane_id: PaneId,
+        request_id: Option<u64>,
+    },
+    /// Explicitly approves one pending OSC 52 clipboard read after the user presses the consent button.
+    ApproveOsc52ClipboardRead {
+        request_id: u64,
+    },
+    /// Updates and persists the per-**Environment** OSC 52 clipboard policy in `VaultSettings`.
+    SetOsc52ClipboardPolicy(Osc52ClipboardPolicy),
+    /// Updates and persists whether background long-running commands dispatch OS notifications.
+    SetDesktopNotifyOnCommandFinish {
+        enabled: bool,
+    },
+    /// Dismisses the subtle terminal ergonomics notice banner (OSC 52 / command output copy).
+    DismissTerminalErgonomicsNotice,
     /// Reports that a command finished in `pane_id` (from OSC 133 `D`) for background Tab alerts.
     NotifyPaneCommandFinished {
         pane_id: PaneId,
@@ -942,6 +978,41 @@ pub enum AppEvent {
         duration_ms: u64,
         command_line: Option<String>,
         alerted: bool,
+    },
+    Osc52ClipboardWriteCopied {
+        pane_id: PaneId,
+        bytes: usize,
+        truncated: bool,
+    },
+    Osc52ClipboardWriteIgnored {
+        pane_id: PaneId,
+    },
+    Osc52ClipboardReadBlocked {
+        pane_id: PaneId,
+        environment: Environment,
+    },
+    ReadOsc52Once {
+        request_id: u64,
+    },
+    Osc52ClipboardReadRequested {
+        pane_id: PaneId,
+        environment: Environment,
+    },
+    LastCommandOutputCopied {
+        pane_id: PaneId,
+        bytes: usize,
+    },
+    LastCommandOutputUnavailable {
+        pane_id: PaneId,
+    },
+    DesktopNotificationDispatched {
+        pane_id: PaneId,
+        title: String,
+        body: String,
+    },
+    Osc52ClipboardPolicyUpdated(Osc52ClipboardPolicy),
+    DesktopNotifyOnCommandFinishUpdated {
+        enabled: bool,
     },
     SshKeyManagerRefreshed {
         key_count: usize,

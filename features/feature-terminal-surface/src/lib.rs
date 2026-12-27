@@ -28,9 +28,9 @@ use rune::{
     Color, El, Family, PointerButton, TextEdit, TextStyle, TxHandler, col, el, icon, row, text,
 };
 use vt_core::{
-    CellWidth, GridPos, KeyEncoder, MouseButton, MouseEncoder, MouseEvent, MouseEventKind,
-    MouseTrackingMode, RenderSnapshot, Rgb, SearchSnapshot, TerminalKey, TerminalModifiers,
-    VtEffectEvent, encode_paste,
+    CellWidth, CommandBlockSummary, GridPos, KeyEncoder, MouseButton, MouseEncoder, MouseEvent,
+    MouseEventKind, MouseTrackingMode, RenderSnapshot, Rgb, SearchSnapshot, TerminalKey,
+    TerminalModifiers, VtEffectEvent, encode_paste,
 };
 
 use crate::render::{
@@ -204,6 +204,8 @@ pub struct PaneHeaderActions {
     pub on_find_toggle_regex: Option<TxHandler>,
     pub on_find_close: Option<TxHandler>,
     pub find_input_el: Option<El>,
+    pub on_copy_last_command_output: Option<TxHandler>,
+    pub on_toggle_last_command_fold: Option<TxHandler>,
 }
 
 /// Private UI state slice owned by `feature-terminal-surface` for one Pane.
@@ -577,6 +579,11 @@ impl TerminalSurfaceState {
         &self.snapshot
     }
 
+    /// Summary of the most recently completed OSC 133 command output block, if any.
+    pub fn last_command_block(&self) -> Option<&CommandBlockSummary> {
+        self.snapshot.last_command_block.as_ref()
+    }
+
     /// Monotonic counter incremented each time a new dirty `RenderSnapshot` is ingested.
     pub fn snapshot_revision(&self) -> u64 {
         self.snapshot_revision
@@ -827,6 +834,25 @@ impl TerminalSurfaceState {
                         command_line,
                     });
                 }
+                VtEffectEvent::ClipboardWriteRequested { text, truncated } => {
+                    host.push_command(AppCommand::HandleOsc52ClipboardWrite {
+                        pane_id: self.pane_id,
+                        text,
+                        truncated,
+                    });
+                }
+                VtEffectEvent::ClipboardReadRequested { request_id } => {
+                    host.push_command(AppCommand::HandleOsc52ClipboardRead {
+                        pane_id: self.pane_id,
+                        request_id: Some(request_id),
+                    });
+                }
+                VtEffectEvent::ClipboardReadBlocked => {
+                    host.push_command(AppCommand::HandleOsc52ClipboardRead {
+                        pane_id: self.pane_id,
+                        request_id: None,
+                    });
+                }
             }
         }
 
@@ -973,6 +999,26 @@ impl TerminalSurfaceState {
             }
             BindAction::ZoomReset => {
                 host.push_command(AppCommand::ZoomTerminal(TerminalZoomOp::Reset));
+                true
+            }
+            BindAction::JumpPrevPrompt => {
+                host.push_command(AppCommand::JumpPanePrompt {
+                    pane_id: self.pane_id,
+                    delta: -1,
+                });
+                true
+            }
+            BindAction::JumpNextPrompt => {
+                host.push_command(AppCommand::JumpPanePrompt {
+                    pane_id: self.pane_id,
+                    delta: 1,
+                });
+                true
+            }
+            BindAction::CopyLastCommandOutput => {
+                host.push_command(AppCommand::CopyLastCommandOutput {
+                    pane_id: self.pane_id,
+                });
                 true
             }
         }
@@ -2412,6 +2458,130 @@ impl TerminalSurfaceState {
         )
     }
 
+    /// Builds a compact status/folding pill for long completed OSC 133 command output blocks
+    /// (`>= 12` lines or actively folded) with one-click copy and fold/expand toggles.
+    pub fn build_command_block_bar(
+        &self,
+        tokens: &EnvironmentTokens,
+        on_copy_output: Option<TxHandler>,
+        on_toggle_fold: Option<TxHandler>,
+    ) -> Option<El> {
+        let block = self.snapshot.last_command_block.as_ref()?;
+        if block.output_lines == 0 || (!block.folded && block.output_lines < 12) {
+            return None;
+        }
+        let exit_ok = block.exit_code.is_none_or(|c| c == 0);
+        let (badge_bg, badge_fg, badge_text) = match block.exit_code {
+            Some(0) => (tokens.ok_bg, tokens.ok_fg, "退出 0".to_owned()),
+            Some(code) => (tokens.err_bg, tokens.err_fg, format!("退出 {code}")),
+            None => (tokens.active_bg, tokens.fg_secondary, "已完成".to_owned()),
+        };
+
+        let trunc_note = if block.truncated { " · 已截断" } else { "" };
+        let summary_text = if block.folded {
+            match block.preview_line.as_deref() {
+                Some(preview) => format!(
+                    "已折叠上次命令输出（{} 行{trunc_note}）：{preview}",
+                    block.output_lines
+                ),
+                None => format!(
+                    "已折叠上次命令输出（{} 行{trunc_note}）",
+                    block.output_lines
+                ),
+            }
+        } else {
+            format!("上次命令输出 {} 行{trunc_note}", block.output_lines)
+        };
+
+        let mut bar = row()
+            .key(format!("pane-{}-cmd-block-bar", self.pane_id.0))
+            .w_full()
+            .h(26.0)
+            .px(10.0)
+            .gap(8.0)
+            .items_center()
+            .fill(tokens.elevated_bg)
+            .child(
+                el().px(5.0).py(1.0).radius(3.0).fill(badge_bg).child(
+                    text(badge_text)
+                        .font(TextStyle::new(9.5, 600.0).mono())
+                        .color(badge_fg)
+                        .single_line(),
+                ),
+            )
+            .child(
+                text(summary_text)
+                    .font(TextStyle::new(10.5, 400.0).mono())
+                    .color(if exit_ok {
+                        tokens.fg_secondary
+                    } else {
+                        tokens.err_fg
+                    })
+                    .truncate()
+                    .shrink(),
+            );
+
+        if let Some(on_copy) = on_copy_output {
+            bar = bar.child(
+                el().key(format!("pane-{}-cmd-block-copy-btn", self.pane_id.0))
+                    .role("button")
+                    .label("复制上一条命令输出")
+                    .h(19.0)
+                    .px(7.0)
+                    .radius(4.0)
+                    .items_center()
+                    .justify_center()
+                    .fill(tokens.chrome_bg)
+                    .border(1.0, tokens.border_hairline)
+                    .hover_fill(tokens.hover_bg)
+                    .on_press(on_copy)
+                    .child(
+                        text("复制输出")
+                            .font(TextStyle::new(10.0, 500.0))
+                            .color(tokens.terminal_fg)
+                            .single_line(),
+                    ),
+            );
+        }
+        if let Some(on_fold) = on_toggle_fold {
+            bar = bar.child(
+                el().key(format!("pane-{}-cmd-block-fold-btn", self.pane_id.0))
+                    .role("button")
+                    .label(if block.folded {
+                        "展开上次命令输出"
+                    } else {
+                        "折叠上次命令输出"
+                    })
+                    .h(19.0)
+                    .px(7.0)
+                    .radius(4.0)
+                    .items_center()
+                    .justify_center()
+                    .fill(if block.folded {
+                        tokens.active_bg
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .border(1.0, tokens.border_hairline)
+                    .hover_fill(tokens.hover_bg)
+                    .on_press(on_fold)
+                    .child(
+                        text(if block.folded { "展开" } else { "折叠" })
+                            .font(TextStyle::new(10.0, 500.0))
+                            .color(tokens.fg_secondary)
+                            .single_line(),
+                    ),
+            );
+        }
+
+        Some(
+            col()
+                .w_full()
+                .child(bar)
+                .child(el().w_full().h(1.0).fill(tokens.border_hairline)),
+        )
+    }
+
     /// Composes the complete flush Pane frame with header actions, optional in-terminal find bar,
     /// and optional top inline banner (e.g. reconnecting / auto-expect / connected-fresh).
     pub fn build_pane_frame_with_chrome(
@@ -2423,6 +2593,8 @@ impl TerminalSurfaceState {
         inline_banner: Option<El>,
     ) -> El {
         let is_split = actions.is_split;
+        let on_copy_last_command_output = actions.on_copy_last_command_output.take();
+        let on_toggle_last_command_fold = actions.on_toggle_last_command_fold.take();
         let find_actions = FindBarActions {
             on_prev: actions.on_find_prev.take(),
             on_next: actions.on_find_next.take(),
@@ -2502,6 +2674,13 @@ impl TerminalSurfaceState {
 
         if let Some(find_bar) = self.build_find_bar(tokens, find_actions) {
             inner = inner.child(find_bar);
+        }
+        if let Some(cmd_block_bar) = self.build_command_block_bar(
+            tokens,
+            on_copy_last_command_output,
+            on_toggle_last_command_fold,
+        ) {
+            inner = inner.child(cmd_block_bar);
         }
         if let Some(banner) = inline_banner {
             inner = inner.child(banner);

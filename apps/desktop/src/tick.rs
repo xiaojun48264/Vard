@@ -9,13 +9,14 @@ use std::path::PathBuf;
 use app_kernel::{
     AppCommand, AppEvent, Bind, BindAction, CommandBatchSource, DEFAULT_BINDS, Environment,
     HostExplorerHost, HostId, KeyChord, KeyRouteOutcome, KeybindOverrides, MetricsHost,
-    OpenHostTarget, PaneId, PersistTarget, PluginKind, PluginSafeAction, PluginSettings,
-    PluginTrustState, PtySendResult, RedactedString, SelectionExtractPurpose, SftpHost,
-    SftpTargetContext, SnippetsHost, SplitAxis, SplitId, TabId, TerminalAppearanceSettings,
-    TerminalHost, TunnelHost, UpdateEvent, UpdatePhase, UpdateSettings, UpdateStatusProjection,
-    VaultHost, VaultLockState, VaultStatusProjection, VaultUnlockMode, WorkspaceHost,
-    WorkspaceLayout, WorkspaceVisibilityDiff, effective_binds, is_reserved_builtin_plugin_id,
-    is_valid_plugin_id, resolve_bind_with, route_key_layered, validate_keybind_override,
+    OpenHostTarget, Osc52ClipboardPolicy, PaneId, PersistTarget, PluginKind, PluginSafeAction,
+    PluginSettings, PluginTrustState, PtySendResult, RedactedString, SelectionExtractPurpose,
+    SftpHost, SftpTargetContext, SnippetsHost, SplitAxis, SplitId, TabId,
+    TerminalAppearanceSettings, TerminalHost, TunnelHost, UpdateEvent, UpdatePhase, UpdateSettings,
+    UpdateStatusProjection, VaultHost, VaultLockState, VaultStatusProjection, VaultUnlockMode,
+    WorkspaceHost, WorkspaceLayout, WorkspaceVisibilityDiff, effective_binds,
+    is_reserved_builtin_plugin_id, is_valid_plugin_id, resolve_bind_with, route_key_layered,
+    validate_keybind_override,
 };
 use app_kit::EnvironmentTokens;
 use bytes::Bytes;
@@ -102,6 +103,10 @@ pub enum TickInput {
     },
     SetVisible(bool),
     Paste(String),
+    Osc52Result {
+        request_id: u64,
+        text: Option<RedactedString>,
+    },
     ImePreedit {
         text: String,
         cursor_range: Option<(usize, usize)>,
@@ -219,6 +224,7 @@ pub enum TickInput {
     },
     ConfirmUpdateRestart,
     CancelUpdateRestart,
+    WindowFocusChanged(bool),
     Command(AppCommand),
 }
 
@@ -269,6 +275,16 @@ pub trait TickHost:
             .map(|(pane_id, text)| (pane_id, SelectionExtractPurpose::Clipboard, text))
             .collect()
     }
+    /// Requests the last completed OSC 133 command output from `pane_id`'s VT Worker.
+    fn request_copy_last_command_output(&mut self, _pane_id: PaneId) -> bool {
+        false
+    }
+    /// Non-blocking drain of completed `CopyLastCommandOutput` replies.
+    fn drain_completed_last_command_outputs(&mut self) -> Vec<(PaneId, Option<String>)> {
+        Vec::new()
+    }
+    /// Dispatches a non-blocking OS desktop notification for a completed background command.
+    fn send_desktop_notification(&mut self, _pane_id: PaneId, _title: String, _body: String) {}
     fn pop_command(&mut self) -> Option<AppCommand>;
     fn take_layout_dirty(&mut self) -> bool;
     /// Schedules asynchronous background persistence (never performs sync I/O on the UI thread).
@@ -599,6 +615,27 @@ pub fn format_command_alert_tooltip(alert: &TabCommandAlert) -> String {
     }
 }
 
+/// Visual severity tone for subtle terminal ergonomics toast notices (OSC 52 / OSC 133).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TerminalNoticeTone {
+    Consent,
+    Info,
+    Warning,
+}
+
+/// Non-blocking transient notice banner surfaced above the terminal workspace.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TerminalErgonomicsNotice {
+    pub pane_id: PaneId,
+    pub tone: TerminalNoticeTone,
+    pub badge: String,
+    pub message: String,
+    pub created_at_secs: f64,
+}
+
+/// Auto-dismiss lifetime for subtle terminal ergonomics toast notices.
+pub const TERMINAL_NOTICE_LIFETIME_SECS: f64 = 5.0;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PluginHoverEvalKey {
     pane_id: PaneId,
@@ -606,6 +643,72 @@ struct PluginHoverEvalKey {
     hover_generation: u64,
     row: usize,
     col: u16,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct ClipboardConsent {
+    id: u64,
+    pane: PaneId,
+    host: HostId,
+    env: Environment,
+    approved: bool,
+    received_at: std::time::Instant,
+}
+
+impl AppState {
+    pub fn osc52_consent_id(&self) -> Option<u64> {
+        self.pending_osc52_clipboard_read
+            .filter(|r| !r.approved)
+            .map(|r| r.id)
+    }
+    pub(crate) fn awaiting_osc52_result(&self, request_id: u64) -> bool {
+        self.pending_osc52_clipboard_read.is_some_and(|r| {
+            r.approved
+                && r.id == request_id
+                && r.received_at.elapsed().as_secs_f64() < TERMINAL_NOTICE_LIFETIME_SECS
+        })
+    }
+
+    fn validate_consent(&mut self, host: &dyn TickHost, now: f64) {
+        let Some(r) = self.pending_osc52_clipboard_read else {
+            return;
+        };
+        if !self.window_focused
+            || r.received_at.elapsed().as_secs_f64() >= TERMINAL_NOTICE_LIFETIME_SECS
+            || !self
+                .terminals
+                .get(&r.pane)
+                .is_some_and(TerminalSurfaceState::visible)
+            || self.has_blocking_modal()
+            || !self.vault_status.lock_state.is_unlocked()
+            || host.focused_pane() != Some(r.pane)
+            || self.focused_pane_id != Some(r.pane)
+            || !host.osc52_clipboard_policy().allows_read(r.env)
+            || !host.pane_summary(r.pane).is_some_and(|s| {
+                s.connected
+                    && s.host_id == r.host
+                    && s.environment == r.env
+                    && s.tab_id == self.active_tab_id
+            })
+            || !self.terminal_notice.as_ref().is_some_and(|n| {
+                n.tone == TerminalNoticeTone::Consent
+                    && n.pane_id == r.pane
+                    && now - n.created_at_secs < TERMINAL_NOTICE_LIFETIME_SECS
+            })
+        {
+            self.cancel_consent();
+        }
+    }
+    fn cancel_consent(&mut self) {
+        self.pending_osc52_clipboard_read = None;
+        if self
+            .terminal_notice
+            .as_ref()
+            .is_some_and(|n| n.tone == TerminalNoticeTone::Consent)
+        {
+            self.terminal_notice = None;
+        }
+    }
 }
 
 /// Root desktop state aggregating `app-kernel` derived state and Tier-2 feature slices across
@@ -623,6 +726,12 @@ pub struct AppState {
     pub danger_dialog: DangerGuardDialogState,
     pub plugin_runtime: PluginRuntime,
     pub auto_expect_notice: Option<AutoExpectNotice>,
+    pub terminal_notice: Option<TerminalErgonomicsNotice>,
+    pub window_focused: bool,
+    pub osc52_clipboard_policy: Osc52ClipboardPolicy,
+    pub desktop_notify_on_command_finish: bool,
+    /// One explicit, single-use OSC 52 read consent awaiting a user paste action.
+    pending_osc52_clipboard_read: Option<ClipboardConsent>,
     pub transport_state: TransportSessionState,
     pub last_transport_error: Option<String>,
     pub host_transport_states: BTreeMap<HostId, TransportSessionState>,
@@ -665,11 +774,14 @@ pub struct AppState {
     last_host_terminal_appearance: Option<TerminalAppearanceSettings>,
     last_host_keybind_overrides: Option<KeybindOverrides>,
     last_host_update_settings: Option<UpdateSettings>,
+    last_host_osc52_policy: Option<Osc52ClipboardPolicy>,
+    last_host_desktop_notify: Option<bool>,
     pending_terminal_appearance_sync: bool,
     auto_expect_hosts: HashMap<HostId, bool>,
     bastion_interaction_panes: HashSet<PaneId>,
     post_connect_bastion_panes: HashSet<PaneId>,
     synced_output_line_enabled: BTreeMap<PaneId, bool>,
+    synced_osc52_read_allowed: BTreeMap<PaneId, bool>,
 }
 
 impl AppState {
@@ -705,6 +817,11 @@ impl AppState {
             plugin_runtime: PluginRuntime::new(PluginRuntimeConfig::default())
                 .expect("bundled default Psychoscript plugins must always load"),
             auto_expect_notice: None,
+            terminal_notice: None,
+            window_focused: true,
+            osc52_clipboard_policy: Osc52ClipboardPolicy::default(),
+            desktop_notify_on_command_finish: true,
+            pending_osc52_clipboard_read: None,
             transport_state: TransportSessionState::Disconnected,
             last_transport_error: None,
             host_transport_states: BTreeMap::new(),
@@ -759,11 +876,14 @@ impl AppState {
             last_host_terminal_appearance: None,
             last_host_keybind_overrides: None,
             last_host_update_settings: None,
+            last_host_osc52_policy: None,
+            last_host_desktop_notify: None,
             pending_terminal_appearance_sync: false,
             auto_expect_hosts: HashMap::new(),
             bastion_interaction_panes: HashSet::new(),
             post_connect_bastion_panes: HashSet::new(),
             synced_output_line_enabled: BTreeMap::new(),
+            synced_osc52_read_allowed: BTreeMap::new(),
         }
     }
 
@@ -1098,6 +1218,37 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         changed = true;
     }
 
+    for (pane_id, output) in host.drain_completed_last_command_outputs() {
+        match output {
+            Some(text) if !text.is_empty() => {
+                let bytes = text.len();
+                TerminalHost::emit_event(host, AppEvent::ClipboardCopyReady { pane_id, text });
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::LastCommandOutputCopied { pane_id, bytes },
+                );
+                state.terminal_notice = Some(TerminalErgonomicsNotice {
+                    pane_id,
+                    tone: TerminalNoticeTone::Info,
+                    badge: "命令输出".to_owned(),
+                    message: "已复制上一条命令输出".to_owned(),
+                    created_at_secs: frame.now_secs,
+                });
+            }
+            _ => {
+                TerminalHost::emit_event(host, AppEvent::LastCommandOutputUnavailable { pane_id });
+                state.terminal_notice = Some(TerminalErgonomicsNotice {
+                    pane_id,
+                    tone: TerminalNoticeTone::Info,
+                    badge: "命令输出".to_owned(),
+                    message: "当前窗格暂无可复制的命令输出".to_owned(),
+                    created_at_secs: frame.now_secs,
+                });
+            }
+        }
+        changed = true;
+    }
+
     for challenge in host.drain_auth_challenges() {
         changed |= state.auth_dialog.enqueue(challenge);
     }
@@ -1108,6 +1259,32 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         .unwrap_or(PaneId(1));
     for event in host.drain_ssh_events() {
         changed = true;
+        // A replacement channel can reuse its PaneId. Resync the fresh worker and
+        // discard any authorization for the old channel, even within one tick.
+        let session_change = match &event {
+            SshEvent::ChannelOpened { host_id, pane_id }
+            | SshEvent::ChannelClosed {
+                host_id, pane_id, ..
+            } => Some((*host_id, *pane_id)),
+            SshEvent::TransportReconnected { host_id, .. }
+            | SshEvent::StateChanged { host_id, .. } => Some((*host_id, None)),
+            SshEvent::Error { .. } => None,
+        };
+        if let Some((host_id, pane_id)) = session_change {
+            if state
+                .pending_osc52_clipboard_read
+                .is_some_and(|r| r.host == host_id && pane_id.is_none_or(|id| id == r.pane))
+            {
+                state.cancel_consent();
+            }
+            if let Some(pane_id) = pane_id {
+                state.synced_osc52_read_allowed.remove(&pane_id);
+            } else {
+                state
+                    .synced_osc52_read_allowed
+                    .retain(|id, _| host.pane_summary(*id).is_some_and(|p| p.host_id != host_id));
+            }
+        }
         match event {
             SshEvent::StateChanged {
                 host_id,
@@ -1341,6 +1518,22 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
             if state.update_settings != host_update_settings {
                 state.update_settings = host_update_settings.clone();
                 state.update_status.channel = host_update_settings.channel;
+                changed = true;
+            }
+        }
+        let host_osc52_policy = host.osc52_clipboard_policy();
+        if state.last_host_osc52_policy != Some(host_osc52_policy) {
+            state.last_host_osc52_policy = Some(host_osc52_policy);
+            if state.osc52_clipboard_policy != host_osc52_policy {
+                state.osc52_clipboard_policy = host_osc52_policy;
+                changed = true;
+            }
+        }
+        let host_desktop_notify = host.desktop_notify_on_command_finish();
+        if state.last_host_desktop_notify != Some(host_desktop_notify) {
+            state.last_host_desktop_notify = Some(host_desktop_notify);
+            if state.desktop_notify_on_command_finish != host_desktop_notify {
+                state.desktop_notify_on_command_finish = host_desktop_notify;
                 changed = true;
             }
         }
@@ -1590,6 +1783,12 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
     changed |= state.snippets.derive(host);
     changed |= derive_pane_log_highlights(state);
     changed |= sync_visible_plugin_hover_cards(state, host);
+    if let Some(notice) = state.terminal_notice.as_ref()
+        && frame.now_secs - notice.created_at_secs >= TERMINAL_NOTICE_LIFETIME_SECS
+    {
+        state.terminal_notice = None;
+        changed = true;
+    }
     state.plugin_derive_dirty = false;
 
     changed
@@ -1603,6 +1802,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
     // Apply any metrics target derived purely in Phase 2 (`Derive`) via side-effecting React sync.
     changed |= reconcile_metrics_collection(state, host);
     changed |= reconcile_auto_expect_output_streaming(state, host);
+    changed |= reconcile_osc52_read_gates(state, host);
     if state.pending_terminal_appearance_sync {
         state.pending_terminal_appearance_sync = false;
         let current = state.terminal_appearance.clone();
@@ -1610,6 +1810,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
         changed = true;
     }
 
+    state.validate_consent(host, frame.now_secs);
     // First drain any commands produced during Phase 1 (`Ingest`), e.g. title/CWD/bell updates.
     changed |= drain_commands(state, host, frame);
 
@@ -1846,6 +2047,26 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             TickInput::SetVisible(visible) => {
                 if let Some(surface) = state.focused_terminal_mut() {
                     changed |= surface.react_set_visible(visible, host);
+                }
+            }
+            TickInput::Osc52Result { request_id, text } => {
+                if let Some(r) = state
+                    .pending_osc52_clipboard_read
+                    .filter(|r| r.id == request_id && r.approved)
+                {
+                    state.cancel_consent();
+                    if let Some(text) = text
+                        .filter(|value| value.expose().len() <= vt_core::MAX_OSC52_CLIPBOARD_BYTES)
+                    {
+                        use base64::Engine;
+                        let base64 =
+                            base64::engine::general_purpose::STANDARD.encode(text.expose());
+                        host.send_vt_control(
+                            r.pane,
+                            VtControl::ReplyOsc52(vt_core::Osc52Response { request_id, base64 }),
+                        );
+                    }
+                    changed = true;
                 }
             }
             TickInput::Paste(text) => {
@@ -2271,12 +2492,19 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     changed = true;
                 }
             }
+            TickInput::WindowFocusChanged(focused) => {
+                if state.window_focused != focused {
+                    state.window_focused = focused;
+                    changed = true;
+                }
+            }
             TickInput::Command(cmd) => {
                 TerminalHost::push_command(host, cmd);
                 changed = true;
             }
         }
 
+        state.validate_consent(host, frame.now_secs);
         // Drain commands causally after each input so focus/tab/split transitions apply before
         // subsequent inputs queued in the same frame.
         changed |= drain_commands(state, host, frame);
@@ -2317,7 +2545,16 @@ fn drain_commands(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameCt
     loop {
         let mut batch_changed = false;
         while let Some(cmd) = host.pop_command() {
+            if matches!(
+                cmd,
+                AppCommand::ReconnectHost { .. }
+                    | AppCommand::SetOsc52ClipboardPolicy(_)
+                    | AppCommand::LockVault
+            ) {
+                state.cancel_consent();
+            }
             batch_changed |= route_command(state, host, cmd, frame.now_secs);
+            state.validate_consent(host, frame.now_secs);
         }
         if !batch_changed {
             break;
@@ -2610,12 +2847,35 @@ fn reconcile_auto_expect_output_streaming(state: &mut AppState, host: &mut dyn T
     changed
 }
 
+fn reconcile_osc52_read_gates(state: &mut AppState, host: &mut dyn TickHost) -> bool {
+    let policy = host.osc52_clipboard_policy();
+    let pane_ids: Vec<PaneId> = state.terminals.keys().copied().collect();
+    let mut changed = false;
+    for pane_id in pane_ids {
+        let desired = state.vault_status.lock_state.is_unlocked()
+            && host
+                .pane_summary(pane_id)
+                .is_some_and(|s| s.connected && policy.allows_read(s.environment));
+        let current = state.synced_osc52_read_allowed.get(&pane_id).copied();
+        if current != Some(desired) {
+            if host.send_vt_control(pane_id, VtControl::SetOsc52ReadAllowed(desired)) {
+                state.synced_osc52_read_allowed.insert(pane_id, desired);
+                changed = true;
+            } else {
+                state.synced_osc52_read_allowed.remove(&pane_id);
+            }
+        }
+    }
+    changed
+}
+
 fn cleanup_closed_pane_plugin_state(state: &mut AppState, pane_id: PaneId) {
     state.highlight_caches.remove(&pane_id);
     state.plugin_hover_eval_cache.remove(&pane_id);
     state.bastion_interaction_panes.remove(&pane_id);
     state.post_connect_bastion_panes.remove(&pane_id);
     state.synced_output_line_enabled.remove(&pane_id);
+    state.synced_osc52_read_allowed.remove(&pane_id);
     state.plugin_runtime.clear_auto_expect_pane(pane_id);
 }
 
@@ -3320,6 +3580,145 @@ fn route_command(
             }
             host.send_vt_control(pane_id, VtControl::ClearBuffer)
         }
+        AppCommand::JumpPanePrompt { pane_id, delta } => {
+            host.send_vt_control(pane_id, VtControl::ScrollByPrompt { delta })
+        }
+        AppCommand::CopyLastCommandOutput { pane_id } => {
+            host.request_copy_last_command_output(pane_id)
+        }
+        AppCommand::ToggleLastCommandFold { pane_id } => {
+            host.send_vt_control(pane_id, VtControl::ToggleLastCommandFold)
+        }
+        AppCommand::HandleOsc52ClipboardWrite {
+            pane_id,
+            text,
+            truncated,
+        } => {
+            let policy = host.osc52_clipboard_policy();
+            if policy.write_enabled
+                && state.vault_status.lock_state.is_unlocked()
+                && !text.is_empty()
+            {
+                let bytes = text.len();
+                TerminalHost::emit_event(host, AppEvent::ClipboardCopyReady { pane_id, text });
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::Osc52ClipboardWriteCopied {
+                        pane_id,
+                        bytes,
+                        truncated,
+                    },
+                );
+                let message = if truncated {
+                    "已通过 OSC 52 复制到剪贴板（超长内容已截断）".to_owned()
+                } else {
+                    "已通过 OSC 52 复制到剪贴板".to_owned()
+                };
+                state.terminal_notice = Some(TerminalErgonomicsNotice {
+                    pane_id,
+                    tone: TerminalNoticeTone::Info,
+                    badge: "OSC 52".to_owned(),
+                    message,
+                    created_at_secs: now_secs,
+                });
+            } else {
+                TerminalHost::emit_event(host, AppEvent::Osc52ClipboardWriteIgnored { pane_id });
+            }
+            true
+        }
+        AppCommand::ApproveOsc52ClipboardRead { request_id } => {
+            state.validate_consent(host, now_secs);
+            if let Some(r) = state.pending_osc52_clipboard_read.as_mut()
+                && r.id == request_id
+                && !r.approved
+            {
+                r.approved = true;
+                TerminalHost::emit_event(host, AppEvent::ReadOsc52Once { request_id });
+                return true;
+            }
+            false
+        }
+        AppCommand::HandleOsc52ClipboardRead {
+            pane_id,
+            request_id,
+        } => {
+            state.cancel_consent();
+            let summary = host.pane_summary(pane_id);
+            let env = summary
+                .as_ref()
+                .map_or(Environment::Prod, |s| s.environment);
+            if let (Some(id), Some(summary)) = (request_id, summary) {
+                state.pending_osc52_clipboard_read = Some(ClipboardConsent {
+                    id,
+                    pane: pane_id,
+                    host: summary.host_id,
+                    env,
+                    approved: false,
+                    received_at: std::time::Instant::now(),
+                });
+                state.terminal_notice = Some(TerminalErgonomicsNotice {
+                    pane_id,
+                    tone: TerminalNoticeTone::Consent,
+                    badge: "剪贴板授权".into(),
+                    message: format!(
+                        "{} 请求读取本地剪贴板，内容将发送到该主机",
+                        summary.host_label
+                    ),
+                    created_at_secs: now_secs,
+                });
+                state.validate_consent(host, now_secs);
+            }
+            if state.pending_osc52_clipboard_read.is_none() {
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::Osc52ClipboardReadBlocked {
+                        pane_id,
+                        environment: env,
+                    },
+                );
+                let message = if env == Environment::Prod {
+                    "已拦截生产主机读取本地剪贴板请求".to_owned()
+                } else {
+                    "已拦截远程主机读取本地剪贴板请求".to_owned()
+                };
+                state.terminal_notice = Some(TerminalErgonomicsNotice {
+                    pane_id,
+                    tone: TerminalNoticeTone::Warning,
+                    badge: "安全拦截".to_owned(),
+                    message,
+                    created_at_secs: now_secs,
+                });
+            } else {
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::Osc52ClipboardReadRequested {
+                        pane_id,
+                        environment: env,
+                    },
+                );
+            }
+            true
+        }
+        AppCommand::SetOsc52ClipboardPolicy(policy) => {
+            let updated =
+                host.handle_vault_command(AppCommand::SetOsc52ClipboardPolicy(policy), now_secs);
+            let effective = host.osc52_clipboard_policy();
+            state.osc52_clipboard_policy = effective;
+            state.last_host_osc52_policy = Some(effective);
+            let _ = reconcile_osc52_read_gates(state, host);
+            updated
+        }
+        AppCommand::SetDesktopNotifyOnCommandFinish { enabled } => {
+            let updated = host.handle_vault_command(
+                AppCommand::SetDesktopNotifyOnCommandFinish { enabled },
+                now_secs,
+            );
+            let effective = host.desktop_notify_on_command_finish();
+            state.desktop_notify_on_command_finish = effective;
+            state.last_host_desktop_notify = Some(effective);
+            updated
+        }
+        AppCommand::DismissTerminalErgonomicsNotice => state.terminal_notice.take().is_some(),
         AppCommand::NotifyPaneCommandFinished {
             pane_id,
             exit_code,
@@ -3327,27 +3726,52 @@ fn route_command(
             command_line,
         } => {
             let owning_tab = state.workspace_layout.tab_for_pane(pane_id);
+            let threshold_ms = host.command_alert_threshold_secs().saturating_mul(1_000);
+            let failed = exit_code.is_some_and(|code| code != 0);
+            let long_running = duration_ms >= threshold_ms;
             let mut alerted = false;
             if let Some(tab_id) = owning_tab
                 && tab_id != state.active_tab_id
+                && (failed || long_running)
             {
-                let threshold_ms = host.command_alert_threshold_secs().saturating_mul(1_000);
-                let failed = exit_code.is_some_and(|code| code != 0);
-                let long_running = duration_ms >= threshold_ms;
-                if failed || long_running {
-                    state.tab_alert_pulse_seq = state.tab_alert_pulse_seq.wrapping_add(1).max(1);
-                    state.tab_command_alerts.insert(
-                        tab_id,
-                        TabCommandAlert {
-                            pane_id,
-                            exit_code,
-                            duration_ms,
-                            command_line: command_line.clone(),
-                            pulse_seq: state.tab_alert_pulse_seq,
-                        },
-                    );
-                    alerted = true;
-                }
+                state.tab_alert_pulse_seq = state.tab_alert_pulse_seq.wrapping_add(1).max(1);
+                state.tab_command_alerts.insert(
+                    tab_id,
+                    TabCommandAlert {
+                        pane_id,
+                        exit_code,
+                        duration_ms,
+                        command_line: command_line.clone(),
+                        pulse_seq: state.tab_alert_pulse_seq,
+                    },
+                );
+                alerted = true;
+            }
+
+            // Stay quiet for all Panes on the active foreground Tab.
+            let is_focused_foreground =
+                state.window_focused && owning_tab == Some(state.active_tab_id);
+            if host.desktop_notify_on_command_finish()
+                && !is_focused_foreground
+                && owning_tab.is_some()
+                && long_running
+            {
+                let title = "Vard".to_owned();
+                let body = if failed {
+                    "命令已结束，但返回了错误状态".to_owned()
+                } else {
+                    "后台命令已完成".to_owned()
+                };
+                host.send_desktop_notification(pane_id, title.clone(), body.clone());
+                TerminalHost::emit_event(
+                    host,
+                    AppEvent::DesktopNotificationDispatched {
+                        pane_id,
+                        title,
+                        body,
+                    },
+                );
+                alerted = true;
             }
             TerminalHost::emit_event(
                 host,
