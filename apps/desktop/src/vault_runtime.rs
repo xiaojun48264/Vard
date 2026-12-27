@@ -16,9 +16,9 @@ use std::thread::{self, JoinHandle};
 use app_kernel::{
     AppCommand, AppEvent, BackupImportMode, GroupId, HostAuthMode, HostDraft, HostGroupSummary,
     HostId, HostProxyMode, HostSummary, KnownHostEntrySummary, PersistTarget, PluginKind,
-    PluginSettings, RedactedString, SnippetDraft, SnippetId, SnippetSummary, SshKeySummary,
-    TerminalAppearanceSettings, TunnelDraft, TunnelId, TunnelKind, TunnelSpec, UpdateSettings,
-    VaultLockState, VaultStatusProjection, VaultUnlockMode,
+    PluginSettings, RedactedString, SnippetDraft, SnippetId, SnippetSummary, SshCertSummary,
+    SshKeySummary, TerminalAppearanceSettings, TunnelDraft, TunnelId, TunnelKind, TunnelSpec,
+    UpdateSettings, VaultLockState, VaultStatusProjection, VaultUnlockMode,
 };
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use parking_lot::Mutex;
@@ -136,6 +136,7 @@ enum PersistJob {
         password: RedactedString,
         mode: BackupImportMode,
     },
+    InspectCertificates(Vec<PathBuf>),
     RefreshSshKeyManager {
         ssh_dir: PathBuf,
         known_hosts_path: PathBuf,
@@ -192,6 +193,7 @@ enum PersistOutcome {
     BackupFailed {
         reason: String,
     },
+    CertificatesInspected(HashMap<PathBuf, SshCertSummary>),
     SshKeyManagerRefreshed {
         keys: Vec<SshKeySummary>,
         known_hosts: Result<Vec<KnownHostEntrySummary>, String>,
@@ -363,6 +365,19 @@ impl PersistWorker {
                                 });
                             PersistOutcome::BackupImported { mode, result }
                         }
+                        PersistJob::InspectCertificates(paths) => {
+                            let now = ssh_core::current_epoch_secs();
+                            PersistOutcome::CertificatesInspected(
+                                paths
+                                    .into_iter()
+                                    .filter_map(|path| {
+                                        ssh_core::load_openssh_user_certificate(&path, now)
+                                            .ok()
+                                            .map(|(_, info)| (path, info.to_summary()))
+                                    })
+                                    .collect(),
+                            )
+                        }
                         PersistJob::RefreshSshKeyManager {
                             ssh_dir,
                             known_hosts_path,
@@ -522,6 +537,10 @@ pub struct VaultRuntime {
     envelope_switch_in_flight: bool,
     backup_in_flight: bool,
     last_backup_error: Option<String>,
+    certificates: HashMap<PathBuf, SshCertSummary>,
+    preview_path: Option<PathBuf>,
+    inspect_after: f64,
+    inspection_pending_until: f64,
     ssh_keys: Vec<SshKeySummary>,
     known_hosts: Vec<KnownHostEntrySummary>,
     ssh_keygen_in_flight: bool,
@@ -565,6 +584,10 @@ impl VaultRuntime {
             envelope_switch_in_flight: false,
             backup_in_flight: false,
             last_backup_error: None,
+            certificates: HashMap::new(),
+            preview_path: None,
+            inspect_after: 0.0,
+            inspection_pending_until: 0.0,
             ssh_keys: Vec::new(),
             known_hosts: Vec::new(),
             ssh_keygen_in_flight: false,
@@ -682,6 +705,10 @@ impl VaultRuntime {
             envelope_switch_in_flight: false,
             backup_in_flight: false,
             last_backup_error: None,
+            certificates: HashMap::new(),
+            preview_path: None,
+            inspect_after: 0.0,
+            inspection_pending_until: 0.0,
             ssh_keys: Vec::new(),
             known_hosts: Vec::new(),
             ssh_keygen_in_flight: false,
@@ -924,10 +951,85 @@ impl VaultRuntime {
         merge_vault_and_ssh_hosts(vault_hosts, &self.ssh_import.hosts)
     }
 
+    fn certificate_path(&self, identity: &str, explicit: &str) -> Option<PathBuf> {
+        if !explicit.trim().is_empty() {
+            Some(expand_tilde(explicit.trim(), &self.config.home_dir))
+        } else if !identity.trim().is_empty() {
+            Some(ssh_core::discover_sibling_cert_path(&expand_tilde(
+                identity.trim(),
+                &self.config.home_dir,
+            )))
+        } else {
+            None
+        }
+    }
+
+    fn host_certificate_path(&self, host: &MergedHost) -> Option<PathBuf> {
+        if !matches!(
+            host.auth_mode,
+            HostAuthMode::PrivateKey | HostAuthMode::Fido2
+        ) {
+            return None;
+        }
+        self.certificate_path(
+            host.identity_file.as_deref().unwrap_or_default(),
+            host.certificate_file.as_deref().unwrap_or_default(),
+        )
+    }
+
+    // Cache by path so a late worker response can never populate a different picker selection.
+    pub fn certificate_preview(
+        &mut self,
+        identity: &str,
+        explicit: &str,
+        now: f64,
+    ) -> Option<SshCertSummary> {
+        if !self.lock_state.is_unlocked() {
+            self.certificates.clear();
+            self.preview_path = None;
+            self.inspect_after = 0.0;
+            return None;
+        }
+        let path = self.certificate_path(identity, explicit);
+        if self.preview_path != path {
+            self.preview_path = path.clone();
+            self.inspect_after = 0.0;
+        }
+        if now >= self.inspect_after && now >= self.inspection_pending_until {
+            let mut paths: Vec<_> = self
+                .merged_hosts()
+                .iter()
+                .filter_map(|h| self.host_certificate_path(h))
+                .chain(path.clone())
+                .collect();
+            paths.sort_unstable();
+            paths.dedup();
+            if paths.is_empty() {
+                self.certificates.clear();
+                self.inspect_after = now + 60.0;
+            } else if self
+                .persist_worker
+                .try_submit(PersistJob::InspectCertificates(paths))
+                .is_ok()
+            {
+                // Recover even if a full bounded outcome queue dropped a best-effort scan.
+                self.inspection_pending_until = now + 60.0;
+                self.inspect_after = now + 60.0;
+            }
+        }
+        self.certificates.get(&path?).cloned()
+    }
+
     pub fn host_summaries(&self) -> Vec<HostSummary> {
         self.merged_hosts()
             .into_iter()
-            .map(|m| m.to_summary())
+            .map(|m| {
+                let mut summary = m.to_summary();
+                summary.certificate = self
+                    .host_certificate_path(&m)
+                    .and_then(|p| self.certificates.get(&p).cloned());
+                summary
+            })
             .collect()
     }
 
@@ -949,6 +1051,7 @@ impl VaultRuntime {
     /// Creates or updates a **Host** strictly inside the encrypted **Vault** (never touches
     /// `~/.ssh/config`, per ADR-0002 & Red Line #7).
     pub fn upsert_host(&mut self, draft: HostDraft) -> Result<HostId, String> {
+        self.inspect_after = 0.0;
         let alias = draft.alias.trim().to_owned();
         if alias.is_empty() {
             return Err("主机别名不能为空".to_owned());
@@ -1003,6 +1106,7 @@ impl VaultRuntime {
             entry.jump_chain = draft.jump_chain;
             entry.auth_mode = Some(draft.auth_mode);
             entry.identity_file = draft.identity_file;
+            entry.certificate_file = draft.certificate_file;
             entry.fido2_application = if draft.auth_mode == HostAuthMode::Fido2 {
                 draft
                     .fido2_application
@@ -1077,6 +1181,7 @@ impl VaultRuntime {
             jump_chain: draft.jump_chain,
             auth_mode: Some(draft.auth_mode),
             identity_file: draft.identity_file,
+            certificate_file: draft.certificate_file,
             fido2_application: if draft.auth_mode == HostAuthMode::Fido2 {
                 draft
                     .fido2_application
@@ -1533,6 +1638,7 @@ impl VaultRuntime {
             jump_chain: (!entry.jump_chain.is_empty()).then(|| entry.jump_chain.clone()),
             auth_mode: HostAuthMode::Agent,
             identity_file: None,
+            certificate_file: None,
             fido2_application: None,
             fido2_require_pin: false,
             password: None,
@@ -1726,6 +1832,12 @@ impl VaultRuntime {
         while let Ok(outcome) = self.persist_worker.rx_outcomes.try_recv() {
             changed = true;
             match outcome {
+                PersistOutcome::CertificatesInspected(certificates) => {
+                    self.inspection_pending_until = 0.0;
+                    if self.lock_state.is_unlocked() {
+                        self.certificates = certificates;
+                    }
+                }
                 PersistOutcome::LayoutSaved => {
                     out_events.push(AppEvent::LayoutPersisted);
                 }
@@ -1849,6 +1961,7 @@ impl VaultRuntime {
                 } => {
                     let host_count = imported.hosts.len();
                     self.ssh_import = imported;
+                    self.inspect_after = 0.0;
                     self.default_ssh_key_dir = default_ssh_key_dir;
                     out_events.push(AppEvent::SshConfigReloaded { host_count });
                 }
@@ -1874,6 +1987,7 @@ impl VaultRuntime {
                                 let host_count = data.hosts.len();
                                 let export_enabled =
                                     data.settings.managed_ssh_config_export_enabled;
+                                self.inspect_after = 0.0;
                                 self.mark_vault_dirty();
                                 if export_enabled {
                                     self.mark_vard_ssh_config_dirty();
@@ -2999,6 +3113,7 @@ fn map_ssh_key_summary(info: ssh_core::LocalSshKeyInfo) -> SshKeySummary {
         fingerprint: info.fingerprint,
         comment: info.comment,
         public_key_openssh: info.public_key_openssh,
+        certificate: info.certificate.map(|certificate| certificate.to_summary()),
     }
 }
 
@@ -3280,6 +3395,10 @@ fn resolve_auth_for_host(
                     SshAuthMethod::PrivateKeyFile {
                         path: expand_tilde(identity, home_dir),
                         passphrase,
+                        certificate_path: merged
+                            .certificate_file
+                            .as_deref()
+                            .map(|p| expand_tilde(p, home_dir)),
                     },
                     totp_mode,
                 )
@@ -3297,6 +3416,10 @@ fn resolve_auth_for_host(
                     SshAuthMethod::Fido2File {
                         path: expand_tilde(identity, home_dir),
                         passphrase,
+                        certificate_path: merged
+                            .certificate_file
+                            .as_deref()
+                            .map(|p| expand_tilde(p, home_dir)),
                         application_override: merged
                             .fido2_application
                             .as_deref()

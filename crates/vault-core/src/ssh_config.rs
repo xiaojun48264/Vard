@@ -49,6 +49,7 @@ pub struct ImportedSshHost {
     pub port: u16,
     pub user: Option<String>,
     pub identity_file: Option<String>,
+    pub certificate_file: Option<String>,
     pub jump_chain: Vec<String>,
     pub forward_agent: Option<bool>,
     pub proxy_command: Option<String>,
@@ -78,6 +79,7 @@ pub struct MergedHost {
     pub has_saved_password: bool,
     pub has_saved_totp: bool,
     pub identity_file: Option<String>,
+    pub certificate_file: Option<String>,
     pub fido2_application: Option<String>,
     pub fido2_require_pin: bool,
     pub forward_agent: Option<bool>,
@@ -106,6 +108,8 @@ impl MergedHost {
             has_saved_password: self.has_saved_password,
             has_saved_totp: self.has_saved_totp,
             identity_file: self.identity_file.clone(),
+            certificate_file: self.certificate_file.clone(),
+            certificate: None,
             fido2_application: self.fido2_application.clone(),
             fido2_require_pin: self.fido2_require_pin,
             forward_agent: self.forward_agent.unwrap_or(false),
@@ -218,6 +222,10 @@ pub fn import_ssh_config_readonly(home_dir: &Path) -> SshConfigImportResult {
             .identity_file
             .and_then(|files| files.into_iter().next())
             .map(|p| p.to_string_lossy().into_owned());
+        let certificate_file = params
+            .certificate_file
+            .and_then(|files| files.into_iter().next())
+            .map(|p| p.to_string_lossy().into_owned());
         let jump_chain = params.proxy_jump.unwrap_or_default();
         let forward_agent = params
             .forward_agent
@@ -233,6 +241,7 @@ pub fn import_ssh_config_readonly(home_dir: &Path) -> SshConfigImportResult {
             port,
             user: params.user,
             identity_file,
+            certificate_file,
             jump_chain,
             forward_agent,
             proxy_command,
@@ -275,6 +284,10 @@ pub fn merge_vault_and_ssh_hosts(
                 .identity_file
                 .clone()
                 .or_else(|| imported.identity_file.clone());
+            let effective_certificate = vh
+                .certificate_file
+                .clone()
+                .or_else(|| imported.certificate_file.clone());
             let has_saved_password = vh.password.as_ref().is_some_and(|p| !p.is_empty());
             let has_saved_totp = vh.totp_secret.as_ref().is_some_and(|s| !s.is_empty());
             let auth_mode = vh.auth_mode.unwrap_or_else(|| {
@@ -303,6 +316,7 @@ pub fn merge_vault_and_ssh_hosts(
                 has_saved_password,
                 has_saved_totp,
                 identity_file: effective_identity,
+                certificate_file: effective_certificate,
                 fido2_application: vh.fido2_application.clone(),
                 fido2_require_pin: vh.fido2_require_pin,
                 forward_agent: vh.forward_agent.or(imported.forward_agent),
@@ -350,6 +364,7 @@ pub fn merge_vault_and_ssh_hosts(
                 has_saved_password,
                 has_saved_totp,
                 identity_file: vh.identity_file.clone(),
+                certificate_file: vh.certificate_file.clone(),
                 fido2_application: vh.fido2_application.clone(),
                 fido2_require_pin: vh.fido2_require_pin,
                 forward_agent: vh.forward_agent,
@@ -391,6 +406,7 @@ pub fn merge_vault_and_ssh_hosts(
             has_saved_password: false,
             has_saved_totp: false,
             identity_file: imp.identity_file.clone(),
+            certificate_file: imp.certificate_file.clone(),
             fido2_application: None,
             fido2_require_pin: false,
             forward_agent: imp.forward_agent,
@@ -461,6 +477,17 @@ pub fn render_managed_ssh_config(hosts: &[VaultHostEntry]) -> (String, usize) {
             && !identity.is_empty()
         {
             out.push_str(&format!("    IdentityFile {}\n", quote_ssh_arg(&identity)));
+        }
+        if let Some(cert_file) = host
+            .certificate_file
+            .as_deref()
+            .and_then(sanitize_ssh_value)
+            && !cert_file.is_empty()
+        {
+            out.push_str(&format!(
+                "    CertificateFile {}\n",
+                quote_ssh_arg(&cert_file)
+            ));
         }
         if let Some(jumps) = &host.jump_chain {
             let clean_hops: Vec<String> = jumps

@@ -366,6 +366,15 @@ pub trait TickHost:
         None
     }
 
+    fn certificate_preview(
+        &mut self,
+        _identity: &str,
+        _explicit: &str,
+        _now: f64,
+    ) -> Option<app_kernel::SshCertSummary> {
+        None
+    }
+
     fn ssh_keys(&self) -> Vec<app_kernel::SshKeySummary> {
         Vec::new()
     }
@@ -1176,6 +1185,24 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
     changed |= sync_focused_transport_status(state, host);
 
     changed |= host.ingest_vault(frame.now_secs);
+    let editor = state.host_explorer.editor_mut();
+    let (identity, explicit) = if editor.open
+        && matches!(
+            editor.auth_mode,
+            app_kernel::HostAuthMode::PrivateKey | app_kernel::HostAuthMode::Fido2
+        ) {
+        (
+            editor.identity_file.as_str(),
+            editor.certificate_file.as_str(),
+        )
+    } else {
+        ("", "")
+    };
+    let preview = host.certificate_preview(identity, explicit, frame.now_secs);
+    if editor.certificate_preview != preview {
+        editor.certificate_preview = preview;
+        changed = true;
+    }
     let latest_vault = host.vault_status();
     if state.vault_status != latest_vault {
         let locked_transition =

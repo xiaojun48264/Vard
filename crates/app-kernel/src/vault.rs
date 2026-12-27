@@ -148,6 +148,103 @@ impl HostProxySummary {
     }
 }
 
+/// Lifecycle validity state of a parsed OpenSSH user certificate (`*-cert.pub`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SshCertValidity {
+    /// Certificate is currently valid with >= 24h remaining (or `u64::MAX` if no expiry).
+    Valid { remaining_secs: u64 },
+    /// Certificate is currently valid but expires within 24 hours.
+    ExpiringSoon { remaining_secs: u64 },
+    /// Certificate `valid_after` timestamp is in the future.
+    NotYetValid { starts_in_secs: u64 },
+    /// Certificate `valid_before` timestamp has passed.
+    Expired { expired_ago_secs: u64 },
+}
+
+impl SshCertValidity {
+    pub fn is_usable(self) -> bool {
+        matches!(self, Self::Valid { .. } | Self::ExpiringSoon { .. })
+    }
+}
+
+/// Read-only parsed metadata for an OpenSSH user certificate (`*-cert.pub`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SshCertSummary {
+    pub path: String,
+    pub key_id: String,
+    pub serial: u64,
+    pub principals: Vec<String>,
+    pub valid_after_epoch_secs: u64,
+    pub valid_before_epoch_secs: u64,
+    pub ca_fingerprint: String,
+    pub validity: SshCertValidity,
+}
+
+impl SshCertSummary {
+    /// Formats a concise Simplified Chinese validity badge for Host Editor & SSH Key Manager.
+    pub fn status_badge_label(&self) -> String {
+        match self.validity {
+            SshCertValidity::Valid { remaining_secs } => {
+                if self.valid_before_epoch_secs == u64::MAX {
+                    "证书有效 · 永久".to_owned()
+                } else {
+                    format!(
+                        "证书有效 · 剩余 {}",
+                        format_cert_duration_zh(remaining_secs)
+                    )
+                }
+            }
+            SshCertValidity::ExpiringSoon { remaining_secs } => {
+                format!(
+                    "证书即将过期 · 剩余 {}",
+                    format_cert_duration_zh(remaining_secs)
+                )
+            }
+            SshCertValidity::NotYetValid { .. } => "证书尚未生效".to_owned(),
+            SshCertValidity::Expired { .. } => "证书已过期".to_owned(),
+        }
+    }
+
+    /// Formats an ultra-compact Simplified Chinese badge for the 27px **Pane** header.
+    pub fn pane_header_badge_label(&self) -> String {
+        match self.validity {
+            SshCertValidity::Valid { remaining_secs } => {
+                if self.valid_before_epoch_secs == u64::MAX {
+                    "证书 · 永久".to_owned()
+                } else {
+                    format!("证书 · {}", format_cert_duration_zh(remaining_secs))
+                }
+            }
+            SshCertValidity::ExpiringSoon { remaining_secs } => {
+                format!("证书即将过期 · {}", format_cert_duration_zh(remaining_secs))
+            }
+            SshCertValidity::NotYetValid { .. } => "证书未生效".to_owned(),
+            SshCertValidity::Expired { .. } => "证书已过期".to_owned(),
+        }
+    }
+
+    /// Human-readable comma-separated principals list (or wildcard when empty).
+    pub fn principals_display(&self) -> String {
+        if self.principals.is_empty() {
+            "全部用户 (*)".to_owned()
+        } else {
+            self.principals.join(", ")
+        }
+    }
+}
+
+fn format_cert_duration_zh(secs: u64) -> String {
+    if secs >= 86_400 {
+        format!("{} 天", secs / 86_400)
+    } else if secs >= 3_600 {
+        format!("{} 小时", secs / 3_600)
+    } else if secs >= 60 {
+        format!("{} 分钟", secs / 60)
+    } else {
+        format!("{} 秒", secs.max(1))
+    }
+}
+
 /// Read-only **Host** summary projection shared across Tier-2 features.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HostSummary {
@@ -164,6 +261,8 @@ pub struct HostSummary {
     pub has_saved_password: bool,
     pub has_saved_totp: bool,
     pub identity_file: Option<String>,
+    pub certificate_file: Option<String>,
+    pub certificate: Option<SshCertSummary>,
     pub fido2_application: Option<String>,
     pub fido2_require_pin: bool,
     pub forward_agent: bool,
@@ -195,6 +294,7 @@ pub struct HostDraft {
     pub jump_chain: Option<Vec<String>>,
     pub auth_mode: HostAuthMode,
     pub identity_file: Option<String>,
+    pub certificate_file: Option<String>,
     pub fido2_application: Option<String>,
     pub fido2_require_pin: bool,
     pub password: Option<RedactedString>,
@@ -257,6 +357,7 @@ pub struct SshKeySummary {
     pub fingerprint: String,
     pub comment: Option<String>,
     pub public_key_openssh: String,
+    pub certificate: Option<SshCertSummary>,
 }
 
 /// Read-only projection of a `~/.ssh/known_hosts` entry for `Settings → Vault 与安全`.

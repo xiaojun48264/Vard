@@ -1,6 +1,7 @@
 //! SSH2 transport core (`russh`), `known_hosts` verification, `AuthChallenge` handshake bridge,
 //! bounded `64 x 16 KiB` backpressure, and M1 local loopback source.
 
+pub mod cert;
 pub mod error;
 pub mod fido2;
 pub mod fido2_platform;
@@ -15,6 +16,12 @@ pub mod session;
 pub mod totp;
 pub mod tunnel;
 
+pub use cert::{
+    CERT_EXPIRING_SOON_THRESHOLD_SECS, SshCertificateInfo, current_epoch_secs,
+    discover_sibling_cert_path, ensure_certificate_currently_valid, evaluate_cert_validity,
+    inspect_certificate_for_identity, load_openssh_user_certificate,
+    parse_openssh_user_certificate, resolve_certificate_path,
+};
 pub use error::SshError;
 pub use fido2::{
     Fido2Assertion, Fido2AuthConfig, Fido2Authenticator, Fido2Pin, Fido2SignRequest,

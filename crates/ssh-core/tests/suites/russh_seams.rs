@@ -733,6 +733,7 @@ async fn private_key_ed25519_encrypted_triggers_passphrase_challenge_and_authent
             pem,
             passphrase: None,
             key_label: "id_ed25519_prod".to_owned(),
+            certificate_openssh: None,
         },
     );
     cfg.known_hosts_path = Some(kh_path.clone());
@@ -823,6 +824,7 @@ async fn private_key_rsa_negotiates_sha2_and_authenticates() {
             pem,
             passphrase: None,
             key_label: "id_rsa".to_owned(),
+            certificate_openssh: None,
         },
     );
     cfg.known_hosts_path = Some(kh_path.clone());
@@ -1097,6 +1099,7 @@ fn ssh_secret_types_redact_credentials_in_debug_output() {
         pem: pem_secret.to_owned(),
         passphrase: Some(pass_secret.to_owned()),
         key_label: "id_ed25519".to_owned(),
+        certificate_openssh: None,
     };
     let dbg_pem = format!("{auth_pem:?}");
     assert!(
@@ -1112,6 +1115,7 @@ fn ssh_secret_types_redact_credentials_in_debug_output() {
     let auth_file = SshAuthMethod::PrivateKeyFile {
         path: PathBuf::from("/keys/id_ed25519"),
         passphrase: Some(pass_secret.to_owned()),
+        certificate_path: None,
     };
     let dbg_file = format!("{auth_file:?}");
     assert!(

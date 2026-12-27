@@ -41,8 +41,8 @@ pub mod vault;
 pub use vault::{
     BackupImportMode, DEFAULT_COMMAND_ALERT_THRESHOLD_SECS, HostAuthMode, HostDraft,
     HostExplorerHost, HostGroupSummary, HostProxyMode, HostProxySummary, HostSource, HostSummary,
-    KnownHostEntrySummary, PersistTarget, RedactedString, SshKeySummary, VaultHost, VaultLockState,
-    VaultStatusProjection, VaultUnlockMode,
+    KnownHostEntrySummary, PersistTarget, RedactedString, SshCertSummary, SshCertValidity,
+    SshKeySummary, VaultHost, VaultLockState, VaultStatusProjection, VaultUnlockMode,
 };
 
 pub mod metrics;

@@ -250,6 +250,8 @@ impl FakeExtensionsHost {
             jump_chain: Vec::new(),
             auth_mode: app_kernel::HostAuthMode::PrivateKey,
             identity_file: None,
+            certificate_file: None,
+            certificate: None,
             forward_agent: false,
             strict_danger_guard: false,
             auto_expect: false,
