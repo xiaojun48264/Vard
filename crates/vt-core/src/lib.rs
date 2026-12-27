@@ -10,6 +10,7 @@
 mod ffi;
 mod keys;
 mod mouse;
+pub mod replay;
 mod search;
 mod worker;
 

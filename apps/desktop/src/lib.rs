@@ -9,6 +9,8 @@
 
 #![deny(unsafe_code)]
 
+pub mod audit;
+pub mod audit_view;
 pub mod auth_dialog;
 pub mod bench;
 pub mod danger_dialog;
@@ -746,6 +748,25 @@ impl DesktopApp {
         self.step_tick(now_secs, dark)
     }
 
+    /// Opens the **审计日志与回放** viewer on the requested tab and queues async log/recording reads.
+    pub fn open_audit_viewer(&mut self, tab: audit_view::AuditViewTab) {
+        audit_view::open_viewer(self, tab);
+    }
+
+    /// Headless-testable seam to open a `.cast` file directly into the isolated replay worker.
+    pub fn open_cast_replay_file(&mut self, path: PathBuf) {
+        let wake = self.host.audit.waker();
+        self.app_state.audit_view.open_replay_file(path, wake);
+    }
+
+    /// Headless-testable seam to export the currently filtered audit log to `path`.
+    pub fn export_audit_log_to(&mut self, path: PathBuf, format: audit::Format) {
+        let audit = self.host.audit.clone();
+        self.app_state
+            .audit_view
+            .request_export(&audit, path, format);
+    }
+
     fn close_right_drawer(&mut self, tx: &mut Tx) {
         self.dispatch_input(TickInput::Command(AppCommand::CloseRightDrawer), tx);
     }
@@ -1385,7 +1406,8 @@ pub fn on_key(app: &mut DesktopApp, event: &KeyEvent, tx: &mut Tx) -> bool {
 /// currently owns text focus.
 pub fn on_key_capture(app: &mut DesktopApp, event: &KeyEvent, tx: &mut Tx) -> bool {
     let escape_on_confirm_modal = event.key == Key::Escape
-        && (app.app_state.shell_ui.plugin_trust_dialog.is_some()
+        && (app.app_state.audit_view.open
+            || app.app_state.shell_ui.plugin_trust_dialog.is_some()
             || app.app_state.shell_ui.delete_confirm.is_some()
             || app.app_state.shell_ui.update_restart_confirm.is_some());
     if tx.text_focused() && !escape_on_confirm_modal {
@@ -3315,6 +3337,8 @@ fn build_bottom_status_footer(app: &DesktopApp, tokens: &EnvironmentTokens) -> E
                 .child(spacer())
                 .child(metrics_summary)
                 .child(v_divider(tokens, 12.0))
+                .child(audit_view::trigger(app, tokens))
+                .child(v_divider(tokens, 12.0))
                 .child(guard_cue),
         )
 }
@@ -4106,6 +4130,10 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                 on_deploy_ssh_public_key: deploy_ssh_public_key,
                 on_cycle_deploy_host: cycle_ssh_key_deploy_host,
                 on_request_delete_known_host: request_delete_known_host,
+                on_open_audit_view: |app: &mut DesktopApp, tx: &mut Tx| {
+                    audit_view::open_viewer(app, audit_view::AuditViewTab::AuditLog);
+                    tx.instant();
+                },
                 on_close: |app: &mut DesktopApp, _tx: &mut Tx| {
                     app.app_state.shell_ui.close_settings();
                 },
@@ -4170,6 +4198,10 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             },
             &mut overlays,
         );
+    }
+
+    if app.app_state.audit_view.open && app.app_state.vault_status.lock_state.is_unlocked() {
+        audit_view::build(app, tokens, &mut overlays);
     }
 
     // Overlay layer 7: Auth Dialog (TOFU / Host Key Mismatch / Password / Passphrase).

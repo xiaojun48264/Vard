@@ -246,8 +246,21 @@ impl DesktopSftpRuntime {
         out
     }
 
+    /// Injects a synthetic `SftpEvent` into the bounded queue (used by integration tests).
+    pub fn inject_event_for_test(&self, event: SftpEvent) {
+        let _ = self.tx_events.try_send(event);
+    }
+
     /// Non-blocking dispatch of SFTP `AppCommand`s onto the Tokio runtime during Phase 3 (`React`).
     pub fn handle_command(&mut self, cmd: AppCommand) -> bool {
+        self.handle_command_with_delete(cmd, || {})
+    }
+
+    pub(crate) fn handle_command_with_delete(
+        &mut self,
+        cmd: AppCommand,
+        on_delete: impl FnOnce() + Send + 'static,
+    ) -> bool {
         match cmd {
             AppCommand::SftpNavigate { host_id, path }
             | AppCommand::SftpRefresh { host_id, path } => self.spawn_list_dir(host_id, path),
@@ -266,7 +279,7 @@ impl DesktopSftpRuntime {
                 path,
                 is_dir,
                 recursive,
-            } => self.spawn_delete(host_id, path, is_dir, recursive),
+            } => self.spawn_delete(host_id, path, is_dir, recursive, on_delete),
             AppCommand::SftpChmod {
                 host_id,
                 path,
@@ -419,7 +432,14 @@ impl DesktopSftpRuntime {
         true
     }
 
-    fn spawn_delete(&self, host_id: HostId, path: String, is_dir: bool, recursive: bool) -> bool {
+    fn spawn_delete(
+        &self,
+        host_id: HostId,
+        path: String,
+        is_dir: bool,
+        recursive: bool,
+        on_delete: impl FnOnce() + Send + 'static,
+    ) -> bool {
         let Some((rt, pool, cfg)) = self.host_dispatch_context(host_id) else {
             return false;
         };
@@ -437,6 +457,9 @@ impl DesktopSftpRuntime {
                 }
             }
             .await;
+            if res.is_ok() {
+                on_delete();
+            }
             emit_mutation_result(&tx, &wake, host_id, refresh_path, res).await;
         });
         true

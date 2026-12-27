@@ -954,6 +954,10 @@ impl VaultRuntime {
             .and_then(|d| d.settings.session_log_dir.clone())
     }
 
+    pub(crate) fn audit_path(&self) -> Option<PathBuf> {
+        (!self.ephemeral).then(|| self.config.vault_path.with_file_name("audit.jsonl"))
+    }
+
     /// Resolves the effective directory where `.cast` session recordings should be written.
     pub fn effective_session_log_dir(&self) -> PathBuf {
         let base = self

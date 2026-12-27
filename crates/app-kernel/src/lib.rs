@@ -1,6 +1,7 @@
 //! Core domain IDs, read-only summary projections, narrow dynamic `*Host` seams (ADR-0003),
 //! `AppCommand`/`AppEvent` queues, and the compile-time `Bind` shortcut whitelist.
 
+pub mod audit;
 mod binds;
 pub mod layout;
 
