@@ -966,6 +966,7 @@ pub struct DesktopShellUi {
     pub ssh_key_manager: SshKeyManagerUiState,
     pub plugin_settings_ui: PluginSettingsFormState,
     pub keybinds_ui: KeybindsSettingsUiState,
+    pub client_import: crate::client_import::ClientImportUiState,
     pub recording_toast: Option<RecordingToastState>,
     pub ssh_diag_open: bool,
     pub launch_mode: bool,
@@ -1006,6 +1007,7 @@ impl DesktopShellUi {
         self.ssh_key_manager.clear_transient();
         self.plugin_settings_ui.clear_transient();
         self.keybinds_ui.clear_transient();
+        self.client_import.close();
         if !self.vault_backup.in_flight {
             self.vault_backup.close();
         }
@@ -1022,6 +1024,10 @@ impl DesktopShellUi {
             return true;
         }
         if self.plugin_trust_dialog.take().is_some() {
+            return true;
+        }
+        if self.client_import.is_open() {
+            self.client_import.close();
             return true;
         }
         if self.context_menu.take().is_some() {
@@ -2361,6 +2367,8 @@ pub struct SettingsModalCallbacks {
     pub on_select_auto_lock_timeout: fn(&mut DesktopApp, Option<u64>, &mut Tx),
     pub on_open_backup_export: fn(&mut DesktopApp, &mut Tx),
     pub on_open_backup_import: fn(&mut DesktopApp, &mut Tx),
+    pub on_open_client_import_xshell: fn(&mut DesktopApp, &mut Tx),
+    pub on_open_client_import_finalshell: fn(&mut DesktopApp, &mut Tx),
     pub on_refresh_ssh_key_manager: fn(&mut DesktopApp, &mut Tx),
     pub on_generate_ed25519_key: fn(&mut DesktopApp, &mut Tx),
     pub on_copy_ssh_public_key: fn(&mut DesktopApp, String, String, &mut Tx),
@@ -2420,6 +2428,8 @@ pub fn build_settings_modal(
         on_select_auto_lock_timeout,
         on_open_backup_export,
         on_open_backup_import,
+        on_open_client_import_xshell,
+        on_open_client_import_finalshell,
         on_refresh_ssh_key_manager,
         on_generate_ed25519_key,
         on_copy_ssh_public_key,
@@ -3338,7 +3348,13 @@ pub fn build_settings_modal(
             }
 
             match ssh_key_manager.active_sub_tab {
-                VaultSecuritySubTab::VaultProtection => vault_tab_col,
+                VaultSecuritySubTab::VaultProtection => vault_tab_col.child(
+                    crate::client_import::build_client_import_settings_card(
+                        tokens,
+                        on_open_client_import_xshell,
+                        on_open_client_import_finalshell,
+                    ),
+                ),
                 VaultSecuritySubTab::Sync => vault_security.sync.view(tokens),
                 VaultSecuritySubTab::SshKeys => col()
                     .key("settings-tab-body-ssh-keys")

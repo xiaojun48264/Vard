@@ -278,6 +278,7 @@ pub struct DesktopHost {
     vault: VaultRuntime,
     host_providers: DesktopHostProviderRuntime,
     plugin_installer: DesktopPluginInstallerRuntime,
+    client_import: crate::client_import::ClientImportRuntime,
     extra_host_labels: HashMap<HostId, String>,
     session_bridge: Option<DesktopSessionBridge>,
     sftp: DesktopSftpRuntime,
@@ -307,6 +308,7 @@ impl DesktopHost {
         let waker_for_updater = Arc::clone(&waker_slot);
         let waker_for_host_providers = Arc::clone(&waker_slot);
         let waker_for_plugin_installer = Arc::clone(&waker_slot);
+        let waker_for_client_import = Arc::clone(&waker_slot);
         let (tx_key_deploy_done, rx_key_deploy_done) = bounded(8);
 
         let vault = VaultRuntime::bootstrap(vault_config, waker_for_vault, 0.0);
@@ -333,6 +335,7 @@ impl DesktopHost {
             vault,
             host_providers: DesktopHostProviderRuntime::new(waker_for_host_providers),
             plugin_installer: DesktopPluginInstallerRuntime::new(waker_for_plugin_installer),
+            client_import: crate::client_import::ClientImportRuntime::new(waker_for_client_import),
             extra_host_labels: HashMap::new(),
             session_bridge: None,
             sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
@@ -449,6 +452,7 @@ impl DesktopHost {
         let waker_for_updater = Arc::clone(&waker_slot);
         let waker_for_host_providers = Arc::clone(&waker_slot);
         let waker_for_plugin_installer = Arc::clone(&waker_slot);
+        let waker_for_client_import = Arc::clone(&waker_slot);
         let (tx_key_deploy_done, rx_key_deploy_done) = bounded(8);
         Self {
             layout,
@@ -471,6 +475,7 @@ impl DesktopHost {
             vault,
             host_providers: DesktopHostProviderRuntime::new(waker_for_host_providers),
             plugin_installer: DesktopPluginInstallerRuntime::new(waker_for_plugin_installer),
+            client_import: crate::client_import::ClientImportRuntime::new(waker_for_client_import),
             extra_host_labels: HashMap::new(),
             session_bridge: None,
             sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
@@ -643,6 +648,7 @@ impl DesktopHost {
         let waker_for_updater = Arc::clone(&waker_slot);
         let waker_for_host_providers = Arc::clone(&waker_slot);
         let waker_for_plugin_installer = Arc::clone(&waker_slot);
+        let waker_for_client_import = Arc::clone(&waker_slot);
         let (tx_key_deploy_done, rx_key_deploy_done) = bounded(8);
 
         Self {
@@ -666,6 +672,7 @@ impl DesktopHost {
             vault,
             host_providers: DesktopHostProviderRuntime::new(waker_for_host_providers),
             plugin_installer: DesktopPluginInstallerRuntime::new(waker_for_plugin_installer),
+            client_import: crate::client_import::ClientImportRuntime::new(waker_for_client_import),
             extra_host_labels: HashMap::new(),
             session_bridge: None,
             sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
@@ -766,6 +773,7 @@ impl DesktopHost {
 
         let waker_for_host_providers = Arc::clone(&waker_slot);
         let waker_for_plugin_installer = Arc::clone(&waker_slot);
+        let waker_for_client_import = Arc::clone(&waker_slot);
         let mut host = Self {
             layout,
             panes,
@@ -787,6 +795,7 @@ impl DesktopHost {
             vault,
             host_providers: DesktopHostProviderRuntime::new(waker_for_host_providers),
             plugin_installer: DesktopPluginInstallerRuntime::new(waker_for_plugin_installer),
+            client_import: crate::client_import::ClientImportRuntime::new(waker_for_client_import),
             extra_host_labels,
             session_bridge: Some(bridge),
             sftp,
@@ -1918,6 +1927,29 @@ impl SnippetsHost for DesktopHost {
 }
 
 impl TickHost for DesktopHost {
+    fn start_client_import_parse(
+        &mut self,
+        source: vault_core::ClientImportSource,
+        root_dir: PathBuf,
+    ) -> Result<(), String> {
+        self.client_import.submit_parse(source, root_dir)
+    }
+
+    fn drain_client_import_outcomes(
+        &mut self,
+    ) -> Vec<crate::client_import::ClientImportParseOutcome> {
+        self.client_import.drain_outcomes()
+    }
+
+    fn apply_client_import(
+        &mut self,
+        report: &vault_core::ClientImportReport,
+        policy: vault_core::ClientImportConflictPolicy,
+        now_secs: f64,
+    ) -> Result<vault_core::ClientImportApplySummary, String> {
+        self.vault.apply_client_import(report, policy, now_secs)
+    }
+
     fn audit_event(&mut self, id: HostId, kind: AuditKind) {
         let (alias, env) = self.audit_identity(id);
         self.audit.record(&alias, env, kind);

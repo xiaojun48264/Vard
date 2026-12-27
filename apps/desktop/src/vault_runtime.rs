@@ -2312,6 +2312,27 @@ impl VaultRuntime {
 
     /// Handles Vault lifecycle `AppCommand`s during `React` strictly non-blockingly (`try_send`
     /// onto the background worker thread for all KDF, keyring IPC, and disk I/O operations).
+    pub fn apply_client_import(
+        &mut self,
+        report: &vault_core::ClientImportReport,
+        policy: vault_core::ClientImportConflictPolicy,
+        now_secs: f64,
+    ) -> Result<vault_core::ClientImportApplySummary, String> {
+        let export_enabled = self
+            .current_data()
+            .is_some_and(|data| data.settings.managed_ssh_config_export_enabled);
+        let data = self.current_data_mut()?;
+        let summary = vault_core::apply_client_import(data, report, policy, now_secs);
+        if summary.has_changes() {
+            self.mark_vault_dirty();
+            if export_enabled {
+                self.mark_vard_ssh_config_dirty();
+            }
+        }
+        self.last_error = None;
+        Ok(summary)
+    }
+
     pub fn handle_command(
         &mut self,
         cmd: AppCommand,

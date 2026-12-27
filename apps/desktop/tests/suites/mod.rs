@@ -1,4 +1,5 @@
 mod audit_replay_seams;
+mod client_import_seams;
 mod danger_guard_seams;
 mod env_isolation_headless_seams;
 mod env_isolation_seams;

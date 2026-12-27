@@ -94,6 +94,7 @@ pub static HEADLESS_SCENES: &[HeadlessSceneEntry] = &[
         "design-plugin-trust-dialog",
         scene_design_plugin_trust_dialog,
     ),
+    ("client-import-preview", scene_client_import_preview),
     ("audit-log-viewer", scene_audit_log_viewer),
     ("audit-log-viewer-light", scene_audit_log_viewer_light),
     ("cast-session-replay", scene_cast_session_replay),
@@ -1563,6 +1564,72 @@ pub fn scene_design_plugin_trust_dialog(app: &mut DesktopApp) {
         ],
         is_reapproval: false,
     });
+    app.step_tick_for_test(3.0 / 60.0);
+}
+
+/// Deterministic in-memory scene: Local client importer preview modal over Settings → Vault & Security.
+pub fn scene_client_import_preview(app: &mut DesktopApp) {
+    scene_design_main(app);
+    app.app_state.shell_ui.settings_tab = SettingsTab::VaultSecurity;
+    app.app_state.shell_ui.settings_open = true;
+    let report = vault_core::ClientImportReport {
+        hosts: vec![
+            vault_core::ImportedHost {
+                alias: "prod-api".to_owned(),
+                hostname: "10.30.0.5".to_owned(),
+                port: 2200,
+                user: Some("deploy".to_owned()),
+                group_path: Some("TeamA/Prod".to_owned()),
+                tunnels: vec![vault_core::ImportedTunnel {
+                    kind: vault_core::TunnelKind::Local {
+                        bind_addr: "127.0.0.1".to_owned(),
+                        bind_port: 8080,
+                        target_host: "10.30.0.5".to_owned(),
+                        target_port: 80,
+                    },
+                }],
+                credential_status: vault_core::ImportCredentialStatus::UnsupportedEncryptedBlob,
+                source_file: "TeamA/prod-api.xsh".to_owned(),
+            },
+            vault_core::ImportedHost {
+                alias: "staging-web".to_owned(),
+                hostname: "staging.example.com".to_owned(),
+                port: 2222,
+                user: Some("tester".to_owned()),
+                group_path: Some("Staging".to_owned()),
+                tunnels: vec![
+                    vault_core::ImportedTunnel {
+                        kind: vault_core::TunnelKind::Dynamic {
+                            bind_addr: "127.0.0.1".to_owned(),
+                            bind_port: 1080,
+                        },
+                    },
+                    vault_core::ImportedTunnel {
+                        kind: vault_core::TunnelKind::Remote {
+                            bind_addr: "127.0.0.1".to_owned(),
+                            bind_port: 9000,
+                            target_host: "127.0.0.1".to_owned(),
+                            target_port: 3000,
+                        },
+                    },
+                ],
+                credential_status: vault_core::ImportCredentialStatus::NeedsUserInput,
+                source_file: "Staging/staging-web.xsh".to_owned(),
+            },
+        ],
+        warnings: vec!["Broken/broken.xsh 缺少有效主机地址，已跳过".to_owned()],
+        skipped_files: 1,
+    };
+    let mut existing = std::collections::HashSet::new();
+    existing.insert("prod-api".to_owned());
+    let state = &mut app.app_state.shell_ui.client_import;
+    *state = Default::default();
+    state.open = true;
+    state.source = Some(vault_core::ClientImportSource::Xshell);
+    state.root_dir = Some("/home/ops/xshell-sessions".to_owned());
+    state.report = Some(report);
+    state.existing_aliases = existing;
+    state.policy = vault_core::ClientImportConflictPolicy::SkipDuplicate;
     app.step_tick_for_test(3.0 / 60.0);
 }
 
