@@ -42,6 +42,7 @@ pub const REPLAY_NEXT_MARKER_BTN_KEY: &str = "vard-replay-next-marker-btn";
 pub const REPLAY_SCRUBBER_KEY: &str = "vard-replay-scrubber";
 pub const REPLAY_TIME_LABEL_KEY: &str = "vard-replay-time-label";
 pub const REPLAY_CANVAS_KEY: &str = "vard-replay-canvas";
+pub const REPLAY_ZOOM_BTN_KEY: &str = "vard-replay-zoom-btn";
 
 pub fn audit_kind_btn_key(kind: AuditKind) -> &'static str {
     match kind {
@@ -105,6 +106,10 @@ pub struct AuditViewState {
     pub replay_frame: Option<Frame>,
     pub replay_loading: bool,
     pub replay_error: Option<String>,
+    /// When `false` (default), auto-fit the `.cast` terminal grid inside the modal stage;
+    /// when `true`, render at 1:1 native font size with bounded clipping and scrolling.
+    pub replay_actual_size: bool,
+    replay_stage_size: [f32; 2],
     scrubber_origin_x: f32,
     scrubber_width: f32,
 }
@@ -1029,6 +1034,22 @@ fn build_replay_tab(app: &DesktopApp, tokens: &EnvironmentTokens) -> (El, El) {
         "支持 asciinema v2 离线回放与 OSC 133 命令标记跳转".to_owned()
     };
 
+    let zoom_btn = small_action_btn(
+        REPLAY_ZOOM_BTN_KEY,
+        if state.replay_actual_size {
+            "1:1 原始"
+        } else {
+            "自适应"
+        },
+        frame.is_some(),
+        tokens,
+        |app: &mut DesktopApp, tx: &mut Tx| {
+            app.app_state.audit_view.replay_actual_size =
+                !app.app_state.audit_view.replay_actual_size;
+            tx.instant();
+        },
+    );
+
     let info_bar = row()
         .key("vard-replay-info-bar")
         .w_full()
@@ -1055,7 +1076,8 @@ fn build_replay_tab(app: &DesktopApp, tokens: &EnvironmentTokens) -> (El, El) {
                         .color(tokens.fg_muted)
                         .truncate(),
                 ),
-        );
+        )
+        .child(zoom_btn);
 
     let mut stage_content = col().w_full().min_w(0.0).px(18.0).py(12.0).gap(10.0);
 
@@ -1078,18 +1100,43 @@ fn build_replay_tab(app: &DesktopApp, tokens: &EnvironmentTokens) -> (El, El) {
     } else if let Some(err) = state.replay_error.as_deref() {
         stage_content = stage_content.child(status_banner(err, true, tokens));
     } else if let Some(frame) = frame {
-        let terminal_el = feature_terminal_surface::render_readonly_snapshot(
+        let [stage_w, stage_h] = state.replay_stage_size;
+        let effective_w = if stage_w > 120.0 { stage_w } else { 904.0 };
+        let effective_h = if stage_h > 120.0 { stage_h } else { 420.0 };
+        let marker_reserve = if frame.markers.is_empty() { 0.0 } else { 52.0 };
+        let max_frame_size = if state.replay_actual_size {
+            None
+        } else {
+            Some((
+                (effective_w - 36.0).max(200.0),
+                (effective_h - 24.0 - marker_reserve).max(160.0),
+            ))
+        };
+        let terminal_el = feature_terminal_surface::render_readonly_snapshot_fitted(
             &frame.snapshot,
             &app.app_state.terminal_appearance,
             tokens,
+            max_frame_size,
         );
-        stage_content = stage_content.child(
+        let canvas_wrapper = if state.replay_actual_size {
             el().key(REPLAY_CANVAS_KEY)
                 .w_full()
+                .min_w(0.0)
+                .clip_soft(8.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(terminal_el)
+        } else {
+            el().key(REPLAY_CANVAS_KEY)
+                .w_full()
+                .min_w(0.0)
+                .clip_soft(8.0)
                 .items_center()
                 .justify_center()
-                .child(terminal_el),
-        );
+                .child(terminal_el)
+        };
+        stage_content = stage_content.child(canvas_wrapper);
 
         if !frame.markers.is_empty() {
             stage_content = stage_content.child(build_marker_jump_strip(frame, tokens));
@@ -1140,6 +1187,12 @@ fn build_replay_tab(app: &DesktopApp, tokens: &EnvironmentTokens) -> (El, El) {
                 .grow(1.0)
                 .min_h(0.0)
                 .min_w(0.0)
+                .clip_soft(0.0)
+                .on_layout(|app: &mut DesktopApp, [_x, _y, w, h]| {
+                    if w > 0.0 && h > 0.0 {
+                        app.app_state.audit_view.replay_stage_size = [w, h];
+                    }
+                })
                 .scroll(ScrollSpec {
                     stick_bottom: false,
                 })

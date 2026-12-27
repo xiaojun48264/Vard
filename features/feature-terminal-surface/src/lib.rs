@@ -139,10 +139,78 @@ pub fn render_readonly_snapshot(
     appearance: &TerminalAppearanceSettings,
     tokens: &EnvironmentTokens,
 ) -> El {
-    let mut replay_appearance = appearance.clone();
-    replay_appearance.font_size = replay_appearance.font_size.clamp(10, 13);
-    let (cell_w, cell_h) = measure_cell_metrics(&replay_appearance);
-    let mono_style = terminal_mono_style(&replay_appearance, cell_h);
+    render_readonly_snapshot_fitted(snapshot, appearance, tokens, None)
+}
+
+/// Computes `(font_pt, cell_w, cell_h)` for a read-only terminal snapshot so that when
+/// `max_frame_size` is provided, the rendered `cols × rows` grid plus frame padding/border fits
+/// strictly inside the available viewport without overflowing.
+pub fn compute_readonly_snapshot_metrics(
+    cols: u16,
+    rows: usize,
+    appearance: &TerminalAppearanceSettings,
+    max_frame_size: Option<(f32, f32)>,
+) -> (f32, f32, f32) {
+    const FRAME_PAD_X: f32 = 22.0; // px(10.0) * 2 + 2px border
+    const FRAME_PAD_Y: f32 = 18.0; // py(8.0) * 2 + 2px border
+    const MIN_FONT_PT: f32 = 4.5;
+
+    let mut base_appearance = appearance.clone();
+    base_appearance.font_size = base_appearance.font_size.clamp(10, 13);
+    let base_font = f32::from(base_appearance.font_size);
+    let (base_cell_w, base_cell_h) = measure_cell_metrics(&base_appearance);
+    let family = resolve_terminal_font_family(&base_appearance.font_family);
+
+    let Some((max_w, max_h)) = max_frame_size else {
+        return (base_font, base_cell_w, base_cell_h);
+    };
+
+    let avail_w = (max_w - FRAME_PAD_X).max(120.0);
+    let avail_h = (max_h - FRAME_PAD_Y).max(80.0);
+    let cols_f = f32::from(cols.max(1));
+    let rows_f = rows.max(1) as f32;
+    let natural_w = cols_f * base_cell_w;
+    let natural_h = rows_f * base_cell_h;
+    let scale = (avail_w / natural_w).min(avail_h / natural_h).min(1.0);
+    if scale >= 0.999 {
+        return (base_font, base_cell_w, base_cell_h);
+    }
+
+    let mut font_pt = (base_font * scale).clamp(MIN_FONT_PT, base_font);
+    let mut cell_h = (base_cell_h * (font_pt / base_font)).max(6.0);
+    let style = TextStyle::new(font_pt, 400.0).family(family).lh(cell_h);
+    let mut cell_w = rune::text::advance("M", style).max(2.5);
+
+    // One refinement pass in case font metrics round wider than linear scaling.
+    let fitted_w = cols_f * cell_w;
+    let fitted_h = rows_f * cell_h;
+    if fitted_w > avail_w || fitted_h > avail_h {
+        let refine = (avail_w / fitted_w).min(avail_h / fitted_h).min(1.0);
+        font_pt = (font_pt * refine).clamp(MIN_FONT_PT, base_font);
+        cell_h = (cell_h * refine).max(5.0);
+        let refined_style = TextStyle::new(font_pt, 400.0).family(family).lh(cell_h);
+        cell_w = rune::text::advance("M", refined_style)
+            .min(avail_w / cols_f)
+            .max(2.0);
+    }
+
+    (font_pt, cell_w, cell_h)
+}
+
+/// Renders an isolated, read-only terminal snapshot grid optionally auto-fitted within
+/// `max_frame_size` (`(max_w, max_h)` in logical px) so large `.cast` recordings never overflow
+/// their host modal.
+pub fn render_readonly_snapshot_fitted(
+    snapshot: &RenderSnapshot,
+    appearance: &TerminalAppearanceSettings,
+    tokens: &EnvironmentTokens,
+    max_frame_size: Option<(f32, f32)>,
+) -> El {
+    let rows_len = snapshot.grid.rows.len().max(1);
+    let (font_pt, cell_w, cell_h) =
+        compute_readonly_snapshot_metrics(snapshot.cols, rows_len, appearance, max_frame_size);
+    let family = resolve_terminal_font_family(&appearance.font_family);
+    let mono_style = TextStyle::new(font_pt, 400.0).family(family).lh(cell_h);
 
     let default_bg = snapshot.grid.default_bg;
     let default_fg = snapshot.grid.default_fg;
@@ -172,7 +240,7 @@ pub fn render_readonly_snapshot(
 
     let replay_pane_id = PaneId(u64::MAX - 1);
     let grid_w = (f32::from(snapshot.cols.max(1)) * cell_w).ceil();
-    let grid_h = (snapshot.grid.rows.len().max(1) as f32 * cell_h).ceil();
+    let grid_h = (rows_len as f32 * cell_h).ceil();
 
     let mut rows_col = col().key("cast-replay-terminal-grid").w(grid_w).h(grid_h);
 
@@ -215,6 +283,7 @@ pub fn render_readonly_snapshot(
         .radius(8.0)
         .fill(bg_fill)
         .border(1.0, tokens.border_hairline)
+        .clip_soft(8.0)
         .child(canvas_box)
 }
 

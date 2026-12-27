@@ -19,6 +19,8 @@ pub const PORT_FORWARD_ADD_BTN_KEY: &str = "vard-port-forward-add-btn";
 pub const PORT_FORWARD_FILTER_BTN_KEY: &str = "vard-port-forward-filter-btn";
 pub const PORT_FORWARD_LIST_KEY: &str = "vard-port-forward-list";
 pub const PORT_FORWARD_FORM_KEY: &str = "vard-port-forward-form";
+pub const PORT_FORWARD_FORM_FLOW_PREVIEW_KEY: &str = "vard-tunnel-form-flow-preview";
+pub const PORT_FORWARD_FORM_CONFLICT_WARN_KEY: &str = "vard-tunnel-form-conflict-warn";
 pub const PORT_FORWARD_FORM_SAVE_BTN_KEY: &str = "vard-port-forward-form-save-btn";
 pub const PORT_FORWARD_FORM_CANCEL_BTN_KEY: &str = "vard-port-forward-form-cancel-btn";
 
@@ -44,6 +46,10 @@ pub fn tunnel_edit_btn_key(id: TunnelId) -> String {
 
 pub fn tunnel_delete_btn_key(id: TunnelId) -> String {
     format!("vard-tunnel-delete-{}", id.0)
+}
+
+pub fn tunnel_copy_btn_key(id: TunnelId) -> String {
+    format!("vard-tunnel-copy-{}", id.0)
 }
 
 pub fn tunnel_traffic_key(id: TunnelId) -> String {
@@ -110,7 +116,13 @@ pub fn build_port_forward_panel<S: 'static>(
         );
     } else {
         for card in &cards {
-            list = list.child(build_tunnel_card(card, tokens, Rc::clone(&on_action)));
+            let copied = state.copied_tunnel_id() == Some(card.spec.id);
+            list = list.child(build_tunnel_card(
+                card,
+                copied,
+                tokens,
+                Rc::clone(&on_action),
+            ));
         }
     }
 
@@ -196,6 +208,7 @@ fn build_header<S: 'static>(
 
 fn build_tunnel_card<S: 'static>(
     card: &TunnelCardProjection,
+    copied: bool,
     tokens: &EnvironmentTokens,
     on_action: ActionCallback<S>,
 ) -> El {
@@ -319,10 +332,48 @@ fn build_tunnel_card<S: 'static>(
             .child(el().key(tunnel_status_badge_key(tid)).child(toggle_switch));
     }
 
-    let endpoint_row = text(endpoint)
-        .font(TextStyle::new(11.0, 400.0).mono())
-        .color(tokens.fg_secondary)
-        .truncate();
+    let on_copy = Rc::clone(&on_action);
+    let copy_btn = el()
+        .key(tunnel_copy_btn_key(tid))
+        .role("button")
+        .label("复制隧道地址")
+        .px(5.0)
+        .py(1.5)
+        .radius(4.0)
+        .fill(if copied {
+            tokens.ok_bg
+        } else {
+            tokens.chrome_bg
+        })
+        .border(1.0, tokens.border_hairline)
+        .hover_fill(tokens.hover_bg)
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            on_copy(s, PortForwardAction::CopyTunnelEndpoint(tid), tx);
+        })
+        .child(
+            text(if copied { "已复制" } else { "复制" })
+                .font(TextStyle::new(9.5, 500.0))
+                .color(if copied {
+                    tokens.ok_fg
+                } else {
+                    tokens.fg_secondary
+                })
+                .single_line(),
+        );
+
+    let endpoint_row = row()
+        .w_full()
+        .gap(6.0)
+        .items_center()
+        .child(
+            text(endpoint)
+                .font(TextStyle::new(11.0, 400.0).mono())
+                .color(tokens.fg_secondary)
+                .truncate()
+                .grow(1.0)
+                .shrink(),
+        )
+        .child(copy_btn);
 
     let meta_row = row()
         .w_full()
@@ -556,6 +607,51 @@ fn build_tunnel_form<S: 'static>(
                     Rc::clone(&get_mut),
                     Rc::clone(&on_action),
                 )),
+        );
+    }
+
+    let flow_preview = col()
+        .key(PORT_FORWARD_FORM_FLOW_PREVIEW_KEY)
+        .w_full()
+        .px(8.0)
+        .py(6.0)
+        .gap(2.0)
+        .radius(6.0)
+        .fill(tokens.chrome_bg)
+        .border(1.0, tokens.border_hairline)
+        .child(
+            text(ed.flow_preview())
+                .font(TextStyle::new(10.0, 500.0).mono())
+                .color(tokens.terminal_fg)
+                .w_full()
+                .wrap(),
+        )
+        .child(
+            text(ed.mode_hint())
+                .font(TextStyle::new(9.5, 400.0))
+                .color(tokens.fg_muted)
+                .w_full()
+                .wrap(),
+        );
+
+    form = form.child(flow_preview);
+
+    if let Some(warn) = state.editor_local_port_conflict() {
+        form = form.child(
+            el().key(PORT_FORWARD_FORM_CONFLICT_WARN_KEY)
+                .w_full()
+                .px(8.0)
+                .py(5.0)
+                .radius(5.0)
+                .fill(tokens.warn_bg)
+                .border(1.0, tokens.border_hairline)
+                .child(
+                    text(warn)
+                        .font(TextStyle::new(10.0, 500.0))
+                        .color(tokens.warn_fg)
+                        .w_full()
+                        .wrap(),
+                ),
         );
     }
 

@@ -181,6 +181,15 @@ impl TunnelSpec {
             TunnelKind::Dynamic => format!("{}:{port} (SOCKS5)", self.bind_addr),
         }
     }
+
+    /// Formats a ready-to-use copyable endpoint or proxy URI for clipboard actions.
+    pub fn copyable_endpoint(&self, effective_bind_port: Option<u16>) -> String {
+        let port = effective_bind_port.unwrap_or(self.bind_port);
+        match self.kind {
+            TunnelKind::Dynamic => format!("socks5://{}:{port}", self.bind_addr),
+            TunnelKind::Local | TunnelKind::Remote => format!("{}:{port}", self.bind_addr),
+        }
+    }
 }
 
 /// Input payload for creating or updating a **Tunnel** strictly inside the encrypted **Vault**.

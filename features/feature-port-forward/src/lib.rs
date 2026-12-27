@@ -16,8 +16,9 @@ pub mod view;
 
 pub use view::{
     PORT_FORWARD_ADD_BTN_KEY, PORT_FORWARD_FILTER_BTN_KEY, PORT_FORWARD_FORM_CANCEL_BTN_KEY,
-    PORT_FORWARD_FORM_KEY, PORT_FORWARD_FORM_SAVE_BTN_KEY, PORT_FORWARD_HEADER_KEY,
-    PORT_FORWARD_LIST_KEY, PORT_FORWARD_PANEL_KEY, build_port_forward_panel, tunnel_card_key,
+    PORT_FORWARD_FORM_CONFLICT_WARN_KEY, PORT_FORWARD_FORM_FLOW_PREVIEW_KEY, PORT_FORWARD_FORM_KEY,
+    PORT_FORWARD_FORM_SAVE_BTN_KEY, PORT_FORWARD_HEADER_KEY, PORT_FORWARD_LIST_KEY,
+    PORT_FORWARD_PANEL_KEY, build_port_forward_panel, tunnel_card_key, tunnel_copy_btn_key,
     tunnel_delete_btn_key, tunnel_edit_btn_key, tunnel_kind_badge_key, tunnel_status_badge_key,
     tunnel_toggle_btn_key, tunnel_traffic_key,
 };
@@ -25,8 +26,8 @@ pub use view::{
 use std::collections::{BTreeMap, HashMap};
 
 use app_kernel::{
-    AppCommand, AppEvent, HostId, TunnelCardProjection, TunnelDraft, TunnelEvent, TunnelHost,
-    TunnelId, TunnelKind, TunnelSpec, TunnelStatus, TunnelTrafficSnapshot,
+    AppCommand, AppEvent, HostId, PaneId, TunnelCardProjection, TunnelDraft, TunnelEvent,
+    TunnelHost, TunnelId, TunnelKind, TunnelSpec, TunnelStatus, TunnelTrafficSnapshot,
 };
 use rune::TextEdit;
 use vt_core::{TerminalKey, TerminalModifiers};
@@ -257,6 +258,54 @@ impl TunnelFormState {
             TunnelFormField::TargetPort => &mut self.target_port,
         }
     }
+
+    /// Formats a live directional traffic flow preview for `-L`, `-R`, or `-D`.
+    pub fn flow_preview(&self) -> String {
+        let bind_addr = if self.bind_addr.trim().is_empty() {
+            "127.0.0.1"
+        } else {
+            self.bind_addr.trim()
+        };
+        let bind_port = if self.bind_port.trim().is_empty() {
+            "?"
+        } else {
+            self.bind_port.trim()
+        };
+        let target_host = if self.target_host.trim().is_empty() {
+            "?"
+        } else {
+            self.target_host.trim()
+        };
+        let target_port = if self.target_port.trim().is_empty() {
+            "?"
+        } else {
+            self.target_port.trim()
+        };
+        match self.kind {
+            TunnelKind::Local => {
+                format!(
+                    "本机 {bind_addr}:{bind_port} ──▶ SSH 主机 ──▶ 远端 {target_host}:{target_port}"
+                )
+            }
+            TunnelKind::Remote => {
+                format!(
+                    "远端 {bind_addr}:{bind_port} ──▶ SSH 主机 ──▶ 本机 {target_host}:{target_port}"
+                )
+            }
+            TunnelKind::Dynamic => {
+                format!("本机 SOCKS5 {bind_addr}:{bind_port} ──▶ SSH 主机 ──▶ 动态目标")
+            }
+        }
+    }
+
+    /// Returns a concise Chinese role description for the currently selected `TunnelKind`.
+    pub fn mode_hint(&self) -> &'static str {
+        match self.kind {
+            TunnelKind::Local => "本地转发：将远端内网服务映射到本机端口访问",
+            TunnelKind::Remote => "远程转发：将本机服务暴露给远端 SSH 主机访问",
+            TunnelKind::Dynamic => "动态代理：在本机开启 SOCKS5 代理，无需填写目标主机",
+        }
+    }
 }
 
 /// UI interaction actions routed through `PortForwardState::react_action`.
@@ -265,6 +314,7 @@ pub enum PortForwardAction {
     TogglePanel,
     ToggleHostFilter,
     ToggleTunnel(TunnelId),
+    CopyTunnelEndpoint(TunnelId),
     OpenCreateForm,
     OpenEditForm(TunnelId),
     CancelForm,
@@ -288,6 +338,7 @@ pub struct PortForwardState {
     statuses: BTreeMap<TunnelId, TunnelStatus>,
     effective_ports: BTreeMap<TunnelId, u16>,
     traffic: BTreeMap<TunnelId, TunnelTrafficSnapshot>,
+    copied_tunnel_id: Option<TunnelId>,
     form_open: bool,
     editor: TunnelFormState,
 }
@@ -309,6 +360,7 @@ impl PortForwardState {
             statuses: BTreeMap::new(),
             effective_ports: BTreeMap::new(),
             traffic: BTreeMap::new(),
+            copied_tunnel_id: None,
             form_open: false,
             editor: TunnelFormState::default(),
         }
@@ -352,6 +404,48 @@ impl PortForwardState {
 
     pub fn editor_mut(&mut self) -> &mut TunnelFormState {
         &mut self.editor
+    }
+
+    pub fn copied_tunnel_id(&self) -> Option<TunnelId> {
+        self.copied_tunnel_id
+    }
+
+    /// Checks whether the form's local bind address/port (`-L` or `-D`) overlaps with another
+    /// configured local-listening **Tunnel** so the user gets an immediate non-blocking warning.
+    pub fn editor_local_port_conflict(&self) -> Option<String> {
+        if matches!(self.editor.kind, TunnelKind::Remote) {
+            return None;
+        }
+        let port = self.editor.bind_port.trim().parse::<u16>().ok()?;
+        if port == 0 {
+            return None;
+        }
+        let addr = normalize_bind_addr(&self.editor.bind_addr);
+        for spec in &self.specs {
+            if self.editor.editing_id == Some(spec.id) {
+                continue;
+            }
+            if matches!(spec.kind, TunnelKind::Remote) {
+                continue;
+            }
+            let effective = self.effective_ports.get(&spec.id).copied();
+            let port_matches = spec.bind_port == port || effective == Some(port);
+            if !port_matches {
+                continue;
+            }
+            if bind_addrs_overlap(&addr, &normalize_bind_addr(&spec.bind_addr)) {
+                let running_tag = if self.status(spec.id).is_running_or_starting() {
+                    "正在运行中的"
+                } else {
+                    "已配置的"
+                };
+                return Some(format!(
+                    "提示：本地端口 {port} 与{running_tag}隧道「{}」冲突，同时启动将失败",
+                    spec.name
+                ));
+            }
+        }
+        None
     }
 
     pub fn status(&self, tunnel_id: TunnelId) -> TunnelStatus {
@@ -504,8 +598,20 @@ impl PortForwardState {
                 self.filter_focused_host_only = !self.filter_focused_host_only;
                 true
             }
-            PortForwardAction::ToggleTunnel(tunnel_id) => self.react_toggle_tunnel(tunnel_id, host),
+            PortForwardAction::ToggleTunnel(tunnel_id) => {
+                self.copied_tunnel_id = None;
+                self.react_toggle_tunnel(tunnel_id, host)
+            }
+            PortForwardAction::CopyTunnelEndpoint(tunnel_id) => {
+                self.react_copy_tunnel_endpoint(tunnel_id, host)
+            }
             PortForwardAction::OpenCreateForm => {
+                self.copied_tunnel_id = None;
+                if self.form_open && self.editor.editing_id.is_none() {
+                    self.form_open = false;
+                    self.editor.validation_error = None;
+                    return true;
+                }
                 let default_host = self
                     .focused_host
                     .as_ref()
@@ -609,6 +715,24 @@ impl PortForwardState {
             AppCommand::TunnelStart { tunnel_id }
         };
         host.push_tunnel_command(cmd);
+        true
+    }
+
+    /// Copies the ready-to-use endpoint or `socks5://` proxy URI of `tunnel_id` via `AppCommand::CopyText`.
+    pub fn react_copy_tunnel_endpoint(
+        &mut self,
+        tunnel_id: TunnelId,
+        host: &mut dyn TunnelHost,
+    ) -> bool {
+        let Some(spec) = self.specs.iter().find(|s| s.id == tunnel_id) else {
+            return false;
+        };
+        let text = spec.copyable_endpoint(self.effective_ports.get(&tunnel_id).copied());
+        self.copied_tunnel_id = Some(tunnel_id);
+        host.push_tunnel_command(AppCommand::CopyText {
+            pane_id: PaneId(0),
+            text,
+        });
         true
     }
 
@@ -750,6 +874,19 @@ impl PortForwardState {
         }
         self.editor.validation_error = None;
     }
+}
+
+fn normalize_bind_addr(addr: &str) -> String {
+    let trimmed = addr.trim().to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed == "localhost" {
+        "127.0.0.1".to_owned()
+    } else {
+        trimmed
+    }
+}
+
+fn bind_addrs_overlap(a: &str, b: &str) -> bool {
+    a == b || a == "0.0.0.0" || b == "0.0.0.0" || a == "::" || b == "::" || a == "*" || b == "*"
 }
 
 /// Formats byte counters compactly for live Tunnel traffic badges (`512 B`, `2.0 KiB`, `3.0 MiB`).

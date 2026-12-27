@@ -620,3 +620,85 @@ fn headless_audit_and_replay_scenes_render_inside_standard_and_short_viewports()
         let _ = rt_t;
     }
 }
+
+#[test]
+fn large_cast_replay_auto_fits_inside_modal_without_overflow_and_toggles_actual_size() {
+    use vard_desktop::audit_view::REPLAY_ZOOM_BTN_KEY;
+
+    let tmp = TempDir::new().expect("temp dir");
+    let cast_path = tmp.path().join("wide-session.cast");
+    let mut cast = String::from(
+        "{\"version\":2,\"width\":160,\"height\":48,\"timestamp\":1744279200,\"title\":\"wide-prod-session\"}\n",
+    );
+    for row in 0..48 {
+        let line = format!(
+            "[0.{:03},\"o\",\"row-{:02} | {} END\\r\\n\"]\n",
+            row + 1,
+            row,
+            "x".repeat(140)
+        );
+        cast.push_str(&line);
+    }
+    fs::write(&cast_path, cast).expect("write wide cast");
+
+    let mut app = DesktopApp::new_loopback();
+    app.open_cast_replay_file(cast_path);
+
+    let mut rt = Runtime::new(app, view, (1140.0, 740.0), Env::new(true, 1.0));
+    rt.on_key = Some(on_key_capture);
+    let mut t = 0.05;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        rt.update(|app, _| {
+            app.step_tick_for_test(t);
+        });
+        rt.frame(t);
+        t += 0.05;
+        if rt.state.app_state.audit_view.replay_frame.is_some()
+            && !rt.state.app_state.audit_view.replay_loading
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    t = settle_frames(&mut rt, t);
+
+    assert!(
+        !rt.state.app_state.audit_view.replay_actual_size,
+        "replay should default to auto-fit mode"
+    );
+
+    let modal = rt
+        .presented(AUDIT_MODAL_KEY)
+        .expect("audit modal presented")
+        .0;
+    let frame = rt
+        .presented("cast-replay-terminal-frame")
+        .expect("replay terminal frame presented")
+        .0;
+    assert!(
+        frame[0] >= modal[0] - 0.5
+            && frame[1] >= modal[1] - 0.5
+            && frame[0] + frame[2] <= modal[0] + modal[2] + 0.5
+            && frame[1] + frame[3] <= modal[1] + modal[3] + 0.5,
+        "auto-fitted 160x48 replay frame {frame:?} must stay strictly inside modal {modal:?}"
+    );
+
+    // Toggle to 1:1 actual size -> canvas container must still stay clipped inside the modal.
+    click_key(&mut rt, REPLAY_ZOOM_BTN_KEY, &mut t);
+    t = settle_frames(&mut rt, t);
+    assert!(rt.state.app_state.audit_view.replay_actual_size);
+    let canvas_1x = rt
+        .presented(REPLAY_CANVAS_KEY)
+        .expect("replay canvas presented in 1:1 mode")
+        .0;
+    assert!(
+        canvas_1x[0] >= modal[0] - 0.5 && canvas_1x[0] + canvas_1x[2] <= modal[0] + modal[2] + 0.5,
+        "1:1 replay canvas container {canvas_1x:?} must remain bounded within modal {modal:?}"
+    );
+
+    // Toggle back to auto-fit.
+    click_key(&mut rt, REPLAY_ZOOM_BTN_KEY, &mut t);
+    let _ = settle_frames(&mut rt, t);
+    assert!(!rt.state.app_state.audit_view.replay_actual_size);
+}

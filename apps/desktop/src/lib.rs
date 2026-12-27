@@ -5856,6 +5856,7 @@ pub fn run_native_with_args(raw_args: impl IntoIterator<Item = String>) -> Resul
     }
 
     let app = App::new(spec)
+        .centered()
         .color_scheme(ColorScheme::System)
         .titlebar(Titlebar::new(36.0).controls(true).own_frame(true))
         .on_key_capture(on_key_capture)

@@ -14,10 +14,11 @@ use app_kernel::{
     WorkspaceHost, WorkspaceSummary,
 };
 use feature_port_forward::{
-    PORT_FORWARD_ADD_BTN_KEY, PORT_FORWARD_FORM_KEY, PORT_FORWARD_FORM_SAVE_BTN_KEY,
-    PORT_FORWARD_HEADER_KEY, PORT_FORWARD_LIST_KEY, PORT_FORWARD_PANEL_KEY, PortForwardAction,
-    TunnelFormField, tunnel_card_key, tunnel_delete_btn_key, tunnel_edit_btn_key,
-    tunnel_kind_badge_key, tunnel_status_badge_key, tunnel_toggle_btn_key, tunnel_traffic_key,
+    PORT_FORWARD_ADD_BTN_KEY, PORT_FORWARD_FORM_FLOW_PREVIEW_KEY, PORT_FORWARD_FORM_KEY,
+    PORT_FORWARD_FORM_SAVE_BTN_KEY, PORT_FORWARD_HEADER_KEY, PORT_FORWARD_LIST_KEY,
+    PORT_FORWARD_PANEL_KEY, PortForwardAction, TunnelFormField, tunnel_card_key,
+    tunnel_delete_btn_key, tunnel_edit_btn_key, tunnel_kind_badge_key, tunnel_status_badge_key,
+    tunnel_toggle_btn_key, tunnel_traffic_key,
 };
 use rune::{Env, Runtime};
 use russh::keys::{Algorithm, PrivateKey};
@@ -977,6 +978,7 @@ fn headless_port_forward_panel_renders_cards_form_badges_and_traffic_within_boun
 
     assert!(rt.state.app_state.port_forward.is_form_open());
     assert_within_window(&rt, PORT_FORWARD_FORM_KEY, win_w, win_h);
+    assert_within_window(&rt, PORT_FORWARD_FORM_FLOW_PREVIEW_KEY, win_w, win_h);
     assert_within_window(&rt, PORT_FORWARD_FORM_SAVE_BTN_KEY, win_w, win_h);
 
     // Fill name via keyboard input and click Save to create a -L Tunnel card.

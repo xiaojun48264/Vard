@@ -419,3 +419,107 @@ fn form_consumes_paste_and_ime_only_when_open_preserving_lossless_terminal_input
     assert!(state.react_ime_commit("54ab32"));
     assert_eq!(state.editor().target_port, "5432");
 }
+
+#[test]
+fn flow_preview_local_port_conflict_and_copy_endpoint_seams() {
+    let mut host = FakeTunnelHost::with_two_hosts();
+    host.tunnels.push(TunnelSpec::dynamic(
+        TunnelId(2),
+        HostId(10),
+        "Cluster SOCKS5",
+        "127.0.0.1",
+        1080,
+        false,
+    ));
+
+    let mut state = PortForwardState::new();
+    state.derive(&mut host);
+
+    // 1. Directional flow preview & mode hint for -L / -R / -D.
+    state.react_action(PortForwardAction::OpenCreateForm, &mut host);
+    assert!(
+        state
+            .editor()
+            .flow_preview()
+            .contains("本机 127.0.0.1:8080")
+    );
+    assert!(state.editor().flow_preview().contains("远端 127.0.0.1:80"));
+    assert!(state.editor().mode_hint().contains("本地转发"));
+
+    state.react_action(
+        PortForwardAction::SetFormKind(TunnelKind::Remote),
+        &mut host,
+    );
+    assert!(
+        state
+            .editor()
+            .flow_preview()
+            .contains("远端 127.0.0.1:8080")
+    );
+    assert!(state.editor().flow_preview().contains("本机 127.0.0.1:80"));
+    assert!(state.editor().mode_hint().contains("远程转发"));
+
+    state.react_action(
+        PortForwardAction::SetFormKind(TunnelKind::Dynamic),
+        &mut host,
+    );
+    assert!(
+        state
+            .editor()
+            .flow_preview()
+            .contains("本机 SOCKS5 127.0.0.1:8080")
+    );
+    assert!(state.editor().mode_hint().contains("动态代理"));
+
+    // 2. Local bind-port conflict pre-check (matches 1080 on Dynamic, ignores Remote, ignores self).
+    state.editor_mut().bind_port = "1080".to_owned();
+    let warn = state
+        .editor_local_port_conflict()
+        .expect("conflict warning for duplicate local port 1080");
+    assert!(warn.contains("1080"));
+    assert!(warn.contains("Cluster SOCKS5"));
+
+    // Wildcard bind address also conflicts with 127.0.0.1:1080.
+    state.editor_mut().bind_addr = "0.0.0.0".to_owned();
+    assert!(state.editor_local_port_conflict().is_some());
+
+    // Remote tunnel binds on server, so local port 1080 must NOT trigger a local conflict warning.
+    state.react_action(
+        PortForwardAction::SetFormKind(TunnelKind::Remote),
+        &mut host,
+    );
+    assert!(state.editor_local_port_conflict().is_none());
+
+    // Editing the existing tunnel itself must NOT self-conflict.
+    state.react_action(PortForwardAction::OpenEditForm(TunnelId(2)), &mut host);
+    assert!(state.editor_local_port_conflict().is_none());
+
+    // 3. CopyTunnelEndpoint emits AppCommand::CopyText with socks5:// for -D and host:port for -L.
+    host.commands.clear();
+    assert!(state.react_action(
+        PortForwardAction::CopyTunnelEndpoint(TunnelId(2)),
+        &mut host
+    ));
+    assert_eq!(state.copied_tunnel_id(), Some(TunnelId(2)));
+    assert_eq!(
+        host.commands,
+        vec![AppCommand::CopyText {
+            pane_id: app_kernel::PaneId(0),
+            text: "socks5://127.0.0.1:1080".to_owned(),
+        }]
+    );
+
+    host.commands.clear();
+    assert!(state.react_action(
+        PortForwardAction::CopyTunnelEndpoint(TunnelId(1)),
+        &mut host
+    ));
+    assert_eq!(state.copied_tunnel_id(), Some(TunnelId(1)));
+    assert_eq!(
+        host.commands,
+        vec![AppCommand::CopyText {
+            pane_id: app_kernel::PaneId(0),
+            text: "127.0.0.1:5432".to_owned(),
+        }]
+    );
+}
