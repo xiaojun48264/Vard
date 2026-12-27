@@ -20,6 +20,7 @@ pub mod host_provider;
 pub mod hot_reload;
 mod log_highlighter;
 pub mod manifest;
+mod official_packs;
 pub mod registry;
 pub mod vm;
 
@@ -56,6 +57,9 @@ pub use manifest::{
     evaluate_trust_state, resolve_user_plugins_dir_with, revoke_plugin_trust,
     scan_all_plugin_roots, scan_plugin_dir, scan_plugins_root, set_trusted_plugin_enabled,
 };
+pub use official_packs::{
+    OFFICIAL_PACK_ROOT_PREFIX, bundled_official_plugins, is_official_plugin_root,
+};
 pub use registry::{PluginRegistry, RegistrySyncOutcome};
 pub use vm::{SyncPluginVm, TERMINAL_HOVER_MAX_STEPS, TERMINAL_HOVER_SLICE_MS, VmLimits};
 
@@ -84,6 +88,7 @@ use crate::log_highlighter::{
     collect_custom_log_spans, compile_custom_log_rules, decode_highlight_spans,
     extract_row_text_and_col_map, merge_non_overlapping_spans,
 };
+use crate::official_packs::quarantine_official_id_collisions;
 
 /// Errors produced when compiling, loading, or invoking a Psychoscript plugin.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
@@ -162,6 +167,7 @@ pub struct PluginRuntime {
     user_plugins_dir: Option<PathBuf>,
     hot_reload_active: bool,
     hot_reloader: Option<PluginHotReloader>,
+    official_plugins: Vec<DiscoveredPlugin>,
     discovered_plugins: Vec<DiscoveredPlugin>,
     registry: PluginRegistry,
     reload_generation: u64,
@@ -268,6 +274,7 @@ impl PluginRuntime {
             user_plugins_dir,
             hot_reload_active,
             hot_reloader,
+            official_plugins: bundled_official_plugins(),
             discovered_plugins: Vec::new(),
             registry: PluginRegistry::new(),
             reload_generation: 0,
@@ -310,6 +317,17 @@ impl PluginRuntime {
         &self.discovered_plugins
     }
 
+    /// Bundled first-party curated plugin packs available for one-click enablement.
+    pub fn official_plugins(&self) -> &[DiscoveredPlugin] {
+        &self.official_plugins
+    }
+
+    fn all_discovered_plugins(&self) -> Vec<DiscoveredPlugin> {
+        let mut all = self.official_plugins.clone();
+        all.extend(self.discovered_plugins.iter().cloned());
+        all
+    }
+
     /// Returns only valid external plugins that are explicitly trusted (SHA-256 + capabilities
     /// match persisted [`PluginSettings`]) and currently enabled.
     ///
@@ -333,7 +351,7 @@ impl PluginRuntime {
     /// Returns trusted, enabled external plugins declaring [`PluginCapability::HostProvider`]
     /// packaged as credential-free [`HostProviderInput`]s for off-UI-thread background refresh.
     pub fn trusted_host_provider_inputs(&self) -> Vec<HostProviderInput> {
-        extract_trusted_host_providers(&self.discovered_plugins, &self.settings)
+        extract_trusted_host_providers(&self.all_discovered_plugins(), &self.settings)
     }
 
     /// Active VM execution limits applied to plugin sandboxes.
@@ -352,6 +370,15 @@ impl PluginRuntime {
                 summary
             })
             .collect();
+        let official_plugins = self
+            .official_plugins
+            .iter()
+            .map(|plugin| {
+                let mut summary = plugin.to_summary(&self.settings);
+                summary.runtime_error = self.registry.plugin_error(&summary.id).map(str::to_owned);
+                summary
+            })
+            .collect();
         PluginRuntimeStatusProjection {
             plugins_dir: self.plugins_dir.clone(),
             user_plugins_dir: self.user_plugins_dir.clone(),
@@ -360,6 +387,7 @@ impl PluginRuntime {
             last_reload_epoch_secs: self.last_reload_epoch_secs,
             last_reload_error: self.last_reload_error.clone(),
             discovered_plugins,
+            official_plugins,
             host_providers: Vec::new(),
         }
     }
@@ -385,6 +413,8 @@ impl PluginRuntime {
         self.hot_reloader = None;
         self.hot_reload_active = false;
         self.user_plugins_dir = user_plugins_dir;
+        let mut discovered = discovered;
+        quarantine_official_id_collisions(&mut discovered, &self.official_plugins);
         self.discovered_plugins = discovered;
         let _ = self.sync_external_plugins();
         for &(plugin_id, message) in runtime_errors {
@@ -393,9 +423,10 @@ impl PluginRuntime {
     }
 
     fn sync_external_plugins(&mut self) -> RegistrySyncOutcome {
+        let all_discovered = self.all_discovered_plugins();
         let outcome = self
             .registry
-            .sync(&self.discovered_plugins, &self.settings, self.limits);
+            .sync(&all_discovered, &self.settings, self.limits);
         if outcome.log_highlighter_changed {
             self.log_highlighter_generation = self.log_highlighter_generation.saturating_add(1);
         }
@@ -455,7 +486,8 @@ impl PluginRuntime {
                     Err(err) => batch_error = Some(err.to_string()),
                 }
             }
-            if let Some(discovered) = batch.discovered_plugins {
+            if let Some(mut discovered) = batch.discovered_plugins {
+                quarantine_official_id_collisions(&mut discovered, &self.official_plugins);
                 self.discovered_plugins = discovered;
                 let sync_outcome = self.sync_external_plugins();
                 if sync_outcome.any_loaded {

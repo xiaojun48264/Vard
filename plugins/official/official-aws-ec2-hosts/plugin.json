@@ -1,0 +1,10 @@
+{
+  "id": "official-aws-ec2-hosts",
+  "name": "AWS EC2 主机发现",
+  "version": "1.0.0",
+  "api_version": 1,
+  "entry": "index.js",
+  "capabilities": ["host-provider"],
+  "priority": 120,
+  "description": "从只读实例清单投影 AWS EC2 主机（只读，不写入 SSH 配置，不接触凭据）。"
+}

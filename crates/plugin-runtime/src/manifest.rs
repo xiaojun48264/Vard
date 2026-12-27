@@ -201,6 +201,11 @@ impl DiscoveredPlugin {
         }
     }
 
+    /// Returns `true` when this candidate is a bundled first-party curated official pack.
+    pub fn is_official(&self) -> bool {
+        crate::official_packs::is_official_plugin_root(&self.root_dir)
+    }
+
     /// Effective plugin identifier (manifest ID when available, otherwise directory name).
     pub fn id(&self) -> &str {
         self.manifest
