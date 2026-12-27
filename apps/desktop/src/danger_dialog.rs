@@ -141,6 +141,7 @@ pub fn build_danger_dialog<S: 'static>(
         CommandBatchSource::SnippetSingle => "高危防护 · 片段拦截",
         CommandBatchSource::SnippetBroadcast => "高危防护 · 广播拦截",
         CommandBatchSource::AutoExpect => "高危防护 · 自动应答",
+        CommandBatchSource::SftpTailFollow => "高危防护 · 文件跟踪",
     };
 
     let prod_count = batch.prod_pane_count();

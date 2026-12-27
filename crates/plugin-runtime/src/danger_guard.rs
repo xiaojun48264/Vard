@@ -301,7 +301,8 @@ impl DangerCheckContext {
             CommandBatchSource::TerminalPaste
             | CommandBatchSource::SnippetSingle
             | CommandBatchSource::SnippetBroadcast
-            | CommandBatchSource::AutoExpect => true,
+            | CommandBatchSource::AutoExpect
+            | CommandBatchSource::SftpTailFollow => true,
             CommandBatchSource::TerminalEnter => {
                 !self.is_alt_screen || self.osc133_passthrough || self.strict_prod_mode
             }
@@ -342,6 +343,7 @@ fn source_to_js(source: CommandBatchSource) -> &'static str {
         CommandBatchSource::SnippetSingle => "snippet_single",
         CommandBatchSource::SnippetBroadcast => "snippet_broadcast",
         CommandBatchSource::AutoExpect => "auto_expect",
+        CommandBatchSource::SftpTailFollow => "sftp_tail_follow",
     }
 }
 

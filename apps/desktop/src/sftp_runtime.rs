@@ -11,16 +11,19 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use app_kernel::{
-    AppCommand, HostId, PaneId, SftpEditId, SftpEvent, TabId, join_remote_path,
-    normalize_remote_path, parent_remote_path,
+    AppCommand, HostId, PaneId, SFTP_QUICK_PREVIEW_MAX_BYTES, SFTP_SYNC_DIFF_MAX_BYTES, SftpEditId,
+    SftpEvent, TabId, join_remote_path, normalize_remote_path, parent_remote_path,
 };
 use parking_lot::Mutex;
 use rune::Waker;
 use sftp_core::{
     DEFAULT_MAX_CONCURRENT_TRANSFERS, SafeEditConfig, SafeEditManager, SftpClient, SftpError,
-    SftpTransferManager, TransferOptions, spawn_startup_stale_edit_sweep, system_editor_launcher,
+    SftpTransferManager, SyncPlanOptions, TransferOptions, compute_sync_plan, execute_sync_plan,
+    spawn_startup_stale_edit_sweep, system_editor_launcher,
 };
 use ssh_core::{PooledTransportHandle, SessionPool, SshConnectConfig};
 use tokio::sync::mpsc;
@@ -30,6 +33,9 @@ const SFTP_EVENT_QUEUE_CAPACITY: usize = 256;
 /// Per-**Host** async client slot so a slow handshake/subsystem open on Host A never blocks SFTP
 /// operations on Host B.
 type HostClientSlot = Arc<tokio::sync::Mutex<Option<SftpClient>>>;
+
+/// In-flight streaming archive cancellations keyed by `(host_id, normalized_remote_path)`.
+type ArchiveCancelMap = Arc<Mutex<HashMap<(HostId, String), Arc<AtomicBool>>>>;
 
 /// Manages per-**Host** multiplexed `SftpClient`s and a bounded-concurrency `SftpTransferManager`
 /// off the Rune UI thread.
@@ -44,6 +50,7 @@ pub struct DesktopSftpRuntime {
     host_configs: Arc<Mutex<HashMap<HostId, SshConnectConfig>>>,
     active_hosts: Arc<Mutex<HashSet<HostId>>>,
     clients: Arc<Mutex<HashMap<HostId, HostClientSlot>>>,
+    archive_cancels: ArchiveCancelMap,
 }
 
 impl DesktopSftpRuntime {
@@ -72,6 +79,7 @@ impl DesktopSftpRuntime {
             host_configs: Arc::new(Mutex::new(HashMap::new())),
             active_hosts: Arc::new(Mutex::new(HashSet::new())),
             clients: Arc::new(Mutex::new(HashMap::new())),
+            archive_cancels: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -105,6 +113,7 @@ impl DesktopSftpRuntime {
             host_configs: Arc::new(Mutex::new(HashMap::new())),
             active_hosts: Arc::new(Mutex::new(HashSet::new())),
             clients: Arc::new(Mutex::new(HashMap::new())),
+            archive_cancels: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -360,6 +369,51 @@ impl DesktopSftpRuntime {
             AppCommand::SftpCloseEditSession { edit_id } => self
                 .safe_edit
                 .close_edit_session_nonblocking(self.tokio_handle.as_ref(), edit_id),
+            AppCommand::SftpComputeSyncPlan {
+                host_id,
+                local_root,
+                remote_root,
+            } => self.spawn_compute_sync_plan(host_id, local_root, remote_root),
+            AppCommand::SftpExecuteSyncPlan {
+                host_id,
+                local_root,
+                remote_root,
+                include_delete,
+                dry_run,
+            } => self.spawn_execute_sync_plan(
+                host_id,
+                local_root,
+                remote_root,
+                include_delete,
+                dry_run,
+            ),
+            AppCommand::SftpQuickPreview {
+                host_id,
+                remote_path,
+            } => self.spawn_quick_preview(host_id, remote_path),
+            AppCommand::SftpSyncDiff {
+                host_id,
+                local_root,
+                remote_root,
+                relative_path,
+            } => self.spawn_sync_diff(host_id, local_root, remote_root, relative_path),
+            AppCommand::SftpDownloadDirArchive {
+                host_id,
+                remote_path,
+                local_archive_path,
+            } => self.spawn_download_dir_archive(host_id, remote_path, local_archive_path),
+            AppCommand::SftpCancelArchiveDownload {
+                host_id,
+                remote_path,
+            } => {
+                let key = (host_id, normalize_remote_path(&remote_path));
+                if let Some(flag) = self.archive_cancels.lock().get(&key) {
+                    flag.store(true, Ordering::Release);
+                    true
+                } else {
+                    false
+                }
+            }
             _ => false,
         }
     }
@@ -997,6 +1051,349 @@ impl DesktopSftpRuntime {
             }
         });
         true
+    }
+
+    fn spawn_compute_sync_plan(
+        &self,
+        host_id: HostId,
+        local_root: PathBuf,
+        remote_root: String,
+    ) -> bool {
+        let Some((rt, pool, cfg)) = self.host_dispatch_context(host_id) else {
+            return false;
+        };
+        let clients = Arc::clone(&self.clients);
+        let tx = self.tx_events.clone();
+        let wake = Arc::clone(&self.wake);
+        rt.spawn(async move {
+            let cancel = AtomicBool::new(false);
+            let res = async {
+                let client = get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await?;
+                compute_sync_plan(
+                    &client,
+                    &local_root,
+                    &remote_root,
+                    SyncPlanOptions::default(),
+                    &cancel,
+                )
+                .await
+            }
+            .await;
+            match res {
+                Ok(plan) => {
+                    emit_async(&tx, &wake, SftpEvent::SyncPlanReady { host_id, plan }).await;
+                }
+                Err(err) => {
+                    emit_async(
+                        &tx,
+                        &wake,
+                        SftpEvent::SyncPlanFailed {
+                            host_id,
+                            message: format!("无法扫描同步目录：{err}"),
+                        },
+                    )
+                    .await;
+                }
+            }
+        });
+        true
+    }
+
+    fn spawn_execute_sync_plan(
+        &self,
+        host_id: HostId,
+        local_root: PathBuf,
+        remote_root: String,
+        include_delete: bool,
+        dry_run: bool,
+    ) -> bool {
+        let Some((rt, pool, cfg)) = self.host_dispatch_context(host_id) else {
+            return false;
+        };
+        let clients = Arc::clone(&self.clients);
+        let tx = self.tx_events.clone();
+        let wake = Arc::clone(&self.wake);
+        rt.spawn(async move {
+            let cancel = AtomicBool::new(false);
+            let res = async {
+                let client = get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await?;
+                let plan = compute_sync_plan(
+                    &client,
+                    &local_root,
+                    &remote_root,
+                    SyncPlanOptions::default(),
+                    &cancel,
+                )
+                .await?;
+                execute_sync_plan(
+                    &client,
+                    &plan,
+                    include_delete,
+                    dry_run,
+                    &cancel,
+                    |_progress| {},
+                )
+                .await
+            }
+            .await;
+            match res {
+                Ok(report) => {
+                    let executed_remote = !report.dry_run;
+                    emit_async(&tx, &wake, SftpEvent::SyncExecuted { host_id, report }).await;
+                    if executed_remote {
+                        emit_async(
+                            &tx,
+                            &wake,
+                            SftpEvent::MutationCompleted {
+                                host_id,
+                                refresh_path: normalize_remote_path(&remote_root),
+                            },
+                        )
+                        .await;
+                    }
+                }
+                Err(err) => {
+                    emit_async(
+                        &tx,
+                        &wake,
+                        SftpEvent::SyncFailed {
+                            host_id,
+                            message: format!("同步失败：{err}"),
+                        },
+                    )
+                    .await;
+                }
+            }
+        });
+        true
+    }
+
+    fn spawn_quick_preview(&self, host_id: HostId, remote_path: String) -> bool {
+        let Some((rt, pool, cfg)) = self.host_dispatch_context(host_id) else {
+            return false;
+        };
+        let clients = Arc::clone(&self.clients);
+        let tx = self.tx_events.clone();
+        let wake = Arc::clone(&self.wake);
+        rt.spawn(async move {
+            let normalized = normalize_remote_path(&remote_path);
+            let res = async {
+                let client = get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await?;
+                client
+                    .read_file_preview(&normalized, SFTP_QUICK_PREVIEW_MAX_BYTES)
+                    .await
+            }
+            .await;
+            match res {
+                Ok(preview) => {
+                    emit_async(
+                        &tx,
+                        &wake,
+                        SftpEvent::PreviewReady {
+                            host_id,
+                            remote_path: normalized,
+                            content: preview.content,
+                            byte_len: preview.byte_len,
+                        },
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    emit_async(
+                        &tx,
+                        &wake,
+                        SftpEvent::PreviewFailed {
+                            host_id,
+                            remote_path: normalized,
+                            message: preview_error_message(&err),
+                        },
+                    )
+                    .await;
+                }
+            }
+        });
+        true
+    }
+
+    fn spawn_sync_diff(
+        &self,
+        host_id: HostId,
+        local_root: PathBuf,
+        remote_root: String,
+        relative_path: String,
+    ) -> bool {
+        let Some((rt, pool, cfg)) = self.host_dispatch_context(host_id) else {
+            return false;
+        };
+        let clients = Arc::clone(&self.clients);
+        let tx = self.tx_events.clone();
+        let wake = Arc::clone(&self.wake);
+        rt.spawn(async move {
+            let res = async {
+                let client = get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await?;
+                let local_path = relative_path
+                    .split('/')
+                    .fold(local_root.clone(), |acc, seg| acc.join(seg));
+                let local_meta = tokio::fs::metadata(&local_path).await?;
+                if local_meta.len() > SFTP_SYNC_DIFF_MAX_BYTES as u64 {
+                    return Err(SftpError::PreviewTooLarge {
+                        size: local_meta.len(),
+                        max_bytes: SFTP_SYNC_DIFF_MAX_BYTES,
+                    });
+                }
+                let local_bytes = tokio::fs::read(&local_path).await?;
+                let local_content =
+                    String::from_utf8(local_bytes).map_err(|_| SftpError::NotText)?;
+                let remote_path = join_remote_path(&remote_root, &relative_path);
+                let remote_content = match client.symlink_metadata(&remote_path).await {
+                    Ok(meta) if meta.kind == app_kernel::SftpEntryKind::File => {
+                        client
+                            .read_file_preview(&remote_path, SFTP_SYNC_DIFF_MAX_BYTES)
+                            .await?
+                            .content
+                    }
+                    Ok(_) => String::new(),
+                    Err(_) => String::new(),
+                };
+                Ok::<_, SftpError>((local_content, remote_content))
+            }
+            .await;
+            match res {
+                Ok((local_content, remote_content)) => {
+                    emit_async(
+                        &tx,
+                        &wake,
+                        SftpEvent::SyncDiffReady {
+                            host_id,
+                            relative_path,
+                            local_content,
+                            remote_content,
+                        },
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    emit_async(
+                        &tx,
+                        &wake,
+                        SftpEvent::SyncDiffFailed {
+                            host_id,
+                            relative_path,
+                            message: format!("无法加载差异预览：{}", preview_error_message(&err)),
+                        },
+                    )
+                    .await;
+                }
+            }
+        });
+        true
+    }
+
+    fn spawn_download_dir_archive(
+        &self,
+        host_id: HostId,
+        remote_path: String,
+        local_archive_path: PathBuf,
+    ) -> bool {
+        let Some((rt, pool, cfg)) = self.host_dispatch_context(host_id) else {
+            return false;
+        };
+        let clients = Arc::clone(&self.clients);
+        let tx = self.tx_events.clone();
+        let wake = Arc::clone(&self.wake);
+        let cancels = Arc::clone(&self.archive_cancels);
+        rt.spawn(async move {
+            let normalized = normalize_remote_path(&remote_path);
+            let cancel = Arc::new(AtomicBool::new(false));
+            cancels
+                .lock()
+                .insert((host_id, normalized.clone()), Arc::clone(&cancel));
+            let res = async {
+                let client = get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await?;
+                let mut last_emit = Instant::now() - Duration::from_secs(1);
+                let progress_tx = tx.clone();
+                let progress_wake = Arc::clone(&wake);
+                let normalized_for_progress = normalized.clone();
+                let local_for_progress = local_archive_path.clone();
+                client
+                    .download_dir_archive_streaming(
+                        &normalized,
+                        &local_archive_path,
+                        &cancel,
+                        move |progress| {
+                            let now = Instant::now();
+                            if now.duration_since(last_emit) < Duration::from_millis(50) {
+                                return;
+                            }
+                            last_emit = now;
+                            let _ = progress_tx.try_send(SftpEvent::ArchiveProgress {
+                                host_id,
+                                remote_path: normalized_for_progress.clone(),
+                                local_path: local_for_progress.clone(),
+                                bytes_transferred: progress.bytes_transferred,
+                                used_fallback: progress.used_fallback,
+                            });
+                            (progress_wake)();
+                        },
+                    )
+                    .await
+            }
+            .await;
+            cancels.lock().remove(&(host_id, normalized.clone()));
+            match res {
+                Ok(result) => {
+                    emit_async(
+                        &tx,
+                        &wake,
+                        SftpEvent::ArchiveCompleted {
+                            host_id,
+                            remote_path: normalized,
+                            local_path: result.local_path,
+                            used_fallback: result.used_fallback,
+                            bytes_written: result.bytes_written,
+                            files_completed: result.files_completed,
+                        },
+                    )
+                    .await;
+                }
+                Err(SftpError::Cancelled) => {
+                    emit_async(
+                        &tx,
+                        &wake,
+                        SftpEvent::ArchiveFailed {
+                            host_id,
+                            remote_path: normalized,
+                            message: "已取消下载".to_owned(),
+                        },
+                    )
+                    .await;
+                }
+                Err(err) => {
+                    emit_async(
+                        &tx,
+                        &wake,
+                        SftpEvent::ArchiveFailed {
+                            host_id,
+                            remote_path: normalized,
+                            message: err.to_string(),
+                        },
+                    )
+                    .await;
+                }
+            }
+        });
+        true
+    }
+}
+
+fn preview_error_message(err: &SftpError) -> String {
+    match err {
+        SftpError::PreviewTooLarge { size, max_bytes } => format!(
+            "文件过大（{size} 字节），超过预览上限 {} KiB",
+            max_bytes / 1024
+        ),
+        SftpError::NotText => "该文件不是可预览的文本文件".to_owned(),
+        other => format!("无法读取远端文件：{other}"),
     }
 }
 
