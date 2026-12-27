@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use app_kernel::audit::AuditKind;
 use app_kernel::{
     AppCommand, AppEvent, ClosePaneOutcome, CloseTabOutcome, CreateTabOutcome, DetachedWindowId,
     Environment, GroupId, HostDraft, HostExplorerHost, HostGroupSummary, HostId, HostSummary,
@@ -119,6 +120,9 @@ fn spawn_record_tap_forwarder(
 
 /// Production host implementation for the multi-**Tab** / multi-**Pane** desktop shell.
 pub struct DesktopHost {
+    pub(crate) audit: crate::audit::AuditLog,
+    active_audit_tunnels: HashMap<TunnelId, HostId>,
+    recording_dir_override: Option<PathBuf>,
     layout: WorkspaceLayout,
     panes: BTreeMap<PaneId, PaneRuntime>,
     default_host_label: String,
@@ -175,6 +179,9 @@ impl DesktopHost {
             default_environment: Environment::Dev,
             allow_loopback_tabs: false,
             layout_path,
+            audit: crate::audit::AuditLog::new(vault.audit_path(), waker_slot.clone()),
+            active_audit_tunnels: HashMap::new(),
+            recording_dir_override: None,
             waker_slot,
             commands: VecDeque::new(),
             events: Vec::new(),
@@ -308,6 +315,9 @@ impl DesktopHost {
             default_environment: environment,
             allow_loopback_tabs: true,
             layout_path: Some(layout_path),
+            audit: crate::audit::AuditLog::new(vault.audit_path(), waker_slot.clone()),
+            active_audit_tunnels: HashMap::new(),
+            recording_dir_override: None,
             waker_slot,
             commands: VecDeque::new(),
             events: Vec::new(),
@@ -490,6 +500,9 @@ impl DesktopHost {
             default_environment: environment,
             allow_loopback_tabs: true,
             layout_path,
+            audit: crate::audit::AuditLog::new(vault.audit_path(), waker_slot.clone()),
+            active_audit_tunnels: HashMap::new(),
+            recording_dir_override: None,
             waker_slot,
             commands: VecDeque::new(),
             events: Vec::new(),
@@ -606,6 +619,9 @@ impl DesktopHost {
             default_environment: environment,
             allow_loopback_tabs: false,
             layout_path,
+            audit: crate::audit::AuditLog::new(vault.audit_path(), waker_slot.clone()),
+            active_audit_tunnels: HashMap::new(),
+            recording_dir_override: None,
             waker_slot,
             commands: VecDeque::new(),
             events: Vec::new(),
@@ -801,6 +817,47 @@ impl DesktopHost {
             return label.clone();
         }
         format!("Host #{}", host_id.0)
+    }
+
+    fn audit_identity(&self, id: HostId) -> (String, Environment) {
+        if let Some(host) = self.host_summaries().into_iter().find(|h| h.host_id == id) {
+            return (host.alias, host.environment);
+        }
+        let env = self
+            .panes
+            .values()
+            .find(|p| p.summary.host_id == id)
+            .map_or(self.default_environment, |p| p.summary.environment);
+        (self.resolve_host_label(id), env)
+    }
+
+    pub(crate) fn recording_dir(&self) -> PathBuf {
+        self.recording_dir_override
+            .clone()
+            .unwrap_or_else(|| self.vault.effective_session_log_dir())
+    }
+
+    /// Overrides the `.cast` recording discovery directory (used by deterministic headless scenes
+    /// and integration tests so they never scan the developer's home directory).
+    pub fn set_recording_dir_override_for_test(&mut self, dir: Option<PathBuf>) {
+        self.recording_dir_override = dir;
+    }
+
+    /// Appends a deterministic timestamped audit entry directly onto the background audit queue
+    /// (used by headless scenes and integration tests).
+    pub fn record_audit_at_for_test(
+        &self,
+        timestamp: u64,
+        alias: &str,
+        env: Environment,
+        kind: AuditKind,
+    ) {
+        self.audit.record_at(timestamp, alias, env, kind);
+    }
+
+    /// Injects a synthetic SFTP event through the host's SFTP runtime (used by integration tests).
+    pub fn inject_sftp_event_for_test(&self, event: SftpEvent) {
+        self.sftp.inject_event_for_test(event);
     }
 
     fn resolve_host_launch(&self, host_id: HostId) -> Result<SshLaunchConfig, String> {
@@ -1102,6 +1159,9 @@ impl Drop for DesktopHost {
     fn drop(&mut self) {
         self.sftp.close_all_edit_sessions_nonblocking();
         self.tunnel.stop_all_nonblocking();
+        for id in std::mem::take(&mut self.active_audit_tunnels).into_values() {
+            self.audit_event(id, AuditKind::TunnelStopped);
+        }
         self.metrics.stop_poller();
         let panes = std::mem::take(&mut self.panes);
         for (_, pane) in panes {
@@ -1161,6 +1221,25 @@ impl TerminalHost for DesktopHost {
     }
 
     fn emit_event(&mut self, event: AppEvent) {
+        let decision = match &event {
+            AppEvent::DangerGuardBlocked { targets, .. } => {
+                Some((targets, AuditKind::DangerBlocked))
+            }
+            AppEvent::DangerGuardConfirmed { targets, .. } => {
+                Some((targets, AuditKind::DangerOverride))
+            }
+            AppEvent::DangerGuardCancelled { targets, .. } => {
+                Some((targets, AuditKind::DangerCancelled))
+            }
+            _ => None,
+        };
+        if let Some((targets, kind)) = decision {
+            for pid in targets {
+                if let Some(pane) = self.panes.get(pid) {
+                    self.audit_event(pane.summary.host_id, kind);
+                }
+            }
+        }
         self.events.push(event);
     }
 }
@@ -1509,7 +1588,22 @@ impl HostExplorerHost for DesktopHost {
 
 impl SftpHost for DesktopHost {
     fn drain_sftp_events(&mut self) -> Vec<SftpEvent> {
-        self.sftp.drain_events()
+        let events = self.sftp.drain_events();
+        for event in &events {
+            match event {
+                SftpEvent::TransferUpdated(item)
+                    if item.status == app_kernel::SftpTransferStatus::Completed
+                        && item.direction == app_kernel::SftpTransferDirection::Upload =>
+                {
+                    self.audit_event(item.host_id, AuditKind::SftpUpload)
+                }
+                SftpEvent::EditUploadCompleted { host_id, .. } => {
+                    self.audit_event(*host_id, AuditKind::SftpOverwrite)
+                }
+                _ => (),
+            }
+        }
+        events
     }
 
     fn push_sftp_command(&mut self, cmd: AppCommand) {
@@ -1547,7 +1641,34 @@ impl MetricsHost for DesktopHost {
 
 impl TunnelHost for DesktopHost {
     fn drain_tunnel_events(&mut self) -> Vec<TunnelEvent> {
-        self.tunnel.drain_events()
+        let events = self.tunnel.drain_events();
+        for event in &events {
+            if let TunnelEvent::StatusChanged {
+                host_id,
+                tunnel_id,
+                status,
+                ..
+            } = event
+            {
+                match status {
+                    app_kernel::TunnelStatus::Active => {
+                        self.active_audit_tunnels.insert(*tunnel_id, *host_id);
+                        self.audit_event(*host_id, AuditKind::TunnelStarted);
+                    }
+                    app_kernel::TunnelStatus::Stopped => {
+                        self.active_audit_tunnels.remove(tunnel_id);
+                        self.audit_event(*host_id, AuditKind::TunnelStopped);
+                    }
+                    app_kernel::TunnelStatus::Error(_)
+                        if self.active_audit_tunnels.remove(tunnel_id).is_some() =>
+                    {
+                        self.audit_event(*host_id, AuditKind::TunnelStopped)
+                    }
+                    _ => (),
+                }
+            }
+        }
+        events
     }
 
     fn focused_tunnel_host(&self) -> Option<(HostId, String)> {
@@ -1584,6 +1705,11 @@ impl SnippetsHost for DesktopHost {
 }
 
 impl TickHost for DesktopHost {
+    fn audit_event(&mut self, id: HostId, kind: AuditKind) {
+        let (alias, env) = self.audit_identity(id);
+        self.audit.record(&alias, env, kind);
+    }
+
     fn send_vt_control(&mut self, pane_id: PaneId, ctrl: VtControl) -> bool {
         let Some(pane) = self.panes.get(&pane_id) else {
             return false;
@@ -2010,6 +2136,13 @@ impl TickHost for DesktopHost {
     }
 
     fn handle_sftp_command(&mut self, cmd: AppCommand) -> bool {
+        if let AppCommand::SftpDelete { host_id, .. } = &cmd {
+            let (alias, env) = self.audit_identity(*host_id);
+            let audit = self.audit.clone();
+            return self.sftp.handle_command_with_delete(cmd, move || {
+                audit.record(&alias, env, AuditKind::SftpDelete)
+            });
+        }
         self.sftp.handle_command(cmd)
     }
 

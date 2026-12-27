@@ -75,6 +75,7 @@ pub struct AuthDialogState {
     secret_input: String,
     secret_edit: TextEdit,
     mismatch_override_armed: bool,
+    pub(crate) approval: Option<(HostId, app_kernel::audit::AuditKind)>,
 }
 
 impl fmt::Debug for AuthDialogState {
@@ -312,6 +313,20 @@ impl AuthDialogState {
 
     fn finish_active(&mut self, response: AuthResponse) {
         if let Some(mut active) = self.active.take() {
+            self.approval = match (&active.kind, &response) {
+                (AuthChallengeKind::HostKeyTofu { .. }, AuthResponse::Accept) => Some((
+                    active.host_id,
+                    app_kernel::audit::AuditKind::KnownHostApproved,
+                )),
+                (
+                    AuthChallengeKind::HostKeyMismatch { .. },
+                    AuthResponse::ConfirmHostKeyOverride,
+                ) => Some((
+                    active.host_id,
+                    app_kernel::audit::AuditKind::KnownHostOverride,
+                )),
+                _ => None,
+            };
             active.send_reply(response);
         }
         self.secret_input.clear();

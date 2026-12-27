@@ -132,6 +132,92 @@ fn measure_cell_metrics(appearance: &TerminalAppearanceSettings) -> (f32, f32) {
     (cell_w, cell_h)
 }
 
+/// Renders an isolated, read-only terminal snapshot grid (for offline `.cast` session replay)
+/// with TrueColor, CJK alignment, and cursor rendering, with zero PTY or host callbacks.
+pub fn render_readonly_snapshot(
+    snapshot: &RenderSnapshot,
+    appearance: &TerminalAppearanceSettings,
+    tokens: &EnvironmentTokens,
+) -> El {
+    let mut replay_appearance = appearance.clone();
+    replay_appearance.font_size = replay_appearance.font_size.clamp(10, 13);
+    let (cell_w, cell_h) = measure_cell_metrics(&replay_appearance);
+    let mono_style = terminal_mono_style(&replay_appearance, cell_h);
+
+    let default_bg = snapshot.grid.default_bg;
+    let default_fg = snapshot.grid.default_fg;
+    let has_grid_palette = default_bg != Rgb::new(0, 0, 0) || default_fg != Rgb::new(0, 0, 0);
+    let bg_fill = if has_grid_palette {
+        rgb_to_color(default_bg)
+    } else {
+        tokens.terminal_bg
+    };
+    let fallback_fg = if has_grid_palette {
+        rgb_to_color(default_fg)
+    } else {
+        tokens.terminal_fg
+    };
+    let is_light_surface = is_light_color(bg_fill);
+
+    let row_style = RowRenderStyle {
+        cell_w,
+        cell_h,
+        default_bg,
+        has_grid_palette,
+        is_light_surface,
+        mono_style,
+        fallback_fg,
+        accent_color: tokens.accent_border,
+    };
+
+    let replay_pane_id = PaneId(u64::MAX - 1);
+    let grid_w = (f32::from(snapshot.cols.max(1)) * cell_w).ceil();
+    let grid_h = (snapshot.grid.rows.len().max(1) as f32 * cell_h).ceil();
+
+    let mut rows_col = col().key("cast-replay-terminal-grid").w(grid_w).h(grid_h);
+
+    for (row_idx, vrow) in snapshot.grid.rows.iter().enumerate() {
+        rows_col = rows_col.child(render_terminal_row(
+            replay_pane_id,
+            row_idx,
+            vrow,
+            &row_style,
+            RowOverlays::default(),
+        ));
+    }
+
+    let mut canvas_box = el()
+        .key("cast-replay-terminal-surface")
+        .size(grid_w, grid_h)
+        .clip_soft(0.0)
+        .child(rows_col);
+
+    let cursor = snapshot.grid.cursor;
+    if cursor.visible && cursor.in_viewport {
+        let cursor_color = snapshot
+            .grid
+            .cursor_color
+            .map(rgb_to_color)
+            .unwrap_or(tokens.cursor_color);
+        canvas_box = canvas_box.child(render_cursor(
+            replay_pane_id,
+            cursor,
+            cell_w,
+            cell_h,
+            false,
+            cursor_color,
+        ));
+    }
+
+    el().key("cast-replay-terminal-frame")
+        .px(10.0)
+        .py(8.0)
+        .radius(8.0)
+        .fill(bg_fill)
+        .border(1.0, tokens.border_hairline)
+        .child(canvas_box)
+}
+
 /// Active mouse/keyboard text selection stored in full-screen coordinates so drags survive scrolling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TerminalSelection {

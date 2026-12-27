@@ -2303,6 +2303,7 @@ pub struct SettingsModalCallbacks {
     pub on_deploy_ssh_public_key: fn(&mut DesktopApp, HostId, String, &mut Tx),
     pub on_cycle_deploy_host: fn(&mut DesktopApp, &mut Tx),
     pub on_request_delete_known_host: fn(&mut DesktopApp, usize, String, String, bool, &mut Tx),
+    pub on_open_audit_view: fn(&mut DesktopApp, &mut Tx),
     pub on_close: fn(&mut DesktopApp, &mut Tx),
 }
 
@@ -2357,6 +2358,7 @@ pub fn build_settings_modal(
         on_deploy_ssh_public_key,
         on_cycle_deploy_host,
         on_request_delete_known_host,
+        on_open_audit_view,
         on_close,
     } = callbacks;
     let on_select_theme = move |app: &mut DesktopApp, mode: ThemeMode, tx: &mut Tx| {
@@ -3204,6 +3206,60 @@ pub fn build_settings_modal(
                 }
 
                 vault_tab_col = vault_tab_col.child(backup_card);
+
+                let audit_card = row()
+                    .key("settings-audit-card")
+                    .w_full()
+                    .px(12.0)
+                    .py(10.0)
+                    .gap(10.0)
+                    .items_center()
+                    .radius(8.0)
+                    .fill(tokens.chrome_bg)
+                    .border(1.0, tokens.border_hairline)
+                    .child(
+                        col()
+                            .w(0.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .gap(2.0)
+                            .child(
+                                text("生产审计日志与会话回放")
+                                    .font(TextStyle::new(12.0, 600.0))
+                                    .color(tokens.terminal_fg)
+                                    .single_line(),
+                            )
+                            .child(
+                                text("查看自动脱敏的高危拦截、SFTP、隧道与主机密钥记录，或离线回放 .cast 录制。")
+                                    .font(TextStyle::new(10.5, 400.0).lh(14.5))
+                                    .color(tokens.fg_muted)
+                                    .w_full()
+                                    .wrap(),
+                            ),
+                    )
+                    .child(
+                        el().key("settings-open-audit-btn")
+                            .role("button")
+                            .label("打开审计日志与回放")
+                            .h(28.0)
+                            .px(10.0)
+                            .radius(6.0)
+                            .items_center()
+                            .justify_center()
+                            .fill(tokens.active_bg)
+                            .hover_fill(tokens.hover_bg)
+                            .border(1.0, tokens.border_strong)
+                            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                on_open_audit_view(app, tx);
+                            })
+                            .child(
+                                text("查看审计与回放")
+                                    .font(TextStyle::new(11.0, 500.0))
+                                    .color(tokens.terminal_fg)
+                                    .single_line(),
+                            ),
+                    );
+                vault_tab_col = vault_tab_col.child(audit_card);
             }
 
             match ssh_key_manager.active_sub_tab {
@@ -9813,7 +9869,7 @@ fn push_centered_modal(
     );
 }
 
-fn push_centered_modal_opts(
+pub(crate) fn push_centered_modal_opts(
     key_prefix: &'static str,
     card: El,
     tokens: &EnvironmentTokens,

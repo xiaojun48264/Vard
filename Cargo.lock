@@ -4935,6 +4935,7 @@ dependencies = [
  "crossbeam-channel",
  "parking_lot",
  "regex",
+ "serde_json",
  "sha2 0.10.9",
  "tokio",
  "zip",

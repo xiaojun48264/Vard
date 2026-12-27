@@ -83,6 +83,10 @@ pub static HEADLESS_SCENES: &[HeadlessSceneEntry] = &[
         "design-plugin-trust-dialog",
         scene_design_plugin_trust_dialog,
     ),
+    ("audit-log-viewer", scene_audit_log_viewer),
+    ("audit-log-viewer-light", scene_audit_log_viewer_light),
+    ("cast-session-replay", scene_cast_session_replay),
+    ("cast-session-replay-light", scene_cast_session_replay_light),
 ];
 
 /// Path 1: Multi-**Tab** `TabStrip` + nested `SplitPane` (`dev` | (`prod` / `staging`)) inside
@@ -1504,4 +1508,156 @@ pub fn scene_design_plugin_trust_dialog(app: &mut DesktopApp) {
         is_reapproval: false,
     });
     app.step_tick_for_test(3.0 / 60.0);
+}
+
+fn ensure_deterministic_scene_cast_dir() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join("vard-headless-audit-replay-scene");
+    let _ = std::fs::create_dir_all(&dir);
+    let sample_path = dir.join("prod-db-eu-20260410-p1.cast");
+    let payload = concat!(
+        "{\"version\":2,\"width\":76,\"height\":14,\"timestamp\":1744279200,\"title\":\"Vard · prod-db-eu\"}\n",
+        "[0.0,\"o\",\"\\u001b]133;A\\u0007\\u001b[32mops@prod-db-eu\\u001b[0m:\\u001b[34m~\\u001b[0m$ \"]\n",
+        "[0.4,\"o\",\"\\u001b]133;B\\u0007pg_isready -h 127.0.0.1 -p 5432\\r\\n\"]\n",
+        "[0.9,\"o\",\"\\u001b]133;C\\u0007127.0.0.1:5432 - \\u001b[32maccepting connections\\u001b[0m\\r\\n\"]\n",
+        "[1.6,\"o\",\"\\u001b]133;D;0\\u0007\\u001b]133;A\\u0007\\u001b[32mops@prod-db-eu\\u001b[0m:\\u001b[34m~\\u001b[0m$ \"]\n",
+        "[2.2,\"o\",\"\\u001b]133;B\\u0007systemctl status postgresql --no-pager\\r\\n\"]\n",
+        "[2.8,\"o\",\"\\u001b]133;C\\u0007● postgresql.service - PostgreSQL RDBMS\\r\\n   Active: \\u001b[32mactive (running)\\u001b[0m since Fri 2026-04-10 08:00:00 UTC\\r\\n   Main PID: 1842 (postgres)\\r\\n\"]\n",
+        "[3.8,\"o\",\"\\u001b]133;D;0\\u0007\"]\n",
+        "[4.2,\"m\",\"健康检查通过\"]\n"
+    );
+    let _ = std::fs::write(&sample_path, payload);
+    dir
+}
+
+fn setup_audit_log_scene(app: &mut DesktopApp, dark: bool) {
+    setup_design_split_prod(app, dark);
+    let rec_dir = ensure_deterministic_scene_cast_dir();
+    app.host.set_recording_dir_override_for_test(Some(rec_dir));
+
+    use app_kernel::audit::AuditKind;
+    let base_ts = 1_744_279_200_u64;
+    let entries = [
+        (
+            base_ts,
+            "dev-app-01",
+            Environment::Dev,
+            AuditKind::TunnelStarted,
+        ),
+        (
+            base_ts + 45,
+            "staging-api",
+            Environment::Staging,
+            AuditKind::SftpUpload,
+        ),
+        (
+            base_ts + 110,
+            "prod-web-01",
+            Environment::Prod,
+            AuditKind::SftpOverwrite,
+        ),
+        (
+            base_ts + 185,
+            "prod-db-eu",
+            Environment::Prod,
+            AuditKind::DangerBlocked,
+        ),
+        (
+            base_ts + 220,
+            "prod-db-eu",
+            Environment::Prod,
+            AuditKind::DangerOverride,
+        ),
+        (
+            base_ts + 275,
+            "prod-bastion",
+            Environment::Prod,
+            AuditKind::KnownHostOverride,
+        ),
+        (
+            base_ts + 310,
+            "password=hunter2",
+            Environment::Prod,
+            AuditKind::SftpDelete,
+        ),
+        (
+            base_ts + 360,
+            "dev-app-01",
+            Environment::Dev,
+            AuditKind::TunnelStopped,
+        ),
+    ];
+    for (ts, alias, env, kind) in entries {
+        app.host.record_audit_at_for_test(ts, alias, env, kind);
+    }
+
+    app.open_audit_viewer(crate::audit_view::AuditViewTab::AuditLog);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut t = 3.0 / 60.0;
+    while std::time::Instant::now() < deadline {
+        app.step_tick_with_dark_for_test(t, dark);
+        if !app.app_state.audit_view.has_pending_work() && !app.app_state.audit_view.rows.is_empty()
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        t += 1.0 / 60.0;
+    }
+}
+
+/// Deterministic in-memory scene: **审计日志与回放** viewer (dark mode) showing all 4 event
+/// families, redacted host alias, filter controls, and one-click `.cast` recording launch.
+pub fn scene_audit_log_viewer(app: &mut DesktopApp) {
+    setup_audit_log_scene(app, true);
+}
+
+/// Deterministic in-memory scene: **审计日志与回放** viewer (light mode).
+pub fn scene_audit_log_viewer_light(app: &mut DesktopApp) {
+    setup_audit_log_scene(app, false);
+}
+
+fn setup_cast_replay_scene(app: &mut DesktopApp, dark: bool) {
+    setup_audit_log_scene(app, dark);
+    let sample_path = ensure_deterministic_scene_cast_dir().join("prod-db-eu-20260410-p1.cast");
+    app.open_cast_replay_file(sample_path);
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let mut t = 10.0 / 60.0;
+    while std::time::Instant::now() < deadline {
+        app.step_tick_with_dark_for_test(t, dark);
+        if app.app_state.audit_view.replay_frame.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        t += 1.0 / 60.0;
+    }
+
+    // Seek to 2.8s so both command blocks and OSC 133 markers are rendered clearly.
+    let target = std::time::Duration::from_millis(2800);
+    app.app_state.audit_view.replay_seek(target);
+    let seek_deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    while std::time::Instant::now() < seek_deadline {
+        app.step_tick_with_dark_for_test(t, dark);
+        if app
+            .app_state
+            .audit_view
+            .replay_frame
+            .as_ref()
+            .is_some_and(|f| f.position == target)
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        t += 1.0 / 60.0;
+    }
+}
+
+/// Deterministic in-memory scene: isolated `.cast` session replay player (dark mode) with
+/// rendered terminal frame, timeline scrubber, speed controls, and OSC 133 marker chips.
+pub fn scene_cast_session_replay(app: &mut DesktopApp) {
+    setup_cast_replay_scene(app, true);
+}
+
+/// Deterministic in-memory scene: isolated `.cast` session replay player (light mode).
+pub fn scene_cast_session_replay_light(app: &mut DesktopApp) {
+    setup_cast_replay_scene(app, false);
 }

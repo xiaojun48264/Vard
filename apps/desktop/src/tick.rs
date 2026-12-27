@@ -551,6 +551,9 @@ pub trait TickHost:
     fn updater_launcher_version(&self) -> Option<String> {
         None
     }
+
+    /// Appends a redacted local audit event for `id` off the UI thread.
+    fn audit_event(&mut self, _id: HostId, _kind: app_kernel::audit::AuditKind) {}
 }
 
 /// Visible UI trigger notice emitted when `auto-expect` fires or rate-limits on a **Pane**.
@@ -644,6 +647,7 @@ pub struct AppState {
     pub port_forward: PortForwardState,
     pub snippets: SnippetsState,
     pub shell_ui: DesktopShellUi,
+    pub audit_view: crate::audit_view::AuditViewState,
     pub terminal_appearance: TerminalAppearanceSettings,
     pub keybind_overrides: KeybindOverrides,
     pub effective_binds: Vec<Bind>,
@@ -739,6 +743,7 @@ impl AppState {
             port_forward: PortForwardState::new(),
             snippets: SnippetsState::new(),
             shell_ui: DesktopShellUi::new(),
+            audit_view: crate::audit_view::AuditViewState::default(),
             terminal_appearance: TerminalAppearanceSettings::default(),
             keybind_overrides: KeybindOverrides::new(),
             effective_binds: DEFAULT_BINDS.to_vec(),
@@ -918,6 +923,7 @@ impl AppState {
             || self.shell_ui.vault_backup.is_open()
             || self.shell_ui.settings_open
             || self.shell_ui.ssh_diag_open
+            || self.audit_view.open
     }
 
     /// Whether any full-screen/top-level modal currently blocks terminal viewport interactions.
@@ -1080,6 +1086,9 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
 
     // Non-blocking drain of SFTP directory listings, transfer progress, and error events.
     changed |= state.sftp.ingest(host);
+
+    // Non-blocking drain of local audit log queries, exports, recording lists, and .cast frames.
+    changed |= state.audit_view.poll();
 
     for (pane_id, purpose, text) in host.drain_completed_extracts() {
         if text.is_empty() {
@@ -1766,7 +1775,40 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     true
                 } else if state.auth_dialog.is_open() {
                     host.record_vault_activity(frame.now_secs);
-                    state.auth_dialog.handle_key(&key, mods)
+                    let handled = state.auth_dialog.handle_key(&key, mods);
+                    if let Some((host_id, kind)) = state.auth_dialog.approval.take() {
+                        host.audit_event(host_id, kind);
+                    }
+                    handled
+                } else if state.audit_view.open {
+                    host.record_vault_activity(frame.now_secs);
+                    match key {
+                        TerminalKey::Escape => {
+                            state.audit_view.close();
+                        }
+                        TerminalKey::Text(ref s)
+                            if s == " "
+                                && !mods.ctrl
+                                && !mods.alt
+                                && !mods.super_key
+                                && state.audit_view.tab
+                                    == crate::audit_view::AuditViewTab::Replay =>
+                        {
+                            state.audit_view.replay_toggle();
+                        }
+                        TerminalKey::Left
+                            if state.audit_view.tab == crate::audit_view::AuditViewTab::Replay =>
+                        {
+                            state.audit_view.replay_jump_prev_marker();
+                        }
+                        TerminalKey::Right
+                            if state.audit_view.tab == crate::audit_view::AuditViewTab::Replay =>
+                        {
+                            state.audit_view.replay_jump_next_marker();
+                        }
+                        _ => {}
+                    }
+                    true
                 } else if state.sftp.is_diff_modal_open() {
                     host.record_vault_activity(frame.now_secs);
                     if key == TerminalKey::Escape {
@@ -2240,6 +2282,9 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 if vault_unlocked {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.auth_dialog.apply_action(action);
+                    if let Some((host_id, kind)) = state.auth_dialog.approval.take() {
+                        host.audit_event(host_id, kind);
+                    }
                 }
             }
             TickInput::DangerDialog(action) => {
