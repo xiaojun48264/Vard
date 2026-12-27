@@ -1128,6 +1128,7 @@ impl AppState {
             || self.shell_ui.plugin_trust_dialog.is_some()
             || self.shell_ui.delete_confirm.is_some()
             || self.shell_ui.update_restart_confirm.is_some()
+            || self.sftp.is_sync_delete_confirm_open()
     }
 
     /// Whether any shell-level modal (Settings, Vault backup, SSH diagnostics, delete
@@ -1150,6 +1151,8 @@ impl AppState {
         self.has_security_modal()
             || self.sftp.is_diff_modal_open()
             || self.sftp.is_chmod_modal_open()
+            || self.sftp.is_sync_preview_open()
+            || self.sftp.is_preview_modal_open()
             || self.host_explorer.is_modal_open()
             || self.has_shell_blocking_modal()
     }
@@ -2263,6 +2266,26 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                         _ => {}
                     }
                     true
+                } else if state.sftp.is_sync_delete_confirm_open() {
+                    // Strong prod delete confirmation: Esc cancels, Enter NEVER confirms, and
+                    // every key is consumed so nothing leaks to a background PTY.
+                    host.record_vault_activity(frame.now_secs);
+                    if key == TerminalKey::Escape {
+                        state.sftp.cancel_sync_delete();
+                    }
+                    true
+                } else if state.sftp.is_sync_preview_open() {
+                    host.record_vault_activity(frame.now_secs);
+                    if key == TerminalKey::Escape {
+                        state.sftp.close_sync_preview();
+                    }
+                    true
+                } else if state.sftp.is_preview_modal_open() {
+                    host.record_vault_activity(frame.now_secs);
+                    if key == TerminalKey::Escape {
+                        state.sftp.close_preview();
+                    }
+                    true
                 } else if state.sftp.is_diff_modal_open() {
                     host.record_vault_activity(frame.now_secs);
                     if key == TerminalKey::Escape {
@@ -2410,7 +2433,11 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.auth_dialog.is_open() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.auth_dialog.handle_paste(&text);
-                } else if state.sftp.is_diff_modal_open() {
+                } else if state.sftp.is_sync_delete_confirm_open()
+                    || state.sftp.is_sync_preview_open()
+                    || state.sftp.is_preview_modal_open()
+                    || state.sftp.is_diff_modal_open()
+                {
                     host.record_vault_activity(frame.now_secs);
                 } else if state.sftp.is_chmod_modal_open() {
                     host.record_vault_activity(frame.now_secs);
@@ -2471,7 +2498,11 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.auth_dialog.is_open() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.auth_dialog.handle_ime_commit(&text);
-                } else if state.sftp.is_diff_modal_open() {
+                } else if state.sftp.is_sync_delete_confirm_open()
+                    || state.sftp.is_sync_preview_open()
+                    || state.sftp.is_preview_modal_open()
+                    || state.sftp.is_diff_modal_open()
+                {
                     host.record_vault_activity(frame.now_secs);
                 } else if state.sftp.is_chmod_modal_open() {
                     host.record_vault_activity(frame.now_secs);
@@ -3735,6 +3766,141 @@ fn focus_pane_and_sync_visibility(
     tab_changed
 }
 
+fn apply_opened_host_pane(
+    state: &mut AppState,
+    host: &mut dyn TickHost,
+    out: OpenHostPaneOutcome,
+) -> bool {
+    let visible = host.workspace_summary().active_tab_id == out.tab_id;
+    let appearance = state.terminal_appearance.clone();
+    state.terminals.insert(
+        out.pane_id,
+        TerminalSurfaceState::with_initial_state_and_appearance(
+            out.pane_id,
+            visible,
+            visible,
+            appearance.clone(),
+        ),
+    );
+    let _ = host.send_vt_control(
+        out.pane_id,
+        VtControl::ApplyAppearance(Box::new(vt_appearance_config_from(&appearance))),
+    );
+    apply_visibility_diff(state, host, &out.visibility);
+    sync_layout_projection(state, host);
+    sync_focus_flags(state, Some(out.pane_id));
+    host.mark_layout_dirty();
+    state.shell_ui.launch_mode = false;
+    state.shell_ui.connection_stage = None;
+    state
+        .host_transport_states
+        .entry(out.host_id)
+        .or_insert(TransportSessionState::Connecting);
+    if out.created_tab {
+        init_new_tab_right_drawer(state, host, out.tab_id);
+        TerminalHost::emit_event(
+            host,
+            AppEvent::TabCreated {
+                tab_id: out.tab_id,
+                pane_id: out.pane_id,
+            },
+        );
+    } else if let (Some(split_id), Some(parent_pane_id), Some(axis)) =
+        (out.split_id, out.parent_pane_id, out.split_axis)
+    {
+        TerminalHost::emit_event(
+            host,
+            AppEvent::PaneSplit {
+                tab_id: out.tab_id,
+                split_id,
+                parent_pane_id,
+                new_pane_id: out.pane_id,
+                axis,
+            },
+        );
+    }
+    if let Some(path) = host.pane_recording_path(out.pane_id) {
+        state.shell_ui.recording_toast = Some(crate::ui_overlays::RecordingToastState::Started {
+            pane_id: out.pane_id,
+            path,
+            copied: false,
+        });
+    }
+    TerminalHost::emit_event(
+        host,
+        AppEvent::HostPaneOpened {
+            host_id: out.host_id,
+            tab_id: out.tab_id,
+            pane_id: out.pane_id,
+        },
+    );
+    true
+}
+
+/// Opens or focuses a terminal **Pane** on `host_id`, then dispatches
+/// `tail -f <shell-escaped-path>` through the central **Danger Guard** / read-only lock path.
+fn handle_sftp_tail_follow(
+    state: &mut AppState,
+    host: &mut dyn TickHost,
+    host_id: HostId,
+    remote_path: &str,
+    now_secs: f64,
+) -> bool {
+    let mut candidate: Option<PaneId> = None;
+    for tab in &state.workspace_layout.tabs {
+        for pane_id in tab.pane_ids() {
+            if host
+                .pane_summary(pane_id)
+                .is_some_and(|summary| summary.host_id == host_id)
+            {
+                candidate = Some(pane_id);
+                break;
+            }
+        }
+        if candidate.is_some() {
+            break;
+        }
+    }
+    if let Some(focused) = state.focused_pane_id
+        && host
+            .pane_summary(focused)
+            .is_some_and(|summary| summary.host_id == host_id)
+    {
+        candidate = Some(focused);
+    }
+
+    let pane_id = match candidate {
+        Some(pane_id) => pane_id,
+        None => match host.open_host_pane(host_id, OpenHostTarget::NewTab) {
+            Ok(out) => {
+                let new_pane_id = out.pane_id;
+                apply_opened_host_pane(state, host, out);
+                new_pane_id
+            }
+            Err(reason) => {
+                TerminalHost::emit_event(host, AppEvent::HostPaneOpenFailed { host_id, reason });
+                return true;
+            }
+        },
+    };
+
+    if state.focused_pane_id != Some(pane_id) {
+        state.shell_ui.launch_mode = false;
+        state.shell_ui.zoomed_pane = None;
+        focus_pane_and_sync_visibility(state, host, pane_id);
+    }
+
+    let command = format!("{}\n", app_kernel::build_tail_follow_command(remote_path));
+    dispatch_command_batch(
+        state,
+        host,
+        vec![pane_id],
+        Bytes::from(command),
+        CommandBatchSource::SftpTailFollow,
+        now_secs,
+    )
+}
+
 fn route_command(
     state: &mut AppState,
     host: &mut dyn TickHost,
@@ -4367,75 +4533,7 @@ fn route_command(
         }
         AppCommand::OpenHostPane { host_id, target } => {
             match host.open_host_pane(host_id, target) {
-                Ok(out) => {
-                    let visible = host.workspace_summary().active_tab_id == out.tab_id;
-                    let appearance = state.terminal_appearance.clone();
-                    state.terminals.insert(
-                        out.pane_id,
-                        TerminalSurfaceState::with_initial_state_and_appearance(
-                            out.pane_id,
-                            visible,
-                            visible,
-                            appearance.clone(),
-                        ),
-                    );
-                    let _ = host.send_vt_control(
-                        out.pane_id,
-                        VtControl::ApplyAppearance(Box::new(vt_appearance_config_from(
-                            &appearance,
-                        ))),
-                    );
-                    apply_visibility_diff(state, host, &out.visibility);
-                    sync_layout_projection(state, host);
-                    sync_focus_flags(state, Some(out.pane_id));
-                    host.mark_layout_dirty();
-                    state.shell_ui.launch_mode = false;
-                    state.shell_ui.connection_stage = None;
-                    state
-                        .host_transport_states
-                        .entry(out.host_id)
-                        .or_insert(TransportSessionState::Connecting);
-                    if out.created_tab {
-                        init_new_tab_right_drawer(state, host, out.tab_id);
-                        TerminalHost::emit_event(
-                            host,
-                            AppEvent::TabCreated {
-                                tab_id: out.tab_id,
-                                pane_id: out.pane_id,
-                            },
-                        );
-                    } else if let (Some(split_id), Some(parent_pane_id), Some(axis)) =
-                        (out.split_id, out.parent_pane_id, out.split_axis)
-                    {
-                        TerminalHost::emit_event(
-                            host,
-                            AppEvent::PaneSplit {
-                                tab_id: out.tab_id,
-                                split_id,
-                                parent_pane_id,
-                                new_pane_id: out.pane_id,
-                                axis,
-                            },
-                        );
-                    }
-                    if let Some(path) = host.pane_recording_path(out.pane_id) {
-                        state.shell_ui.recording_toast =
-                            Some(crate::ui_overlays::RecordingToastState::Started {
-                                pane_id: out.pane_id,
-                                path,
-                                copied: false,
-                            });
-                    }
-                    TerminalHost::emit_event(
-                        host,
-                        AppEvent::HostPaneOpened {
-                            host_id: out.host_id,
-                            tab_id: out.tab_id,
-                            pane_id: out.pane_id,
-                        },
-                    );
-                    true
-                }
+                Ok(out) => apply_opened_host_pane(state, host, out),
                 Err(reason) => {
                     TerminalHost::emit_event(
                         host,
@@ -4445,6 +4543,10 @@ fn route_command(
                 }
             }
         }
+        AppCommand::SftpTailFollow {
+            host_id,
+            remote_path,
+        } => handle_sftp_tail_follow(state, host, host_id, &remote_path, now_secs),
         AppCommand::OpenLocalShellTab => match host.open_local_shell_tab() {
             Ok(out) => {
                 let appearance = state.terminal_appearance.clone();
@@ -4727,7 +4829,13 @@ fn route_command(
         | AppCommand::SftpConfirmEditUpload { .. }
         | AppCommand::SftpForceEditUpload { .. }
         | AppCommand::SftpReloadEditFromRemote { .. }
-        | AppCommand::SftpCloseEditSession { .. }) => {
+        | AppCommand::SftpCloseEditSession { .. }
+        | AppCommand::SftpComputeSyncPlan { .. }
+        | AppCommand::SftpExecuteSyncPlan { .. }
+        | AppCommand::SftpQuickPreview { .. }
+        | AppCommand::SftpSyncDiff { .. }
+        | AppCommand::SftpDownloadDirArchive { .. }
+        | AppCommand::SftpCancelArchiveDownload { .. }) => {
             let cmd = match cmd {
                 AppCommand::SftpNavigate { host_id, path } => {
                     state.sftp.note_navigated_path(host_id, &path);
@@ -4759,6 +4867,24 @@ fn route_command(
                 AppCommand::SftpForceEditUpload { edit_id } => {
                     state.sftp.note_edit_uploading(edit_id);
                     AppCommand::SftpForceEditUpload { edit_id }
+                }
+                AppCommand::SftpExecuteSyncPlan {
+                    host_id,
+                    local_root,
+                    remote_root,
+                    include_delete,
+                    dry_run,
+                } => {
+                    // Defense-in-depth: prod --delete is forced off unless the second-step strong
+                    // confirmation was explicitly passed in feature state.
+                    let include_delete = state.sftp.effective_sync_include_delete(include_delete);
+                    AppCommand::SftpExecuteSyncPlan {
+                        host_id,
+                        local_root,
+                        remote_root,
+                        include_delete,
+                        dry_run,
+                    }
                 }
                 other => other,
             };
@@ -6263,7 +6389,8 @@ fn dispatch_command_batch(
             CommandBatchSource::TerminalPaste
             | CommandBatchSource::SnippetSingle
             | CommandBatchSource::SnippetBroadcast
-            | CommandBatchSource::AutoExpect => payload_text.clone().unwrap_or_default(),
+            | CommandBatchSource::AutoExpect
+            | CommandBatchSource::SftpTailFollow => payload_text.clone().unwrap_or_default(),
         };
         let strict_prod_mode = state
             .strict_danger_guard_override(summary.host_id)

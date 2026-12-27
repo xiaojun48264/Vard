@@ -654,6 +654,24 @@ pub enum ContextMenuAction {
         host_label: String,
         env: Environment,
     },
+    SftpQuickPreview {
+        host_id: HostId,
+        remote_path: String,
+    },
+    SftpTailFollow {
+        host_id: HostId,
+        remote_path: String,
+    },
+    SftpArchiveDownload {
+        host_id: HostId,
+        remote_path: String,
+    },
+    SftpSyncPreview {
+        host_id: HostId,
+        remote_path: String,
+        host_label: String,
+        is_prod: bool,
+    },
 }
 
 /// Active pointer-anchored Context Menu state.

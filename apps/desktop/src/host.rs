@@ -1843,6 +1843,14 @@ impl SftpHost for DesktopHost {
                 SftpEvent::EditUploadCompleted { host_id, .. } => {
                     self.audit_event(*host_id, AuditKind::SftpOverwrite)
                 }
+                SftpEvent::SyncExecuted { host_id, report } if !report.dry_run => {
+                    if report.overwritten > 0 {
+                        self.audit_event(*host_id, AuditKind::SftpOverwrite);
+                    }
+                    if report.deleted > 0 {
+                        self.audit_event(*host_id, AuditKind::SftpDelete);
+                    }
+                }
                 _ => (),
             }
         }
@@ -2547,7 +2555,13 @@ impl TickHost for DesktopHost {
             | AppCommand::SftpUploadFiles { host_id, .. }
             | AppCommand::SftpDownloadFile { host_id, .. }
             | AppCommand::SftpDownloadDir { host_id, .. }
-            | AppCommand::SftpOpenRemoteEdit { host_id, .. } => vec![*host_id],
+            | AppCommand::SftpOpenRemoteEdit { host_id, .. }
+            | AppCommand::SftpComputeSyncPlan { host_id, .. }
+            | AppCommand::SftpExecuteSyncPlan { host_id, .. }
+            | AppCommand::SftpQuickPreview { host_id, .. }
+            | AppCommand::SftpSyncDiff { host_id, .. }
+            | AppCommand::SftpDownloadDirArchive { host_id, .. }
+            | AppCommand::SftpCancelArchiveDownload { host_id, .. } => vec![*host_id],
             AppCommand::SftpTransferHostToHost {
                 source_host_id,
                 dest_host_id,

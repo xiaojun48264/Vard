@@ -19,6 +19,7 @@ mod prod_guardrails_seams;
 mod reconnect_recovery_seams;
 mod sftp_headless_seams;
 mod sftp_safe_edit_seams;
+mod sftp_sync_archive_preview_seams;
 mod sftp_tick_seams;
 mod snippets_tick_and_headless_seams;
 mod ssh_headless_seams;

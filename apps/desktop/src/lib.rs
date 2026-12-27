@@ -1254,6 +1254,48 @@ impl DesktopApp {
                     ui_overlays::sftp_delete_confirm_state(host_id, path, is_dir, host_label, env),
                 );
             }
+            ContextMenuAction::SftpQuickPreview {
+                host_id: _,
+                remote_path,
+            } => {
+                if let Some(cmd) = self.app_state.sftp.react_quick_preview(&remote_path) {
+                    self.dispatch_input(TickInput::Command(cmd), tx);
+                }
+            }
+            ContextMenuAction::SftpTailFollow {
+                host_id,
+                remote_path,
+            } => {
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::SftpTailFollow {
+                        host_id,
+                        remote_path,
+                    }),
+                    tx,
+                );
+            }
+            ContextMenuAction::SftpArchiveDownload {
+                host_id: _,
+                remote_path,
+            } => {
+                if let Some(cmd) = self.app_state.sftp.react_download_dir_archive(&remote_path) {
+                    self.dispatch_input(TickInput::Command(cmd), tx);
+                }
+            }
+            ContextMenuAction::SftpSyncPreview {
+                host_id: _,
+                remote_path,
+                host_label,
+                is_prod,
+            } => {
+                if let Some(cmd) =
+                    self.app_state
+                        .sftp
+                        .react_open_sync_preview(&remote_path, &host_label, is_prod)
+                {
+                    self.dispatch_input(TickInput::Command(cmd), tx);
+                }
+            }
         }
     }
 
@@ -3121,6 +3163,28 @@ fn build_unified_right_drawer(app: &DesktopApp, tokens: &EnvironmentTokens) -> E
                                         is_dir: true,
                                     },
                                 });
+                                v.push(ContextMenuEntry::Action {
+                                    label: "下载为 tar.gz 压缩包".to_owned(),
+                                    kbd: None,
+                                    danger: false,
+                                    disabled: false,
+                                    action: ContextMenuAction::SftpArchiveDownload {
+                                        host_id,
+                                        remote_path: entry.path.clone(),
+                                    },
+                                });
+                                v.push(ContextMenuEntry::Action {
+                                    label: "增量同步本地目录...".to_owned(),
+                                    kbd: None,
+                                    danger: false,
+                                    disabled: false,
+                                    action: ContextMenuAction::SftpSyncPreview {
+                                        host_id,
+                                        remote_path: entry.path.clone(),
+                                        host_label: summary_host_label.clone(),
+                                        is_prod: summary_env == Environment::Prod,
+                                    },
+                                });
                             } else {
                                 v.push(ContextMenuEntry::Action {
                                     label: "安全编辑（Diff 预览）".to_owned(),
@@ -3128,6 +3192,26 @@ fn build_unified_right_drawer(app: &DesktopApp, tokens: &EnvironmentTokens) -> E
                                     danger: false,
                                     disabled: false,
                                     action: ContextMenuAction::SftpSafeEdit {
+                                        host_id,
+                                        remote_path: entry.path.clone(),
+                                    },
+                                });
+                                v.push(ContextMenuEntry::Action {
+                                    label: "快速预览".to_owned(),
+                                    kbd: None,
+                                    danger: false,
+                                    disabled: false,
+                                    action: ContextMenuAction::SftpQuickPreview {
+                                        host_id,
+                                        remote_path: entry.path.clone(),
+                                    },
+                                });
+                                v.push(ContextMenuEntry::Action {
+                                    label: "在终端中 tail -f 查看".to_owned(),
+                                    kbd: None,
+                                    danger: false,
+                                    disabled: false,
+                                    action: ContextMenuAction::SftpTailFollow {
                                         host_id,
                                         remote_path: entry.path.clone(),
                                     },
@@ -4147,6 +4231,23 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             },
             &mut overlays,
         );
+        feature_sftp_browser::build_sftp_preview_overlay(
+            app,
+            tokens,
+            |app: &DesktopApp| &app.app_state.sftp,
+            |app: &mut DesktopApp| &mut app.app_state.sftp,
+            &mut overlays,
+        );
+        feature_sftp_browser::build_sftp_sync_overlay(
+            app,
+            tokens,
+            |app: &DesktopApp| &app.app_state.sftp,
+            |app: &mut DesktopApp| &mut app.app_state.sftp,
+            |app: &mut DesktopApp, cmd: AppCommand, tx: &mut Tx| {
+                app.dispatch_input(TickInput::Command(cmd), tx);
+            },
+            &mut overlays,
+        );
         if let Some(modal) = app.app_state.shell_ui.workspace_preset_modal.as_ref() {
             let tunnels = app.host.tunnel_specs();
             ui_overlays::build_workspace_preset_modal(modal, &tunnels, tokens, &mut overlays);
@@ -4474,6 +4575,15 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             &mut overlays,
         );
     }
+
+    // Overlay layer 10b: Prod sync second-step strong delete confirmation.
+    feature_sftp_browser::build_sftp_sync_delete_confirm_overlay(
+        app,
+        tokens,
+        |app: &DesktopApp| &app.app_state.sftp,
+        |app: &mut DesktopApp| &mut app.app_state.sftp,
+        &mut overlays,
+    );
 
     // Overlay layer 11: Safe Update Restart Confirmation Modal (above Settings).
     if let Some(restart_confirm) = app.app_state.shell_ui.update_restart_confirm.as_ref() {

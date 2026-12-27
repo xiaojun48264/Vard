@@ -136,12 +136,85 @@ impl SftpClient {
         &self.session
     }
 
+    pub(crate) fn transport(&self) -> &PooledTransportHandle {
+        &self.transport
+    }
+
+    /// Streams a remote file through SHA-256 without buffering the whole file in memory.
+    pub(crate) async fn remote_file_sha256(&self, path: &str) -> Result<String, SftpError> {
+        use sha2::{Digest, Sha256};
+
+        let normalized = normalize_remote_path(path);
+        let mut remote_file = self.session.open(normalized.as_str()).await?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0u8; DEFAULT_TRANSFER_CHUNK_SIZE];
+        loop {
+            let n = remote_file.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        remote_file.close().await?;
+        Ok(hex::encode(hasher.finalize()))
+    }
+
+    /// Reads at most `max_bytes` from `remote_path` as UTF-8 text for quick read-only preview.
+    ///
+    /// Strictly enforces the byte cap before and during streaming (`PreviewTooLarge`), and rejects
+    /// NUL-containing or invalid UTF-8 binary content (`NotText`).
+    pub async fn read_file_preview(
+        &self,
+        remote_path: &str,
+        max_bytes: usize,
+    ) -> Result<app_kernel::SftpFilePreview, SftpError> {
+        let normalized = normalize_remote_path(remote_path);
+        let meta = self.session.metadata(normalized.as_str()).await?;
+        let declared_size = meta.size.unwrap_or(0);
+        if declared_size > max_bytes as u64 {
+            return Err(SftpError::PreviewTooLarge {
+                size: declared_size,
+                max_bytes,
+            });
+        }
+
+        let mut remote_file = self.session.open(normalized.as_str()).await?;
+        let mut out: Vec<u8> = Vec::with_capacity(declared_size.min(max_bytes as u64) as usize);
+        let mut buf = vec![0u8; DEFAULT_TRANSFER_CHUNK_SIZE.min(max_bytes.max(1))];
+        loop {
+            let n = remote_file.read(&mut buf).await?;
+            if n == 0 {
+                break;
+            }
+            if out.len().saturating_add(n) > max_bytes {
+                let _ = remote_file.close().await;
+                return Err(SftpError::PreviewTooLarge {
+                    size: out.len().saturating_add(n) as u64,
+                    max_bytes,
+                });
+            }
+            out.extend_from_slice(&buf[..n]);
+        }
+        remote_file.close().await?;
+
+        if out.contains(&0) {
+            return Err(SftpError::NotText);
+        }
+        let content = String::from_utf8(out).map_err(|_| SftpError::NotText)?;
+        let byte_len = content.len() as u64;
+        Ok(app_kernel::SftpFilePreview {
+            remote_path: normalized,
+            content,
+            byte_len,
+        })
+    }
+
     pub async fn canonicalize(&self, path: &str) -> Result<String, SftpError> {
         let canonical = self.session.canonicalize(path).await?;
         Ok(normalize_remote_path(&canonical))
     }
 
-    async fn list_dir_raw(&self, path: &str) -> Result<Vec<SftpEntry>, SftpError> {
+    pub(crate) async fn list_dir_raw(&self, path: &str) -> Result<Vec<SftpEntry>, SftpError> {
         let normalized_dir = normalize_remote_path(path);
         let read_dir = self.session.read_dir(normalized_dir.as_str()).await?;
         let mut entries = Vec::new();

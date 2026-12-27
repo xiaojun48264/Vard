@@ -245,6 +245,14 @@ impl PooledTransportHandle {
         Ok(self.inner.handle.channel_open_session().await?)
     }
 
+    /// Opens an independent SSH2 `"session"` **Channel** on this **Transport Session** and requests
+    /// an Exec command (`exec`). Does not disturb sibling PTY/SFTP/Tunnel channels.
+    pub async fn open_exec_channel(&self, command: &str) -> Result<Channel<client::Msg>, SshError> {
+        let channel = self.open_session_channel().await?;
+        channel.exec(true, command).await?;
+        Ok(channel)
+    }
+
     /// Opens an independent SSH2 `"direct-tcpip"` **Channel** on this **Transport Session** (used
     /// by `ProxyJump` **Jump Chains**, `-L` **Tunnels**, and `-D` SOCKS5 **Tunnels**).
     pub async fn open_direct_tcpip(

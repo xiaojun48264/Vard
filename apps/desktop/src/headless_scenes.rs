@@ -9,10 +9,11 @@ use std::path::PathBuf;
 use app_kernel::{
     AppCommand, ChallengeId, CommandBatchSource, DiskUsageSample, Environment, GroupId, HostDraft,
     HostId, MetricsSample, MetricsStatus, PaneId, PluginCapability, PluginManifest, ProcessSample,
-    SftpEditConflict, SftpEditId, SftpEditStatus, SftpEntry, SftpEntryKind, SftpTransferDirection,
-    SftpTransferId, SftpTransferItem, SftpTransferStatus, SnippetDraft, SplitAxis, TabId,
-    TunnelDraft, TunnelKind, UpdateChannel, UpdateKind, UpdatePhase, UpdateSettings, VaultHost,
-    VaultLockState, VaultUnlockMode, WorkspaceHost,
+    SftpEditConflict, SftpEditId, SftpEditStatus, SftpEntry, SftpEntryKind, SftpEvent,
+    SftpSyncAction, SftpSyncEntry, SftpSyncPlan, SftpTransferDirection, SftpTransferId,
+    SftpTransferItem, SftpTransferStatus, SnippetDraft, SplitAxis, TabId, TunnelDraft, TunnelKind,
+    UpdateChannel, UpdateKind, UpdatePhase, UpdateSettings, VaultHost, VaultLockState,
+    VaultUnlockMode, WorkspaceHost,
 };
 use bytes::Bytes;
 use feature_host_explorer::HostExplorerAction;
@@ -106,6 +107,12 @@ pub static HEADLESS_SCENES: &[HeadlessSceneEntry] = &[
         scene_design_workspace_preset_modal,
     ),
     ("design-sftp-dual-pane", scene_design_sftp_dual_pane),
+    ("sftp-sync-preview", scene_sftp_sync_preview),
+    (
+        "sftp-sync-prod-delete-confirm",
+        scene_sftp_sync_prod_delete_confirm,
+    ),
+    ("sftp-quick-preview", scene_sftp_quick_preview),
 ];
 
 /// Path 1: Multi-**Tab** `TabStrip` + nested `SplitPane` (`dev` | (`prod` / `staging`)) inside
@@ -1925,4 +1932,120 @@ pub fn scene_design_sftp_dual_pane(app: &mut DesktopApp) {
         },
     ]);
     app.step_tick_for_test(4.0 / 60.0);
+}
+
+fn scene_sftp_sync_sample_plan(local_root: PathBuf) -> SftpSyncPlan {
+    let remote_root = "/srv/app";
+    SftpSyncPlan {
+        local_root: local_root.clone(),
+        remote_root: remote_root.to_owned(),
+        entries: vec![
+            SftpSyncEntry {
+                relative_path: "added.txt".to_owned(),
+                action: SftpSyncAction::Add,
+                local_path: Some(local_root.join("added.txt")),
+                remote_path: format!("{remote_root}/added.txt"),
+                local_size: Some(184),
+                remote_size: None,
+                local_mtime_epoch_secs: Some(1_760_000_000),
+                remote_mtime_epoch_secs: None,
+            },
+            SftpSyncEntry {
+                relative_path: "config/app.conf".to_owned(),
+                action: SftpSyncAction::Overwrite,
+                local_path: Some(local_root.join("config/app.conf")),
+                remote_path: format!("{remote_root}/config/app.conf"),
+                local_size: Some(52),
+                remote_size: Some(48),
+                local_mtime_epoch_secs: Some(1_760_000_010),
+                remote_mtime_epoch_secs: Some(1_759_999_000),
+            },
+            SftpSyncEntry {
+                relative_path: "logs/app.log".to_owned(),
+                action: SftpSyncAction::Unchanged,
+                local_path: Some(local_root.join("logs/app.log")),
+                remote_path: format!("{remote_root}/logs/app.log"),
+                local_size: Some(4096),
+                remote_size: Some(4096),
+                local_mtime_epoch_secs: Some(1_760_000_000),
+                remote_mtime_epoch_secs: Some(1_760_000_000),
+            },
+            SftpSyncEntry {
+                relative_path: "legacy.tmp".to_owned(),
+                action: SftpSyncAction::DeleteExtraneous,
+                local_path: None,
+                remote_path: format!("{remote_root}/legacy.tmp"),
+                local_size: None,
+                remote_size: Some(812),
+                local_mtime_epoch_secs: None,
+                remote_mtime_epoch_secs: Some(1_759_900_000),
+            },
+        ],
+    }
+}
+
+fn seed_sftp_sync_preview_scene(app: &mut DesktopApp) {
+    seed_sftp_panel_with_entries(app);
+    app.step_tick_for_test(1.0 / 60.0);
+    let host_id = app.app_state.sftp.active_host_id().unwrap_or(HostId(1));
+    let local_root = app
+        .app_state
+        .sftp
+        .sync_local_root_for_remote_dir("/srv/app");
+    let _ = app
+        .app_state
+        .sftp
+        .react_open_sync_preview("/srv/app", "prod-web-01", true);
+    app.host
+        .inject_sftp_event_for_test(SftpEvent::SyncPlanReady {
+            host_id,
+            plan: scene_sftp_sync_sample_plan(local_root),
+        });
+    app.step_tick_for_test(2.0 / 60.0);
+    let _ = app.app_state.sftp.select_sync_entry("config/app.conf");
+    app.host
+        .inject_sftp_event_for_test(SftpEvent::SyncDiffReady {
+            host_id,
+            relative_path: "config/app.conf".to_owned(),
+            local_content:
+                "server_name app.internal;\nproxy_read_timeout 120s;\nworker_processes auto;\n"
+                    .to_owned(),
+            remote_content:
+                "server_name app.internal;\nproxy_read_timeout 60s;\nworker_processes 2;\n"
+                    .to_owned(),
+        });
+    app.step_tick_for_test(3.0 / 60.0);
+}
+
+/// Deterministic in-memory scene: prod incremental sync pre-flight preview with DiffView and
+/// `--delete` disabled by default (mandatory `prod` safety default).
+pub fn scene_sftp_sync_preview(app: &mut DesktopApp) {
+    seed_sftp_sync_preview_scene(app);
+}
+
+/// Deterministic in-memory scene: second-step strong confirmation dialog listing exact remote
+/// paths to delete for a prod sync plan.
+pub fn scene_sftp_sync_prod_delete_confirm(app: &mut DesktopApp) {
+    seed_sftp_sync_preview_scene(app);
+    let _ = app.app_state.sftp.react_sync_toggle_delete();
+    app.step_tick_for_test(4.0 / 60.0);
+}
+
+/// Deterministic in-memory scene: quick read-only preview modal for a small remote text/config
+/// file loaded off the UI thread.
+pub fn scene_sftp_quick_preview(app: &mut DesktopApp) {
+    seed_sftp_panel_with_entries(app);
+    app.step_tick_for_test(1.0 / 60.0);
+    let host_id = app.app_state.sftp.active_host_id().unwrap_or(HostId(1));
+    let _ = app
+        .app_state
+        .sftp
+        .react_quick_preview("/etc/nginx/nginx.conf");
+    app.host.inject_sftp_event_for_test(SftpEvent::PreviewReady {
+        host_id,
+        remote_path: "/etc/nginx/nginx.conf".to_owned(),
+        content: "worker_processes auto;\nuser nginx;\n\nevents {\n    worker_connections 2048;\n}\n\nhttp {\n    include /etc/nginx/mime.types;\n    keepalive_timeout 65;\n    server {\n        listen 443 ssl;\n        server_name app.internal;\n    }\n}\n".to_owned(),
+        byte_len: 214,
+    });
+    app.step_tick_for_test(2.0 / 60.0);
 }

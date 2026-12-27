@@ -43,6 +43,8 @@ pub enum CommandBatchSource {
     TerminalEnter,
     /// Controlled `auto-expect` automated response (always inspected by **Danger Guard**).
     AutoExpect,
+    /// One-click SFTP `tail -f <escaped_path>` follow dispatched into a terminal **Pane**.
+    SftpTailFollow,
 }
 
 /// Narrow non-generic host interface for `feature-snippets` (`ADR-0003`, Red Line #2).
