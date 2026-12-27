@@ -414,6 +414,19 @@ impl RedactedString {
     }
 }
 
+/// Non-secret Vault sync target configuration persisted in `VaultSettings` (never stores
+/// passwords, tokens, presigned query URLs, or sync passphrases).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultSyncTargetSettings {
+    pub backend: String,
+    #[serde(default)]
+    pub endpoint: String,
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub region: String,
+}
+
 impl Drop for RedactedString {
     fn drop(&mut self) {
         self.0.zeroize();
@@ -591,6 +604,15 @@ pub trait VaultHost {
         _preset_id: crate::WorkspacePresetId,
     ) -> Result<bool, String> {
         Err("workspace preset deletion is not supported by this host".to_owned())
+    }
+    fn sync_target_settings(&self) -> Option<VaultSyncTargetSettings> {
+        None
+    }
+    fn set_sync_target_settings(
+        &mut self,
+        _target: Option<VaultSyncTargetSettings>,
+    ) -> Result<(), String> {
+        Err("sync target settings editing is not supported by this host".to_owned())
     }
     fn mark_vault_dirty(&mut self);
     fn mark_vard_ssh_config_dirty(&mut self);

@@ -570,18 +570,22 @@ mod tests {
         })
         .unwrap();
 
-        let wait_frame = |replay: &Replay| -> Frame {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline {
-                if let Some(res) = replay.take_update() {
-                    return res.expect("valid replay frame");
+        let wait_frame_matching =
+            |replay: &Replay, mut pred: Box<dyn FnMut(&Frame) -> bool>| -> Frame {
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline {
+                    if let Some(res) = replay.take_update() {
+                        let frame = res.expect("valid replay frame");
+                        if pred(&frame) {
+                            return frame;
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
                 }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            panic!("timed out waiting for replay frame");
-        };
+                panic!("timed out waiting for matching replay frame");
+            };
 
-        let first = wait_frame(&replay);
+        let first = wait_frame_matching(&replay, Box::new(|_| true));
         assert_eq!(first.duration, Duration::from_secs(1));
         assert_eq!(first.markers.len(), 3);
         assert!(first.snapshot.grid.plain_text().contains("echo first"));
@@ -590,14 +594,17 @@ mod tests {
 
         assert!(replay.control(Control::Speed(Speed::Quadruple)));
         assert!(replay.control(Control::Seek(Duration::from_secs(1))));
-        let sought = wait_frame(&replay);
+        let sought = wait_frame_matching(
+            &replay,
+            Box::new(|f| f.speed == Speed::Quadruple && f.position == Duration::from_secs(1)),
+        );
         assert_eq!(sought.speed, Speed::Quadruple);
         assert_eq!(sought.position, Duration::from_secs(1));
         assert!(sought.snapshot.grid.plain_text().contains("second-output"));
 
         // Seek back to start and verify state was cleanly rebuilt.
         assert!(replay.control(Control::Seek(Duration::ZERO)));
-        let rewound = wait_frame(&replay);
+        let rewound = wait_frame_matching(&replay, Box::new(|f| f.position == Duration::ZERO));
         assert!(!rewound.snapshot.grid.plain_text().contains("second-output"));
 
         drop(replay);

@@ -123,6 +123,13 @@ impl DesktopSftpRuntime {
         self.host_configs.lock().insert(config.host_id, config);
     }
 
+    /// Returns `true` when `host_id` already has a registered `SshConnectConfig` and attached pool.
+    pub fn has_host_config(&self, host_id: HostId) -> bool {
+        self.tokio_handle.is_some()
+            && self.pool.is_some()
+            && self.host_configs.lock().contains_key(&host_id)
+    }
+
     /// Configures the isolated safe-edit manager (e.g. custom temp root & fast watch interval in
     /// tests).
     pub fn set_safe_edit_config(&self, config: SafeEditConfig) {
@@ -249,6 +256,14 @@ impl DesktopSftpRuntime {
     /// Injects a synthetic `SftpEvent` into the bounded queue (used by integration tests).
     pub fn inject_event_for_test(&self, event: SftpEvent) {
         let _ = self.tx_events.try_send(event);
+    }
+
+    /// Emits a non-blocking SFTP error event (for example when a dual-pane peer host cannot be resolved).
+    pub fn emit_error(&self, host_id: HostId, message: String) {
+        let _ = self
+            .tx_events
+            .try_send(SftpEvent::Error { host_id, message });
+        (self.wake)();
     }
 
     /// Non-blocking dispatch of SFTP `AppCommand`s onto the Tokio runtime during Phase 3 (`React`).

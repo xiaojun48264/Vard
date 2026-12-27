@@ -1408,6 +1408,17 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         changed = true;
     }
     state.shell_ui.vault_security.sync.last = host.last_vault_sync();
+    if state.vault_status.lock_state.is_unlocked()
+        && !state.shell_ui.vault_security.sync.target_hydrated
+        && let Some(saved_target) = host.sync_target_settings()
+    {
+        state
+            .shell_ui
+            .vault_security
+            .sync
+            .hydrate_target(&saved_target);
+        changed = true;
+    }
     let editor = state.host_explorer.editor_mut();
     let (identity, explicit) = if editor.open
         && matches!(
@@ -1953,6 +1964,13 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     // Capability & SHA-256 Trust Approval: Esc cancels; Enter NEVER auto-trusts.
                     if key == TerminalKey::Escape {
                         state.shell_ui.plugin_trust_dialog = None;
+                    }
+                    true
+                } else if state.shell_ui.workspace_preset_modal.is_some() {
+                    // Workspace Preset Save Modal: trap all keys so background Panes never receive
+                    // stray input; Esc closes safely.
+                    if key == TerminalKey::Escape {
+                        state.shell_ui.workspace_preset_modal = None;
                     }
                     true
                 } else if state.shell_ui.context_menu.is_some() && key == TerminalKey::Escape {
@@ -2616,14 +2634,22 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             TickInput::SyncVault { test } => {
                 let form = &mut state.shell_ui.vault_security.sync;
                 if !form.busy && state.vault_status.lock_state.is_unlocked() {
-                    match form
-                        .request(test)
-                        .and_then(|request| host.start_vault_sync(request))
-                    {
-                        Ok(()) => {
-                            form.busy = true;
-                            form.error = None;
-                            form.notice = None;
+                    let persisted = form.persisted_target();
+                    match form.request(test) {
+                        Ok(request) => {
+                            // Persist non-secret sync target BEFORE starting the sync worker so
+                            // `current_data_mut()` never cancels the newly spawned sync job.
+                            if host.set_sync_target_settings(Some(persisted)).is_ok() {
+                                host.mark_vault_dirty();
+                            }
+                            match host.start_vault_sync(request) {
+                                Ok(()) => {
+                                    form.busy = true;
+                                    form.error = None;
+                                    form.notice = None;
+                                }
+                                Err(e) => form.error = Some(e),
+                            }
                         }
                         Err(e) => form.error = Some(e),
                     }
@@ -3169,10 +3195,14 @@ fn reset_ui_on_vault_lock(state: &mut AppState) {
     state.last_host_plugin_settings = None;
     state.last_host_terminal_appearance = None;
     state.last_host_keybind_overrides = None;
+    state.last_host_osc52_policy = None;
+    state.last_host_desktop_notify = None;
     state.pending_terminal_appearance_sync = false;
+    state.audit_view.reset_on_lock();
     state.shell_ui.close_all_popovers();
     state.shell_ui.plugin_trust_dialog = None;
     state.shell_ui.delete_confirm = None;
+    state.shell_ui.workspace_preset_modal = None;
     state.shell_ui.vault_security.reset_all();
     state.shell_ui.vault_backup.reset_all();
     state.shell_ui.ssh_key_manager.clear_transient();
@@ -4540,6 +4570,20 @@ fn route_command(
                         created_at_secs: now_secs,
                     });
                 }
+            }
+            true
+        }
+        AppCommand::RequestDeleteWorkspacePreset { preset_id } => {
+            if let Some(preset) = host
+                .workspace_presets()
+                .into_iter()
+                .find(|p| p.id == preset_id)
+            {
+                state.shell_ui.delete_confirm =
+                    Some(crate::ui_overlays::workspace_preset_delete_confirm_state(
+                        preset_id,
+                        preset.name,
+                    ));
             }
             true
         }

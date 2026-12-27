@@ -1300,6 +1300,12 @@ impl DesktopApp {
                     tx,
                 );
             }
+            PendingDeleteTarget::WorkspacePreset(preset_id) => {
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::DeleteWorkspacePreset { preset_id }),
+                    tx,
+                );
+            }
         }
     }
 }
@@ -1409,7 +1415,8 @@ pub fn on_key_capture(app: &mut DesktopApp, event: &KeyEvent, tx: &mut Tx) -> bo
         && (app.app_state.audit_view.open
             || app.app_state.shell_ui.plugin_trust_dialog.is_some()
             || app.app_state.shell_ui.delete_confirm.is_some()
-            || app.app_state.shell_ui.update_restart_confirm.is_some());
+            || app.app_state.shell_ui.update_restart_confirm.is_some()
+            || app.app_state.shell_ui.workspace_preset_modal.is_some());
     if tx.text_focused() && !escape_on_confirm_modal {
         return false;
     }

@@ -421,7 +421,8 @@ impl SftpBrowserState {
                 if entry.is_dir() {
                     return None;
                 }
-                let dest_path = join_remote_path(dest_dir, &entry.name);
+                let safe_name = sanitize_local_filename(&entry.name);
+                let dest_path = join_remote_path(dest_dir, &safe_name);
                 Some(AppCommand::SftpTransferHostToHost {
                     source_host_id,
                     source_path: entry.path.clone(),
@@ -450,7 +451,8 @@ impl SftpBrowserState {
                 if entry.is_dir() {
                     return None;
                 }
-                let dest_path = join_remote_path(&self.current_path, &entry.name);
+                let safe_name = sanitize_local_filename(&entry.name);
+                let dest_path = join_remote_path(&self.current_path, &safe_name);
                 Some(AppCommand::SftpTransferHostToHost {
                     source_host_id: *source_host_id,
                     source_path: entry.path.clone(),
@@ -1406,6 +1408,9 @@ impl SftpBrowserState {
                     }
                 }
                 SftpEvent::TransferUpdated(item) => {
+                    let completed_local_download = self.dual_pane
+                        && item.direction == app_kernel::SftpTransferDirection::Download
+                        && item.status == app_kernel::SftpTransferStatus::Completed;
                     host.emit_sftp_event(AppEvent::SftpTransferProgressed {
                         transfer_id: item.id,
                         bytes_transferred: item.bytes_transferred,
@@ -1413,6 +1418,12 @@ impl SftpBrowserState {
                         status: item.status.clone(),
                     });
                     self.upsert_transfer(item);
+                    if completed_local_download
+                        && let SftpPeerTarget::Local { path } = &self.peer_target
+                    {
+                        self.peer_loading = true;
+                        host.push_sftp_command(AppCommand::SftpListLocalDir { path: path.clone() });
+                    }
                     changed = true;
                 }
                 SftpEvent::EditSessionOpened {

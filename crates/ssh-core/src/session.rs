@@ -43,7 +43,6 @@ use crate::pool::PtyChannelConfig;
 use crate::proxy::{ProxyConfig, connect_outer_transport};
 use crate::reconnect::{
     DEFAULT_KEEPALIVE_INTERVAL, DEFAULT_KEEPALIVE_MAX, DisconnectNotice, ReconnectPolicy,
-    build_tmux_attach_command,
 };
 use crate::totp::TotpAuthMode;
 use crate::{AuthChallenge, AuthChallengeKind, AuthResponse, TransportKey, TransportSessionState};
@@ -331,6 +330,8 @@ pub struct SshConnectConfig {
     pub reconnect_policy: ReconnectPolicy,
     /// Optional `tmux` session name to automatically attach on newly opened and reconnected PTY channels.
     pub auto_tmux_session: Option<String>,
+    /// Optional initial working directory (from a saved Workspace Preset) to enter on shell start.
+    pub initial_dir: Option<String>,
     /// Whether to request OpenSSH SSH Agent forwarding (`auth-agent-req@openssh.com`) and proxy
     /// server-opened `auth-agent@openssh.com` channels to `forward_agent_connector`.
     /// Defaults to `false` for least-privilege security.
@@ -400,6 +401,7 @@ impl SshConnectConfig {
             keepalive_max: DEFAULT_KEEPALIVE_MAX,
             reconnect_policy: ReconnectPolicy::default(),
             auto_tmux_session: None,
+            initial_dir: None,
             forward_agent: false,
             forward_agent_connector: AgentConnector::System,
             proxy: None,
@@ -596,11 +598,11 @@ pub(crate) fn validate_jump_chain(
     Ok(())
 }
 
-pub(crate) fn initial_tmux_command(auto_tmux_session: Option<&str>) -> Option<String> {
-    auto_tmux_session
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(build_tmux_attach_command)
+pub(crate) fn initial_shell_command(
+    initial_dir: Option<&str>,
+    auto_tmux_session: Option<&str>,
+) -> Option<String> {
+    crate::reconnect::build_initial_shell_command(initial_dir, auto_tmux_session)
 }
 
 /// Notification context passed to `run_pty_channel_io` to emit `SshEvent::ChannelOpened`
@@ -1267,7 +1269,10 @@ async fn run_ssh_session_inner(
     .await;
 
     let pty = PtyChannelConfig::from_connect_config(config);
-    let initial_command = initial_tmux_command(config.auto_tmux_session.as_deref());
+    let initial_command = initial_shell_command(
+        config.initial_dir.as_deref(),
+        config.auto_tmux_session.as_deref(),
+    );
     let exit_status = run_pty_channel_io(
         channel,
         &pty,

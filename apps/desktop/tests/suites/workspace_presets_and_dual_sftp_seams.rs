@@ -551,3 +551,194 @@ fn dual_pane_sftp_and_workspace_preset_modal_render_within_viewport_bounds() {
         let _ = sftp_peer_host_btn_key(HostId(999));
     }
 }
+
+#[test]
+fn wave7_review_security_and_integration_invariants_hold() {
+    use app_kernel::audit::AuditKind;
+    use app_kernel::{SftpTransferDirection, SftpTransferId, SftpTransferItem, SftpTransferStatus};
+    use vard_desktop::audit_view::AuditViewTab;
+    use vt_core::{TerminalKey, TerminalModifiers};
+
+    // 1. Host-to-Host SFTP sanitizes untrusted traversal filenames before joining onto dest_dir.
+    let mut sftp = SftpBrowserState::new();
+    let mut sftp_host = RecordingSftpHost::default();
+    sftp.derive_focused_pane(
+        Some(&SftpTargetContext {
+            pane_id: app_kernel::PaneId(1),
+            host_id: HostId(10),
+            host_label: "prod-a".to_owned(),
+            cwd: Some("/srv/app".to_owned()),
+            connected: true,
+        }),
+        &mut sftp_host,
+    );
+    let _ = sftp.toggle_dual_pane();
+    let _ = sftp.select_peer_remote(HostId(20), "prod-b".to_owned());
+    sftp_host.events.push(SftpEvent::DirectoryListed {
+        host_id: HostId(10),
+        path: "/srv/app".to_owned(),
+        entries: vec![SftpEntry {
+            name: "sub/../../etc/cron.d/pwn".to_owned(),
+            path: "/srv/app/sub/../../etc/cron.d/pwn".to_owned(),
+            kind: SftpEntryKind::File,
+            size: 16,
+            modified_epoch_secs: None,
+            permissions: None,
+            symlink_target: None,
+            symlink_target_is_dir: None,
+        }],
+    });
+    sftp_host.events.push(SftpEvent::DirectoryListed {
+        host_id: HostId(20),
+        path: "/srv/dst".to_owned(),
+        entries: vec![],
+    });
+    assert!(sftp.ingest(&mut sftp_host));
+    sftp.file_table.select("/srv/app/sub/../../etc/cron.d/pwn");
+    assert_eq!(
+        sftp.transfer_primary_to_peer(),
+        Some(AppCommand::SftpTransferHostToHost {
+            source_host_id: HostId(10),
+            source_path: "/srv/app/sub/../../etc/cron.d/pwn".to_owned(),
+            dest_host_id: HostId(20),
+            dest_path: "/srv/dst/pwn".to_owned(),
+        })
+    );
+
+    // 2. Host-to-Host SFTP completion is audited against the destination Host (#67 × #69),
+    //    and workspace_preset_modal traps keys & closes on Escape without leaking to background PTY,
+    //    and Vault lock closes both audit_view and workspace_preset_modal.
+    let dir = TempDir::new().expect("tempdir");
+    let mut app = DesktopApp::new_with_vault(make_vault_config(&dir));
+    app.step_tick_for_test(0.0);
+    let dest_host = app
+        .host
+        .upsert_host(HostDraft {
+            host_id: None,
+            alias: "prod-dest-audit".to_owned(),
+            label: Some("prod-dest-audit".to_owned()),
+            hostname: "127.0.0.1".to_owned(),
+            port: Some(22),
+            user: Some("ops".to_owned()),
+            environment: Environment::Prod,
+            group_id: None,
+            tags: vec![],
+            jump_chain: None,
+            auth_mode: HostAuthMode::default(),
+            identity_file: None,
+            certificate_file: None,
+            fido2_application: None,
+            fido2_require_pin: false,
+            password: None,
+            passphrase: None,
+            totp_secret: None,
+            clear_totp_secret: false,
+            forward_agent: None,
+            export_to_ssh_config: false,
+            strict_danger_guard: false,
+            auto_expect: false,
+            auto_tmux_session: None,
+            proxy_mode: app_kernel::HostProxyMode::Direct,
+            proxy_host: None,
+            proxy_port: None,
+            proxy_username: None,
+            proxy_password: None,
+            clear_proxy_password: false,
+            proxy_command: None,
+        })
+        .expect("save dest host");
+    app.host
+        .inject_sftp_event_for_test(SftpEvent::TransferUpdated(SftpTransferItem {
+            id: SftpTransferId(99),
+            host_id: HostId(10),
+            direction: SftpTransferDirection::HostToHost,
+            local_path: PathBuf::new(),
+            remote_path: "/srv/app/release.bin".to_owned(),
+            peer_host_id: Some(dest_host),
+            peer_remote_path: Some("/srv/dst/release.bin".to_owned()),
+            bytes_transferred: 4096,
+            total_bytes: Some(4096),
+            resumed_from_offset: 0,
+            status: SftpTransferStatus::Completed,
+            is_recursive: false,
+            files_completed: 1,
+            total_files: Some(1),
+            current_file: None,
+        }));
+    app.step_tick_for_test(0.1);
+    app.open_audit_viewer(AuditViewTab::AuditLog);
+    for step in 0..40 {
+        app.step_tick_for_test(0.2 + step as f64 * 0.02);
+        if !app.app_state.audit_view.loading {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(
+        app.app_state
+            .audit_view
+            .rows
+            .iter()
+            .any(|r| r.kind == AuditKind::SftpUpload && r.host() == "prod-dest-audit"),
+        "expected HostToHost SFTP transfer to be audited against destination host"
+    );
+
+    // Key trapping while workspace_preset_modal is open: non-Escape consumed, Escape closes modal.
+    app.app_state.audit_view.close();
+    app.app_state.shell_ui.workspace_preset_modal = Some(
+        vard_desktop::ui_overlays::WorkspacePresetModalState::open_for(
+            "test-preset".to_owned(),
+            vec![],
+        ),
+    );
+    app.app_state.push_input(TickInput::Key {
+        key: TerminalKey::Text("x".to_owned()),
+        mods: TerminalModifiers::default(),
+    });
+    app.step_tick_for_test(1.0);
+    assert!(app.app_state.shell_ui.workspace_preset_modal.is_some());
+    app.app_state.push_input(TickInput::Key {
+        key: TerminalKey::Escape,
+        mods: TerminalModifiers::default(),
+    });
+    app.step_tick_for_test(1.1);
+    assert!(app.app_state.shell_ui.workspace_preset_modal.is_none());
+
+    // RequestDeleteWorkspacePreset routes through DeleteConfirmState before deleting.
+    let pid = app
+        .host
+        .save_workspace_preset(app_kernel::WorkspacePresetRecord {
+            id: app_kernel::WorkspacePresetId(0),
+            name: "confirm-me".to_owned(),
+            root: app_kernel::WorkspacePresetNode::Leaf(app_kernel::WorkspacePresetLeaf::default()),
+            focused_leaf_index: 0,
+            tunnel_ids: vec![],
+        })
+        .unwrap();
+    app.app_state.push_input(TickInput::Command(
+        AppCommand::RequestDeleteWorkspacePreset { preset_id: pid },
+    ));
+    app.step_tick_for_test(1.2);
+    assert!(app.app_state.shell_ui.delete_confirm.is_some());
+    assert_eq!(app.host.workspace_presets().len(), 1);
+    app.app_state
+        .push_input(TickInput::Command(AppCommand::DeleteWorkspacePreset {
+            preset_id: pid,
+        }));
+    app.step_tick_for_test(1.3);
+    assert!(app.host.workspace_presets().is_empty());
+
+    // Vault lock cleanly tears down both audit_view and workspace_preset_modal.
+    app.app_state.audit_view.open = true;
+    app.app_state.shell_ui.workspace_preset_modal = Some(
+        vard_desktop::ui_overlays::WorkspacePresetModalState::open_for(
+            "lock-me".to_owned(),
+            vec![],
+        ),
+    );
+    app.app_state
+        .push_input(TickInput::Command(AppCommand::LockVault));
+    app.step_tick_for_test(1.4);
+    assert!(!app.app_state.audit_view.open);
+    assert!(app.app_state.shell_ui.workspace_preset_modal.is_none());
+}

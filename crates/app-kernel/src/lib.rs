@@ -46,7 +46,7 @@ pub use vault::{
     HostExplorerHost, HostGroupSummary, HostProxyMode, HostProxySummary, HostSource, HostSummary,
     KnownHostEntrySummary, Osc52ClipboardPolicy, Osc52ReadMode, PersistTarget, RedactedString,
     SshCertSummary, SshCertValidity, SshKeySummary, VaultHost, VaultLockState,
-    VaultStatusProjection, VaultUnlockMode,
+    VaultStatusProjection, VaultSyncTargetSettings, VaultUnlockMode,
 };
 
 pub mod metrics;
@@ -484,6 +484,10 @@ pub enum AppCommand {
     /// Launches a saved workspace layout preset: creates a new **Tab** with its exact split
     /// geometry, connects assigned **Hosts**, and starts linked **Tunnels**.
     LaunchWorkspacePreset {
+        preset_id: WorkspacePresetId,
+    },
+    /// Requests secondary confirmation before deleting a saved workspace layout preset.
+    RequestDeleteWorkspacePreset {
         preset_id: WorkspacePresetId,
     },
     /// Deletes a saved workspace layout preset from the **Vault**.

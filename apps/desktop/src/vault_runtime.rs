@@ -188,7 +188,7 @@ enum PersistOutcome {
     },
     BackupImported {
         mode: BackupImportMode,
-        result: Result<VaultData, String>,
+        result: Result<Box<VaultData>, String>,
     },
     BackupFailed {
         reason: String,
@@ -200,7 +200,7 @@ enum PersistOutcome {
         default_ssh_key_dir: Option<PathBuf>,
     },
     Ed25519KeyGenerated {
-        result: Result<(SshKeySummary, Vec<SshKeySummary>), String>,
+        result: Result<(Box<SshKeySummary>, Vec<SshKeySummary>), String>,
         default_ssh_key_dir: Option<PathBuf>,
     },
     KnownHostEntryDeleted {
@@ -361,6 +361,7 @@ impl PersistWorker {
                                 .map_err(|err| format_backup_io_error(&err, true))
                                 .and_then(|bytes| {
                                     VaultSession::import_encrypted_backup(&bytes, password.expose())
+                                        .map(Box::new)
                                         .map_err(|err| format_backup_vault_error(&err))
                                 });
                             PersistOutcome::BackupImported { mode, result }
@@ -424,7 +425,7 @@ impl PersistWorker {
                                         .into_iter()
                                         .map(map_ssh_key_summary)
                                         .collect();
-                                (created_summary, keys)
+                                (Box::new(created_summary), keys)
                             })
                             .map_err(|err| err.to_string());
                             let default_ssh_key_dir = ssh_dir.is_dir().then_some(ssh_dir);
@@ -840,8 +841,13 @@ impl VaultRuntime {
             Outcome::Synced(mut updated) => {
                 let current = self.current_data_mut()?;
                 std::mem::swap(&mut current.settings, &mut updated.settings);
+                std::mem::swap(
+                    &mut current.workspace_presets,
+                    &mut updated.workspace_presets,
+                );
                 let export = updated.settings.managed_ssh_config_export_enabled;
                 *current = *updated;
+                self.inspect_after = 0.0;
                 self.mark_vault_dirty();
                 if export {
                     self.mark_vard_ssh_config_dirty();
@@ -1344,11 +1350,15 @@ impl VaultRuntime {
         for group in &mut data.groups {
             if group.parent_id == Some(group_id) {
                 group.parent_id = None;
+                data.sync
+                    .edited("group", group.id.0, crate::vault_sync::now());
             }
         }
         for host in &mut data.hosts {
             if host.group_id == Some(group_id) {
                 host.group_id = None;
+                data.sync
+                    .edited("host", host.id.0, crate::vault_sync::now());
             }
         }
         Ok(true)
@@ -1523,6 +1533,20 @@ impl VaultRuntime {
         let before = data.workspace_presets.len();
         data.workspace_presets.retain(|p| p.id != preset_id);
         Ok(data.workspace_presets.len() != before)
+    }
+
+    pub fn sync_target_settings(&self) -> Option<app_kernel::VaultSyncTargetSettings> {
+        self.current_data()
+            .and_then(|d| d.settings.sync_target.clone())
+    }
+
+    pub fn set_sync_target_settings(
+        &mut self,
+        target: Option<app_kernel::VaultSyncTargetSettings>,
+    ) -> Result<(), String> {
+        let data = self.current_data_mut()?;
+        data.settings.sync_target = target;
+        Ok(())
     }
 
     /// Resolves a merged **Host** (Vault + read-only `~/.ssh/config`) plus its Vault credentials
@@ -2111,34 +2135,37 @@ impl VaultRuntime {
                 PersistOutcome::BackupImported { mode, result } => {
                     self.backup_in_flight = false;
                     match result {
-                        Ok(imported_data) => match self.current_data_mut() {
-                            Ok(data) => {
-                                match mode {
-                                    BackupImportMode::Merge => {
-                                        data.merge_from(imported_data);
+                        Ok(imported_data) => {
+                            let imported_data = *imported_data;
+                            match self.current_data_mut() {
+                                Ok(data) => {
+                                    match mode {
+                                        BackupImportMode::Merge => {
+                                            data.merge_from(imported_data);
+                                        }
+                                        BackupImportMode::Replace => {
+                                            *data = imported_data;
+                                        }
                                     }
-                                    BackupImportMode::Replace => {
-                                        *data = imported_data;
+                                    let host_count = data.hosts.len();
+                                    let export_enabled =
+                                        data.settings.managed_ssh_config_export_enabled;
+                                    self.inspect_after = 0.0;
+                                    self.mark_vault_dirty();
+                                    if export_enabled {
+                                        self.mark_vard_ssh_config_dirty();
                                     }
+                                    self.last_backup_error = None;
+                                    self.last_error = None;
+                                    out_events.push(AppEvent::VaultBackupImported { host_count });
                                 }
-                                let host_count = data.hosts.len();
-                                let export_enabled =
-                                    data.settings.managed_ssh_config_export_enabled;
-                                self.inspect_after = 0.0;
-                                self.mark_vault_dirty();
-                                if export_enabled {
-                                    self.mark_vard_ssh_config_dirty();
+                                Err(reason) => {
+                                    self.last_backup_error = Some(reason.clone());
+                                    self.last_error = Some(reason.clone());
+                                    out_events.push(AppEvent::VaultBackupFailed { reason });
                                 }
-                                self.last_backup_error = None;
-                                self.last_error = None;
-                                out_events.push(AppEvent::VaultBackupImported { host_count });
                             }
-                            Err(reason) => {
-                                self.last_backup_error = Some(reason.clone());
-                                self.last_error = Some(reason.clone());
-                                out_events.push(AppEvent::VaultBackupFailed { reason });
-                            }
-                        },
+                        }
                         Err(reason) => {
                             self.last_backup_error = Some(reason.clone());
                             self.last_error = Some(reason.clone());

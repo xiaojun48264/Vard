@@ -116,6 +116,22 @@ impl AuditViewState {
         self.replay_loading = false;
     }
 
+    /// Fully clears audit viewer state and stops any active replay worker on Vault lock.
+    pub fn reset_on_lock(&mut self) {
+        self.close();
+        self.rows.clear();
+        self.recordings.clear();
+        self.replay_frame = None;
+        self.replay_error = None;
+        self.pending_page = None;
+        self.pending_export = None;
+        self.pending_recordings = None;
+        self.loading = false;
+        self.exporting = false;
+        self.error = None;
+        self.notice = None;
+    }
+
     pub(crate) fn request_page(&mut self, audit: &AuditLog, page: usize) {
         self.page = page;
         self.error = None;

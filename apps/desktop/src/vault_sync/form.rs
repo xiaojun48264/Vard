@@ -2,7 +2,7 @@ use super::{Backend, Outcome, Reply, Request, Target};
 use crate::{DesktopApp, tick::TickInput, ui_overlays::format_unix_epoch_utc};
 use app_kit::EnvironmentTokens;
 use rune::{El, TextEdit, TextStyle, Tx, col, el, row, text};
-use rune_kit::TextInput;
+use rune_kit::{Spinner, TextInput};
 use vault_core::{SecretString, sync::Conflict};
 use zeroize::Zeroize;
 
@@ -18,6 +18,7 @@ pub struct SyncForm {
     pub last: Option<u64>,
     pub error: Option<String>,
     pub notice: Option<String>,
+    pub target_hydrated: bool,
     conflicts: Vec<(Conflict, Option<bool>)>,
 }
 impl std::fmt::Debug for SyncForm {
@@ -39,6 +40,38 @@ impl Drop for SyncForm {
     }
 }
 impl SyncForm {
+    pub fn hydrate_target(&mut self, saved: &app_kernel::VaultSyncTargetSettings) {
+        self.backend = match saved.backend.as_str() {
+            "Basic" => Backend::Basic,
+            "Bearer" => Backend::Bearer,
+            "Presigned" => Backend::Presigned,
+            "S3" => Backend::S3,
+            _ => Backend::Folder,
+        };
+        if self.backend != Backend::Presigned && !saved.endpoint.contains('?') {
+            self.endpoint.replace_text(&saved.endpoint);
+        }
+        self.user.replace_text(&saved.user);
+        self.region.replace_text(&saved.region);
+        self.target_hydrated = true;
+    }
+
+    /// Extracts non-secret target fields for persistence in `VaultSettings` (never persists
+    /// passwords, tokens, presigned query URLs, or sync passphrases).
+    pub fn persisted_target(&self) -> app_kernel::VaultSyncTargetSettings {
+        let endpoint = if self.backend == Backend::Presigned || self.endpoint.text.contains('?') {
+            String::new()
+        } else {
+            self.endpoint.text.trim().to_owned()
+        };
+        app_kernel::VaultSyncTargetSettings {
+            backend: format!("{:?}", self.backend),
+            endpoint,
+            user: self.user.text.trim().to_owned(),
+            region: self.region.text.trim().to_owned(),
+        }
+    }
+
     pub fn clear_secrets(&mut self) {
         clear(&mut self.credential);
         clear(&mut self.password);
@@ -121,7 +154,7 @@ impl SyncForm {
             .last
             .map(format_unix_epoch_utc)
             .unwrap_or_else(|| "尚未同步".into());
-        card=card.child(text(format!("多设备加密同步   ·   {last}")).font(TextStyle::new(12.,600.)).color(t.terminal_fg)).child(text("仅同步主机、分组、片段和转发规则。各设备请使用相同的独立口令，遗失后无法恢复。").font(TextStyle::new(11.,400.)).color(t.fg_muted).w_full().wrap());
+        card=card.child(text(format!("多设备加密同步   ·   {last}")).font(TextStyle::new(12.,600.)).color(t.terminal_fg)).child(text("仅同步主机、分组、片段和隧道规则。各设备请使用相同的独立口令，遗失后无法恢复。").font(TextStyle::new(11.,400.)).color(t.fg_muted).w_full().wrap());
         let mut modes = row().w_full().gap(4.).items_center();
         for (backend, label) in [
             (Backend::Folder, "文件夹"),
@@ -171,7 +204,13 @@ impl SyncForm {
         }
         card = card.child(modes);
         if self.busy {
-            return card.child(text("正在连接并检查同步数据…").color(t.fg_muted));
+            return card.child(
+                row()
+                    .gap(8.)
+                    .items_center()
+                    .child(Spinner::new().size(14.).build(&t.kit))
+                    .child(text("正在连接并检查同步数据…").color(t.fg_muted)),
+            );
         }
         macro_rules! field {
             ($name:ident,$key:literal,$label:expr,$hint:expr,$secure:expr) => {{
@@ -366,6 +405,7 @@ impl SyncForm {
             };
             actions = actions.child(
                 btn.on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    tx.instant();
                     app.dispatch_input(TickInput::SyncVault { test }, tx);
                 })
                 .child(text(label).font(TextStyle::new(11.5, 600.)).color(if test {

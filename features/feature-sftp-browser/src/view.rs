@@ -1165,7 +1165,6 @@ fn build_peer_pane<S: 'static>(
         .available_hosts()
         .iter()
         .filter(|(hid, _)| Some(*hid) != active_primary)
-        .take(5)
     {
         let hid = *hid;
         let hlabel = hlabel.clone();

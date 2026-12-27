@@ -258,6 +258,9 @@ pub struct VaultSettings {
     /// Whether completed background long-running commands also emit native OS desktop notifications.
     #[serde(default = "default_true")]
     pub desktop_notify_on_command_finish: bool,
+    /// Persisted non-secret sync target configuration (never stores credentials or passphrases).
+    #[serde(default)]
+    pub sync_target: Option<app_kernel::VaultSyncTargetSettings>,
 }
 
 impl Default for VaultSettings {
@@ -275,6 +278,7 @@ impl Default for VaultSettings {
             update: UpdateSettings::default(),
             osc52_clipboard_policy: Osc52ClipboardPolicy::default(),
             desktop_notify_on_command_finish: true,
+            sync_target: None,
         }
     }
 }

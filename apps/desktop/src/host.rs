@@ -549,10 +549,18 @@ impl DesktopHost {
         pane_id: PaneId,
         visible: bool,
         appearance: &TerminalAppearanceSettings,
+        initial_dir: Option<&str>,
     ) -> Result<PaneRuntime, String> {
         let waker_for_worker = Arc::clone(waker_slot);
+        let cfg = LocalShellConfig {
+            cwd: initial_dir
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .map(std::path::PathBuf::from),
+            ..LocalShellConfig::default()
+        };
         let (local_pty, rx_pty_out, tx_pty_in) =
-            LocalShellPty::spawn(LocalShellConfig::default()).map_err(|err| err.to_string())?;
+            LocalShellPty::spawn(cfg).map_err(|err| err.to_string())?;
         let shell_title = local_pty.shell_label().to_owned();
         let record_tap = new_pane_record_tap();
         let (rx_pty_out, tap_thread) =
@@ -1543,6 +1551,7 @@ impl WorkspaceHost for DesktopHost {
                 out.new_pane_id,
                 visible,
                 &appearance,
+                None,
             ) {
                 Ok(runtime) => {
                     self.panes.insert(out.new_pane_id, runtime);
@@ -1750,6 +1759,17 @@ impl VaultHost for DesktopHost {
         self.vault.delete_workspace_preset(preset_id)
     }
 
+    fn sync_target_settings(&self) -> Option<app_kernel::VaultSyncTargetSettings> {
+        self.vault.sync_target_settings()
+    }
+
+    fn set_sync_target_settings(
+        &mut self,
+        target: Option<app_kernel::VaultSyncTargetSettings>,
+    ) -> Result<(), String> {
+        self.vault.set_sync_target_settings(target)
+    }
+
     fn mark_vault_dirty(&mut self) {
         self.vault.mark_vault_dirty();
     }
@@ -1776,9 +1796,19 @@ impl SftpHost for DesktopHost {
             match event {
                 SftpEvent::TransferUpdated(item)
                     if item.status == app_kernel::SftpTransferStatus::Completed
-                        && item.direction == app_kernel::SftpTransferDirection::Upload =>
+                        && matches!(
+                            item.direction,
+                            app_kernel::SftpTransferDirection::Upload
+                                | app_kernel::SftpTransferDirection::HostToHost
+                        ) =>
                 {
-                    self.audit_event(item.host_id, AuditKind::SftpUpload)
+                    let audit_host =
+                        if item.direction == app_kernel::SftpTransferDirection::HostToHost {
+                            item.peer_host_id.unwrap_or(item.host_id)
+                        } else {
+                            item.host_id
+                        };
+                    self.audit_event(audit_host, AuditKind::SftpUpload)
                 }
                 SftpEvent::EditUploadCompleted { host_id, .. } => {
                     self.audit_event(*host_id, AuditKind::SftpOverwrite)
@@ -2127,6 +2157,9 @@ impl TickHost for DesktopHost {
                         if let Some(tmux) = leaf.tmux_session.clone() {
                             launch.connect.auto_tmux_session = Some(tmux);
                         }
+                        if let Some(dir) = leaf.initial_dir.clone() {
+                            launch.connect.initial_dir = Some(dir);
+                        }
                         self.attach_pooled_pane(pane_id, out.tab_id, launch);
                         if let Some(dir) = leaf.initial_dir
                             && let Some(pane) = self.panes.get_mut(&pane_id)
@@ -2159,6 +2192,7 @@ impl TickHost for DesktopHost {
                     pane_id,
                     true,
                     &appearance,
+                    leaf.initial_dir.as_deref(),
                 ) {
                     Ok(rt) => rt,
                     Err(_) => Self::spawn_loopback_pane(
@@ -2196,6 +2230,7 @@ impl TickHost for DesktopHost {
             out.pane_id,
             true,
             &appearance,
+            None,
         ) {
             Ok(runtime) => {
                 self.panes.insert(out.pane_id, runtime);
@@ -2446,6 +2481,50 @@ impl TickHost for DesktopHost {
     }
 
     fn handle_sftp_command(&mut self, cmd: AppCommand) -> bool {
+        // Lazily attach the shared SessionPool and register SshConnectConfig for any Vault Host
+        // referenced by an SFTP command (including dual-pane peer hosts that do not yet have an
+        // open terminal Pane).
+        let target_hosts: Vec<HostId> = match &cmd {
+            AppCommand::SftpNavigate { host_id, .. }
+            | AppCommand::SftpRefresh { host_id, .. }
+            | AppCommand::SftpCreateDir { host_id, .. }
+            | AppCommand::SftpRename { host_id, .. }
+            | AppCommand::SftpDelete { host_id, .. }
+            | AppCommand::SftpChmod { host_id, .. }
+            | AppCommand::SftpUploadFiles { host_id, .. }
+            | AppCommand::SftpDownloadFile { host_id, .. }
+            | AppCommand::SftpDownloadDir { host_id, .. }
+            | AppCommand::SftpOpenRemoteEdit { host_id, .. } => vec![*host_id],
+            AppCommand::SftpTransferHostToHost {
+                source_host_id,
+                dest_host_id,
+                ..
+            } => vec![*source_host_id, *dest_host_id],
+            _ => Vec::new(),
+        };
+        for host_id in target_hosts {
+            if self.sftp.has_host_config(host_id) {
+                continue;
+            }
+            match self.resolve_host_launch(host_id) {
+                Ok(launch) => {
+                    Self::record_jump_hop_labels(&mut self.extra_host_labels, &launch);
+                    let bridge = self.session_bridge.get_or_insert_with(|| {
+                        DesktopSessionBridge::new(Arc::clone(&self.waker_slot))
+                    });
+                    self.sftp
+                        .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
+                    self.sftp.register_host_config(launch.connect.clone());
+                    self.tunnel
+                        .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
+                    self.tunnel.register_host_config(launch.connect);
+                }
+                Err(reason) => {
+                    self.sftp.emit_error(host_id, reason);
+                    return false;
+                }
+            }
+        }
         if let AppCommand::SftpDelete { host_id, .. } = &cmd {
             let (alias, env) = self.audit_identity(*host_id);
             let audit = self.audit.clone();

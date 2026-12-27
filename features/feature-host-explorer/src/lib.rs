@@ -643,7 +643,7 @@ impl HostExplorerState {
             }
             HostExplorerAction::DeleteWorkspacePreset(preset_id) => {
                 self.derive_dirty = true;
-                host.push_command(AppCommand::DeleteWorkspacePreset { preset_id });
+                host.push_command(AppCommand::RequestDeleteWorkspacePreset { preset_id });
                 true
             }
             HostExplorerAction::ChooseQuickConnectItemId(item_id) => {

@@ -663,6 +663,25 @@ pub enum PendingDeleteTarget {
     ExternalPlugin {
         plugin_id: String,
     },
+    WorkspacePreset(app_kernel::WorkspacePresetId),
+}
+
+/// Builds a Universal Secondary Delete Confirmation Modal (`click_outside = false`, `Enter`
+/// blocked) before removing a saved workspace layout preset from the **Vault**.
+pub fn workspace_preset_delete_confirm_state(
+    preset_id: app_kernel::WorkspacePresetId,
+    preset_name: String,
+) -> DeleteConfirmState {
+    DeleteConfirmState {
+        badge: "删除工作区预设".to_owned(),
+        env: None,
+        host_name: None,
+        title: format!("删除工作区预设「{preset_name}」？"),
+        desc: "删除后将从凭据库移除该分屏布局与关联隧道配置，不影响已保存的主机与隧道本身。"
+            .to_owned(),
+        target_text: preset_name,
+        target: PendingDeleteTarget::WorkspacePreset(preset_id),
+    }
 }
 
 /// Builds a Universal Secondary Delete Confirmation Modal (`click_outside = false`, `Enter`
@@ -10386,7 +10405,7 @@ pub fn build_workspace_preset_modal(
         .shrink()
         .min_h(0.0)
         .radius(12.0)
-        .fill(tokens.surface_bg)
+        .fill(tokens.elevated_bg)
         .border(1.0, tokens.border_strong)
         .clip_soft(12.0)
         .child(

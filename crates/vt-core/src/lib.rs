@@ -261,10 +261,17 @@ pub struct GridPos {
     pub col: u16,
 }
 
-/// The encoded payload is never printed by Debug or routed through recorded user input.
+/// The encoded payload is never printed by Debug or routed through recorded user input, and is
+/// zeroized on drop.
 pub struct Osc52Response {
     pub request_id: u64,
     pub base64: String,
+}
+impl Drop for Osc52Response {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.base64.zeroize();
+    }
 }
 impl std::fmt::Debug for Osc52Response {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

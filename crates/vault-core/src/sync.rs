@@ -99,7 +99,7 @@ impl Entity {
             Self::Group(g) => format!("分组 · {}", g.name),
             Self::Host(h) => format!("主机 · {} · {}", h.alias, h.hostname),
             Self::Snippet(s) => format!("片段 · {}", s.name),
-            Self::Tunnel(t) => format!("转发 · {}", t.name),
+            Self::Tunnel(t) => format!("隧道 · {}", t.name),
         }
     }
     fn digest(&self) -> Result<[u8; 32], String> {

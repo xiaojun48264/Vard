@@ -624,7 +624,7 @@ impl SftpTransferManager {
                             .await
                     }
                     SftpTransferDirection::HostToHost => Err(SftpError::InvalidPath(
-                        "recursive host-to-host directory transfer is not supported".to_owned(),
+                        "暂不支持跨主机递归目录传输".to_owned(),
                     )),
                 };
 
@@ -720,8 +720,7 @@ impl SftpTransferManager {
                                 .await
                         }
                         _ => Err(SftpError::InvalidPath(
-                            "missing destination host or remote path for host-to-host transfer"
-                                .to_owned(),
+                            "跨主机传输缺少目标主机或远端路径".to_owned(),
                         )),
                     },
                 };

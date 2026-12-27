@@ -33,7 +33,7 @@ use crate::reconnect::DisconnectNotice;
 use crate::session::{
     AgentConnector, ChannelOpenedNotifier, ForwardedTcpipChannel, ForwardedTcpipRegistry,
     JumpHopConfig, SshConnectConfig, SshEvent, VardClientHandler, authenticate_credentials,
-    build_russh_client_config, emit_event, initial_tmux_command, resolve_known_hosts_path,
+    build_russh_client_config, emit_event, initial_shell_command, resolve_known_hosts_path,
     run_pty_channel_io, validate_jump_chain,
 };
 use crate::{AuthChallenge, TransportKey, TransportSessionState};
@@ -684,7 +684,10 @@ impl SessionPool {
         config: &SshConnectConfig,
     ) -> Result<MultiplexedPtyChannel, SshError> {
         let transport = self.acquire_session(config).await?;
-        let initial_command = initial_tmux_command(config.auto_tmux_session.as_deref());
+        let initial_command = initial_shell_command(
+            config.initial_dir.as_deref(),
+            config.auto_tmux_session.as_deref(),
+        );
         transport
             .open_pty_channel_with_initial_command(
                 PtyChannelConfig::from_connect_config(config),
@@ -772,7 +775,10 @@ impl SessionPool {
             };
 
             let _keepalive = transport.inner;
-            let initial_command = initial_tmux_command(config.auto_tmux_session.as_deref());
+            let initial_command = initial_shell_command(
+                config.initial_dir.as_deref(),
+                config.auto_tmux_session.as_deref(),
+            );
             match run_pty_channel_io(
                 channel,
                 &pty,
