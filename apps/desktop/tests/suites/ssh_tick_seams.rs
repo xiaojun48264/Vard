@@ -101,6 +101,9 @@ impl WorkspaceHost for FakeSshHost {
 }
 
 impl VaultHost for FakeSshHost {
+    fn prod_read_only_default(&self) -> bool {
+        false
+    }
     fn vault_status(&self) -> VaultStatusProjection {
         VaultStatusProjection {
             lock_state: VaultLockState::Unlocked {
@@ -660,6 +663,9 @@ impl WorkspaceHost for MultiPaneFakeSshHost {
 }
 
 impl VaultHost for MultiPaneFakeSshHost {
+    fn prod_read_only_default(&self) -> bool {
+        false
+    }
     fn vault_status(&self) -> VaultStatusProjection {
         VaultStatusProjection {
             lock_state: VaultLockState::Unlocked {

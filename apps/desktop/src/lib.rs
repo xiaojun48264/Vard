@@ -88,6 +88,7 @@ pub const AUTO_EXPECT_DISMISS_BTN_KEY: &str = "vard-auto-expect-dismiss-btn";
 pub const ENV_WARNING_BAR_KEY: &str = "vard-env-warning-bar";
 pub const ENV_WARNING_STRIPE_KEY: &str = "vard-env-warning-stripe";
 pub const ENV_STATUS_CUE_KEY: &str = "vard-env-status-cue";
+pub const READONLY_STATUS_CUE_KEY: &str = "vard-readonly-status-cue";
 pub const RECONNECT_NOW_BUTTON_KEY: &str = "vard-reconnect-now-btn";
 pub const TAB_STRIP_KEY: &str = "vard-tab-strip";
 pub const WORKSPACE_BAR_KEY: &str = "vard-workspace-bar";
@@ -1118,6 +1119,24 @@ impl DesktopApp {
                     tx,
                 );
             }
+            ContextMenuAction::PaneToggleReadOnlyLock(pane_id) => {
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::TogglePaneReadOnlyLock { pane_id }),
+                    tx,
+                );
+            }
+            ContextMenuAction::PaneTimedUnlockWrites {
+                pane_id,
+                duration_secs,
+            } => {
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::TimedUnlockPaneWrites {
+                        pane_id,
+                        duration_secs,
+                    }),
+                    tx,
+                );
+            }
             ContextMenuAction::PaneToggleHostAutoRecord {
                 host_id,
                 next_policy,
@@ -1342,6 +1361,10 @@ pub fn poll(app: &mut DesktopApp, now: f64, tx: &mut Tx) -> bool {
         .is_some_and(feature_terminal_surface::TerminalSurfaceState::is_find_capturing);
     let was_snippet_editor_open = app.app_state.snippets.is_editor_open();
     let mut changed = app.step_tick(now, app.last_dark);
+    if let Some(remaining) = app.app_state.next_timed_unlock_wake_secs(now) {
+        let step = remaining.clamp(0.05, 1.0);
+        tx.wake_after(std::time::Duration::from_secs_f64(step));
+    }
     if app.maybe_schedule_auto_update_check(now) {
         changed = true;
     }
@@ -1412,13 +1435,15 @@ pub fn on_key(app: &mut DesktopApp, event: &KeyEvent, tx: &mut Tx) -> bool {
 /// reach the active terminal PTY or custom modal editor unless a native Rune `TextInput`/`TextArea`
 /// currently owns text focus.
 pub fn on_key_capture(app: &mut DesktopApp, event: &KeyEvent, tx: &mut Tx) -> bool {
+    let agent_sign_modal = app.app_state.auth_dialog.is_agent_sign_request_open();
     let escape_on_confirm_modal = event.key == Key::Escape
         && (app.app_state.audit_view.open
+            || app.app_state.auth_dialog.is_open()
             || app.app_state.shell_ui.plugin_trust_dialog.is_some()
             || app.app_state.shell_ui.delete_confirm.is_some()
             || app.app_state.shell_ui.update_restart_confirm.is_some()
             || app.app_state.shell_ui.workspace_preset_modal.is_some());
-    if tx.text_focused() && !escape_on_confirm_modal {
+    if tx.text_focused() && !escape_on_confirm_modal && !agent_sign_modal {
         return false;
     }
     on_key(app, event, tx)
@@ -2196,12 +2221,18 @@ pub(crate) fn build_pane_element(
     });
     let recording_elapsed_secs =
         crate::tick::TickHost::pane_recording_elapsed_secs(&app.host, pane_id);
+    let read_only_locked = app.app_state.is_pane_read_only_locked(pane_id);
+    let write_unlock_remaining_secs = app
+        .app_state
+        .pane_write_unlock_remaining(pane_id, app.last_now);
     let actions = PaneHeaderActions {
         is_split,
         is_zoomed,
         broadcast_selected,
         broadcast_has_prod,
         recording_elapsed_secs,
+        read_only_locked,
+        write_unlock_remaining_secs,
         jump_label,
         rtt_label: None,
         cert_summary: all_hosts
@@ -2214,6 +2245,13 @@ pub(crate) fn build_pane_element(
                 tx.instant();
             })
         }),
+        on_toggle_read_only_lock: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
+            app.dispatch_input(
+                TickInput::Command(AppCommand::TogglePaneReadOnlyLock { pane_id }),
+                tx,
+            );
+            tx.instant();
+        })),
         on_toggle_recording: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
             app.dispatch_input(
                 TickInput::Command(AppCommand::TogglePaneRecording { pane_id }),
@@ -2361,6 +2399,35 @@ pub(crate) fn build_pane_element(
                                 host_id,
                                 next_policy,
                             }
+                        },
+                    },
+                    ContextMenuEntry::Action {
+                        label: if app.app_state.is_pane_read_only_locked(pane_id) {
+                            "解除只读锁定".to_owned()
+                        } else {
+                            "锁定为只读".to_owned()
+                        },
+                        kbd: None,
+                        danger: false,
+                        disabled: false,
+                        action: ContextMenuAction::PaneToggleReadOnlyLock(pane_id),
+                    },
+                    ContextMenuEntry::Action {
+                        label: if app
+                            .app_state
+                            .pane_write_unlock_remaining(pane_id, app.last_now)
+                            .is_some()
+                        {
+                            "重新临时解锁 10 分钟".to_owned()
+                        } else {
+                            "临时解锁 10 分钟".to_owned()
+                        },
+                        kbd: None,
+                        danger: false,
+                        disabled: !app.app_state.is_pane_read_only_locked(pane_id),
+                        action: ContextMenuAction::PaneTimedUnlockWrites {
+                            pane_id,
+                            duration_secs: crate::tick::PANE_TIMED_UNLOCK_DURATION_SECS,
                         },
                     },
                     ContextMenuEntry::Action {
@@ -3304,6 +3371,45 @@ fn build_bottom_status_footer(app: &DesktopApp, tokens: &EnvironmentTokens) -> E
         }),
     );
 
+    let readonly_cue = main_pane_id.and_then(|pid| {
+        if !app.app_state.is_pane_read_only_locked(pid) {
+            return None;
+        }
+        let (cue_label, cue_color, cue_bg, cue_icon) =
+            match app.app_state.pane_write_unlock_remaining(pid, app.last_now) {
+                Some(secs) => (
+                    format!("临时解锁 {:02}:{:02}", secs / 60, secs % 60),
+                    tokens.warn_fg,
+                    tokens.warn_bg,
+                    &icons::LOCK_OPEN,
+                ),
+                None => (
+                    "只读锁定".to_owned(),
+                    tokens.err_fg,
+                    tokens.err_bg,
+                    &icons::LOCK,
+                ),
+            };
+        Some(
+            el().key(READONLY_STATUS_CUE_KEY)
+                .role("status")
+                .label(cue_label.clone())
+                .px(6.0)
+                .py(1.5)
+                .radius(4.0)
+                .gap(4.0)
+                .items_center()
+                .fill(cue_bg)
+                .child(icon(cue_icon, 10.5).color(cue_color))
+                .child(
+                    text(cue_label)
+                        .font(TextStyle::new(10.0, 600.0).mono())
+                        .color(cue_color)
+                        .single_line(),
+                ),
+        )
+    });
+
     let guard_color = if guard_env == Environment::Prod {
         tokens.err_fg
     } else {
@@ -3323,32 +3429,36 @@ fn build_bottom_status_footer(app: &DesktopApp, tokens: &EnvironmentTokens) -> E
             .color(guard_color),
         );
 
+    let mut footer_row = row()
+        .key(BOTTOM_FOOTER_KEY)
+        .w_full()
+        .h(26.0)
+        .px(12.0)
+        .gap(8.0)
+        .items_center()
+        .fill(tokens.chrome_bg)
+        .clip_soft(0.0)
+        .child(env_status_cue)
+        .child(v_divider(tokens, 12.0))
+        .child(transport_btn)
+        .child(v_divider(tokens, 12.0))
+        .child(cwd_text)
+        .child(spacer())
+        .child(metrics_summary);
+    if let Some(cue) = readonly_cue {
+        footer_row = footer_row.child(v_divider(tokens, 12.0)).child(cue);
+    }
+    let footer_row = footer_row
+        .child(v_divider(tokens, 12.0))
+        .child(audit_view::trigger(app, tokens))
+        .child(v_divider(tokens, 12.0))
+        .child(guard_cue);
+
     col()
         .key("vard-bottom-footer-shell")
         .w_full()
         .child(el().w_full().h(1.0).fill(tokens.border_hairline))
-        .child(
-            row()
-                .key(BOTTOM_FOOTER_KEY)
-                .w_full()
-                .h(26.0)
-                .px(12.0)
-                .gap(8.0)
-                .items_center()
-                .fill(tokens.chrome_bg)
-                .clip_soft(0.0)
-                .child(env_status_cue)
-                .child(v_divider(tokens, 12.0))
-                .child(transport_btn)
-                .child(v_divider(tokens, 12.0))
-                .child(cwd_text)
-                .child(spacer())
-                .child(metrics_summary)
-                .child(v_divider(tokens, 12.0))
-                .child(audit_view::trigger(app, tokens))
-                .child(v_divider(tokens, 12.0))
-                .child(guard_cue),
-        )
+        .child(footer_row)
 }
 
 pub fn view(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
@@ -4066,6 +4176,7 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                 plugin_status: &plugin_status,
                 plugin_ui: &app.app_state.shell_ui.plugin_settings_ui,
                 prod_auto_record_sessions: app.host.prod_auto_record_sessions(),
+                prod_read_only_default: app.host.prod_read_only_default(),
                 keybind_overrides: &app.app_state.keybind_overrides,
                 keybinds_ui: &app.app_state.shell_ui.keybinds_ui,
                 update_settings: &app.app_state.update_settings,
@@ -4290,10 +4401,22 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                     .map(|s| s.host_label.clone())
                     .unwrap_or_else(|| "SSH 主机".to_owned())
             });
+        let auth_env = app
+            .app_state
+            .auth_dialog
+            .active_host_id()
+            .map(|hid| app.host.resolve_host_environment(hid))
+            .unwrap_or_else(|| {
+                app.host
+                    .active_summary()
+                    .map(|s| s.environment)
+                    .unwrap_or(Environment::Dev)
+            });
         let overlays_before_dialog = overlays.len();
         auth_dialog::build_auth_dialog(
             &app.app_state.auth_dialog,
             &auth_host_label,
+            auth_env,
             tokens,
             |app: &mut DesktopApp| &mut app.app_state.auth_dialog,
             |app: &mut DesktopApp, action| {

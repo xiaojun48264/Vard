@@ -24,6 +24,11 @@ pub const AUTH_DIALOG_PANEL_KEY: &str = "auth-challenge-dialog";
 pub const AUTH_FIDO2_TOUCH_BOX_KEY: &str = "auth-fido2-touch-box";
 pub const AUTH_FIDO2_TOUCH_CANCEL_BTN_KEY: &str = "auth-fido2-touch-cancel-btn";
 pub const AUTH_FIDO2_TOUCH_CONFIRM_BTN_KEY: &str = "auth-fido2-touch-confirm-btn";
+pub const AUTH_AGENT_SIGN_BOX_KEY: &str = "auth-agent-sign-box";
+pub const AUTH_AGENT_SIGN_ENV_BADGE_KEY: &str = "auth-agent-sign-env-badge";
+pub const AUTH_AGENT_SIGN_REJECT_BTN_KEY: &str = "auth-agent-sign-reject-btn";
+pub const AUTH_AGENT_SIGN_ONCE_BTN_KEY: &str = "auth-agent-sign-once-btn";
+pub const AUTH_AGENT_SIGN_SESSION_BTN_KEY: &str = "auth-agent-sign-session-btn";
 
 /// User actions dispatched from the `AuthChallenge` modal dialog during `React`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +37,10 @@ pub enum AuthDialogAction {
     AcceptTofu,
     /// Confirms an interactive `Fido2Touch` prompt (software/HID authenticator).
     AcceptFido2Touch,
+    /// Approves exactly one forwarded-agent `AgentSignRequest` signature.
+    ApproveAgentSignOnce,
+    /// Approves all future forwarded-agent signatures for the key in this **Transport Session**.
+    ApproveAgentSignSession,
     /// Step 1 of overriding a `HostKeyMismatch` warning.
     ArmMismatchOverride,
     /// Step 2 of overriding a `HostKeyMismatch` warning (only effective once armed).
@@ -102,6 +111,15 @@ impl AuthDialogState {
         self.active.as_ref().map(|a| a.host_id)
     }
 
+    /// Returns `true` while a forwarded SSH Agent signing confirmation is active. This modal has
+    /// no text input, so every key must be trapped exclusively (Enter never approves; Esc rejects).
+    pub fn is_agent_sign_request_open(&self) -> bool {
+        matches!(
+            self.active.as_ref().map(|a| &a.kind),
+            Some(AuthChallengeKind::AgentSignRequest { .. })
+        )
+    }
+
     pub fn secret_len(&self) -> usize {
         self.secret_input.chars().count()
     }
@@ -155,6 +173,28 @@ impl AuthDialogState {
                     return false;
                 }
                 self.finish_active(AuthResponse::Accept);
+                true
+            }
+            AuthDialogAction::ApproveAgentSignOnce => {
+                let is_agent_sign = matches!(
+                    self.active.as_ref().map(|a| &a.kind),
+                    Some(AuthChallengeKind::AgentSignRequest { .. })
+                );
+                if !is_agent_sign {
+                    return false;
+                }
+                self.finish_active(AuthResponse::Accept);
+                true
+            }
+            AuthDialogAction::ApproveAgentSignSession => {
+                let is_agent_sign = matches!(
+                    self.active.as_ref().map(|a| &a.kind),
+                    Some(AuthChallengeKind::AgentSignRequest { .. })
+                );
+                if !is_agent_sign {
+                    return false;
+                }
+                self.finish_active(AuthResponse::ApproveSession);
                 true
             }
             AuthDialogAction::ArmMismatchOverride => {
@@ -242,6 +282,8 @@ impl AuthDialogState {
                 | AuthChallengeKind::Fido2Pin { .. } => {
                     self.apply_action(AuthDialogAction::SubmitSecret)
                 }
+                // Enter must NEVER auto-approve a forwarded SSH Agent signature request.
+                AuthChallengeKind::AgentSignRequest { .. } => true,
             },
             TerminalKey::Backspace => {
                 if self.accepts_secret_text() {
@@ -325,6 +367,17 @@ impl AuthDialogState {
                     active.host_id,
                     app_kernel::audit::AuditKind::KnownHostOverride,
                 )),
+                (
+                    AuthChallengeKind::AgentSignRequest { .. },
+                    AuthResponse::Accept | AuthResponse::ApproveSession,
+                ) => Some((
+                    active.host_id,
+                    app_kernel::audit::AuditKind::AgentForwardApproved,
+                )),
+                (AuthChallengeKind::AgentSignRequest { .. }, AuthResponse::Reject) => Some((
+                    active.host_id,
+                    app_kernel::audit::AuditKind::AgentForwardRejected,
+                )),
                 _ => None,
             };
             active.send_reply(response);
@@ -348,6 +401,7 @@ impl AuthDialogState {
 pub fn build_auth_dialog<S: 'static>(
     state: &AuthDialogState,
     host_label: &str,
+    environment: app_kernel::Environment,
     tokens: &EnvironmentTokens,
     get_mut: impl Fn(&mut S) -> &mut AuthDialogState + Copy + 'static,
     on_action: impl Fn(&mut S, AuthDialogAction) + Copy + 'static,
@@ -679,6 +733,130 @@ pub fn build_auth_dialog<S: 'static>(
                 on_action,
                 layer,
             );
+        }
+        AuthChallengeKind::AgentSignRequest {
+            key_fingerprint,
+            key_comment,
+        } => {
+            let env_badge = EnvironmentTokens::badge_for(environment, tokens.dark);
+            let env_label = if environment == app_kernel::Environment::Prod {
+                format!("{} · 生产环境", env_badge.label)
+            } else {
+                env_badge.label.to_owned()
+            };
+            let comment_text = key_comment
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .unwrap_or("无注释")
+                .to_owned();
+
+            let info_box = col()
+                .key(AUTH_AGENT_SIGN_BOX_KEY)
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .gap(8.0)
+                .radius(8.0)
+                .fill(tokens.surface_bg)
+                .border(1.0, tokens.border_hairline)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(text("请求主机").font(label_style).color(tokens.fg_muted))
+                        .child(spacer())
+                        .child(
+                            text(host_label.to_owned())
+                                .font(mono_style)
+                                .color(tokens.terminal_fg),
+                        )
+                        .child(
+                            el().key(AUTH_AGENT_SIGN_ENV_BADGE_KEY)
+                                .px(6.0)
+                                .py(1.5)
+                                .radius(4.0)
+                                .fill(env_badge.bg)
+                                .child(
+                                    text(env_label)
+                                        .font(TextStyle::new(9.5, 600.0).mono())
+                                        .color(env_badge.fg)
+                                        .single_line(),
+                                ),
+                        ),
+                )
+                .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+                .child(
+                    col()
+                        .w_full()
+                        .gap(2.0)
+                        .child(text("密钥指纹").font(label_style).color(tokens.fg_muted))
+                        .child(
+                            text(key_fingerprint.clone())
+                                .font(mono_style)
+                                .color(tokens.terminal_fg)
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .gap(2.0)
+                        .child(text("密钥注释").font(label_style).color(tokens.fg_muted))
+                        .child(
+                            text(comment_text)
+                                .font(mono_style)
+                                .color(tokens.fg_secondary)
+                                .wrap(),
+                        ),
+                );
+
+            let footer = row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    Button::new("拒绝")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(move |s: &mut S| on_action(s, AuthDialogAction::Reject))
+                        .build(kit)
+                        .key(AUTH_AGENT_SIGN_REJECT_BTN_KEY),
+                )
+                .child(spacer())
+                .child(
+                    Button::new("仅本次允许")
+                        .variant(ButtonVariant::Outline)
+                        .on_press(move |s: &mut S| {
+                            on_action(s, AuthDialogAction::ApproveAgentSignOnce)
+                        })
+                        .build(kit)
+                        .key(AUTH_AGENT_SIGN_ONCE_BTN_KEY),
+                )
+                .child(
+                    Button::new("本会话始终允许")
+                        .variant(ButtonVariant::Contrast)
+                        .on_press(move |s: &mut S| {
+                            on_action(s, AuthDialogAction::ApproveAgentSignSession)
+                        })
+                        .build(kit)
+                        .key(AUTH_AGENT_SIGN_SESSION_BTN_KEY),
+                );
+
+            Dialog::new(AUTH_DIALOG_KEY, "确认 SSH Agent 签名请求")
+                .open(true)
+                .click_outside(false)
+                .fit()
+                .width(520.0)
+                .body_padded(true)
+                .body_scrollable(true)
+                .description(format!(
+                    "远端主机 {host_label} 请求使用本机 SSH Agent 私钥签名。请核对请求来源与密钥后决定是否允许。"
+                ))
+                .child(info_box)
+                .footer(footer)
+                .on_close(move |s: &mut S| on_action(s, AuthDialogAction::Reject))
+                .build(kit, layer);
         }
     }
 }

@@ -139,6 +139,9 @@ impl WorkspaceHost for FakeTunnelTickHost {
 }
 
 impl VaultHost for FakeTunnelTickHost {
+    fn prod_read_only_default(&self) -> bool {
+        false
+    }
     fn vault_status(&self) -> VaultStatusProjection {
         VaultStatusProjection {
             lock_state: VaultLockState::Unlocked {

@@ -242,6 +242,10 @@ pub struct VaultSettings {
     /// (defaults to `false`: manual start/stop by default).
     #[serde(default)]
     pub prod_auto_record_sessions: bool,
+    /// Whether newly opened `prod` **Panes** start read-only locked by default (zero-trust
+    /// default-on; existing **Panes** keep their explicit lock state).
+    #[serde(default = "default_true")]
+    pub prod_read_only_default: bool,
     /// Optional custom directory for `.cast` session recordings (`None` defaults to
     /// `~/.vard/recordings`).
     #[serde(default)]
@@ -273,6 +277,7 @@ impl Default for VaultSettings {
             terminal_appearance: TerminalAppearanceSettings::default(),
             command_alert_threshold_secs: DEFAULT_COMMAND_ALERT_THRESHOLD_SECS,
             prod_auto_record_sessions: false,
+            prod_read_only_default: true,
             session_log_dir: None,
             keybind_overrides: KeybindOverrides::new(),
             update: UpdateSettings::default(),

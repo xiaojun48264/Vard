@@ -1,6 +1,7 @@
 //! SSH2 transport core (`russh`), `known_hosts` verification, `AuthChallenge` handshake bridge,
 //! bounded `64 x 16 KiB` backpressure, and M1 local loopback source.
 
+pub mod agent_proxy;
 pub mod cert;
 pub mod error;
 pub mod fido2;
@@ -123,20 +124,30 @@ pub enum AuthChallengeKind {
     Fido2Pin {
         device_label: String,
     },
+    /// Remote host (via a forwarded SSH Agent **Channel**) requested that Vard sign a payload
+    /// using a local agent key. Requires explicit interactive approval (`ssh-add -c` style).
+    AgentSignRequest {
+        key_fingerprint: String,
+        key_comment: Option<String>,
+    },
 }
 
 /// User response to an `AuthChallenge`.
 #[derive(Clone, PartialEq, Eq)]
 pub enum AuthResponse {
-    /// Accepts a `HostKeyTofu` challenge (never accepted for `HostKeyMismatch`).
+    /// Accepts a `HostKeyTofu` / `Fido2Touch` challenge, or approves one single
+    /// `AgentSignRequest` signature (never accepted for `HostKeyMismatch`).
     Accept,
-    /// Rejects the challenge and aborts the handshake safely.
+    /// Rejects the challenge and aborts the handshake safely (or rejects one agent signature).
     Reject,
     /// Supplies a secret (`Passphrase`, `KeyboardInteractive`, or `Totp`).
     Secret(String),
     /// Explicit second-step override for `HostKeyMismatch`, replacing the conflicting entry in
     /// `known_hosts`.
     ConfirmHostKeyOverride,
+    /// Approves all future `AgentSignRequest` signatures for the same key within this
+    /// **Transport Session**.
+    ApproveSession,
 }
 
 impl fmt::Debug for AuthResponse {
@@ -146,6 +157,7 @@ impl fmt::Debug for AuthResponse {
             Self::Reject => f.write_str("Reject"),
             Self::Secret(_) => f.debug_tuple("Secret").field(&"<redacted>").finish(),
             Self::ConfirmHostKeyOverride => f.write_str("ConfirmHostKeyOverride"),
+            Self::ApproveSession => f.write_str("ApproveSession"),
         }
     }
 }

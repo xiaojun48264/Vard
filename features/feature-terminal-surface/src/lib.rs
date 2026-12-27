@@ -89,6 +89,11 @@ pub fn pane_meta_key(pane_id: PaneId) -> String {
     format!("pane-{}-meta", pane_id.0)
 }
 
+/// Returns a stable Rune element key for a specific **Pane**'s read-only lock toggle/status pill.
+pub fn pane_readonly_btn_key(pane_id: PaneId) -> String {
+    format!("pane-{}-readonly-btn", pane_id.0)
+}
+
 pub const VIEWPORT_PAD_X: f32 = 12.0;
 pub const VIEWPORT_PAD_Y: f32 = 10.0;
 
@@ -348,11 +353,14 @@ pub struct PaneHeaderActions {
     pub broadcast_selected: bool,
     pub broadcast_has_prod: bool,
     pub recording_elapsed_secs: Option<u64>,
+    pub read_only_locked: bool,
+    pub write_unlock_remaining_secs: Option<u64>,
     pub rtt_label: Option<String>,
     pub jump_label: Option<String>,
     pub cert_summary: Option<SshCertSummary>,
     pub on_toggle_broadcast: Option<TxHandler>,
     pub on_toggle_recording: Option<TxHandler>,
+    pub on_toggle_read_only_lock: Option<TxHandler>,
     pub on_find: Option<TxHandler>,
     pub on_clear: Option<TxHandler>,
     pub on_split: Option<TxHandler>,
@@ -1930,7 +1938,7 @@ impl TerminalSurfaceState {
         &self,
         summary: &PaneSummary,
         tokens: &EnvironmentTokens,
-        actions: PaneHeaderActions,
+        mut actions: PaneHeaderActions,
     ) -> El {
         let host_style = TextStyle::new(11.5, 500.0).mono();
         let badge_style = TextStyle::new(9.5, 600.0).mono();
@@ -1977,6 +1985,54 @@ impl TerminalSurfaceState {
             .child(env_dot)
             .child(title_label)
             .child(environment_badge);
+
+        let mut lock_handler = actions.on_toggle_read_only_lock.take();
+        if actions.read_only_locked
+            && let Some(on_lock) = lock_handler.take()
+        {
+            let (lock_label, lock_bg, lock_fg, lock_a11y, lock_icon) =
+                match actions.write_unlock_remaining_secs {
+                    Some(secs) => (
+                        format!("临时解锁 {:02}:{:02}", secs / 60, secs % 60),
+                        tokens.warn_bg,
+                        tokens.warn_fg,
+                        format!(
+                            "只读锁定已临时解锁，剩余 {:02}:{:02}（点击重新锁定）",
+                            secs / 60,
+                            secs % 60
+                        ),
+                        &icons::LOCK_OPEN,
+                    ),
+                    None => (
+                        "只读".to_owned(),
+                        tokens.err_bg,
+                        tokens.err_fg,
+                        "只读锁定已开启（点击解除）".to_owned(),
+                        &icons::LOCK,
+                    ),
+                };
+            left_group = left_group.child(
+                el().key(pane_readonly_btn_key(self.pane_id))
+                    .role("button")
+                    .label(lock_a11y)
+                    .h(20.0)
+                    .px(6.0)
+                    .radius(4.0)
+                    .gap(4.0)
+                    .items_center()
+                    .justify_center()
+                    .fill(lock_bg)
+                    .hover_fill(tokens.hover_bg)
+                    .on_press(on_lock)
+                    .child(icon(lock_icon, 10.5).color(lock_fg))
+                    .child(
+                        text(lock_label)
+                            .font(TextStyle::new(9.5, 600.0).mono())
+                            .color(lock_fg)
+                            .single_line(),
+                    ),
+            );
+        }
 
         if actions.broadcast_selected {
             let (bc_bg, bc_fg) = if actions.broadcast_has_prod {
@@ -2082,7 +2138,21 @@ impl TerminalSurfaceState {
             btn
         };
 
-        let mut right_group = row().gap(3.0).items_center().child(meta_label);
+        let mut right_group = row().gap(3.0).items_center();
+        if !actions.read_only_locked {
+            right_group = right_group.child(meta_label);
+        }
+        if !actions.read_only_locked
+            && let Some(on_lock) = lock_handler
+        {
+            right_group = right_group.child(ghost_icon_btn(
+                pane_readonly_btn_key(self.pane_id),
+                "锁定为只读",
+                &icons::LOCK,
+                false,
+                Some(on_lock),
+            ));
+        }
 
         if let Some(on_rec) = actions.on_toggle_recording {
             let is_rec = actions.recording_elapsed_secs.is_some();

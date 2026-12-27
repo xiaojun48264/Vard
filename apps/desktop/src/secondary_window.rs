@@ -440,9 +440,17 @@ pub fn build_detached_window_view(
         let auth_host_label = focused_summary
             .map(|s| s.host_label.clone())
             .unwrap_or_else(|| "SSH 主机".to_owned());
+        let auth_env = app
+            .app_state
+            .auth_dialog
+            .active_host_id()
+            .map(|hid| app.host.resolve_host_environment(hid))
+            .or_else(|| focused_summary.map(|s| s.environment))
+            .unwrap_or(app_kernel::Environment::Dev);
         crate::auth_dialog::build_auth_dialog(
             &app.app_state.auth_dialog,
             &auth_host_label,
+            auth_env,
             &tokens,
             |app: &mut DesktopApp| &mut app.app_state.auth_dialog,
             |app: &mut DesktopApp, action| {

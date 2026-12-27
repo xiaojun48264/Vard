@@ -519,6 +519,11 @@ pub trait VaultHost {
     fn prod_auto_record_sessions(&self) -> bool {
         false
     }
+    /// Whether newly opened `prod` **Panes** start read-only locked by default (zero-trust
+    /// default-on policy persisted in `VaultSettings`).
+    fn prod_read_only_default(&self) -> bool {
+        true
+    }
     /// Optional configured directory for asciinema v2 `.cast` session recordings.
     fn session_log_dir(&self) -> Option<String> {
         None

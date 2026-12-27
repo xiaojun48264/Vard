@@ -332,6 +332,9 @@ impl WorkspaceHost for FakeExtensionsHost {
 }
 
 impl VaultHost for FakeExtensionsHost {
+    fn prod_read_only_default(&self) -> bool {
+        false
+    }
     fn vault_status(&self) -> VaultStatusProjection {
         VaultStatusProjection {
             lock_state: VaultLockState::Unlocked {

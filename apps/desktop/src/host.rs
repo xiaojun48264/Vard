@@ -993,6 +993,23 @@ impl DesktopHost {
         format!("Host #{}", host_id.0)
     }
 
+    /// Resolves the **Environment** for `host_id` (used by `AuthDialog` so agent-forwarding sign
+    /// prompts display the true requesting **Host**'s environment badge).
+    pub fn resolve_host_environment(&self, host_id: HostId) -> Environment {
+        if let Some(pane) = self.panes.values().find(|p| p.summary.host_id == host_id) {
+            return pane.summary.environment;
+        }
+        if let Some(host) = self
+            .vault
+            .host_summaries()
+            .into_iter()
+            .find(|h| h.host_id == host_id)
+        {
+            return host.environment;
+        }
+        self.default_environment
+    }
+
     fn audit_identity(&self, id: HostId) -> (String, Environment) {
         if let Some(host) = self.host_summaries().into_iter().find(|h| h.host_id == id) {
             return (host.alias, host.environment);
@@ -1656,6 +1673,10 @@ impl VaultHost for DesktopHost {
 
     fn prod_auto_record_sessions(&self) -> bool {
         self.vault.prod_auto_record_sessions()
+    }
+
+    fn prod_read_only_default(&self) -> bool {
+        self.vault.prod_read_only_default()
     }
 
     fn session_log_dir(&self) -> Option<String> {
