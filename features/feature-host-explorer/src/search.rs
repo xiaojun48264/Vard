@@ -2,9 +2,9 @@
 
 use std::collections::HashMap;
 
-use app_kernel::{Environment, GroupId, HostSummary};
+use app_kernel::{Environment, GroupId, HostSummary, PluginCommandContribution};
 
-use crate::{FilterPill, QuickConnectMatch};
+use crate::{FilterPill, QuickConnectCommandMatch, QuickConnectEntry, QuickConnectMatch};
 
 #[derive(Debug, Default)]
 struct ParsedQuery {
@@ -133,6 +133,123 @@ pub fn compute_quick_connect_matches(
     });
 
     matches
+}
+
+/// Computes deterministic fuzzy matches across both **Hosts** and trusted external plugin
+/// `Cmd/Ctrl+K` commands, returning host matches, command matches, and the unified ordered entry
+/// list for keyboard navigation and rendering.
+pub fn compute_quick_connect_entries(
+    hosts: &[HostSummary],
+    group_paths: &HashMap<GroupId, String>,
+    plugin_commands: &[PluginCommandContribution],
+    query: &str,
+    active_pills: &[FilterPill],
+) -> (
+    Vec<QuickConnectMatch>,
+    Vec<QuickConnectCommandMatch>,
+    Vec<QuickConnectEntry>,
+) {
+    let host_matches = compute_quick_connect_matches(hosts, group_paths, query, active_pills);
+    let parsed = parse_query(query, active_pills);
+
+    let host_only_filters = !parsed.environments.is_empty()
+        || parsed.require_jump_chain
+        || !parsed.tag_filters.is_empty();
+
+    let mut command_matches = Vec::new();
+    if !host_only_filters {
+        for cmd in plugin_commands {
+            let mut total_score: i32 = 0;
+            let mut all_terms_matched = true;
+            for term in &parsed.terms {
+                if let Some(term_score) = score_plugin_command_term(term, cmd) {
+                    total_score = total_score.saturating_add(term_score);
+                } else {
+                    all_terms_matched = false;
+                    break;
+                }
+            }
+            if !all_terms_matched {
+                continue;
+            }
+            command_matches.push(QuickConnectCommandMatch {
+                command: cmd.clone(),
+                score: total_score,
+            });
+        }
+    }
+
+    command_matches.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| {
+                a.command
+                    .title
+                    .to_ascii_lowercase()
+                    .cmp(&b.command.title.to_ascii_lowercase())
+            })
+            .then_with(|| a.command.plugin_id.cmp(&b.command.plugin_id))
+            .then_with(|| a.command.command_id.cmp(&b.command.command_id))
+    });
+
+    let mut entries = Vec::with_capacity(host_matches.len() + command_matches.len());
+    if parsed.terms.is_empty() {
+        for m in &host_matches {
+            entries.push(QuickConnectEntry::Host(m.clone()));
+        }
+        for c in &command_matches {
+            entries.push(QuickConnectEntry::PluginCommand(c.clone()));
+        }
+    } else {
+        for m in &host_matches {
+            entries.push(QuickConnectEntry::Host(m.clone()));
+        }
+        for c in &command_matches {
+            entries.push(QuickConnectEntry::PluginCommand(c.clone()));
+        }
+        entries.sort_by(|a, b| {
+            let (a_score, a_kind_rank, a_label) = match a {
+                QuickConnectEntry::Host(m) => (m.score, 0u8, m.host.label.to_ascii_lowercase()),
+                QuickConnectEntry::PluginCommand(c) => {
+                    (c.score, 1u8, c.command.title.to_ascii_lowercase())
+                }
+            };
+            let (b_score, b_kind_rank, b_label) = match b {
+                QuickConnectEntry::Host(m) => (m.score, 0u8, m.host.label.to_ascii_lowercase()),
+                QuickConnectEntry::PluginCommand(c) => {
+                    (c.score, 1u8, c.command.title.to_ascii_lowercase())
+                }
+            };
+            b_score
+                .cmp(&a_score)
+                .then_with(|| a_kind_rank.cmp(&b_kind_rank))
+                .then_with(|| a_label.cmp(&b_label))
+        });
+    }
+
+    (host_matches, command_matches, entries)
+}
+
+fn score_plugin_command_term(term: &str, cmd: &PluginCommandContribution) -> Option<i32> {
+    let mut best: Option<i32> = None;
+    let mut consider = |field: &str, weight: i32| {
+        if let Some(s) = fuzzy_score(term, field) {
+            let weighted = s.saturating_add(weight);
+            best = Some(best.map_or(weighted, |cur| cur.max(weighted)));
+        }
+    };
+
+    consider(&cmd.title, 65);
+    consider(&cmd.command_id, 50);
+    for kw in &cmd.keywords {
+        consider(kw, 45);
+    }
+    if !cmd.subtitle.is_empty() {
+        consider(&cmd.subtitle, 30);
+    }
+    consider(&cmd.plugin_id, 20);
+
+    best
 }
 
 fn score_host_term(term: &str, host: &HostSummary, group_path: Option<&str>) -> Option<i32> {

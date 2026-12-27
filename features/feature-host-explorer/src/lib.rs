@@ -14,14 +14,15 @@ use std::path::{Path, PathBuf};
 
 use app_kernel::{
     AppCommand, AppEvent, Environment, GroupId, HostAuthMode, HostDraft, HostExplorerHost,
-    HostGroupSummary, HostId, HostProxyMode, HostSummary, OpenHostTarget, VaultHost,
+    HostGroupSummary, HostId, HostProxyMode, HostSummary, OpenHostTarget,
+    PluginCommandContribution, VaultHost,
 };
 use rune::TextEdit;
 use rune_kit::shell::PaneState;
 use vt_core::{TerminalKey, TerminalModifiers};
 
 pub use editor::{GroupEditorState, HostEditorState, TotpPreviewState};
-pub use search::{compute_quick_connect_matches, fuzzy_score};
+pub use search::{compute_quick_connect_entries, compute_quick_connect_matches, fuzzy_score};
 pub use view::{
     HOST_EDITOR_ADVANCED_BODY_KEY, HOST_EDITOR_ADVANCED_TOGGLE_KEY, HOST_EDITOR_AUTH_AGENT_BTN_KEY,
     HOST_EDITOR_AUTH_FIDO2_BTN_KEY, HOST_EDITOR_AUTH_INDICATOR_KEY,
@@ -48,7 +49,7 @@ pub use view::{
     QUICK_CONNECT_PILL_STAGING_KEY, QUICK_CONNECT_QUERY_KEY, SIDEBAR_ROW_HEIGHT,
     build_host_editor_overlay, build_host_sidebar, build_host_sidebar_with_callbacks,
     build_quick_connect_overlay, host_group_delete_btn_key, host_tree_row_key,
-    quick_connect_item_id,
+    quick_connect_command_item_id, quick_connect_item_id,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -94,6 +95,19 @@ pub struct QuickConnectMatch {
     pub score: i32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuickConnectCommandMatch {
+    pub command: PluginCommandContribution,
+    pub score: i32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(clippy::large_enum_variant)]
+pub enum QuickConnectEntry {
+    Host(QuickConnectMatch),
+    PluginCommand(QuickConnectCommandMatch),
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum HostEditorField {
     #[default]
@@ -134,6 +148,11 @@ pub enum HostExplorerAction {
         host_id: HostId,
         target: OpenHostTarget,
     },
+    ChooseQuickConnectPluginCommand {
+        plugin_id: String,
+        command_id: String,
+    },
+    ChooseQuickConnectItemId(String),
     OpenNewHostEditor {
         group_id: Option<GroupId>,
     },
@@ -192,6 +211,9 @@ pub struct HostExplorerState {
     active_pills: Vec<FilterPill>,
     quick_connect_active: usize,
     quick_connect_matches: Vec<QuickConnectMatch>,
+    plugin_commands: Vec<PluginCommandContribution>,
+    quick_connect_command_matches: Vec<QuickConnectCommandMatch>,
+    quick_connect_entries: Vec<QuickConnectEntry>,
     editor: HostEditorState,
     group_editor: GroupEditorState,
     last_feedback: Option<String>,
@@ -224,6 +246,9 @@ impl HostExplorerState {
             active_pills: Vec::new(),
             quick_connect_active: 0,
             quick_connect_matches: Vec::new(),
+            plugin_commands: Vec::new(),
+            quick_connect_command_matches: Vec::new(),
+            quick_connect_entries: Vec::new(),
             editor: HostEditorState::default(),
             group_editor: GroupEditorState::default(),
             last_feedback: None,
@@ -298,26 +323,32 @@ impl HostExplorerState {
             &self.last_sidebar_filter,
         );
         let group_paths = tree::build_group_paths(&self.groups);
-        let next_matches = search::compute_quick_connect_matches(
-            &self.hosts,
-            &group_paths,
-            &self.quick_connect_query,
-            &self.active_pills,
-        );
+        let (next_matches, next_command_matches, next_entries) =
+            search::compute_quick_connect_entries(
+                &self.hosts,
+                &group_paths,
+                &self.plugin_commands,
+                &self.quick_connect_query,
+                &self.active_pills,
+            );
 
-        let clamped_active = if next_matches.is_empty() {
+        let clamped_active = if next_entries.is_empty() {
             0
         } else {
-            self.quick_connect_active.min(next_matches.len() - 1)
+            self.quick_connect_active.min(next_entries.len() - 1)
         };
 
         let changed = source_changed
             || next_tree != self.tree_rows
             || next_matches != self.quick_connect_matches
+            || next_command_matches != self.quick_connect_command_matches
+            || next_entries != self.quick_connect_entries
             || clamped_active != self.quick_connect_active;
 
         self.tree_rows = next_tree;
         self.quick_connect_matches = next_matches;
+        self.quick_connect_command_matches = next_command_matches;
+        self.quick_connect_entries = next_entries;
         self.quick_connect_active = clamped_active;
 
         changed
@@ -406,8 +437,31 @@ impl HostExplorerState {
         self.hosts.len()
     }
 
+    /// Replaces read-only `Cmd/Ctrl+K` command contributions projected from trusted external
+    /// plugins (`app-kernel` seam; zero horizontal Tier-2 dependencies).
+    pub fn set_plugin_commands(&mut self, commands: Vec<PluginCommandContribution>) -> bool {
+        if self.plugin_commands == commands {
+            return false;
+        }
+        self.plugin_commands = commands;
+        self.derive_dirty = true;
+        true
+    }
+
+    pub fn plugin_commands(&self) -> &[PluginCommandContribution] {
+        &self.plugin_commands
+    }
+
     pub fn quick_connect_matches(&self) -> &[QuickConnectMatch] {
         &self.quick_connect_matches
+    }
+
+    pub fn quick_connect_command_matches(&self) -> &[QuickConnectCommandMatch] {
+        &self.quick_connect_command_matches
+    }
+
+    pub fn quick_connect_entries(&self) -> &[QuickConnectEntry] {
+        &self.quick_connect_entries
     }
 
     pub fn quick_connect_query(&self) -> &str {
@@ -502,10 +556,10 @@ impl HostExplorerState {
                 true
             }
             HostExplorerAction::SetQuickConnectActive(index) => {
-                if self.quick_connect_matches.is_empty() {
+                if self.quick_connect_entries.is_empty() {
                     return false;
                 }
-                let next = index.min(self.quick_connect_matches.len() - 1);
+                let next = index.min(self.quick_connect_entries.len() - 1);
                 if self.quick_connect_active == next {
                     return false;
                 }
@@ -517,6 +571,57 @@ impl HostExplorerState {
                 self.quick_connect_open = false;
                 self.derive_dirty = true;
                 host.push_command(AppCommand::OpenHostPane { host_id, target });
+                true
+            }
+            HostExplorerAction::ChooseQuickConnectPluginCommand {
+                plugin_id,
+                command_id,
+            } => {
+                let Some(cmd) = self
+                    .plugin_commands
+                    .iter()
+                    .find(|c| c.plugin_id == plugin_id && c.command_id == command_id)
+                    .cloned()
+                else {
+                    return false;
+                };
+                self.quick_connect_open = false;
+                host.push_command(AppCommand::ExecutePluginSafeAction {
+                    pane_id: None,
+                    plugin_id: cmd.plugin_id,
+                    action: cmd.action,
+                });
+                true
+            }
+            HostExplorerAction::ChooseQuickConnectItemId(item_id) => {
+                if let Some(host_id) = item_id
+                    .strip_prefix("qc-host-")
+                    .and_then(|rest| rest.parse::<u64>().ok())
+                    .map(HostId)
+                {
+                    self.selected_host_id = Some(host_id);
+                    self.quick_connect_open = false;
+                    self.derive_dirty = true;
+                    host.push_command(AppCommand::OpenHostPane {
+                        host_id,
+                        target: OpenHostTarget::NewTab,
+                    });
+                    return true;
+                }
+                let Some(cmd) = self
+                    .plugin_commands
+                    .iter()
+                    .find(|c| quick_connect_command_item_id(&c.plugin_id, &c.command_id) == item_id)
+                    .cloned()
+                else {
+                    return false;
+                };
+                self.quick_connect_open = false;
+                host.push_command(AppCommand::ExecutePluginSafeAction {
+                    pane_id: None,
+                    plugin_id: cmd.plugin_id,
+                    action: cmd.action,
+                });
                 true
             }
             HostExplorerAction::OpenNewHostEditor { group_id } => {
@@ -925,8 +1030,8 @@ impl HostExplorerState {
                 true
             }
             TerminalKey::End => {
-                if !self.quick_connect_matches.is_empty() {
-                    self.quick_connect_active = self.quick_connect_matches.len() - 1;
+                if !self.quick_connect_entries.is_empty() {
+                    self.quick_connect_active = self.quick_connect_entries.len() - 1;
                 }
                 true
             }
@@ -940,19 +1045,34 @@ impl HostExplorerState {
                 true
             }
             TerminalKey::Enter => {
-                // Strictly consume the matches already computed in Phase 2 (`Derive`):
+                // Strictly consume the entries already computed in Phase 2 (`Derive`):
                 // never invoke `derive(host)` inside Phase 3 (`React`).
-                if let Some(selected) = self.quick_connect_matches.get(self.quick_connect_active) {
-                    let host_id = selected.host.host_id;
-                    let target = if mods.shift {
-                        OpenHostTarget::CurrentTabSplit
-                    } else {
-                        OpenHostTarget::NewTab
-                    };
-                    self.selected_host_id = Some(host_id);
-                    self.quick_connect_open = false;
-                    self.derive_dirty = true;
-                    host.push_command(AppCommand::OpenHostPane { host_id, target });
+                match self
+                    .quick_connect_entries
+                    .get(self.quick_connect_active)
+                    .cloned()
+                {
+                    Some(QuickConnectEntry::Host(selected)) => {
+                        let host_id = selected.host.host_id;
+                        let target = if mods.shift {
+                            OpenHostTarget::CurrentTabSplit
+                        } else {
+                            OpenHostTarget::NewTab
+                        };
+                        self.selected_host_id = Some(host_id);
+                        self.quick_connect_open = false;
+                        self.derive_dirty = true;
+                        host.push_command(AppCommand::OpenHostPane { host_id, target });
+                    }
+                    Some(QuickConnectEntry::PluginCommand(selected)) => {
+                        self.quick_connect_open = false;
+                        host.push_command(AppCommand::ExecutePluginSafeAction {
+                            pane_id: None,
+                            plugin_id: selected.command.plugin_id,
+                            action: selected.command.action,
+                        });
+                    }
+                    None => {}
                 }
                 true
             }
@@ -975,7 +1095,7 @@ impl HostExplorerState {
     }
 
     fn move_quick_connect_selection(&mut self, delta: isize) {
-        let len = self.quick_connect_matches.len();
+        let len = self.quick_connect_entries.len();
         if len == 0 {
             self.quick_connect_active = 0;
             return;

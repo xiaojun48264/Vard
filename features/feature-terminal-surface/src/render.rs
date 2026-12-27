@@ -1,7 +1,7 @@
 //! GPU rendering helpers for `feature-terminal-surface` (TrueColor, grid-aligned CJK wide chars,
 //! selection highlight, inline IME composition preedit, and `rune_kit::HoverCard` link overlays).
 
-use app_kernel::{PaneId, RowHighlightSpan};
+use app_kernel::{PaneId, PluginHoverCardProjection, RowHighlightSpan};
 use app_kit::EnvironmentTokens;
 use rune::{
     Color, El, ImePurpose, LineCap, Shape, Span, TextStyle, TxHandler, canvas, col, el, rich, row,
@@ -16,7 +16,12 @@ use crate::ImeComposition;
 use crate::links::{DetectedLink, LinkKind};
 
 pub const HOVER_CARD_KEY: &str = "terminal-link-hover-card";
+pub const PLUGIN_HOVER_CARD_BODY_KEY: &str = "plugin-hover-card-body";
 pub const IME_PREEDIT_KEY: &str = "terminal-ime-preedit";
+
+pub fn plugin_hover_action_btn_key(action_id: &str) -> String {
+    format!("plugin-hover-action-{action_id}")
+}
 
 struct BgSpan {
     start_col: usize,
@@ -59,6 +64,8 @@ pub struct HoverCardHandlers {
     pub on_copy: Option<TxHandler>,
     pub on_open_url: Option<TxHandler>,
     pub on_insert_path: Option<TxHandler>,
+    /// Pre-erased `(action_id, handler)` pairs wired by Tier 4 for plugin `HoverCard` buttons.
+    pub plugin_action_handlers: Vec<(String, TxHandler)>,
 }
 
 /// Renders one terminal row with TrueColor fg/bg, grid-aligned CJK wide characters, selection
@@ -493,42 +500,31 @@ pub fn render_ime_preedit(
         .inert()
 }
 
-/// Builds a `rune_kit::HoverCard` overlay for a hovered link with quick actions, anchored to the
-/// link's window-point rect `[x, y, w, h]`.
+/// Builds a `rune_kit::HoverCard` overlay for a hovered link and/or trusted external plugin
+/// `HoverCard` projection, anchored to the hovered token's window-point rect `[x, y, w, h]`.
 pub fn build_link_hover_card_overlay(
-    link: &DetectedLink,
+    link: Option<&DetectedLink>,
+    plugin_card: Option<&PluginHoverCardProjection>,
     anchor_rect: [f32; 4],
     boundary_key: String,
     tokens: &EnvironmentTokens,
-    handlers: HoverCardHandlers,
+    mut handlers: HoverCardHandlers,
     layer: &mut Vec<El>,
 ) {
+    if link.is_none() && plugin_card.is_none() {
+        return;
+    }
+
     let badge_style = TextStyle::new(10.0, 700.0).mono();
     let target_style = TextStyle::new(12.0, 500.0).mono();
+    let detail_style = TextStyle::new(11.0, 400.0);
     let action_style = TextStyle::new(11.5, 600.0);
 
-    let badge = el()
-        .key("hover-card-kind-badge")
-        .px(5.0)
-        .py(1.5)
-        .radius(4.0)
-        .fill(tokens.badge_bg)
-        .child(
-            text(link.kind.badge_label())
-                .font(badge_style)
-                .color(tokens.badge_fg),
-        );
-
-    let target_label = text(link.display.clone())
-        .key("hover-card-target")
-        .font(target_style)
-        .color(tokens.terminal_fg);
-
-    let mut actions_row = row().key("hover-card-actions").gap(6.0).items_center();
-
-    let make_action_btn = |key: &'static str, label: &'static str, handler: Option<TxHandler>| {
+    let make_action_btn = |key: String, label: String, handler: Option<TxHandler>| {
         let mut btn = el()
             .key(key)
+            .role("button")
+            .label(label.clone())
             .px(7.0)
             .py(3.0)
             .radius(4.0)
@@ -542,59 +538,150 @@ pub fn build_link_hover_card_overlay(
         btn
     };
 
-    match link.kind {
-        LinkKind::Url => {
-            actions_row = actions_row
-                .child(make_action_btn(
-                    "hover-action-open",
-                    "打开链接",
-                    handlers.on_open_url,
-                ))
-                .child(make_action_btn(
-                    "hover-action-copy",
-                    "复制链接",
-                    handlers.on_copy,
-                ));
+    let mut body = col().key("hover-card-body").gap(6.0);
+
+    if let Some(link) = link {
+        let badge = el()
+            .key("hover-card-kind-badge")
+            .px(5.0)
+            .py(1.5)
+            .radius(4.0)
+            .fill(tokens.badge_bg)
+            .child(
+                text(link.kind.badge_label())
+                    .font(badge_style)
+                    .color(tokens.badge_fg),
+            );
+
+        let target_label = text(link.display.clone())
+            .key("hover-card-target")
+            .font(target_style)
+            .color(tokens.terminal_fg);
+
+        let mut actions_row = row().key("hover-card-actions").gap(6.0).items_center();
+
+        match link.kind {
+            LinkKind::Url => {
+                actions_row = actions_row
+                    .child(make_action_btn(
+                        "hover-action-open".to_owned(),
+                        "打开链接".to_owned(),
+                        handlers.on_open_url.take(),
+                    ))
+                    .child(make_action_btn(
+                        "hover-action-copy".to_owned(),
+                        "复制链接".to_owned(),
+                        handlers.on_copy.take(),
+                    ));
+            }
+            LinkKind::ErrorLocation => {
+                actions_row = actions_row
+                    .child(make_action_btn(
+                        "hover-action-copy".to_owned(),
+                        "复制位置".to_owned(),
+                        handlers.on_copy.take(),
+                    ))
+                    .child(make_action_btn(
+                        "hover-action-insert".to_owned(),
+                        "插入路径".to_owned(),
+                        handlers.on_insert_path.take(),
+                    ));
+            }
+            LinkKind::FilePath => {
+                actions_row = actions_row
+                    .child(make_action_btn(
+                        "hover-action-copy".to_owned(),
+                        "复制路径".to_owned(),
+                        handlers.on_copy.take(),
+                    ))
+                    .child(make_action_btn(
+                        "hover-action-insert".to_owned(),
+                        "插入路径".to_owned(),
+                        handlers.on_insert_path.take(),
+                    ));
+            }
         }
-        LinkKind::ErrorLocation => {
-            actions_row = actions_row
-                .child(make_action_btn(
-                    "hover-action-copy",
-                    "复制位置",
-                    handlers.on_copy,
-                ))
-                .child(make_action_btn(
-                    "hover-action-insert",
-                    "插入路径",
-                    handlers.on_insert_path,
-                ));
-        }
-        LinkKind::FilePath => {
-            actions_row = actions_row
-                .child(make_action_btn(
-                    "hover-action-copy",
-                    "复制路径",
-                    handlers.on_copy,
-                ))
-                .child(make_action_btn(
-                    "hover-action-insert",
-                    "插入路径",
-                    handlers.on_insert_path,
-                ));
-        }
+
+        body = body
+            .child(
+                row()
+                    .gap(6.0)
+                    .items_center()
+                    .child(badge)
+                    .child(target_label),
+            )
+            .child(actions_row);
     }
 
-    let body = col()
-        .key("hover-card-body")
-        .gap(6.0)
-        .child(
+    if link.is_some() && plugin_card.is_some() {
+        body = body.child(el().w_full().h(1.0).fill(tokens.border_hairline));
+    }
+
+    if let Some(card) = plugin_card {
+        let mut plugin_section = col().key(PLUGIN_HOVER_CARD_BODY_KEY).gap(5.0);
+        let plugin_badge = el()
+            .key("plugin-hover-card-badge")
+            .px(5.0)
+            .py(1.5)
+            .radius(4.0)
+            .fill(tokens.badge_bg)
+            .child(
+                text(card.badge.clone())
+                    .font(badge_style)
+                    .color(tokens.badge_fg),
+            );
+        let plugin_title = text(card.title.clone())
+            .key("plugin-hover-card-title")
+            .font(target_style)
+            .color(tokens.terminal_fg)
+            .truncate()
+            .shrink();
+        plugin_section = plugin_section.child(
             row()
                 .gap(6.0)
                 .items_center()
-                .child(badge)
-                .child(target_label),
-        )
-        .child(actions_row);
+                .min_w(0.0)
+                .child(plugin_badge)
+                .child(plugin_title),
+        );
+
+        if !card.details.is_empty() {
+            let mut details_col = col().key("plugin-hover-card-details").gap(2.0).min_w(0.0);
+            for (idx, line) in card.details.iter().enumerate() {
+                details_col = details_col.child(
+                    text(line.clone())
+                        .key(format!("plugin-hover-card-detail-{idx}"))
+                        .font(detail_style)
+                        .color(tokens.fg_secondary)
+                        .w_full()
+                        .wrap(),
+                );
+            }
+            plugin_section = plugin_section.child(details_col);
+        }
+
+        if !card.actions.is_empty() {
+            let mut actions_row = row()
+                .key("plugin-hover-card-actions")
+                .gap(6.0)
+                .items_center();
+            for act in &card.actions {
+                let handler = handlers
+                    .plugin_action_handlers
+                    .iter()
+                    .position(|(id, _)| id == &act.id)
+                    .map(|idx| handlers.plugin_action_handlers.remove(idx).1);
+                actions_row = actions_row.child(make_action_btn(
+                    plugin_hover_action_btn_key(&act.id),
+                    act.label.clone(),
+                    handler,
+                ));
+            }
+            plugin_section = plugin_section.child(actions_row);
+        }
+
+        body = body.child(plugin_section);
+    }
 
     HoverCard::new(HOVER_CARD_KEY)
         .anchor_rect(anchor_rect)
@@ -604,7 +691,7 @@ pub fn build_link_hover_card_overlay(
         .min_width(180.0)
         .max_width(420.0)
         .open(true)
-        .label("Terminal link actions")
+        .label("Terminal hover actions")
         .child(body)
         .build_overlay(&tokens.kit, layer);
 }

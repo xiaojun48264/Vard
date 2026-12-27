@@ -15,6 +15,7 @@
 
 mod auto_expect;
 mod danger_guard;
+pub mod extensions;
 pub mod hot_reload;
 mod log_highlighter;
 pub mod manifest;
@@ -22,8 +23,10 @@ pub mod registry;
 pub mod vm;
 
 pub use app_kernel::{
-    DangerSeverity, DiscoveredPluginSummary, PluginCapability, PluginKind, PluginManifest,
-    PluginManifestValidationError, PluginTrustRecord, PluginTrustState, validate_plugin_manifest,
+    DangerSeverity, DiscoveredPluginSummary, PluginCapability, PluginCommandContribution,
+    PluginHoverAction, PluginHoverCardProjection, PluginKind, PluginManifest,
+    PluginManifestValidationError, PluginSafeAction, PluginSafeActionError, PluginTrustRecord,
+    PluginTrustState, validate_plugin_manifest,
 };
 pub use auto_expect::{
     AutoExpectContext, AutoExpectDecision, AutoExpectRateLimitConfig, AutoExpectStage,
@@ -33,6 +36,7 @@ pub use danger_guard::{
     DEFAULT_DANGER_GUARD_JS, DangerCheckContext, DangerGuardVerdict, built_in_danger_guard_rules,
     validate_custom_danger_pattern,
 };
+pub use extensions::{PluginCommandContext, TerminalHoverContext, extract_hover_token_from_row};
 pub use hot_reload::{PluginHotReloader, ReloadScanBatch, ReloadedPluginSource};
 pub use log_highlighter::{
     DEFAULT_LOG_HIGHLIGHTER_JS, HighlightCacheStats, PaneHighlightCache,
@@ -46,7 +50,7 @@ pub use manifest::{
     scan_plugins_root, set_trusted_plugin_enabled,
 };
 pub use registry::{PluginRegistry, RegistrySyncOutcome};
-pub use vm::{SyncPluginVm, VmLimits};
+pub use vm::{SyncPluginVm, TERMINAL_HOVER_MAX_STEPS, TERMINAL_HOVER_SLICE_MS, VmLimits};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -155,6 +159,8 @@ pub struct PluginRuntime {
     reload_generation: u64,
     log_highlighter_generation: u64,
     auto_expect_generation: u64,
+    commands_generation: u64,
+    terminal_hover_generation: u64,
     last_reload_epoch_secs: Option<u64>,
     last_reload_error: Option<String>,
 }
@@ -259,6 +265,8 @@ impl PluginRuntime {
             reload_generation: 0,
             log_highlighter_generation: 0,
             auto_expect_generation: 0,
+            commands_generation: 0,
+            terminal_hover_generation: 0,
             last_reload_epoch_secs: None,
             last_reload_error,
         })
@@ -355,6 +363,12 @@ impl PluginRuntime {
         }
         if outcome.auto_expect_changed {
             self.auto_expect_generation = self.auto_expect_generation.saturating_add(1);
+        }
+        if outcome.commands_changed {
+            self.commands_generation = self.commands_generation.saturating_add(1);
+        }
+        if outcome.terminal_hover_changed {
+            self.terminal_hover_generation = self.terminal_hover_generation.saturating_add(1);
         }
         outcome
     }
@@ -462,6 +476,106 @@ impl PluginRuntime {
     pub fn has_active_auto_expect(&self) -> bool {
         self.settings.auto_expect_enabled
             || self.registry.has_capability(PluginCapability::AutoExpect)
+    }
+
+    /// Returns `true` if at least one trusted enabled external plugin declaring
+    /// `PluginCapability::Commands` is mounted.
+    pub fn has_active_commands_plugins(&self) -> bool {
+        self.registry.has_capability(PluginCapability::Commands)
+    }
+
+    /// Returns `true` if at least one trusted enabled external plugin declaring
+    /// `PluginCapability::TerminalHover` is mounted.
+    pub fn has_active_terminal_hover_plugins(&self) -> bool {
+        self.registry
+            .has_capability(PluginCapability::TerminalHover)
+    }
+
+    /// Synchronously collects validated `Cmd/Ctrl+K` command contributions from all mounted
+    /// trusted external plugins declaring `PluginCapability::Commands` in deterministic
+    /// `(priority, plugin_id)` order.
+    pub fn collect_commands(
+        &mut self,
+        ctx: &PluginCommandContext,
+    ) -> Vec<PluginCommandContribution> {
+        let external_ids = self
+            .registry
+            .ids_with_capability(PluginCapability::Commands);
+        if external_ids.is_empty() {
+            return Vec::new();
+        }
+        let arg = ctx.to_data();
+        let mut out = Vec::new();
+        for (plugin_id, _priority) in external_ids {
+            if !self.registry.has_export(&plugin_id, "listCommands") {
+                continue;
+            }
+            match self.registry.call_export(&plugin_id, "listCommands", &arg) {
+                Ok(raw) => match extensions::decode_command_contributions(&raw, &plugin_id) {
+                    Ok((commands, item_err)) => {
+                        if let Some(err) = item_err {
+                            self.registry.record_plugin_error(&plugin_id, err);
+                        }
+                        out.extend(commands);
+                    }
+                    Err(err) => self
+                        .registry
+                        .record_plugin_error(&plugin_id, err.to_string()),
+                },
+                Err(_) => {
+                    // Fault isolated per plugin; diagnostic already recorded by PluginRegistry.
+                }
+            }
+        }
+        out
+    }
+
+    /// Synchronously evaluates all mounted trusted external plugins declaring
+    /// `PluginCapability::TerminalHover` in deterministic `(priority, plugin_id)` order using
+    /// each plugin's tight microsecond-scale VM budget (`max_steps <= 25_000`, `slice_ms <= 5`).
+    ///
+    /// Returns the first validated `HoverCard` projection matched, isolating errors and budget
+    /// violations per plugin.
+    pub fn recognize_terminal_hover(
+        &mut self,
+        ctx: &TerminalHoverContext,
+    ) -> Option<PluginHoverCardProjection> {
+        if ctx.token.trim().is_empty() {
+            return None;
+        }
+        let external_ids = self
+            .registry
+            .ids_with_capability(PluginCapability::TerminalHover);
+        if external_ids.is_empty() {
+            return None;
+        }
+        let arg = ctx.to_data();
+        for (plugin_id, _priority) in external_ids {
+            if !self.registry.has_hover_export(&plugin_id, "recognizeHover") {
+                continue;
+            }
+            match self
+                .registry
+                .call_hover_export(&plugin_id, "recognizeHover", &arg)
+            {
+                Ok(raw) => match extensions::decode_hover_card(
+                    &raw,
+                    &plugin_id,
+                    ctx.token_start_col,
+                    ctx.token_end_col,
+                ) {
+                    Ok(Some(card)) => return Some(card),
+                    Ok(None) => {}
+                    Err(err) => self
+                        .registry
+                        .record_plugin_error(&plugin_id, err.to_string()),
+                },
+                Err(_) => {
+                    // Fault isolated per plugin; diagnostic already recorded by PluginRegistry.
+                }
+            }
+        }
+        None
     }
 
     /// Synchronously evaluates the **Danger Guard** pipeline for one outgoing command context:
@@ -780,6 +894,16 @@ impl PluginRuntime {
     /// Monotonic generation incremented whenever `auto-expect` is reloaded.
     pub fn auto_expect_generation(&self) -> u64 {
         self.auto_expect_generation
+    }
+
+    /// Monotonic generation incremented whenever mounted `commands` plugins change.
+    pub fn commands_generation(&self) -> u64 {
+        self.commands_generation
+    }
+
+    /// Monotonic generation incremented whenever mounted `terminal-hover` plugins change.
+    pub fn terminal_hover_generation(&self) -> u64 {
+        self.terminal_hover_generation
     }
 
     /// Unix timestamp (seconds) of the latest successful plugin reload, if any.

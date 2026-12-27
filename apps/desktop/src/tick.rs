@@ -8,12 +8,13 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use app_kernel::{
     AppCommand, AppEvent, Bind, BindAction, CommandBatchSource, DEFAULT_BINDS, Environment,
     HostExplorerHost, HostId, KeyChord, KeyRouteOutcome, KeybindOverrides, MetricsHost,
-    OpenHostTarget, PaneId, PersistTarget, PluginKind, PluginSettings, PtySendResult,
-    RedactedString, SelectionExtractPurpose, SftpHost, SftpTargetContext, SnippetsHost, SplitAxis,
-    SplitId, TabId, TerminalAppearanceSettings, TerminalHost, TunnelHost, UpdateEvent, UpdatePhase,
-    UpdateSettings, UpdateStatusProjection, VaultHost, VaultLockState, VaultStatusProjection,
-    VaultUnlockMode, WorkspaceHost, WorkspaceLayout, WorkspaceVisibilityDiff, effective_binds,
-    resolve_bind_with, route_key_layered, validate_keybind_override,
+    OpenHostTarget, PaneId, PersistTarget, PluginKind, PluginSafeAction, PluginSettings,
+    PtySendResult, RedactedString, SelectionExtractPurpose, SftpHost, SftpTargetContext,
+    SnippetsHost, SplitAxis, SplitId, TabId, TerminalAppearanceSettings, TerminalHost, TunnelHost,
+    UpdateEvent, UpdatePhase, UpdateSettings, UpdateStatusProjection, VaultHost, VaultLockState,
+    VaultStatusProjection, VaultUnlockMode, WorkspaceHost, WorkspaceLayout,
+    WorkspaceVisibilityDiff, effective_binds, resolve_bind_with, route_key_layered,
+    validate_keybind_override,
 };
 use app_kit::EnvironmentTokens;
 use bytes::Bytes;
@@ -25,7 +26,8 @@ use feature_snippets::{SnippetsAction, SnippetsState};
 use feature_terminal_surface::{HoverLinkAction, TerminalSurfaceState};
 use plugin_runtime::{
     AutoExpectContext, AutoExpectDecision, AutoExpectStage, DangerCheckContext, DangerGuardVerdict,
-    DangerSeverity, HighlightCacheStats, PaneHighlightCache, PluginRuntime, PluginRuntimeConfig,
+    DangerSeverity, HighlightCacheStats, PaneHighlightCache, PluginCommandContext, PluginRuntime,
+    PluginRuntimeConfig, TerminalHoverContext, extract_hover_token_from_row,
 };
 use rune_kit::shell::{PaneState, TabDragState};
 use ssh_core::{AuthChallenge, SshEvent, TransportKey, TransportSessionState};
@@ -180,6 +182,10 @@ pub enum TickInput {
     PaneHoverLinkAction {
         pane_id: PaneId,
         action: HoverLinkAction,
+    },
+    PanePluginHoverAction {
+        pane_id: PaneId,
+        action_id: String,
     },
     PointerSelectStart {
         x_pt: f32,
@@ -534,6 +540,15 @@ pub fn format_command_alert_tooltip(alert: &TabCommandAlert) -> String {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PluginHoverEvalKey {
+    pane_id: PaneId,
+    snapshot_revision: u64,
+    hover_generation: u64,
+    row: usize,
+    col: u16,
+}
+
 /// Root desktop state aggregating `app-kernel` derived state and Tier-2 feature slices across
 /// multiple **Tabs** and nested **Pane** splits.
 #[derive(Debug)]
@@ -583,6 +598,8 @@ pub struct AppState {
     vard_ssh_config_dirty_since: Option<f64>,
     strict_danger_guard_hosts: HashMap<HostId, bool>,
     highlight_caches: BTreeMap<PaneId, PaneHighlightCache>,
+    last_plugin_commands_key: Option<(u64, PluginCommandContext)>,
+    plugin_hover_eval_cache: BTreeMap<PaneId, PluginHoverEvalKey>,
     plugin_derive_dirty: bool,
     last_host_plugin_settings: Option<PluginSettings>,
     last_host_terminal_appearance: Option<TerminalAppearanceSettings>,
@@ -674,6 +691,8 @@ impl AppState {
             vard_ssh_config_dirty_since: None,
             strict_danger_guard_hosts: HashMap::new(),
             highlight_caches: BTreeMap::new(),
+            last_plugin_commands_key: None,
+            plugin_hover_eval_cache: BTreeMap::new(),
             plugin_derive_dirty: false,
             last_host_plugin_settings: None,
             last_host_terminal_appearance: None,
@@ -688,11 +707,15 @@ impl AppState {
     }
 
     /// Replaces the default `PluginRuntime` (e.g. with `--plugin-hot` / `--plugins-dir` config),
-    /// preserving any already-synced [`PluginSettings`].
+    /// preserving any already-synced [`PluginSettings`] from the host without clobbering settings
+    /// pre-applied on `plugin_runtime` when no host settings have been synced yet.
     pub fn with_plugin_runtime(mut self, mut plugin_runtime: PluginRuntime) -> Self {
-        let current = self.plugin_runtime.settings().clone();
-        plugin_runtime.apply_settings(current);
+        if let Some(synced) = self.last_host_plugin_settings.clone() {
+            plugin_runtime.apply_settings(synced);
+        }
         self.plugin_runtime = plugin_runtime;
+        self.last_plugin_commands_key = None;
+        self.plugin_hover_eval_cache.clear();
         self
     }
 
@@ -700,6 +723,8 @@ impl AppState {
     pub fn sync_plugin_settings(&mut self, settings: PluginSettings) {
         self.last_host_plugin_settings = Some(settings.clone());
         self.plugin_runtime.apply_settings(settings);
+        self.last_plugin_commands_key = None;
+        self.plugin_hover_eval_cache.clear();
     }
 
     /// Enables or disables per-**Host** strict screen-scraping mode on Alternate Screen (`ADR-0004`).
@@ -1316,6 +1341,7 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
     changed |= derive_active_environment_tokens(state, host, effective_dark);
 
     changed |= sync_focused_transport_status(state, host);
+    changed |= sync_plugin_commands(state, host);
     changed |= state.host_explorer.derive(host);
 
     let sftp_ctx = focused_summary
@@ -1360,6 +1386,7 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
     changed |= state.port_forward.derive(host);
     changed |= state.snippets.derive(host);
     changed |= derive_pane_log_highlights(state);
+    changed |= sync_visible_plugin_hover_cards(state, host);
     state.plugin_derive_dirty = false;
 
     changed
@@ -1771,9 +1798,11 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             TickInput::PointerMove { x_pt, y_pt, mods } => {
                 if vault_unlocked
                     && !state.has_blocking_modal()
-                    && let Some(surface) = state.focused_terminal_mut()
+                    && let Some(pane_id) = state.focused_pane_id
+                    && let Some(surface) = state.terminal_mut(pane_id)
                 {
                     changed |= surface.react_pointer_move(x_pt, y_pt, mods, host);
+                    changed |= sync_plugin_hover_for_pane(state, host, pane_id);
                 }
             }
             TickInput::Wheel {
@@ -1854,11 +1883,13 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     && let Some(surface) = state.terminal_mut(pane_id)
                 {
                     changed |= surface.react_pointer_move(x_pt, y_pt, mods, host);
+                    changed |= sync_plugin_hover_for_pane(state, host, pane_id);
                 }
             }
             TickInput::PanePointerLeave { pane_id } => {
                 if let Some(surface) = state.terminal_mut(pane_id) {
                     changed |= surface.react_pointer_leave();
+                    changed |= sync_plugin_hover_for_pane(state, host, pane_id);
                 }
             }
             TickInput::PaneWheel {
@@ -1881,6 +1912,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     surface.set_hover_card_hovered(hovered);
                     if !hovered {
                         changed |= surface.react_pointer_leave();
+                        changed |= sync_plugin_hover_for_pane(state, host, pane_id);
                     }
                 }
             }
@@ -1891,6 +1923,15 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 {
                     host.record_vault_activity(frame.now_secs);
                     changed |= surface.react_hover_card_action(action, host);
+                }
+            }
+            TickInput::PanePluginHoverAction { pane_id, action_id } => {
+                if vault_unlocked
+                    && !state.has_blocking_modal()
+                    && let Some(surface) = state.terminal_mut(pane_id)
+                {
+                    host.record_vault_activity(frame.now_secs);
+                    changed |= surface.react_plugin_hover_action(&action_id, host);
                 }
             }
             TickInput::PointerSelectStart { x_pt, y_pt } => {
@@ -1924,21 +1965,29 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
             TickInput::PointerHover { x_pt, y_pt } => {
                 if vault_unlocked
                     && !state.has_blocking_modal()
-                    && let Some(surface) = state.focused_terminal_mut()
+                    && let Some(pane_id) = state.focused_pane_id
+                    && let Some(surface) = state.terminal_mut(pane_id)
                 {
                     changed |= surface.react_pointer_hover(x_pt, y_pt);
+                    changed |= sync_plugin_hover_for_pane(state, host, pane_id);
                 }
             }
             TickInput::PointerLeave => {
-                if let Some(surface) = state.focused_terminal_mut() {
+                if let Some(pane_id) = state.focused_pane_id
+                    && let Some(surface) = state.terminal_mut(pane_id)
+                {
                     changed |= surface.react_pointer_leave();
+                    changed |= sync_plugin_hover_for_pane(state, host, pane_id);
                 }
             }
             TickInput::HoverCardHovered(hovered) => {
-                if let Some(surface) = state.focused_terminal_mut() {
+                if let Some(pane_id) = state.focused_pane_id
+                    && let Some(surface) = state.terminal_mut(pane_id)
+                {
                     surface.set_hover_card_hovered(hovered);
                     if !hovered {
                         changed |= surface.react_pointer_leave();
+                        changed |= sync_plugin_hover_for_pane(state, host, pane_id);
                     }
                 }
             }
@@ -2117,6 +2166,151 @@ fn derive_pane_log_highlights(state: &mut AppState) -> bool {
     changed
 }
 
+fn sync_plugin_commands(state: &mut AppState, host: &dyn TickHost) -> bool {
+    let focused_summary = state
+        .focused_pane_id
+        .and_then(|pane_id| host.pane_summary(pane_id));
+    let ctx = PluginCommandContext {
+        host_label: focused_summary.as_ref().map(|s| s.host_label.clone()),
+        environment: focused_summary.as_ref().map(|s| s.environment),
+        cwd: focused_summary.as_ref().and_then(|s| s.cwd.clone()),
+        connected: focused_summary.as_ref().is_some_and(|s| s.connected),
+    };
+    let generation = state.plugin_runtime.commands_generation();
+    let key = (generation, ctx);
+    if state.last_plugin_commands_key.as_ref() == Some(&key) {
+        return false;
+    }
+    let commands = if state.plugin_runtime.has_active_commands_plugins() {
+        state.plugin_runtime.collect_commands(&key.1)
+    } else {
+        Vec::new()
+    };
+    state.last_plugin_commands_key = Some(key);
+    state.host_explorer.set_plugin_commands(commands)
+}
+
+fn sync_visible_plugin_hover_cards(state: &mut AppState, host: &dyn TickHost) -> bool {
+    let pane_ids: Vec<PaneId> = state
+        .terminals
+        .iter()
+        .filter(|(_, surface)| {
+            surface.visible()
+                && (surface.hovered_cell().is_some() || surface.plugin_hover_card().is_some())
+        })
+        .map(|(&pane_id, _)| pane_id)
+        .collect();
+    let mut changed = false;
+    for pane_id in pane_ids {
+        changed |= sync_plugin_hover_for_pane(state, host, pane_id);
+    }
+    changed
+}
+
+fn sync_plugin_hover_for_pane(state: &mut AppState, host: &dyn TickHost, pane_id: PaneId) -> bool {
+    let Some(surface) = state.terminals.get_mut(&pane_id) else {
+        state.plugin_hover_eval_cache.remove(&pane_id);
+        return false;
+    };
+    if !state.plugin_runtime.has_active_terminal_hover_plugins() {
+        state.plugin_hover_eval_cache.remove(&pane_id);
+        return surface.clear_plugin_hover_card();
+    }
+    if surface.hover_card_hovered() && surface.plugin_hover_card().is_some() {
+        return false;
+    }
+    let Some((row, col)) = surface.hovered_cell() else {
+        state.plugin_hover_eval_cache.remove(&pane_id);
+        return surface.clear_plugin_hover_card();
+    };
+    let eval_key = PluginHoverEvalKey {
+        pane_id,
+        snapshot_revision: surface.snapshot_revision(),
+        hover_generation: state.plugin_runtime.terminal_hover_generation(),
+        row,
+        col,
+    };
+    if state.plugin_hover_eval_cache.get(&pane_id) == Some(&eval_key) {
+        return false;
+    }
+    state.plugin_hover_eval_cache.insert(pane_id, eval_key);
+
+    let extracted = surface
+        .snapshot()
+        .grid
+        .rows
+        .get(row)
+        .and_then(|vrow| extract_hover_token_from_row(vrow, col));
+    let Some((line, token, token_start_col, token_end_col)) = extracted else {
+        return surface.clear_plugin_hover_card();
+    };
+    let summary = host.pane_summary(pane_id);
+    let hover_ctx = TerminalHoverContext {
+        line,
+        token,
+        col,
+        token_start_col,
+        token_end_col,
+        host_label: summary.as_ref().map(|s| s.host_label.clone()),
+        environment: summary.map(|s| s.environment).unwrap_or(Environment::Dev),
+    };
+    let card = state.plugin_runtime.recognize_terminal_hover(&hover_ctx);
+    surface.set_plugin_hover_card(Some(row), card)
+}
+
+fn execute_plugin_safe_action(
+    state: &mut AppState,
+    host: &mut dyn TickHost,
+    pane_id: Option<PaneId>,
+    action: PluginSafeAction,
+) -> bool {
+    let Ok(safe_action) = action.validate_and_sanitize() else {
+        return false;
+    };
+    match safe_action {
+        PluginSafeAction::CopyText { text } => {
+            let target_pane = pane_id.or(state.focused_pane_id).unwrap_or(PaneId(1));
+            TerminalHost::emit_event(
+                host,
+                AppEvent::ClipboardCopyReady {
+                    pane_id: target_pane,
+                    text,
+                },
+            );
+            true
+        }
+        PluginSafeAction::OpenUrl { url } => {
+            TerminalHost::emit_event(host, AppEvent::OpenExternalUrlRequested { url });
+            true
+        }
+        PluginSafeAction::InsertSnippetDraft { text } => {
+            // Defense in depth: guarantee zero CR/LF bytes so a plugin can NEVER auto-execute
+            // remote commands without explicit human confirmation / Danger Guard (Red Line #6).
+            debug_assert!(!text.contains('\r') && !text.contains('\n'));
+            let target_pane = pane_id.or(state.focused_pane_id);
+            if let Some(pid) = target_pane
+                && let Some(surface) = state.terminals.get(&pid)
+                && !surface.snapshot().is_alt_screen
+            {
+                send_pty_nonblocking(
+                    state,
+                    host,
+                    pid,
+                    PtyOutbound::Bytes(Bytes::from(text.into_bytes())),
+                );
+                return true;
+            }
+            // Alternate screen (vim/less/top) or no open Pane: prefill the Snippet draft editor
+            // without sending any bytes to the PTY.
+            set_active_right_drawer_tab(state, host, Some(RightDrawerTab::Snippets));
+            let _ = state
+                .snippets
+                .react_action(SnippetsAction::OpenNewEditorWithBody(text), host);
+            true
+        }
+    }
+}
+
 fn resolve_auto_expect_stage(
     state: &AppState,
     host: &dyn TickHost,
@@ -2211,6 +2405,7 @@ fn reconcile_auto_expect_output_streaming(state: &mut AppState, host: &mut dyn T
 
 fn cleanup_closed_pane_plugin_state(state: &mut AppState, pane_id: PaneId) {
     state.highlight_caches.remove(&pane_id);
+    state.plugin_hover_eval_cache.remove(&pane_id);
     state.bastion_interaction_panes.remove(&pane_id);
     state.post_connect_bastion_panes.remove(&pane_id);
     state.synced_output_line_enabled.remove(&pane_id);
@@ -3673,6 +3868,11 @@ fn route_command(
             }
             triggered
         }
+        AppCommand::ExecutePluginSafeAction {
+            pane_id,
+            plugin_id: _,
+            action,
+        } => execute_plugin_safe_action(state, host, pane_id, action),
         AppCommand::SetTerminalAppearance(settings) => {
             apply_terminal_appearance_command(state, host, settings, now_secs)
         }

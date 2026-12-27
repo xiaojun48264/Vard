@@ -20,10 +20,9 @@ use crate::PluginError;
 use crate::manifest::DiscoveredPlugin;
 use crate::vm::{SyncPluginVm, VmLimits};
 
-/// Optional exports recognized for future Wave 6 capabilities (`commands`, `terminal-hover`,
+/// Optional exports recognized for Wave 6 extension capabilities (`commands`, `terminal-hover`,
 /// `host-provider`) so multi-capability plugins compile cleanly inside a single VM.
-const OPTIONAL_FUTURE_EXPORTS: &[&str] =
-    &["getCommands", "onCommand", "getHoverCard", "discoverHosts"];
+const OPTIONAL_EXTENSION_EXPORTS: &[&str] = &["listCommands", "recognizeHover", "discoverHosts"];
 
 /// Change summary produced when synchronizing [`PluginRegistry`] against discovered manifests and
 /// persisted [`PluginSettings`].
@@ -37,6 +36,10 @@ pub struct RegistrySyncOutcome {
     pub log_highlighter_changed: bool,
     /// `true` if any `auto-expect` external plugin was loaded, reloaded, reordered, or unloaded.
     pub auto_expect_changed: bool,
+    /// `true` if any `commands` external plugin was loaded, reloaded, reordered, or unloaded.
+    pub commands_changed: bool,
+    /// `true` if any `terminal-hover` external plugin was loaded, reloaded, reordered, or unloaded.
+    pub terminal_hover_changed: bool,
 }
 
 #[derive(Debug)]
@@ -46,6 +49,9 @@ struct LoadedExternalPlugin {
     sha256: String,
     capabilities: Vec<PluginCapability>,
     vm: SyncPluginVm,
+    /// Isolated tight-budget VM (`max_steps <= 25_000`, `slice_ms <= 5`) used exclusively for
+    /// synchronous `recognizeHover` calls so pointer movement stays 60+ fps.
+    hover_vm: Option<SyncPluginVm>,
 }
 
 impl LoadedExternalPlugin {
@@ -118,6 +124,22 @@ impl PluginRegistry {
             .insert(plugin_id.to_owned(), error.into());
     }
 
+    /// Returns `true` if `plugin_id` is mounted and exports callable `fn_name` on its primary VM.
+    pub fn has_export(&self, plugin_id: &str, fn_name: &str) -> bool {
+        self.plugins
+            .get(plugin_id)
+            .is_some_and(|p| p.vm.has_export(fn_name))
+    }
+
+    /// Returns `true` if `plugin_id` is mounted and exports callable `fn_name` on its tight-budget
+    /// `terminal-hover` VM.
+    pub fn has_hover_export(&self, plugin_id: &str, fn_name: &str) -> bool {
+        self.plugins
+            .get(plugin_id)
+            .and_then(|p| p.hover_vm.as_ref())
+            .is_some_and(|vm| vm.has_export(fn_name))
+    }
+
     /// Invokes a pinned export synchronously on `plugin_id`'s isolated VM.
     ///
     /// On error, records the diagnostic string on `plugin_id` before returning `Err`.
@@ -142,6 +164,34 @@ impl PluginRegistry {
         }
     }
 
+    /// Invokes a pinned export synchronously on `plugin_id`'s tight-budget `terminal-hover` VM
+    /// (`max_steps <= 25_000`, `slice_ms <= 5`).
+    pub fn call_hover_export(
+        &mut self,
+        plugin_id: &str,
+        fn_name: &str,
+        arg: &Data,
+    ) -> Result<Data, PluginError> {
+        let Some(plugin) = self.plugins.get_mut(plugin_id) else {
+            return Err(PluginError::RuntimeError(format!(
+                "external plugin `{plugin_id}` is not mounted"
+            )));
+        };
+        let Some(hover_vm) = plugin.hover_vm.as_mut() else {
+            return Err(PluginError::RuntimeError(format!(
+                "external plugin `{plugin_id}` has no terminal-hover VM"
+            )));
+        };
+        match hover_vm.call_export_data(fn_name, arg) {
+            Ok(data) => Ok(data),
+            Err(err) => {
+                self.plugin_errors
+                    .insert(plugin_id.to_owned(), err.to_string());
+                Err(err)
+            }
+        }
+    }
+
     /// Synchronizes mounted external plugin VMs against the latest background-discovered plugins
     /// and persisted [`PluginSettings`].
     ///
@@ -157,6 +207,8 @@ impl PluginRegistry {
         let mut outcome = RegistrySyncOutcome::default();
         let prev_log_order = self.ids_with_capability(PluginCapability::LogHighlighter);
         let prev_auto_order = self.ids_with_capability(PluginCapability::AutoExpect);
+        let prev_cmd_order = self.ids_with_capability(PluginCapability::Commands);
+        let prev_hover_order = self.ids_with_capability(PluginCapability::TerminalHover);
 
         let mut desired: BTreeMap<String, &DiscoveredPlugin> = BTreeMap::new();
         for plugin in discovered {
@@ -184,6 +236,12 @@ impl PluginRegistry {
                 }
                 if removed.has_capability(PluginCapability::AutoExpect) {
                     outcome.auto_expect_changed = true;
+                }
+                if removed.has_capability(PluginCapability::Commands) {
+                    outcome.commands_changed = true;
+                }
+                if removed.has_capability(PluginCapability::TerminalHover) {
+                    outcome.terminal_hover_changed = true;
                 }
             }
             self.plugin_errors.remove(&id);
@@ -226,14 +284,31 @@ impl PluginRegistry {
 
             let required_exports = required_exports_for_capabilities(&normalized_caps);
             let module_name = format!("external/{}/{}", manifest.id, manifest.entry);
-            match SyncPluginVm::load_with_optional_exports(
+            let primary_result = SyncPluginVm::load_with_optional_exports(
                 module_name,
                 source,
                 limits,
                 &required_exports,
-                OPTIONAL_FUTURE_EXPORTS,
-            ) {
-                Ok(vm) => {
+                OPTIONAL_EXTENSION_EXPORTS,
+            );
+            let needs_hover_vm = normalized_caps.contains(&PluginCapability::TerminalHover);
+            let loaded_vms = primary_result.and_then(|vm| {
+                let hover_vm = if needs_hover_vm {
+                    let hover_module = format!("external/{}/{}/hover", manifest.id, manifest.entry);
+                    Some(SyncPluginVm::load_with_optional_exports(
+                        hover_module,
+                        source,
+                        limits.for_terminal_hover(),
+                        &[],
+                        &["recognizeHover"],
+                    )?)
+                } else {
+                    None
+                };
+                Ok((vm, hover_vm))
+            });
+            match loaded_vms {
+                Ok((vm, hover_vm)) => {
                     let prev = self.plugins.insert(
                         id.clone(),
                         LoadedExternalPlugin {
@@ -242,6 +317,7 @@ impl PluginRegistry {
                             sha256: sha256.clone(),
                             capabilities: normalized_caps.clone(),
                             vm,
+                            hover_vm,
                         },
                     );
                     self.plugin_errors.remove(&id);
@@ -262,6 +338,20 @@ impl PluginRegistry {
                     if had_auto || has_auto {
                         outcome.auto_expect_changed = true;
                     }
+                    let had_cmd = prev
+                        .as_ref()
+                        .is_some_and(|p| p.has_capability(PluginCapability::Commands));
+                    let has_cmd = normalized_caps.contains(&PluginCapability::Commands);
+                    if had_cmd || has_cmd {
+                        outcome.commands_changed = true;
+                    }
+                    let had_hover = prev
+                        .as_ref()
+                        .is_some_and(|p| p.has_capability(PluginCapability::TerminalHover));
+                    let has_hover = normalized_caps.contains(&PluginCapability::TerminalHover);
+                    if had_hover || has_hover {
+                        outcome.terminal_hover_changed = true;
+                    }
                 }
                 Err(err) => {
                     if let Some(prev) = self.plugins.remove(&id) {
@@ -271,6 +361,12 @@ impl PluginRegistry {
                         }
                         if prev.has_capability(PluginCapability::AutoExpect) {
                             outcome.auto_expect_changed = true;
+                        }
+                        if prev.has_capability(PluginCapability::Commands) {
+                            outcome.commands_changed = true;
+                        }
+                        if prev.has_capability(PluginCapability::TerminalHover) {
+                            outcome.terminal_hover_changed = true;
                         }
                     }
                     self.failed_loads.insert(id.clone(), sha256.clone());
@@ -294,6 +390,14 @@ impl PluginRegistry {
         }
         if self.ids_with_capability(PluginCapability::AutoExpect) != prev_auto_order {
             outcome.auto_expect_changed = true;
+            outcome.any_changed = true;
+        }
+        if self.ids_with_capability(PluginCapability::Commands) != prev_cmd_order {
+            outcome.commands_changed = true;
+            outcome.any_changed = true;
+        }
+        if self.ids_with_capability(PluginCapability::TerminalHover) != prev_hover_order {
+            outcome.terminal_hover_changed = true;
             outcome.any_changed = true;
         }
 

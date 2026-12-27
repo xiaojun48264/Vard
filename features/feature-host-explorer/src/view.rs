@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use app_kernel::{
     Environment, GroupId, HostAuthMode, HostId, HostProxyMode, HostSource, HostSummary,
-    OpenHostTarget,
+    OpenHostTarget, PluginSafeAction,
 };
 use app_kit::{
     COMBOBOX_OPTION_SLOT_HEIGHT, EnvironmentTokens, QUICK_CONNECT_OPTION_PILL_HEIGHT,
@@ -29,7 +29,7 @@ use rune_kit::{Combobox, ComboboxOption, PopupItem, PopupList, TextInput};
 use crate::tree::build_group_paths;
 use crate::{
     ExplorerTreeRow, FilterPill, HostEditorField, HostExplorerAction, HostExplorerState,
-    TotpPreviewState, TreeSectionKind,
+    QuickConnectEntry, TotpPreviewState, TreeSectionKind,
 };
 
 pub const HOST_SIDEBAR_ROOT_KEY: &str = "host-explorer-sidebar";
@@ -141,8 +141,9 @@ pub fn quick_connect_item_id(host_id: HostId) -> String {
     format!("qc-host-{}", host_id.0)
 }
 
-fn parse_quick_connect_item_id(id: &str) -> Option<HostId> {
-    id.strip_prefix("qc-host-")?.parse::<u64>().ok().map(HostId)
+/// Stable `PopupList` item identifier for a trusted external plugin's `Cmd/Ctrl+K` command.
+pub fn quick_connect_command_item_id(plugin_id: &str, command_id: &str) -> String {
+    format!("qc-cmd-{plugin_id}-{command_id}")
 }
 
 fn source_badge_style(
@@ -859,7 +860,7 @@ pub fn build_quick_connect_overlay<S: 'static>(
             }
             Key::Down => {
                 let ex = rm_qc_key(s);
-                let len = ex.quick_connect_matches().len();
+                let len = ex.quick_connect_entries().len();
                 if len > 0 {
                     let next = (ex.quick_connect_active_index() + 1) % len;
                     d_qc_key(s, HostExplorerAction::SetQuickConnectActive(next), tx);
@@ -868,7 +869,7 @@ pub fn build_quick_connect_overlay<S: 'static>(
             }
             Key::Up => {
                 let ex = rm_qc_key(s);
-                let len = ex.quick_connect_matches().len();
+                let len = ex.quick_connect_entries().len();
                 if len > 0 {
                     let next = (ex.quick_connect_active_index() + len - 1) % len;
                     d_qc_key(s, HostExplorerAction::SetQuickConnectActive(next), tx);
@@ -878,21 +879,37 @@ pub fn build_quick_connect_overlay<S: 'static>(
             Key::Enter => {
                 let chosen = {
                     let ex = rm_qc_key(s);
-                    ex.quick_connect_matches()
+                    ex.quick_connect_entries()
                         .get(ex.quick_connect_active_index())
-                        .map(|m| m.host.host_id)
+                        .cloned()
                 };
-                if let Some(host_id) = chosen {
-                    let target = if ev.mods.shift {
-                        OpenHostTarget::CurrentTabSplit
-                    } else {
-                        OpenHostTarget::NewTab
-                    };
-                    d_qc_key(
-                        s,
-                        HostExplorerAction::ChooseQuickConnectHost { host_id, target },
-                        tx,
-                    );
+                match chosen {
+                    Some(QuickConnectEntry::Host(m)) => {
+                        let target = if ev.mods.shift {
+                            OpenHostTarget::CurrentTabSplit
+                        } else {
+                            OpenHostTarget::NewTab
+                        };
+                        d_qc_key(
+                            s,
+                            HostExplorerAction::ChooseQuickConnectHost {
+                                host_id: m.host.host_id,
+                                target,
+                            },
+                            tx,
+                        );
+                    }
+                    Some(QuickConnectEntry::PluginCommand(c)) => {
+                        d_qc_key(
+                            s,
+                            HostExplorerAction::ChooseQuickConnectPluginCommand {
+                                plugin_id: c.command.plugin_id,
+                                command_id: c.command.command_id,
+                            },
+                            tx,
+                        );
+                    }
+                    None => {}
                 }
                 true
             }
@@ -922,81 +939,150 @@ pub fn build_quick_connect_overlay<S: 'static>(
 
     let active_idx = explorer.quick_connect_active_index();
     let items: Vec<PopupItem> = explorer
-        .quick_connect_matches()
+        .quick_connect_entries()
         .iter()
         .enumerate()
-        .map(|(idx, m)| {
-            let badge = EnvironmentTokens::badge_for(m.host.environment, tokens.dark);
-            let (src_label, src_bg, src_fg) = source_badge_style(m.host.source, tokens);
-            let mut trailing = row()
-                .gap(5.0)
-                .items_center()
-                .child(mini_pill(
-                    format!("qc-env-{}", m.host.host_id.0),
-                    badge.label,
-                    badge.bg,
-                    badge.fg,
-                ))
-                .child(mini_pill(
-                    format!("qc-src-{}", m.host.host_id.0),
-                    src_label,
-                    src_bg,
-                    src_fg,
-                ));
-            if !m.host.jump_chain.is_empty() {
-                trailing = trailing.child(mini_pill(
-                    format!("qc-jump-{}", m.host.host_id.0),
-                    "@jump",
-                    tokens.chrome_bg,
-                    tokens.fg_secondary,
-                ));
+        .map(|(idx, entry)| match entry {
+            QuickConnectEntry::Host(m) => {
+                let badge = EnvironmentTokens::badge_for(m.host.environment, tokens.dark);
+                let (src_label, src_bg, src_fg) = source_badge_style(m.host.source, tokens);
+                let mut trailing = row()
+                    .gap(5.0)
+                    .items_center()
+                    .child(mini_pill(
+                        format!("qc-env-{}", m.host.host_id.0),
+                        badge.label,
+                        badge.bg,
+                        badge.fg,
+                    ))
+                    .child(mini_pill(
+                        format!("qc-src-{}", m.host.host_id.0),
+                        src_label,
+                        src_bg,
+                        src_fg,
+                    ));
+                if !m.host.jump_chain.is_empty() {
+                    trailing = trailing.child(mini_pill(
+                        format!("qc-jump-{}", m.host.host_id.0),
+                        "@jump",
+                        tokens.chrome_bg,
+                        tokens.fg_secondary,
+                    ));
+                }
+                trailing = trailing.child(
+                    text("连接")
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(tokens.fg_muted),
+                );
+                let desc = match &m.group_path {
+                    Some(gp) => format!("{} · {gp}", format_endpoint_full(&m.host)),
+                    None => format_endpoint_full(&m.host),
+                };
+                let item_id = quick_connect_item_id(m.host.host_id);
+                let is_active = idx == active_idx;
+                let inner_pill = row()
+                    .key(EnvironmentTokens::popup_option_pill_key(
+                        QUICK_CONNECT_LIST_KEY,
+                        &item_id,
+                    ))
+                    .w_full()
+                    .min_w(0.0)
+                    .h(QUICK_CONNECT_OPTION_PILL_HEIGHT)
+                    .px(8.0)
+                    .gap(8.0)
+                    .items_center()
+                    .radius(tokens.kit.radius.sm)
+                    .fill(if is_active {
+                        tokens.hover_bg
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover_fill(tokens.hover_bg)
+                    .child(
+                        text(m.host.alias.clone())
+                            .font(TextStyle::new(12.5, 500.0))
+                            .color(tokens.terminal_fg)
+                            .shrink()
+                            .truncate(),
+                    )
+                    .child(
+                        text(desc)
+                            .font(TextStyle::new(11.5, 400.0))
+                            .color(tokens.fg_muted)
+                            .grow(1.0)
+                            .shrink()
+                            .truncate(),
+                    )
+                    .child(trailing);
+                PopupItem::new(item_id, &m.host.alias).label_with(inner_pill)
             }
-            trailing = trailing.child(
-                text("连接")
-                    .font(TextStyle::new(10.5, 400.0))
-                    .color(tokens.fg_muted),
-            );
-            let desc = match &m.group_path {
-                Some(gp) => format!("{} · {gp}", format_endpoint_full(&m.host)),
-                None => format_endpoint_full(&m.host),
-            };
-            let item_id = quick_connect_item_id(m.host.host_id);
-            let is_active = idx == active_idx;
-            let inner_pill = row()
-                .key(EnvironmentTokens::popup_option_pill_key(
-                    QUICK_CONNECT_LIST_KEY,
-                    &item_id,
-                ))
-                .w_full()
-                .min_w(0.0)
-                .h(QUICK_CONNECT_OPTION_PILL_HEIGHT)
-                .px(8.0)
-                .gap(8.0)
-                .items_center()
-                .radius(tokens.kit.radius.sm)
-                .fill(if is_active {
-                    tokens.hover_bg
+            QuickConnectEntry::PluginCommand(c) => {
+                let item_id =
+                    quick_connect_command_item_id(&c.command.plugin_id, &c.command.command_id);
+                let is_active = idx == active_idx;
+                let action_hint = match &c.command.action {
+                    PluginSafeAction::InsertSnippetDraft { .. } => "填入草稿",
+                    PluginSafeAction::CopyText { .. } => "复制",
+                    PluginSafeAction::OpenUrl { .. } => "打开链接",
+                };
+                let trailing = row()
+                    .gap(5.0)
+                    .items_center()
+                    .child(mini_pill(
+                        format!(
+                            "qc-cmd-badge-{}-{}",
+                            c.command.plugin_id, c.command.command_id
+                        ),
+                        "插件命令",
+                        tokens.active_bg,
+                        tokens.fg_secondary,
+                    ))
+                    .child(
+                        text(action_hint)
+                            .font(TextStyle::new(10.5, 400.0))
+                            .color(tokens.fg_muted),
+                    );
+                let subtitle = if c.command.subtitle.is_empty() {
+                    c.command.plugin_id.clone()
                 } else {
-                    Color::TRANSPARENT
-                })
-                .hover_fill(tokens.hover_bg)
-                .child(
-                    text(m.host.alias.clone())
-                        .font(TextStyle::new(12.5, 500.0))
-                        .color(tokens.terminal_fg)
-                        .shrink()
-                        .truncate(),
-                )
-                .child(
-                    text(desc)
-                        .font(TextStyle::new(11.5, 400.0))
-                        .color(tokens.fg_muted)
-                        .grow(1.0)
-                        .shrink()
-                        .truncate(),
-                )
-                .child(trailing);
-            PopupItem::new(item_id, &m.host.alias).label_with(inner_pill)
+                    c.command.subtitle.clone()
+                };
+                let inner_pill = row()
+                    .key(EnvironmentTokens::popup_option_pill_key(
+                        QUICK_CONNECT_LIST_KEY,
+                        &item_id,
+                    ))
+                    .w_full()
+                    .min_w(0.0)
+                    .h(QUICK_CONNECT_OPTION_PILL_HEIGHT)
+                    .px(8.0)
+                    .gap(8.0)
+                    .items_center()
+                    .radius(tokens.kit.radius.sm)
+                    .fill(if is_active {
+                        tokens.hover_bg
+                    } else {
+                        Color::TRANSPARENT
+                    })
+                    .hover_fill(tokens.hover_bg)
+                    .child(
+                        text(c.command.title.clone())
+                            .font(TextStyle::new(12.5, 500.0))
+                            .color(tokens.terminal_fg)
+                            .shrink()
+                            .truncate(),
+                    )
+                    .child(
+                        text(subtitle)
+                            .font(TextStyle::new(11.5, 400.0))
+                            .color(tokens.fg_muted)
+                            .grow(1.0)
+                            .shrink()
+                            .truncate(),
+                    )
+                    .child(trailing);
+                PopupItem::new(item_id, &c.command.title).label_with(inner_pill)
+            }
         })
         .collect();
 
@@ -1059,18 +1145,13 @@ pub fn build_quick_connect_overlay<S: 'static>(
         .footer(footer)
         .items(items)
         .active(active_opt)
-        .empty_message("未匹配到任何主机")
+        .empty_message("未匹配到任何主机或命令")
         .on_choose(move |s: &mut S, item_id: &str, tx: &mut Tx| {
-            if let Some(host_id) = parse_quick_connect_item_id(item_id) {
-                d_choose(
-                    s,
-                    HostExplorerAction::ChooseQuickConnectHost {
-                        host_id,
-                        target: OpenHostTarget::NewTab,
-                    },
-                    tx,
-                );
-            }
+            d_choose(
+                s,
+                HostExplorerAction::ChooseQuickConnectItemId(item_id.to_owned()),
+                tx,
+            );
         })
         .build_list(&qc_list_kit);
 
