@@ -3803,7 +3803,26 @@ fn build_ssh_key_manager_card(
                                 .font(TextStyle::new(10.0, 400.0).mono())
                                 .color(tokens.fg_secondary)
                                 .single_line(),
-                        ),
+                        )
+                        .child(if let Some(cert) = &key.certificate {
+                            let color = match cert.validity {
+                                app_kernel::SshCertValidity::Valid { .. } => tokens.ok_fg,
+                                app_kernel::SshCertValidity::ExpiringSoon { .. } => tokens.warn_fg,
+                                _ => tokens.err_fg,
+                            };
+                            text(format!(
+                                "{} · 适用用户：{}",
+                                cert.status_badge_label(),
+                                cert.principals_display()
+                            ))
+                            .key(format!("ssh-key-certificate-{}", key.public_key_path))
+                            .font(TextStyle::new(10.5, 500.0))
+                            .color(color)
+                            .w_full()
+                            .wrap()
+                        } else {
+                            el().key("ssh-key-without-certificate")
+                        }),
                 )
                 .child(
                     el().key(settings_ssh_key_copy_btn_key(&key.name))

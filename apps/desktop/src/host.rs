@@ -1909,6 +1909,15 @@ impl TickHost for DesktopHost {
         self.vault.last_backup_error()
     }
 
+    fn certificate_preview(
+        &mut self,
+        identity: &str,
+        explicit: &str,
+        now: f64,
+    ) -> Option<app_kernel::SshCertSummary> {
+        self.vault.certificate_preview(identity, explicit, now)
+    }
+
     fn ssh_keys(&self) -> Vec<SshKeySummary> {
         self.vault.ssh_keys()
     }

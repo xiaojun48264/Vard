@@ -94,6 +94,7 @@ impl SshLaunchConfig {
             SshAuthMethod::PrivateKeyFile {
                 path,
                 passphrase: None,
+                certificate_path: None,
             }
         } else if let Some(env_name) = password_env {
             let pw = get_env(&env_name).unwrap_or_default();

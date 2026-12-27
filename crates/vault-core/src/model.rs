@@ -107,6 +107,10 @@ pub struct VaultHostEntry {
     pub auth_mode: Option<HostAuthMode>,
     /// Path to private key identity file (path only; passphrase is stored separately).
     pub identity_file: Option<String>,
+    /// Optional explicit OpenSSH user certificate path (`*-cert.pub`; `None` auto-discovers
+    /// `<identity_file>-cert.pub`).
+    #[serde(default)]
+    pub certificate_file: Option<String>,
     /// Optional FIDO2/U2F OpenSSH application override (e.g. `ssh:prod`; `None` uses key file's default).
     #[serde(default)]
     pub fido2_application: Option<String>,

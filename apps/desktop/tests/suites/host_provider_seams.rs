@@ -137,6 +137,7 @@ module.exports = {
             jump_chain: None,
             auth_mode: Some(HostAuthMode::Password),
             identity_file: None,
+            certificate_file: None,
             fido2_application: None,
             fido2_require_pin: false,
             password: Some(SecretString::new("vault-super-secret")),

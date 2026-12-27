@@ -21,9 +21,10 @@ Vard 是一款使用 Rust（Edition 2024）编写的跨平台原生 SSH 工作�
 - **端口转发、命令片段与轻量监控**。端口转发面板管理 `-L`、`-R`、`-D` `Tunnel` 开关并展示连通状态与流量。`Snippet` 支持 `{{var}}` 参数胶囊填充与多 `Pane` 广播。轻量监控通过低频 Exec `Channel` 采集 CPU、内存、磁盘与进程信息，无需在远端安装 Agent，可一键关闭。
 - **嵌入式插件与薄壳启动器**。通过 `rune-psychoscript` 运行 `danger-guard`、脏行缓存 `log-highlighter` 与受控 `auto-expect` 三个同步 JS 插件，受步数、CPU 时间片和堆内存上限约束，支持 `--plugin-hot` 热重载。`vard-desktop-thin` 薄壳启动器动态加载 `vard_desktop.dll`（或平台对应共享库），用于降低 Windows 下的可执行文件冷扫描延迟。
 
+- **SSH 用户证书与硬件密钥**。自动发现私钥旁的 `-cert.pub` 用户证书，也可在主机编辑器中指定证书路径。Windows 使用原生 WebAuthn，macOS 与 Linux 按需加载 `libfido2`，支持 USB 安全密钥触摸和 PIN 验证。macOS 可运行 `brew install libfido2`，Ubuntu 可运行 `sudo apt install libfido2-1`，并确保当前用户具有设备的 HID 访问权限。使用 PIN 时请只连接目标安全密钥。
+
 ### 规划中与尚未接入的能力
 
-- **FIDO2 与 U2F 硬件密钥（Unix）**。`ssh-core` 已实现 OpenSSH `PROTOCOL.u2f` 签名逻辑与 Windows 原生 `webauthn.dll` 硬件密钥认证；macOS / Linux 的物理 CTAP2 HID 后端待接入。
 - **Web 前端**。`apps/web/`（wasm32 与 WebGPU）暂未纳入 Desktop v1 Cargo Workspace。
 
 ## 技术栈
@@ -45,7 +46,7 @@ Vard 是一款使用 Rust（Edition 2024）编写的跨平台原生 SSH 工作�
 - 支持 DirectX 12（Windows）、Metal（macOS）或 Vulkan（Linux）的 GPU 驱动。
 - **跨平台 CI 与构建矩阵**。GitHub Actions（`.github/workflows/ci.yml`）在 `windows-latest`（`x86_64-pc-windows-msvc`）、`macos-latest`（`aarch64-apple-darwin`）与 `ubuntu-latest`（`x86_64-unknown-linux-gnu`）上自动执行 `cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 与 `vard-desktop-thin` 薄壳加载验证。
   - Windows（`x86_64`、`aarch64`）与 macOS（`xcframework`）在首次构建时，由 `crates/vt-core/build.rs` 调用 `curl` 从 `https://release.files.ghostty.org/libghostty-vt/1.1.0/` 自动下载官方预编译归档、校验 SHA-256 并缓存到本地，无需安装 Zig。
-  - Linux 与 BSD 没有 Ghostty 1.1.0 官方预编译包。本地构建可参考 `.github/workflows/ci.yml` 使用 Zig `0.14.0` 从 Ghostty `v1.1.0` 构建 `libghostty-vt` 并通过 `GHOSTTY_VT_LIB_DIR` 指定目录（可选 `GHOSTTY_VT_PREFER_SHARED=1` 优先动态链接）。
+  - 在 Linux x86_64 上运行 `bash scripts/build-ghostty-vt-linux.sh`，脚本会下载并校验 Zig `0.17.0`、`libghostty-vt 1.1.0` 官方源码和依赖包，构建共享库并写入本地缓存。其他 Linux 架构和 BSD 可按[上游打包说明](https://github.com/ghostty-org/ghostty/blob/vt-1.1.0/PACKAGING-LIBGHOSTTY.md)构建，通过 `GHOSTTY_VT_LIB_DIR` 指定目录（可选 `GHOSTTY_VT_PREFER_SHARED=1` 优先动态链接）。
 
 ## 安装与快速开始
 

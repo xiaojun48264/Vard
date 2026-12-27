@@ -2126,6 +2126,10 @@ pub(crate) fn build_pane_element(
         recording_elapsed_secs,
         jump_label,
         rtt_label: None,
+        cert_summary: all_hosts
+            .iter()
+            .find(|h| h.host_id == summary.host_id)
+            .and_then(|h| h.certificate.clone()),
         on_toggle_broadcast: is_split.then(|| {
             TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
                 app.dispatch_input(TickInput::Command(AppCommand::ToggleTabBroadcast), tx);

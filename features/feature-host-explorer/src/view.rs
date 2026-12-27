@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use app_kernel::{
     Environment, GroupId, HostAuthMode, HostId, HostProxyMode, HostSource, HostSummary,
-    OpenHostTarget, PluginSafeAction,
+    OpenHostTarget, PluginSafeAction, SshCertSummary,
 };
 use app_kit::{
     COMBOBOX_OPTION_SLOT_HEIGHT, EnvironmentTokens, QUICK_CONNECT_OPTION_PILL_HEIGHT,
@@ -64,6 +64,11 @@ pub const HOST_EDITOR_IDENTITY_FIELD_KEY: &str = "host-editor-field-IdentityFile
 pub const HOST_EDITOR_KEY_PATH_DISPLAY_KEY: &str = "host-editor-key-path-display";
 pub const HOST_EDITOR_KEY_PICKER_BTN_KEY: &str = "host-editor-key-picker-btn";
 pub const HOST_EDITOR_KEY_CLEAR_BTN_KEY: &str = "host-editor-key-clear-btn";
+pub const HOST_EDITOR_CERT_FIELD_KEY: &str = "host-editor-field-CertificateFile";
+pub const HOST_EDITOR_CERT_PATH_DISPLAY_KEY: &str = "host-editor-cert-path-display";
+pub const HOST_EDITOR_CERT_PICKER_BTN_KEY: &str = "host-editor-cert-picker-btn";
+pub const HOST_EDITOR_CERT_CLEAR_BTN_KEY: &str = "host-editor-cert-clear-btn";
+pub const HOST_EDITOR_CERT_BADGE_KEY: &str = "host-editor-cert-badge";
 pub const HOST_EDITOR_EXPORT_TOGGLE_KEY: &str = "host-editor-export-toggle";
 pub const HOST_EDITOR_ADVANCED_TOGGLE_KEY: &str = "host-editor-advanced-toggle";
 pub const HOST_EDITOR_ADVANCED_BODY_KEY: &str = "host-editor-advanced-body";
@@ -1266,6 +1271,137 @@ pub fn build_quick_connect_overlay<S: 'static>(
     overlays.push(layer_box);
 }
 
+fn build_editor_certificate_section<S: 'static>(
+    certificate_path: &str,
+    certificate_preview: Option<&SshCertSummary>,
+    default_dir: Option<std::path::PathBuf>,
+    tokens: &EnvironmentTokens,
+    dispatch: &Rc<impl Fn(&mut S, HostExplorerAction, &mut Tx) + 'static>,
+) -> El {
+    let current = if certificate_path.is_empty() {
+        "自动查找同名 -cert.pub 文件".to_owned()
+    } else {
+        certificate_path.to_owned()
+    };
+    let d_pick = Rc::clone(dispatch);
+    let d_clear = Rc::clone(dispatch);
+    let open = move |_s: &mut S, tx: &mut Tx| {
+        let options = FileDialogOptions {
+            title: "选择 OpenSSH 用户证书".to_owned(),
+            directory: default_dir.clone(),
+            ..Default::default()
+        }
+        .add_to_recent(false);
+        let d_ans = Rc::clone(&d_pick);
+        tx.open_file::<S>(options, move |s, result, tx| {
+            if let Ok(Some(path)) = result {
+                d_ans(
+                    s,
+                    HostExplorerAction::SetEditorCertificateFile(Some(
+                        path.to_string_lossy().into_owned(),
+                    )),
+                    tx,
+                );
+            }
+        });
+    };
+    let pick = el()
+        .key(HOST_EDITOR_CERT_PICKER_BTN_KEY)
+        .role("button")
+        .label("选择 SSH 用户证书")
+        .h(30.0)
+        .px(10.0)
+        .radius(6.0)
+        .items_center()
+        .justify_center()
+        .fill(tokens.chrome_bg)
+        .border(1.0, tokens.border_strong)
+        .hover_fill(tokens.hover_bg)
+        .on_press(open.clone())
+        .child(
+            text("选择文件...")
+                .font(TextStyle::new(11.0, 500.0))
+                .color(tokens.terminal_fg),
+        );
+    let mut row_view = row().w_full().h(30.0).gap(6.0).items_center().child(
+        row()
+            .key(HOST_EDITOR_CERT_PATH_DISPLAY_KEY)
+            .role("button")
+            .label("选择 SSH 用户证书")
+            .w(0.0)
+            .grow(1.0)
+            .min_w(0.0)
+            .h(30.0)
+            .px(8.0)
+            .gap(6.0)
+            .radius(6.0)
+            .items_center()
+            .fill(tokens.surface_bg)
+            .border(1.0, tokens.border_hairline)
+            .hover_fill(tokens.hover_bg)
+            .on_press(open)
+            .child(icon(&icons::FILE_KEY, 12.0).color(tokens.fg_muted))
+            .child(
+                text(current)
+                    .w(0.0)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .font(TextStyle::new(11.5, 400.0).mono())
+                    .color(if certificate_path.is_empty() {
+                        tokens.fg_muted
+                    } else {
+                        tokens.terminal_fg
+                    })
+                    .truncate(),
+            ),
+    );
+    if !certificate_path.is_empty() {
+        row_view = row_view.child(
+            el().key(HOST_EDITOR_CERT_CLEAR_BTN_KEY)
+                .role("button")
+                .label("清除证书路径")
+                .size(28.0, 30.0)
+                .items_center()
+                .justify_center()
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    d_clear(s, HostExplorerAction::SetEditorCertificateFile(None), tx);
+                })
+                .child(icon(&icons::CLOSE, 11.0).color(tokens.fg_muted)),
+        );
+    }
+    let mut body = col()
+        .key(HOST_EDITOR_CERT_FIELD_KEY)
+        .w_full()
+        .gap(4.0)
+        .child(
+            text("用户证书（可选）")
+                .font(TextStyle::new(11.0, 500.0))
+                .color(tokens.fg_secondary),
+        )
+        .child(row_view.child(pick));
+    if let Some(summary) = certificate_preview {
+        let label = summary.status_badge_label();
+        let color = match summary.validity {
+            app_kernel::SshCertValidity::Valid { .. } => tokens.ok_fg,
+            app_kernel::SshCertValidity::ExpiringSoon { .. } => tokens.warn_fg,
+            _ => tokens.err_fg,
+        };
+        body = body.child(
+            text(format!(
+                "{} · 适用用户：{}",
+                label,
+                summary.principals_display()
+            ))
+            .key(HOST_EDITOR_CERT_BADGE_KEY)
+            .w_full()
+            .wrap()
+            .font(TextStyle::new(10.5, 500.0))
+            .color(color),
+        );
+    }
+    body
+}
+
 /// Mounts the centered Host Editor (or Group Editor) overlay matching `ref_08a_host_editor_dark.png`.
 pub fn build_host_editor_overlay<S: 'static>(
     explorer: &HostExplorerState,
@@ -1311,9 +1447,18 @@ pub fn build_host_editor_overlay<S: 'static>(
     if !jc.is_empty() {
         ssh_parts.push(format!("-J {jc}"));
     }
-    let idf = editor.identity_file.trim();
-    if editor.auth_mode == HostAuthMode::PrivateKey && !idf.is_empty() {
-        ssh_parts.push(format!("-i {idf}"));
+    if matches!(
+        editor.auth_mode,
+        HostAuthMode::PrivateKey | HostAuthMode::Fido2
+    ) {
+        let idf = editor.identity_file.trim();
+        if !idf.is_empty() {
+            ssh_parts.push(format!("-i {idf}"));
+        }
+        let cert = editor.certificate_file.trim();
+        if !cert.is_empty() {
+            ssh_parts.push(format!("-o CertificateFile=\"{cert}\""));
+        }
     }
     let port_trim = editor.port.trim();
     if !port_trim.is_empty() && port_trim != "22" {
@@ -1987,19 +2132,33 @@ pub fn build_host_editor_overlay<S: 'static>(
                 )
                 .child(picker_row);
 
-            row()
+            let cert_section = build_editor_certificate_section(
+                editor.certificate_file.trim(),
+                editor.certificate_preview.as_ref(),
+                explorer.default_ssh_key_dir().map(Path::to_path_buf),
+                tokens,
+                &dispatch,
+            );
+
+            col()
                 .key("host-editor-auth-detail-key")
                 .w_full()
-                .gap(10.0)
-                .child(key_picker_col)
-                .child(field_box_opts(
-                    "私钥口令",
-                    "Passphrase",
-                    HostEditorField::Passphrase,
-                    "无口令可留空",
-                    false,
-                    true,
-                ))
+                .gap(8.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(10.0)
+                        .child(key_picker_col)
+                        .child(field_box_opts(
+                            "私钥口令",
+                            "Passphrase",
+                            HostEditorField::Passphrase,
+                            "无口令可留空",
+                            false,
+                            true,
+                        )),
+                )
+                .child(cert_section)
         }
         HostAuthMode::PasswordPrompt => row()
             .key("host-editor-auth-detail-prompt")
@@ -2164,6 +2323,14 @@ pub fn build_host_editor_overlay<S: 'static>(
                         .build(&tokens.kit),
                 );
 
+            let cert_section = build_editor_certificate_section(
+                editor.certificate_file.trim(),
+                editor.certificate_preview.as_ref(),
+                explorer.default_ssh_key_dir().map(Path::to_path_buf),
+                tokens,
+                &dispatch,
+            );
+
             col()
                 .key("host-editor-auth-detail-fido2")
                 .w_full()
@@ -2180,6 +2347,7 @@ pub fn build_host_editor_overlay<S: 'static>(
                         )
                         .child(picker_row),
                 )
+                .child(cert_section)
                 .child(
                     row()
                         .w_full()

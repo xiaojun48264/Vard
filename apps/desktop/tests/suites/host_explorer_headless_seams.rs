@@ -135,6 +135,7 @@ fn headless_sidebar_virtual_rows_and_cmdk_popup_list_render_within_bounds_withou
                 },
                 auth_mode: None,
                 identity_file: None,
+                certificate_file: None,
                 fido2_application: None,
                 fido2_require_pin: false,
                 password: None,
@@ -576,6 +577,7 @@ fn build_two_host_vault_config(
             jump_chain: None,
             auth_mode: Some(HostAuthMode::Password),
             identity_file: None,
+            certificate_file: None,
             fido2_application: None,
             fido2_require_pin: false,
             password: Some(SecretString::new("test-pass")),
@@ -602,6 +604,7 @@ fn build_two_host_vault_config(
             jump_chain: None,
             auth_mode: Some(HostAuthMode::Password),
             identity_file: None,
+            certificate_file: None,
             fido2_application: None,
             fido2_require_pin: false,
             password: Some(SecretString::new("test-pass")),
@@ -1016,6 +1019,94 @@ fn headless_host_editor_private_key_picker_sets_clears_persists_and_cleans_foote
     assert!(
         !has_editable_key_input,
         "IdentityFile field must not render an editable TextInput"
+    );
+
+    use feature_host_explorer::{
+        HOST_EDITOR_CERT_BADGE_KEY, HOST_EDITOR_CERT_CLEAR_BTN_KEY, HOST_EDITOR_CERT_PICKER_BTN_KEY,
+    };
+    rt.settle_all();
+    t += 0.2;
+    rt.frame(t);
+    assert_within_window(&rt, HOST_EDITOR_CERT_PICKER_BTN_KEY, win_w, win_h);
+    click_key(&mut rt, HOST_EDITOR_CERT_PICKER_BTN_KEY, &mut t);
+    let (kind, opts) = rt.file_dialog().expect("certificate file picker");
+    assert_eq!(kind, FileDialogKind::Open);
+    assert!(!opts.add_to_recent);
+    let cert = ssh_dir.join("work-cert.pub");
+    let ca = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("CA");
+    let user = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("user key");
+    let now = ssh_core::current_epoch_secs();
+    let mut builder = russh::keys::ssh_key::certificate::Builder::new_with_random_nonce(
+        &mut rand::rng(),
+        user.public_key(),
+        now - 60,
+        now + 4 * 3600,
+    )
+    .expect("certificate builder");
+    builder.valid_principal("ops-alice").expect("principal");
+    let signed = builder.sign(&ca).expect("sign certificate");
+    fs::write(&cert, signed.to_openssh().expect("encode certificate")).expect("write certificate");
+    rt.resolve_file_dialog(Some(cert.clone()))
+        .expect("select user certificate");
+    t += 0.1;
+    rt.frame(t);
+    assert_eq!(
+        rt.state.app_state.host_explorer.editor().certificate_file,
+        cert.to_string_lossy()
+    );
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while rt.presented(HOST_EDITOR_CERT_BADGE_KEY).is_none() && Instant::now() < deadline {
+        t += 1.0 / 60.0;
+        rt.update(|app, _tx| {
+            app.step_tick_for_test(t);
+        });
+        rt.frame(t);
+    }
+    rt.settle_all();
+    t += 0.2;
+    rt.frame(t);
+    assert_within_window(&rt, HOST_EDITOR_CERT_BADGE_KEY, win_w, win_h);
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|el| el.key.as_deref() == Some(HOST_EDITOR_CERT_BADGE_KEY)
+                && el.text.as_deref().is_some_and(|s| s.contains("ops-alice")
+                    && s.contains("即将过期")
+                    && s.contains("剩余")
+                    && s.contains("小时")))
+    );
+    assert!(rt.elements().iter().any(|el| {
+        el.path.contains("host-editor-preview")
+            && el
+                .text
+                .as_deref()
+                .is_some_and(|s| s.contains("CertificateFile="))
+    }));
+    click_key(
+        &mut rt,
+        feature_host_explorer::HOST_EDITOR_CERT_PATH_DISPLAY_KEY,
+        &mut t,
+    );
+    rt.resolve_file_dialog(None)
+        .expect("cancel certificate picker");
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    assert_eq!(
+        rt.state.app_state.host_explorer.editor().certificate_file,
+        cert.to_string_lossy()
+    );
+    click_key(&mut rt, HOST_EDITOR_CERT_CLEAR_BTN_KEY, &mut t);
+    rt.settle_all();
+    t += 0.2;
+    rt.frame(t);
+    assert!(rt.presented(HOST_EDITOR_CERT_BADGE_KEY).is_none());
+    assert!(
+        rt.state
+            .app_state
+            .host_explorer
+            .editor()
+            .certificate_file
+            .is_empty()
     );
 
     // 3. Click picker button -> opens async Open file dialog defaulting to `~/.ssh` with no extension filters.

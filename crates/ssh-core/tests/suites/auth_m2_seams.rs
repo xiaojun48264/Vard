@@ -679,6 +679,7 @@ async fn fido2_sk_key_handle_file_authenticates_and_touch_cancel_aborts_pending_
         SshAuthMethod::Fido2File {
             path: sk_key_path.clone(),
             passphrase: None,
+            certificate_path: None,
             application_override: None,
             user_verification_required: false,
             authenticator: Some(auth_dev.clone()),
@@ -744,6 +745,7 @@ async fn fido2_sk_key_handle_file_authenticates_and_touch_cancel_aborts_pending_
         SshAuthMethod::Fido2File {
             path: sk_key_path,
             passphrase: None,
+            certificate_path: None,
             application_override: None,
             user_verification_required: false,
             authenticator: Some(Arc::new(BlockingOsAuthenticator {

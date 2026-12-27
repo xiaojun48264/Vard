@@ -19,8 +19,8 @@ pub use render::{
 use app_kernel::{
     AppCommand, AppEvent, Bind, BindAction, DEFAULT_BINDS, Environment, KeyRouteOutcome, PaneId,
     PaneSummary, PluginHoverCardProjection, RowHighlightSpan, SelectionExtractPurpose, SplitAxis,
-    TerminalAppearanceSettings, TerminalColorScheme, TerminalHost, TerminalZoomOp,
-    route_key_layered,
+    SshCertSummary, SshCertValidity, TerminalAppearanceSettings, TerminalColorScheme, TerminalHost,
+    TerminalZoomOp, route_key_layered,
 };
 use app_kit::{EnvironmentTokens, icons};
 use bytes::Bytes;
@@ -72,6 +72,11 @@ pub fn pane_grid_key(pane_id: PaneId) -> String {
 /// Returns a stable Rune element key for a specific **Pane**'s environment badge.
 pub fn pane_env_badge_key(pane_id: PaneId) -> String {
     format!("pane-{}-environment-badge", pane_id.0)
+}
+
+/// Returns a stable Rune element key for a specific **Pane**'s SSH user certificate validity badge.
+pub fn pane_cert_badge_key(pane_id: PaneId) -> String {
+    format!("pane-{}-cert-badge", pane_id.0)
 }
 
 /// Returns a stable Rune element key for a specific **Pane**'s title text.
@@ -190,6 +195,7 @@ pub struct PaneHeaderActions {
     pub recording_elapsed_secs: Option<u64>,
     pub rtt_label: Option<String>,
     pub jump_label: Option<String>,
+    pub cert_summary: Option<SshCertSummary>,
     pub on_toggle_broadcast: Option<TxHandler>,
     pub on_toggle_recording: Option<TxHandler>,
     pub on_find: Option<TxHandler>,
@@ -1784,6 +1790,35 @@ impl TerminalSurfaceState {
                     .radius(3.0)
                     .fill(bc_bg)
                     .child(text("广播").font(badge_style).color(bc_fg)),
+            );
+        }
+
+        if let Some(cert) = actions.cert_summary.as_ref() {
+            let (cert_bg, cert_fg) = match cert.validity {
+                SshCertValidity::Valid { .. } => (tokens.ok_bg, tokens.ok_fg),
+                SshCertValidity::ExpiringSoon { .. } => (tokens.warn_bg, tokens.warn_fg),
+                SshCertValidity::NotYetValid { .. } | SshCertValidity::Expired { .. } => {
+                    (tokens.err_bg, tokens.err_fg)
+                }
+            };
+            let cert_a11y = format!(
+                "{} · 适用用户：{}",
+                cert.status_badge_label(),
+                cert.principals_display()
+            );
+            left_group = left_group.child(
+                el().key(pane_cert_badge_key(self.pane_id))
+                    .label(cert_a11y)
+                    .px(5.0)
+                    .py(1.5)
+                    .radius(3.0)
+                    .fill(cert_bg)
+                    .child(
+                        text(cert.pane_header_badge_label())
+                            .font(badge_style)
+                            .color(cert_fg)
+                            .single_line(),
+                    ),
             );
         }
 

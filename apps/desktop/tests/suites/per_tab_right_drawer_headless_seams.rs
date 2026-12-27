@@ -43,6 +43,7 @@ fn build_seeded_runtime(
                 jump_chain: None,
                 auth_mode: None,
                 identity_file: None,
+                certificate_file: None,
                 fido2_application: None,
                 fido2_require_pin: false,
                 password: None,

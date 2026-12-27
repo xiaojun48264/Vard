@@ -353,6 +353,7 @@ fn session_recording_is_manual_by_default_writes_valid_cast_and_supports_opt_in_
             jump_chain: None,
             auth_mode: HostAuthMode::Agent,
             identity_file: None,
+            certificate_file: None,
             fido2_application: None,
             fido2_require_pin: false,
             password: None,

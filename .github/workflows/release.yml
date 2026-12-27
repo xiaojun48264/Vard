@@ -104,6 +104,7 @@ jobs:
             libwayland-dev \
             libvulkan-dev \
             libdbus-1-dev \
+            libfido2-1 \
             libgtk-3-dev \
             libfontconfig1-dev \
             mesa-vulkan-drivers \
@@ -115,23 +116,11 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.cache/vard/ghostty-vt/1.1.0/linux-x86_64
-          key: libghostty-vt-1.1.0-linux-x86_64-v1
+          key: libghostty-vt-1.1.0-linux-x86_64-${{ hashFiles('scripts/build-ghostty-vt-linux.sh') }}
 
       - name: Build libghostty-vt 1.1.0 from source (Linux)
         if: runner.os == 'Linux' && steps.cache-ghostty-vt.outputs.cache-hit != 'true'
-        run: |
-          set -euo pipefail
-          ZIG_VERSION="0.14.0"
-          curl -fsSL "https://ziglang.org/download/${ZIG_VERSION}/zig-linux-x86_64-${ZIG_VERSION}.tar.xz" -o /tmp/zig.tar.xz
-          tar -xf /tmp/zig.tar.xz -C /tmp
-          export PATH="/tmp/zig-linux-x86_64-${ZIG_VERSION}:$PATH"
-          git clone --depth 1 --branch v1.1.0 https://github.com/ghostty-org/ghostty.git /tmp/ghostty-src
-          cd /tmp/ghostty-src
-          zig build lib-vt -Doptimize=ReleaseFast -Dpic=true
-          OUT_DIR="$HOME/.cache/vard/ghostty-vt/1.1.0/linux-x86_64"
-          mkdir -p "$OUT_DIR/lib"
-          cp -a zig-out/lib/libghostty-vt* "$OUT_DIR/lib/"
-          rm -rf /tmp/ghostty-src /tmp/zig.tar.xz "/tmp/zig-linux-x86_64-${ZIG_VERSION}"
+        run: bash scripts/build-ghostty-vt-linux.sh
 
       - name: Export Linux libghostty-vt paths
         if: runner.os == 'Linux'

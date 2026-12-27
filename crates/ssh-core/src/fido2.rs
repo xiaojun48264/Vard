@@ -18,7 +18,7 @@ use russh::keys::agent::AgentIdentity;
 use russh::keys::signature::Signer as KeySigner;
 use russh::keys::ssh_encoding::Encode;
 use russh::keys::ssh_key::public::{KeyData, SkEd25519};
-use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey};
+use russh::keys::{Algorithm, Certificate, HashAlg, PrivateKey, PublicKey};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use zeroize::Zeroize;
@@ -123,10 +123,16 @@ pub trait Fido2Authenticator: Send + Sync {
     }
 
     /// Returns `true` when this authenticator triggers its own native OS dialog (e.g., Windows
-    /// WebAuthn) so the Vard UI touch modal runs concurrently and acts as a non-blocking status
-    /// + cancel bridge rather than gating `sign_assertion`.
+    /// WebAuthn) so PIN collection is handled by the OS rather than Vard's `Fido2Pin` modal.
     fn manages_os_prompt(&self) -> bool {
         false
+    }
+
+    /// Returns `true` when `sign_assertion` waits on physical hardware touch and should run
+    /// concurrently with Vard's `Fido2Touch` modal so touching the device completes immediately
+    /// while clicking Cancel aborts via `cancel_pending()`.
+    fn runs_concurrent_touch_prompt(&self) -> bool {
+        self.manages_os_prompt()
     }
 
     /// Best-effort cancellation of any active hardware assertion (e.g., `WebAuthNCancelCurrentOperation`).
@@ -145,6 +151,8 @@ pub struct Fido2AuthConfig {
     pub public_key: PublicKey,
     pub application: String,
     pub key_handle: Option<Vec<u8>>,
+    /// Optional OpenSSH user certificate (`*-cert.pub`) paired with this `sk-*` security key.
+    pub certificate: Option<Box<Certificate>>,
     pub user_presence_required: bool,
     pub user_verification_required: bool,
     pub pin: Option<Fido2Pin>,
@@ -173,6 +181,7 @@ impl Fido2AuthConfig {
             public_key,
             application,
             key_handle: None,
+            certificate: None,
             user_presence_required: true,
             user_verification_required: false,
             pin: None,
@@ -222,6 +231,7 @@ impl Fido2AuthConfig {
             public_key,
             application,
             key_handle: Some(key_handle),
+            certificate: None,
             user_presence_required,
             user_verification_required,
             pin: None,
@@ -235,6 +245,7 @@ impl PartialEq for Fido2AuthConfig {
         self.public_key == other.public_key
             && self.application == other.application
             && self.key_handle == other.key_handle
+            && self.certificate == other.certificate
             && self.user_presence_required == other.user_presence_required
             && self.user_verification_required == other.user_verification_required
             && self.pin == other.pin
@@ -475,9 +486,9 @@ impl RusshSigner for Fido2RusshSigner<'_> {
             user_verification_required: self.cfg.user_verification_required,
         };
 
-        let assertion = if self.cfg.authenticator.manages_os_prompt() {
-            // Run the Vard non-blocking FIDO2 touch modal concurrently with the native OS prompt
-            // so clicking Cancel in Vard immediately cancels `WebAuthNCancelCurrentOperation`.
+        let assertion = if self.cfg.authenticator.runs_concurrent_touch_prompt() {
+            // Run the Vard non-blocking FIDO2 touch modal concurrently with the hardware prompt
+            // so touching the security key completes immediately and clicking Cancel aborts cleanly.
             let cancel_fut = request_challenge(
                 self.host_id,
                 AuthChallengeKind::Fido2Touch {
@@ -487,14 +498,14 @@ impl RusshSigner for Fido2RusshSigner<'_> {
                 self.tx_challenges,
                 self.wake,
             );
-            let sign_fut = self.cfg.authenticator.sign_assertion(request);
+            let mut sign_fut = self.cfg.authenticator.sign_assertion(request);
             tokio::select! {
-                res = sign_fut => res.map_err(Fido2SignerError::Ssh)?,
+                res = &mut sign_fut => res.map_err(Fido2SignerError::Ssh)?,
                 challenge_res = cancel_fut => {
                     match challenge_res {
                         Ok(AuthResponse::Accept) => {
-                            // User confirmed in UI while OS prompt is finishing; wait for OS prompt.
-                            return Err(Fido2SignerError::Ssh(SshError::HandshakeCancelled));
+                            // User confirmed in UI while hardware prompt is still active; await hardware result.
+                            sign_fut.await.map_err(Fido2SignerError::Ssh)?
                         }
                         _ => {
                             self.cfg.authenticator.cancel_pending();
@@ -590,8 +601,8 @@ fn append_sk_signature(
     Ok(())
 }
 
-/// Authenticates `handle` using a FIDO2 hardware security key over `russh`'s `FuturePublicKey`
-/// external-signer protocol.
+/// Authenticates `handle` using a FIDO2 hardware security key over `russh`'s external-signer
+/// protocol (using `authenticate_certificate_with` when an OpenSSH user certificate is attached).
 pub(crate) async fn authenticate_fido2(
     handle: &mut client::Handle<VardClientHandler>,
     host_id: HostId,
@@ -606,8 +617,20 @@ pub(crate) async fn authenticate_fido2(
         tx_challenges,
         wake,
     };
-    handle
-        .authenticate_publickey_with(user, cfg.public_key.clone(), None, &mut signer)
-        .await
-        .map_err(SshError::from)
+    if let Some(cert) = cfg.certificate.as_deref() {
+        if cert.public_key() != cfg.public_key.key_data() {
+            return Err(SshError::AuthenticationFailed(
+                "SSH 用户证书与硬件安全密钥不匹配，请检查证书路径".to_owned(),
+            ));
+        }
+        handle
+            .authenticate_certificate_with(user, cert.clone(), None, &mut signer)
+            .await
+            .map_err(SshError::from)
+    } else {
+        handle
+            .authenticate_publickey_with(user, cfg.public_key.clone(), None, &mut signer)
+            .await
+            .map_err(SshError::from)
+    }
 }

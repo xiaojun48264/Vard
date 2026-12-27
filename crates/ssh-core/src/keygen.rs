@@ -14,6 +14,7 @@ use russh::keys::ssh_key::LineEnding;
 use russh::keys::{Algorithm, PrivateKey, PublicKey};
 use zeroize::Zeroize;
 
+use crate::cert::{SshCertificateInfo, current_epoch_secs, inspect_certificate_for_identity};
 use crate::error::SshError;
 use crate::known_hosts::pubkey_fingerprint;
 use crate::pool::PooledTransportHandle;
@@ -40,6 +41,8 @@ pub struct LocalSshKeyInfo {
     pub comment: Option<String>,
     /// Canonical single-line OpenSSH public key string ready for clipboard copy or `ssh-copy-id`.
     pub public_key_openssh: String,
+    /// Optional sibling OpenSSH user certificate (`<key>-cert.pub`) discovered alongside this key.
+    pub certificate: Option<SshCertificateInfo>,
 }
 
 /// Outcome of deploying a public key to a remote **Host**'s `~/.ssh/authorized_keys`.
@@ -181,6 +184,7 @@ pub fn generate_ed25519_keypair(
         fingerprint,
         comment: clean_comment,
         public_key_openssh,
+        certificate: None,
     })
 }
 
@@ -342,6 +346,13 @@ pub async fn deploy_public_key_over_transport(
 }
 
 fn parse_local_public_key_file(pub_path: &Path) -> Option<LocalSshKeyInfo> {
+    if pub_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.to_ascii_lowercase().ends_with("-cert.pub"))
+    {
+        return None;
+    }
     let raw = fs::read_to_string(pub_path).ok()?;
     let line = raw
         .lines()
@@ -370,6 +381,8 @@ fn parse_local_public_key_file(pub_path: &Path) -> Option<LocalSshKeyInfo> {
         .map(str::to_owned)
         .unwrap_or_else(|| pub_path.to_string_lossy().into_owned());
 
+    let certificate = inspect_certificate_for_identity(None, Some(pub_path), current_epoch_secs());
+
     Some(LocalSshKeyInfo {
         name,
         private_key_path,
@@ -378,6 +391,7 @@ fn parse_local_public_key_file(pub_path: &Path) -> Option<LocalSshKeyInfo> {
         fingerprint,
         comment,
         public_key_openssh,
+        certificate,
     })
 }
 

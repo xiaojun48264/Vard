@@ -163,6 +163,7 @@ Host readonly-box
             jump_chain: None,
             auth_mode: None,
             identity_file: None,
+            certificate_file: None,
             fido2_application: None,
             fido2_require_pin: false,
             password: Some(SecretString::new("db-secret")),
@@ -190,6 +191,7 @@ Host readonly-box
             jump_chain: Some(vec!["jump-a".to_owned(), "jump-b".to_owned()]),
             auth_mode: None,
             identity_file: Some("/keys/staging".to_owned()),
+            certificate_file: None,
             fido2_application: None,
             fido2_require_pin: false,
             password: None,
@@ -264,6 +266,7 @@ fn managed_export_writes_only_config_d_vard_conf_without_secrets_and_never_touch
             jump_chain: Some(vec!["bastion-1".to_owned(), "bastion-2".to_owned()]),
             auth_mode: None,
             identity_file: Some("~/.ssh/prod_key".to_owned()),
+            certificate_file: None,
             fido2_application: None,
             fido2_require_pin: false,
             password: Some(SecretString::new("DO_NOT_EXPORT_PASSWORD")),
@@ -290,6 +293,7 @@ fn managed_export_writes_only_config_d_vard_conf_without_secrets_and_never_touch
             jump_chain: None,
             auth_mode: None,
             identity_file: None,
+            certificate_file: None,
             fido2_application: None,
             fido2_require_pin: false,
             password: Some(SecretString::new("PRIVATE_PW")),
@@ -422,6 +426,7 @@ fn ssh_config_import_guards_include_cycles_and_export_blocks_directive_injection
         jump_chain: None,
         auth_mode: None,
         identity_file: None,
+        certificate_file: None,
         fido2_application: None,
         fido2_require_pin: false,
         password: None,
@@ -466,6 +471,7 @@ fn merged_host_summary_propagates_has_saved_totp_and_forward_agent_without_leaki
         jump_chain: None,
         auth_mode: None,
         identity_file: None,
+        certificate_file: None,
         fido2_application: None,
         fido2_require_pin: false,
         password: None,
@@ -567,6 +573,7 @@ Host direct-box
         jump_chain: None,
         auth_mode: None,
         identity_file: None,
+        certificate_file: None,
         fido2_application: None,
         fido2_require_pin: false,
         password: None,
@@ -610,5 +617,122 @@ Host direct-box
         std::fs::read_to_string(&ssh_config_path).expect("read ssh config"),
         raw_config,
         "~/.ssh/config must remain strictly untouched"
+    );
+}
+
+#[test]
+fn certificate_file_imports_readonly_merges_persists_in_vault_and_exports_to_vard_conf() {
+    use std::sync::Arc;
+    use vault_core::{InMemorySecretStore, VaultSession};
+
+    let home = TempDir::new().expect("temp home");
+    let ssh_dir = home.path().join(".ssh");
+    std::fs::create_dir_all(&ssh_dir).expect("create .ssh");
+    let ssh_config_path = ssh_dir.join("config");
+    let raw_config = "\
+Host ca-bastion
+    HostName 10.60.0.1
+    User ops
+    IdentityFile ~/.ssh/id_ca_ops
+    CertificateFile ~/.ssh/id_ca_ops-cert.pub
+";
+    std::fs::write(&ssh_config_path, raw_config).expect("write ssh config");
+
+    // 1. Read-only import captures `CertificateFile` without touching `~/.ssh/config`.
+    let imported = import_ssh_config_readonly(home.path());
+    assert_eq!(imported.hosts.len(), 1);
+    let imp = &imported.hosts[0];
+    assert_eq!(imp.alias, "ca-bastion");
+    assert!(
+        imp.certificate_file
+            .as_deref()
+            .is_some_and(|p| p.ends_with("id_ca_ops-cert.pub")),
+        "expected CertificateFile imported, got {:?}",
+        imp.certificate_file
+    );
+
+    // 2. Partial Vault override with `certificate_file: None` inherits imported CertificateFile.
+    let vault_entry = VaultHostEntry {
+        id: HostId(91),
+        alias: "ca-bastion".to_owned(),
+        label: Some("CA Bastion".to_owned()),
+        hostname: String::new(),
+        port: None,
+        user: None,
+        environment: Environment::Prod,
+        group_id: None,
+        tags: vec!["ca".to_owned()],
+        jump_chain: None,
+        auth_mode: None,
+        identity_file: None,
+        certificate_file: None,
+        fido2_application: None,
+        fido2_require_pin: false,
+        password: None,
+        passphrase: None,
+        totp_secret: None,
+        forward_agent: None,
+        export_to_ssh_config: true,
+        strict_danger_guard: false,
+        auto_expect: false,
+        auto_tmux_session: None,
+        proxy: None,
+        auto_record_session: None,
+    };
+    let merged_inherit =
+        merge_vault_and_ssh_hosts(std::slice::from_ref(&vault_entry), &imported.hosts);
+    assert!(
+        merged_inherit[0]
+            .certificate_file
+            .as_deref()
+            .is_some_and(|p| p.ends_with("id_ca_ops-cert.pub"))
+    );
+
+    // 3. Explicit Vault `certificate_file` persists across encrypted Vault save/reopen and exports to `config.d/vard.conf`.
+    let mut explicit = vault_entry;
+    explicit.hostname = "10.60.0.1".to_owned();
+    explicit.identity_file = Some("~/.ssh/id_ca_ops".to_owned());
+    explicit.certificate_file = Some("~/.ssh/custom-prod-cert.pub".to_owned());
+
+    let vault_path = home.path().join("vault.vard");
+    let store = Arc::new(InMemorySecretStore::new());
+    let mut session = VaultSession::init_default(&vault_path, store.clone(), 1.0).expect("init");
+    session.data_mut().unwrap().hosts.push(explicit.clone());
+    session.save().expect("save vault");
+    drop(session);
+
+    let reopened = VaultSession::open(&vault_path, store, 2.0).expect("reopen vault");
+    assert_eq!(
+        reopened.data().unwrap().hosts[0]
+            .certificate_file
+            .as_deref(),
+        Some("~/.ssh/custom-prod-cert.pub")
+    );
+
+    let report = export_managed_ssh_config_atomic(&ssh_dir, &[explicit]).expect("export vard.conf");
+    let vard_conf = std::fs::read_to_string(&report.output_path).expect("read vard.conf");
+    assert!(
+        vard_conf.contains("CertificateFile ~/.ssh/custom-prod-cert.pub"),
+        "expected CertificateFile directive in vard.conf:\n{vard_conf}"
+    );
+
+    // Verify exported vard.conf parses cleanly with ssh2-config.
+    let mut cursor = std::io::Cursor::new(vard_conf.as_bytes());
+    let parsed = ssh2_config::SshConfig::default()
+        .home_dir(home.path())
+        .parse(&mut cursor, ssh2_config::ParseRule::STRICT)
+        .expect("vard.conf with CertificateFile must parse strictly");
+    let q = parsed.query("ca-bastion");
+    assert!(
+        q.certificate_file
+            .as_ref()
+            .and_then(|v| v.first())
+            .is_some_and(|p| p.to_string_lossy().ends_with("custom-prod-cert.pub"))
+    );
+
+    // Red Line #7: ~/.ssh/config remains strictly untouched!
+    assert_eq!(
+        std::fs::read_to_string(&ssh_config_path).expect("read ssh config"),
+        raw_config
     );
 }
