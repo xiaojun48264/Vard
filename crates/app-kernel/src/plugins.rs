@@ -213,6 +213,8 @@ pub enum PluginManifestValidationError {
     InvalidEntryPath(String),
     #[error("plugin manifest must declare at least one capability")]
     EmptyCapabilities,
+    #[error("plugin manifest declares duplicate capability `{0}`")]
+    DuplicateCapability(String),
 }
 
 /// Returns `true` if `id` matches `[a-z0-9][a-z0-9_-]{0,63}`.
@@ -292,6 +294,15 @@ pub fn validate_plugin_manifest(
     }
     if manifest.capabilities.is_empty() {
         return Err(PluginManifestValidationError::EmptyCapabilities);
+    }
+    let mut seen_capabilities =
+        std::collections::HashSet::with_capacity(manifest.capabilities.len());
+    for cap in &manifest.capabilities {
+        if !seen_capabilities.insert(*cap) {
+            return Err(PluginManifestValidationError::DuplicateCapability(
+                cap.as_str().to_owned(),
+            ));
+        }
     }
     Ok(())
 }

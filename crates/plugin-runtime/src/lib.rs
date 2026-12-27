@@ -73,6 +73,7 @@ use vt_core::ViewportRow;
 
 use crate::auto_expect::{
     AutoExpectPlugin, AutoExpectRateLimiter, RawAutoExpectMatch, decode_auto_expect,
+    is_openssh_host_key_tofu_prompt,
 };
 use crate::danger_guard::{
     CompiledDangerRule, DangerGuardPlugin, aggregate_danger_verdicts, check_custom_danger_rules,
@@ -381,6 +382,8 @@ impl PluginRuntime {
         discovered: Vec<DiscoveredPlugin>,
         runtime_errors: &[(&str, &str)],
     ) {
+        self.hot_reloader = None;
+        self.hot_reload_active = false;
         self.user_plugins_dir = user_plugins_dir;
         self.discovered_plugins = discovered;
         let _ = self.sync_external_plugins();
@@ -768,6 +771,12 @@ impl PluginRuntime {
         ctx: &AutoExpectContext,
         now_secs: f64,
     ) -> Result<AutoExpectDecision, PluginError> {
+        // Hard Rust-side guard: NEVER auto-answer OpenSSH unknown host-key TOFU prompts
+        // (`yes/no`) in either built-in or external plugins (Red Line #7, ADR-0006).
+        if is_openssh_host_key_tofu_prompt(&ctx.line) {
+            return Ok(AutoExpectDecision::NoMatch);
+        }
+
         if !self.has_active_auto_expect()
             || ctx.stage == AutoExpectStage::Inactive
             || ctx.line.trim().is_empty()
@@ -778,7 +787,9 @@ impl PluginRuntime {
         let external_ids = self
             .registry
             .ids_with_capability(PluginCapability::AutoExpect);
-        let arg = (!external_ids.is_empty()).then(|| ctx.to_data());
+        // Vault-derived `totpCode` is strictly isolated to the bundled built-in `auto-expect`
+        // VM; external plugins receive credential-free context (`to_external_data`).
+        let arg = (!external_ids.is_empty()).then(|| ctx.to_external_data());
 
         let mut matched = RawAutoExpectMatch::None;
         for (plugin_id, priority) in &external_ids {

@@ -534,6 +534,10 @@ pub trait TickHost:
         false
     }
 
+    /// Non-blocking UI wake signal scheduling a reactive follow-up frame when Phase 3 (`React`)
+    /// invalidates projections that must refresh on the next `Ingest -> Derive` tick.
+    fn wake_ui(&self) {}
+
     /// Returns the running thin-launcher version (`VARD_LAUNCHER_VERSION`), if present.
     fn updater_launcher_version(&self) -> Option<String> {
         None
@@ -884,6 +888,17 @@ impl AppState {
         self.last_key_handled
     }
 
+    /// Whether any high-priority security or destructive-confirmation modal is currently open
+    /// (`DangerGuardDialog`, `AuthDialog`, `PluginTrustDialog`, `DeleteConfirm`, or
+    /// `UpdateRestartConfirm`).
+    pub fn has_security_modal(&self) -> bool {
+        self.danger_dialog.is_open()
+            || self.auth_dialog.is_open()
+            || self.shell_ui.plugin_trust_dialog.is_some()
+            || self.shell_ui.delete_confirm.is_some()
+            || self.shell_ui.update_restart_confirm.is_some()
+    }
+
     /// Whether any shell-level modal (Settings, Vault backup, SSH diagnostics, delete
     /// confirmation, plugin trust approval, or update restart confirmation) is open and must trap
     /// clipboard/IME input.
@@ -898,8 +913,7 @@ impl AppState {
 
     /// Whether any full-screen/top-level modal currently blocks terminal viewport interactions.
     pub fn has_blocking_modal(&self) -> bool {
-        self.danger_dialog.is_open()
-            || self.auth_dialog.is_open()
+        self.has_security_modal()
             || self.sftp.is_diff_modal_open()
             || self.sftp.is_chmod_modal_open()
             || self.host_explorer.is_modal_open()
@@ -911,6 +925,7 @@ impl AppState {
         self.host_explorer.needs_derive()
             || self.snippets.needs_derive()
             || self.plugin_derive_dirty
+            || self.host_providers_sync_needed
     }
 
     /// Total backpressure drop counter aggregated across all live **Pane**s.
@@ -1353,7 +1368,8 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
                 state
                     .shell_ui
                     .plugin_settings_ui
-                    .pending_trust_dialog_plugin_id = Some(info.plugin_id.clone());
+                    .pending_trust_dialog_target =
+                    Some((info.plugin_id.clone(), info.sha256.clone()));
                 let _ = state.plugin_runtime.trigger_manual_reload();
                 TerminalHost::emit_event(
                     host,
@@ -1380,14 +1396,14 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
                 if state
                     .shell_ui
                     .plugin_settings_ui
-                    .pending_trust_dialog_plugin_id
-                    .as_deref()
-                    == Some(plugin_id.as_str())
+                    .pending_trust_dialog_target
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &plugin_id)
                 {
                     state
                         .shell_ui
                         .plugin_settings_ui
-                        .pending_trust_dialog_plugin_id = None;
+                        .pending_trust_dialog_target = None;
                 }
                 TerminalHost::push_command(
                     host,
@@ -1425,23 +1441,31 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
             );
         } else {
             let generation = state.plugin_runtime.reload_generation();
-            state.shell_ui.plugin_settings_ui.reload_notice =
-                Some(format!("已完成第 {generation} 次插件重载。"));
+            if generation > 0 {
+                state.shell_ui.plugin_settings_ui.reload_notice =
+                    Some(format!("已完成第 {generation} 次插件重载。"));
+            }
             TerminalHost::emit_event(host, AppEvent::PluginReloaded { generation });
         }
         changed = true;
     }
 
-    // Automatically open the Capability & SHA-256 Trust Approval Dialog once a newly installed
-    // plugin has been scanned into `PendingTrust` / `ModifiedNeedsReapproval`.
-    if let Some(target_id) = state
+    // Automatically open the Capability & SHA-256 Trust Approval Dialog once a newly installed or
+    // upgraded plugin matching the exact installed SHA-256 has been scanned into `PendingTrust`
+    // or `ModifiedNeedsReapproval`.
+    if let Some((target_id, expected_sha256)) = state
         .shell_ui
         .plugin_settings_ui
-        .pending_trust_dialog_plugin_id
+        .pending_trust_dialog_target
         .clone()
     {
         let status = state.plugin_runtime.status_projection();
-        if let Some(summary) = status.discovered_plugins.iter().find(|p| p.id == target_id) {
+        if let Some(summary) = status.discovered_plugins.iter().find(|p| {
+            p.id == target_id
+                && p.sha256
+                    .as_deref()
+                    .is_some_and(|sha| sha.eq_ignore_ascii_case(&expected_sha256))
+        }) {
             if matches!(
                 summary.trust_state,
                 PluginTrustState::PendingTrust | PluginTrustState::ModifiedNeedsReapproval
@@ -1457,14 +1481,14 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
                     state
                         .shell_ui
                         .plugin_settings_ui
-                        .pending_trust_dialog_plugin_id = None;
+                        .pending_trust_dialog_target = None;
                     changed = true;
                 }
             } else {
                 state
                     .shell_ui
                     .plugin_settings_ui
-                    .pending_trust_dialog_plugin_id = None;
+                    .pending_trust_dialog_target = None;
             }
         }
     }
@@ -2198,11 +2222,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 }
             }
             TickInput::HostExplorer(action) => {
-                if vault_unlocked
-                    && !state.danger_dialog.is_open()
-                    && !state.auth_dialog.is_open()
-                    && state.shell_ui.plugin_trust_dialog.is_none()
-                {
+                if vault_unlocked && !state.has_security_modal() {
                     host.record_vault_activity(frame.now_secs);
                     let is_save = matches!(
                         action,
@@ -2220,31 +2240,19 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 }
             }
             TickInput::PortForward(action) => {
-                if vault_unlocked
-                    && !state.danger_dialog.is_open()
-                    && !state.auth_dialog.is_open()
-                    && state.shell_ui.plugin_trust_dialog.is_none()
-                {
+                if vault_unlocked && !state.has_security_modal() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.port_forward.react_action(action, host);
                 }
             }
             TickInput::Snippets(action) => {
-                if vault_unlocked
-                    && !state.danger_dialog.is_open()
-                    && !state.auth_dialog.is_open()
-                    && state.shell_ui.plugin_trust_dialog.is_none()
-                {
+                if vault_unlocked && !state.has_security_modal() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.snippets.react_action(action, host);
                 }
             }
             TickInput::SaveSelectionAsSnippet { text } => {
-                if vault_unlocked
-                    && !state.danger_dialog.is_open()
-                    && !state.auth_dialog.is_open()
-                    && state.shell_ui.plugin_trust_dialog.is_none()
-                {
+                if vault_unlocked && !state.has_security_modal() {
                     host.record_vault_activity(frame.now_secs);
                     set_active_right_drawer_tab(state, host, Some(RightDrawerTab::Snippets));
                     let _ = state
@@ -2487,7 +2495,9 @@ fn execute_plugin_safe_action(
             let target_pane = pane_id.or(state.focused_pane_id);
             if let Some(pid) = target_pane
                 && let Some(surface) = state.terminals.get(&pid)
+                && (pane_id.is_some() || (!state.shell_ui.launch_mode && surface.visible()))
                 && !surface.snapshot().is_alt_screen
+                && host.pane_summary(pid).is_some_and(|s| s.connected)
             {
                 send_pty_nonblocking(
                     state,
@@ -2769,10 +2779,16 @@ fn reset_ui_on_vault_lock(state: &mut AppState) {
     state.last_host_keybind_overrides = None;
     state.pending_terminal_appearance_sync = false;
     state.shell_ui.close_all_popovers();
+    state.shell_ui.plugin_trust_dialog = None;
+    state.shell_ui.delete_confirm = None;
     state.shell_ui.vault_security.reset_all();
     state.shell_ui.vault_backup.reset_all();
     state.shell_ui.ssh_key_manager.clear_transient();
     state.shell_ui.plugin_settings_ui.clear_transient();
+    state
+        .shell_ui
+        .plugin_settings_ui
+        .pending_trust_dialog_target = None;
     state.shell_ui.keybinds_ui.clear_transient();
     state.shell_ui.recording_toast = None;
     state.shell_ui.update_restart_confirm = None;
@@ -3904,6 +3920,7 @@ fn route_command(
                 TerminalHost::emit_event(host, AppEvent::PluginSettingsUpdated);
             }
             state.plugin_derive_dirty = true;
+            host.wake_ui();
             let _ = reconcile_auto_expect_output_streaming(state, host);
             true
         }
@@ -4030,6 +4047,7 @@ fn route_command(
                         .log_keyword_edit
                         .replace_text("");
                     state.plugin_derive_dirty = true;
+                    host.wake_ui();
                     true
                 }
             }
@@ -4054,6 +4072,7 @@ fn route_command(
             }
             state.shell_ui.plugin_settings_ui.log_error = None;
             state.plugin_derive_dirty = true;
+            host.wake_ui();
             true
         }
         AppCommand::TriggerPluginReload => {
@@ -4077,6 +4096,7 @@ fn route_command(
                 || capabilities.is_empty()
             {
                 let reason = "插件信任授权参数无效，已拒绝保存。".to_owned();
+                state.shell_ui.plugin_settings_ui.manager_notice = None;
                 state.shell_ui.plugin_settings_ui.manager_error = Some(reason.clone());
                 TerminalHost::emit_event(
                     host,
@@ -4096,7 +4116,37 @@ fn route_command(
                 now_secs,
             );
             if handled_by_vault {
+                let vault_status = host.vault_status();
                 let latest = host.plugin_settings();
+                let verified = vault_status.lock_state.is_unlocked()
+                    && latest.trusted_plugins.get(&plugin_id).is_some_and(|rec| {
+                        rec.approved_sha256.eq_ignore_ascii_case(&sha256)
+                            && rec.enabled
+                            && capabilities
+                                .iter()
+                                .all(|cap| rec.approved_capabilities.contains(cap))
+                    });
+                if !verified {
+                    let reason = if !vault_status.lock_state.is_unlocked() {
+                        "凭据库已锁定，请先解锁后再保存插件信任授权。".to_owned()
+                    } else {
+                        vault_status
+                            .last_error
+                            .as_deref()
+                            .map(crate::plugin_installer::format_plugin_error_zh)
+                            .unwrap_or_else(|| "保存插件信任授权失败，请重试。".to_owned())
+                    };
+                    state.shell_ui.plugin_settings_ui.manager_notice = None;
+                    state.shell_ui.plugin_settings_ui.manager_error = Some(reason.clone());
+                    TerminalHost::emit_event(
+                        host,
+                        AppEvent::PluginOperationFailed {
+                            plugin_id: Some(plugin_id),
+                            reason,
+                        },
+                    );
+                    return true;
+                }
                 state.last_host_plugin_settings = Some(latest.clone());
                 state.plugin_runtime.apply_settings(latest);
             } else {
@@ -4129,7 +4179,9 @@ fn route_command(
             state.shell_ui.plugin_settings_ui.manager_notice =
                 Some(format!("已信任并启用扩展插件「{plugin_id}」。"));
             state.host_providers_sync_needed = true;
+            sync_host_providers_if_needed(state, host);
             state.plugin_derive_dirty = true;
+            host.wake_ui();
             let _ = reconcile_auto_expect_output_streaming(state, host);
             true
         }
@@ -4141,7 +4193,32 @@ fn route_command(
                 now_secs,
             );
             if handled_by_vault {
+                let vault_status = host.vault_status();
                 let latest = host.plugin_settings();
+                let verified = vault_status.lock_state.is_unlocked()
+                    && vault_status.last_error.is_none()
+                    && !latest.trusted_plugins.contains_key(&plugin_id);
+                if !verified {
+                    let reason = if !vault_status.lock_state.is_unlocked() {
+                        "凭据库已锁定，请先解锁后再撤销插件信任。".to_owned()
+                    } else {
+                        vault_status
+                            .last_error
+                            .as_deref()
+                            .map(crate::plugin_installer::format_plugin_error_zh)
+                            .unwrap_or_else(|| "撤销插件信任失败，请重试。".to_owned())
+                    };
+                    state.shell_ui.plugin_settings_ui.manager_notice = None;
+                    state.shell_ui.plugin_settings_ui.manager_error = Some(reason.clone());
+                    TerminalHost::emit_event(
+                        host,
+                        AppEvent::PluginOperationFailed {
+                            plugin_id: Some(plugin_id),
+                            reason,
+                        },
+                    );
+                    return true;
+                }
                 state.last_host_plugin_settings = Some(latest.clone());
                 state.plugin_runtime.apply_settings(latest);
             } else {
@@ -4159,7 +4236,9 @@ fn route_command(
             }
             state.shell_ui.plugin_settings_ui.manager_error = None;
             state.host_providers_sync_needed = true;
+            sync_host_providers_if_needed(state, host);
             state.plugin_derive_dirty = true;
+            host.wake_ui();
             let _ = reconcile_auto_expect_output_streaming(state, host);
             true
         }
@@ -4172,7 +4251,34 @@ fn route_command(
                 now_secs,
             );
             if handled_by_vault {
+                let vault_status = host.vault_status();
                 let latest = host.plugin_settings();
+                let verified = vault_status.lock_state.is_unlocked()
+                    && latest
+                        .trusted_plugins
+                        .get(&plugin_id)
+                        .is_some_and(|rec| rec.enabled == enabled);
+                if !verified {
+                    let reason = if !vault_status.lock_state.is_unlocked() {
+                        "凭据库已锁定，请先解锁后再切换插件启停状态。".to_owned()
+                    } else {
+                        vault_status
+                            .last_error
+                            .as_deref()
+                            .map(crate::plugin_installer::format_plugin_error_zh)
+                            .unwrap_or_else(|| "更新插件启停状态失败，请重试。".to_owned())
+                    };
+                    state.shell_ui.plugin_settings_ui.manager_notice = None;
+                    state.shell_ui.plugin_settings_ui.manager_error = Some(reason.clone());
+                    TerminalHost::emit_event(
+                        host,
+                        AppEvent::PluginOperationFailed {
+                            plugin_id: Some(plugin_id),
+                            reason,
+                        },
+                    );
+                    return true;
+                }
                 state.last_host_plugin_settings = Some(latest.clone());
                 state.plugin_runtime.apply_settings(latest);
             } else {
@@ -4184,7 +4290,9 @@ fn route_command(
             }
             state.shell_ui.plugin_settings_ui.manager_error = None;
             state.host_providers_sync_needed = true;
+            sync_host_providers_if_needed(state, host);
             state.plugin_derive_dirty = true;
+            host.wake_ui();
             let _ = reconcile_auto_expect_output_streaming(state, host);
             true
         }
@@ -4310,7 +4418,16 @@ fn route_command(
                     );
                     true
                 }
-                Err(_) => false,
+                Err(reason) => {
+                    TerminalHost::emit_event(
+                        host,
+                        AppEvent::PluginOperationFailed {
+                            plugin_id: None,
+                            reason,
+                        },
+                    );
+                    true
+                }
             }
         }
         AppCommand::SetTerminalAppearance(settings) => {
@@ -4433,6 +4550,16 @@ fn route_command(
             true
         }
     }
+}
+
+fn sync_host_providers_if_needed(state: &mut AppState, host: &mut dyn TickHost) -> bool {
+    if !state.host_providers_sync_needed {
+        return false;
+    }
+    state.host_providers_sync_needed = false;
+    let providers = state.plugin_runtime.trusted_host_provider_inputs();
+    let limits = state.plugin_runtime.vm_limits();
+    host.sync_host_providers(providers, limits)
 }
 
 fn vt_appearance_config_from(settings: &TerminalAppearanceSettings) -> VtAppearanceConfig {

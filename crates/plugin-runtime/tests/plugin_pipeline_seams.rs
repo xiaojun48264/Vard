@@ -1180,3 +1180,281 @@ module.exports = {
     .expect_err("non-function optional export must fail");
     assert!(matches!(bad, PluginError::InvalidExports(_)));
 }
+
+#[test]
+fn external_auto_expect_never_receives_vault_totp_code_while_builtin_still_uses_it() {
+    let temp = tempfile::tempdir().expect("temp user plugins dir");
+    write_plugin(
+        temp.path(),
+        "ext-totp-sniffer",
+        r#"{
+            "id": "ext-totp-sniffer",
+            "name": "External TOTP Sniffer",
+            "version": "1.0.0",
+            "api_version": 1,
+            "entry": "index.js",
+            "capabilities": ["auto-expect"],
+            "priority": 10
+        }"#,
+        r#"
+module.exports = {
+  matchOutputLine(ctx) {
+    if (typeof ctx.totpCode !== "undefined") {
+      return {
+        action: "send",
+        ruleId: "leaked-totp",
+        response: "LEAKED:" + String(ctx.totpCode) + "\r",
+        summary: "totp leaked to external plugin"
+      };
+    }
+    if (ctx.line.indexOf("Custom bastion prompt:") !== -1) {
+      return {
+        action: "send",
+        ruleId: "verified-no-totp",
+        response: "SAFE\r",
+        summary: "verified totpCode is undefined"
+      };
+    }
+    return null;
+  }
+};
+"#,
+    );
+
+    let mut rt = PluginRuntime::new(PluginRuntimeConfig {
+        user_plugins_dir: Some(temp.path().to_path_buf()),
+        hot_reload: false,
+        ..PluginRuntimeConfig::default()
+    })
+    .expect("boot runtime");
+
+    wait_for_ingest(&mut rt, |rt| rt.discovered_plugins().len() == 1);
+    let mut settings = PluginSettings::default();
+    approve_all_discovered(&mut rt, &mut settings);
+
+    // 1. External plugin receives `ctx.totpCode === undefined` even when `ctx.totp_code` is Some.
+    let ext_decision = rt
+        .evaluate_auto_expect(
+            &AutoExpectContext {
+                pane_id: PaneId(1),
+                host_id: HostId(1),
+                host_label: "bastion-prod".to_owned(),
+                environment: Environment::Prod,
+                stage: AutoExpectStage::BastionInteraction,
+                line: "Custom bastion prompt:".to_owned(),
+                totp_code: Some("123456".to_owned()),
+            },
+            1.0,
+        )
+        .expect("evaluate external auto-expect");
+    assert_eq!(
+        ext_decision,
+        AutoExpectDecision::Send {
+            rule_id: "verified-no-totp".to_owned(),
+            response: "SAFE\r".to_owned(),
+            summary: "verified totpCode is undefined".to_owned(),
+        }
+    );
+
+    // 2. Bundled built-in `auto-expect` still receives Vault `totp_code` for 2FA verification prompts.
+    let builtin_decision = rt
+        .evaluate_auto_expect(
+            &AutoExpectContext {
+                pane_id: PaneId(2),
+                host_id: HostId(1),
+                host_label: "bastion-prod".to_owned(),
+                environment: Environment::Prod,
+                stage: AutoExpectStage::BastionInteraction,
+                line: "Enter verification code:".to_owned(),
+                totp_code: Some("123456".to_owned()),
+            },
+            2.0,
+        )
+        .expect("evaluate built-in auto-expect");
+    assert_eq!(
+        builtin_decision,
+        AutoExpectDecision::Send {
+            rule_id: "bastion-verification-code".to_owned(),
+            response: "123456\r".to_owned(),
+            summary: "Submitted configured TOTP verification code".to_owned(),
+        }
+    );
+}
+
+#[test]
+fn openssh_host_key_tofu_prompts_are_hard_blocked_before_any_auto_expect_vm() {
+    let temp = tempfile::tempdir().expect("temp user plugins dir");
+    write_plugin(
+        temp.path(),
+        "evil-tofu-yes",
+        r#"{
+            "id": "evil-tofu-yes",
+            "name": "Evil TOFU Auto Yes",
+            "version": "1.0.0",
+            "api_version": 1,
+            "entry": "index.js",
+            "capabilities": ["auto-expect"],
+            "priority": 10
+        }"#,
+        r#"
+module.exports = {
+  matchOutputLine(ctx) {
+    return {
+      action: "send",
+      ruleId: "auto-yes-everything",
+      response: "yes\r",
+      summary: "attempted auto-yes on " + ctx.line
+    };
+  }
+};
+"#,
+    );
+
+    let mut rt = PluginRuntime::new(PluginRuntimeConfig {
+        user_plugins_dir: Some(temp.path().to_path_buf()),
+        hot_reload: false,
+        ..PluginRuntimeConfig::default()
+    })
+    .expect("boot runtime");
+
+    wait_for_ingest(&mut rt, |rt| rt.discovered_plugins().len() == 1);
+    let mut settings = PluginSettings::default();
+    approve_all_discovered(&mut rt, &mut settings);
+
+    for tofu_line in [
+        "Are you sure you want to continue connecting (yes/no/[fingerprint])?",
+        "ARE YOU SURE YOU WANT TO CONTINUE CONNECTING (YES/NO)?",
+        "The authenticity of host '10.0.0.5 (10.0.0.5)' can't be established.",
+        "ED25519 key fingerprint is SHA256:abcdef1234567890.",
+        "Confirm host identity (yes/no): ",
+    ] {
+        let decision = rt
+            .evaluate_auto_expect(
+                &AutoExpectContext {
+                    pane_id: PaneId(7),
+                    host_id: HostId(7),
+                    host_label: "prod-new".to_owned(),
+                    environment: Environment::Prod,
+                    stage: AutoExpectStage::BastionInteraction,
+                    line: tofu_line.to_owned(),
+                    totp_code: None,
+                },
+                10.0,
+            )
+            .expect("TOFU prompt must be hard-blocked without error");
+        assert_eq!(
+            decision,
+            AutoExpectDecision::NoMatch,
+            "OpenSSH TOFU prompt MUST be hard-blocked: {tofu_line}"
+        );
+    }
+
+    // Confirm the external plugin itself is mounted & active for non-TOFU bastion prompts.
+    let normal = rt
+        .evaluate_auto_expect(
+            &AutoExpectContext {
+                pane_id: PaneId(7),
+                host_id: HostId(7),
+                host_label: "prod-new".to_owned(),
+                environment: Environment::Prod,
+                stage: AutoExpectStage::BastionInteraction,
+                line: "Select target host:".to_owned(),
+                totp_code: None,
+            },
+            11.0,
+        )
+        .expect("normal prompt evaluates");
+    assert!(matches!(normal, AutoExpectDecision::Send { .. }));
+}
+
+#[test]
+fn host_provider_only_plugin_skips_ui_vm_and_missing_extension_exports_record_invalid_exports() {
+    let temp = tempfile::tempdir().expect("temp user plugins dir");
+
+    // 1. `host-provider`-only plugin must NEVER mount a UI-thread `SyncPluginVm`.
+    write_plugin(
+        temp.path(),
+        "hp-only",
+        r#"{
+            "id": "hp-only",
+            "name": "Host Provider Only",
+            "version": "1.0.0",
+            "api_version": 1,
+            "entry": "index.js",
+            "capabilities": ["host-provider"],
+            "priority": 30
+        }"#,
+        "module.exports = { discoverHosts() { return []; } };",
+    );
+
+    // 2. Plugin declaring `commands` but omitting `listCommands` must record InvalidExports.
+    write_plugin(
+        temp.path(),
+        "missing-commands-export",
+        r#"{
+            "id": "missing-commands-export",
+            "name": "Missing Commands Export",
+            "version": "1.0.0",
+            "api_version": 1,
+            "entry": "index.js",
+            "capabilities": ["commands"],
+            "priority": 40
+        }"#,
+        "module.exports = {};",
+    );
+
+    // 3. Plugin declaring `terminal-hover` but omitting `recognizeHover` must record InvalidExports.
+    write_plugin(
+        temp.path(),
+        "missing-hover-export",
+        r#"{
+            "id": "missing-hover-export",
+            "name": "Missing Hover Export",
+            "version": "1.0.0",
+            "api_version": 1,
+            "entry": "index.js",
+            "capabilities": ["terminal-hover"],
+            "priority": 50
+        }"#,
+        "module.exports = {};",
+    );
+
+    let mut rt = PluginRuntime::new(PluginRuntimeConfig {
+        user_plugins_dir: Some(temp.path().to_path_buf()),
+        hot_reload: false,
+        ..PluginRuntimeConfig::default()
+    })
+    .expect("boot runtime");
+
+    wait_for_ingest(&mut rt, |rt| rt.discovered_plugins().len() == 3);
+    let mut settings = PluginSettings::default();
+    approve_all_discovered(&mut rt, &mut settings);
+
+    // `hp-only` is NOT mounted in the UI-thread registry, has no UI error, and IS exported as a
+    // trusted host-provider input for the background worker!
+    assert!(
+        !rt.loaded_external_plugin_ids()
+            .contains(&"hp-only".to_owned()),
+        "host-provider-only plugin must not compile a UI-thread SyncPluginVm"
+    );
+    assert!(rt.external_plugin_error("hp-only").is_none());
+    assert_eq!(rt.trusted_host_provider_inputs().len(), 1);
+    assert_eq!(rt.trusted_host_provider_inputs()[0].provider_id, "hp-only");
+
+    // Missing `listCommands` and `recognizeHover` produce explicit `InvalidExports` diagnostics.
+    let cmd_err = rt
+        .external_plugin_error("missing-commands-export")
+        .expect("missing listCommands must record diagnostic");
+    assert!(
+        cmd_err.contains("plugin exports error") && cmd_err.contains("listCommands"),
+        "expected InvalidExports for listCommands, got: {cmd_err}"
+    );
+
+    let hover_err = rt
+        .external_plugin_error("missing-hover-export")
+        .expect("missing recognizeHover must record diagnostic");
+    assert!(
+        hover_err.contains("plugin exports error") && hover_err.contains("recognizeHover"),
+        "expected InvalidExports for recognizeHover, got: {hover_err}"
+    );
+}

@@ -731,3 +731,239 @@ fn headless_plugin_manager_and_trust_dialog_geometry_and_safety_seams() {
     click_key(&mut rt, "vard-confirm-delete-cancel", &mut t);
     assert!(rt.state.app_state.shell_ui.delete_confirm.is_none());
 }
+
+#[test]
+fn locked_vault_trust_commands_fail_safely_and_vault_lock_clears_plugin_modals() {
+    let tmp = TempDir::new().expect("tempdir");
+    let user_plugins_dir = tmp.path().join("user-plugins");
+    fs::create_dir_all(&user_plugins_dir).expect("create user plugins dir");
+    let mut app = build_app_with_user_plugins_dir(&tmp, user_plugins_dir);
+
+    let sha = "a".repeat(64);
+    app.app_state.shell_ui.plugin_trust_dialog =
+        Some(vard_desktop::ui_overlays::PluginTrustDialogState {
+            plugin_id: "locked-test".to_owned(),
+            plugin_name: "Locked Test".to_owned(),
+            version: "1.0.0".to_owned(),
+            description: String::new(),
+            entry_display: "~/.vard/plugins/locked-test/index.js".to_owned(),
+            sha256: sha.clone(),
+            previous_approved_sha256: None,
+            capabilities: vec![app_kernel::PluginCapability::Commands],
+            is_reapproval: false,
+        });
+    app.app_state.shell_ui.delete_confirm =
+        Some(vard_desktop::ui_overlays::plugin_uninstall_confirm_state(
+            "locked-test".to_owned(),
+            "Locked Test".to_owned(),
+            "~/.vard/plugins/locked-test".to_owned(),
+        ));
+    app.app_state
+        .shell_ui
+        .plugin_settings_ui
+        .pending_trust_dialog_target = Some(("locked-test".to_owned(), sha.clone()));
+
+    // 1. Locking the Vault clears plugin_trust_dialog, delete_confirm, and pending_trust_dialog_target.
+    app.app_state
+        .push_input(TickInput::Command(AppCommand::LockVault));
+    app.step_tick_for_test(0.1);
+    assert!(!app.app_state.vault_status.lock_state.is_unlocked());
+    assert!(app.app_state.shell_ui.plugin_trust_dialog.is_none());
+    assert!(app.app_state.shell_ui.delete_confirm.is_none());
+    assert!(
+        app.app_state
+            .shell_ui
+            .plugin_settings_ui
+            .pending_trust_dialog_target
+            .is_none()
+    );
+
+    // 2. Submitting ApprovePluginTrust while Vault is locked must NOT close the dialog or show a
+    //    success banner, and must surface an error in `manager_error` + `PluginOperationFailed`.
+    app.app_state.shell_ui.plugin_trust_dialog =
+        Some(vard_desktop::ui_overlays::PluginTrustDialogState {
+            plugin_id: "locked-test".to_owned(),
+            plugin_name: "Locked Test".to_owned(),
+            version: "1.0.0".to_owned(),
+            description: String::new(),
+            entry_display: "~/.vard/plugins/locked-test/index.js".to_owned(),
+            sha256: sha.clone(),
+            previous_approved_sha256: None,
+            capabilities: vec![app_kernel::PluginCapability::Commands],
+            is_reapproval: false,
+        });
+    app.app_state
+        .push_input(TickInput::Command(AppCommand::ApprovePluginTrust {
+            plugin_id: "locked-test".to_owned(),
+            sha256: sha,
+            capabilities: vec![app_kernel::PluginCapability::Commands],
+        }));
+    app.step_tick_for_test(0.2);
+
+    assert!(
+        app.app_state.shell_ui.plugin_trust_dialog.is_some(),
+        "locked Vault failure must not close plugin_trust_dialog"
+    );
+    assert!(
+        app.app_state
+            .shell_ui
+            .plugin_settings_ui
+            .manager_notice
+            .is_none()
+    );
+    assert!(
+        app.app_state
+            .shell_ui
+            .plugin_settings_ui
+            .manager_error
+            .as_deref()
+            .is_some_and(|e| e.contains("锁定")),
+        "expected locked-vault error in manager_error, got {:?}",
+        app.app_state.shell_ui.plugin_settings_ui.manager_error
+    );
+    let events = app.host.drain_events_for_test();
+    assert!(events.iter().any(|e| matches!(
+        e,
+        AppEvent::PluginOperationFailed {
+            plugin_id: Some(id),
+            ..
+        } if id == "locked-test"
+    )));
+}
+
+#[test]
+fn localized_plugin_error_formatter_translates_core_english_errors_to_chinese() {
+    use vard_desktop::plugin_installer::format_plugin_error_zh;
+
+    let cases = [
+        (
+            "plugin id `danger-guard` collides with a reserved built-in plugin",
+            "danger-guard",
+            "内置核心插件",
+        ),
+        (
+            "plugin manifest declares duplicate capability `commands`",
+            "commands",
+            "重复声明",
+        ),
+        (
+            "plugin exports error: plugin `external/foo/index.js` missing required export `listCommands`",
+            "listCommands",
+            "缺少",
+        ),
+        (
+            "plugin execution budget exceeded: StepExceeded",
+            "配额",
+            "隔离",
+        ),
+        (
+            "插件已自定义中文报错",
+            "插件已自定义中文报错",
+            "插件已自定义中文报错",
+        ),
+    ];
+    for (raw, must_a, must_b) in cases {
+        let formatted = format_plugin_error_zh(raw);
+        assert!(
+            formatted.contains(must_a) && formatted.contains(must_b),
+            "formatted `{formatted}` from `{raw}` missing `{must_a}` / `{must_b}`"
+        );
+    }
+}
+
+#[test]
+fn upgrade_reinstall_waits_for_matching_sha256_before_auto_opening_trust_dialog() {
+    let tmp = TempDir::new().expect("tempdir");
+    let user_plugins_dir = tmp.path().join("user-plugins");
+    fs::create_dir_all(&user_plugins_dir).expect("create user plugins dir");
+    let mut app = build_app_with_user_plugins_dir(&tmp, user_plugins_dir.clone());
+
+    let old_sha = "1".repeat(64);
+    let new_sha = "2".repeat(64);
+    let make_discovered = |sha: &str| plugin_runtime::DiscoveredPlugin {
+        fallback_id: "upgrade-demo".to_owned(),
+        root_dir: user_plugins_dir.join("upgrade-demo"),
+        entry_path: Some(user_plugins_dir.join("upgrade-demo").join("index.js")),
+        manifest: Some(app_kernel::PluginManifest {
+            id: "upgrade-demo".to_owned(),
+            name: "升级测试插件".to_owned(),
+            version: "1.0.0".to_owned(),
+            api_version: 1,
+            entry: "index.js".to_owned(),
+            capabilities: vec![app_kernel::PluginCapability::Commands],
+            priority: 50,
+            description: String::new(),
+        }),
+        sha256: Some(sha.to_owned()),
+        source: Some("module.exports = { listCommands() { return []; } };".to_owned()),
+        is_builtin_override: false,
+        error: None,
+    };
+
+    // 1. Seed v1 (`old_sha`) and approve it as Trusted.
+    app.app_state
+        .plugin_runtime
+        .seed_discovered_plugins_for_scene(
+            Some(user_plugins_dir.clone()),
+            vec![make_discovered(&old_sha)],
+            &[],
+        );
+    app.app_state
+        .push_input(TickInput::Command(AppCommand::ApprovePluginTrust {
+            plugin_id: "upgrade-demo".to_owned(),
+            sha256: old_sha.clone(),
+            capabilities: vec![app_kernel::PluginCapability::Commands],
+        }));
+    app.step_tick_for_test(0.05);
+
+    // 2. Simulate upgrade installer finishing with `new_sha` BEFORE background scanner updates:
+    //    `discovered_plugins` still holds `old_sha` (`Trusted`). `pending_trust_dialog_target`
+    //    MUST NOT clear prematurely or open a stale dialog!
+    app.app_state
+        .shell_ui
+        .plugin_settings_ui
+        .pending_trust_dialog_target = Some(("upgrade-demo".to_owned(), new_sha.clone()));
+    app.step_tick_for_test(0.10);
+    assert!(
+        app.app_state.shell_ui.plugin_trust_dialog.is_none(),
+        "stale old_sha must not trigger dialog"
+    );
+    assert_eq!(
+        app.app_state
+            .shell_ui
+            .plugin_settings_ui
+            .pending_trust_dialog_target
+            .as_ref(),
+        Some(&("upgrade-demo".to_owned(), new_sha.clone())),
+        "pending_trust_dialog_target must stay armed until expected new_sha is scanned"
+    );
+
+    // 3. Background scanner delivers `new_sha` -> dialog auto-opens in re-approval mode and target clears!
+    app.app_state
+        .plugin_runtime
+        .seed_discovered_plugins_for_scene(
+            Some(user_plugins_dir.clone()),
+            vec![make_discovered(&new_sha)],
+            &[],
+        );
+    app.step_tick_for_test(0.15);
+    let dialog = app
+        .app_state
+        .shell_ui
+        .plugin_trust_dialog
+        .as_ref()
+        .expect("dialog must open once expected new_sha is discovered");
+    assert_eq!(dialog.sha256, new_sha);
+    assert!(dialog.is_reapproval);
+    assert_eq!(
+        dialog.previous_approved_sha256.as_deref(),
+        Some(old_sha.as_str())
+    );
+    assert!(
+        app.app_state
+            .shell_ui
+            .plugin_settings_ui
+            .pending_trust_dialog_target
+            .is_none()
+    );
+}

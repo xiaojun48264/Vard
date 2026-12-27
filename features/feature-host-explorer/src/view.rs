@@ -152,7 +152,7 @@ pub fn quick_connect_item_id(host_id: HostId) -> String {
 
 /// Stable `PopupList` item identifier for a trusted external plugin's `Cmd/Ctrl+K` command.
 pub fn quick_connect_command_item_id(plugin_id: &str, command_id: &str) -> String {
-    format!("qc-cmd-{plugin_id}-{command_id}")
+    format!("qc-cmd:{plugin_id}:{command_id}")
 }
 
 fn source_badge_style(

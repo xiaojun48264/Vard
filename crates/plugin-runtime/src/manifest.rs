@@ -496,8 +496,19 @@ pub fn scan_plugins_root(root_dir: &Path, allow_builtin_override: bool) -> Vec<D
     };
     let mut subdirs: Vec<PathBuf> = read_dir
         .filter_map(Result::ok)
+        .filter(|entry| {
+            let name = entry.file_name();
+            !name.to_string_lossy().starts_with('.')
+        })
         .map(|entry| entry.path())
-        .filter(|path| path.is_dir())
+        .filter(|path| {
+            if allow_builtin_override {
+                path.is_dir()
+            } else {
+                fs::symlink_metadata(path)
+                    .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir())
+            }
+        })
         .collect();
     subdirs.sort();
 

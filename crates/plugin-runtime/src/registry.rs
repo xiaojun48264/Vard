@@ -215,6 +215,12 @@ impl PluginRegistry {
             if plugin.is_trusted_external_and_enabled(settings)
                 && let Some(manifest) = &plugin.manifest
             {
+                // `host-provider`-only plugins execute strictly on the background host-provider
+                // worker thread and must never compile a UI-thread `SyncPluginVm`.
+                let normalized_caps = normalize_capabilities(&manifest.capabilities);
+                if normalized_caps.as_slice() == [PluginCapability::HostProvider] {
+                    continue;
+                }
                 desired.insert(manifest.id.clone(), plugin);
             }
         }
@@ -299,8 +305,8 @@ impl PluginRegistry {
                         hover_module,
                         source,
                         limits.for_terminal_hover(),
-                        &[],
                         &["recognizeHover"],
+                        &[],
                     )?)
                 } else {
                     None
@@ -419,9 +425,8 @@ fn required_exports_for_capabilities(capabilities: &[PluginCapability]) -> Vec<&
             PluginCapability::DangerGuard => Some("checkCommand"),
             PluginCapability::LogHighlighter => Some("highlightRow"),
             PluginCapability::AutoExpect => Some("matchOutputLine"),
-            PluginCapability::Commands
-            | PluginCapability::TerminalHover
-            | PluginCapability::HostProvider => None,
+            PluginCapability::Commands => Some("listCommands"),
+            PluginCapability::TerminalHover | PluginCapability::HostProvider => None,
         };
         if let Some(name) = name
             && !exports.contains(&name)

@@ -2146,6 +2146,10 @@ impl TickHost for DesktopHost {
             .sync_providers_if_changed(providers, limits)
     }
 
+    fn wake_ui(&self) {
+        DesktopHost::wake_ui(self);
+    }
+
     fn trigger_host_provider_refresh(
         &mut self,
         providers: Vec<plugin_runtime::HostProviderInput>,

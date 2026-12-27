@@ -259,7 +259,10 @@ pub fn install_local_plugin_into_dir(
     let discovered = scan_plugin_dir(&stage_dir, false)
         .ok_or_else(|| "所选插件缺少有效的 plugin.json 清单文件。".to_owned())?;
     if let Some(err) = discovered.error {
-        return Err(format!("插件清单或脚本校验失败：{err}"));
+        return Err(format!(
+            "插件清单或脚本校验失败：{}",
+            format_plugin_error_zh(&err)
+        ));
     }
     let manifest = discovered
         .manifest
@@ -425,13 +428,18 @@ fn copy_dir_recursive(
             if len > max_single {
                 return Err(format!("插件文件「{name_str}」体积超过安全上限。"));
             }
-            *total_bytes = total_bytes.saturating_add(len);
-            if *total_bytes > MAX_PLUGIN_ARCHIVE_BYTES {
-                return Err("插件总大小超过安全上限（2 MiB）。".to_owned());
-            }
-            let bytes = fs::read(&canon_child).map_err(|err| format!("读取插件文件失败：{err}"))?;
+            let file =
+                File::open(&canon_child).map_err(|err| format!("读取插件文件失败：{err}"))?;
+            let mut bytes = Vec::with_capacity(len.min(max_single));
+            file.take((max_single as u64).saturating_add(1))
+                .read_to_end(&mut bytes)
+                .map_err(|err| format!("读取插件文件失败：{err}"))?;
             if bytes.len() > max_single {
                 return Err(format!("插件文件「{name_str}」体积超过安全上限。"));
+            }
+            *total_bytes = total_bytes.saturating_add(bytes.len());
+            if *total_bytes > MAX_PLUGIN_ARCHIVE_BYTES {
+                return Err("插件总大小超过安全上限（2 MiB）。".to_owned());
             }
             fs::write(&dst_path, bytes).map_err(|err| format!("写入暂存插件文件失败：{err}"))?;
         }
@@ -624,6 +632,156 @@ fn single_file_byte_limit(file_name: &str) -> usize {
     } else {
         MAX_PLUGIN_ENTRY_BYTES
     }
+}
+
+/// Formats raw manifest, runtime, or host-provider plugin errors into clean Simplified Chinese
+/// copy for desktop UI display without exposing internal Rust/VM jargon.
+pub fn format_plugin_error_zh(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "插件发生未知错误。".to_owned();
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ('\u{4E00}'..='\u{9FFF}').contains(&ch))
+    {
+        return trimmed.to_owned();
+    }
+
+    let first_bt = extract_nth_backtick(trimmed, 0);
+    let last_bt = extract_last_backtick(trimmed);
+
+    if trimmed.contains("collides with a reserved built-in plugin") {
+        return match first_bt {
+            Some(id) => format!("插件标识「{id}」与内置核心插件冲突，禁止覆盖。"),
+            None => "插件标识与内置核心插件冲突，禁止覆盖。".to_owned(),
+        };
+    }
+    if trimmed.contains("invalid plugin id") {
+        return match first_bt {
+            Some(id) => format!(
+                "插件标识「{id}」格式无效（仅支持小写字母、数字、连字符和下划线，且须以字母或数字开头）。"
+            ),
+            None => {
+                "插件标识格式无效（仅支持小写字母、数字、连字符和下划线，且须以字母或数字开头）。"
+                    .to_owned()
+            }
+        };
+    }
+    if trimmed.contains("plugin name must not be empty") {
+        return "插件名称不能为空。".to_owned();
+    }
+    if trimmed.contains("plugin version must not be empty") {
+        return "插件版本号不能为空。".to_owned();
+    }
+    if trimmed.contains("unsupported plugin api_version") {
+        return "插件接口版本不兼容（当前仅支持 api_version = 1）。".to_owned();
+    }
+    if trimmed.contains("invalid plugin entry path") {
+        return "插件入口脚本路径不安全，仅允许插件根目录内的单个文件名。".to_owned();
+    }
+    if trimmed.contains("must declare at least one capability") {
+        return "插件清单至少需要声明一项能力权限。".to_owned();
+    }
+    if trimmed.contains("declares duplicate capability") {
+        return match first_bt {
+            Some(cap) => format!("插件清单重复声明了能力「{cap}」。"),
+            None => "插件清单包含重复的能力声明。".to_owned(),
+        };
+    }
+    if trimmed.contains("duplicate plugin id") {
+        return match first_bt {
+            Some(id) => format!("检测到重复的插件标识「{id}」，已忽略冲突项。"),
+            None => "检测到重复的插件标识，已忽略冲突项。".to_owned(),
+        };
+    }
+    if trimmed.contains("escapes the plugin directory") {
+        return "插件脚本路径超出插件目录边界，已拒绝加载。".to_owned();
+    }
+    if trimmed.contains("exceeds maximum size") {
+        return "插件清单或脚本文件体积超过安全上限。".to_owned();
+    }
+    if trimmed.contains("valid UTF-8") {
+        return "插件入口脚本必须使用有效的 UTF-8 编码。".to_owned();
+    }
+    if trimmed.contains("invalid plugin.json") {
+        return "plugin.json 清单解析失败，请检查 JSON 语法与字段格式。".to_owned();
+    }
+    if trimmed.contains("must be a regular file strictly inside") {
+        return "plugin.json 必须是插件根目录内的常规文件。".to_owned();
+    }
+    if trimmed.contains("failed to resolve plugin entry") {
+        return "找不到插件清单指定的入口脚本文件。".to_owned();
+    }
+    if trimmed.contains("missing required export") {
+        return match last_bt {
+            Some(export_name) => format!("插件缺少声明能力所需的导出函数「{export_name}」。"),
+            None => "插件缺少声明能力所需的导出函数。".to_owned(),
+        };
+    }
+    if trimmed.contains("must export an object") {
+        return "插件入口脚本必须通过 module.exports 导出对象。".to_owned();
+    }
+    if trimmed.contains("must be a function") {
+        return match last_bt {
+            Some(export_name) => format!("插件导出的「{export_name}」必须是函数。"),
+            None => "插件导出的处理入口必须是函数。".to_owned(),
+        };
+    }
+    if trimmed.contains("execution budget exceeded")
+        || trimmed.contains("StepExceeded")
+        || trimmed.contains("SliceExceeded")
+        || trimmed.contains("MemoryLimitExceeded")
+        || trimmed.contains("budget violation")
+    {
+        return "插件执行超出安全计算或内存配额，已自动中止并隔离。".to_owned();
+    }
+    if trimmed.contains("plugin compile error") {
+        return "插件脚本语法编译失败，请检查脚本代码。".to_owned();
+    }
+    if trimmed.contains("discoverHosts") {
+        return "主机发现脚本执行失败或返回格式无效，请检查插件代码。".to_owned();
+    }
+    if trimmed.contains("listCommands") {
+        return "命令面板插件返回数据格式无效，已自动忽略异常条目。".to_owned();
+    }
+    if trimmed.contains("recognizeHover") {
+        return "终端悬停识别插件返回数据格式无效，已自动忽略。".to_owned();
+    }
+    if trimmed.contains("plugin runtime error") {
+        return "插件运行过程中发生异常，已自动隔离。".to_owned();
+    }
+    "插件加载或运行发生异常，请检查插件清单与脚本内容。".to_owned()
+}
+
+fn extract_nth_backtick(text: &str, idx: usize) -> Option<&str> {
+    let mut parts = text.split('`');
+    let _ = parts.next()?;
+    for current in 0..=idx {
+        let token = parts.next()?;
+        if current == idx {
+            let trimmed = token.trim();
+            return (!trimmed.is_empty()).then_some(trimmed);
+        }
+        let _ = parts.next()?;
+    }
+    None
+}
+
+fn extract_last_backtick(text: &str) -> Option<&str> {
+    let mut last = None;
+    let mut parts = text.split('`');
+    let _ = parts.next()?;
+    while let Some(token) = parts.next() {
+        let trimmed = token.trim();
+        if !trimmed.is_empty() {
+            last = Some(trimmed);
+        }
+        if parts.next().is_none() {
+            break;
+        }
+    }
+    last
 }
 
 /// Ensures no stray `io::Error` warnings when importing `io` helpers.

@@ -844,7 +844,7 @@ pub struct PluginSettingsFormState {
     pub uninstall_in_flight: bool,
     pub manager_notice: Option<String>,
     pub manager_error: Option<String>,
-    pub pending_trust_dialog_plugin_id: Option<String>,
+    pub pending_trust_dialog_target: Option<(String, String)>,
 }
 
 impl PluginSettingsFormState {
@@ -5681,6 +5681,7 @@ fn build_plugins_settings_tab(
         .child(reload_header);
 
     if let Some(err) = plugin_status.last_reload_error.as_deref() {
+        let localized = crate::plugin_installer::format_plugin_error_zh(err);
         reload_card = reload_card.child(
             el().key(SETTINGS_PLUGIN_RELOAD_ERROR_KEY)
                 .w_full()
@@ -5689,7 +5690,7 @@ fn build_plugins_settings_tab(
                 .radius(6.0)
                 .fill(tokens.err_bg)
                 .child(
-                    text(format!("最近重载失败（已保留旧版规则）：{err}"))
+                    text(format!("最近重载失败（已保留旧版规则）：{localized}"))
                         .font(TextStyle::new(11.0, 500.0).lh(15.0))
                         .color(tokens.err_fg)
                         .w_full()
@@ -6140,7 +6141,7 @@ fn build_external_plugins_section(
             let can_uninstall = plugin_status
                 .user_plugins_dir
                 .as_ref()
-                .is_none_or(|user_dir| plugin.root_dir.starts_with(user_dir));
+                .is_some_and(|user_dir| plugin.root_dir.starts_with(user_dir));
             section = section.child(build_external_plugin_card(
                 plugin,
                 previous_sha,
@@ -6165,8 +6166,10 @@ fn build_external_plugin_card(
     tokens: &EnvironmentTokens,
     callbacks: PluginTabCallbacks,
 ) -> El {
+    let has_runtime_error =
+        plugin.runtime_error.is_some() || provider_status.is_some_and(|hp| hp.last_error.is_some());
     let (status_label, status_bg, status_fg) = match plugin.trust_state {
-        PluginTrustState::Trusted if plugin.enabled && plugin.runtime_error.is_some() => {
+        PluginTrustState::Trusted if plugin.enabled && has_runtime_error => {
             ("运行异常", tokens.err_bg, tokens.err_fg)
         }
         PluginTrustState::Trusted if plugin.enabled => ("已启用", tokens.ok_bg, tokens.ok_fg),
@@ -6347,8 +6350,9 @@ fn build_external_plugin_card(
         card = card.child(cap_row);
     }
 
-    // Inline diagnostic / error banner when manifest error, runtime error, or host-provider error exists.
+    // Inline diagnostic / error banner when manifest error, runtime error, or host-provider status exists.
     if let Some(err) = plugin.error.as_deref() {
+        let localized = crate::plugin_installer::format_plugin_error_zh(err);
         card = card.child(
             el().key(settings_ext_plugin_diag_key(&plugin.id))
                 .w_full()
@@ -6357,31 +6361,18 @@ fn build_external_plugin_card(
                 .radius(6.0)
                 .fill(tokens.err_bg)
                 .child(
-                    text(format!("清单校验异常：{err}"))
+                    text(format!("清单校验异常：{localized}"))
                         .font(TextStyle::new(10.5, 500.0).lh(15.0))
                         .color(tokens.err_fg)
                         .w_full()
                         .wrap(),
                 ),
         );
-    } else if let Some(rt_err) = plugin.runtime_error.as_deref() {
-        card = card.child(
-            el().key(settings_ext_plugin_diag_key(&plugin.id))
-                .w_full()
-                .px(9.0)
-                .py(6.0)
-                .radius(6.0)
-                .fill(tokens.err_bg)
-                .child(
-                    text(format!("运行异常（已隔离，不影响其他插件）：{rt_err}"))
-                        .font(TextStyle::new(10.5, 500.0).lh(15.0))
-                        .color(tokens.err_fg)
-                        .w_full()
-                        .wrap(),
-                ),
-        );
-    } else if let Some(hp) = provider_status {
-        if let Some(hp_err) = hp.last_error.as_deref() {
+    } else {
+        let mut diag_key_used = false;
+        if let Some(rt_err) = plugin.runtime_error.as_deref() {
+            let localized = crate::plugin_installer::format_plugin_error_zh(rt_err);
+            diag_key_used = true;
             card = card.child(
                 el().key(settings_ext_plugin_diag_key(&plugin.id))
                     .w_full()
@@ -6390,40 +6381,65 @@ fn build_external_plugin_card(
                     .radius(6.0)
                     .fill(tokens.err_bg)
                     .child(
-                        text(format!("主机发现异常：{hp_err}"))
+                        text(format!("运行异常（已隔离，不影响其他插件）：{localized}"))
                             .font(TextStyle::new(10.5, 500.0).lh(15.0))
                             .color(tokens.err_fg)
                             .w_full()
                             .wrap(),
                     ),
             );
-        } else {
-            let hp_text = if hp.refreshing {
-                "正在后台刷新主机源...".to_owned()
-            } else if let Some(ts) = hp.last_refreshed_epoch_secs {
-                format!(
-                    "主机发现：已同步 {} 台只读主机 · 最近刷新 {}",
-                    hp.host_count,
-                    format_utc_hms(ts)
-                )
+        }
+        if let Some(hp) = provider_status {
+            let hp_key = if diag_key_used {
+                format!("{}-provider", settings_ext_plugin_diag_key(&plugin.id))
             } else {
-                format!("主机发现：已就绪（{} 台只读主机）", hp.host_count)
+                settings_ext_plugin_diag_key(&plugin.id)
             };
-            card = card.child(
-                el().key(settings_ext_plugin_diag_key(&plugin.id))
-                    .w_full()
-                    .px(9.0)
-                    .py(5.0)
-                    .radius(6.0)
-                    .fill(tokens.chrome_bg)
-                    .child(
-                        text(hp_text)
-                            .font(TextStyle::new(10.5, 400.0).mono())
-                            .color(tokens.fg_secondary)
-                            .w_full()
-                            .wrap(),
-                    ),
-            );
+            if let Some(hp_err) = hp.last_error.as_deref() {
+                let localized = crate::plugin_installer::format_plugin_error_zh(hp_err);
+                card = card.child(
+                    el().key(hp_key)
+                        .w_full()
+                        .px(9.0)
+                        .py(6.0)
+                        .radius(6.0)
+                        .fill(tokens.err_bg)
+                        .child(
+                            text(format!("主机发现异常：{localized}"))
+                                .font(TextStyle::new(10.5, 500.0).lh(15.0))
+                                .color(tokens.err_fg)
+                                .w_full()
+                                .wrap(),
+                        ),
+                );
+            } else {
+                let hp_text = if hp.refreshing {
+                    "正在后台刷新主机源...".to_owned()
+                } else if let Some(ts) = hp.last_refreshed_epoch_secs {
+                    format!(
+                        "主机发现：已同步 {} 台只读主机 · 最近刷新 {}",
+                        hp.host_count,
+                        format_utc_hms(ts)
+                    )
+                } else {
+                    format!("主机发现：已就绪（{} 台只读主机）", hp.host_count)
+                };
+                card = card.child(
+                    el().key(hp_key)
+                        .w_full()
+                        .px(9.0)
+                        .py(5.0)
+                        .radius(6.0)
+                        .fill(tokens.chrome_bg)
+                        .child(
+                            text(hp_text)
+                                .font(TextStyle::new(10.5, 400.0).mono())
+                                .color(tokens.fg_secondary)
+                                .w_full()
+                                .wrap(),
+                        ),
+                );
+            }
         }
     }
 

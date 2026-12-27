@@ -485,11 +485,15 @@ impl DesktopApp {
             self.app_state.push_input(input);
         }
         let changed = self.step_tick(self.last_now, self.last_dark);
-        if self.app_state.needs_derive()
+        let needs_followup_tick = self.app_state.needs_derive();
+        if needs_followup_tick
             || self.app_state.active_tokens.environment != prev_env
             || self.app_state.active_tokens.dark != prev_dark
         {
             tx.instant();
+        }
+        if needs_followup_tick {
+            self.host.wake_ui();
         }
         self.flush_platform_effects(tx);
         changed
@@ -1265,6 +1269,10 @@ pub fn poll(app: &mut DesktopApp, now: f64, tx: &mut Tx) -> bool {
     if app.maybe_schedule_auto_update_check(now) {
         changed = true;
     }
+    if app.app_state.needs_derive() {
+        changed = true;
+        app.host.wake_ui();
+    }
     if app.app_state.active_tokens.environment != prev_env
         || app.app_state.active_tokens.dark != prev_dark
     {
@@ -1328,7 +1336,11 @@ pub fn on_key(app: &mut DesktopApp, event: &KeyEvent, tx: &mut Tx) -> bool {
 /// reach the active terminal PTY or custom modal editor unless a native Rune `TextInput`/`TextArea`
 /// currently owns text focus.
 pub fn on_key_capture(app: &mut DesktopApp, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if tx.text_focused() {
+    let escape_on_confirm_modal = event.key == Key::Escape
+        && (app.app_state.shell_ui.plugin_trust_dialog.is_some()
+            || app.app_state.shell_ui.delete_confirm.is_some()
+            || app.app_state.shell_ui.update_restart_confirm.is_some());
+    if tx.text_focused() && !escape_on_confirm_modal {
         return false;
     }
     on_key(app, event, tx)
@@ -3806,10 +3818,7 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     }
 
     // Overlay layer 5: Quick Connect (⌘K), Host Editor, SFTP DiffView.
-    if !app.app_state.danger_dialog.is_open()
-        && !app.app_state.auth_dialog.is_open()
-        && app.app_state.shell_ui.plugin_trust_dialog.is_none()
-    {
+    if !app.app_state.has_security_modal() {
         build_quick_connect_overlay(
             &app.app_state.host_explorer,
             tokens,

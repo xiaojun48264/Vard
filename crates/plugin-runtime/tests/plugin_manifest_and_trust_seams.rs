@@ -654,3 +654,82 @@ fn symlink_escaping_plugin_directory_is_rejected() {
         );
     }
 }
+
+#[test]
+fn duplicate_capabilities_rejected_and_dot_or_symlink_subdirs_skipped() {
+    // 1. Duplicate capabilities in manifest must be rejected by `validate_plugin_manifest`.
+    let dup_manifest = PluginManifest {
+        id: "dup-caps-plugin".to_owned(),
+        name: "Dup Caps".to_owned(),
+        version: "1.0.0".to_owned(),
+        api_version: SUPPORTED_PLUGIN_API_VERSION,
+        entry: DEFAULT_PLUGIN_ENTRY.to_owned(),
+        capabilities: vec![PluginCapability::Commands, PluginCapability::Commands],
+        priority: DEFAULT_PLUGIN_PRIORITY,
+        description: String::new(),
+    };
+    assert_eq!(
+        validate_plugin_manifest(&dup_manifest, false),
+        Err(PluginManifestValidationError::DuplicateCapability(
+            "commands".to_owned()
+        ))
+    );
+
+    // 2. Dot-prefixed staging directories (e.g. `.vard-install-stage-*`) are skipped by `scan_plugins_root`.
+    let temp = tempfile::tempdir().expect("temp root");
+    write_plugin(
+        temp.path(),
+        ".vard-install-stage-999",
+        r#"{
+            "id": "staged-plugin",
+            "name": "Staged Plugin",
+            "version": "1.0.0",
+            "api_version": 1,
+            "entry": "index.js",
+            "capabilities": ["commands"]
+        }"#,
+        "index.js",
+        "module.exports = { listCommands() { return []; } };",
+    );
+    write_plugin(
+        temp.path(),
+        "real-plugin",
+        r#"{
+            "id": "real-plugin",
+            "name": "Real Plugin",
+            "version": "1.0.0",
+            "api_version": 1,
+            "entry": "index.js",
+            "capabilities": ["commands"]
+        }"#,
+        "index.js",
+        "module.exports = { listCommands() { return []; } };",
+    );
+
+    // 3. Symlinked plugin subdirectories are skipped when `allow_builtin_override = false`.
+    let outside_root = tempfile::tempdir().expect("outside root");
+    write_plugin(
+        outside_root.path(),
+        "linked-plugin",
+        r#"{
+            "id": "linked-plugin",
+            "name": "Linked Plugin",
+            "version": "1.0.0",
+            "api_version": 1,
+            "entry": "index.js",
+            "capabilities": ["commands"]
+        }"#,
+        "index.js",
+        "module.exports = { listCommands() { return []; } };",
+    );
+    let link_target = outside_root.path().join("linked-plugin");
+    let link_path = temp.path().join("linked-plugin");
+    #[cfg(unix)]
+    let _ = std::os::unix::fs::symlink(&link_target, &link_path);
+    #[cfg(windows)]
+    let _ = std::os::windows::fs::symlink_dir(&link_target, &link_path);
+
+    let discovered = scan_plugins_root(temp.path(), false);
+    let ids: Vec<&str> = discovered.iter().map(|p| p.id()).collect();
+    assert_eq!(ids, vec!["real-plugin"]);
+}

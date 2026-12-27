@@ -521,7 +521,7 @@ fn cmd_k_plugin_commands_match_fuzzy_search_and_never_auto_execute_pty_commands(
         QuickConnectEntry::PluginCommand(c) => {
             assert_eq!(
                 quick_connect_command_item_id(&c.command.plugin_id, &c.command.command_id),
-                "qc-cmd-k8s-docker-helper-k8s-get-pods"
+                "qc-cmd:k8s-docker-helper:k8s-get-pods"
             );
         }
         other => panic!("expected plugin command match, got {other:?}"),
@@ -545,12 +545,12 @@ fn cmd_k_plugin_commands_match_fuzzy_search_and_never_auto_execute_pty_commands(
     // Choosing `copy_text` and `open_url` plugin commands routes cleanly via AppEvent.
     state.push_input(TickInput::HostExplorer(
         HostExplorerAction::ChooseQuickConnectItemId(
-            "qc-cmd-k8s-docker-helper-copy-docker-ps".to_owned(),
+            "qc-cmd:k8s-docker-helper:copy-docker-ps".to_owned(),
         ),
     ));
     state.push_input(TickInput::HostExplorer(
         HostExplorerAction::ChooseQuickConnectItemId(
-            "qc-cmd-k8s-docker-helper-open-k8s-docs".to_owned(),
+            "qc-cmd:k8s-docker-helper:open-k8s-docs".to_owned(),
         ),
     ));
     // Defense-in-depth: an unsafe URL scheme injected directly via ExecutePluginSafeAction is rejected.
@@ -739,6 +739,337 @@ fn terminal_hover_card_memoizes_evaluation_and_routes_safe_actions_cleanly() {
         hovered: false,
     });
     run_tick(&mut state, &mut host, &frame);
+    assert!(
+        state
+            .terminal(PaneId(1))
+            .and_then(|s| s.plugin_hover_card())
+            .is_none()
+    );
+}
+
+#[test]
+fn approve_disable_and_revoke_multi_capability_plugin_reactively_updates_providers_cmd_k_and_hover()
+{
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use vard_desktop::DesktopHost;
+    use vard_desktop::vault_runtime::VaultBootstrapConfig;
+    use vault_core::{Argon2Params, InMemorySecretStore};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    std::fs::create_dir_all(home_dir.join(".ssh")).expect("create .ssh");
+    let user_plugins_dir = tmp.path().join("user-plugins");
+    std::fs::create_dir_all(&user_plugins_dir).expect("create user plugins dir");
+
+    write_plugin(
+        &user_plugins_dir,
+        "multi-ops-pack",
+        r#"{
+            "id": "multi-ops-pack",
+            "name": "Multi Ops Pack",
+            "version": "1.0.0",
+            "api_version": 1,
+            "entry": "index.js",
+            "capabilities": ["host-provider", "commands", "terminal-hover"],
+            "priority": 35
+        }"#,
+        r#"
+module.exports = {
+  discoverHosts() {
+    return [
+      { alias: "multi-edge-01", label: "Multi Edge 01", hostname: "100.64.20.1", port: 22, environment: "prod" }
+    ];
+  },
+  listCommands() {
+    return [
+      {
+        id: "multi-status",
+        title: "检查集群状态",
+        subtitle: "cluster status",
+        keywords: ["multi", "status"],
+        action: { type: "copy_text", text: "kubectl get nodes" }
+      }
+    ];
+  },
+  recognizeHover(ctx) {
+    if (ctx && ctx.token === "node-alpha-01") {
+      return {
+        badge: "NODE",
+        title: ctx.token,
+        details: ["Multi Ops Node"]
+      };
+    }
+    return null;
+  }
+};
+"#,
+    );
+
+    let cfg = VaultBootstrapConfig {
+        vault_path: tmp.path().join("vault.vard"),
+        home_dir,
+        secret_store: Arc::new(InMemorySecretStore::new()),
+        argon2_params: Argon2Params::fast_for_tests(),
+    };
+    let mut host = DesktopHost::new_with_vault(PaneId(1), "local-dev", Environment::Dev, cfg);
+    let wake_count = Arc::new(AtomicUsize::new(0));
+    let wake_counter = Arc::clone(&wake_count);
+    host.set_waker(Arc::new(move || {
+        wake_counter.fetch_add(1, Ordering::Relaxed);
+    }));
+    let rt = PluginRuntime::new(PluginRuntimeConfig {
+        user_plugins_dir: Some(user_plugins_dir.clone()),
+        hot_reload: false,
+        ..PluginRuntimeConfig::default()
+    })
+    .expect("plugin runtime");
+    let mut state = AppState::from_layout(&host.workspace_layout()).with_plugin_runtime(rt);
+    let mut now = 0.0;
+
+    // Wait for background discovery to find `multi-ops-pack` in PendingTrust.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        now += 0.02;
+        run_tick(
+            &mut state,
+            &mut host,
+            &FrameCtx {
+                now_secs: now,
+                dark: true,
+            },
+        );
+        if state
+            .plugin_runtime
+            .discovered_plugins()
+            .iter()
+            .any(|p| p.id() == "multi-ops-pack")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    let discovered = state
+        .plugin_runtime
+        .status_projection()
+        .discovered_plugins
+        .into_iter()
+        .find(|p| p.id == "multi-ops-pack")
+        .expect("discovered multi-ops-pack");
+    let sha = discovered.sha256.expect("sha256");
+
+    // Seed terminal content and pointer hover over `node-alpha-01`.
+    host.inject_pane_snapshot_for_scene(
+        PaneId(1),
+        make_snapshot(80, &["HOST node-alpha-01 READY"], false),
+    );
+    let (cell_w, cell_h) = state.terminal(PaneId(1)).expect("surface").cell_size();
+    let hover_x = VIEWPORT_PAD_X + 7.5 * cell_w;
+    let hover_y = VIEWPORT_PAD_Y + 0.5 * cell_h;
+    state.push_input(TickInput::PanePointerMove {
+        pane_id: PaneId(1),
+        x_pt: hover_x,
+        y_pt: hover_y,
+        mods: TerminalModifiers::default(),
+    });
+    now += 0.02;
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: now,
+            dark: true,
+        },
+    );
+
+    // Before approval: no provider hosts, no Cmd+K commands, no HoverCard.
+    assert!(
+        !host
+            .host_summaries()
+            .iter()
+            .any(|h| h.alias == "multi-edge-01")
+    );
+    assert!(state.host_explorer.plugin_commands().is_empty());
+    assert!(
+        state
+            .terminal(PaneId(1))
+            .and_then(|s| s.plugin_hover_card())
+            .is_none()
+    );
+
+    // 1. ApprovePluginTrust -> triggers wake_ui + immediate host-provider sync + follow-up Derive!
+    let wakes_before = wake_count.load(Ordering::Relaxed);
+    state.push_input(TickInput::Command(AppCommand::ApprovePluginTrust {
+        plugin_id: "multi-ops-pack".to_owned(),
+        sha256: sha,
+        capabilities: discovered.capabilities.clone(),
+    }));
+    now += 0.02;
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: now,
+            dark: true,
+        },
+    );
+    assert!(
+        wake_count.load(Ordering::Relaxed) > wakes_before,
+        "ApprovePluginTrust must wake UI for immediate follow-up Derive"
+    );
+    assert!(state.needs_derive(), "plugin_derive_dirty must be set");
+
+    // Next reactive tick refreshes Cmd+K & HoverCard immediately; wait briefly for background host-provider batch.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        now += 0.02;
+        run_tick(
+            &mut state,
+            &mut host,
+            &FrameCtx {
+                now_secs: now,
+                dark: true,
+            },
+        );
+        if host
+            .host_summaries()
+            .iter()
+            .any(|h| h.alias == "multi-edge-01")
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        host.host_summaries()
+            .iter()
+            .any(|h| h.alias == "multi-edge-01"),
+        "approved host-provider must populate merged hosts"
+    );
+    assert_eq!(state.host_explorer.plugin_commands().len(), 1);
+    assert_eq!(
+        state
+            .terminal(PaneId(1))
+            .and_then(|s| s.plugin_hover_card())
+            .map(|c| c.title.as_str()),
+        Some("node-alpha-01")
+    );
+
+    // 2. Disable plugin -> host providers clear immediately in React; next tick clears Cmd+K & HoverCard!
+    let wakes_before_disable = wake_count.load(Ordering::Relaxed);
+    state.push_input(TickInput::Command(AppCommand::SetExternalPluginEnabled {
+        plugin_id: "multi-ops-pack".to_owned(),
+        enabled: false,
+    }));
+    now += 0.02;
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: now,
+            dark: true,
+        },
+    );
+    assert!(wake_count.load(Ordering::Relaxed) > wakes_before_disable);
+    assert!(
+        !host
+            .host_summaries()
+            .iter()
+            .any(|h| h.alias == "multi-edge-01"),
+        "disabling host-provider must clear provider hosts immediately"
+    );
+    // Single follow-up reactive tick runs Derive and clears Cmd+K, HoverCard, and sidebar tree.
+    now += 0.02;
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: now,
+            dark: true,
+        },
+    );
+    assert!(state.host_explorer.plugin_commands().is_empty());
+    assert!(
+        state
+            .terminal(PaneId(1))
+            .and_then(|s| s.plugin_hover_card())
+            .is_none()
+    );
+
+    // 3. Re-enable -> restores host provider, Cmd+K, and HoverCard.
+    state.push_input(TickInput::Command(AppCommand::SetExternalPluginEnabled {
+        plugin_id: "multi-ops-pack".to_owned(),
+        enabled: true,
+    }));
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        now += 0.02;
+        run_tick(
+            &mut state,
+            &mut host,
+            &FrameCtx {
+                now_secs: now,
+                dark: true,
+            },
+        );
+        if host
+            .host_summaries()
+            .iter()
+            .any(|h| h.alias == "multi-edge-01")
+            && state.host_explorer.plugin_commands().len() == 1
+            && state
+                .terminal(PaneId(1))
+                .and_then(|s| s.plugin_hover_card())
+                .is_some()
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        host.host_summaries()
+            .iter()
+            .any(|h| h.alias == "multi-edge-01")
+    );
+    assert_eq!(state.host_explorer.plugin_commands().len(), 1);
+    assert!(
+        state
+            .terminal(PaneId(1))
+            .and_then(|s| s.plugin_hover_card())
+            .is_some()
+    );
+
+    // 4. RevokePluginTrust -> immediately clears host providers & wakes UI; next tick clears Cmd+K & HoverCard!
+    let wakes_before_revoke = wake_count.load(Ordering::Relaxed);
+    state.push_input(TickInput::Command(AppCommand::RevokePluginTrust {
+        plugin_id: "multi-ops-pack".to_owned(),
+    }));
+    now += 0.02;
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: now,
+            dark: true,
+        },
+    );
+    assert!(wake_count.load(Ordering::Relaxed) > wakes_before_revoke);
+    assert!(
+        !host
+            .host_summaries()
+            .iter()
+            .any(|h| h.alias == "multi-edge-01")
+    );
+    now += 0.02;
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: now,
+            dark: true,
+        },
+    );
+    assert!(state.host_explorer.plugin_commands().is_empty());
     assert!(
         state
             .terminal(PaneId(1))
