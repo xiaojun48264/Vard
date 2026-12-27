@@ -9,10 +9,11 @@ use app_kernel::{
     DEFAULT_TERMINAL_LINE_HEIGHT_PCT, DangerSeverity, DiscoveredPluginSummary, Environment,
     GroupId, HighlightColorPreset, HostId, HostProviderStatusSummary, HostSummary,
     KeybindOverrides, KnownHostEntrySummary, MAX_TERMINAL_FONT_SIZE, MAX_TERMINAL_LINE_HEIGHT_PCT,
-    MIN_TERMINAL_FONT_SIZE, MIN_TERMINAL_LINE_HEIGHT_PCT, PaneId, PluginCapability, PluginKind,
-    PluginRuntimeStatusProjection, PluginSettings, PluginTrustState, SshKeySummary, TabId,
-    TerminalAppearanceSettings, TerminalColorScheme, TerminalCursorStyle, UpdateChannel,
-    UpdateKind, UpdatePhase, UpdateSettings, UpdateStatusProjection, VaultHost,
+    MIN_TERMINAL_FONT_SIZE, MIN_TERMINAL_LINE_HEIGHT_PCT, Osc52ClipboardPolicy, Osc52ReadMode,
+    PaneId, PluginCapability, PluginKind, PluginRuntimeStatusProjection, PluginSettings,
+    PluginTrustState, SshKeySummary, TabId, TerminalAppearanceSettings, TerminalColorScheme,
+    TerminalCursorStyle, UpdateChannel, UpdateKind, UpdatePhase, UpdateSettings,
+    UpdateStatusProjection, VaultHost,
 };
 use app_kit::{EnvironmentTokens, icons};
 use rune::{
@@ -142,6 +143,13 @@ pub const SETTINGS_TERM_CURSOR_STYLE_SEGMENT_KEY: &str = "settings-term-cursor-s
 pub const SETTINGS_TERM_CURSOR_STYLE_INDICATOR_KEY: &str = "settings-term-cursor-style-indicator";
 pub const SETTINGS_TERM_CURSOR_BLINK_TOGGLE_KEY: &str = "settings-term-cursor-blink-toggle";
 pub const SETTINGS_CMD_ALERT_THRESHOLD_SEGMENT_KEY: &str = "settings-cmd-alert-threshold-segment";
+pub const SETTINGS_DESKTOP_NOTIFY_SWITCH_KEY: &str = "settings-desktop-notify-switch";
+pub const SETTINGS_OSC52_WRITE_SWITCH_KEY: &str = "settings-osc52-write-switch";
+pub const SETTINGS_OSC52_READ_NON_PROD_SWITCH_KEY: &str = "settings-osc52-read-non-prod-switch";
+pub const SETTINGS_OSC52_READ_PROD_SWITCH_KEY: &str = "settings-osc52-read-prod-switch";
+pub const TERMINAL_ERGONOMICS_NOTICE_BANNER_KEY: &str = "vard-terminal-ergonomics-notice";
+pub const TERMINAL_ERGONOMICS_NOTICE_DISMISS_BTN_KEY: &str =
+    "vard-terminal-ergonomics-notice-dismiss-btn";
 
 /// Returns the deterministic element key for a background command alert threshold option.
 pub fn settings_cmd_alert_threshold_btn_key(secs: u64) -> String {
@@ -565,6 +573,10 @@ pub enum ContextMenuAction {
     },
     PaneCopy(PaneId),
     PanePaste(PaneId),
+    PaneCopyLastCommandOutput(PaneId),
+    PaneJumpPrevPrompt(PaneId),
+    PaneJumpNextPrompt(PaneId),
+    PaneToggleLastCommandFold(PaneId),
     PaneSearchSelection(PaneId),
     PaneSaveSelectionAsSnippet(PaneId),
     PaneClearBuffer(PaneId),
@@ -2264,6 +2276,8 @@ pub struct SettingsModalProps<'a> {
     pub terminal_appearance: &'a TerminalAppearanceSettings,
     pub terminal_font_family_edit: &'a TextEdit,
     pub command_alert_threshold_secs: u64,
+    pub desktop_notify_on_command_finish: bool,
+    pub osc52_clipboard_policy: Osc52ClipboardPolicy,
     pub vault_status: &'a app_kernel::VaultStatusProjection,
     pub vault_security: &'a VaultSecurityFormState,
     pub ssh_key_manager: &'a SshKeyManagerUiState,
@@ -2285,6 +2299,8 @@ pub struct SettingsModalCallbacks {
     pub on_select_theme: fn(&mut DesktopApp, ThemeMode, bool, &mut Tx),
     pub on_set_terminal_appearance: fn(&mut DesktopApp, TerminalAppearanceSettings, &mut Tx),
     pub on_set_command_alert_threshold: fn(&mut DesktopApp, u64, &mut Tx),
+    pub on_toggle_desktop_notify: fn(&mut DesktopApp, bool, &mut Tx),
+    pub on_set_osc52_policy: fn(&mut DesktopApp, Osc52ClipboardPolicy, &mut Tx),
     pub on_toggle_sync_right_drawer: fn(&mut DesktopApp, bool, &mut Tx),
     pub on_plugin_command: fn(&mut DesktopApp, AppCommand, &mut Tx),
     pub on_install_plugin_archive: fn(&mut DesktopApp, &mut Tx),
@@ -2321,6 +2337,8 @@ pub fn build_settings_modal(
         terminal_appearance,
         terminal_font_family_edit,
         command_alert_threshold_secs,
+        desktop_notify_on_command_finish,
+        osc52_clipboard_policy,
         vault_status,
         vault_security,
         ssh_key_manager,
@@ -2339,6 +2357,8 @@ pub fn build_settings_modal(
         on_select_theme: on_select_theme_raw,
         on_set_terminal_appearance,
         on_set_command_alert_threshold,
+        on_toggle_desktop_notify,
+        on_set_osc52_policy,
         on_toggle_sync_right_drawer,
         on_plugin_command,
         on_install_plugin_archive,
@@ -2677,8 +2697,15 @@ pub fn build_settings_modal(
             ))
             .child(build_command_alert_threshold_card(
                 command_alert_threshold_secs,
+                desktop_notify_on_command_finish,
                 tokens,
                 on_set_command_alert_threshold,
+                on_toggle_desktop_notify,
+            ))
+            .child(build_osc52_clipboard_policy_card(
+                osc52_clipboard_policy,
+                tokens,
+                on_set_osc52_policy,
             )),
         SettingsTab::Plugins => build_plugins_settings_tab(
             plugin_settings,
@@ -7473,8 +7500,10 @@ fn severity_chip(
 
 fn build_command_alert_threshold_card(
     threshold_secs: u64,
+    desktop_notify_on_command_finish: bool,
     tokens: &EnvironmentTokens,
     on_set_command_alert_threshold: fn(&mut DesktopApp, u64, &mut Tx),
+    on_toggle_desktop_notify: fn(&mut DesktopApp, bool, &mut Tx),
 ) -> El {
     let presets: [(u64, &str); 4] = [(5, "5 秒"), (10, "10 秒"), (30, "30 秒"), (60, "60 秒")];
     let mut seg_row = row()
@@ -7517,36 +7546,241 @@ fn build_command_alert_threshold_card(
             );
         seg_row = seg_row.child(btn);
     }
-    row()
+    col()
         .w_full()
         .min_w(0.0)
         .px(14.0)
         .py(11.0)
-        .gap(12.0)
+        .gap(10.0)
         .radius(8.0)
-        .items_center()
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .items_center()
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(3.0)
+                        .child(
+                            text("后台长耗时命令完成提醒")
+                                .font(TextStyle::new(12.0, 500.0))
+                                .color(tokens.terminal_fg),
+                        )
+                        .child(
+                            text("后台标签页命令耗时达到阈值或非零退出时，在标签栏显示完成/错误状态提示。")
+                                .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                                .color(tokens.fg_muted)
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(seg_row),
+        )
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .items_center()
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("后台完成时发送桌面系统通知")
+                                .font(TextStyle::new(11.5, 500.0))
+                                .color(tokens.terminal_fg),
+                        )
+                        .child(
+                            text("命令耗时达到阈值，且窗口未聚焦或标签页在后台时发送桌面通知。")
+                                .font(TextStyle::new(10.5, 400.0).lh(15.0))
+                                .color(tokens.fg_muted)
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    app_kit::square_switch(desktop_notify_on_command_finish, tokens)
+                        .key(SETTINGS_DESKTOP_NOTIFY_SWITCH_KEY)
+                        .label("后台完成时发送桌面系统通知")
+                        .hide_label()
+                        .on_toggle_tx(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            on_toggle_desktop_notify(app, !desktop_notify_on_command_finish, tx);
+                        })
+                        .build(&tokens.kit),
+                ),
+        )
+}
+
+fn build_osc52_clipboard_policy_card(
+    policy: Osc52ClipboardPolicy,
+    tokens: &EnvironmentTokens,
+    on_set_osc52_policy: fn(&mut DesktopApp, Osc52ClipboardPolicy, &mut Tx),
+) -> El {
+    let allow_read_non_prod = matches!(policy.read_policy_non_prod, Osc52ReadMode::Allow);
+    let allow_read_prod = matches!(policy.read_policy_prod, Osc52ReadMode::Allow);
+
+    col()
+        .w_full()
+        .min_w(0.0)
+        .px(14.0)
+        .py(11.0)
+        .gap(10.0)
+        .radius(8.0)
         .fill(tokens.surface_bg)
         .border(1.0, tokens.border_hairline)
         .child(
             col()
-                .w(0.0)
-                .grow(1.0)
+                .w_full()
                 .min_w(0.0)
-                .gap(3.0)
+                .gap(2.0)
                 .child(
-                    text("后台长耗时命令完成提醒")
+                    text("远程剪贴板策略 (OSC 52)")
                         .font(TextStyle::new(12.0, 500.0))
                         .color(tokens.terminal_fg),
                 )
                 .child(
-                    text("后台标签页命令耗时达到阈值或非零退出时，在标签栏显示完成/错误状态提示。")
+                    text("按环境控制远程终端程序（如 tmux / Neovim）写入或读取本地剪贴板的权限。")
                         .font(TextStyle::new(11.0, 400.0).lh(16.0))
                         .color(tokens.fg_muted)
                         .w_full()
                         .wrap(),
                 ),
         )
-        .child(seg_row)
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .items_center()
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("允许远程写入本地剪贴板")
+                                .font(TextStyle::new(11.5, 500.0))
+                                .color(tokens.terminal_fg),
+                        )
+                        .child(
+                            text("开启后，tmux / Neovim 等远程复制请求会同步到本地剪贴板并显示轻提示。")
+                                .font(TextStyle::new(10.5, 400.0).lh(15.0))
+                                .color(tokens.fg_muted)
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    app_kit::square_switch(policy.write_enabled, tokens)
+                        .key(SETTINGS_OSC52_WRITE_SWITCH_KEY)
+                        .label("允许远程写入本地剪贴板")
+                        .hide_label()
+                        .on_toggle_tx(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            let mut next = policy;
+                            next.write_enabled = !policy.write_enabled;
+                            on_set_osc52_policy(app, next, tx);
+                        })
+                        .build(&tokens.kit),
+                ),
+        )
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .items_center()
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("允许非生产主机读取本地剪贴板")
+                                .font(TextStyle::new(11.5, 500.0))
+                                .color(tokens.terminal_fg),
+                        )
+                        .child(
+                            text("默认关闭。开启后，每次读取都需要你点击“允许一次”。")
+                                .font(TextStyle::new(10.5, 400.0).lh(15.0))
+                                .color(tokens.fg_muted)
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    app_kit::square_switch(allow_read_non_prod, tokens)
+                        .key(SETTINGS_OSC52_READ_NON_PROD_SWITCH_KEY)
+                        .label("允许非生产主机读取本地剪贴板")
+                        .hide_label()
+                        .on_toggle_tx(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            let mut next = policy;
+                            next.read_policy_non_prod = if allow_read_non_prod {
+                                Osc52ReadMode::Deny
+                            } else {
+                                Osc52ReadMode::Allow
+                            };
+                            on_set_osc52_policy(app, next, tx);
+                        })
+                        .build(&tokens.kit),
+                ),
+        )
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(
+            row()
+                .w_full()
+                .min_w(0.0)
+                .gap(12.0)
+                .items_center()
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("允许生产主机读取本地剪贴板（高风险）")
+                                .font(TextStyle::new(11.5, 500.0))
+                                .color(tokens.err_fg),
+                        )
+                        .child(
+                            text("建议保持关闭。开启后，每次读取都需要你点击“允许一次”。")
+                                .font(TextStyle::new(10.5, 400.0).lh(15.0))
+                                .color(tokens.fg_muted)
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    app_kit::square_switch(allow_read_prod, tokens)
+                        .key(SETTINGS_OSC52_READ_PROD_SWITCH_KEY)
+                        .label("允许生产主机读取本地剪贴板")
+                        .hide_label()
+                        .on_toggle_tx(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            let mut next = policy;
+                            next.read_policy_prod = if allow_read_prod {
+                                Osc52ReadMode::Deny
+                            } else {
+                                Osc52ReadMode::Allow
+                            };
+                            on_set_osc52_policy(app, next, tx);
+                        })
+                        .build(&tokens.kit),
+                ),
+        )
 }
 
 fn build_terminal_font_card(

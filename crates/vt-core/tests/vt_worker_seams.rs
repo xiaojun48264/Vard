@@ -1880,3 +1880,399 @@ fn vt_worker_clear_buffer_clears_scrollback_and_active_viewport() {
     drop(tx_pty_out);
     worker.join();
 }
+
+fn encode_base64_for_test(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+#[test]
+fn vt_worker_osc52_clipboard_write_decodes_utf8_and_caps_oversized_payload() {
+    let (tx_pty_out, rx_pty_out) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+    let (tx_pty_in, _rx_pty_in) = mpsc::channel(32);
+
+    let worker = spawn_vt_worker(VtWorkerConfig::default(), rx_pty_out, tx_pty_in, || {});
+
+    // 1. Valid UTF-8 + CJK OSC 52 write (BEL terminator).
+    let expected_utf8 = "hello tmux 世界 🚀";
+    let seq = format!(
+        "\x1b]52;c;{}\x07",
+        encode_base64_for_test(expected_utf8.as_bytes())
+    );
+    tx_pty_out
+        .try_send(Bytes::from(seq))
+        .expect("send valid osc 52 write");
+
+    let mut received = None;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Ok(VtEffectEvent::ClipboardWriteRequested { text, truncated }) = worker
+            .bridge
+            .rx_vt_events
+            .recv_timeout(Duration::from_millis(50))
+        {
+            received = Some((text, truncated));
+            break;
+        }
+    }
+    assert_eq!(
+        received,
+        Some((expected_utf8.to_owned(), false)),
+        "OSC 52 write must decode UTF-8 payload cleanly without truncation"
+    );
+
+    // 2. Oversized OSC 52 write (> MAX_OSC52_CLIPBOARD_BYTES) must be capped cleanly.
+    let huge = "A".repeat(vt_core::MAX_OSC52_CLIPBOARD_BYTES + 4096);
+    let huge_seq = format!(
+        "\x1b]52;c;{}\x1b\\",
+        encode_base64_for_test(huge.as_bytes())
+    );
+    for chunk in huge_seq
+        .as_bytes()
+        .chunks(vt_core::PTY_OUTPUT_CHUNK_MAX_BYTES)
+    {
+        tx_pty_out
+            .blocking_send(Bytes::copy_from_slice(chunk))
+            .expect("send huge osc 52 chunk");
+    }
+
+    let mut huge_received = None;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if let Ok(VtEffectEvent::ClipboardWriteRequested { text, truncated }) = worker
+            .bridge
+            .rx_vt_events
+            .recv_timeout(Duration::from_millis(50))
+        {
+            huge_received = Some((text, truncated));
+            break;
+        }
+    }
+    let (capped_text, was_truncated) =
+        huge_received.expect("expected oversized OSC 52 write to be capped and emitted");
+    assert!(
+        was_truncated,
+        "oversized OSC 52 write must set truncated = true"
+    );
+    assert!(
+        capped_text.len() <= vt_core::MAX_OSC52_CLIPBOARD_BYTES,
+        "capped OSC 52 payload must not exceed MAX_OSC52_CLIPBOARD_BYTES, got {}",
+        capped_text.len()
+    );
+    assert!(
+        !capped_text.is_empty(),
+        "capped OSC 52 payload should retain prefix up to limit"
+    );
+
+    drop(tx_pty_out);
+    worker.join();
+}
+
+#[test]
+fn vt_worker_osc52_clipboard_read_query_is_denied_by_default_and_respects_gate() {
+    let (tx_pty_out, rx_pty_out) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+    let (tx_pty_in, mut rx_pty_in) = mpsc::channel(32);
+
+    let worker = spawn_vt_worker(VtWorkerConfig::default(), rx_pty_out, tx_pty_in, || {});
+
+    // 1. Default policy is fail-closed: OSC 52 `?` emits ClipboardReadBlocked and never leaks data.
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1b]52;c;?\x07"))
+        .expect("send osc 52 read query");
+
+    let mut got_blocked = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Ok(ev) = worker
+            .bridge
+            .rx_vt_events
+            .recv_timeout(Duration::from_millis(50))
+            && ev == VtEffectEvent::ClipboardReadBlocked
+        {
+            got_blocked = true;
+            break;
+        }
+    }
+    assert!(
+        got_blocked,
+        "default VT worker must emit ClipboardReadBlocked on OSC 52 `?` query"
+    );
+    // Any PTY reply produced by libghostty-vt on DENIED must NOT contain leaked clipboard data.
+    std::thread::sleep(Duration::from_millis(30));
+    while let Ok(PtyOutbound::Bytes(reply)) = rx_pty_in.try_recv() {
+        let s = String::from_utf8_lossy(&reply);
+        assert!(
+            s == "\x1b]52;c;\x07" || s == "\x1b]52;c;\x1b\\",
+            "denied OSC 52 read must only send empty clipboard reply if any, got {s:?}"
+        );
+    }
+
+    // 2. Enabling VT-level read gate switches event to ClipboardReadRequested.
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::SetOsc52ReadAllowed(true))
+        .expect("enable osc 52 read gate");
+    // Fence the control queue before sending output on the independent PTY channel.
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::CopyLastCommandOutput { reply: tx })
+        .unwrap();
+    rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1b]52;c;?\x07"))
+        .expect("send second osc 52 read query");
+
+    let VtEffectEvent::ClipboardReadRequested { request_id } = worker
+        .bridge
+        .rx_vt_events
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap()
+    else {
+        panic!("missing query")
+    };
+    for id in [request_id + 1, request_id, request_id] {
+        worker
+            .bridge
+            .tx_vt_ctrl
+            .send(VtControl::ReplyOsc52(vt_core::Osc52Response {
+                request_id: id,
+                base64: "aGVsbG8=".into(),
+            }))
+            .unwrap();
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut replies = vec![];
+    while Instant::now() < deadline && replies.is_empty() {
+        if let Ok(PtyOutbound::Bytes(bytes)) = rx_pty_in.try_recv() {
+            replies.push(bytes);
+        }
+        std::thread::yield_now();
+    }
+    assert_eq!(replies, [Bytes::from_static(b"\x1b]52;c;aGVsbG8=\x07")]);
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1b]52;c;?\x07"))
+        .unwrap();
+    let VtEffectEvent::ClipboardReadRequested { request_id } = worker
+        .bridge
+        .rx_vt_events
+        .recv_timeout(Duration::from_secs(2))
+        .unwrap()
+    else {
+        panic!("expected a fresh clipboard query")
+    };
+    for control in [
+        VtControl::SetOsc52ReadAllowed(false),
+        VtControl::SetOsc52ReadAllowed(true),
+        VtControl::ReplyOsc52(vt_core::Osc52Response {
+            request_id,
+            base64: "aGVsbG8=".into(),
+        }),
+    ] {
+        worker.bridge.tx_vt_ctrl.send(control).unwrap();
+    }
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::CopyLastCommandOutput { reply: tx })
+        .unwrap();
+    rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(
+        rx_pty_in.try_recv().is_err(),
+        "revoking the gate must discard an outstanding query"
+    );
+    drop(tx_pty_out);
+    worker.join();
+    assert!(rx_pty_in.try_recv().is_err());
+}
+
+#[test]
+fn vt_worker_osc133_captures_last_command_output_supports_copy_fold_and_prompt_jump() {
+    let (tx_pty_out, rx_pty_out) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+    let (tx_pty_in, _rx_pty_in) = mpsc::channel(32);
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_clone = Arc::clone(&wakes);
+
+    let worker = spawn_vt_worker(
+        VtWorkerConfig {
+            cols: 50,
+            rows: 5,
+            ..VtWorkerConfig::default()
+        },
+        rx_pty_out,
+        tx_pty_in,
+        move || {
+            wakes_clone.fetch_add(1, Ordering::Relaxed);
+        },
+    );
+
+    // Emit two OSC 133 commands so prompt 1 scrolls into scrollback and prompt 2 is current.
+    let mut stream = String::new();
+    stream.push_str("\x1b]133;A\x07$ \x1b]133;B\x07cmd-one\r\n\x1b]133;C\x07");
+    for i in 0..8 {
+        stream.push_str(&format!("first-out-{i:02}\r\n"));
+    }
+    stream.push_str("\x1b]133;D;0\x07");
+    stream.push_str("\x1b]133;A\x07$ \x1b]133;B\x07cmd-two\r\n\x1b]133;C\x07");
+    stream.push_str("alpha line\r\n中文输出\r\nomega line\r\n");
+    stream.push_str("\x1b]133;D;0\x07");
+    stream.push_str("\x1b]133;A\x07$ \x1b]133;B\x07");
+
+    tx_pty_out
+        .try_send(Bytes::from(stream))
+        .expect("send osc 133 multi-command stream");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+
+    // Verify RenderSnapshot exposes last_command_block summary.
+    let snap = worker.bridge.snapshot.lock().clone();
+    let block = snap
+        .last_command_block
+        .as_ref()
+        .expect("expected last_command_block summary on RenderSnapshot");
+    assert_eq!(block.exit_code, Some(0));
+    assert_eq!(block.output_lines, 3);
+    assert!(!block.folded);
+    assert_eq!(block.preview_line.as_deref(), Some("alpha line"));
+
+    // Clear dirty flag and verify CopyLastCommandOutput returns exact text and invokes wake()
+    // even when visual_change == false (CODING_STANDARDS.md §2).
+    worker.bridge.dirty.store(false, Ordering::Release);
+    let wakes_before = wakes.load(Ordering::Relaxed);
+    let (tx_reply, rx_reply) = crossbeam_channel::bounded(1);
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::CopyLastCommandOutput { reply: tx_reply })
+        .expect("send CopyLastCommandOutput");
+    let copied = rx_reply
+        .recv_timeout(Duration::from_secs(2))
+        .expect("receive CopyLastCommandOutput reply")
+        .expect("expected non-empty last command output");
+    assert_eq!(copied, "alpha line\n中文输出\nomega line");
+
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while wakes.load(Ordering::Relaxed) == wakes_before && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        wakes.load(Ordering::Relaxed) > wakes_before,
+        "CopyLastCommandOutput must invoke wake() even when visual_change == false"
+    );
+    assert!(
+        !worker.bridge.dirty.load(Ordering::Acquire),
+        "CopyLastCommandOutput must not disturb render dirty flag"
+    );
+
+    // ToggleLastCommandFold flips folded state on RenderSnapshot.
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::ToggleLastCommandFold)
+        .expect("send ToggleLastCommandFold");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    assert!(
+        worker
+            .bridge
+            .snapshot
+            .lock()
+            .last_command_block
+            .as_ref()
+            .is_some_and(|b| b.folded),
+        "ToggleLastCommandFold must set folded = true on RenderSnapshot"
+    );
+
+    let folded = worker.bridge.snapshot.lock().clone();
+    let lines: Vec<_> = folded
+        .grid
+        .rows
+        .iter()
+        .map(|row| row.plain_text())
+        .collect();
+    assert!(
+        !lines.iter().any(|line| line.contains("omega line")),
+        "folding must hide output rows"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("$ ") || line.ends_with('$')),
+        "live prompt must remain visible"
+    );
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::ToggleLastCommandFold)
+        .unwrap();
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    assert_eq!(
+        worker.bridge.snapshot.lock().grid,
+        snap.grid,
+        "expanding restores the native grid"
+    );
+
+    // ScrollByPrompt navigates up to previous OSC 133 prompt in scrollback and back down.
+    let offset_bottom = worker.bridge.snapshot.lock().viewport_offset;
+    assert_eq!(offset_bottom, 0);
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::ScrollByPrompt { delta: -1 })
+        .expect("scroll to previous prompt");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let offset_prev = worker.bridge.snapshot.lock().viewport_offset;
+    assert!(
+        offset_prev > 0,
+        "ScrollByPrompt(-1) must scroll up into scrollback toward previous prompt, got offset {offset_prev}"
+    );
+
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::ScrollByPrompt { delta: 2 })
+        .expect("scroll forward to live prompt");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let offset_back = worker.bridge.snapshot.lock().viewport_offset;
+    assert!(
+        offset_back < offset_prev,
+        "ScrollByPrompt(+2) must move forward toward newer prompt (prev={offset_prev}, back={offset_back})"
+    );
+
+    drop(tx_pty_out);
+    worker.join();
+}

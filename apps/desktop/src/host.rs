@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use app_kernel::{
     AppCommand, AppEvent, ClosePaneOutcome, CloseTabOutcome, CreateTabOutcome, DetachedWindowId,
@@ -47,6 +47,144 @@ use crate::tick::{OpenHostPaneOutcome, TickHost};
 use crate::tunnel_runtime::DesktopTunnelRuntime;
 use crate::updater_runtime::{DesktopUpdaterRuntime, UpdaterConfig};
 use crate::vault_runtime::{VaultBootstrapConfig, VaultRuntime};
+
+/// Pluggable non-blocking OS desktop notification seam (`Red Line #4`: never blocks UI thread,
+/// never fires during tests or headless runs unless explicitly replaced in tests).
+pub trait DesktopNotifier: Send + Sync {
+    fn notify(&self, title: &str, body: &str);
+}
+
+/// Default production OS desktop notification dispatcher.
+///
+/// Spawns a detached short-lived OS thread to invoke the native platform notification tool
+/// without ever interpolating untrusted strings into shell commands. Automatically stays silent
+/// under `#[cfg(test)]` or headless/CI runs.
+struct OsDesktopNotifier {
+    in_flight: Arc<AtomicUsize>,
+}
+
+impl Default for OsDesktopNotifier {
+    fn default() -> Self {
+        Self {
+            in_flight: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl OsDesktopNotifier {
+    fn is_suppressed() -> bool {
+        if cfg!(test) {
+            return true;
+        }
+        std::env::var_os("VARD_HEADLESS").is_some()
+            || std::env::var_os("VARD_DISABLE_OS_NOTIFICATIONS").is_some()
+            || std::env::args().any(|arg| {
+                arg == "--headless"
+                    || arg == "--snap"
+                    || arg == "--tree"
+                    || arg == "--script"
+                    || arg.starts_with("--scene")
+            })
+    }
+}
+
+impl DesktopNotifier for OsDesktopNotifier {
+    fn notify(&self, title: &str, body: &str) {
+        if Self::is_suppressed() {
+            return;
+        }
+        const MAX_IN_FLIGHT_NOTIFICATIONS: usize = 2;
+        let mut current = self.in_flight.load(Ordering::Acquire);
+        loop {
+            if current >= MAX_IN_FLIGHT_NOTIFICATIONS {
+                return;
+            }
+            match self.in_flight.compare_exchange_weak(
+                current,
+                current + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(next) => current = next,
+            }
+        }
+        let title = title.to_owned();
+        let body = body.to_owned();
+        let in_flight = Arc::clone(&self.in_flight);
+        if std::thread::Builder::new()
+            .name("vard-os-notify".to_owned())
+            .spawn(move || {
+                dispatch_os_notification_blocking(&title, &body);
+                in_flight.fetch_sub(1, Ordering::AcqRel);
+            })
+            .is_err()
+        {
+            self.in_flight.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+}
+
+fn dispatch_os_notification_blocking(title: &str, body: &str) {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        // Pass title/body strictly via environment variables so untrusted remote output can never
+        // break out of PowerShell quoting or trigger script injection.
+        let script = r#"
+$t = [System.Security.SecurityElement]::Escape($env:VARD_NOTIFY_TITLE)
+$b = [System.Security.SecurityElement]::Escape($env:VARD_NOTIFY_BODY)
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
+$xml = New-Object Windows.Data.Xml.Dom.XmlDocument
+$xml.LoadXml("<toast><visual><binding template='ToastText02'><text id='1'>$t</text><text id='2'>$b</text></binding></visual></toast>")
+$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Vard').Show($toast)
+"#;
+        let _ = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-WindowStyle",
+                "Hidden",
+                "-Command",
+                script,
+            ])
+            .env("VARD_NOTIFY_TITLE", title)
+            .env("VARD_NOTIFY_BODY", body)
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("osascript")
+            .args([
+                "-e",
+                "on run argv",
+                "-e",
+                "display notification (item 2 of argv) with title (item 1 of argv)",
+                "-e",
+                "end run",
+                "--",
+                title,
+                body,
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("notify-send")
+            .args(["--app-name=Vard", "--", title, body])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
 
 enum TransportBackend {
     Loopback(LocalLoopbackPty),
@@ -129,6 +267,8 @@ pub struct DesktopHost {
     commands: VecDeque<AppCommand>,
     events: Vec<AppEvent>,
     pending_copy_replies: VecDeque<(PaneId, SelectionExtractPurpose, Receiver<String>)>,
+    pending_last_command_output_replies: VecDeque<(PaneId, Receiver<Option<String>>)>,
+    desktop_notifier: Option<Arc<dyn DesktopNotifier>>,
     layout_dirty: bool,
     persist_scheduled_count: Arc<AtomicU64>,
     vault: VaultRuntime,
@@ -179,6 +319,8 @@ impl DesktopHost {
             commands: VecDeque::new(),
             events: Vec::new(),
             pending_copy_replies: VecDeque::new(),
+            pending_last_command_output_replies: VecDeque::new(),
+            desktop_notifier: None,
             layout_dirty: false,
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
             vault,
@@ -312,6 +454,8 @@ impl DesktopHost {
             commands: VecDeque::new(),
             events: Vec::new(),
             pending_copy_replies: VecDeque::new(),
+            pending_last_command_output_replies: VecDeque::new(),
+            desktop_notifier: None,
             layout_dirty: false,
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
             vault,
@@ -494,6 +638,8 @@ impl DesktopHost {
             commands: VecDeque::new(),
             events: Vec::new(),
             pending_copy_replies: VecDeque::new(),
+            pending_last_command_output_replies: VecDeque::new(),
+            desktop_notifier: None,
             layout_dirty: false,
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
             vault,
@@ -610,6 +756,8 @@ impl DesktopHost {
             commands: VecDeque::new(),
             events: Vec::new(),
             pending_copy_replies: VecDeque::new(),
+            pending_last_command_output_replies: VecDeque::new(),
+            desktop_notifier: None,
             layout_dirty: false,
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
             vault,
@@ -709,6 +857,15 @@ impl DesktopHost {
     /// restart can abort cleanly instead of failing open.
     pub fn take_persist_flush_error(&mut self) -> Option<String> {
         self.vault.take_persist_flush_error()
+    }
+
+    pub(crate) fn enable_native_notifications(&mut self) {
+        self.desktop_notifier = Some(Arc::new(OsDesktopNotifier::default()));
+    }
+
+    /// Replaces the OS desktop notification sink with a deterministic test recorder.
+    pub fn set_desktop_notifier_for_test(&mut self, notifier: Arc<dyn DesktopNotifier>) {
+        self.desktop_notifier = Some(notifier);
     }
 
     /// Returns the summary for the currently focused **Pane** (or first available **Pane**), or
@@ -1392,6 +1549,14 @@ impl VaultHost for DesktopHost {
         self.vault.command_alert_threshold_secs()
     }
 
+    fn osc52_clipboard_policy(&self) -> app_kernel::Osc52ClipboardPolicy {
+        self.vault.osc52_clipboard_policy()
+    }
+
+    fn desktop_notify_on_command_finish(&self) -> bool {
+        self.vault.desktop_notify_on_command_finish()
+    }
+
     fn prod_auto_record_sessions(&self) -> bool {
         self.vault.prod_auto_record_sessions()
     }
@@ -1690,6 +1855,45 @@ impl TickHost for DesktopHost {
         }
         self.pending_copy_replies = remaining;
         completed
+    }
+
+    fn request_copy_last_command_output(&mut self, pane_id: PaneId) -> bool {
+        if !self.panes.contains_key(&pane_id)
+            || self
+                .pending_last_command_output_replies
+                .iter()
+                .any(|(id, _)| *id == pane_id)
+        {
+            return false;
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        if self.send_vt_control(pane_id, VtControl::CopyLastCommandOutput { reply: tx }) {
+            self.pending_last_command_output_replies
+                .push_back((pane_id, rx));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn drain_completed_last_command_outputs(&mut self) -> Vec<(PaneId, Option<String>)> {
+        let mut completed = Vec::new();
+        let mut remaining = VecDeque::with_capacity(self.pending_last_command_output_replies.len());
+        while let Some((pane_id, rx)) = self.pending_last_command_output_replies.pop_front() {
+            match rx.try_recv() {
+                Ok(output) => completed.push((pane_id, output)),
+                Err(TryRecvError::Empty) => remaining.push_back((pane_id, rx)),
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+        self.pending_last_command_output_replies = remaining;
+        completed
+    }
+
+    fn send_desktop_notification(&mut self, _pane_id: PaneId, title: String, body: String) {
+        if let Some(sink) = &self.desktop_notifier {
+            sink.notify(&title, &body);
+        }
     }
 
     fn pop_command(&mut self) -> Option<AppCommand> {

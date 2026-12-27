@@ -33,8 +33,15 @@ pub const GHOSTTY_TERMINAL_OPT_COLOR_PALETTE: c_int = 15;
 pub const GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_STYLE: c_int = 23;
 pub const GHOSTTY_TERMINAL_OPT_DEFAULT_CURSOR_BLINK: c_int = 24;
 pub const GHOSTTY_TERMINAL_OPT_PWD_CHANGED: c_int = 26;
+pub const GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE: c_int = 27;
+pub const GHOSTTY_TERMINAL_OPT_CLIPBOARD_READ: c_int = 39;
+pub const GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE_MAX_BYTES: c_int = 40;
 pub const GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT: c_int = 43;
 pub const GHOSTTY_TERMINAL_OPT_RESET: c_int = 44;
+
+// ---- Clipboard write/read result codes (terminal.h) ----
+pub const GHOSTTY_CLIPBOARD_WRITE_RESULT_SUCCESS: c_int = 0;
+pub const GHOSTTY_CLIPBOARD_READ_RESULT_DENIED: c_int = 1;
 
 // ---- Semantic prompt kinds (terminal.h) ----
 pub const GHOSTTY_SEMANTIC_PROMPT_PROMPT_START: c_int = 1;
@@ -43,6 +50,8 @@ pub const GHOSTTY_SEMANTIC_PROMPT_COMMAND_END: c_int = 4;
 
 // ---- Terminal data queries (terminal.h) ----
 pub const GHOSTTY_TERMINAL_DATA_COLS: c_int = 1;
+pub const GHOSTTY_TERMINAL_DATA_CURSOR_X: c_int = 3;
+pub const GHOSTTY_TERMINAL_DATA_CURSOR_Y: c_int = 4;
 pub const GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN: c_int = 6;
 pub const GHOSTTY_TERMINAL_DATA_SCROLLBAR: c_int = 9;
 pub const GHOSTTY_TERMINAL_DATA_TITLE: c_int = 12;
@@ -73,6 +82,7 @@ pub const GHOSTTY_FORMATTER_OPT_SELECTION: c_int = 4;
 // ---- Scroll viewport tags (terminal.h) ----
 pub const GHOSTTY_TERMINAL_SCROLL_VIEWPORT_BOTTOM: c_int = 1;
 pub const GHOSTTY_TERMINAL_SCROLL_VIEWPORT_ROW: c_int = 3;
+pub const GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA_PROMPT: c_int = 4;
 
 // ---- Render state data queries (render.h) ----
 pub const GHOSTTY_RENDER_STATE_DATA_COLS: c_int = 1;
@@ -274,6 +284,110 @@ pub type GhosttyTerminalSemanticPromptFn = unsafe extern "C" fn(
 
 pub type GhosttyTerminalResetFn =
     unsafe extern "C" fn(terminal: GhosttyTerminalRaw, userdata: *mut c_void);
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct GhosttyClipboardContent {
+    pub mime: GhosttyString,
+    pub data: GhosttyString,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GhosttyClipboardWriteReply {
+    pub size: usize,
+    pub result: c_int,
+    pub remember: bool,
+}
+
+impl GhosttyClipboardWriteReply {
+    pub const fn new(result: c_int) -> Self {
+        Self {
+            size: size_of::<Self>(),
+            result,
+            remember: false,
+        }
+    }
+}
+
+pub type GhosttyClipboardWriteReplyFn = unsafe extern "C" fn(
+    write: *const GhosttyClipboardWrite,
+    reply: *const GhosttyClipboardWriteReply,
+);
+
+#[repr(C)]
+pub struct GhosttyClipboardWrite {
+    pub location: c_int,
+    pub contents: *const GhosttyClipboardContent,
+    pub contents_len: usize,
+    pub name: GhosttyString,
+    pub granted: bool,
+    pub can_remember: bool,
+    pub ctx: *const c_void,
+    pub reply: Option<GhosttyClipboardWriteReplyFn>,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<GhosttyClipboardWrite>() == 64);
+
+pub type GhosttyTerminalClipboardWriteFn = unsafe extern "C" fn(
+    terminal: GhosttyTerminalRaw,
+    userdata: *mut c_void,
+    write: *const GhosttyClipboardWrite,
+);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct GhosttyClipboardReadReply {
+    pub size: usize,
+    pub result: c_int,
+    pub contents: *const GhosttyClipboardContent,
+    pub contents_len: usize,
+    pub available: *const GhosttyString,
+    pub available_len: usize,
+    pub remember: bool,
+}
+
+impl GhosttyClipboardReadReply {
+    pub const fn denied() -> Self {
+        Self {
+            size: size_of::<Self>(),
+            result: GHOSTTY_CLIPBOARD_READ_RESULT_DENIED,
+            contents: ptr::null(),
+            contents_len: 0,
+            available: ptr::null(),
+            available_len: 0,
+            remember: false,
+        }
+    }
+}
+
+pub type GhosttyClipboardReadReplyFn = unsafe extern "C" fn(
+    read: *const GhosttyClipboardRead,
+    reply: *const GhosttyClipboardReadReply,
+);
+
+#[repr(C)]
+pub struct GhosttyClipboardRead {
+    pub location: c_int,
+    pub mimes: *const GhosttyString,
+    pub mimes_len: usize,
+    pub list: bool,
+    pub name: GhosttyString,
+    pub granted: bool,
+    pub can_remember: bool,
+    pub ctx: *const c_void,
+    pub reply: Option<GhosttyClipboardReadReplyFn>,
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(std::mem::size_of::<GhosttyClipboardRead>() == 72);
+
+pub type GhosttyTerminalClipboardReadFn = unsafe extern "C" fn(
+    terminal: GhosttyTerminalRaw,
+    userdata: *mut c_void,
+    read: *const GhosttyClipboardRead,
+);
 
 #[repr(C)]
 pub struct GhosttyBuffer {
@@ -607,6 +721,8 @@ pub struct TerminalCallbacks {
     pub pwd_changed: GhosttyTerminalPwdChangedFn,
     pub semantic_prompt: GhosttyTerminalSemanticPromptFn,
     pub reset: GhosttyTerminalResetFn,
+    pub clipboard_write: GhosttyTerminalClipboardWriteFn,
+    pub clipboard_read: GhosttyTerminalClipboardReadFn,
 }
 
 /// `!Send + !Sync` RAII wrapper around `GhosttyTerminal` and its reusable render state handles.
@@ -910,6 +1026,22 @@ impl GhosttyTerminal {
                 GHOSTTY_TERMINAL_OPT_RESET,
                 callbacks.reset as *const c_void,
             );
+            let max_clipboard_bytes: usize = crate::MAX_OSC52_CLIPBOARD_BYTES;
+            let _ = ghostty_terminal_set(
+                self.raw,
+                GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE_MAX_BYTES,
+                (&raw const max_clipboard_bytes).cast(),
+            );
+            let _ = ghostty_terminal_set(
+                self.raw,
+                GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE,
+                callbacks.clipboard_write as *const c_void,
+            );
+            let _ = ghostty_terminal_set(
+                self.raw,
+                GHOSTTY_TERMINAL_OPT_CLIPBOARD_READ,
+                callbacks.clipboard_read as *const c_void,
+            );
         }
     }
 
@@ -923,6 +1055,10 @@ impl GhosttyTerminal {
             let _ =
                 ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_SEMANTIC_PROMPT, ptr::null());
             let _ = ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_RESET, ptr::null());
+            let _ =
+                ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_CLIPBOARD_WRITE, ptr::null());
+            let _ =
+                ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_CLIPBOARD_READ, ptr::null());
             let _ = ghostty_terminal_set(self.raw, GHOSTTY_TERMINAL_OPT_USERDATA, ptr::null());
         }
     }
@@ -981,6 +1117,24 @@ impl GhosttyTerminal {
             value: GhosttyTerminalScrollViewportValue { row: top_row },
         };
         // SAFETY: `self.raw` is valid.
+        unsafe {
+            let _ = ghostty_terminal_scroll_viewport(self.raw, behavior);
+        }
+    }
+
+    /// Scrolls the viewport relative to OSC 133 semantic prompt markers (`delta < 0` moves
+    /// backward to previous prompts, `delta > 0` moves forward toward newer prompts / active area).
+    pub fn scroll_by_prompt(&mut self, delta: isize) {
+        if delta == 0 {
+            return;
+        }
+        let behavior = GhosttyTerminalScrollViewport {
+            tag: GHOSTTY_TERMINAL_SCROLL_VIEWPORT_DELTA_PROMPT,
+            value: GhosttyTerminalScrollViewportValue {
+                delta_prompt: delta,
+            },
+        };
+        // SAFETY: `self.raw` is valid on this exclusive VT Worker thread.
         unsafe {
             let _ = ghostty_terminal_scroll_viewport(self.raw, behavior);
         }
@@ -1063,22 +1217,64 @@ impl GhosttyTerminal {
         }
     }
 
-    pub fn cols(&self) -> u16 {
-        let mut cols: u16 = 0;
-        // SAFETY: `self.raw` is valid and `cols` matches `GHOSTTY_TERMINAL_DATA_COLS`.
-        unsafe {
-            let _ =
-                ghostty_terminal_get(self.raw, GHOSTTY_TERMINAL_DATA_COLS, (&raw mut cols).cast());
-        }
-        cols
-    }
-
     /// Extracts plain UTF-8 text across scrollback and active viewport between `start` and `end`
     /// (inclusive, automatically ordering reversed drag ranges) using Ghostty's formatter without
     /// mutating `render_state` or dirty flags.
     pub fn extract_selection(&self, start: GridPos, end: GridPos) -> String {
-        let cols = self.cols();
-        let sb = self.scrollbar();
+        // SAFETY: `self.raw` is valid on this exclusive VT Worker thread.
+        unsafe { Self::extract_selection_raw(self.raw, start, end) }
+    }
+
+    /// Reads the cursor's current full-screen coordinates (`scrollback_rows + cursor_y`, `cursor_x`)
+    /// directly from a raw terminal handle during a synchronous VT callback.
+    pub unsafe fn cursor_screen_pos_raw(raw: GhosttyTerminalRaw) -> (GridPos, u16) {
+        let mut scrollback_rows: usize = 0;
+        let mut cursor_x: u16 = 0;
+        let mut cursor_y: u16 = 0;
+        let mut cols: u16 = 0;
+        // SAFETY: Caller guarantees `raw` is valid on the owning VT Worker thread.
+        unsafe {
+            let _ = ghostty_terminal_get(
+                raw,
+                GHOSTTY_TERMINAL_DATA_SCROLLBACK_ROWS,
+                (&raw mut scrollback_rows).cast(),
+            );
+            let _ = ghostty_terminal_get(
+                raw,
+                GHOSTTY_TERMINAL_DATA_CURSOR_X,
+                (&raw mut cursor_x).cast(),
+            );
+            let _ = ghostty_terminal_get(
+                raw,
+                GHOSTTY_TERMINAL_DATA_CURSOR_Y,
+                (&raw mut cursor_y).cast(),
+            );
+            let _ = ghostty_terminal_get(raw, GHOSTTY_TERMINAL_DATA_COLS, (&raw mut cols).cast());
+        }
+        (
+            GridPos {
+                row: scrollback_rows.saturating_add(usize::from(cursor_y)),
+                col: cursor_x,
+            },
+            cols,
+        )
+    }
+
+    /// Extracts plain UTF-8 text between `start` and `end` directly from a raw terminal handle
+    /// (usable both from `GhosttyTerminal` and synchronous VT callbacks such as OSC 133 `D`).
+    pub unsafe fn extract_selection_raw(
+        raw: GhosttyTerminalRaw,
+        start: GridPos,
+        end: GridPos,
+    ) -> String {
+        let mut cols: u16 = 0;
+        let mut sb = GhosttyTerminalScrollbar::default();
+        // SAFETY: Caller guarantees `raw` is valid on the owning VT Worker thread.
+        unsafe {
+            let _ = ghostty_terminal_get(raw, GHOSTTY_TERMINAL_DATA_COLS, (&raw mut cols).cast());
+            let _ =
+                ghostty_terminal_get(raw, GHOSTTY_TERMINAL_DATA_SCROLLBAR, (&raw mut sb).cast());
+        }
         if cols == 0 || sb.total == 0 {
             return String::new();
         }
@@ -1120,9 +1316,9 @@ impl GhosttyTerminal {
             },
         };
 
-        // SAFETY: `self.raw` is valid on this thread; refs are used before any terminal mutation.
-        let rc_start = unsafe { ghostty_terminal_grid_ref(self.raw, start_pt, &mut start_ref) };
-        let rc_end = unsafe { ghostty_terminal_grid_ref(self.raw, end_pt, &mut end_ref) };
+        // SAFETY: `raw` is valid on this thread; refs are used before any terminal mutation.
+        let rc_start = unsafe { ghostty_terminal_grid_ref(raw, start_pt, &mut start_ref) };
+        let rc_end = unsafe { ghostty_terminal_grid_ref(raw, end_pt, &mut end_ref) };
         if rc_start != GHOSTTY_SUCCESS || rc_end != GHOSTTY_SUCCESS {
             return String::new();
         }
@@ -1134,8 +1330,8 @@ impl GhosttyTerminal {
         };
 
         let mut formatter: GhosttyFormatterRaw = ptr::null_mut();
-        // SAFETY: Default allocator (`NULL`), `self.raw` outlives `formatter`.
-        let rc = unsafe { ghostty_formatter_terminal_new(ptr::null(), &mut formatter, self.raw) };
+        // SAFETY: Default allocator (`NULL`), `raw` outlives `formatter`.
+        let rc = unsafe { ghostty_formatter_terminal_new(ptr::null(), &mut formatter, raw) };
         if rc != GHOSTTY_SUCCESS || formatter.is_null() {
             return String::new();
         }
@@ -1572,6 +1768,7 @@ impl GhosttyTerminal {
                 cursor_color,
             },
             search: None,
+            last_command_block: None,
         })
     }
 }

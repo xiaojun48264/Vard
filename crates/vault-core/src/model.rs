@@ -5,7 +5,8 @@ use std::fmt;
 
 use app_kernel::{
     DEFAULT_COMMAND_ALERT_THRESHOLD_SECS, Environment, HostAuthMode, HostId, HostProxyMode,
-    HostProxySummary, KeybindOverrides, PluginSettings, TerminalAppearanceSettings, UpdateSettings,
+    HostProxySummary, KeybindOverrides, Osc52ClipboardPolicy, PluginSettings,
+    TerminalAppearanceSettings, UpdateSettings,
 };
 pub use app_kernel::{GroupId, SnippetId, TunnelId};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -251,6 +252,12 @@ pub struct VaultSettings {
     /// Persisted in-app online updater preferences (channel, auto-check, skipped version, mirror).
     #[serde(default)]
     pub update: UpdateSettings,
+    /// Persisted per-**Environment** OSC 52 clipboard write/read policy.
+    #[serde(default)]
+    pub osc52_clipboard_policy: Osc52ClipboardPolicy,
+    /// Whether completed background long-running commands also emit native OS desktop notifications.
+    #[serde(default = "default_true")]
+    pub desktop_notify_on_command_finish: bool,
 }
 
 impl Default for VaultSettings {
@@ -266,6 +273,8 @@ impl Default for VaultSettings {
             session_log_dir: None,
             keybind_overrides: KeybindOverrides::new(),
             update: UpdateSettings::default(),
+            osc52_clipboard_policy: Osc52ClipboardPolicy::default(),
+            desktop_notify_on_command_finish: true,
         }
     }
 }

@@ -618,6 +618,25 @@ impl DesktopApp {
                 | AppEvent::UpdateEvent(_)
                 | AppEvent::UpdateSettingsUpdated(_)
                 | AppEvent::UpdateRestartRequested { .. } => {}
+                AppEvent::ReadOsc52Once { request_id } => {
+                    if self.app_state.awaiting_osc52_result(request_id) {
+                        tx.read_clipboard(move |app: &mut DesktopApp, content, tx| {
+                            let value = content.text();
+                            let text = (value.len() <= vt_core::MAX_OSC52_CLIPBOARD_BYTES)
+                                .then(|| app_kernel::RedactedString::new(value));
+                            app.dispatch_input(TickInput::Osc52Result { request_id, text }, tx);
+                        });
+                    }
+                }
+                AppEvent::Osc52ClipboardReadRequested { .. }
+                | AppEvent::Osc52ClipboardWriteCopied { .. }
+                | AppEvent::Osc52ClipboardWriteIgnored { .. }
+                | AppEvent::Osc52ClipboardReadBlocked { .. }
+                | AppEvent::LastCommandOutputCopied { .. }
+                | AppEvent::LastCommandOutputUnavailable { .. }
+                | AppEvent::DesktopNotificationDispatched { .. }
+                | AppEvent::Osc52ClipboardPolicyUpdated(_)
+                | AppEvent::DesktopNotifyOnCommandFinishUpdated { .. } => {}
             }
         }
 
@@ -950,6 +969,34 @@ impl DesktopApp {
                 self.dispatch_input(TickInput::Command(AppCommand::FocusPane(pane_id)), tx);
                 self.dispatch_input(
                     TickInput::Command(AppCommand::RequestClipboardPaste { pane_id }),
+                    tx,
+                );
+            }
+            ContextMenuAction::PaneCopyLastCommandOutput(pane_id) => {
+                self.dispatch_input(TickInput::Command(AppCommand::FocusPane(pane_id)), tx);
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::CopyLastCommandOutput { pane_id }),
+                    tx,
+                );
+            }
+            ContextMenuAction::PaneJumpPrevPrompt(pane_id) => {
+                self.dispatch_input(TickInput::Command(AppCommand::FocusPane(pane_id)), tx);
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::JumpPanePrompt { pane_id, delta: -1 }),
+                    tx,
+                );
+            }
+            ContextMenuAction::PaneJumpNextPrompt(pane_id) => {
+                self.dispatch_input(TickInput::Command(AppCommand::FocusPane(pane_id)), tx);
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::JumpPanePrompt { pane_id, delta: 1 }),
+                    tx,
+                );
+            }
+            ContextMenuAction::PaneToggleLastCommandFold(pane_id) => {
+                self.dispatch_input(TickInput::Command(AppCommand::FocusPane(pane_id)), tx);
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::ToggleLastCommandFold { pane_id }),
                     tx,
                 );
             }
@@ -2480,6 +2527,24 @@ pub(crate) fn build_pane_element(
                 })
                 .build(&tokens.kit)
         }),
+        on_copy_last_command_output: Some(TxHandler::new(
+            move |app: &mut DesktopApp, tx: &mut Tx| {
+                app.dispatch_input(
+                    TickInput::Command(AppCommand::CopyLastCommandOutput { pane_id }),
+                    tx,
+                );
+                tx.instant();
+            },
+        )),
+        on_toggle_last_command_fold: Some(TxHandler::new(
+            move |app: &mut DesktopApp, tx: &mut Tx| {
+                app.dispatch_input(
+                    TickInput::Command(AppCommand::ToggleLastCommandFold { pane_id }),
+                    tx,
+                );
+                tx.instant();
+            },
+        )),
     };
 
     let viewport = surface
@@ -2553,70 +2618,113 @@ pub(crate) fn build_pane_element(
                 .app_state
                 .terminal(pane_id)
                 .is_some_and(feature_terminal_surface::TerminalSurfaceState::has_selection);
+            let last_cmd_block = app
+                .app_state
+                .terminal(pane_id)
+                .and_then(|s| s.last_command_block().cloned());
+            let has_last_cmd_output = last_cmd_block.as_ref().is_some_and(|b| b.output_lines > 0);
+            let last_cmd_folded = last_cmd_block.as_ref().is_some_and(|b| b.folded);
             app.app_state.shell_ui.close_all_popovers();
             app.app_state.shell_ui.context_menu_tab = None;
+            let mut items = vec![
+                ContextMenuEntry::Action {
+                    label: "复制".to_owned(),
+                    kbd: Some("Ctrl+Shift+C".to_owned()),
+                    danger: false,
+                    disabled: !has_selection,
+                    action: ContextMenuAction::PaneCopy(pane_id),
+                },
+                ContextMenuEntry::Action {
+                    label: "粘贴".to_owned(),
+                    kbd: Some("Ctrl+Shift+V".to_owned()),
+                    danger: false,
+                    disabled: false,
+                    action: ContextMenuAction::PanePaste(pane_id),
+                },
+                ContextMenuEntry::Action {
+                    label: "在终端中查找选中文本".to_owned(),
+                    kbd: None,
+                    danger: false,
+                    disabled: !has_selection,
+                    action: ContextMenuAction::PaneSearchSelection(pane_id),
+                },
+                ContextMenuEntry::Action {
+                    label: "保存选中内容为命令片段".to_owned(),
+                    kbd: None,
+                    danger: false,
+                    disabled: !has_selection,
+                    action: ContextMenuAction::PaneSaveSelectionAsSnippet(pane_id),
+                },
+                ContextMenuEntry::Divider,
+                ContextMenuEntry::Action {
+                    label: "清空终端缓冲".to_owned(),
+                    kbd: None,
+                    danger: false,
+                    disabled: false,
+                    action: ContextMenuAction::PaneClearBuffer(pane_id),
+                },
+                ContextMenuEntry::Divider,
+                ContextMenuEntry::Action {
+                    label: "水平分屏".to_owned(),
+                    kbd: Some("Ctrl+Shift+D".to_owned()),
+                    danger: false,
+                    disabled: false,
+                    action: ContextMenuAction::PaneSplitAxis {
+                        pane_id,
+                        axis: SplitAxis::Horizontal,
+                    },
+                },
+                ContextMenuEntry::Action {
+                    label: "垂直分屏".to_owned(),
+                    kbd: Some("Ctrl+Shift+E".to_owned()),
+                    danger: false,
+                    disabled: false,
+                    action: ContextMenuAction::PaneSplitAxis {
+                        pane_id,
+                        axis: SplitAxis::Vertical,
+                    },
+                },
+                ContextMenuEntry::Divider,
+                ContextMenuEntry::Action {
+                    label: "复制上一条命令输出".to_owned(),
+                    kbd: Some("Ctrl+Shift+O".to_owned()),
+                    danger: false,
+                    disabled: !has_last_cmd_output,
+                    action: ContextMenuAction::PaneCopyLastCommandOutput(pane_id),
+                },
+                ContextMenuEntry::Action {
+                    label: "跳到上一条命令".to_owned(),
+                    kbd: Some("Ctrl+Shift+Up".to_owned()),
+                    danger: false,
+                    disabled: false,
+                    action: ContextMenuAction::PaneJumpPrevPrompt(pane_id),
+                },
+                ContextMenuEntry::Action {
+                    label: "跳到下一条命令".to_owned(),
+                    kbd: Some("Ctrl+Shift+Down".to_owned()),
+                    danger: false,
+                    disabled: false,
+                    action: ContextMenuAction::PaneJumpNextPrompt(pane_id),
+                },
+            ];
+            if has_last_cmd_output {
+                items.push(ContextMenuEntry::Action {
+                    label: if last_cmd_folded {
+                        "展开上一条命令输出".to_owned()
+                    } else {
+                        "折叠上一条命令输出".to_owned()
+                    },
+                    kbd: None,
+                    danger: false,
+                    disabled: false,
+                    action: ContextMenuAction::PaneToggleLastCommandFold(pane_id),
+                });
+            }
+
             app.app_state.shell_ui.context_menu = Some(ContextMenuState {
                 x: p.x,
                 y: p.y,
-                items: vec![
-                    ContextMenuEntry::Action {
-                        label: "复制".to_owned(),
-                        kbd: Some("Ctrl+Shift+C".to_owned()),
-                        danger: false,
-                        disabled: !has_selection,
-                        action: ContextMenuAction::PaneCopy(pane_id),
-                    },
-                    ContextMenuEntry::Action {
-                        label: "粘贴".to_owned(),
-                        kbd: Some("Ctrl+Shift+V".to_owned()),
-                        danger: false,
-                        disabled: false,
-                        action: ContextMenuAction::PanePaste(pane_id),
-                    },
-                    ContextMenuEntry::Action {
-                        label: "在终端中查找选中文本".to_owned(),
-                        kbd: None,
-                        danger: false,
-                        disabled: !has_selection,
-                        action: ContextMenuAction::PaneSearchSelection(pane_id),
-                    },
-                    ContextMenuEntry::Action {
-                        label: "保存选中内容为命令片段".to_owned(),
-                        kbd: None,
-                        danger: false,
-                        disabled: !has_selection,
-                        action: ContextMenuAction::PaneSaveSelectionAsSnippet(pane_id),
-                    },
-                    ContextMenuEntry::Divider,
-                    ContextMenuEntry::Action {
-                        label: "清空终端缓冲".to_owned(),
-                        kbd: None,
-                        danger: false,
-                        disabled: false,
-                        action: ContextMenuAction::PaneClearBuffer(pane_id),
-                    },
-                    ContextMenuEntry::Divider,
-                    ContextMenuEntry::Action {
-                        label: "水平分屏".to_owned(),
-                        kbd: Some("Ctrl+Shift+D".to_owned()),
-                        danger: false,
-                        disabled: false,
-                        action: ContextMenuAction::PaneSplitAxis {
-                            pane_id,
-                            axis: SplitAxis::Horizontal,
-                        },
-                    },
-                    ContextMenuEntry::Action {
-                        label: "垂直分屏".to_owned(),
-                        kbd: Some("Ctrl+Shift+E".to_owned()),
-                        danger: false,
-                        disabled: false,
-                        action: ContextMenuAction::PaneSplitAxis {
-                            pane_id,
-                            axis: SplitAxis::Vertical,
-                        },
-                    },
-                ],
+                items,
             });
             tx.instant();
         })
@@ -3629,6 +3737,10 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     if let Some(rec_banner) = build_recording_notice_banner(&app.app_state, tokens) {
         base = base.child(rec_banner);
     }
+    if let Some(ergonomics_banner) = build_terminal_ergonomics_notice_banner(&app.app_state, tokens)
+    {
+        base = base.child(ergonomics_banner);
+    }
 
     let workspace_body = el()
         .key("vard-workspace-body")
@@ -3876,6 +3988,8 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                 terminal_appearance: &app.app_state.terminal_appearance,
                 terminal_font_family_edit: &app.app_state.shell_ui.terminal_font_family_edit,
                 command_alert_threshold_secs: app.host.command_alert_threshold_secs(),
+                desktop_notify_on_command_finish: app.host.desktop_notify_on_command_finish(),
+                osc52_clipboard_policy: app.host.osc52_clipboard_policy(),
                 vault_status: &app.app_state.vault_status,
                 vault_security: &app.app_state.shell_ui.vault_security,
                 ssh_key_manager: &app.app_state.shell_ui.ssh_key_manager,
@@ -3942,6 +4056,20 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                             tx,
                         );
                     },
+                on_toggle_desktop_notify: |app: &mut DesktopApp, enabled: bool, tx: &mut Tx| {
+                    app.dispatch_input(
+                        TickInput::Command(AppCommand::SetDesktopNotifyOnCommandFinish { enabled }),
+                        tx,
+                    );
+                },
+                on_set_osc52_policy: |app: &mut DesktopApp,
+                                      policy: app_kernel::Osc52ClipboardPolicy,
+                                      tx: &mut Tx| {
+                    app.dispatch_input(
+                        TickInput::Command(AppCommand::SetOsc52ClipboardPolicy(policy)),
+                        tx,
+                    );
+                },
                 on_toggle_sync_right_drawer: |app: &mut DesktopApp, enabled: bool, tx: &mut Tx| {
                     app.dispatch_input(
                         TickInput::Command(AppCommand::SetSyncRightDrawerAcrossTabs { enabled }),
@@ -4545,6 +4673,96 @@ fn build_recording_notice_banner(state: &AppState, tokens: &EnvironmentTokens) -
                     )
                     .child(spacer())
                     .child(copy_btn)
+                    .child(dismiss_btn),
+            )
+            .child(el().w_full().h(1.0).fill(border)),
+    )
+}
+
+fn build_terminal_ergonomics_notice_banner(
+    state: &AppState,
+    tokens: &EnvironmentTokens,
+) -> Option<El> {
+    let notice = state.terminal_notice.as_ref()?;
+    let (bg, border, fg) = match notice.tone {
+        crate::tick::TerminalNoticeTone::Info => {
+            (tokens.ok_bg, tokens.ok_fg.alpha(0.32), tokens.ok_fg)
+        }
+        crate::tick::TerminalNoticeTone::Consent | crate::tick::TerminalNoticeTone::Warning => {
+            (tokens.warn_bg, tokens.warn_fg.alpha(0.35), tokens.warn_fg)
+        }
+    };
+
+    let dismiss_btn = el()
+        .key(ui_overlays::TERMINAL_ERGONOMICS_NOTICE_DISMISS_BTN_KEY)
+        .role("button")
+        .label("关闭终端提示")
+        .size(20.0, 20.0)
+        .radius(4.0)
+        .items_center()
+        .justify_center()
+        .hover_fill(tokens.hover_bg)
+        .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+            app.dispatch_input(
+                TickInput::Command(AppCommand::DismissTerminalErgonomicsNotice),
+                tx,
+            );
+            tx.instant();
+        })
+        .child(icon(&icons::CLOSE, 11.0).color(fg));
+
+    let approve_read_btn = state.osc52_consent_id().map(|request_id| {
+        el().key("vard-osc52-read-approve-btn")
+            .role("button")
+            .label("允许一次性读取剪贴板")
+            .h(20.0)
+            .px(8.0)
+            .radius(4.0)
+            .fill(tokens.chrome_bg)
+            .border(1.0, tokens.border_strong)
+            .hover_fill(tokens.hover_bg)
+            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                app.dispatch_input(
+                    TickInput::Command(AppCommand::ApproveOsc52ClipboardRead { request_id }),
+                    tx,
+                );
+                tx.instant();
+            })
+            .child(text("允许一次").font(TextStyle::new(10.0, 600.0)).color(fg))
+    });
+
+    let approve_read_btn = approve_read_btn.unwrap_or_else(el);
+
+    Some(
+        col()
+            .w_full()
+            .child(
+                row()
+                    .key(ui_overlays::TERMINAL_ERGONOMICS_NOTICE_BANNER_KEY)
+                    .role("status")
+                    .label(format!("{} {}", notice.badge, notice.message))
+                    .w_full()
+                    .h(28.0)
+                    .px(12.0)
+                    .gap(8.0)
+                    .fill(bg)
+                    .items_center()
+                    .child(
+                        el().px(5.5).py(1.5).radius(3.0).fill(fg.alpha(0.16)).child(
+                            text(notice.badge.clone())
+                                .font(TextStyle::new(9.5, 700.0).mono())
+                                .color(fg),
+                        ),
+                    )
+                    .child(
+                        text(notice.message.clone())
+                            .font(TextStyle::new(11.0, 500.0))
+                            .color(fg)
+                            .truncate()
+                            .shrink(),
+                    )
+                    .child(spacer())
+                    .child(approve_read_btn)
                     .child(dismiss_btn),
             )
             .child(el().w_full().h(1.0).fill(border)),
@@ -5572,7 +5790,7 @@ pub fn run_native_with_args(raw_args: impl IntoIterator<Item = String>) -> Resul
                 DesktopApp::new_loopback().with_plugin_launch(&plugin_launch)
             } else {
                 let vault = VaultBootstrapConfig::os_default();
-                let app = if let Some(launch) = SshLaunchConfig::from_env_and_args() {
+                let mut app = if let Some(launch) = SshLaunchConfig::from_env_and_args() {
                     DesktopApp::new_ssh_with_vault(launch, vault)
                 } else {
                     DesktopApp::new_workspace_with_vault(vault)
@@ -5582,6 +5800,7 @@ pub fn run_native_with_args(raw_args: impl IntoIterator<Item = String>) -> Resul
                 .with_native_restart(true)
                 .with_boot_health_confirmation(true)
                 .with_auto_update_check(true);
+                app.host.enable_native_notifications();
                 app.host.enable_sftp_system_editor_launcher();
                 app.host.trigger_sftp_stale_sweep();
                 app
