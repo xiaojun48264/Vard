@@ -202,6 +202,7 @@ pub const SETTINGS_PLUGIN_RELOAD_BTN_KEY: &str = "settings-plugin-reload-btn";
 pub const SETTINGS_PLUGIN_RELOAD_ERROR_KEY: &str = "settings-plugin-reload-error";
 pub const SETTINGS_PLUGIN_RELOAD_NOTICE_KEY: &str = "settings-plugin-reload-notice";
 pub const SETTINGS_PLUGIN_BUILTIN_SECTION_KEY: &str = "settings-plugin-builtin-section";
+pub const SETTINGS_PLUGIN_OFFICIAL_SECTION_KEY: &str = "settings-plugin-official-section";
 pub const SETTINGS_PLUGIN_EXTERNAL_SECTION_KEY: &str = "settings-plugin-external-section";
 pub const SETTINGS_PLUGIN_INSTALL_BTN_KEY: &str = "settings-plugin-install-btn";
 pub const SETTINGS_PLUGIN_INSTALL_FOLDER_BTN_KEY: &str = "settings-plugin-install-folder-btn";
@@ -215,6 +216,18 @@ pub const PLUGIN_TRUST_BODY_SCROLL_KEY: &str = "vard-plugin-trust-body-scroll";
 pub const PLUGIN_TRUST_SHA256_KEY: &str = "vard-plugin-trust-sha256";
 pub const PLUGIN_TRUST_CANCEL_BTN_KEY: &str = "vard-plugin-trust-cancel";
 pub const PLUGIN_TRUST_APPROVE_BTN_KEY: &str = "vard-plugin-trust-approve";
+
+pub fn settings_official_plugin_card_key(plugin_id: &str) -> String {
+    format!("settings-official-plugin-card-{plugin_id}")
+}
+
+pub fn settings_official_plugin_toggle_key(plugin_id: &str) -> String {
+    format!("settings-official-plugin-toggle-{plugin_id}")
+}
+
+pub fn settings_official_plugin_cap_key(plugin_id: &str, capability: &str) -> String {
+    format!("settings-official-plugin-cap-{plugin_id}-{capability}")
+}
 
 pub fn settings_ext_plugin_card_key(plugin_id: &str) -> String {
     format!("settings-ext-plugin-card-{plugin_id}")
@@ -6018,6 +6031,7 @@ fn build_external_plugins_section(
     tokens: &EnvironmentTokens,
     callbacks: PluginTabCallbacks,
 ) -> El {
+    let official_plugins = plugin_status.official_plugins.as_slice();
     let external_plugins: Vec<&DiscoveredPluginSummary> = plugin_status
         .discovered_plugins
         .iter()
@@ -6029,11 +6043,15 @@ fn build_external_plugins_section(
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "~/.vard/plugins".to_owned());
     let has_host_providers = !plugin_status.host_providers.is_empty()
-        || external_plugins.iter().any(|p| {
-            p.trust_state == PluginTrustState::Trusted
-                && p.enabled
-                && p.capabilities.contains(&PluginCapability::HostProvider)
-        });
+        || external_plugins
+            .iter()
+            .copied()
+            .chain(official_plugins.iter())
+            .any(|p| {
+                p.trust_state == PluginTrustState::Trusted
+                    && p.enabled
+                    && p.capabilities.contains(&PluginCapability::HostProvider)
+            });
     let busy = plugin_ui.install_in_flight || plugin_ui.uninstall_in_flight;
 
     let mut section = col()
@@ -6303,7 +6321,253 @@ fn build_external_plugins_section(
         }
     }
 
-    section
+    if official_plugins.is_empty() {
+        return section;
+    }
+
+    let mut official_section = col()
+        .key(SETTINGS_PLUGIN_OFFICIAL_SECTION_KEY)
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(
+            col().w_full().min_w(0.0).gap(4.0).child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .items_center()
+                    .child(
+                        text("官方精选插件包")
+                            .font(TextStyle::new(11.5, 600.0))
+                            .color(tokens.fg_secondary),
+                    )
+                    .child(
+                        el().px(6.0)
+                            .py(1.5)
+                            .radius(4.0)
+                            .fill(tokens.chrome_bg)
+                            .border(1.0, tokens.border_hairline)
+                            .child(
+                                text(format!("{} 个官方", official_plugins.len()))
+                                    .font(TextStyle::new(9.5, 600.0))
+                                    .color(tokens.fg_muted),
+                            ),
+                    )
+                    .child(spacer())
+                    .child(
+                        text("一键启用 · 记录 SHA-256 指纹与能力授权")
+                            .font(TextStyle::new(10.0, 400.0))
+                            .color(tokens.fg_muted)
+                            .truncate()
+                            .shrink(),
+                    ),
+            ),
+        );
+    for plugin in official_plugins {
+        official_section =
+            official_section.child(build_official_plugin_card(plugin, tokens, callbacks));
+    }
+
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(official_section)
+        .child(section)
+}
+
+fn build_official_plugin_card(
+    plugin: &DiscoveredPluginSummary,
+    tokens: &EnvironmentTokens,
+    callbacks: PluginTabCallbacks,
+) -> El {
+    let has_runtime_error = plugin.runtime_error.is_some();
+    let (status_label, status_bg, status_fg) = match plugin.trust_state {
+        PluginTrustState::Trusted if plugin.enabled && has_runtime_error => {
+            ("运行异常", tokens.err_bg, tokens.err_fg)
+        }
+        PluginTrustState::Trusted if plugin.enabled => ("已启用", tokens.ok_bg, tokens.ok_fg),
+        PluginTrustState::Trusted => ("已停用", tokens.chrome_bg, tokens.fg_secondary),
+        PluginTrustState::PendingTrust => ("未启用", tokens.chrome_bg, tokens.fg_secondary),
+        PluginTrustState::ModifiedNeedsReapproval => ("需重新授权", tokens.warn_bg, tokens.warn_fg),
+        PluginTrustState::InvalidManifest => ("清单无效", tokens.err_bg, tokens.err_fg),
+        PluginTrustState::BuiltIn => ("官方内置", tokens.chrome_bg, tokens.fg_secondary),
+    };
+
+    let version_text = if plugin.version.trim().is_empty() {
+        "v0.0.0".to_owned()
+    } else if plugin.version.starts_with('v') {
+        plugin.version.clone()
+    } else {
+        format!("v{}", plugin.version)
+    };
+
+    let short_sha = plugin
+        .sha256
+        .as_deref()
+        .map(|hash| {
+            let prefix: String = hash.chars().take(12).collect();
+            format!("SHA-256: {prefix}…")
+        })
+        .unwrap_or_else(|| "SHA-256: 未校验".to_owned());
+
+    let trusted = plugin.trust_state == PluginTrustState::Trusted;
+    let switch_checked = trusted && plugin.enabled;
+    let toggle_command = if trusted {
+        AppCommand::SetExternalPluginEnabled {
+            plugin_id: plugin.id.clone(),
+            enabled: !plugin.enabled,
+        }
+    } else {
+        AppCommand::ApprovePluginTrust {
+            plugin_id: plugin.id.clone(),
+            sha256: plugin.sha256.clone().unwrap_or_default(),
+            capabilities: plugin.capabilities.clone(),
+        }
+    };
+    let on_command = callbacks.on_command;
+
+    let mut title_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .items_center()
+        .child(
+            text(plugin.name.clone())
+                .font(TextStyle::new(12.0, 600.0))
+                .color(tokens.terminal_fg)
+                .truncate()
+                .shrink(),
+        )
+        .child(
+            el().px(5.0)
+                .py(1.5)
+                .radius(4.0)
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_hairline)
+                .child(
+                    text(version_text)
+                        .font(TextStyle::new(9.5, 500.0).mono())
+                        .color(tokens.fg_secondary)
+                        .single_line(),
+                ),
+        )
+        .child(
+            el().px(6.0).py(1.5).radius(4.0).fill(status_bg).child(
+                text(status_label)
+                    .font(TextStyle::new(9.5, 600.0))
+                    .color(status_fg)
+                    .single_line(),
+            ),
+        );
+
+    if plugin.error.is_none() && plugin.sha256.is_some() {
+        title_row = title_row.child(
+            app_kit::square_switch(switch_checked, tokens)
+                .key(settings_official_plugin_toggle_key(&plugin.id))
+                .label(format!("启用或停用官方插件包 {}", plugin.name))
+                .hide_label()
+                .on_toggle_tx(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    on_command(app, toggle_command.clone(), tx);
+                })
+                .build(&tokens.kit),
+        );
+    }
+
+    let mut card = col()
+        .key(settings_official_plugin_card_key(&plugin.id))
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(10.0)
+        .gap(7.0)
+        .radius(8.0)
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .child(title_row);
+
+    if !plugin.description.trim().is_empty() {
+        card = card.child(
+            text(plugin.description.clone())
+                .font(TextStyle::new(11.0, 400.0).lh(15.5))
+                .color(tokens.fg_muted)
+                .w_full()
+                .wrap(),
+        );
+    }
+
+    if !plugin.capabilities.is_empty() {
+        let mut cap_row = row()
+            .key(format!("settings-official-plugin-caps-{}", plugin.id))
+            .w_full()
+            .min_w(0.0)
+            .gap(5.0)
+            .items_center();
+        for cap in &plugin.capabilities {
+            cap_row = cap_row.child(
+                el().key(settings_official_plugin_cap_key(&plugin.id, cap.as_str()))
+                    .px(6.0)
+                    .py(2.0)
+                    .radius(4.0)
+                    .fill(tokens.chrome_bg)
+                    .border(1.0, tokens.border_hairline)
+                    .child(
+                        text(cap.label_zh())
+                            .font(TextStyle::new(10.0, 500.0))
+                            .color(tokens.fg_secondary)
+                            .single_line(),
+                    ),
+            );
+        }
+        card = card.child(cap_row);
+    }
+
+    card = card.child(
+        text(short_sha)
+            .font(TextStyle::new(10.0, 400.0).mono())
+            .color(tokens.fg_muted)
+            .truncate()
+            .shrink(),
+    );
+
+    if let Some(err) = plugin.error.as_deref() {
+        let localized = crate::plugin_installer::format_plugin_error_zh(err);
+        card = card.child(
+            el().key(format!("settings-official-plugin-diag-{}", plugin.id))
+                .w_full()
+                .px(9.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(tokens.err_bg)
+                .child(
+                    text(format!("清单校验异常：{localized}"))
+                        .font(TextStyle::new(10.5, 500.0).lh(15.0))
+                        .color(tokens.err_fg)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    } else if let Some(rt_err) = plugin.runtime_error.as_deref() {
+        let localized = crate::plugin_installer::format_plugin_error_zh(rt_err);
+        card = card.child(
+            el().key(format!("settings-official-plugin-diag-{}", plugin.id))
+                .w_full()
+                .px(9.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(tokens.err_bg)
+                .child(
+                    text(format!("运行异常（已隔离，不影响其他插件）：{localized}"))
+                        .font(TextStyle::new(10.5, 500.0).lh(15.0))
+                        .color(tokens.err_fg)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    }
+
+    card
 }
 
 fn build_external_plugin_card(

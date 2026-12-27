@@ -1,0 +1,10 @@
+{
+  "id": "official-teleport-auto-expect",
+  "name": "Teleport 堡垒机应答模板",
+  "version": "1.0.0",
+  "api_version": 1,
+  "entry": "index.js",
+  "capabilities": ["auto-expect"],
+  "priority": 91,
+  "description": "Teleport 交互菜单与确认提示的受控、限速应答模板（经高危确认审核）。"
+}

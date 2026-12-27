@@ -1,0 +1,10 @@
+{
+  "id": "official-java-rust-stacktrace-highlighter",
+  "name": "Java / Rust 堆栈高亮",
+  "version": "1.0.0",
+  "api_version": 1,
+  "entry": "index.js",
+  "capabilities": ["log-highlighter"],
+  "priority": 99,
+  "description": "Java 异常与 Rust panic 堆栈：异常类、at 帧、panicked at 与源码位置着色。"
+}

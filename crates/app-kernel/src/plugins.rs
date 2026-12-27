@@ -578,6 +578,9 @@ pub struct PluginRuntimeStatusProjection {
     pub last_reload_epoch_secs: Option<u64>,
     pub last_reload_error: Option<String>,
     pub discovered_plugins: Vec<DiscoveredPluginSummary>,
+    /// Bundled first-party curated plugin packs available for one-click enablement in Plugin
+    /// Manager. Tracked separately from user-installed external plugins.
+    pub official_plugins: Vec<DiscoveredPluginSummary>,
     pub host_providers: Vec<HostProviderStatusSummary>,
 }
 

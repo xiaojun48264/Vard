@@ -87,6 +87,10 @@ pub static HEADLESS_SCENES: &[HeadlessSceneEntry] = &[
         scene_design_settings_plugin_manager,
     ),
     (
+        "design-official-plugin-packs",
+        scene_design_official_plugin_packs,
+    ),
+    (
         "design-plugin-trust-dialog",
         scene_design_plugin_trust_dialog,
     ),
@@ -1496,6 +1500,44 @@ pub fn scene_design_settings_plugin_manager(app: &mut DesktopApp) {
                 "执行超出单次步数配额上限（100000 步），已安全中止",
             )],
         );
+    app.app_state.shell_ui.settings_tab = SettingsTab::Plugins;
+    app.app_state.shell_ui.settings_open = true;
+    app.step_tick_for_test(3.0 / 60.0);
+}
+
+/// Deterministic in-memory scene: Settings → 插件管理 showing bundled official curated plugin
+/// packs with a mix of enabled and not-yet-enabled presets.
+pub fn scene_design_official_plugin_packs(app: &mut DesktopApp) {
+    scene_design_main(app);
+    let enabled_pack_ids = [
+        "official-aws-ec2-hosts",
+        "official-nginx-highlighter",
+        "official-jumpserver-auto-expect",
+    ];
+    let approvals: Vec<(String, String, Vec<PluginCapability>)> = app
+        .app_state
+        .plugin_runtime
+        .official_plugins()
+        .iter()
+        .filter_map(|plugin| {
+            let manifest = plugin.manifest.as_ref()?;
+            if !enabled_pack_ids.contains(&manifest.id.as_str()) {
+                return None;
+            }
+            let sha = plugin.sha256.clone()?;
+            Some((manifest.id.clone(), sha, manifest.capabilities.clone()))
+        })
+        .collect();
+    for (plugin_id, sha256, capabilities) in approvals {
+        app.app_state
+            .push_input(TickInput::Command(AppCommand::ApprovePluginTrust {
+                plugin_id,
+                sha256,
+                capabilities,
+            }));
+    }
+    app.step_tick_for_test(2.0 / 60.0);
+    app.app_state.shell_ui.plugin_settings_ui.clear_transient();
     app.app_state.shell_ui.settings_tab = SettingsTab::Plugins;
     app.app_state.shell_ui.settings_open = true;
     app.step_tick_for_test(3.0 / 60.0);

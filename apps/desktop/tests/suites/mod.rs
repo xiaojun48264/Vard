@@ -8,6 +8,7 @@ mod host_explorer_seams;
 mod host_provider_seams;
 mod keybinds_settings_seams;
 mod metrics_tick_and_headless_seams;
+mod official_plugin_packs_seams;
 mod per_tab_right_drawer_headless_seams;
 mod plugin_extensions_seams;
 mod plugin_manager_ui_seams;
