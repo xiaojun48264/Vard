@@ -1477,6 +1477,54 @@ impl VaultRuntime {
         Ok(data.snippets.len() != before)
     }
 
+    pub fn workspace_presets(&self) -> Vec<app_kernel::WorkspacePresetRecord> {
+        self.current_data()
+            .map(|d| d.workspace_presets.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn save_workspace_preset(
+        &mut self,
+        mut preset: app_kernel::WorkspacePresetRecord,
+    ) -> Result<app_kernel::WorkspacePresetId, String> {
+        let name = preset.name.trim().to_owned();
+        if name.is_empty() {
+            return Err("工作区预设名称不能为空".to_owned());
+        }
+        preset.name = name;
+        let data = self.current_data_mut()?;
+        if preset.id.0 > 0
+            && let Some(existing) = data
+                .workspace_presets
+                .iter_mut()
+                .find(|p| p.id == preset.id)
+        {
+            *existing = preset.clone();
+            return Ok(preset.id);
+        }
+        let next_id = data
+            .workspace_presets
+            .iter()
+            .map(|p| p.id.0)
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1);
+        let id = app_kernel::WorkspacePresetId(data.sync.allocate(next_id));
+        preset.id = id;
+        data.workspace_presets.push(preset);
+        Ok(id)
+    }
+
+    pub fn delete_workspace_preset(
+        &mut self,
+        preset_id: app_kernel::WorkspacePresetId,
+    ) -> Result<bool, String> {
+        let data = self.current_data_mut()?;
+        let before = data.workspace_presets.len();
+        data.workspace_presets.retain(|p| p.id != preset_id);
+        Ok(data.workspace_presets.len() != before)
+    }
+
     /// Resolves a merged **Host** (Vault + read-only `~/.ssh/config`) plus its Vault credentials
     /// and `Jump Chain` hops into a ready-to-dial [`SshLaunchConfig`] for `SessionPool`.
     pub fn resolve_host_launch(&self, host_id: HostId) -> Result<SshLaunchConfig, String> {

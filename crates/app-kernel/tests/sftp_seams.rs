@@ -71,6 +71,8 @@ fn recursive_transfer_item_computes_progress_from_bytes_or_file_counts() {
         direction: SftpTransferDirection::Upload,
         local_path: PathBuf::from("/local/dir"),
         remote_path: "/remote/dir".to_owned(),
+        peer_host_id: None,
+        peer_remote_path: None,
         bytes_transferred: 500,
         total_bytes: Some(1000),
         resumed_from_offset: 0,

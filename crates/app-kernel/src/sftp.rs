@@ -74,6 +74,8 @@ impl SftpEntry {
 pub enum SftpTransferDirection {
     Upload,
     Download,
+    /// Direct bounded-memory streaming transfer between two remote **Hosts** (zero local disk copy).
+    HostToHost,
 }
 
 /// Lifecycle state of an SFTP file transfer.
@@ -105,6 +107,10 @@ pub struct SftpTransferItem {
     pub direction: SftpTransferDirection,
     pub local_path: PathBuf,
     pub remote_path: String,
+    /// Destination **Host** for [`SftpTransferDirection::HostToHost`] transfers (`None` otherwise).
+    pub peer_host_id: Option<HostId>,
+    /// Destination remote path for [`SftpTransferDirection::HostToHost`] transfers (`None` otherwise).
+    pub peer_remote_path: Option<String>,
     pub bytes_transferred: u64,
     pub total_bytes: Option<u64>,
     pub resumed_from_offset: u64,
@@ -240,6 +246,16 @@ pub enum SftpEvent {
     },
     Error {
         host_id: HostId,
+        message: String,
+    },
+    /// Completed off-UI local filesystem listing for dual-pane Local <-> Remote SFTP mode.
+    LocalDirectoryListed {
+        path: PathBuf,
+        entries: Vec<SftpEntry>,
+    },
+    /// Off-UI local filesystem listing error for dual-pane Local <-> Remote SFTP mode.
+    LocalError {
+        path: PathBuf,
         message: String,
     },
 }

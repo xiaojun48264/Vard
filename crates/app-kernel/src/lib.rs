@@ -11,10 +11,12 @@ pub use binds::{
     validate_keybind_override,
 };
 pub use layout::{
-    ClosePaneOutcome, CloseTabOutcome, CreateTabOutcome, DetachedWindowId, DetachedWindowLayout,
-    LayoutDecodeError, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, ReattachTabOutcome, SplitAxis, SplitId,
-    SplitNode, SplitPaneOutcome, TabLayout, TabSummary, TearOffTabOutcome,
-    WORKSPACE_LAYOUT_VERSION, WorkspaceLayout, WorkspaceVisibilityDiff, clamp_split_ratio,
+    ClosePaneOutcome, CloseTabOutcome, CreatePresetTabOutcome, CreateTabOutcome, DetachedWindowId,
+    DetachedWindowLayout, LayoutDecodeError, MAX_SPLIT_RATIO, MIN_SPLIT_RATIO, ReattachTabOutcome,
+    SplitAxis, SplitId, SplitNode, SplitPaneOutcome, TabLayout, TabSummary, TearOffTabOutcome,
+    WORKSPACE_LAYOUT_VERSION, WorkspaceLayout, WorkspacePresetId, WorkspacePresetLeaf,
+    WorkspacePresetNode, WorkspacePresetRecord, WorkspacePresetSummary, WorkspaceVisibilityDiff,
+    clamp_split_ratio,
 };
 
 use std::path::PathBuf;
@@ -101,7 +103,7 @@ pub use updater::{
 
 // ---- Canonical Domain IDs (GLOSSARY.md) ----
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct HostId(pub u64);
 
 /// Reserved sentinel [`HostId`] assigned to native local shell **Panes** (never backed by remote
@@ -459,6 +461,34 @@ pub enum AppCommand {
         host_id: HostId,
         remote_path: String,
         local_dir: PathBuf,
+    },
+    /// Streams a single remote file directly from `source_host_id:source_path` to
+    /// `dest_host_id:dest_path` using strictly bounded in-memory chunk buffers (`<= 64 × 16 KiB`,
+    /// Red Line #3) and zero unencrypted local disk copies.
+    SftpTransferHostToHost {
+        source_host_id: HostId,
+        source_path: String,
+        dest_host_id: HostId,
+        dest_path: String,
+    },
+    /// Lists a local directory strictly off the Rune UI thread for dual-pane Local <-> Remote SFTP.
+    SftpListLocalDir {
+        path: PathBuf,
+    },
+    /// Saves the active **Tab**'s exact split-pane topology, assigned **Hosts**, working
+    /// directories / `tmux` sessions, and linked **Tunnels** as a named preset in the **Vault**.
+    SaveCurrentTabAsWorkspacePreset {
+        name: String,
+        tunnel_ids: Vec<TunnelId>,
+    },
+    /// Launches a saved workspace layout preset: creates a new **Tab** with its exact split
+    /// geometry, connects assigned **Hosts**, and starts linked **Tunnels**.
+    LaunchWorkspacePreset {
+        preset_id: WorkspacePresetId,
+    },
+    /// Deletes a saved workspace layout preset from the **Vault**.
+    DeleteWorkspacePreset {
+        preset_id: WorkspacePresetId,
     },
     SftpResumeTransfer {
         transfer_id: SftpTransferId,

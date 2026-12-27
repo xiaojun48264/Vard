@@ -577,6 +577,21 @@ pub trait VaultHost {
     fn delete_snippet(&mut self, _snippet_id: SnippetId) -> Result<bool, String> {
         Err("vault snippet deletion is not supported by this host".to_owned())
     }
+    fn workspace_presets(&self) -> Vec<crate::WorkspacePresetRecord> {
+        Vec::new()
+    }
+    fn save_workspace_preset(
+        &mut self,
+        _preset: crate::WorkspacePresetRecord,
+    ) -> Result<crate::WorkspacePresetId, String> {
+        Err("workspace preset saving is not supported by this host".to_owned())
+    }
+    fn delete_workspace_preset(
+        &mut self,
+        _preset_id: crate::WorkspacePresetId,
+    ) -> Result<bool, String> {
+        Err("workspace preset deletion is not supported by this host".to_owned())
+    }
     fn mark_vault_dirty(&mut self);
     fn mark_vard_ssh_config_dirty(&mut self);
 }

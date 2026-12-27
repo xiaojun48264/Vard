@@ -4,12 +4,12 @@
 //! - **Tab**: top-level container in the tab strip holding a binary split tree of **Panes**.
 //! - **Pane**: single terminal viewport leaf inside a **Tab**.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{PaneId, TabId};
+use crate::{HostId, PaneId, TabId, TunnelId};
 
 /// Current on-disk JSON schema version for workspace layouts.
 pub const WORKSPACE_LAYOUT_VERSION: u32 = 1;
@@ -25,6 +25,183 @@ pub struct SplitId(pub u64);
 /// Stable identifier for a detached workspace window holding torn-off **Tabs**.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct DetachedWindowId(pub u64);
+
+/// Stable identifier for a Vault-persisted named workspace layout preset.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct WorkspacePresetId(pub u64);
+
+/// Leaf specification inside a [`WorkspacePresetNode`] capturing which **Host** (or local shell
+/// when `host_id` is `None`) occupies the **Pane**, plus optional initial working directory and
+/// `tmux` session override.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspacePresetLeaf {
+    #[serde(default)]
+    pub host_id: Option<HostId>,
+    #[serde(default)]
+    pub initial_dir: Option<String>,
+    #[serde(default)]
+    pub tmux_session: Option<String>,
+}
+
+/// Serializable binary split topology for a workspace layout preset preserving exact [`SplitAxis`]
+/// and divider `ratio`s.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub enum WorkspacePresetNode {
+    Leaf(WorkspacePresetLeaf),
+    Split {
+        axis: SplitAxis,
+        ratio: f32,
+        first: Box<WorkspacePresetNode>,
+        second: Box<WorkspacePresetNode>,
+    },
+}
+
+impl PartialEq for WorkspacePresetNode {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Leaf(a), Self::Leaf(b)) => a == b,
+            (
+                Self::Split {
+                    axis: a1,
+                    ratio: r1,
+                    first: f1,
+                    second: s1,
+                },
+                Self::Split {
+                    axis: a2,
+                    ratio: r2,
+                    first: f2,
+                    second: s2,
+                },
+            ) => {
+                a1 == a2
+                    && clamp_split_ratio(*r1).to_bits() == clamp_split_ratio(*r2).to_bits()
+                    && f1 == f2
+                    && s1 == s2
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for WorkspacePresetNode {}
+
+impl WorkspacePresetNode {
+    /// Captures a [`SplitNode`] tree into a [`WorkspacePresetNode`] by mapping each leaf
+    /// [`PaneId`] to its [`WorkspacePresetLeaf`] metadata.
+    pub fn from_split_node(
+        node: &SplitNode,
+        map_leaf: &mut impl FnMut(PaneId) -> WorkspacePresetLeaf,
+    ) -> Self {
+        match node {
+            SplitNode::Leaf(pane_id) => Self::Leaf(map_leaf(*pane_id)),
+            SplitNode::Split {
+                axis,
+                ratio,
+                first,
+                second,
+                ..
+            } => Self::Split {
+                axis: *axis,
+                ratio: clamp_split_ratio(*ratio),
+                first: Box::new(Self::from_split_node(first, map_leaf)),
+                second: Box::new(Self::from_split_node(second, map_leaf)),
+            },
+        }
+    }
+
+    /// Counts the total number of **Pane** leaves in this preset tree.
+    pub fn pane_count(&self) -> usize {
+        match self {
+            Self::Leaf(_) => 1,
+            Self::Split { first, second, .. } => first.pane_count() + second.pane_count(),
+        }
+    }
+
+    /// Collects distinct non-`None` [`HostId`]s referenced by leaves in deterministic DFS order.
+    pub fn host_ids(&self) -> Vec<HostId> {
+        let mut out = Vec::new();
+        self.collect_host_ids(&mut out);
+        out
+    }
+
+    fn collect_host_ids(&self, out: &mut Vec<HostId>) {
+        match self {
+            Self::Leaf(leaf) => {
+                if let Some(id) = leaf.host_id
+                    && !out.contains(&id)
+                {
+                    out.push(id);
+                }
+            }
+            Self::Split { first, second, .. } => {
+                first.collect_host_ids(out);
+                second.collect_host_ids(out);
+            }
+        }
+    }
+
+    /// Remaps [`HostId`] references using `map` (used when merging Vault backups).
+    pub fn remap_host_ids(&mut self, map: &HashMap<HostId, HostId>) {
+        match self {
+            Self::Leaf(leaf) => {
+                if let Some(id) = leaf.host_id
+                    && let Some(&mapped) = map.get(&id)
+                {
+                    leaf.host_id = Some(mapped);
+                }
+            }
+            Self::Split { first, second, .. } => {
+                first.remap_host_ids(map);
+                second.remap_host_ids(map);
+            }
+        }
+    }
+}
+
+/// Persisted named workspace layout preset stored inside `VaultData`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspacePresetRecord {
+    pub id: WorkspacePresetId,
+    pub name: String,
+    pub root: WorkspacePresetNode,
+    #[serde(default)]
+    pub focused_leaf_index: usize,
+    #[serde(default)]
+    pub tunnel_ids: Vec<TunnelId>,
+}
+
+/// Read-only summary projection of a workspace preset for sidebar and `Cmd/Ctrl+K` display.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkspacePresetSummary {
+    pub id: WorkspacePresetId,
+    pub name: String,
+    pub pane_count: usize,
+    pub host_ids: Vec<HostId>,
+    pub tunnel_ids: Vec<TunnelId>,
+}
+
+impl WorkspacePresetRecord {
+    pub fn summary(&self) -> WorkspacePresetSummary {
+        WorkspacePresetSummary {
+            id: self.id,
+            name: self.name.clone(),
+            pane_count: self.root.pane_count(),
+            host_ids: self.root.host_ids(),
+            tunnel_ids: self.tunnel_ids.clone(),
+        }
+    }
+}
+
+/// Outcome returned when instantiating a [`WorkspacePresetNode`] as a new **Tab**.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CreatePresetTabOutcome {
+    pub tab_id: TabId,
+    pub focused_pane_id: PaneId,
+    /// Newly allocated `(PaneId, WorkspacePresetLeaf)` entries in DFS leaf order.
+    pub leaves: Vec<(PaneId, WorkspacePresetLeaf)>,
+    pub visibility: WorkspaceVisibilityDiff,
+}
 
 /// Orientation of a two-way split inside a **Tab**.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -623,6 +800,74 @@ impl WorkspaceLayout {
         self.active_tab_id = TabId(0);
         self.focused_pane_id = None;
         Some(removed.pane_ids())
+    }
+
+    /// Creates a new active **Tab** reproducing the exact split-tree topology (`SplitAxis` and
+    /// clamped `ratio`s) from `preset_root`, allocating fresh `SplitId`s and `PaneId`s.
+    pub fn create_tab_from_preset(
+        &mut self,
+        title: impl Into<String>,
+        preset_root: &WorkspacePresetNode,
+        focused_leaf_index: usize,
+    ) -> CreatePresetTabOutcome {
+        let hidden = self
+            .active_tab()
+            .map(TabLayout::pane_ids)
+            .unwrap_or_default();
+        let tab_id = self.alloc_tab_id();
+        let mut leaves = Vec::new();
+        let root = self.instantiate_preset_node(preset_root, &mut leaves);
+        let focused_pane_id = leaves
+            .get(focused_leaf_index)
+            .or_else(|| leaves.first())
+            .map(|(pane_id, _)| *pane_id)
+            .unwrap_or_else(|| root.first_pane());
+        let shown: Vec<PaneId> = leaves.iter().map(|(id, _)| *id).collect();
+        self.tabs.push(TabLayout {
+            id: tab_id,
+            title: title.into(),
+            root,
+            focused_pane_id,
+        });
+        self.active_tab_id = tab_id;
+        self.focused_pane_id = Some(focused_pane_id);
+        CreatePresetTabOutcome {
+            tab_id,
+            focused_pane_id,
+            leaves,
+            visibility: WorkspaceVisibilityDiff { hidden, shown },
+        }
+    }
+
+    fn instantiate_preset_node(
+        &mut self,
+        node: &WorkspacePresetNode,
+        leaves: &mut Vec<(PaneId, WorkspacePresetLeaf)>,
+    ) -> SplitNode {
+        match node {
+            WorkspacePresetNode::Leaf(leaf) => {
+                let pane_id = self.alloc_pane_id();
+                leaves.push((pane_id, leaf.clone()));
+                SplitNode::Leaf(pane_id)
+            }
+            WorkspacePresetNode::Split {
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                let split_id = self.alloc_split_id();
+                let first_node = self.instantiate_preset_node(first, leaves);
+                let second_node = self.instantiate_preset_node(second, leaves);
+                SplitNode::Split {
+                    id: split_id,
+                    axis: *axis,
+                    ratio: clamp_split_ratio(*ratio),
+                    first: Box::new(first_node),
+                    second: Box::new(second_node),
+                }
+            }
+        }
     }
 
     /// Splits `target_pane_id` along `axis`, creating and focusing a new sibling **Pane**.

@@ -244,6 +244,8 @@ fn audit_log_captures_all_four_event_families_redacts_secrets_filters_and_export
             direction: SftpTransferDirection::Upload,
             local_path: PathBuf::from("/tmp/release.tar.gz"),
             remote_path: "/srv/release.tar.gz".to_owned(),
+            peer_host_id: None,
+            peer_remote_path: None,
             bytes_transferred: 1024,
             total_bytes: Some(1024),
             resumed_from_offset: 0,

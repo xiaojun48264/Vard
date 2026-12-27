@@ -3676,6 +3676,37 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             app.app_state.shell_ui.close_all_popovers();
             app.app_state.shell_ui.ssh_diag_open = true;
         })),
+        on_save_workspace_preset: Some(TxHandler::new(|app: &mut DesktopApp, _tx: &mut Tx| {
+            app.app_state.shell_ui.close_all_popovers();
+            let default_name = app
+                .app_state
+                .workspace_layout
+                .active_tab()
+                .map(|t| t.title.clone())
+                .unwrap_or_else(|| "工作区预设".to_owned());
+            let active_tab_hosts: Vec<app_kernel::HostId> = app
+                .app_state
+                .workspace_layout
+                .active_tab()
+                .map(|tab| {
+                    tab.root
+                        .pane_ids()
+                        .into_iter()
+                        .filter_map(|pid| app.host.pane_summary(pid).map(|s| s.host_id))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let default_tunnels: Vec<app_kernel::TunnelId> = app
+                .host
+                .tunnel_specs()
+                .into_iter()
+                .filter(|spec| active_tab_hosts.contains(&spec.host_id))
+                .map(|spec| spec.id)
+                .collect();
+            app.app_state.shell_ui.workspace_preset_modal = Some(
+                ui_overlays::WorkspacePresetModalState::open_for(default_name, default_tunnels),
+            );
+        })),
     };
 
     let sidebar_el = build_host_sidebar_with_callbacks(
@@ -3998,6 +4029,10 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             },
             &mut overlays,
         );
+        if let Some(modal) = app.app_state.shell_ui.workspace_preset_modal.as_ref() {
+            let tunnels = app.host.tunnel_specs();
+            ui_overlays::build_workspace_preset_modal(modal, &tunnels, tokens, &mut overlays);
+        }
     }
 
     // Overlay layer 6: Settings Modal & ~/.ssh/config Diagnostics Modal.

@@ -420,6 +420,8 @@ fn switching_focused_pane_updates_sftp_host_and_cwd_and_ingest_streams_transfer_
             direction: SftpTransferDirection::Download,
             local_path: PathBuf::from("/tmp/service.toml"),
             remote_path: "/srv/prod-api/service.toml".to_owned(),
+            peer_host_id: None,
+            peer_remote_path: None,
             bytes_transferred: 1024,
             total_bytes: Some(2048),
             resumed_from_offset: 512,

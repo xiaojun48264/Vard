@@ -700,6 +700,7 @@ fn vault_data_merge_from_remaps_colliding_ids_deduplicates_and_preserves_local_s
     let mut local = VaultData {
         schema_version: 1,
         sync: Default::default(),
+        workspace_presets: Vec::new(),
         groups: vec![
             HostGroup {
                 id: GroupId(1),
@@ -783,6 +784,7 @@ fn vault_data_merge_from_remaps_colliding_ids_deduplicates_and_preserves_local_s
     let incoming = VaultData {
         schema_version: 1,
         sync: Default::default(),
+        workspace_presets: Vec::new(),
         groups: vec![
             // Deliberately put child BEFORE parent to prove topological resolution!
             HostGroup {
