@@ -42,8 +42,8 @@ impl VaultLockState {
     }
 }
 
-/// Provenance of a merged **Host** entry (`ADR-0002`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// Provenance of a merged **Host** entry (`ADR-0002`, `ADR-0006`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum HostSource {
     /// Defined exclusively in the encrypted **Vault**.
     Vault,
@@ -51,6 +51,24 @@ pub enum HostSource {
     SshConfigReadOnly,
     /// Present in `~/.ssh/config` with **Vault** override fields taking precedence.
     VaultOverridingSshConfig,
+    /// Dynamically discovered read-only **Host** supplied by a trusted `host-provider` plugin.
+    PluginProvider {
+        provider_id: String,
+        provider_name: String,
+    },
+}
+
+impl HostSource {
+    /// Returns `true` when this **Host** originates from a read-only external inventory
+    /// (`~/.ssh/config` or a `host-provider` plugin) and must never be mutated or deleted directly.
+    pub fn is_read_only(&self) -> bool {
+        matches!(self, Self::SshConfigReadOnly | Self::PluginProvider { .. })
+    }
+
+    /// Returns `true` when this **Host** was discovered by a `host-provider` plugin.
+    pub fn is_plugin_provider(&self) -> bool {
+        matches!(self, Self::PluginProvider { .. })
+    }
 }
 
 /// Read-only hierarchical **Host** group projection shared across Tier-2 features.

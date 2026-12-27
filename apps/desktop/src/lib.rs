@@ -15,6 +15,7 @@ pub mod danger_dialog;
 pub mod ffi;
 pub mod headless_scenes;
 pub mod host;
+pub mod host_provider_runtime;
 pub mod metrics_runtime;
 pub mod plugin_launch;
 pub mod reconnect_runtime;
@@ -588,6 +589,9 @@ impl DesktopApp {
                 | AppEvent::PluginReloadRequested
                 | AppEvent::PluginReloaded { .. }
                 | AppEvent::PluginReloadFailed { .. }
+                | AppEvent::HostProvidersRefreshed { .. }
+                | AppEvent::HostProviderRefreshFailed { .. }
+                | AppEvent::ProviderHostPromoted { .. }
                 | AppEvent::TerminalAppearanceUpdated(_)
                 | AppEvent::SshKeyManagerRefreshed { .. }
                 | AppEvent::SshKeyGenerated { .. }
@@ -826,6 +830,34 @@ impl DesktopApp {
             ContextMenuAction::EditHost(host_id) => {
                 self.dispatch_input(
                     TickInput::HostExplorer(HostExplorerAction::OpenEditHostEditor(host_id)),
+                    tx,
+                );
+            }
+            ContextMenuAction::PromoteProviderHostToVault(host_id) => {
+                self.dispatch_input(
+                    TickInput::HostExplorer(HostExplorerAction::PromoteProviderHostToVault(
+                        host_id,
+                    )),
+                    tx,
+                );
+            }
+            ContextMenuAction::RefreshHostProviders => {
+                self.dispatch_input(
+                    TickInput::HostExplorer(HostExplorerAction::RefreshHostProviders),
+                    tx,
+                );
+            }
+            ContextMenuAction::ToggleProviderSection {
+                provider_id,
+                provider_name,
+            } => {
+                self.dispatch_input(
+                    TickInput::HostExplorer(HostExplorerAction::ToggleSection(
+                        feature_host_explorer::TreeSectionKind::PluginProvider {
+                            provider_id,
+                            provider_name,
+                        },
+                    )),
                     tx,
                 );
             }
@@ -3318,6 +3350,43 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
              [x, y]: [f32; 2],
              _tx: &mut Tx| {
                 let items = match target {
+                    HostTreeContextTarget::Host(host) if host.source.is_plugin_provider() => vec![
+                        ContextMenuEntry::Action {
+                            label: "在新标签页连接".to_owned(),
+                            kbd: None,
+                            danger: false,
+                            disabled: false,
+                            action: ContextMenuAction::ConnectHost {
+                                host_id: host.host_id,
+                                in_split: false,
+                            },
+                        },
+                        ContextMenuEntry::Action {
+                            label: "在分屏窗格打开".to_owned(),
+                            kbd: None,
+                            danger: false,
+                            disabled: false,
+                            action: ContextMenuAction::ConnectHost {
+                                host_id: host.host_id,
+                                in_split: true,
+                            },
+                        },
+                        ContextMenuEntry::Divider,
+                        ContextMenuEntry::Action {
+                            label: "导入到 Vault".to_owned(),
+                            kbd: None,
+                            danger: false,
+                            disabled: false,
+                            action: ContextMenuAction::PromoteProviderHostToVault(host.host_id),
+                        },
+                        ContextMenuEntry::Action {
+                            label: "刷新主机源".to_owned(),
+                            kbd: None,
+                            danger: false,
+                            disabled: false,
+                            action: ContextMenuAction::RefreshHostProviders,
+                        },
+                    ],
                     HostTreeContextTarget::Host(host) => vec![
                         ContextMenuEntry::Action {
                             label: "在新标签页连接".to_owned(),
@@ -3359,6 +3428,34 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                                 endpoint: format!("{}:{}", host.hostname, host.port),
                                 env: host.environment,
                             },
+                        },
+                    ],
+                    HostTreeContextTarget::ProviderSection {
+                        provider_id,
+                        provider_name,
+                        collapsed,
+                        ..
+                    } => vec![
+                        ContextMenuEntry::Action {
+                            label: if collapsed {
+                                "展开主机源".to_owned()
+                            } else {
+                                "折叠主机源".to_owned()
+                            },
+                            kbd: None,
+                            danger: false,
+                            disabled: false,
+                            action: ContextMenuAction::ToggleProviderSection {
+                                provider_id,
+                                provider_name,
+                            },
+                        },
+                        ContextMenuEntry::Action {
+                            label: "刷新主机源".to_owned(),
+                            kbd: None,
+                            danger: false,
+                            disabled: false,
+                            action: ContextMenuAction::RefreshHostProviders,
                         },
                     ],
                     HostTreeContextTarget::Group {
@@ -3740,7 +3837,8 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
 
     // Overlay layer 6: Settings Modal & ~/.ssh/config Diagnostics Modal.
     if app.app_state.shell_ui.settings_open {
-        let plugin_status = app.app_state.plugin_runtime.status_projection();
+        let mut plugin_status = app.app_state.plugin_runtime.status_projection();
+        plugin_status.host_providers = app.host.host_provider_statuses();
         let hosts = app.host.host_summaries();
         ui_overlays::build_settings_modal(
             ui_overlays::SettingsModalProps {

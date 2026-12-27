@@ -1401,6 +1401,161 @@ impl VaultRuntime {
         })
     }
 
+    /// Resolves a read-only `host-provider` [`app_kernel::PluginHostEntry`] into a ready-to-dial
+    /// [`SshLaunchConfig`] defaulting to SSH Agent / interactive auth without exposing any Vault
+    /// secrets to plugins or touching `~/.ssh/config`.
+    pub fn resolve_provider_host_launch(
+        &self,
+        host_id: HostId,
+        entry: &app_kernel::PluginHostEntry,
+    ) -> SshLaunchConfig {
+        let merged = self.merged_hosts();
+        let vault_hosts: &[VaultHostEntry] = self
+            .current_data()
+            .map(|d| d.hosts.as_slice())
+            .unwrap_or(&[]);
+        let vault_by_alias: HashMap<&str, &VaultHostEntry> =
+            vault_hosts.iter().map(|h| (h.alias.as_str(), h)).collect();
+        let merged_by_alias: HashMap<&str, &MergedHost> =
+            merged.iter().map(|h| (h.alias.as_str(), h)).collect();
+
+        let known_hosts_path = Some(self.config.home_dir.join(".ssh").join("known_hosts"));
+        let default_user = default_os_username();
+        let user = entry.user.clone().unwrap_or_else(|| default_user.clone());
+
+        let mut connect = SshConnectConfig::new(
+            host_id,
+            entry.hostname.clone(),
+            entry.port,
+            user.clone(),
+            SshAuthMethod::Agent(AgentConnector::System),
+        );
+        connect.known_hosts_path = known_hosts_path.clone();
+
+        for hop_spec in &entry.jump_chain {
+            let hop = if let Some(hop_merged) = merged_by_alias.get(hop_spec.as_str()) {
+                let (hop_auth, hop_2fa) = resolve_auth_for_host(
+                    hop_merged,
+                    vault_by_alias.get(hop_merged.alias.as_str()).copied(),
+                    &self.config.home_dir,
+                );
+                let hop_user = hop_merged
+                    .user
+                    .clone()
+                    .unwrap_or_else(|| default_user.clone());
+                let hop_label = if !hop_merged.label.is_empty() {
+                    hop_merged.label.clone()
+                } else {
+                    format!("{hop_user}@{}:{}", hop_merged.hostname, hop_merged.port)
+                };
+                self.jump_hop_labels
+                    .lock()
+                    .insert(hop_merged.host_id, hop_label);
+                let mut h = JumpHopConfig::new(
+                    hop_merged.host_id,
+                    hop_merged.hostname.clone(),
+                    hop_merged.port,
+                    hop_user,
+                    hop_auth,
+                );
+                h.second_factor = hop_2fa;
+                h.known_hosts_path = known_hosts_path.clone();
+                h.proxy = resolve_proxy_for_host(
+                    hop_merged,
+                    vault_by_alias.get(hop_merged.alias.as_str()).copied(),
+                );
+                h
+            } else {
+                let (hop_user, hop_host, hop_port) = parse_inline_hop(hop_spec, &default_user);
+                let hop_id = synthetic_inline_hop_host_id(&hop_user, &hop_host, hop_port);
+                let hop_label = if hop_port == 22 {
+                    format!("{hop_user}@{hop_host}")
+                } else {
+                    format!("{hop_user}@{hop_host}:{hop_port}")
+                };
+                self.jump_hop_labels.lock().insert(hop_id, hop_label);
+                let mut h = JumpHopConfig::new(
+                    hop_id,
+                    hop_host,
+                    hop_port,
+                    hop_user,
+                    SshAuthMethod::Agent(AgentConnector::System),
+                );
+                h.known_hosts_path = known_hosts_path.clone();
+                h
+            };
+            connect.jump_chain.push(hop);
+        }
+
+        let host_label = if !entry.label.is_empty() {
+            entry.label.clone()
+        } else if entry.port == 22 {
+            format!("{user}@{}", entry.hostname)
+        } else {
+            format!("{user}@{}:{}", entry.hostname, entry.port)
+        };
+
+        SshLaunchConfig {
+            host_label,
+            environment: entry.environment,
+            connect,
+        }
+    }
+
+    /// Promotes a read-only `host-provider` [`app_kernel::PluginHostEntry`] into a customizable
+    /// **Vault** entry cloning only non-sensitive fields (never mutating `~/.ssh/config`).
+    pub fn promote_provider_host_to_vault(
+        &mut self,
+        entry: &app_kernel::PluginHostEntry,
+    ) -> Result<(HostId, String), String> {
+        let group_id = entry.group_name.as_deref().and_then(|group_name| {
+            let needle = group_name.trim();
+            if needle.is_empty() {
+                return None;
+            }
+            self.current_data().and_then(|data| {
+                data.groups
+                    .iter()
+                    .find(|g| g.name.eq_ignore_ascii_case(needle))
+                    .map(|g| g.id)
+            })
+        });
+        let draft = HostDraft {
+            host_id: None,
+            alias: entry.alias.clone(),
+            label: Some(entry.label.clone()),
+            hostname: entry.hostname.clone(),
+            port: Some(entry.port),
+            user: entry.user.clone(),
+            environment: entry.environment,
+            group_id,
+            tags: entry.tags.clone(),
+            jump_chain: (!entry.jump_chain.is_empty()).then(|| entry.jump_chain.clone()),
+            auth_mode: HostAuthMode::Agent,
+            identity_file: None,
+            fido2_application: None,
+            fido2_require_pin: false,
+            password: None,
+            passphrase: None,
+            totp_secret: None,
+            clear_totp_secret: false,
+            forward_agent: None,
+            export_to_ssh_config: false,
+            strict_danger_guard: false,
+            auto_expect: false,
+            auto_tmux_session: None,
+            proxy_mode: HostProxyMode::Direct,
+            proxy_host: None,
+            proxy_port: None,
+            proxy_username: None,
+            proxy_password: None,
+            clear_proxy_password: false,
+            proxy_command: None,
+        };
+        let vault_host_id = self.upsert_host(draft)?;
+        Ok((vault_host_id, entry.alias.clone()))
+    }
+
     /// Resolves a human-readable host label for `host_id` from merged **Host** summaries or
     /// previously resolved `ProxyJump` bastion/inline hop entries (used by `AuthDialog`).
     pub fn resolve_host_label(&self, host_id: HostId) -> Option<String> {

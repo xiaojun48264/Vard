@@ -63,16 +63,19 @@ pub mod plugins;
 pub use plugins::{
     BuiltInRuleSummary, CustomDangerRule, CustomLogHighlightRule, DEFAULT_PLUGIN_ENTRY,
     DEFAULT_PLUGIN_PRIORITY, DangerSeverity, DiscoveredPluginSummary, HighlightColorPreset,
-    MAX_PLUGIN_ACTION_TEXT_LEN, MAX_PLUGIN_ACTION_URL_LEN, MAX_PLUGIN_COMMAND_ID_LEN,
-    MAX_PLUGIN_COMMANDS_PER_PLUGIN, MAX_PLUGIN_HOVER_ACTION_LABEL_LEN, MAX_PLUGIN_HOVER_ACTIONS,
-    MAX_PLUGIN_HOVER_BADGE_LEN, MAX_PLUGIN_HOVER_DETAIL_LEN, MAX_PLUGIN_HOVER_DETAILS,
-    MAX_PLUGIN_KEYWORD_LEN, MAX_PLUGIN_KEYWORDS, MAX_PLUGIN_SUBTITLE_LEN, MAX_PLUGIN_TITLE_LEN,
-    PluginCapability, PluginCommandContribution, PluginHoverAction, PluginHoverCardProjection,
-    PluginKind, PluginManifest, PluginManifestValidationError, PluginRuntimeStatusProjection,
-    PluginSafeAction, PluginSafeActionError, PluginSettings, PluginTrustRecord, PluginTrustState,
-    RESERVED_BUILTIN_PLUGIN_IDS, SUPPORTED_PLUGIN_API_VERSION, is_reserved_builtin_plugin_id,
-    is_safe_plugin_entry, is_valid_plugin_https_url, is_valid_plugin_id,
-    sanitize_plugin_draft_text, validate_plugin_manifest,
+    HostProviderRefreshResult, HostProviderStatusSummary, MAX_PLUGIN_ACTION_TEXT_LEN,
+    MAX_PLUGIN_ACTION_URL_LEN, MAX_PLUGIN_COMMAND_ID_LEN, MAX_PLUGIN_COMMANDS_PER_PLUGIN,
+    MAX_PLUGIN_HOVER_ACTION_LABEL_LEN, MAX_PLUGIN_HOVER_ACTIONS, MAX_PLUGIN_HOVER_BADGE_LEN,
+    MAX_PLUGIN_HOVER_DETAIL_LEN, MAX_PLUGIN_HOVER_DETAILS, MAX_PLUGIN_KEYWORD_LEN,
+    MAX_PLUGIN_KEYWORDS, MAX_PLUGIN_SUBTITLE_LEN, MAX_PLUGIN_TITLE_LEN,
+    PLUGIN_PROVIDER_HOST_ID_PREFIX, PluginCapability, PluginCommandContribution, PluginHostEntry,
+    PluginHoverAction, PluginHoverCardProjection, PluginKind, PluginManifest,
+    PluginManifestValidationError, PluginRuntimeStatusProjection, PluginSafeAction,
+    PluginSafeActionError, PluginSettings, PluginTrustRecord, PluginTrustState,
+    RESERVED_BUILTIN_PLUGIN_IDS, SUPPORTED_PLUGIN_API_VERSION, is_plugin_provider_host_id,
+    is_reserved_builtin_plugin_id, is_safe_plugin_entry, is_valid_plugin_https_url,
+    is_valid_plugin_id, sanitize_plugin_draft_text, synthetic_plugin_provider_host_id,
+    validate_plugin_manifest,
 };
 
 pub mod terminal_appearance;
@@ -119,7 +122,8 @@ pub struct SessionId(pub u64);
 pub struct ChallengeId(pub u64);
 
 /// Operational tier assigned to a Host governing visual isolation tokens and safety policies.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Environment {
     #[default]
     Dev,
@@ -534,6 +538,13 @@ pub enum AppCommand {
         plugin_id: String,
         action: PluginSafeAction,
     },
+    /// Triggers a non-blocking background refresh of all enabled trusted `host-provider` plugins.
+    RefreshHostProviders,
+    /// Promotes a read-only `host-provider` **Host** into a customizable **Vault** entry without
+    /// modifying `~/.ssh/config`.
+    PromoteProviderHostToVault {
+        host_id: HostId,
+    },
     /// Applies and persists updated terminal typography, cursor, and color preset settings.
     SetTerminalAppearance(TerminalAppearanceSettings),
     /// Adjusts or resets live terminal font zoom (`Ctrl/Cmd + = / - / 0`) and persists it.
@@ -864,6 +875,19 @@ pub enum AppEvent {
     },
     PluginReloadFailed {
         reason: String,
+    },
+    HostProvidersRefreshed {
+        provider_count: usize,
+        host_count: usize,
+    },
+    HostProviderRefreshFailed {
+        provider_id: String,
+        reason: String,
+    },
+    ProviderHostPromoted {
+        source_host_id: HostId,
+        vault_host_id: HostId,
+        alias: String,
     },
     TerminalAppearanceUpdated(TerminalAppearanceSettings),
     PaneCommandFinished {

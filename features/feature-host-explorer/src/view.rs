@@ -105,6 +105,12 @@ pub enum HostTreeContextTarget {
         host_count: usize,
         collapsed: bool,
     },
+    ProviderSection {
+        provider_id: String,
+        provider_name: String,
+        host_count: usize,
+        collapsed: bool,
+    },
     EmptyArea,
 }
 
@@ -132,6 +138,9 @@ pub fn host_tree_row_key(row_item: &ExplorerTreeRow) -> String {
         ExplorerTreeRow::Group { group_id, .. } => format!("host-tree-group-{}", group_id.0),
         ExplorerTreeRow::Section { kind, .. } => match kind {
             TreeSectionKind::SshConfigReadOnly => "host-tree-section-ssh-ro".to_owned(),
+            TreeSectionKind::PluginProvider { provider_id, .. } => {
+                format!("host-tree-section-provider-{provider_id}")
+            }
         },
         ExplorerTreeRow::Host { host, .. } => format!("host-tree-host-{}", host.host_id.0),
     }
@@ -147,13 +156,24 @@ pub fn quick_connect_command_item_id(plugin_id: &str, command_id: &str) -> Strin
 }
 
 fn source_badge_style(
-    source: HostSource,
+    source: &HostSource,
     tokens: &EnvironmentTokens,
-) -> (&'static str, Color, Color) {
+) -> (Cow<'static, str>, Color, Color) {
     match source {
-        HostSource::Vault => ("VAULT", tokens.chrome_bg, tokens.fg_muted),
-        HostSource::SshConfigReadOnly => ("SSH·RO", tokens.chrome_bg, tokens.fg_muted),
-        HostSource::VaultOverridingSshConfig => ("OVERRIDE", tokens.chrome_bg, tokens.fg_secondary),
+        HostSource::Vault => (Cow::Borrowed("VAULT"), tokens.chrome_bg, tokens.fg_muted),
+        HostSource::SshConfigReadOnly => {
+            (Cow::Borrowed("SSH·RO"), tokens.chrome_bg, tokens.fg_muted)
+        }
+        HostSource::VaultOverridingSshConfig => (
+            Cow::Borrowed("OVERRIDE"),
+            tokens.chrome_bg,
+            tokens.fg_secondary,
+        ),
+        HostSource::PluginProvider { provider_name, .. } => (
+            Cow::Owned(format!("{provider_name}·只读")),
+            tokens.chrome_bg,
+            tokens.fg_secondary,
+        ),
     }
 }
 
@@ -569,10 +589,10 @@ fn build_tree_row_el<S: 'static>(
             collapsed,
             host_count,
         } => {
-            let section_kind = *kind;
+            let section_kind = kind.clone();
             let dispatch_toggle = Rc::clone(dispatch);
             let glyph = if *collapsed { "▸" } else { "▾" };
-            let row_el = row()
+            let mut row_el = row()
                 .key(key)
                 .role("button")
                 .label(title.clone())
@@ -585,7 +605,11 @@ fn build_tree_row_el<S: 'static>(
                 .radius(5.0)
                 .hover_fill(tokens.hover_bg)
                 .on_press(move |s: &mut S, tx: &mut Tx| {
-                    dispatch_toggle(s, HostExplorerAction::ToggleSection(section_kind), tx);
+                    dispatch_toggle(
+                        s,
+                        HostExplorerAction::ToggleSection(section_kind.clone()),
+                        tx,
+                    );
                 })
                 .child(
                     text(glyph)
@@ -600,12 +624,54 @@ fn build_tree_row_el<S: 'static>(
                         .truncate()
                         .grow(1.0)
                         .shrink(),
-                )
-                .child(
-                    text(host_count.to_string())
-                        .font(TextStyle::new(10.0, 400.0).mono())
-                        .color(tokens.fg_muted),
                 );
+            if let TreeSectionKind::PluginProvider {
+                provider_id,
+                provider_name,
+            } = kind
+            {
+                let dispatch_refresh = Rc::clone(dispatch);
+                let refresh_btn = el()
+                    .key(format!("host-tree-provider-refresh-{provider_id}"))
+                    .role("button")
+                    .label("刷新主机源")
+                    .size(20.0, 20.0)
+                    .radius(4.0)
+                    .items_center()
+                    .justify_center()
+                    .hover_fill(tokens.active_bg)
+                    .on_press(move |s: &mut S, tx: &mut Tx| {
+                        dispatch_refresh(s, HostExplorerAction::RefreshHostProviders, tx);
+                    })
+                    .child(icon(&icons::REFRESH, 11.5).color(tokens.fg_muted));
+                row_el = row_el.child(refresh_btn);
+                if let Some(cb) = on_context_menu.clone() {
+                    let pid = provider_id.clone();
+                    let pname = provider_name.clone();
+                    let count = *host_count;
+                    let is_collapsed = *collapsed;
+                    row_el = row_el.on_secondary_press(
+                        move |s: &mut S, p: PointerPress, tx: &mut Tx| {
+                            cb(
+                                s,
+                                HostTreeContextTarget::ProviderSection {
+                                    provider_id: pid.clone(),
+                                    provider_name: pname.clone(),
+                                    host_count: count,
+                                    collapsed: is_collapsed,
+                                },
+                                [p.x, p.y],
+                                tx,
+                            );
+                        },
+                    );
+                }
+            }
+            row_el = row_el.child(
+                text(host_count.to_string())
+                    .font(TextStyle::new(10.0, 400.0).mono())
+                    .color(tokens.fg_muted),
+            );
             el().w_full().h(SIDEBAR_ROW_HEIGHT).px(4.0).child(row_el)
         }
         ExplorerTreeRow::Host {
@@ -945,7 +1011,7 @@ pub fn build_quick_connect_overlay<S: 'static>(
         .map(|(idx, entry)| match entry {
             QuickConnectEntry::Host(m) => {
                 let badge = EnvironmentTokens::badge_for(m.host.environment, tokens.dark);
-                let (src_label, src_bg, src_fg) = source_badge_style(m.host.source, tokens);
+                let (src_label, src_bg, src_fg) = source_badge_style(&m.host.source, tokens);
                 let mut trailing = row()
                     .gap(5.0)
                     .items_center()
@@ -957,7 +1023,7 @@ pub fn build_quick_connect_overlay<S: 'static>(
                     ))
                     .child(mini_pill(
                         format!("qc-src-{}", m.host.host_id.0),
-                        src_label,
+                        &src_label,
                         src_bg,
                         src_fg,
                     ));
@@ -1221,10 +1287,16 @@ pub fn build_host_editor_overlay<S: 'static>(
     }
 
     let env_badge = EnvironmentTokens::badge_for(editor.environment, tokens.dark);
-    let is_ro_override = editor.editing_source == Some(HostSource::SshConfigReadOnly);
-    let title = match editor.editing_source {
+    let is_ro_override = editor
+        .editing_source
+        .as_ref()
+        .is_some_and(HostSource::is_read_only);
+    let title = match &editor.editing_source {
         Some(HostSource::SshConfigReadOnly) => {
             format!("覆盖只读主机 · {}", editor.alias)
+        }
+        Some(HostSource::PluginProvider { provider_name, .. }) => {
+            format!("导入只读主机 · {} ({provider_name})", editor.alias)
         }
         Some(_) => format!("编辑连接 · {}", editor.alias),
         None => "新建 SSH 连接".to_owned(),

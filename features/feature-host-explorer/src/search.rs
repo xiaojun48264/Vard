@@ -278,6 +278,14 @@ fn score_host_term(term: &str, host: &HostSummary, group_path: Option<&str>) -> 
     for hop in &host.jump_chain {
         consider(hop, 20);
     }
+    if let app_kernel::HostSource::PluginProvider {
+        provider_id,
+        provider_name,
+    } = &host.source
+    {
+        consider(provider_name, 20);
+        consider(provider_id, 15);
+    }
 
     best
 }

@@ -8,6 +8,42 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use vt_core::Rgb;
 
+use crate::{Environment, HostId, LOCAL_SHELL_HOST_ID};
+
+/// Bit-space prefix (`bits 63 & 62` set) reserved for deterministic read-only `host-provider`
+/// plugin [`HostId`]s so they never collide with **Vault** IDs (`< 1<<62`), inline `ProxyJump`
+/// hops (`bit 62`), `~/.ssh/config` hosts (`bit 63`), or [`LOCAL_SHELL_HOST_ID`] (`u64::MAX`).
+pub const PLUGIN_PROVIDER_HOST_ID_PREFIX: u64 = 3u64 << 62;
+
+/// Computes a deterministic, non-colliding synthetic [`HostId`] for a read-only **Host** supplied
+/// by `host-provider` plugin `provider_id`.
+pub fn synthetic_plugin_provider_host_id(provider_id: &str, alias: &str) -> HostId {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash = FNV_OFFSET;
+    for chunk in [
+        b"vard-host-provider\0".as_slice(),
+        provider_id.as_bytes(),
+        b"\0".as_slice(),
+        alias.as_bytes(),
+    ] {
+        for &byte in chunk {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+    }
+    let mut id = PLUGIN_PROVIDER_HOST_ID_PREFIX | (hash & ((1u64 << 62) - 1));
+    if id == LOCAL_SHELL_HOST_ID.0 {
+        id ^= 1;
+    }
+    HostId(id)
+}
+
+/// Returns `true` when `host_id` falls in the synthetic read-only `host-provider` bit-space.
+pub const fn is_plugin_provider_host_id(host_id: HostId) -> bool {
+    (host_id.0 >> 62) == 3 && host_id.0 != LOCAL_SHELL_HOST_ID.0
+}
+
 /// Current supported `plugin.json` schema / runtime API version (`ADR-0006`).
 pub const SUPPORTED_PLUGIN_API_VERSION: u32 = 1;
 /// Default plugin hook execution priority when omitted from `plugin.json` (lower runs earlier).
@@ -456,6 +492,43 @@ pub struct BuiltInRuleSummary {
     pub badge: &'static str,
 }
 
+/// Validated read-only **Host** entry returned by a trusted `host-provider` plugin (`ADR-0006`).
+///
+/// Strictly non-sensitive: contains zero **Vault** secrets, passwords, private keys, or TOTP seeds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginHostEntry {
+    pub alias: String,
+    pub label: String,
+    pub hostname: String,
+    pub port: u16,
+    pub user: Option<String>,
+    pub environment: Environment,
+    pub group_name: Option<String>,
+    pub tags: Vec<String>,
+    pub jump_chain: Vec<String>,
+}
+
+/// Outcome of refreshing one `host-provider` plugin off the UI thread.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostProviderRefreshResult {
+    pub provider_id: String,
+    pub provider_name: String,
+    pub hosts: Vec<PluginHostEntry>,
+    pub error: Option<String>,
+    pub refreshed_epoch_secs: u64,
+}
+
+/// Read-only diagnostic status summary for one trusted `host-provider` plugin.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostProviderStatusSummary {
+    pub provider_id: String,
+    pub provider_name: String,
+    pub host_count: usize,
+    pub last_refreshed_epoch_secs: Option<u64>,
+    pub last_error: Option<String>,
+    pub refreshing: bool,
+}
+
 /// Read-only projection of `plugin-runtime` source, discovery, and hot-reload status for Settings UI.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PluginRuntimeStatusProjection {
@@ -466,6 +539,7 @@ pub struct PluginRuntimeStatusProjection {
     pub last_reload_epoch_secs: Option<u64>,
     pub last_reload_error: Option<String>,
     pub discovered_plugins: Vec<DiscoveredPluginSummary>,
+    pub host_providers: Vec<HostProviderStatusSummary>,
 }
 
 /// Safe action emitted by a trusted external plugin (`commands` or `terminal-hover`).

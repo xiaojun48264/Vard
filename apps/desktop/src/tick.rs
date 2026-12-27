@@ -473,6 +473,44 @@ pub trait TickHost:
         Vec::new()
     }
 
+    /// Synchronizes active trusted `host-provider` plugin inputs with the off-UI-thread refresh
+    /// worker whenever the trusted set or SHA-256 digests change.
+    fn sync_host_providers(
+        &mut self,
+        _providers: Vec<plugin_runtime::HostProviderInput>,
+        _limits: plugin_runtime::VmLimits,
+    ) -> bool {
+        false
+    }
+
+    /// Triggers a non-blocking background refresh of all trusted `host-provider` plugins.
+    fn trigger_host_provider_refresh(
+        &mut self,
+        _providers: Vec<plugin_runtime::HostProviderInput>,
+        _limits: plugin_runtime::VmLimits,
+    ) -> bool {
+        false
+    }
+
+    /// Non-blocking `Ingest` drain of completed `host-provider` background refresh batches.
+    fn ingest_host_providers(&mut self) -> bool {
+        false
+    }
+
+    /// Returns read-only per-provider status & diagnostic summaries.
+    fn host_provider_statuses(&self) -> Vec<app_kernel::HostProviderStatusSummary> {
+        Vec::new()
+    }
+
+    /// Promotes a read-only `host-provider` **Host** into the encrypted **Vault** without
+    /// modifying `~/.ssh/config`.
+    fn promote_provider_host_to_vault(
+        &mut self,
+        _host_id: HostId,
+    ) -> Result<(HostId, String), String> {
+        Err("host provider promotion is not supported by this host".to_owned())
+    }
+
     /// Dispatches an updater command (`CheckForUpdates`, `DownloadAvailableUpdate`,
     /// `SkipUpdateVersion`, `ApplyStagedUpdateAndRestart`) off the UI thread (`React`).
     fn handle_update_command(&mut self, _cmd: AppCommand) -> bool {
@@ -601,6 +639,7 @@ pub struct AppState {
     last_plugin_commands_key: Option<(u64, PluginCommandContext)>,
     plugin_hover_eval_cache: BTreeMap<PaneId, PluginHoverEvalKey>,
     plugin_derive_dirty: bool,
+    host_providers_sync_needed: bool,
     last_host_plugin_settings: Option<PluginSettings>,
     last_host_terminal_appearance: Option<TerminalAppearanceSettings>,
     last_host_keybind_overrides: Option<KeybindOverrides>,
@@ -694,6 +733,7 @@ impl AppState {
             last_plugin_commands_key: None,
             plugin_hover_eval_cache: BTreeMap::new(),
             plugin_derive_dirty: false,
+            host_providers_sync_needed: true,
             last_host_plugin_settings: None,
             last_host_terminal_appearance: None,
             last_host_keybind_overrides: None,
@@ -716,6 +756,7 @@ impl AppState {
         self.plugin_runtime = plugin_runtime;
         self.last_plugin_commands_key = None;
         self.plugin_hover_eval_cache.clear();
+        self.host_providers_sync_needed = true;
         self
     }
 
@@ -725,6 +766,7 @@ impl AppState {
         self.plugin_runtime.apply_settings(settings);
         self.last_plugin_commands_key = None;
         self.plugin_hover_eval_cache.clear();
+        self.host_providers_sync_needed = true;
     }
 
     /// Enables or disables per-**Host** strict screen-scraping mode on Alternate Screen (`ADR-0004`).
@@ -1233,6 +1275,7 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         if state.last_host_plugin_settings.as_ref() != Some(&host_plugin_settings) {
             state.last_host_plugin_settings = Some(host_plugin_settings.clone());
             state.plugin_runtime.apply_settings(host_plugin_settings);
+            state.host_providers_sync_needed = true;
             changed = true;
         }
         let host_appearance = host.terminal_appearance().normalized();
@@ -1280,6 +1323,7 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
     }
     // Non-blocking drain of background `--plugin-hot` / manual reloaded JS sources (zero UI disk I/O).
     if state.plugin_runtime.ingest_hot_reloads() {
+        state.host_providers_sync_needed = true;
         state.shell_ui.plugin_settings_ui.reload_notice = None;
         if let Some(reason) = state.plugin_runtime.last_reload_error() {
             TerminalHost::emit_event(
@@ -1296,6 +1340,13 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         }
         changed = true;
     }
+    if state.host_providers_sync_needed {
+        state.host_providers_sync_needed = false;
+        let providers = state.plugin_runtime.trusted_host_provider_inputs();
+        let limits = state.plugin_runtime.vm_limits();
+        changed |= host.sync_host_providers(providers, limits);
+    }
+    changed |= host.ingest_host_providers();
     changed
 }
 
@@ -3873,6 +3924,34 @@ fn route_command(
             plugin_id: _,
             action,
         } => execute_plugin_safe_action(state, host, pane_id, action),
+        AppCommand::RefreshHostProviders => {
+            let providers = state.plugin_runtime.trusted_host_provider_inputs();
+            let limits = state.plugin_runtime.vm_limits();
+            host.trigger_host_provider_refresh(providers, limits)
+        }
+        AppCommand::PromoteProviderHostToVault { host_id } => {
+            match host.promote_provider_host_to_vault(host_id) {
+                Ok((vault_host_id, alias)) => {
+                    host.mark_vault_dirty();
+                    TerminalHost::emit_event(
+                        host,
+                        AppEvent::ProviderHostPromoted {
+                            source_host_id: host_id,
+                            vault_host_id,
+                            alias,
+                        },
+                    );
+                    TerminalHost::emit_event(
+                        host,
+                        AppEvent::HostSaved {
+                            host_id: vault_host_id,
+                        },
+                    );
+                    true
+                }
+                Err(_) => false,
+            }
+        }
         AppCommand::SetTerminalAppearance(settings) => {
             apply_terminal_appearance_command(state, host, settings, now_secs)
         }
