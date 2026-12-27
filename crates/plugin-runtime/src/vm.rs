@@ -7,6 +7,11 @@ use rune_psychoscript::{Data, FnHandle, Session, Val, ValHandle};
 
 use crate::PluginError;
 
+/// Maximum VM steps permitted per synchronous `terminal-hover` evaluation (60+ fps budget).
+pub const TERMINAL_HOVER_MAX_STEPS: u64 = 25_000;
+/// Maximum thread-CPU slice (ms) permitted per synchronous `terminal-hover` evaluation.
+pub const TERMINAL_HOVER_SLICE_MS: u64 = 5;
+
 /// Execution sandbox limits applied to every synchronous plugin invocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VmLimits {
@@ -28,6 +33,16 @@ impl Default for VmLimits {
 }
 
 impl VmLimits {
+    /// Tight microsecond-scale budget applied to `terminal-hover` recognizers so mouse movement
+    /// stays responsive at 60+ fps even under buggy third-party scripts.
+    pub fn for_terminal_hover(self) -> Self {
+        Self {
+            max_steps: self.max_steps.min(TERMINAL_HOVER_MAX_STEPS),
+            slice_ms: self.slice_ms.min(TERMINAL_HOVER_SLICE_MS),
+            ..self
+        }
+    }
+
     fn to_psychoscript_limits(self) -> Limits {
         Limits {
             clock: Clock::ThreadCpu,

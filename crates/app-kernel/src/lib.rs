@@ -63,10 +63,16 @@ pub mod plugins;
 pub use plugins::{
     BuiltInRuleSummary, CustomDangerRule, CustomLogHighlightRule, DEFAULT_PLUGIN_ENTRY,
     DEFAULT_PLUGIN_PRIORITY, DangerSeverity, DiscoveredPluginSummary, HighlightColorPreset,
-    PluginCapability, PluginKind, PluginManifest, PluginManifestValidationError,
-    PluginRuntimeStatusProjection, PluginSettings, PluginTrustRecord, PluginTrustState,
+    MAX_PLUGIN_ACTION_TEXT_LEN, MAX_PLUGIN_ACTION_URL_LEN, MAX_PLUGIN_COMMAND_ID_LEN,
+    MAX_PLUGIN_COMMANDS_PER_PLUGIN, MAX_PLUGIN_HOVER_ACTION_LABEL_LEN, MAX_PLUGIN_HOVER_ACTIONS,
+    MAX_PLUGIN_HOVER_BADGE_LEN, MAX_PLUGIN_HOVER_DETAIL_LEN, MAX_PLUGIN_HOVER_DETAILS,
+    MAX_PLUGIN_KEYWORD_LEN, MAX_PLUGIN_KEYWORDS, MAX_PLUGIN_SUBTITLE_LEN, MAX_PLUGIN_TITLE_LEN,
+    PluginCapability, PluginCommandContribution, PluginHoverAction, PluginHoverCardProjection,
+    PluginKind, PluginManifest, PluginManifestValidationError, PluginRuntimeStatusProjection,
+    PluginSafeAction, PluginSafeActionError, PluginSettings, PluginTrustRecord, PluginTrustState,
     RESERVED_BUILTIN_PLUGIN_IDS, SUPPORTED_PLUGIN_API_VERSION, is_reserved_builtin_plugin_id,
-    is_safe_plugin_entry, is_valid_plugin_id, validate_plugin_manifest,
+    is_safe_plugin_entry, is_valid_plugin_https_url, is_valid_plugin_id,
+    sanitize_plugin_draft_text, validate_plugin_manifest,
 };
 
 pub mod terminal_appearance;
@@ -520,6 +526,14 @@ pub enum AppCommand {
     },
     /// Signals the background plugin loader thread to re-read local plugin scripts non-blockingly.
     TriggerPluginReload,
+    /// Executes a validated safe action emitted by a trusted external plugin (`Cmd/Ctrl+K` command
+    /// contribution or terminal `HoverCard` button) without ever auto-executing remote PTY commands
+    /// (`ADR-0004`, `ADR-0006`, Red Line #6).
+    ExecutePluginSafeAction {
+        pane_id: Option<PaneId>,
+        plugin_id: String,
+        action: PluginSafeAction,
+    },
     /// Applies and persists updated terminal typography, cursor, and color preset settings.
     SetTerminalAppearance(TerminalAppearanceSettings),
     /// Adjusts or resets live terminal font zoom (`Ctrl/Cmd + = / - / 0`) and persists it.

@@ -11,12 +11,16 @@ mod links;
 mod render;
 
 pub use links::{DetectedLink, HoverLinkAction, LinkKind, detect_links_in_row, link_at_col};
-pub use render::{HOVER_CARD_KEY, HoverCardHandlers, IME_PREEDIT_KEY};
+pub use render::{
+    HOVER_CARD_KEY, HoverCardHandlers, IME_PREEDIT_KEY, PLUGIN_HOVER_CARD_BODY_KEY,
+    plugin_hover_action_btn_key,
+};
 
 use app_kernel::{
     AppCommand, AppEvent, Bind, BindAction, DEFAULT_BINDS, Environment, KeyRouteOutcome, PaneId,
-    PaneSummary, RowHighlightSpan, SelectionExtractPurpose, SplitAxis, TerminalAppearanceSettings,
-    TerminalColorScheme, TerminalHost, TerminalZoomOp, route_key_layered,
+    PaneSummary, PluginHoverCardProjection, RowHighlightSpan, SelectionExtractPurpose, SplitAxis,
+    TerminalAppearanceSettings, TerminalColorScheme, TerminalHost, TerminalZoomOp,
+    route_key_layered,
 };
 use app_kit::{EnvironmentTokens, icons};
 use bytes::Bytes;
@@ -228,7 +232,10 @@ pub struct TerminalSurfaceState {
     remote_mouse_button: Option<MouseButton>,
     last_reported_mouse_cell: Option<(usize, u16)>,
     ime_preedit: Option<ImeComposition>,
+    hovered_cell: Option<(usize, u16)>,
     hovered_link: Option<DetectedLink>,
+    plugin_hover_row: Option<usize>,
+    plugin_hover_card: Option<PluginHoverCardProjection>,
     hover_card_hovered: bool,
     bell_count: u64,
     backpressure_drops: u64,
@@ -294,7 +301,10 @@ impl TerminalSurfaceState {
             remote_mouse_button: None,
             last_reported_mouse_cell: None,
             ime_preedit: None,
+            hovered_cell: None,
             hovered_link: None,
+            plugin_hover_row: None,
+            plugin_hover_card: None,
             hover_card_hovered: false,
             bell_count: 0,
             backpressure_drops: 0,
@@ -666,6 +676,42 @@ impl TerminalSurfaceState {
         self.hovered_link.as_ref()
     }
 
+    pub fn hovered_cell(&self) -> Option<(usize, u16)> {
+        self.hovered_cell
+    }
+
+    pub fn hover_card_hovered(&self) -> bool {
+        self.hover_card_hovered
+    }
+
+    pub fn plugin_hover_card(&self) -> Option<&PluginHoverCardProjection> {
+        self.plugin_hover_card.as_ref()
+    }
+
+    pub fn plugin_hover_row(&self) -> Option<usize> {
+        self.plugin_hover_row
+    }
+
+    /// Updates the read-only plugin `HoverCard` projection computed by Tier 4 (`apps/desktop`).
+    pub fn set_plugin_hover_card(
+        &mut self,
+        row: Option<usize>,
+        card: Option<PluginHoverCardProjection>,
+    ) -> bool {
+        let next_row = card.as_ref().and(row);
+        if self.plugin_hover_row == next_row && self.plugin_hover_card == card {
+            return false;
+        }
+        self.plugin_hover_row = next_row;
+        self.plugin_hover_card = card;
+        true
+    }
+
+    /// Clears any active plugin `HoverCard` projection.
+    pub fn clear_plugin_hover_card(&mut self) -> bool {
+        self.set_plugin_hover_card(None, None)
+    }
+
     pub fn set_viewport_origin(&mut self, x: f32, y: f32) {
         self.viewport_origin = [x, y];
     }
@@ -794,7 +840,10 @@ impl TerminalSurfaceState {
         }
         self.visible = visible;
         if !visible {
+            self.hovered_cell = None;
             self.hovered_link = None;
+            self.plugin_hover_row = None;
+            self.plugin_hover_card = None;
             self.hover_card_hovered = false;
         }
         host.push_command(AppCommand::SetPaneVisibility {
@@ -836,7 +885,10 @@ impl TerminalSurfaceState {
                     return false;
                 };
                 let _ = self.scroll_to_bottom(host);
+                self.hovered_cell = None;
                 self.hovered_link = None;
+                self.plugin_hover_row = None;
+                self.plugin_hover_card = None;
                 host.push_command(AppCommand::SendPtyBytes {
                     pane_id: self.pane_id,
                     bytes,
@@ -1011,7 +1063,10 @@ impl TerminalSurfaceState {
     ) -> bool {
         if self.should_forward_mouse(mods) {
             let (vrow, col) = self.point_to_viewport_cell(x_pt, y_pt);
+            self.hovered_cell = None;
             self.hovered_link = None;
+            self.plugin_hover_row = None;
+            self.plugin_hover_card = None;
             self.remote_mouse_button = Some(button);
             self.last_reported_mouse_cell = Some((vrow, col));
             if let Some(bytes) = MouseEncoder::encode(
@@ -1142,7 +1197,8 @@ impl TerminalSurfaceState {
             && self.remote_mouse_button.is_none()
         {
             let (vrow, col) = self.point_to_viewport_cell(x_pt, y_pt);
-            let cleared_hover = self.hovered_link.take().is_some();
+            self.hovered_cell = None;
+            let cleared_hover = self.hovered_link.take().is_some() | self.clear_plugin_hover_card();
             if self.last_reported_mouse_cell == Some((vrow, col)) {
                 return cleared_hover;
             }
@@ -1485,12 +1541,18 @@ impl TerminalSurfaceState {
         true
     }
 
-    /// Phase 3 (`React`): updates hovered interactive link (URL / file path / error location).
+    /// Phase 3 (`React`): updates hovered cell and built-in interactive link (URL / file path /
+    /// error location). External plugin `HoverCard` recognition is evaluated centrally by Tier 4
+    /// (`apps/desktop`) whenever `(pane_id, snapshot_revision, row, col)` changes.
     pub fn react_pointer_hover(&mut self, x_pt: f32, y_pt: f32) -> bool {
         if self.selection.is_some_and(|s| s.active_drag) {
-            return self.hovered_link.take().is_some();
+            self.hovered_cell = None;
+            let cleared_link = self.hovered_link.take().is_some();
+            let cleared_plugin = self.clear_plugin_hover_card();
+            return cleared_link || cleared_plugin;
         }
         let (vrow_idx, col) = self.point_to_viewport_cell(x_pt, y_pt);
+        self.hovered_cell = Some((vrow_idx, col));
         let next = self
             .snapshot
             .grid
@@ -1504,12 +1566,37 @@ impl TerminalSurfaceState {
         true
     }
 
-    /// Phase 3 (`React`): clears hovered link when pointer leaves the viewport (unless over card).
+    /// Phase 3 (`React`): clears hovered link and plugin `HoverCard` when pointer leaves the
+    /// viewport (unless the pointer is currently over the card itself).
     pub fn react_pointer_leave(&mut self) -> bool {
         if self.hover_card_hovered {
             return false;
         }
-        self.hovered_link.take().is_some()
+        self.hovered_cell = None;
+        let cleared_link = self.hovered_link.take().is_some();
+        let cleared_plugin = self.clear_plugin_hover_card();
+        cleared_link || cleared_plugin
+    }
+
+    /// Phase 3 (`React`): executes a safe action button from the active plugin `HoverCard`,
+    /// routing through `AppCommand::ExecutePluginSafeAction` (`ADR-0003`, Red Line #6).
+    pub fn react_plugin_hover_action(
+        &mut self,
+        action_id: &str,
+        host: &mut dyn TerminalHost,
+    ) -> bool {
+        let Some(card) = self.plugin_hover_card.as_ref() else {
+            return false;
+        };
+        let Some(act) = card.actions.iter().find(|a| a.id == action_id) else {
+            return false;
+        };
+        host.push_command(AppCommand::ExecutePluginSafeAction {
+            pane_id: Some(self.pane_id),
+            plugin_id: card.plugin_id.clone(),
+            action: act.action.clone(),
+        });
+        true
     }
 
     /// Phase 3 (`React`): executes a quick action from the active link `HoverCard`.
@@ -1571,7 +1658,10 @@ impl TerminalSurfaceState {
             return false;
         }
         self.scroll_offset = next;
+        self.hovered_cell = None;
         self.hovered_link = None;
+        self.plugin_hover_row = None;
+        self.plugin_hover_card = None;
         host.push_command(AppCommand::ScrollPane {
             pane_id: self.pane_id,
             offset_from_bottom: next,
@@ -2176,7 +2266,13 @@ impl TerminalSurfaceState {
                 .hovered_link
                 .as_ref()
                 .filter(|link| link.row == row_idx)
-                .map(|link| (usize::from(link.start_col), usize::from(link.end_col)));
+                .map(|link| (usize::from(link.start_col), usize::from(link.end_col)))
+                .or_else(|| {
+                    self.plugin_hover_card
+                        .as_ref()
+                        .filter(|_| self.plugin_hover_row == Some(row_idx))
+                        .map(|card| (usize::from(card.start_col), usize::from(card.end_col)))
+                });
 
             let highlight_spans = self
                 .row_highlights
@@ -2264,26 +2360,33 @@ impl TerminalSurfaceState {
             .child(surface)
     }
 
-    /// Appends the active link `HoverCard` (if any) into `overlay_layer` anchored to the hovered
-    /// link's window-point rect.
+    /// Appends the active link and/or trusted external plugin `HoverCard` (if any) into
+    /// `overlay_layer`, anchored to the hovered token's window-point rect.
     pub fn build_hover_card_overlay(
         &self,
         tokens: &EnvironmentTokens,
         handlers: HoverCardHandlers,
         overlay_layer: &mut Vec<El>,
     ) {
-        let Some(link) = self.hovered_link.as_ref() else {
+        let anchor_span = if let Some(link) = self.hovered_link.as_ref() {
+            Some((link.row, link.start_col, link.end_col))
+        } else if let (Some(row), Some(card)) =
+            (self.plugin_hover_row, self.plugin_hover_card.as_ref())
+        {
+            Some((row, card.start_col, card.end_col))
+        } else {
+            None
+        };
+        let Some((row, start_col, end_col)) = anchor_span else {
             return;
         };
-        let x = self.viewport_origin[0] + VIEWPORT_PAD_X + f32::from(link.start_col) * self.cell_w;
-        let y = self.viewport_origin[1] + VIEWPORT_PAD_Y + (link.row as f32) * self.cell_h;
-        let cols = link
-            .end_col
-            .saturating_sub(link.start_col)
-            .saturating_add(1);
+        let x = self.viewport_origin[0] + VIEWPORT_PAD_X + f32::from(start_col) * self.cell_w;
+        let y = self.viewport_origin[1] + VIEWPORT_PAD_Y + (row as f32) * self.cell_h;
+        let cols = end_col.saturating_sub(start_col).saturating_add(1);
         let w = f32::from(cols) * self.cell_w;
         build_link_hover_card_overlay(
-            link,
+            self.hovered_link.as_ref(),
+            self.plugin_hover_card.as_ref(),
             [x, y, w, self.cell_h],
             pane_viewport_key(self.pane_id),
             tokens,

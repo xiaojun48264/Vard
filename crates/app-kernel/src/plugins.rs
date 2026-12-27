@@ -17,6 +17,32 @@ pub const DEFAULT_PLUGIN_ENTRY: &str = "index.js";
 /// Reserved built-in Tier-1 plugin identifiers that external user plugins may not shadow.
 pub const RESERVED_BUILTIN_PLUGIN_IDS: [&str; 3] =
     ["danger-guard", "log-highlighter", "auto-expect"];
+/// Maximum `Cmd/Ctrl+K` commands accepted from a single plugin.
+pub const MAX_PLUGIN_COMMANDS_PER_PLUGIN: usize = 32;
+/// Maximum byte length of a plugin command or hover action identifier.
+pub const MAX_PLUGIN_COMMAND_ID_LEN: usize = 64;
+/// Maximum byte length of a plugin command or hover card title.
+pub const MAX_PLUGIN_TITLE_LEN: usize = 120;
+/// Maximum byte length of a plugin command subtitle.
+pub const MAX_PLUGIN_SUBTITLE_LEN: usize = 200;
+/// Maximum number of fuzzy search keywords per plugin command.
+pub const MAX_PLUGIN_KEYWORDS: usize = 12;
+/// Maximum byte length of each fuzzy search keyword.
+pub const MAX_PLUGIN_KEYWORD_LEN: usize = 48;
+/// Maximum byte length of text carried by `PluginSafeAction::InsertSnippetDraft` or `CopyText`.
+pub const MAX_PLUGIN_ACTION_TEXT_LEN: usize = 2048;
+/// Maximum byte length of an `https://` URL carried by `PluginSafeAction::OpenUrl`.
+pub const MAX_PLUGIN_ACTION_URL_LEN: usize = 1024;
+/// Maximum byte length of a plugin `HoverCard` badge label.
+pub const MAX_PLUGIN_HOVER_BADGE_LEN: usize = 32;
+/// Maximum number of detail lines rendered in a plugin `HoverCard`.
+pub const MAX_PLUGIN_HOVER_DETAILS: usize = 6;
+/// Maximum byte length of each detail line in a plugin `HoverCard`.
+pub const MAX_PLUGIN_HOVER_DETAIL_LEN: usize = 200;
+/// Maximum number of clickable safe actions rendered in a plugin `HoverCard`.
+pub const MAX_PLUGIN_HOVER_ACTIONS: usize = 4;
+/// Maximum byte length of each clickable safe action label in a plugin `HoverCard`.
+pub const MAX_PLUGIN_HOVER_ACTION_LABEL_LEN: usize = 48;
 
 /// Supported Tier-1 Psychoscript plugin slots hosted by `plugin-runtime`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -442,6 +468,193 @@ pub struct PluginRuntimeStatusProjection {
     pub discovered_plugins: Vec<DiscoveredPluginSummary>,
 }
 
+/// Safe action emitted by a trusted external plugin (`commands` or `terminal-hover`).
+///
+/// Strictly enforces Red Line #6 & `ADR-0006`:
+/// - `InsertSnippetDraft` NEVER auto-executes or appends `\r`/`\n`.
+/// - `OpenUrl` allows ONLY clean `https://` URLs.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PluginSafeAction {
+    InsertSnippetDraft { text: String },
+    CopyText { text: String },
+    OpenUrl { url: String },
+}
+
+/// Validation errors returned when checking a [`PluginSafeAction`].
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum PluginSafeActionError {
+    #[error("plugin action text must not be empty")]
+    EmptyText,
+    #[error("plugin action payload exceeds maximum allowed length of {max} bytes")]
+    TextTooLong { max: usize },
+    #[error("plugin action URL `{0}` rejected: only clean https:// URLs are allowed")]
+    InvalidUrlScheme(String),
+    #[error("plugin action text contains forbidden control characters")]
+    UnsafeControlChars,
+}
+
+/// Returns `true` if `url` is a clean `https://` URL without whitespace, control characters, or
+/// an empty host authority (strictly rejecting `http://`, `file://`, `javascript:`, `data:`, etc.).
+pub fn is_valid_plugin_https_url(url: &str) -> bool {
+    if url.len() > MAX_PLUGIN_ACTION_URL_LEN {
+        return false;
+    }
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    if rest.is_empty()
+        || url
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control() || ch == '\u{200b}')
+    {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((ipv6_host, after_close)) = after_open.split_once(']') else {
+            return false;
+        };
+        if !after_close.is_empty() {
+            let Some(port) = after_close.strip_prefix(':') else {
+                return false;
+            };
+            if port.is_empty() || port.parse::<u16>().is_err() {
+                return false;
+            }
+        }
+        ipv6_host
+    } else if let Some((h, port)) = authority.rsplit_once(':') {
+        if port.is_empty() || port.parse::<u16>().is_err() {
+            return false;
+        }
+        h
+    } else {
+        authority
+    };
+    if host.is_empty()
+        || host.starts_with('.')
+        || host.ends_with('.')
+        || host.contains("..")
+        || !host.bytes().any(|b| b.is_ascii_alphanumeric())
+    {
+        return false;
+    }
+    host.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':'))
+}
+
+/// Sanitizes draft text for [`PluginSafeAction::InsertSnippetDraft`], stripping all `\r`, `\n`,
+/// ESC, and other control characters so a plugin can NEVER auto-execute commands in a remote PTY
+/// (Red Line #6).
+pub fn sanitize_plugin_draft_text(raw: &str) -> Result<String, PluginSafeActionError> {
+    if raw.len() > MAX_PLUGIN_ACTION_TEXT_LEN {
+        return Err(PluginSafeActionError::TextTooLong {
+            max: MAX_PLUGIN_ACTION_TEXT_LEN,
+        });
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_was_newline_space = false;
+    for ch in raw.chars() {
+        if matches!(ch, '\r' | '\n') {
+            if !out.is_empty() && !out.ends_with(' ') && !prev_was_newline_space {
+                out.push(' ');
+                prev_was_newline_space = true;
+            }
+        } else if ch == '\t' {
+            out.push(' ');
+            prev_was_newline_space = false;
+        } else if !ch.is_control() {
+            out.push(ch);
+            prev_was_newline_space = false;
+        }
+    }
+    let cleaned = out.trim().to_owned();
+    if cleaned.is_empty() {
+        return Err(PluginSafeActionError::EmptyText);
+    }
+    Ok(cleaned)
+}
+
+impl PluginSafeAction {
+    /// Validates and sanitizes this action according to Red Line #6 & `ADR-0006` constraints.
+    pub fn validate_and_sanitize(self) -> Result<Self, PluginSafeActionError> {
+        match self {
+            Self::InsertSnippetDraft { text } => {
+                let sanitized = sanitize_plugin_draft_text(&text)?;
+                Ok(Self::InsertSnippetDraft { text: sanitized })
+            }
+            Self::CopyText { text } => {
+                if text.len() > MAX_PLUGIN_ACTION_TEXT_LEN {
+                    return Err(PluginSafeActionError::TextTooLong {
+                        max: MAX_PLUGIN_ACTION_TEXT_LEN,
+                    });
+                }
+                if text
+                    .chars()
+                    .any(|ch| ch.is_control() && !matches!(ch, '\n' | '\r' | '\t'))
+                {
+                    return Err(PluginSafeActionError::UnsafeControlChars);
+                }
+                if text.trim().is_empty() {
+                    return Err(PluginSafeActionError::EmptyText);
+                }
+                Ok(Self::CopyText { text })
+            }
+            Self::OpenUrl { url } => {
+                if url.len() > MAX_PLUGIN_ACTION_URL_LEN {
+                    return Err(PluginSafeActionError::TextTooLong {
+                        max: MAX_PLUGIN_ACTION_URL_LEN,
+                    });
+                }
+                if !is_valid_plugin_https_url(&url) {
+                    return Err(PluginSafeActionError::InvalidUrlScheme(url));
+                }
+                Ok(Self::OpenUrl { url })
+            }
+        }
+    }
+}
+
+/// Read-only `Cmd/Ctrl+K` quick palette command contributed by a trusted external plugin.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginCommandContribution {
+    pub plugin_id: String,
+    pub command_id: String,
+    pub title: String,
+    pub subtitle: String,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    pub action: PluginSafeAction,
+}
+
+/// Safe clickable action button rendered inside a plugin-provided terminal `HoverCard`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginHoverAction {
+    pub id: String,
+    pub label: String,
+    pub action: PluginSafeAction,
+}
+
+/// Read-only terminal `HoverCard` projection produced by a trusted `terminal-hover` plugin.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PluginHoverCardProjection {
+    pub plugin_id: String,
+    pub badge: String,
+    pub title: String,
+    #[serde(default)]
+    pub details: Vec<String>,
+    #[serde(default)]
+    pub actions: Vec<PluginHoverAction>,
+    /// Inclusive 0-indexed viewport start column of the recognized token.
+    pub start_col: u16,
+    /// Inclusive 0-indexed viewport end column of the recognized token.
+    pub end_col: u16,
+}
+
 fn default_true() -> bool {
     true
 }
@@ -456,4 +669,82 @@ fn default_plugin_entry() -> String {
 
 fn default_plugin_priority() -> i32 {
     DEFAULT_PLUGIN_PRIORITY
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_https_url_validation_rejects_unsafe_schemes_and_control_chars() {
+        assert!(is_valid_plugin_https_url(
+            "https://console.example.com/pods/web-1"
+        ));
+        assert!(is_valid_plugin_https_url(
+            "https://docs.k8s.io:8443/path?a=1#top"
+        ));
+        assert!(is_valid_plugin_https_url("https://[::1]:8443/health"));
+
+        for bad in [
+            "http://example.com",
+            "HTTPS://example.com",
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "ssh://root@10.0.0.1",
+            "https:///missing-host",
+            "https://example.com/with space",
+            "https://example.com/with\nnewline",
+            "https://user:pass@example.com/",
+            "https://.bad.example/",
+        ] {
+            assert!(
+                !is_valid_plugin_https_url(bad),
+                "expected URL `{bad}` to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn insert_snippet_draft_strips_newlines_and_control_chars_without_auto_execution() {
+        let sanitized = PluginSafeAction::InsertSnippetDraft {
+            text: "kubectl logs -f web-7d9f8c-x2k9p\r\n".to_owned(),
+        }
+        .validate_and_sanitize()
+        .expect("sanitize draft");
+        assert_eq!(
+            sanitized,
+            PluginSafeAction::InsertSnippetDraft {
+                text: "kubectl logs -f web-7d9f8c-x2k9p".to_owned(),
+            }
+        );
+
+        let multi = PluginSafeAction::InsertSnippetDraft {
+            text: "echo safe\nrm -rf /\x1b[31m\r".to_owned(),
+        }
+        .validate_and_sanitize()
+        .expect("sanitize multiline draft");
+        match multi {
+            PluginSafeAction::InsertSnippetDraft { text } => {
+                assert!(!text.contains('\n') && !text.contains('\r') && !text.contains('\x1b'));
+                assert_eq!(text, "echo safe rm -rf /[31m");
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+
+        assert!(matches!(
+            PluginSafeAction::InsertSnippetDraft {
+                text: "a".repeat(MAX_PLUGIN_ACTION_TEXT_LEN + 1),
+            }
+            .validate_and_sanitize(),
+            Err(PluginSafeActionError::TextTooLong { .. })
+        ));
+        assert!(matches!(
+            PluginSafeAction::InsertSnippetDraft {
+                text: "\r\n   \t".to_owned(),
+            }
+            .validate_and_sanitize(),
+            Err(PluginSafeActionError::EmptyText)
+        ));
+    }
 }

@@ -7,6 +7,7 @@ mod host_explorer_seams;
 mod keybinds_settings_seams;
 mod metrics_tick_and_headless_seams;
 mod per_tab_right_drawer_headless_seams;
+mod plugin_extensions_seams;
 mod plugins_m4_seams;
 mod pooled_session_seams;
 mod reconnect_recovery_seams;

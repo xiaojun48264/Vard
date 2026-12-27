@@ -3627,6 +3627,29 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         && let Some(surface) = app.app_state.terminal(focused_pane_id)
     {
         let mut hover_overlays = Vec::new();
+        let plugin_action_handlers = surface
+            .plugin_hover_card()
+            .map(|card| {
+                card.actions
+                    .iter()
+                    .map(|act| {
+                        let action_id = act.id.clone();
+                        (
+                            action_id.clone(),
+                            TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                app.dispatch_input(
+                                    TickInput::PanePluginHoverAction {
+                                        pane_id: focused_pane_id,
+                                        action_id: action_id.clone(),
+                                    },
+                                    tx,
+                                );
+                            }),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         let hover_handlers = HoverCardHandlers {
             on_copy: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
                 app.dispatch_input(
@@ -3655,6 +3678,7 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                     tx,
                 );
             })),
+            plugin_action_handlers,
         };
         surface.build_hover_card_overlay(tokens, hover_handlers, &mut hover_overlays);
         for overlay in hover_overlays {
