@@ -365,6 +365,7 @@ fn session_recording_is_manual_by_default_writes_valid_cast_and_supports_opt_in_
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            tmux_control_mode: false,
             proxy_mode: HostProxyMode::Direct,
             proxy_host: None,
             proxy_port: None,

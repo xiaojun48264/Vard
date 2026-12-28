@@ -32,7 +32,9 @@ use plugin_runtime::{
     PluginRuntimeConfig, TerminalHoverContext, extract_hover_token_from_row,
 };
 use rune_kit::shell::{PaneState, TabDragState};
-use ssh_core::{AuthChallenge, SshEvent, TransportKey, TransportSessionState};
+use ssh_core::{
+    AuthChallenge, NetworkRecoveryEvent, SshEvent, TransportKey, TransportSessionState,
+};
 use vt_core::{
     GridPos, KeyEncoder, MouseButton, PtyOutbound, TerminalKey, TerminalModifiers,
     VtAppearanceConfig, VtControl, encode_paste,
@@ -339,6 +341,15 @@ pub trait TickHost:
     /// Non-blocking drain of `ssh-core` session lifecycle events.
     fn drain_ssh_events(&mut self) -> Vec<SshEvent> {
         Vec::new()
+    }
+    /// Non-blocking drain of OS sleep/wake and network-change recovery events.
+    fn drain_network_recovery_events(&mut self) -> Vec<NetworkRecoveryEvent> {
+        Vec::new()
+    }
+    /// Applies queued `tmux -CC` control-mode notifications and returns `true` when the workspace
+    /// layout/titles changed.
+    fn ingest_tmux_control(&mut self) -> bool {
+        false
     }
     /// Updates the Pane's connected indicator in workspace metadata.
     fn set_pane_connected(&mut self, _pane_id: PaneId, _connected: bool) {}
@@ -1578,6 +1589,18 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
             }
         }
     }
+    // OS sleep/wake and network/VPN route changes: host probes active pooled Transport Sessions
+    // immediately so reconnect recovery starts without waiting for KeepAlive timeout.
+    if !host.drain_network_recovery_events().is_empty() {
+        changed = true;
+    }
+
+    // Native Tab/Pane sync from remote `tmux -CC` control-mode notifications.
+    if host.ingest_tmux_control() {
+        changed = true;
+        changed |= sync_tmux_workspace_state(state, host);
+    }
+
     changed |= sync_focused_transport_status(state, host);
 
     changed |= host.ingest_vault(frame.now_secs);
@@ -1994,6 +2017,20 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         state.active_tab_id = state.workspace_layout.active_tab_id;
         state.tab_command_alerts.remove(&state.active_tab_id);
         state.prune_broadcast_state();
+        let live: HashSet<PaneId> = state.workspace_layout.all_pane_ids().into_iter().collect();
+        let stale: Vec<PaneId> = state
+            .terminals
+            .keys()
+            .copied()
+            .filter(|pane_id| !live.contains(pane_id))
+            .collect();
+        for pane_id in stale {
+            state.terminals.remove(&pane_id);
+            cleanup_closed_pane_plugin_state(state, pane_id);
+            state
+                .pending_pty_outbound
+                .retain(|(queued_pane, _)| *queued_pane != pane_id);
+        }
         changed = true;
     }
     let host_focused = host.focused_pane();
@@ -3434,6 +3471,59 @@ fn sync_layout_projection(state: &mut AppState, host: &dyn TickHost) {
     state.workspace_layout = host.workspace_layout();
     state.active_tab_id = state.workspace_layout.active_tab_id;
     state.tab_command_alerts.remove(&state.active_tab_id);
+}
+
+/// Reconciles `AppState.terminals` with layout/Pane changes produced by `tmux -CC` native Tab/Pane
+/// mapping (creates VT surfaces for new mapped Panes, drops closed ones, updates visibility/focus).
+fn sync_tmux_workspace_state(state: &mut AppState, host: &mut dyn TickHost) -> bool {
+    let layout = host.workspace_layout();
+    let live: HashSet<PaneId> = layout.all_pane_ids().into_iter().collect();
+    let stale: Vec<PaneId> = state
+        .terminals
+        .keys()
+        .copied()
+        .filter(|pane_id| !live.contains(pane_id))
+        .collect();
+    for pane_id in stale {
+        state.terminals.remove(&pane_id);
+        cleanup_closed_pane_plugin_state(state, pane_id);
+        state
+            .pending_pty_outbound
+            .retain(|(queued_pane, _)| *queued_pane != pane_id);
+    }
+    let visible: HashSet<PaneId> = layout.visible_pane_ids().into_iter().collect();
+    let focused = host.focused_pane().or(layout.focused_pane_id);
+    let appearance = state.terminal_appearance.clone();
+    let mut added = false;
+    for pane_id in layout.all_pane_ids() {
+        if let std::collections::btree_map::Entry::Vacant(entry) = state.terminals.entry(pane_id) {
+            let is_visible = visible.contains(&pane_id);
+            entry.insert(TerminalSurfaceState::with_initial_state_and_appearance(
+                pane_id,
+                is_visible,
+                focused == Some(pane_id),
+                appearance.clone(),
+            ));
+            let _ = host.send_vt_control(
+                pane_id,
+                VtControl::ApplyAppearance(Box::new(vt_appearance_config_from(&appearance))),
+            );
+            added = true;
+        }
+    }
+    for (&pane_id, surface) in state.terminals.iter_mut() {
+        let should_be_visible = visible.contains(&pane_id);
+        if surface.visible() != should_be_visible {
+            let _ = surface.react_set_visible(should_be_visible, host);
+        }
+    }
+    state.workspace_layout = layout;
+    state.active_tab_id = state.workspace_layout.active_tab_id;
+    state.tab_command_alerts.remove(&state.active_tab_id);
+    state.prune_broadcast_state();
+    sync_focus_flags(state, focused);
+    host.mark_layout_dirty();
+    added
 }
 
 fn apply_visibility_diff(

@@ -330,6 +330,9 @@ pub struct SshConnectConfig {
     pub reconnect_policy: ReconnectPolicy,
     /// Optional `tmux` session name to automatically attach on newly opened and reconnected PTY channels.
     pub auto_tmux_session: Option<String>,
+    /// Opt-in `tmux -CC` control-mode attach that maps remote `tmux` windows/panes into native
+    /// Vard **Tabs**/**Panes** (defaults to `false` for normal PTY sessions).
+    pub tmux_control_mode: bool,
     /// Optional initial working directory (from a saved Workspace Preset) to enter on shell start.
     pub initial_dir: Option<String>,
     /// Whether to request OpenSSH SSH Agent forwarding (`auth-agent-req@openssh.com`) and proxy
@@ -372,6 +375,7 @@ impl fmt::Debug for SshConnectConfig {
             .field("keepalive_max", &self.keepalive_max)
             .field("reconnect_policy", &self.reconnect_policy)
             .field("auto_tmux_session", &self.auto_tmux_session)
+            .field("tmux_control_mode", &self.tmux_control_mode)
             .field("forward_agent", &self.forward_agent)
             .field("forward_agent_connector", &self.forward_agent_connector)
             .field("forward_agent_confirm", &self.forward_agent_confirm)
@@ -412,6 +416,7 @@ impl SshConnectConfig {
             keepalive_max: DEFAULT_KEEPALIVE_MAX,
             reconnect_policy: ReconnectPolicy::default(),
             auto_tmux_session: None,
+            tmux_control_mode: false,
             initial_dir: None,
             forward_agent: false,
             forward_agent_connector: AgentConnector::System,
@@ -614,8 +619,13 @@ pub(crate) fn validate_jump_chain(
 pub(crate) fn initial_shell_command(
     initial_dir: Option<&str>,
     auto_tmux_session: Option<&str>,
+    tmux_control_mode: bool,
 ) -> Option<String> {
-    crate::reconnect::build_initial_shell_command(initial_dir, auto_tmux_session)
+    crate::reconnect::build_initial_shell_command_with_tmux_control(
+        initial_dir,
+        auto_tmux_session,
+        tmux_control_mode,
+    )
 }
 
 /// Notification context passed to `run_pty_channel_io` to emit `SshEvent::ChannelOpened`
@@ -1310,6 +1320,7 @@ async fn run_ssh_session_inner(
     let initial_command = initial_shell_command(
         config.initial_dir.as_deref(),
         config.auto_tmux_session.as_deref(),
+        config.tmux_control_mode,
     );
     let exit_status = run_pty_channel_io(
         channel,

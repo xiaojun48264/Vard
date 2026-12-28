@@ -174,6 +174,7 @@ Host readonly-box
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            tmux_control_mode: false,
             proxy: None,
             auto_record_session: None,
         },
@@ -202,6 +203,7 @@ Host readonly-box
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            tmux_control_mode: false,
             proxy: None,
             auto_record_session: None,
         },
@@ -277,6 +279,7 @@ fn managed_export_writes_only_config_d_vard_conf_without_secrets_and_never_touch
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            tmux_control_mode: false,
             proxy: None,
             auto_record_session: None,
         },
@@ -304,6 +307,7 @@ fn managed_export_writes_only_config_d_vard_conf_without_secrets_and_never_touch
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            tmux_control_mode: false,
             proxy: None,
             auto_record_session: None,
         },
@@ -437,6 +441,7 @@ fn ssh_config_import_guards_include_cycles_and_export_blocks_directive_injection
         strict_danger_guard: false,
         auto_expect: false,
         auto_tmux_session: None,
+        tmux_control_mode: false,
         proxy: None,
         auto_record_session: None,
     }];
@@ -482,6 +487,7 @@ fn merged_host_summary_propagates_has_saved_totp_and_forward_agent_without_leaki
         strict_danger_guard: true,
         auto_expect: true,
         auto_tmux_session: Some("ops".to_owned()),
+        tmux_control_mode: false,
         proxy: None,
         auto_record_session: None,
     }];
@@ -584,6 +590,7 @@ Host direct-box
         strict_danger_guard: false,
         auto_expect: false,
         auto_tmux_session: None,
+        tmux_control_mode: false,
         proxy: Some(VaultProxyConfig {
             mode: HostProxyMode::Socks5,
             host: Some("127.0.0.1".to_owned()),
@@ -676,6 +683,7 @@ Host ca-bastion
         strict_danger_guard: false,
         auto_expect: false,
         auto_tmux_session: None,
+        tmux_control_mode: false,
         proxy: None,
         auto_record_session: None,
     };

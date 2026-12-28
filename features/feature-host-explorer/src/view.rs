@@ -94,6 +94,7 @@ pub const HOST_EDITOR_AUTO_TMUX_FIELD_KEY: &str = "host-editor-field-AutoTmuxSes
 pub const HOST_EDITOR_FORWARD_AGENT_TOGGLE_KEY: &str = "host-editor-forward-agent-toggle";
 pub const HOST_EDITOR_STRICT_DANGER_TOGGLE_KEY: &str = "host-editor-strict-danger-toggle";
 pub const HOST_EDITOR_AUTO_EXPECT_TOGGLE_KEY: &str = "host-editor-auto-expect-toggle";
+pub const HOST_EDITOR_TMUX_CONTROL_TOGGLE_KEY: &str = "host-editor-tmux-control-toggle";
 pub const HOST_EDITOR_PROXY_ROW_KEY: &str = "host-editor-proxy-row";
 pub const HOST_EDITOR_PROXY_DIRECT_BTN_KEY: &str = "host-editor-proxy-direct";
 pub const HOST_EDITOR_PROXY_HTTP_BTN_KEY: &str = "host-editor-proxy-http";
@@ -2790,6 +2791,9 @@ pub fn build_host_editor_overlay<S: 'static>(
     if editor.auto_expect {
         collapsed_badges.push("自动应答");
     }
+    if editor.tmux_control_mode {
+        collapsed_badges.push("tmux 控制模式");
+    }
 
     let d_adv_toggle = Rc::clone(&dispatch);
     let mut adv_header = row()
@@ -3394,6 +3398,15 @@ pub fn build_host_editor_overlay<S: 'static>(
                 tokens.fg_muted,
                 editor.auto_expect,
                 HostExplorerAction::ToggleEditorAutoExpect,
+            ))
+            .child(toggle_row(
+                "host-editor-row-tmux-control",
+                HOST_EDITOR_TMUX_CONTROL_TOGGLE_KEY,
+                "tmux 控制模式",
+                "将远程 tmux 的窗口和窗格映射为 Vard 标签页与分屏。",
+                tokens.fg_muted,
+                editor.tmux_control_mode,
+                HostExplorerAction::ToggleEditorTmuxControlMode,
             ));
 
         adv_card = adv_card

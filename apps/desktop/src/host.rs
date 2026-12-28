@@ -20,17 +20,21 @@ use app_kernel::{
     VaultStatusProjection, WorkspaceHost, WorkspaceLayout, WorkspaceSummary,
     WorkspaceVisibilityDiff,
 };
+use bytes::Bytes;
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use parking_lot::Mutex;
 use rune::Waker;
 use ssh_core::{
-    AuthChallenge, LocalLoopbackPty, LocalShellConfig, LocalShellPty, PooledTransportHandle,
-    SshEvent, TransportKey, spawn_pty_output_tap,
+    AuthChallenge, LocalLoopbackPty, LocalShellConfig, LocalShellPty, NetworkRecoveryEvent,
+    NetworkRecoveryFeed, NetworkRecoveryMonitor, PooledTransportHandle, SshEvent, TransportKey,
+    spawn_pty_output_tap,
 };
+use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use vt_core::{
-    GridPos, PtyOutbound, RenderSnapshot, VtControl, VtEffectEvent, VtWorkerConfig, VtWorkerHandle,
-    spawn_vt_worker,
+    GridPos, PTY_OUTPUT_CHANNEL_CAPACITY, PtyOutbound, RenderSnapshot, TmuxControlEvent, VtControl,
+    VtEffectEvent, VtWorkerConfig, VtWorkerHandle, encode_resize_pane, encode_send_keys_bytes,
+    encode_send_signal, parse_tmux_layout_pane_ids, spawn_vt_worker,
 };
 
 use crate::host_provider_runtime::DesktopHostProviderRuntime;
@@ -45,6 +49,10 @@ use crate::session_recorder::{
 use crate::sftp_runtime::DesktopSftpRuntime;
 use crate::ssh_launch::SshLaunchConfig;
 use crate::tick::{LaunchWorkspacePresetOutcome, OpenHostPaneOutcome, TickHost};
+use crate::tmux_control::{
+    TMUX_CONTROL_MAX_EVENTS_PER_TICK, TMUX_PENDING_OUTPUT_CAPACITY, TmuxControlState,
+    TmuxPaneBinding, TmuxWindowState,
+};
 use crate::tunnel_runtime::DesktopTunnelRuntime;
 use crate::updater_runtime::{DesktopUpdaterRuntime, UpdaterConfig};
 use crate::vault_runtime::{VaultBootstrapConfig, VaultRuntime};
@@ -193,6 +201,9 @@ enum TransportBackend {
     LocalShell(LocalShellPty),
     /// Backed by `DesktopHost::session_bridge` (`ssh_core::SessionPool` single-transport mux).
     Pooled,
+    /// A `tmux -CC` mapped Pane with its own VT Worker whose input is encoded into tmux control
+    /// commands over the control pane's PTY **Channel**.
+    TmuxMapped,
 }
 
 struct PaneRuntime {
@@ -225,7 +236,7 @@ impl PaneRuntime {
                         worker.join();
                     }
                 }
-                TransportBackend::Pooled => {}
+                TransportBackend::Pooled | TransportBackend::TmuxMapped => {}
             }
         }
         if let Some(worker) = self.worker.take() {
@@ -281,6 +292,9 @@ pub struct DesktopHost {
     client_import: crate::client_import::ClientImportRuntime,
     extra_host_labels: HashMap<HostId, String>,
     session_bridge: Option<DesktopSessionBridge>,
+    network_recovery: Option<(NetworkRecoveryMonitor, NetworkRecoveryFeed)>,
+    tmux_controls: HashMap<PaneId, TmuxControlState>,
+    tmux_test_events: VecDeque<(PaneId, TmuxControlEvent)>,
     sftp: DesktopSftpRuntime,
     metrics: DesktopMetricsRuntime,
     tunnel: DesktopTunnelRuntime,
@@ -338,6 +352,9 @@ impl DesktopHost {
             client_import: crate::client_import::ClientImportRuntime::new(waker_for_client_import),
             extra_host_labels: HashMap::new(),
             session_bridge: None,
+            network_recovery: None,
+            tmux_controls: HashMap::new(),
+            tmux_test_events: VecDeque::new(),
             sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
             metrics,
             tunnel: DesktopTunnelRuntime::new_disconnected(waker_for_tunnel),
@@ -478,6 +495,9 @@ impl DesktopHost {
             client_import: crate::client_import::ClientImportRuntime::new(waker_for_client_import),
             extra_host_labels: HashMap::new(),
             session_bridge: None,
+            network_recovery: None,
+            tmux_controls: HashMap::new(),
+            tmux_test_events: VecDeque::new(),
             sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
             metrics,
             tunnel: DesktopTunnelRuntime::new_disconnected(waker_for_tunnel),
@@ -675,6 +695,9 @@ impl DesktopHost {
             client_import: crate::client_import::ClientImportRuntime::new(waker_for_client_import),
             extra_host_labels: HashMap::new(),
             session_bridge: None,
+            network_recovery: None,
+            tmux_controls: HashMap::new(),
+            tmux_test_events: VecDeque::new(),
             sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
             metrics,
             tunnel: DesktopTunnelRuntime::new_disconnected(waker_for_tunnel),
@@ -747,8 +770,13 @@ impl DesktopHost {
 
         let host_label = launch.host_label.clone();
         let environment = launch.environment;
+        let tmux_control_mode = launch.connect.tmux_control_mode;
+        let auto_tmux_session = launch.connect.auto_tmux_session.clone();
         let summary =
             bridge.open_pooled_pane_with_appearance(pane_id, TabId(1), launch, &appearance);
+        let tmux_host_id = summary.host_id;
+        let tmux_host_label = summary.host_label.clone();
+        let tmux_environment = summary.environment;
         let metrics = DesktopMetricsRuntime::new(waker_for_metrics);
 
         let layout = WorkspaceLayout::single_pane(TabId(1), pane_id, host_label.clone());
@@ -798,6 +826,9 @@ impl DesktopHost {
             client_import: crate::client_import::ClientImportRuntime::new(waker_for_client_import),
             extra_host_labels,
             session_bridge: Some(bridge),
+            network_recovery: None,
+            tmux_controls: HashMap::new(),
+            tmux_test_events: VecDeque::new(),
             sftp,
             metrics,
             tunnel,
@@ -814,6 +845,17 @@ impl DesktopHost {
         if should_auto_record {
             let _ = host.start_pane_recording(pane_id);
         }
+        if tmux_control_mode {
+            host.register_tmux_control_pane(
+                pane_id,
+                TabId(1),
+                tmux_host_id,
+                tmux_host_label,
+                tmux_environment,
+                auto_tmux_session,
+            );
+        }
+        host.ensure_network_recovery_monitor();
         host
     }
 
@@ -845,6 +887,57 @@ impl DesktopHost {
         if let Some(waker) = self.waker_slot.lock().as_ref() {
             waker();
         }
+    }
+
+    /// Lazily spawns the background OS sleep/wake + network route-change watcher and returns its
+    /// bounded event feed (zero UI-thread blocking; Red Line #4).
+    fn ensure_network_recovery_monitor(&mut self) -> &NetworkRecoveryFeed {
+        if self.network_recovery.is_none() {
+            let waker_slot = Arc::clone(&self.waker_slot);
+            let (monitor, feed) = NetworkRecoveryMonitor::spawn(move || {
+                if let Some(waker) = waker_slot.lock().as_ref() {
+                    waker();
+                }
+            });
+            self.network_recovery = Some((monitor, feed));
+        }
+        &self
+            .network_recovery
+            .as_ref()
+            .expect("network recovery monitor initialized")
+            .1
+    }
+
+    /// Test seam: injects a synthetic OS wake or network-change event through the same bounded
+    /// channel the platform watcher uses.
+    pub fn inject_network_recovery_event_for_test(&mut self, event: NetworkRecoveryEvent) -> bool {
+        let accepted = self.ensure_network_recovery_monitor().inject(event);
+        if accepted {
+            self.wake_ui();
+        }
+        accepted
+    }
+
+    /// Non-blocking `Ingest` drain: forwards each OS recovery event to the shared `SessionPool`
+    /// so active **Transport Sessions** are probed/reconnected immediately.
+    pub fn drain_network_recovery_events(&mut self) -> Vec<NetworkRecoveryEvent> {
+        let mut events = Vec::new();
+        if let Some((_, feed)) = self.network_recovery.as_ref() {
+            while let Some(event) = feed.try_recv() {
+                events.push(event);
+            }
+        }
+        if let Some(bridge) = self.session_bridge.as_ref() {
+            for event in &events {
+                let _ = bridge.handle_network_recovery_event(event);
+            }
+        }
+        events
+    }
+
+    /// Returns `true` while the background OS network/power watcher is active (used by tests).
+    pub fn has_network_recovery_monitor(&self) -> bool {
+        self.network_recovery.is_some()
     }
 
     /// Whether this host permits spawning local loopback demo tabs (enabled in tests/scenes,
@@ -1217,6 +1310,9 @@ impl DesktopHost {
 
     fn attach_pooled_pane(&mut self, pane_id: PaneId, tab_id: TabId, launch: SshLaunchConfig) {
         Self::record_jump_hop_labels(&mut self.extra_host_labels, &launch);
+        let _ = self.ensure_network_recovery_monitor();
+        let tmux_control_mode = launch.connect.tmux_control_mode;
+        let auto_tmux_session = launch.connect.auto_tmux_session.clone();
 
         let bridge = self
             .session_bridge
@@ -1229,6 +1325,9 @@ impl DesktopHost {
         self.tunnel.register_host_config(launch.connect.clone());
         let appearance = self.vault.terminal_appearance();
         let summary = bridge.open_pooled_pane_with_appearance(pane_id, tab_id, launch, &appearance);
+        let tmux_host_id = summary.host_id;
+        let tmux_host_label = summary.host_label.clone();
+        let tmux_environment = summary.environment;
 
         let should_auto_record = self
             .vault
@@ -1249,6 +1348,17 @@ impl DesktopHost {
                 recorder: None,
             },
         );
+
+        if tmux_control_mode {
+            self.register_tmux_control_pane(
+                pane_id,
+                tab_id,
+                tmux_host_id,
+                tmux_host_label,
+                tmux_environment,
+                auto_tmux_session,
+            );
+        }
 
         if should_auto_record {
             let _ = self.start_pane_recording(pane_id);
@@ -1342,6 +1452,632 @@ impl DesktopHost {
             self.sync_metrics_for_pane(pane_id);
         } else {
             self.metrics.stop_poller();
+        }
+    }
+
+    fn register_tmux_control_pane(
+        &mut self,
+        control_pane: PaneId,
+        control_tab_id: TabId,
+        host_id: HostId,
+        host_label: String,
+        environment: Environment,
+        auto_tmux_session: Option<String>,
+    ) {
+        self.tmux_controls.insert(
+            control_pane,
+            TmuxControlState::new(
+                control_pane,
+                control_tab_id,
+                host_id,
+                host_label,
+                environment,
+                auto_tmux_session,
+            ),
+        );
+        if let Some(pane) = self.panes.get_mut(&control_pane) {
+            pane.summary.title = "tmux 控制".to_owned();
+        }
+    }
+
+    /// Enables tmux control-mode state on an existing (loopback) Pane for headless scenes/tests.
+    pub fn enable_tmux_control_scene_for_test(&mut self, control_pane: PaneId) {
+        if self.tmux_controls.contains_key(&control_pane) {
+            return;
+        }
+        let Some((host_id, host_label, environment)) = self.panes.get(&control_pane).map(|p| {
+            (
+                p.summary.host_id,
+                p.summary.host_label.clone(),
+                p.summary.environment,
+            )
+        }) else {
+            return;
+        };
+        let tab_id = self
+            .layout
+            .tab_for_pane(control_pane)
+            .unwrap_or(self.layout.active_tab_id);
+        self.register_tmux_control_pane(
+            control_pane,
+            tab_id,
+            host_id,
+            host_label,
+            environment,
+            None,
+        );
+    }
+
+    /// Test/scene seam: injects a parsed `tmux -CC` control event for `control_pane`.
+    pub fn inject_tmux_control_event_for_test(
+        &mut self,
+        control_pane: PaneId,
+        event: TmuxControlEvent,
+    ) {
+        self.enable_tmux_control_scene_for_test(control_pane);
+        self.tmux_test_events.push_back((control_pane, event));
+    }
+
+    /// Number of currently mapped remote `tmux` panes across all control sessions (test seam).
+    pub fn tmux_mapped_pane_count(&self) -> usize {
+        self.tmux_controls
+            .values()
+            .map(|state| state.panes.len())
+            .sum()
+    }
+
+    /// Applies queued `tmux -CC` control events and routes `%output` bytes into per-Pane VT
+    /// Workers. Returns `true` when the workspace layout/titles changed so `Ingest` syncs UI state.
+    fn ingest_tmux_control(&mut self) -> bool {
+        let mut ui_changed = false;
+        let control_ids: Vec<PaneId> = self.tmux_controls.keys().copied().collect();
+        for control_pane in control_ids {
+            if !self.tmux_controls.contains_key(&control_pane) {
+                continue;
+            }
+            let mut events = Vec::new();
+            if let Some(bridge) = self.session_bridge.as_mut() {
+                events.extend(
+                    bridge
+                        .drain_tmux_control_events(control_pane, TMUX_CONTROL_MAX_EVENTS_PER_TICK),
+                );
+            }
+            if !self.tmux_test_events.is_empty() {
+                let mut remaining = VecDeque::new();
+                while let Some((pane, event)) = self.tmux_test_events.pop_front() {
+                    if pane == control_pane {
+                        events.push(event);
+                    } else {
+                        remaining.push_back((pane, event));
+                    }
+                }
+                self.tmux_test_events = remaining;
+            }
+            for event in events {
+                if self.apply_tmux_event(control_pane, event) {
+                    ui_changed = true;
+                }
+            }
+            let _ = self.flush_pending_tmux_output(control_pane);
+        }
+        ui_changed
+    }
+
+    fn flush_pending_tmux_output(&mut self, control_pane: PaneId) -> bool {
+        let pending: Vec<(PaneId, Bytes)> = match self.tmux_controls.get_mut(&control_pane) {
+            Some(state) if !state.pending_output.is_empty() => {
+                state.pending_output.drain(..).collect()
+            }
+            _ => return false,
+        };
+        let mut requeue = VecDeque::new();
+        let mut progress = false;
+        for (vard_pane, bytes) in pending {
+            let tx = self.tmux_controls.get(&control_pane).and_then(|state| {
+                state
+                    .panes
+                    .values()
+                    .find(|binding| binding.pane_id == vard_pane)
+                    .map(|binding| binding.tx_output.clone())
+            });
+            let Some(tx) = tx else {
+                continue;
+            };
+            match tx.try_send(bytes) {
+                Ok(()) => progress = true,
+                Err(mpsc::error::TrySendError::Full(bytes)) => {
+                    if requeue.len() < TMUX_PENDING_OUTPUT_CAPACITY {
+                        requeue.push_back((vard_pane, bytes));
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        if let Some(state) = self.tmux_controls.get_mut(&control_pane) {
+            for item in requeue {
+                if state.pending_output.len() < TMUX_PENDING_OUTPUT_CAPACITY {
+                    state.pending_output.push_back(item);
+                }
+            }
+        }
+        progress
+    }
+
+    fn apply_tmux_event(&mut self, control_pane: PaneId, event: TmuxControlEvent) -> bool {
+        if !self.tmux_controls.contains_key(&control_pane) {
+            return false;
+        }
+        match event {
+            TmuxControlEvent::Output { pane_id, bytes } => {
+                let changed = self.ensure_tmux_pane_for_output(control_pane, pane_id);
+                let target = self.tmux_controls.get(&control_pane).and_then(|state| {
+                    state
+                        .panes
+                        .get(&pane_id)
+                        .map(|binding| (binding.pane_id, binding.tx_output.clone()))
+                });
+                if let Some((vard_pane, tx)) = target {
+                    match tx.try_send(Bytes::from(bytes)) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(bytes)) => {
+                            if let Some(state) = self.tmux_controls.get_mut(&control_pane)
+                                && state.pending_output.len() < TMUX_PENDING_OUTPUT_CAPACITY
+                            {
+                                state.pending_output.push_back((vard_pane, bytes));
+                            }
+                        }
+                        Err(_) => {}
+                    }
+                }
+                changed
+            }
+            TmuxControlEvent::WindowAdd { window_id } => {
+                if let Some(state) = self.tmux_controls.get_mut(&control_pane) {
+                    if !state.windows.contains_key(&window_id)
+                        && !state.pending_window_titles.contains_key(&window_id)
+                    {
+                        state
+                            .pending_window_titles
+                            .insert(window_id, format!("tmux @{window_id}"));
+                    }
+                    if state.active_window.is_none() {
+                        state.active_window = Some(window_id);
+                    }
+                }
+                false
+            }
+            TmuxControlEvent::WindowClose { window_id } => {
+                self.close_tmux_window(control_pane, window_id)
+            }
+            TmuxControlEvent::WindowRenamed { window_id, name } => {
+                let mut tab_title = None;
+                if let Some(state) = self.tmux_controls.get_mut(&control_pane) {
+                    if let Some(window) = state.windows.get_mut(&window_id) {
+                        window.title = name.clone();
+                        tab_title = Some((window.tab_id, name.clone()));
+                    } else {
+                        state.pending_window_titles.insert(window_id, name.clone());
+                    }
+                }
+                if let Some((tab_id, title)) = tab_title {
+                    self.layout.set_tab_title(tab_id, title);
+                    if let Some(window) = self
+                        .tmux_controls
+                        .get(&control_pane)
+                        .and_then(|state| state.windows.get(&window_id))
+                    {
+                        for tmux_pane in window.panes.clone() {
+                            if let Some(vard_pane) = self
+                                .tmux_controls
+                                .get(&control_pane)
+                                .and_then(|state| state.panes.get(&tmux_pane))
+                                .map(|binding| binding.pane_id)
+                                && let Some(pane) = self.panes.get_mut(&vard_pane)
+                            {
+                                pane.summary.title = format!("{name} (%{tmux_pane})");
+                            }
+                        }
+                    }
+                    return true;
+                }
+                false
+            }
+            TmuxControlEvent::WindowPaneChanged { window_id, pane_id } => {
+                if let Some(state) = self.tmux_controls.get_mut(&control_pane) {
+                    state.active_window = Some(window_id);
+                }
+                self.ensure_tmux_pane_in_window(control_pane, window_id, pane_id)
+            }
+            TmuxControlEvent::LayoutChange { window_id, layout } => {
+                let pane_ids = parse_tmux_layout_pane_ids(&layout);
+                if pane_ids.is_empty() {
+                    return false;
+                }
+                let mut changed = false;
+                for pane_id in pane_ids {
+                    changed |= self.ensure_tmux_pane_in_window(control_pane, window_id, pane_id);
+                }
+                changed
+            }
+            TmuxControlEvent::SessionChanged { name, .. }
+            | TmuxControlEvent::SessionRenamed { name } => {
+                let mut changed = false;
+                let control_tab = self.tmux_controls.get_mut(&control_pane).map(|state| {
+                    if state.session_name.as_deref() != Some(name.as_str()) {
+                        state.session_name = Some(name.clone());
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if control_tab == Some(true) {
+                    let tab_id = self
+                        .tmux_controls
+                        .get(&control_pane)
+                        .map(|state| state.control_tab_id);
+                    if let Some(tab_id) = tab_id {
+                        changed |= self.layout.set_tab_title(tab_id, format!("tmux: {name}"));
+                    }
+                }
+                changed
+            }
+            TmuxControlEvent::SessionWindowChanged { window_id, .. } => {
+                if let Some(state) = self.tmux_controls.get_mut(&control_pane) {
+                    state.active_window = Some(window_id);
+                }
+                false
+            }
+            TmuxControlEvent::PaneDied { pane_id } => {
+                self.remove_tmux_pane_binding(control_pane, pane_id)
+            }
+            TmuxControlEvent::Exit { .. } => self.close_all_tmux_windows(control_pane),
+            TmuxControlEvent::Begin { .. }
+            | TmuxControlEvent::End { .. }
+            | TmuxControlEvent::Error { .. }
+            | TmuxControlEvent::BlockLine { .. }
+            | TmuxControlEvent::PaneModeChanged { .. }
+            | TmuxControlEvent::ClientDetached { .. }
+            | TmuxControlEvent::PlainLine(_) => false,
+        }
+    }
+
+    fn ensure_tmux_pane_for_output(&mut self, control_pane: PaneId, tmux_pane_id: u32) -> bool {
+        if self
+            .tmux_controls
+            .get(&control_pane)
+            .is_some_and(|state| state.panes.contains_key(&tmux_pane_id))
+        {
+            return false;
+        }
+        let window_id = match self.tmux_controls.get(&control_pane) {
+            Some(state) => {
+                if let Some(active) = state.active_window
+                    && (state.windows.contains_key(&active)
+                        || state.pending_window_titles.contains_key(&active))
+                {
+                    active
+                } else if state.windows.len() == 1 {
+                    *state.windows.keys().next().unwrap_or(&0)
+                } else {
+                    state
+                        .pending_window_titles
+                        .keys()
+                        .min()
+                        .copied()
+                        .unwrap_or_default()
+                }
+            }
+            None => return false,
+        };
+        self.ensure_tmux_pane_in_window(control_pane, window_id, tmux_pane_id)
+    }
+
+    fn ensure_tmux_window(&mut self, control_pane: PaneId, window_id: u32) -> bool {
+        let exists = self
+            .tmux_controls
+            .get(&control_pane)
+            .is_some_and(|state| state.windows.contains_key(&window_id));
+        if exists {
+            return false;
+        }
+        let Some(title) = self
+            .tmux_controls
+            .get(&control_pane)
+            .map(|state| state.window_title(window_id))
+        else {
+            return false;
+        };
+        let out = self.layout.create_tab(Some(title.clone()));
+        if let Some(state) = self.tmux_controls.get_mut(&control_pane) {
+            state.pending_window_titles.remove(&window_id);
+            state.windows.insert(
+                window_id,
+                TmuxWindowState {
+                    window_id,
+                    tab_id: out.tab_id,
+                    title,
+                    panes: Vec::new(),
+                },
+            );
+            state.window_first_pane.insert(window_id, out.pane_id);
+        }
+        true
+    }
+
+    fn ensure_tmux_pane_in_window(
+        &mut self,
+        control_pane: PaneId,
+        window_id: u32,
+        tmux_pane_id: u32,
+    ) -> bool {
+        if self
+            .tmux_controls
+            .get(&control_pane)
+            .is_some_and(|state| state.panes.contains_key(&tmux_pane_id))
+        {
+            return false;
+        }
+        let _ = self.ensure_tmux_window(control_pane, window_id);
+        let target = {
+            let Some(state) = self.tmux_controls.get(&control_pane) else {
+                return false;
+            };
+            let Some(window) = state.windows.get(&window_id) else {
+                return false;
+            };
+            if let Some(first) = state.window_first_pane.get(&window_id).copied() {
+                Some((window.tab_id, Some(first), None))
+            } else if let Some(parent_tmux) = window.panes.first().copied() {
+                let parent = state.panes.get(&parent_tmux).map(|binding| binding.pane_id);
+                parent.map(|parent| (window.tab_id, None, Some(parent)))
+            } else {
+                None
+            }
+        };
+        let Some((expected_tab, first_pane, split_parent)) = target else {
+            return false;
+        };
+        let (tab_id, vard_pane) = if let Some(first) = first_pane {
+            (expected_tab, first)
+        } else if let Some(parent) = split_parent {
+            let Some(out) = self.layout.split_pane(parent, SplitAxis::Horizontal) else {
+                return false;
+            };
+            (out.tab_id, out.new_pane_id)
+        } else {
+            return false;
+        };
+        if let Some(state) = self.tmux_controls.get_mut(&control_pane) {
+            state.window_first_pane.remove(&window_id);
+            if let Some(window) = state.windows.get_mut(&window_id) {
+                window.panes.push(tmux_pane_id);
+            }
+            state.active_window = Some(window_id);
+        }
+        self.create_tmux_pane_runtime(
+            control_pane,
+            vard_pane,
+            tab_id,
+            tmux_pane_id,
+            Some(window_id),
+        );
+        true
+    }
+
+    fn create_tmux_pane_runtime(
+        &mut self,
+        control_pane: PaneId,
+        vard_pane: PaneId,
+        tab_id: TabId,
+        tmux_pane_id: u32,
+        window_id: Option<u32>,
+    ) {
+        let Some((host_id, host_label, environment, connected)) =
+            self.panes.get(&control_pane).map(|pane| {
+                (
+                    pane.summary.host_id,
+                    pane.summary.host_label.clone(),
+                    pane.summary.environment,
+                    pane.summary.connected,
+                )
+            })
+        else {
+            return;
+        };
+        let appearance = self.vault.terminal_appearance();
+        let palette = appearance.color_scheme.palette();
+        let vt_cfg = VtWorkerConfig {
+            cols: 80,
+            rows: 24,
+            default_fg: palette.fg,
+            default_bg: palette.bg,
+            cursor_color: Some(palette.cursor),
+            palette: Some(palette.to_256_palette()),
+            cursor_style: appearance.cursor_style.to_vt_cursor_shape(),
+            cursor_blink: appearance.cursor_blink,
+            ..VtWorkerConfig::default()
+        };
+        let (tx_out, rx_out) = mpsc::channel::<Bytes>(PTY_OUTPUT_CHANNEL_CAPACITY);
+        let (tx_in, rx_in) = mpsc::channel::<PtyOutbound>(PTY_OUTPUT_CHANNEL_CAPACITY);
+        let waker_for_worker = Arc::clone(&self.waker_slot);
+        let worker = spawn_vt_worker(vt_cfg, rx_out, tx_in, move || {
+            if let Some(waker) = waker_for_worker.lock().as_ref() {
+                waker();
+            }
+        });
+        let input_task = self.session_bridge.as_ref().map(|bridge| {
+            let rt = bridge.runtime_handle();
+            let target = bridge.tmux_control_input_target(control_pane);
+            rt.spawn(async move {
+                let Some(target) = target else {
+                    return;
+                };
+                let mut rx_in = rx_in;
+                while let Some(outbound) = rx_in.recv().await {
+                    let encoded = match &outbound {
+                        PtyOutbound::Bytes(bytes) => encode_send_keys_bytes(tmux_pane_id, bytes),
+                        PtyOutbound::Resize { cols, rows, .. } => {
+                            encode_resize_pane(tmux_pane_id, *cols, *rows)
+                        }
+                        PtyOutbound::Signal(signal) => {
+                            encode_send_signal(tmux_pane_id, *signal).unwrap_or_default()
+                        }
+                    };
+                    if encoded.is_empty() {
+                        continue;
+                    }
+                    let maybe_tx = target.lock().clone();
+                    let Some(tx) = maybe_tx else {
+                        continue;
+                    };
+                    if tx
+                        .send(PtyOutbound::Bytes(Bytes::from(encoded)))
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            })
+        });
+        let summary = PaneSummary {
+            pane_id: vard_pane,
+            tab_id,
+            host_id,
+            host_label,
+            environment,
+            title: format!("tmux %{tmux_pane_id}"),
+            cwd: None,
+            connected,
+        };
+        self.panes.insert(
+            vard_pane,
+            PaneRuntime {
+                summary,
+                worker: Some(worker),
+                backend: Some(TransportBackend::TmuxMapped),
+                metrics_transport: None,
+                record_tap: new_pane_record_tap(),
+                tap_thread: None,
+                recorder: None,
+            },
+        );
+        if let Some(state) = self.tmux_controls.get_mut(&control_pane) {
+            state.panes.insert(
+                tmux_pane_id,
+                TmuxPaneBinding {
+                    tmux_pane_id,
+                    pane_id: vard_pane,
+                    window_id,
+                    tx_output: tx_out,
+                    input_task,
+                },
+            );
+            state.pane_to_tmux.insert(vard_pane, tmux_pane_id);
+        }
+    }
+
+    fn close_tmux_window(&mut self, control_pane: PaneId, window_id: u32) -> bool {
+        let removed = self.tmux_controls.get_mut(&control_pane).and_then(|state| {
+            state.pending_window_titles.remove(&window_id);
+            state.window_first_pane.remove(&window_id);
+            let removed = state.windows.remove(&window_id);
+            if state.active_window == Some(window_id) {
+                state.active_window = state.windows.keys().min().copied();
+            }
+            removed
+        });
+        let Some(window) = removed else {
+            return false;
+        };
+        for tmux_pane in window.panes {
+            let binding = self
+                .tmux_controls
+                .get_mut(&control_pane)
+                .and_then(|state| state.panes.remove(&tmux_pane));
+            if let Some(binding) = binding {
+                let vard_pane = binding.pane_id;
+                if let Some(state) = self.tmux_controls.get_mut(&control_pane) {
+                    state.pane_to_tmux.remove(&vard_pane);
+                }
+                drop(binding);
+                if let Some(pane) = self.panes.remove(&vard_pane) {
+                    pane.shutdown_nonblocking();
+                }
+                let _ = self.layout.close_pane(vard_pane);
+            }
+        }
+        if self.layout.tabs.iter().any(|tab| tab.id == window.tab_id) {
+            if self.layout.tabs.len() > 1 {
+                let _ = self.layout.close_tab(window.tab_id);
+            } else {
+                let _ = self.layout.close_last_tab_to_empty(window.tab_id);
+            }
+        }
+        true
+    }
+
+    fn remove_tmux_pane_binding(&mut self, control_pane: PaneId, tmux_pane_id: u32) -> bool {
+        let binding = self
+            .tmux_controls
+            .get_mut(&control_pane)
+            .and_then(|state| state.panes.remove(&tmux_pane_id));
+        let Some(binding) = binding else {
+            return false;
+        };
+        let vard_pane = binding.pane_id;
+        if let Some(state) = self.tmux_controls.get_mut(&control_pane) {
+            state.pane_to_tmux.remove(&vard_pane);
+            for window in state.windows.values_mut() {
+                window.panes.retain(|pane| *pane != tmux_pane_id);
+            }
+        }
+        drop(binding);
+        if let Some(pane) = self.panes.remove(&vard_pane) {
+            pane.shutdown_nonblocking();
+        }
+        let _ = self.layout.close_pane(vard_pane);
+        true
+    }
+
+    fn close_all_tmux_windows(&mut self, control_pane: PaneId) -> bool {
+        let window_ids: Vec<u32> = self
+            .tmux_controls
+            .get(&control_pane)
+            .map(|state| state.windows.keys().copied().collect())
+            .unwrap_or_default();
+        let mut changed = false;
+        for window_id in window_ids {
+            changed |= self.close_tmux_window(control_pane, window_id);
+        }
+        if let Some(state) = self.tmux_controls.get_mut(&control_pane) {
+            if !state.pending_window_titles.is_empty() || state.active_window.is_some() {
+                changed = true;
+            }
+            state.pending_window_titles.clear();
+            state.window_first_pane.clear();
+            state.active_window = None;
+        }
+        changed
+    }
+
+    /// Cleans up tmux mappings when a Pane/Tab closes: closing the control Pane also closes every
+    /// mapped window/tab (no orphaned panes); closing a mapped Pane removes only its binding.
+    fn cleanup_tmux_for_closed_pane(&mut self, pane_id: PaneId) {
+        if self.tmux_controls.contains_key(&pane_id) {
+            self.close_all_tmux_windows(pane_id);
+            if let Some(state) = self.tmux_controls.remove(&pane_id) {
+                drop(state);
+            }
+            return;
+        }
+        for state in self.tmux_controls.values_mut() {
+            if let Some(tmux_pane) = state.pane_to_tmux.remove(&pane_id) {
+                state.panes.remove(&tmux_pane);
+                for window in state.windows.values_mut() {
+                    window.panes.retain(|pane| *pane != tmux_pane);
+                }
+            }
         }
     }
 }
@@ -1524,6 +2260,7 @@ impl WorkspaceHost for DesktopHost {
         for closed_pid in &out.closed_pane_ids {
             self.sftp.close_edit_sessions_for_pane(*closed_pid);
             let _ = self.stop_pane_recording(*closed_pid);
+            self.cleanup_tmux_for_closed_pane(*closed_pid);
             if let Some(pane) = self.panes.remove(closed_pid) {
                 if matches!(pane.backend, Some(TransportBackend::Pooled)) {
                     if let Some(bridge) = self.session_bridge.as_mut() {
@@ -1624,6 +2361,7 @@ impl WorkspaceHost for DesktopHost {
             self.sftp.close_edit_sessions_for_tab(closed_tab_id);
         }
         let _ = self.stop_pane_recording(pane_id);
+        self.cleanup_tmux_for_closed_pane(pane_id);
         if let Some(pane) = self.panes.remove(&pane_id) {
             if matches!(pane.backend, Some(TransportBackend::Pooled)) {
                 if let Some(bridge) = self.session_bridge.as_mut() {
@@ -2161,6 +2899,14 @@ impl TickHost for DesktopHost {
         self.session_bridge
             .as_mut()
             .map_or_else(Vec::new, DesktopSessionBridge::drain_ssh_events)
+    }
+
+    fn drain_network_recovery_events(&mut self) -> Vec<NetworkRecoveryEvent> {
+        DesktopHost::drain_network_recovery_events(self)
+    }
+
+    fn ingest_tmux_control(&mut self) -> bool {
+        DesktopHost::ingest_tmux_control(self)
     }
 
     fn set_pane_connected(&mut self, pane_id: PaneId, connected: bool) {

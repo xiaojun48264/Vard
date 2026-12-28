@@ -29,6 +29,7 @@ pub mod session_recorder;
 pub mod sftp_runtime;
 pub mod ssh_launch;
 pub mod tick;
+pub mod tmux_control;
 pub mod tunnel_runtime;
 pub mod ui_overlays;
 pub mod updater_runtime;
