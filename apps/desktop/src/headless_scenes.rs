@@ -66,6 +66,7 @@ pub static HEADLESS_SCENES: &[HeadlessSceneEntry] = &[
     ("design-drawer-tunnels", scene_design_drawer_tunnels),
     ("design-drawer-snippets", scene_design_drawer_snippets),
     ("design-drawer-fleet", scene_design_drawer_fleet),
+    ("design-drawer-fleet-light", scene_design_drawer_fleet_light),
     ("fleet-danger-confirm", scene_fleet_danger_confirm),
     (
         "adjacent-container-session",
@@ -128,7 +129,12 @@ pub static HEADLESS_SCENES: &[HeadlessSceneEntry] = &[
     ("ai-assistant-drawer", scene_ai_assistant_drawer),
     ("ai-prod-redaction", scene_ai_prod_redaction),
     ("ai-selection-popover", scene_ai_selection_popover),
+    (
+        "ai-selection-popover-light",
+        scene_ai_selection_popover_light,
+    ),
     ("design-settings-ai", scene_design_settings_ai),
+    ("design-settings-ai-light", scene_design_settings_ai_light),
     ("sftp-sync-preview", scene_sftp_sync_preview),
     (
         "sftp-sync-prod-delete-confirm",
@@ -1115,8 +1121,11 @@ pub fn scene_design_launch(app: &mut DesktopApp) {
     app.step_tick_for_test(1.0 / 60.0);
 }
 
-pub fn scene_design_main(app: &mut DesktopApp) {
+fn setup_design_main(app: &mut DesktopApp, dark: bool) {
     let _ids = seed_design_fleet(app);
+    if !dark {
+        app.app_state.shell_ui.theme_mode = ThemeMode::Light;
+    }
     app.host
         .set_pane_host_profile_for_test(PaneId(1), "dev-app-01", Environment::Dev);
     app.host
@@ -1133,13 +1142,17 @@ pub fn scene_design_main(app: &mut DesktopApp) {
             "2026-12-22 09:15:06 INFO  healthz:  200 OK (db=connected, redis=connected)",
             "ops@dev-app-01:/srv/vard-api$ ",
         ],
-        true,
+        dark,
     );
     app.host.inject_pane_snapshot_for_scene(PaneId(1), snap);
-    app.step_tick_for_test(0.0);
+    app.step_tick_with_dark_for_test(0.0, dark);
     let hid = app.host.summary().host_id;
     seed_design_metrics(app, hid, PaneId(1));
-    app.step_tick_for_test(1.0 / 60.0);
+    app.step_tick_with_dark_for_test(1.0 / 60.0, dark);
+}
+
+pub fn scene_design_main(app: &mut DesktopApp) {
+    setup_design_main(app, true);
 }
 
 fn setup_design_split_prod(app: &mut DesktopApp, dark: bool) {
@@ -1355,8 +1368,8 @@ pub fn scene_design_drawer_snippets(app: &mut DesktopApp) {
     app.step_tick_for_test(5.0 / 60.0);
 }
 
-pub fn scene_design_drawer_fleet(app: &mut DesktopApp) {
-    scene_design_main(app);
+fn setup_design_drawer_fleet(app: &mut DesktopApp, dark: bool) {
+    setup_design_main(app, dark);
     for (id, label, env, status, code, stdout, stderr) in [
         (
             101,
@@ -1400,7 +1413,15 @@ pub fn scene_design_drawer_fleet(app: &mut DesktopApp) {
         });
     }
     app.app_state.shell_ui.right_drawer_tab = Some(crate::ui_overlays::RightDrawerTab::Fleet);
-    app.step_tick_for_test(1.0 / 60.0);
+    app.step_tick_with_dark_for_test(1.0 / 60.0, dark);
+}
+
+pub fn scene_design_drawer_fleet(app: &mut DesktopApp) {
+    setup_design_drawer_fleet(app, true);
+}
+
+pub fn scene_design_drawer_fleet_light(app: &mut DesktopApp) {
+    setup_design_drawer_fleet(app, false);
 }
 
 pub fn scene_adjacent_container_session(app: &mut DesktopApp) {
@@ -2331,8 +2352,11 @@ pub fn scene_ai_prod_redaction(app: &mut DesktopApp) {
 
 /// Deterministic in-memory scene: terminal text selection with the lightweight floating
 /// `解释 / 修复` popover showing an inline explanation and fill-only command button.
-pub fn scene_ai_selection_popover(app: &mut DesktopApp) {
+fn setup_ai_selection_popover(app: &mut DesktopApp, dark: bool) {
     let _ids = seed_design_fleet(app);
+    if !dark {
+        app.app_state.shell_ui.theme_mode = ThemeMode::Light;
+    }
     app.host
         .set_pane_host_profile_for_test(PaneId(1), "dev-app-01", Environment::Dev);
     app.host
@@ -2346,12 +2370,12 @@ pub fn scene_ai_selection_popover(app: &mut DesktopApp) {
                 "curl: (7) Failed to connect to 127.0.0.1 port 8080: Connection refused",
                 "ops@dev-app-01:/srv/vard-api$ ",
             ],
-            true,
+            dark,
         ),
     );
     seed_ai_provider(app);
-    app.step_tick_for_test(0.0);
-    app.step_tick_for_test(1.0 / 60.0);
+    app.step_tick_with_dark_for_test(0.0, dark);
+    app.step_tick_with_dark_for_test(1.0 / 60.0, dark);
     let snap = app
         .app_state
         .terminal(PaneId(1))
@@ -2375,21 +2399,37 @@ pub fn scene_ai_selection_popover(app: &mut DesktopApp) {
         );
         surface.ai_popover_finish(false, vec!["ss -ltnp | grep 8080".to_owned()]);
     }
-    app.step_tick_for_test(2.0 / 60.0);
-    app.step_tick_for_test(3.0 / 60.0);
+    app.step_tick_with_dark_for_test(2.0 / 60.0, dark);
+    app.step_tick_with_dark_for_test(3.0 / 60.0, dark);
+}
+
+pub fn scene_ai_selection_popover(app: &mut DesktopApp) {
+    setup_ai_selection_popover(app, true);
+}
+
+pub fn scene_ai_selection_popover_light(app: &mut DesktopApp) {
+    setup_ai_selection_popover(app, false);
 }
 
 /// Deterministic in-memory scene: Settings → `AI 助手` BYOK / local LLM configuration tab.
-pub fn scene_design_settings_ai(app: &mut DesktopApp) {
-    scene_design_main(app);
+fn setup_design_settings_ai(app: &mut DesktopApp, dark: bool) {
+    setup_design_main(app, dark);
     app.app_state.shell_ui.settings_tab = SettingsTab::AiAssistant;
     app.app_state.shell_ui.settings_open = true;
-    app.step_tick_for_test(2.0 / 60.0);
-    app.step_tick_for_test(3.0 / 60.0);
+    app.step_tick_with_dark_for_test(2.0 / 60.0, dark);
+    app.step_tick_with_dark_for_test(3.0 / 60.0, dark);
     seed_ai_provider(app);
     app.app_state.shell_ui.ai_settings.hydrated = false;
     let projection = app.app_state.ai_provider.clone();
     app.app_state.shell_ui.ai_settings.hydrate(&projection);
+}
+
+pub fn scene_design_settings_ai(app: &mut DesktopApp) {
+    setup_design_settings_ai(app, true);
+}
+
+pub fn scene_design_settings_ai_light(app: &mut DesktopApp) {
+    setup_design_settings_ai(app, false);
 }
 
 fn scene_sftp_sync_sample_plan(local_root: PathBuf) -> SftpSyncPlan {

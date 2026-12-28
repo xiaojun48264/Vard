@@ -8,10 +8,13 @@ use app_kernel::{
     TerminalHost, TunnelEvent, TunnelHost, VaultHost, VaultLockState, VaultStatusProjection,
     VaultUnlockMode, WorkspaceHost, WorkspaceSummary,
 };
-use rune::TextEdit;
+use app_kit::EnvironmentTokens;
+use rune::{Env, Runtime, TextEdit};
 use ssh_core::{FleetBatchRequest, FleetTarget, SshAuthMethod, SshConnectConfig};
 use vard_desktop::fleet_view::{FleetResultsModel, FleetUiState};
+use vard_desktop::headless_scenes::{scene_design_drawer_fleet, scene_design_drawer_fleet_light};
 use vard_desktop::tick::{AppState, FrameCtx, TickHost, TickInput, run_tick};
+use vard_desktop::{DesktopApp, view};
 use vt_core::{
     GridPos, PtyOutbound, RenderSnapshot, TerminalKey, TerminalModifiers, VtControl, VtEffectEvent,
 };
@@ -530,4 +533,216 @@ fn fleet_results_track_expansion_cancel_and_diff() {
     let (left, right) = model.diff_text().expect("diff pair resolves");
     assert!(left.contains("connections=42"));
     assert!(right.contains("connections=41"));
+}
+
+type SceneCase = (fn(&mut DesktopApp), bool);
+
+fn settle_fleet_scene(scene: fn(&mut DesktopApp), dark: bool) -> Runtime<DesktopApp> {
+    let mut app = DesktopApp::new_loopback();
+    scene(&mut app);
+    let mut rt = Runtime::new(app, view, (1140.0, 740.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.settle_all();
+    for step in 0..3 {
+        let tick_t = 0.1 + f64::from(step) * 0.05;
+        rt.update(|app, _tx| {
+            app.step_tick_with_dark_for_test(tick_t, dark);
+        });
+        rt.frame(tick_t + 0.05);
+        rt.settle_all();
+    }
+    rt
+}
+
+#[test]
+fn fleet_panel_layout_renders_hosts_results_and_light_theme_contrast() {
+    let scenes: [SceneCase; 2] = [
+        (scene_design_drawer_fleet, true),
+        (scene_design_drawer_fleet_light, false),
+    ];
+    for (scene, dark) in scenes {
+        let rt = settle_fleet_scene(scene, dark);
+        let tokens = EnvironmentTokens::for_environment(Environment::Dev, dark);
+        assert_eq!(
+            rt.state.app_state.active_tokens.dark, dark,
+            "fleet scene must render in the expected theme"
+        );
+
+        for key in [
+            "vard-fleet-filter-input",
+            "vard-fleet-command-input",
+            "vard-fleet-run",
+            "vard-fleet-cancel-run",
+            "vard-fleet-results-table",
+            "vard-fleet-export-JSON",
+            "vard-fleet-export-CSV",
+            "vard-fleet-export-Markdown",
+        ] {
+            assert!(
+                rt.presented(key).is_some(),
+                "fleet panel must render `{key}` in dark={dark}"
+            );
+        }
+
+        let elements = rt.elements();
+        let tables = rt
+            .presented("vard-fleet-results-table")
+            .expect("fleet results table")
+            .0;
+        assert!(
+            tables[2] >= 330.0 && tables[3] >= 118.0,
+            "results table must keep enough room for 3 rows: {tables:?}"
+        );
+        assert!(
+            tables[1] + tables[3] <= 712.0,
+            "results table must not be clipped by the drawer bottom: {tables:?}"
+        );
+
+        // The host list shows 4 full rows without vertical clipping or name truncation.
+        for (id, expected) in [
+            (1, "prod-db-01"),
+            (2, "prod-api-eu"),
+            (3, "prod-k8s-01"),
+            (4, "staging-api-01"),
+        ] {
+            let row = rt
+                .presented(&format!("vard-fleet-target-{id}"))
+                .unwrap_or_else(|| panic!("missing host row {id} in dark={dark}"))
+                .0;
+            assert!(
+                row[3] >= 24.0,
+                "host row {id} must stay comfortable to click, got {row:?}"
+            );
+            let label_key = format!("vard-fleet-target-label-{id}");
+            let label = elements
+                .iter()
+                .find(|el| el.key.as_deref() == Some(label_key.as_str()))
+                .unwrap_or_else(|| panic!("missing host label `{label_key}`"));
+            assert_eq!(label.text.as_deref(), Some(expected));
+            assert_eq!(
+                label.text_color,
+                Some(tokens.terminal_fg),
+                "host name `{expected}` must use an explicit readable theme foreground (dark={dark})"
+            );
+            assert!(
+                !label.text_cut,
+                "host name `{expected}` must not be truncated in the list"
+            );
+            assert!(
+                label.visible[2] >= label.rect[2] - 0.5 && label.visible[3] >= label.rect[3] - 0.5,
+                "host row {id} label is clipped: rect={:?}, visible={:?}",
+                label.rect,
+                label.visible
+            );
+            assert!(
+                label.rect[1] >= row[1] && label.rect[1] + label.rect[3] <= row[1] + row[3] + 0.5,
+                "host label must stay vertically centered inside row {id}: row={row:?}, label={:?}",
+                label.rect
+            );
+        }
+
+        // All 3 result rows remain fully visible, including host names and action buttons.
+        for (id, expected) in [
+            (101, "prod-db-01"),
+            (102, "staging-api-01"),
+            (103, "dev-worker-02"),
+        ] {
+            let key = format!("vard-fleet-result-host-{id}");
+            let host = elements
+                .iter()
+                .find(|el| el.key.as_deref() == Some(key.as_str()))
+                .unwrap_or_else(|| panic!("missing result host `{key}`"));
+            assert_eq!(host.text.as_deref(), Some(expected));
+            assert_eq!(
+                host.text_color,
+                Some(tokens.terminal_fg),
+                "result host `{expected}` must use terminal_fg (dark={dark})"
+            );
+            assert!(
+                !host.text_cut,
+                "result host `{expected}` must not be truncated"
+            );
+            assert!(
+                host.visible[2] >= host.rect[2] - 0.5
+                    && host.visible[3] >= host.rect[3] - 0.5
+                    && host.rect[1] + host.rect[3] <= 712.0,
+                "result host `{expected}` is clipped: rect={:?}, visible={:?}",
+                host.rect,
+                host.visible
+            );
+            assert!(
+                host.text_color != Some(tokens.surface_bg),
+                "result host text must contrast against the table surface in dark={dark}"
+            );
+        }
+        for id in [101, 102, 103] {
+            let key = if id == 103 {
+                "vard-fleet-cancel-103".to_owned()
+            } else {
+                format!("vard-fleet-diff-select-{id}")
+            };
+            let button = elements
+                .iter()
+                .find(|el| el.key.as_deref() == Some(key.as_str()))
+                .unwrap_or_else(|| panic!("missing result action `{key}`"));
+            assert!(
+                button.visible[2] >= button.rect[2] - 0.5
+                    && button.visible[3] >= button.rect[3] - 0.5
+                    && button.rect[1] + button.rect[3] <= 712.0,
+                "result action `{key}` is clipped: rect={:?}, visible={:?}",
+                button.rect,
+                button.visible
+            );
+        }
+
+        // Every table header and body text stays untruncated and explicitly colored.
+        let table_texts = elements
+            .iter()
+            .filter(|el| el.role == "text" && el.path.contains("vard-fleet-results-table"))
+            .collect::<Vec<_>>();
+        assert!(
+            table_texts.len() >= 20,
+            "expected header + 3 rows of table text, got {}",
+            table_texts.len()
+        );
+        for text_el in table_texts {
+            assert!(
+                !text_el.text_cut,
+                "table text `{:?}` is truncated: rect={:?}",
+                text_el.text, text_el.rect
+            );
+            assert!(
+                text_el.text_color.is_some(),
+                "table text `{:?}` must declare an explicit theme color",
+                text_el.text
+            );
+            assert!(
+                text_el.visible[2] > 0.0
+                    && text_el.visible[3] > 0.0
+                    && text_el.rect[1] + text_el.rect[3] <= 712.0,
+                "table text `{:?}` is clipped: rect={:?}, visible={:?}",
+                text_el.text,
+                text_el.rect,
+                text_el.visible
+            );
+        }
+
+        if !dark {
+            let panels = elements
+                .iter()
+                .filter(|el| {
+                    el.path.contains("vard-fleet-filter-input")
+                        || el.path.contains("vard-fleet-command-input")
+                })
+                .collect::<Vec<_>>();
+            assert!(
+                !panels.is_empty(),
+                "light fleet panel must expose its text controls"
+            );
+            assert_ne!(
+                tokens.terminal_fg, tokens.chrome_bg,
+                "light mode primary text must contrast against input/chrome backgrounds"
+            );
+        }
+    }
 }

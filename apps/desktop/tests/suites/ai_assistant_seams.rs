@@ -13,7 +13,8 @@ use app_kernel::{
 };
 use feature_terminal_surface::{
     AI_SELECTION_ATTACH_BTN_KEY, AI_SELECTION_EXPLAIN_BTN_KEY, AI_SELECTION_FIX_BTN_KEY,
-    AI_SELECTION_POPOVER_BODY_KEY, AI_SELECTION_POPOVER_KEY, AiSelectionPopoverAction,
+    AI_SELECTION_HINT_KEY, AI_SELECTION_POPOVER_BODY_KEY, AI_SELECTION_POPOVER_KEY,
+    AI_SELECTION_POPOVER_TITLE_KEY, AI_SELECTION_RESPONSE_KEY, AiSelectionPopoverAction,
 };
 use rune::{Env, Runtime};
 use tempfile::TempDir;
@@ -29,6 +30,7 @@ use vard_desktop::ai_runtime::{AiChatEvent, AiChatRequestSpec, AiRequestKind};
 use vard_desktop::danger_dialog::DangerDialogAction;
 use vard_desktop::headless_scenes::{
     scene_ai_assistant_drawer, scene_ai_prod_redaction, scene_ai_selection_popover,
+    scene_ai_selection_popover_light, scene_design_settings_ai, scene_design_settings_ai_light,
 };
 use vard_desktop::tick::{FrameCtx, TickHost, TickInput, run_tick};
 use vard_desktop::ui_overlays::{RightDrawerTab, SettingsTab};
@@ -900,6 +902,249 @@ fn selection_popover_renders_explain_fix_and_attach_actions_in_rune_tree() {
         );
     }
     let _ = AI_SELECTION_POPOVER_KEY;
+}
+
+type SceneCase = (fn(&mut DesktopApp), bool);
+
+fn settle_ai_scene(scene: fn(&mut DesktopApp), dark: bool) -> Runtime<DesktopApp> {
+    let mut app = DesktopApp::new_loopback();
+    scene(&mut app);
+    let mut rt = Runtime::new(app, view, (1140.0, 740.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.settle_all();
+    // The first layout pass reports pane geometry through `on_layout`; run a few
+    // tick/frame cycles so the selection popover repaints against the settled viewport rect.
+    for step in 0..3 {
+        let tick_t = 0.1 + f64::from(step) * 0.05;
+        rt.update(|app, _tx| {
+            app.step_tick_with_dark_for_test(tick_t, dark);
+        });
+        rt.frame(tick_t + 0.05);
+        rt.settle_all();
+    }
+    rt
+}
+
+#[test]
+fn settings_ai_inputs_are_vertically_centered_in_dark_and_light_themes() {
+    let scenes: [SceneCase; 2] = [
+        (scene_design_settings_ai, true),
+        (scene_design_settings_ai_light, false),
+    ];
+    for (scene, dark) in scenes {
+        let rt = settle_ai_scene(scene, dark);
+        assert_eq!(
+            rt.state.app_state.active_tokens.dark, dark,
+            "settings scene must render in the expected theme"
+        );
+        for key in [
+            SETTINGS_AI_BASE_URL_INPUT_KEY,
+            SETTINGS_AI_MODEL_INPUT_KEY,
+            SETTINGS_AI_TIMEOUT_INPUT_KEY,
+            SETTINGS_AI_API_KEY_INPUT_KEY,
+        ] {
+            let outer = rt
+                .presented(key)
+                .unwrap_or_else(|| panic!("missing AI settings field `{key}` (dark={dark})"))
+                .0;
+            let control_key = format!("{key}-control");
+            let control = rt
+                .presented(&control_key)
+                .unwrap_or_else(|| panic!("missing AI settings control `{control_key}`"))
+                .0;
+            assert!(
+                (outer[3] - 30.0).abs() <= 0.5,
+                "`{key}` outer field height must stay 30px, got {}",
+                outer[3]
+            );
+            assert!(
+                (control[3] - 24.0).abs() <= 0.5,
+                "`{control_key}` TextInput height must stay 24px, got {}",
+                control[3]
+            );
+            let outer_center = outer[1] + outer[3] * 0.5;
+            let control_center = control[1] + control[3] * 0.5;
+            assert!(
+                (outer_center - control_center).abs() <= 0.5,
+                "`{key}` text must be vertically centered: outer={outer:?}, control={control:?}"
+            );
+            assert!(
+                control[1] >= outer[1] + 2.5
+                    && control[1] + control[3] <= outer[1] + outer[3] - 2.5,
+                "`{key}` control must sit inside the field with symmetric breathing room: outer={outer:?}, control={control:?}"
+            );
+            assert!(
+                control[0] >= outer[0] + 7.5
+                    && control[0] + control[2] <= outer[0] + outer[2] - 7.5,
+                "`{key}` control must preserve horizontal padding: outer={outer:?}, control={control:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn selection_popover_redesign_geometry_and_theme_polish_in_dark_and_light() {
+    let scenes: [SceneCase; 2] = [
+        (scene_ai_selection_popover, true),
+        (scene_ai_selection_popover_light, false),
+    ];
+    for (scene, dark) in scenes {
+        let rt = settle_ai_scene(scene, dark);
+        let tokens = app_kit::EnvironmentTokens::for_environment(Environment::Dev, dark);
+        assert_eq!(rt.state.app_state.active_tokens.dark, dark);
+
+        let card = rt
+            .presented(AI_SELECTION_POPOVER_KEY)
+            .expect("selection popover card")
+            .0;
+        let body = rt
+            .presented(AI_SELECTION_POPOVER_BODY_KEY)
+            .expect("selection popover body")
+            .0;
+        assert!(
+            (card[2] - 360.0).abs() <= 1.0,
+            "popover card should keep a readable 360px width, got {card:?}"
+        );
+        assert!(
+            body[0] >= 0.0
+                && body[1] >= 0.0
+                && body[0] + body[2] <= 1140.5
+                && body[1] + body[3] <= 740.5,
+            "popover must stay inside the viewport: {body:?}"
+        );
+        assert!(
+            card[0] >= 400.0 && card[1] >= 150.0 && card[1] <= 210.0,
+            "popover should hang close below the selected terminal row: dark={dark}, card={card:?}"
+        );
+
+        let title = rt
+            .presented(AI_SELECTION_POPOVER_TITLE_KEY)
+            .expect("popover title")
+            .0;
+        assert!(
+            title[0] >= body[0] + 12.0 && title[1] >= body[1] + 10.0,
+            "popover header should preserve inner padding: body={body:?}, title={title:?}"
+        );
+
+        let modes_key = "terminal-ai-selection-modes";
+        let modes = rt.presented(modes_key).expect("mode segmented control").0;
+        let attach = rt
+            .presented(AI_SELECTION_ATTACH_BTN_KEY)
+            .expect("attach button")
+            .0;
+        let explain = rt
+            .presented(AI_SELECTION_EXPLAIN_BTN_KEY)
+            .expect("explain button")
+            .0;
+        let fix = rt
+            .presented(AI_SELECTION_FIX_BTN_KEY)
+            .expect("fix button")
+            .0;
+        assert!(
+            (modes[0] - (body[0] + 12.0)).abs() <= 0.5,
+            "actions row should align to 12px body inset: body={body:?}, modes={modes:?}"
+        );
+        assert!(
+            (modes[1] + modes[3] * 0.5 - (attach[1] + attach[3] * 0.5)).abs() <= 0.5,
+            "mode switch and attach button must share a vertical center: modes={modes:?}, attach={attach:?}"
+        );
+        assert!(
+            modes[3] <= 30.5 && attach[3] <= 30.5 && (attach[3] - 30.0).abs() <= 0.5,
+            "popover action controls should use the compact 30px row height: modes={modes:?}, attach={attach:?}"
+        );
+        assert!(
+            (explain[2] - fix[2]).abs() <= 1.0
+                && (explain[1] + explain[3] * 0.5 - (modes[1] + modes[3] * 0.5)).abs() <= 0.5
+                && (fix[1] + fix[3] * 0.5 - (modes[1] + modes[3] * 0.5)).abs() <= 0.5,
+            "explain/fix tabs must be equal and centered inside the segmented control: explain={explain:?}, fix={fix:?}, modes={modes:?}"
+        );
+        for rect in [modes, attach, explain, fix, title] {
+            assert!(
+                rect[0] >= body[0] && rect[0] + rect[2] <= body[0] + body[2] + 0.5,
+                "popover control overflowed horizontally: rect={rect:?}, body={body:?}"
+            );
+        }
+
+        let response = rt
+            .presented(AI_SELECTION_RESPONSE_KEY)
+            .expect("response card")
+            .0;
+        let commands = rt
+            .presented("terminal-ai-selection-commands")
+            .expect("command row")
+            .0;
+        let fill_button = rt
+            .presented("terminal-ai-selection-fill-0")
+            .expect("fill command button")
+            .0;
+        let hint = rt
+            .presented(AI_SELECTION_HINT_KEY)
+            .expect("fill-only hint")
+            .0;
+        assert!(
+            response[1] >= modes[1] + modes[3] + 4.0
+                && response[1] + response[3] <= commands[1]
+                && commands[1] + commands[3] <= hint[1]
+                && hint[1] + hint[3] <= body[1] + body[3] + 0.5,
+            "popover sections must stack without overlap or clipping: response={response:?}, commands={commands:?}, hint={hint:?}, body={body:?}"
+        );
+        assert!(
+            fill_button[0] + fill_button[2] <= commands[0] + commands[2] + 0.5
+                && fill_button[1] + fill_button[3] <= commands[1] + commands[3] + 0.5,
+            "fill command button must stay inside its command row: button={fill_button:?}, commands={commands:?}"
+        );
+
+        let elements = rt.elements();
+        let card_el = elements
+            .iter()
+            .find(|el| el.key.as_deref() == Some(AI_SELECTION_POPOVER_KEY))
+            .expect("presented popover card element");
+        assert_eq!(
+            card_el.fill, tokens.elevated_bg,
+            "popover surface must use elevated_bg in dark={dark}"
+        );
+        assert!(
+            card_el.radius >= 5.5,
+            "popover surface should keep soft rounded corners, got {}",
+            card_el.radius
+        );
+        let title_el = elements
+            .iter()
+            .find(|el| el.key.as_deref() == Some(AI_SELECTION_POPOVER_TITLE_KEY))
+            .expect("presented popover title element");
+        assert_eq!(
+            title_el.text_color,
+            Some(tokens.terminal_fg),
+            "popover title must use primary terminal text color in dark={dark}"
+        );
+        let response_el = elements
+            .iter()
+            .find(|el| el.role == "text" && el.path.contains(AI_SELECTION_RESPONSE_KEY))
+            .expect("presented popover response text");
+        assert_eq!(
+            response_el.text_color,
+            Some(tokens.terminal_fg),
+            "response text must stay readable in dark={dark}"
+        );
+        assert!(!response_el.text_cut, "response text must not be truncated");
+        let hint_el = elements
+            .iter()
+            .find(|el| el.role == "text" && el.path.contains(AI_SELECTION_HINT_KEY))
+            .expect("presented fill-only hint");
+        assert_eq!(
+            hint_el.text_color,
+            Some(tokens.fg_muted),
+            "hint must stay a muted secondary label in dark={dark}"
+        );
+        let response_col_el = elements
+            .iter()
+            .find(|el| el.key.as_deref() == Some(AI_SELECTION_RESPONSE_KEY))
+            .expect("presented response card element");
+        assert_eq!(
+            response_col_el.fill, tokens.chrome_bg,
+            "response card should sit on chrome_bg inside the elevated popover"
+        );
+    }
 }
 
 #[test]

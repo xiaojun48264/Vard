@@ -834,22 +834,30 @@ pub fn build_ai_settings_tab(
             .gap(4.0)
             .child(text(label).font(label_style).color(tokens.fg_secondary))
             .child(
-                el().key(key)
+                row()
+                    .key(key)
                     .w_full()
                     .h(30.0)
                     .px(8.0)
+                    .items_center()
                     .radius(5.0)
                     .fill(tokens.chrome_bg)
                     .border(1.0, tokens.border_strong)
                     .child(
-                        input
-                            .on_edit(field)
-                            .on_change(|app: &mut DesktopApp, _tx: &mut Tx| {
-                                let form = &mut app.app_state.shell_ui.ai_settings;
-                                form.validation_error = None;
-                                form.notice = None;
-                            })
-                            .build(&tokens.kit),
+                        el().key(format!("{key}-control"))
+                            .w(0.0)
+                            .grow(1.0)
+                            .min_w(0.0)
+                            .child(
+                                input
+                                    .on_edit(field)
+                                    .on_change(|app: &mut DesktopApp, _tx: &mut Tx| {
+                                        let form = &mut app.app_state.shell_ui.ai_settings;
+                                        form.validation_error = None;
+                                        form.notice = None;
+                                    })
+                                    .build(&tokens.kit),
+                            ),
                     ),
             )
     };
@@ -1001,36 +1009,44 @@ pub fn build_ai_settings_tab(
                         ),
                 )
                 .child(
-                    el().key(SETTINGS_AI_API_KEY_INPUT_KEY)
+                    row()
+                        .key(SETTINGS_AI_API_KEY_INPUT_KEY)
                         .w_full()
                         .h(30.0)
                         .px(8.0)
+                        .items_center()
                         .radius(5.0)
                         .fill(tokens.chrome_bg)
                         .border(1.0, tokens.border_strong)
                         .child(
-                            TextInput::new(&form.api_key_edit)
-                                .label("访问密钥")
-                                .placeholder(if projection.has_api_key {
-                                    "已保存（留空保持不变）"
-                                } else {
-                                    "输入访问密钥（本地 Ollama 可留空）"
-                                })
-                                .plain()
-                                .secure()
-                                .width(None)
-                                .height(24.0)
-                                .text_style(input_style)
-                                .on_edit(|app: &mut DesktopApp| {
-                                    &mut app.app_state.shell_ui.ai_settings.api_key_edit
-                                })
-                                .on_change(|app: &mut DesktopApp, _tx: &mut Tx| {
-                                    let form = &mut app.app_state.shell_ui.ai_settings;
-                                    form.clear_api_key = false;
-                                    form.validation_error = None;
-                                    form.notice = None;
-                                })
-                                .build(&tokens.kit),
+                            el().key(format!("{SETTINGS_AI_API_KEY_INPUT_KEY}-control"))
+                                .w(0.0)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .child(
+                                    TextInput::new(&form.api_key_edit)
+                                        .label("访问密钥")
+                                        .placeholder(if projection.has_api_key {
+                                            "已保存（留空保持不变）"
+                                        } else {
+                                            "输入访问密钥（本地 Ollama 可留空）"
+                                        })
+                                        .plain()
+                                        .secure()
+                                        .width(None)
+                                        .height(24.0)
+                                        .text_style(input_style)
+                                        .on_edit(|app: &mut DesktopApp| {
+                                            &mut app.app_state.shell_ui.ai_settings.api_key_edit
+                                        })
+                                        .on_change(|app: &mut DesktopApp, _tx: &mut Tx| {
+                                            let form = &mut app.app_state.shell_ui.ai_settings;
+                                            form.clear_api_key = false;
+                                            form.validation_error = None;
+                                            form.notice = None;
+                                        })
+                                        .build(&tokens.kit),
+                                ),
                         ),
                 ),
         )
