@@ -10,13 +10,13 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use app_kernel::audit::AuditKind;
 use app_kernel::{
     AppCommand, AppEvent, ClosePaneOutcome, CloseTabOutcome, CreateTabOutcome, DetachedWindowId,
-    Environment, GroupId, HostDraft, HostExplorerHost, HostGroupSummary, HostId, HostSummary,
-    KnownHostEntrySummary, LOCAL_SHELL_HOST_ID, MetricsHost, MetricsSample, MetricsTarget,
-    OpenHostTarget, PaneId, PaneSummary, PersistTarget, PtySendResult, ReattachTabOutcome,
-    SelectionExtractPurpose, SftpEvent, SftpHost, SnippetDraft, SnippetId, SnippetSummary,
-    SnippetsHost, SplitAxis, SplitId, SplitPaneOutcome, SshKeySummary, TabId, TabSummary,
-    TearOffTabOutcome, TerminalAppearanceSettings, TerminalHost, TunnelDraft, TunnelEvent,
-    TunnelHost, TunnelId, TunnelSpec, UpdateEvent, UpdateSettings, VaultHost,
+    Environment, FleetHostResult, GroupId, HostDraft, HostExplorerHost, HostGroupSummary, HostId,
+    HostSummary, KnownHostEntrySummary, LOCAL_SHELL_HOST_ID, MetricsHost, MetricsSample,
+    MetricsTarget, OpenHostTarget, PaneId, PaneSummary, PersistTarget, PtySendResult,
+    ReattachTabOutcome, SelectionExtractPurpose, SftpEvent, SftpHost, SnippetDraft, SnippetId,
+    SnippetSummary, SnippetsHost, SplitAxis, SplitId, SplitPaneOutcome, SshKeySummary, TabId,
+    TabSummary, TearOffTabOutcome, TerminalAppearanceSettings, TerminalHost, TunnelDraft,
+    TunnelEvent, TunnelHost, TunnelId, TunnelSpec, UpdateEvent, UpdateSettings, VaultHost,
     VaultStatusProjection, WorkspaceHost, WorkspaceLayout, WorkspaceSummary,
     WorkspaceVisibilityDiff,
 };
@@ -25,9 +25,9 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use parking_lot::Mutex;
 use rune::Waker;
 use ssh_core::{
-    AuthChallenge, LocalLoopbackPty, LocalShellConfig, LocalShellPty, NetworkRecoveryEvent,
-    NetworkRecoveryFeed, NetworkRecoveryMonitor, PooledTransportHandle, SshEvent, TransportKey,
-    spawn_pty_output_tap,
+    AuthChallenge, FleetBatchHandle, FleetBatchRequest, LocalLoopbackPty, LocalShellConfig,
+    LocalShellPty, NetworkRecoveryEvent, NetworkRecoveryFeed, NetworkRecoveryMonitor,
+    PooledTransportHandle, SshEvent, TransportKey, spawn_pty_output_tap,
 };
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
@@ -294,6 +294,7 @@ pub struct DesktopHost {
     client_import: crate::client_import::ClientImportRuntime,
     extra_host_labels: HashMap<HostId, String>,
     session_bridge: Option<DesktopSessionBridge>,
+    fleet_batches: Vec<FleetBatchHandle>,
     network_recovery: Option<(NetworkRecoveryMonitor, NetworkRecoveryFeed)>,
     tmux_controls: HashMap<PaneId, TmuxControlState>,
     tmux_test_events: VecDeque<(PaneId, TmuxControlEvent)>,
@@ -312,6 +313,41 @@ pub struct DesktopHost {
 }
 
 impl DesktopHost {
+    /// Queues a Fleet Batch Run on the shared SSH runtime. This method only creates bounded
+    /// channels and background tasks, so it is safe to call from `React`.
+    pub fn start_fleet_batch(&mut self, request: FleetBatchRequest) -> Result<(), String> {
+        let bridge = self
+            .session_bridge
+            .as_ref()
+            .ok_or_else(|| "SSH 会话服务尚未启动".to_owned())?;
+        self.fleet_batches.push(bridge.start_fleet_batch(request));
+        Ok(())
+    }
+
+    /// Non-blocking `Ingest` drain of completed Fleet Batch Run rows.
+    pub fn drain_fleet_results(&mut self) -> Vec<FleetHostResult> {
+        let mut results = Vec::new();
+        for batch in &mut self.fleet_batches {
+            while let Ok(result) = batch.rx_results.try_recv() {
+                self.audit.record(
+                    &result.host_label,
+                    result.environment,
+                    AuditKind::FleetBatchRun,
+                );
+                results.push(result);
+            }
+        }
+        self.fleet_batches
+            .retain(|batch| !batch.rx_results.is_closed() || !batch.rx_results.is_empty());
+        results
+    }
+
+    pub fn cancel_fleet_batches(&self) {
+        for batch in &self.fleet_batches {
+            batch.cancel();
+        }
+    }
+
     /// Creates an empty native workspace wired to the user's **Vault** without spawning any fake
     /// `local-dev` loopback tab (used for real-server desktop startup).
     pub fn new_empty_with_vault(vault_config: VaultBootstrapConfig) -> Self {
@@ -356,6 +392,7 @@ impl DesktopHost {
             client_import: crate::client_import::ClientImportRuntime::new(waker_for_client_import),
             extra_host_labels: HashMap::new(),
             session_bridge: None,
+            fleet_batches: Vec::new(),
             network_recovery: None,
             tmux_controls: HashMap::new(),
             tmux_test_events: VecDeque::new(),
@@ -501,6 +538,7 @@ impl DesktopHost {
             client_import: crate::client_import::ClientImportRuntime::new(waker_for_client_import),
             extra_host_labels: HashMap::new(),
             session_bridge: None,
+            fleet_batches: Vec::new(),
             network_recovery: None,
             tmux_controls: HashMap::new(),
             tmux_test_events: VecDeque::new(),
@@ -703,6 +741,7 @@ impl DesktopHost {
             client_import: crate::client_import::ClientImportRuntime::new(waker_for_client_import),
             extra_host_labels: HashMap::new(),
             session_bridge: None,
+            fleet_batches: Vec::new(),
             network_recovery: None,
             tmux_controls: HashMap::new(),
             tmux_test_events: VecDeque::new(),
@@ -836,6 +875,7 @@ impl DesktopHost {
             client_import: crate::client_import::ClientImportRuntime::new(waker_for_client_import),
             extra_host_labels,
             session_bridge: Some(bridge),
+            fleet_batches: Vec::new(),
             network_recovery: None,
             tmux_controls: HashMap::new(),
             tmux_test_events: VecDeque::new(),
@@ -2708,6 +2748,9 @@ impl SnippetsHost for DesktopHost {
 }
 
 impl TickHost for DesktopHost {
+    fn drain_fleet_results(&mut self) -> Vec<FleetHostResult> {
+        DesktopHost::drain_fleet_results(self)
+    }
     fn start_client_import_parse(
         &mut self,
         source: vault_core::ClientImportSource,

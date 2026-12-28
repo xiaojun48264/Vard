@@ -338,6 +338,7 @@ pub enum RightDrawerTab {
     Sftp,
     Tunnels,
     Snippets,
+    Fleet,
     AiAssistant,
 }
 

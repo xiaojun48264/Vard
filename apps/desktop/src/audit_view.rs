@@ -58,6 +58,7 @@ pub fn audit_kind_btn_key(kind: AuditKind) -> &'static str {
         AuditKind::KnownHostOverride => "vard-audit-kind-known-host-override",
         AuditKind::AgentForwardApproved => "vard-audit-kind-agent-forward-approved",
         AuditKind::AgentForwardRejected => "vard-audit-kind-agent-forward-rejected",
+        AuditKind::FleetBatchRun => "vard-audit-kind-fleet-batch-run",
     }
 }
 
@@ -1792,6 +1793,7 @@ fn kind_badge_colors(kind: AuditKind, tokens: &EnvironmentTokens) -> (Color, Col
         }
         AuditKind::TunnelStarted => (tokens.ok_bg, tokens.ok_fg),
         AuditKind::TunnelStopped => (tokens.active_bg, tokens.fg_secondary),
+        AuditKind::FleetBatchRun => (tokens.active_bg, tokens.fg_secondary),
     }
 }
 

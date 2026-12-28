@@ -364,6 +364,10 @@ pub trait TickHost:
     fn drain_ai_events(&mut self) -> Vec<crate::ai_runtime::AiChatEvent> {
         Vec::new()
     }
+    /// Non-blocking drain of Fleet Batch Run rows produced by the background SSH runtime.
+    fn drain_fleet_results(&mut self) -> Vec<app_kernel::FleetHostResult> {
+        Vec::new()
+    }
     /// Dispatches a non-blocking OS desktop notification for a completed background command.
     fn send_desktop_notification(&mut self, _pane_id: PaneId, _title: String, _body: String) {}
     fn pop_command(&mut self) -> Option<AppCommand>;
@@ -888,6 +892,7 @@ pub struct AppState {
     pub metrics_bar: MetricsBarState,
     pub port_forward: PortForwardState,
     pub snippets: SnippetsState,
+    pub fleet_results: crate::fleet_view::FleetResultsModel,
     pub ai_provider: app_kernel::AiProviderProjection,
     pub ai_assistant: Box<crate::ai_assistant::AiAssistantState>,
     pub shell_ui: DesktopShellUi,
@@ -1001,6 +1006,7 @@ impl AppState {
             metrics_bar: MetricsBarState::new(),
             port_forward: PortForwardState::new(),
             snippets: SnippetsState::new(),
+            fleet_results: crate::fleet_view::FleetResultsModel::default(),
             ai_provider: app_kernel::AiProviderProjection::default(),
             ai_assistant: Box::default(),
             shell_ui: DesktopShellUi::new(),
@@ -1531,6 +1537,12 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
     // Non-blocking drain of streaming AI worker events (drawer + inline selection popover).
     for event in host.drain_ai_events() {
         changed |= apply_ai_chat_event(state, event);
+    }
+
+    for result in host.drain_fleet_results() {
+        state.fleet_results.apply_result(result.clone());
+        TerminalHost::emit_event(host, AppEvent::FleetResultReady { result });
+        changed = true;
     }
 
     for (pane_id, output) in host.drain_completed_last_command_outputs() {
@@ -5374,6 +5386,15 @@ fn route_command(
                 None
             } else {
                 Some(RightDrawerTab::Snippets)
+            };
+            set_active_right_drawer_tab(state, host, next);
+            true
+        }
+        AppCommand::ToggleFleetPanel => {
+            let next = if state.shell_ui.right_drawer_tab == Some(RightDrawerTab::Fleet) {
+                None
+            } else {
+                Some(RightDrawerTab::Fleet)
             };
             set_active_right_drawer_tab(state, host, next);
             true

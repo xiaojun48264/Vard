@@ -7,13 +7,13 @@
 use std::path::PathBuf;
 
 use app_kernel::{
-    AppCommand, ChallengeId, CommandBatchSource, DiskUsageSample, Environment, GroupId, HostDraft,
-    HostId, MetricsSample, MetricsStatus, PaneId, PluginCapability, PluginManifest, ProcessSample,
-    SftpEditConflict, SftpEditId, SftpEditStatus, SftpEntry, SftpEntryKind, SftpEvent,
-    SftpSyncAction, SftpSyncEntry, SftpSyncPlan, SftpTransferDirection, SftpTransferId,
-    SftpTransferItem, SftpTransferStatus, SnippetDraft, SplitAxis, TabId, TunnelDraft, TunnelKind,
-    UpdateChannel, UpdateKind, UpdatePhase, UpdateSettings, VaultHost, VaultLockState,
-    VaultUnlockMode, WorkspaceHost,
+    AppCommand, ChallengeId, CommandBatchSource, DiskUsageSample, Environment, FleetHostResult,
+    FleetRunStatus, GroupId, HostDraft, HostId, MetricsSample, MetricsStatus, PaneId,
+    PluginCapability, PluginManifest, ProcessSample, SftpEditConflict, SftpEditId, SftpEditStatus,
+    SftpEntry, SftpEntryKind, SftpEvent, SftpSyncAction, SftpSyncEntry, SftpSyncPlan,
+    SftpTransferDirection, SftpTransferId, SftpTransferItem, SftpTransferStatus, SnippetDraft,
+    SplitAxis, TabId, TunnelDraft, TunnelKind, UpdateChannel, UpdateKind, UpdatePhase,
+    UpdateSettings, VaultHost, VaultLockState, VaultUnlockMode, WorkspaceHost,
 };
 use bytes::Bytes;
 use feature_host_explorer::HostExplorerAction;
@@ -59,6 +59,7 @@ pub static HEADLESS_SCENES: &[HeadlessSceneEntry] = &[
     ("design-drawer-sftp", scene_design_drawer_sftp),
     ("design-drawer-tunnels", scene_design_drawer_tunnels),
     ("design-drawer-snippets", scene_design_drawer_snippets),
+    ("design-drawer-fleet", scene_design_drawer_fleet),
     ("design-conn-connecting", scene_design_conn_connecting),
     ("design-conn-failed", scene_design_conn_failed),
     ("design-palette", scene_design_palette),
@@ -1340,6 +1341,54 @@ pub fn scene_design_drawer_snippets(app: &mut DesktopApp) {
         .push_input(TickInput::Command(AppCommand::ToggleSnippetsPanel));
     app.step_tick_for_test(4.0 / 60.0);
     app.step_tick_for_test(5.0 / 60.0);
+}
+
+pub fn scene_design_drawer_fleet(app: &mut DesktopApp) {
+    scene_design_main(app);
+    for (id, label, env, status, code, stdout, stderr) in [
+        (
+            101,
+            "prod-db-01",
+            Environment::Prod,
+            FleetRunStatus::Succeeded,
+            Some(0),
+            "healthy\nconnections=42",
+            "",
+        ),
+        (
+            102,
+            "staging-api-01",
+            Environment::Staging,
+            FleetRunStatus::Failed,
+            Some(1),
+            "",
+            "deployment failed",
+        ),
+        (
+            103,
+            "dev-worker-02",
+            Environment::Dev,
+            FleetRunStatus::Running,
+            None,
+            "streaming output",
+            "",
+        ),
+    ] {
+        app.app_state.fleet_results.apply_result(FleetHostResult {
+            host_id: HostId(id),
+            host_label: label.to_owned(),
+            environment: env,
+            status,
+            exit_code: code,
+            elapsed_ms: 1_240,
+            stdout: stdout.to_owned(),
+            stderr: stderr.to_owned(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        });
+    }
+    app.app_state.shell_ui.right_drawer_tab = Some(crate::ui_overlays::RightDrawerTab::Fleet);
+    app.step_tick_for_test(1.0 / 60.0);
 }
 
 pub fn scene_design_conn_connecting(app: &mut DesktopApp) {
