@@ -308,3 +308,10 @@ pub static DOWNLOAD: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M8 3v7.5M5 8L8 11L11 8M3 12.8h10" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
+
+/// AI assistant sparkle / terminal chip icon (right drawer `AI 助手` tab + topbar trigger).
+pub static AI_ASSISTANT: Icon = Icon {
+    name: "vard-ai-assistant",
+    view: 16.0,
+    body: r#"<path d="M8 2.2l1.35 3.45L12.8 7l-3.45 1.35L8 11.8 6.65 8.35 3.2 7l3.45-1.35L8 2.2Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M12.2 10.4l.6 1.5 1.5.6-1.5.6-.6 1.5-.6-1.5-1.5-.6 1.5-.6.6-1.5Z" fill="currentColor"/>"#,
+};

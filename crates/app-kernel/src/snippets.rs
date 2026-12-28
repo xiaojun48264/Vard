@@ -43,6 +43,9 @@ pub enum CommandBatchSource {
     TerminalEnter,
     /// Controlled `auto-expect` automated response (always inspected by **Danger Guard**).
     AutoExpect,
+    /// Fill-only AI-proposed command insertion (always inspected by **Danger Guard**; never
+    /// appends Enter).
+    AiFill,
 }
 
 /// Narrow non-generic host interface for `feature-snippets` (`ADR-0003`, Red Line #2).

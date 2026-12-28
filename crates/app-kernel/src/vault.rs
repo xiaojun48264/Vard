@@ -613,6 +613,11 @@ pub trait VaultHost {
     fn sync_target_settings(&self) -> Option<VaultSyncTargetSettings> {
         None
     }
+    /// Read-only projection of persisted AI provider settings plus whether an encrypted API key
+    /// is stored (the key itself is never exposed through this projection).
+    fn ai_provider_projection(&self) -> crate::AiProviderProjection {
+        crate::AiProviderProjection::default()
+    }
     fn set_sync_target_settings(
         &mut self,
         _target: Option<VaultSyncTargetSettings>,

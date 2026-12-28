@@ -256,6 +256,16 @@ pub enum TickInput {
     SaveSelectionAsSnippet {
         text: String,
     },
+    AiAssistant(crate::ai_assistant::AiAssistantAction),
+    AiSelectionAction {
+        pane_id: PaneId,
+        action: feature_terminal_surface::AiSelectionPopoverAction,
+    },
+    AiSelectionExtracted {
+        pane_id: PaneId,
+        purpose: SelectionExtractPurpose,
+        text: String,
+    },
     ConfirmUpdateRestart,
     CancelUpdateRestart,
     WindowFocusChanged(bool),
@@ -324,6 +334,32 @@ pub trait TickHost:
     }
     /// Non-blocking drain of completed `CopyLastCommandOutput` replies.
     fn drain_completed_last_command_outputs(&mut self) -> Vec<(PaneId, Option<String>)> {
+        Vec::new()
+    }
+    /// Requests the last completed OSC 133 command output for AI context assembly (does not copy
+    /// to the clipboard or emit a notice).
+    fn request_ai_last_command_output(&mut self, _pane_id: PaneId) -> bool {
+        false
+    }
+    /// Non-blocking drain of AI-context last-command-output replies.
+    fn drain_ai_last_command_outputs(&mut self) -> Vec<(PaneId, Option<String>)> {
+        Vec::new()
+    }
+    /// Submits an off-UI-thread OpenAI-compatible chat request to the background AI worker.
+    fn submit_ai_chat(
+        &mut self,
+        _spec: crate::ai_runtime::AiChatRequestSpec,
+    ) -> Result<u64, String> {
+        Err("AI 助手后台服务不可用。".to_owned())
+    }
+    /// Requests cancellation of an in-flight AI request.
+    fn cancel_ai_chat(&mut self, _request_id: u64) -> bool {
+        false
+    }
+    /// Cancels all in-flight AI requests (Vault lock / shutdown).
+    fn cancel_all_ai_chat(&mut self) {}
+    /// Non-blocking drain of streaming AI worker events (`Ingest`).
+    fn drain_ai_events(&mut self) -> Vec<crate::ai_runtime::AiChatEvent> {
         Vec::new()
     }
     /// Dispatches a non-blocking OS desktop notification for a completed background command.
@@ -841,6 +877,8 @@ pub struct AppState {
     pub metrics_bar: MetricsBarState,
     pub port_forward: PortForwardState,
     pub snippets: SnippetsState,
+    pub ai_provider: app_kernel::AiProviderProjection,
+    pub ai_assistant: Box<crate::ai_assistant::AiAssistantState>,
     pub shell_ui: DesktopShellUi,
     pub audit_view: crate::audit_view::AuditViewState,
     pub terminal_appearance: TerminalAppearanceSettings,
@@ -952,6 +990,8 @@ impl AppState {
             metrics_bar: MetricsBarState::new(),
             port_forward: PortForwardState::new(),
             snippets: SnippetsState::new(),
+            ai_provider: app_kernel::AiProviderProjection::default(),
+            ai_assistant: Box::default(),
             shell_ui: DesktopShellUi::new(),
             audit_view: crate::audit_view::AuditViewState::default(),
             terminal_appearance: TerminalAppearanceSettings::default(),
@@ -1439,8 +1479,44 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
                     .pending_inputs
                     .push_back(TickInput::SaveSelectionAsSnippet { text });
             }
+            SelectionExtractPurpose::AiExplain
+            | SelectionExtractPurpose::AiFix
+            | SelectionExtractPurpose::AiAttachToAssistant => {
+                state
+                    .pending_inputs
+                    .push_back(TickInput::AiSelectionExtracted {
+                        pane_id,
+                        purpose,
+                        text,
+                    });
+            }
         }
         changed = true;
+    }
+
+    // Non-blocking drain of AI-context last-command-output replies (never touches clipboard).
+    for (pane_id, output) in host.drain_ai_last_command_outputs() {
+        match output {
+            Some(text) if !text.trim().is_empty() => {
+                let bounded = text
+                    .chars()
+                    .take(app_kernel::MAX_AI_MESSAGE_CHARS)
+                    .collect::<String>();
+                state
+                    .ai_assistant
+                    .last_command_outputs
+                    .insert(pane_id, bounded);
+            }
+            _ => {
+                state.ai_assistant.last_command_outputs.remove(&pane_id);
+            }
+        }
+        changed = true;
+    }
+
+    // Non-blocking drain of streaming AI worker events (drawer + inline selection popover).
+    for event in host.drain_ai_events() {
+        changed |= apply_ai_chat_event(state, event);
     }
 
     for (pane_id, output) in host.drain_completed_last_command_outputs() {
@@ -1617,6 +1693,7 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         let locked_transition =
             state.vault_status.lock_state.is_unlocked() && !latest_vault.lock_state.is_unlocked();
         if locked_transition {
+            host.cancel_all_ai_chat();
             reset_ui_on_vault_lock(state);
         } else if !latest_vault.lock_state.is_unlocked() {
             state.vault_dirty_since = None;
@@ -1803,6 +1880,15 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
                 state.prod_read_only_default = host_prod_read_only_default;
                 changed = true;
             }
+        }
+        let host_ai_provider = host.ai_provider_projection();
+        if state.ai_provider != host_ai_provider {
+            state.ai_provider = host_ai_provider;
+            changed = true;
+        }
+        if !state.shell_ui.ai_settings.hydrated {
+            state.shell_ui.ai_settings.hydrate(&state.ai_provider);
+            changed = true;
         }
     }
     let launcher_version = host.updater_launcher_version();
@@ -2077,6 +2163,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
     // Apply any metrics target derived purely in Phase 2 (`Derive`) via side-effecting React sync.
     changed |= reconcile_metrics_collection(state, host);
     changed |= reconcile_auto_expect_output_streaming(state, host);
+    changed |= reconcile_ai_context(state, host);
     changed |= reconcile_osc52_read_gates(state, host);
     if state.pending_terminal_appearance_sync {
         state.pending_terminal_appearance_sync = false;
@@ -2285,6 +2372,10 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.snippets.captures_input() {
                     host.record_vault_activity(frame.now_secs);
                     state.snippets.react_key(&key, mods, host)
+                } else if state.ai_assistant.composer_focused {
+                    // AI drawer composer owns text focus: consume keys here so they never leak to PTY.
+                    host.record_vault_activity(frame.now_secs);
+                    true
                 } else if key == TerminalKey::Escape && state.shell_ui.close_topmost_overlay() {
                     true
                 } else if (mods.ctrl && mods.shift || mods.super_key)
@@ -2427,6 +2518,9 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.snippets.captures_input() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.snippets.react_paste(&text, host);
+                } else if state.ai_assistant.composer_focused {
+                    host.record_vault_activity(frame.now_secs);
+                    changed |= state.ai_assistant.append_composer_text(&text);
                 } else if state
                     .focused_terminal()
                     .is_some_and(TerminalSurfaceState::is_find_capturing)
@@ -2444,6 +2538,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     && !state.sftp.captures_input()
                     && !state.port_forward.is_form_open()
                     && !state.snippets.captures_input()
+                    && !state.ai_assistant.composer_focused
                     && !state
                         .focused_terminal()
                         .is_some_and(TerminalSurfaceState::is_find_capturing)
@@ -2488,6 +2583,9 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.snippets.captures_input() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.snippets.react_ime_commit(&text, host);
+                } else if state.ai_assistant.composer_focused {
+                    host.record_vault_activity(frame.now_secs);
+                    changed |= state.ai_assistant.append_composer_text(&text);
                 } else if state
                     .focused_terminal()
                     .is_some_and(TerminalSurfaceState::is_find_capturing)
@@ -2514,6 +2612,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     if !state.snippets.is_editor_open() && state.snippets.captures_input() {
                         state.snippets.set_input_focused(false);
                     }
+                    state.ai_assistant.composer_focused = false;
                     state.sftp.blur_inline_inputs();
                     if let Some(surface) = state.focused_terminal_mut() {
                         host.record_vault_activity(frame.now_secs);
@@ -2584,6 +2683,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     if !state.snippets.is_editor_open() && state.snippets.captures_input() {
                         state.snippets.set_input_focused(false);
                     }
+                    state.ai_assistant.composer_focused = false;
                     state.sftp.blur_inline_inputs();
                     host.record_vault_activity(frame.now_secs);
                     if state.focused_pane_id != Some(pane_id) {
@@ -2856,6 +2956,31 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 if vault_unlocked && !state.has_security_modal() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.snippets.react_action(action, host);
+                }
+            }
+            TickInput::AiAssistant(action) => {
+                if vault_unlocked && !state.has_security_modal() {
+                    host.record_vault_activity(frame.now_secs);
+                    changed |= handle_ai_assistant_action(state, host, action, frame.now_secs);
+                }
+            }
+            TickInput::AiSelectionAction { pane_id, action } => {
+                if vault_unlocked
+                    && !state.has_blocking_modal()
+                    && let Some(surface) = state.terminal_mut(pane_id)
+                {
+                    host.record_vault_activity(frame.now_secs);
+                    changed |= surface.react_ai_selection_action(action, host);
+                }
+            }
+            TickInput::AiSelectionExtracted {
+                pane_id,
+                purpose,
+                text,
+            } => {
+                if vault_unlocked {
+                    host.record_vault_activity(frame.now_secs);
+                    changed |= handle_ai_selection_extracted(state, host, pane_id, purpose, text);
                 }
             }
             TickInput::SaveSelectionAsSnippet { text } => {
@@ -3529,6 +3654,8 @@ fn reset_ui_on_vault_lock(state: &mut AppState) {
         .plugin_settings_ui
         .pending_trust_dialog_target = None;
     state.shell_ui.keybinds_ui.clear_transient();
+    state.shell_ui.ai_settings.reset_all();
+    state.ai_assistant.reset_on_vault_lock();
     state.shell_ui.recording_toast = None;
     state.shell_ui.update_restart_confirm = None;
 }
@@ -4567,6 +4694,7 @@ fn route_command(
         | AppCommand::ExportManagedSshConfig
         | AppCommand::SetManagedSshConfigExport { .. }
         | AppCommand::SetSyncRightDrawerAcrossTabs { .. }
+        | AppCommand::SetAiProviderSettings { .. }
         | AppCommand::ExportEncryptedBackup { .. }
         | AppCommand::ImportEncryptedBackup { .. }
         | AppCommand::RefreshSshKeyManager
@@ -4603,11 +4731,25 @@ fn route_command(
                 _ => None,
             };
             if matches!(cmd, AppCommand::LockVault) {
+                host.cancel_all_ai_chat();
                 reset_ui_on_vault_lock(state);
             }
+            let is_ai_settings = matches!(cmd, AppCommand::SetAiProviderSettings { .. });
             let handled = host.handle_vault_command(cmd, now_secs);
             state.vault_status = host.vault_status();
             state.vault_unlock_in_flight = host.vault_unlock_in_flight();
+            if is_ai_settings {
+                state.ai_provider = host.ai_provider_projection();
+                let ai_error = state.vault_status.last_error.clone();
+                let form = &mut state.shell_ui.ai_settings;
+                if let Some(err) = ai_error {
+                    form.validation_error = Some(err);
+                    form.notice = None;
+                } else {
+                    form.validation_error = None;
+                    form.notice = Some("AI 助手配置已保存。".to_owned());
+                }
+            }
             let latest_prod_read_only_default = host.prod_read_only_default();
             if state.prod_read_only_default != latest_prod_read_only_default {
                 state.prod_read_only_default = latest_prod_read_only_default;
@@ -5022,6 +5164,38 @@ fn route_command(
         }
         AppCommand::CloseRightDrawer => {
             set_active_right_drawer_tab(state, host, None);
+            true
+        }
+        AppCommand::ToggleAiAssistantPanel => {
+            let next = if state.shell_ui.right_drawer_tab == Some(RightDrawerTab::AiAssistant) {
+                None
+            } else {
+                Some(RightDrawerTab::AiAssistant)
+            };
+            set_active_right_drawer_tab(state, host, next);
+            true
+        }
+        AppCommand::AiFillCommand { pane_id, command } => {
+            handle_ai_fill_command(state, host, pane_id, command, now_secs)
+        }
+        AppCommand::AiCancelRequest => {
+            if let Some(request_id) = state.ai_assistant.streaming_request_id {
+                if host.cancel_ai_chat(request_id) {
+                    state.ai_assistant.notice = Some("正在取消生成…".to_owned());
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+        AppCommand::AiRemoveContextChip { id } => state.ai_assistant.remove_context_chip(id),
+        AppCommand::AiClearConversation => {
+            if let Some(request_id) = state.ai_assistant.streaming_request_id {
+                let _ = host.cancel_ai_chat(request_id);
+            }
+            state.ai_assistant.clear_conversation();
             true
         }
         AppCommand::ReconnectHost { host_id } => {
@@ -5767,6 +5941,9 @@ fn apply_right_drawer_tab(
         state.snippets.toggle_panel();
     }
     state.shell_ui.right_drawer_tab = target;
+    if target != Some(RightDrawerTab::AiAssistant) {
+        state.ai_assistant.composer_focused = false;
+    }
     state.sftp_inspector.set_open(target.is_some());
 }
 
@@ -5808,6 +5985,479 @@ fn sync_right_drawer_for_active_tab(state: &mut AppState, host: &mut dyn TickHos
             .flatten()
     };
     apply_right_drawer_tab(state, host, target);
+}
+
+fn apply_ai_chat_event(state: &mut AppState, event: crate::ai_runtime::AiChatEvent) -> bool {
+    use crate::ai_runtime::AiChatEvent;
+    match event {
+        AiChatEvent::Started { .. } => false,
+        AiChatEvent::Delta { request_id, text } => {
+            if state.ai_assistant.streaming_request_id == Some(request_id) {
+                return state.ai_assistant.append_drawer_delta(request_id, &text);
+            }
+            if let Some(target) = state.ai_assistant.inline_requests.get(&request_id).copied()
+                && let Some(surface) = state.terminals.get_mut(&target.pane_id)
+            {
+                return surface.ai_popover_push_delta(&text);
+            }
+            false
+        }
+        AiChatEvent::Done {
+            request_id,
+            redaction,
+        } => {
+            if state.ai_assistant.streaming_request_id == Some(request_id) {
+                let changed = state.ai_assistant.finish_drawer_streaming(request_id);
+                if redaction.is_redacted() {
+                    state.ai_assistant.last_redaction = Some(redaction);
+                }
+                return changed;
+            }
+            if let Some(target) = state.ai_assistant.inline_requests.remove(&request_id) {
+                let mut changed = false;
+                if let Some(surface) = state.terminals.get_mut(&target.pane_id) {
+                    let commands =
+                        app_kernel::extract_proposed_commands(&surface.ai_popover_state().response);
+                    let already_redacted = surface.ai_popover_state().redacted;
+                    surface
+                        .ai_popover_finish(already_redacted || redaction.is_redacted(), commands);
+                    changed = true;
+                }
+                if redaction.is_redacted() {
+                    state.ai_assistant.last_redaction = Some(redaction);
+                }
+                return changed;
+            }
+            false
+        }
+        AiChatEvent::Failed {
+            request_id,
+            message,
+        } => {
+            if state.ai_assistant.streaming_request_id == Some(request_id) {
+                return state
+                    .ai_assistant
+                    .fail_drawer_streaming(request_id, message);
+            }
+            if let Some(target) = state.ai_assistant.inline_requests.remove(&request_id) {
+                let mut changed = false;
+                if let Some(surface) = state.terminals.get_mut(&target.pane_id) {
+                    surface.ai_popover_fail(message);
+                    changed = true;
+                }
+                return changed;
+            }
+            false
+        }
+        AiChatEvent::Cancelled { request_id } => {
+            if state.ai_assistant.streaming_request_id == Some(request_id) {
+                return state.ai_assistant.cancel_drawer_streaming(request_id);
+            }
+            if let Some(target) = state.ai_assistant.inline_requests.remove(&request_id) {
+                let mut changed = false;
+                if let Some(surface) = state.terminals.get_mut(&target.pane_id) {
+                    surface.ai_popover_fail("已取消生成。");
+                    changed = true;
+                }
+                return changed;
+            }
+            false
+        }
+    }
+}
+
+fn reconcile_ai_context(state: &mut AppState, host: &mut dyn TickHost) -> bool {
+    if !state.vault_status.lock_state.is_unlocked() {
+        return false;
+    }
+    let drawer_ai = state.shell_ui.right_drawer_tab == Some(RightDrawerTab::AiAssistant);
+    let mut candidates: Vec<PaneId> = Vec::new();
+    if drawer_ai && let Some(pid) = state.focused_pane_id.or_else(|| host.focused_pane()) {
+        candidates.push(pid);
+    }
+    if let Some(pid) = state.focused_pane_id
+        && state
+            .terminals
+            .get(&pid)
+            .is_some_and(|surface| surface.ai_popover_visible())
+    {
+        candidates.push(pid);
+    }
+    for target in state.ai_assistant.inline_requests.values() {
+        candidates.push(target.pane_id);
+    }
+    candidates.sort_unstable();
+    candidates.dedup();
+    let mut changed = false;
+    for pane_id in candidates {
+        let Some(surface) = state.terminals.get(&pane_id) else {
+            continue;
+        };
+        let has_output = surface
+            .snapshot()
+            .last_command_block
+            .as_ref()
+            .is_some_and(|block| block.output_lines > 0);
+        if !has_output {
+            continue;
+        }
+        let revision = surface.snapshot_revision();
+        if state
+            .ai_assistant
+            .last_output_request
+            .get(&pane_id)
+            .copied()
+            == Some(revision)
+        {
+            continue;
+        }
+        if host.request_ai_last_command_output(pane_id) {
+            state
+                .ai_assistant
+                .last_output_request
+                .insert(pane_id, revision);
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn ai_context_for_pane(
+    state: &AppState,
+    host: &dyn TickHost,
+    pane_id: PaneId,
+) -> Option<(app_kernel::PaneSummary, crate::ai_assistant::AiPaneContext)> {
+    let summary = host.pane_summary(pane_id)?;
+    let host_summary = host
+        .host_summaries()
+        .into_iter()
+        .find(|h| h.host_id == summary.host_id);
+    let surface = state.terminals.get(&pane_id);
+    let last_output = state
+        .ai_assistant
+        .last_command_outputs
+        .get(&pane_id)
+        .map(String::as_str);
+    let ctx = crate::ai_assistant::build_pane_context(
+        &summary,
+        host_summary.as_ref(),
+        surface,
+        last_output,
+    );
+    Some((summary, ctx))
+}
+
+fn send_ai_drawer_prompt(state: &mut AppState, host: &mut dyn TickHost, _now_secs: f64) -> bool {
+    if state.ai_assistant.is_streaming() {
+        return false;
+    }
+    let prompt = state.ai_assistant.composer_edit.text.trim().to_owned();
+    if prompt.is_empty() {
+        state.ai_assistant.error = Some("请输入问题或指令。".to_owned());
+        state.ai_assistant.notice = None;
+        return true;
+    }
+    let projection = host.ai_provider_projection();
+    state.ai_provider = projection.clone();
+    if let Err(error) = app_kernel::validate_ai_provider_settings(&projection.settings) {
+        state.ai_assistant.error = Some(format!("{error} 请先在 设置 → AI 助手 完成配置。"));
+        state.ai_assistant.notice = None;
+        return true;
+    }
+    let focused = state.focused_pane_id.or_else(|| host.focused_pane());
+    let (env, context_text) = match focused.and_then(|pid| ai_context_for_pane(state, host, pid)) {
+        Some((summary, ctx)) => (
+            summary.environment,
+            crate::ai_assistant::build_ai_context_text(
+                Some(&ctx),
+                &state.ai_assistant.context_chips,
+                projection.settings.include_pane_context,
+            ),
+        ),
+        None => (
+            Environment::Dev,
+            crate::ai_assistant::build_ai_context_text(
+                None,
+                &state.ai_assistant.context_chips,
+                projection.settings.include_pane_context,
+            ),
+        ),
+    };
+    let history = state.ai_assistant.messages.clone();
+    let mut messages =
+        crate::ai_assistant::build_drawer_chat_messages(&history, &prompt, &context_text);
+    let prod_context = env == Environment::Prod
+        || state
+            .ai_assistant
+            .context_chips
+            .iter()
+            .any(|chip| chip.environment == Environment::Prod);
+    let redaction = if prod_context {
+        crate::ai_assistant::apply_prod_redaction(&mut messages)
+    } else {
+        app_kernel::AiRedactionReport::default()
+    };
+    if prod_context {
+        state.ai_assistant.last_redaction = Some(redaction);
+        for chip in &mut state.ai_assistant.context_chips {
+            chip.redacted = true;
+        }
+    }
+    state.ai_assistant.push_user_message(prompt);
+    state.ai_assistant.composer_edit.replace_text("");
+    state.ai_assistant.error = None;
+    state.ai_assistant.notice = None;
+    let spec = crate::ai_runtime::AiChatRequestSpec {
+        messages,
+        kind: crate::ai_runtime::AiRequestKind::Drawer,
+        redaction,
+    };
+    match host.submit_ai_chat(spec) {
+        Ok(request_id) => {
+            state.ai_assistant.begin_assistant_streaming(request_id);
+        }
+        Err(message) => {
+            state.ai_assistant.error = Some(message);
+        }
+    }
+    true
+}
+
+fn start_ai_inline_request(
+    state: &mut AppState,
+    host: &mut dyn TickHost,
+    pane_id: PaneId,
+    mode: app_kernel::AiSelectionMode,
+    text: &str,
+) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        if let Some(surface) = state.terminals.get_mut(&pane_id) {
+            surface.ai_popover_fail("未选中可分析的文本。");
+        }
+        return true;
+    }
+    let projection = host.ai_provider_projection();
+    state.ai_provider = projection.clone();
+    if let Err(error) = app_kernel::validate_ai_provider_settings(&projection.settings) {
+        if let Some(surface) = state.terminals.get_mut(&pane_id) {
+            surface.ai_popover_fail(format!("{error} 请先在 设置 → AI 助手 完成配置。"));
+        }
+        return true;
+    }
+    let summary = host.pane_summary(pane_id);
+    let env = summary
+        .as_ref()
+        .map(|s| s.environment)
+        .unwrap_or(Environment::Dev);
+    let context_text = if let Some((_, ctx)) = ai_context_for_pane(state, host, pane_id) {
+        crate::ai_assistant::build_ai_context_text(
+            Some(&ctx),
+            &state.ai_assistant.context_chips,
+            projection.settings.include_pane_context,
+        )
+    } else {
+        String::new()
+    };
+    let mut messages = vec![app_kernel::AiChatMessage::system(
+        crate::ai_assistant::build_ai_inline_system_prompt(mode, &context_text, trimmed),
+    )];
+    let redaction = if env == Environment::Prod {
+        crate::ai_assistant::apply_prod_redaction(&mut messages)
+    } else {
+        app_kernel::AiRedactionReport::default()
+    };
+    if let Some(surface) = state.terminals.get_mut(&pane_id) {
+        surface.ai_popover_begin_request(mode);
+        surface.ai_popover_set_redacted(redaction.is_redacted());
+    }
+    if redaction.is_redacted() {
+        state.ai_assistant.last_redaction = Some(redaction);
+    }
+    let spec = crate::ai_runtime::AiChatRequestSpec {
+        messages,
+        kind: crate::ai_runtime::AiRequestKind::Inline { pane_id, mode },
+        redaction,
+    };
+    match host.submit_ai_chat(spec) {
+        Ok(request_id) => {
+            state.ai_assistant.inline_requests.insert(
+                request_id,
+                crate::ai_assistant::InlineRequestTarget { pane_id, mode },
+            );
+        }
+        Err(message) => {
+            if let Some(surface) = state.terminals.get_mut(&pane_id) {
+                surface.ai_popover_fail(message);
+            }
+        }
+    }
+    true
+}
+
+fn attach_ai_selection_context(
+    state: &mut AppState,
+    host: &mut dyn TickHost,
+    pane_id: PaneId,
+    text: &str,
+) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let summary = host.pane_summary(pane_id);
+    let host_label = summary
+        .as_ref()
+        .map(|s| s.host_label.clone())
+        .unwrap_or_else(|| "终端".to_owned());
+    let env = summary
+        .as_ref()
+        .map(|s| s.environment)
+        .unwrap_or(Environment::Dev);
+    state.ai_assistant.push_context_chip(
+        app_kernel::AiContextChipKind::TerminalSelection,
+        "终端选中文本",
+        host_label,
+        env,
+        trimmed,
+    );
+    state.ai_assistant.error = None;
+    state.ai_assistant.notice = Some("已引入选中内容到 AI 助手上下文。".to_owned());
+    set_active_right_drawer_tab(state, host, Some(RightDrawerTab::AiAssistant));
+    if let Some(surface) = state.terminals.get_mut(&pane_id) {
+        surface.dismiss_ai_popover();
+    }
+    true
+}
+
+fn handle_ai_selection_extracted(
+    state: &mut AppState,
+    host: &mut dyn TickHost,
+    pane_id: PaneId,
+    purpose: SelectionExtractPurpose,
+    text: String,
+) -> bool {
+    match purpose {
+        SelectionExtractPurpose::AiExplain => start_ai_inline_request(
+            state,
+            host,
+            pane_id,
+            app_kernel::AiSelectionMode::Explain,
+            &text,
+        ),
+        SelectionExtractPurpose::AiFix => start_ai_inline_request(
+            state,
+            host,
+            pane_id,
+            app_kernel::AiSelectionMode::Fix,
+            &text,
+        ),
+        SelectionExtractPurpose::AiAttachToAssistant => {
+            attach_ai_selection_context(state, host, pane_id, &text)
+        }
+        _ => false,
+    }
+}
+
+fn handle_ai_assistant_action(
+    state: &mut AppState,
+    host: &mut dyn TickHost,
+    action: crate::ai_assistant::AiAssistantAction,
+    now_secs: f64,
+) -> bool {
+    use crate::ai_assistant::AiAssistantAction;
+    match action {
+        AiAssistantAction::Send => send_ai_drawer_prompt(state, host, now_secs),
+        AiAssistantAction::Cancel => {
+            if let Some(request_id) = state.ai_assistant.streaming_request_id {
+                if host.cancel_ai_chat(request_id) {
+                    state.ai_assistant.notice = Some("正在取消生成…".to_owned());
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        }
+        AiAssistantAction::RemoveContextChip(id) => state.ai_assistant.remove_context_chip(id),
+        AiAssistantAction::ClearConversation => {
+            if let Some(request_id) = state.ai_assistant.streaming_request_id {
+                let _ = host.cancel_ai_chat(request_id);
+            }
+            state.ai_assistant.clear_conversation();
+            true
+        }
+        AiAssistantAction::OpenSettings => {
+            state.shell_ui.settings_open = true;
+            state.shell_ui.settings_tab = crate::ui_overlays::SettingsTab::AiAssistant;
+            state.shell_ui.ai_settings.hydrated = false;
+            state.shell_ui.ai_settings.validation_error = None;
+            state.shell_ui.ai_settings.notice = None;
+            true
+        }
+    }
+}
+
+/// Fill-only insertion of an AI-proposed command into a terminal **Pane** command line.
+///
+/// Guarantees zero `\r`/`\n` bytes, respects the per-**Pane** read-only lock, and routes through
+/// **Danger Guard** (`CommandBatchSource::AiFill`) before any PTY bytes are transmitted.
+fn handle_ai_fill_command(
+    state: &mut AppState,
+    host: &mut dyn TickHost,
+    pane_id: Option<PaneId>,
+    command: String,
+    now_secs: f64,
+) -> bool {
+    let Some(command) = app_kernel::sanitize_ai_command(&command) else {
+        state.ai_assistant.error = Some("该命令不是单行安全命令，已拒绝填入。".to_owned());
+        state.ai_assistant.notice = None;
+        return true;
+    };
+    let Some(target) = pane_id
+        .or(state.focused_pane_id)
+        .or_else(|| host.focused_pane())
+    else {
+        state.ai_assistant.error = Some("没有可填入命令的终端窗格。".to_owned());
+        state.ai_assistant.notice = None;
+        return true;
+    };
+    if host.pane_summary(target).is_none() {
+        state.ai_assistant.error = Some("目标终端窗格不可用。".to_owned());
+        state.ai_assistant.notice = None;
+        return true;
+    }
+    if state.is_pane_write_locked(target, now_secs) {
+        state.ai_assistant.error = Some("当前窗格已只读锁定，无法填入命令。".to_owned());
+        state.ai_assistant.notice = None;
+        return true;
+    }
+    if state
+        .terminal(target)
+        .is_some_and(|surface| surface.snapshot().is_alt_screen)
+    {
+        state.ai_assistant.error = Some("当前窗格处于全屏程序，无法填入命令行。".to_owned());
+        state.ai_assistant.notice = None;
+        return true;
+    }
+    state.ai_assistant.error = None;
+    let was_dialog_open = state.danger_dialog.is_open();
+    let result = dispatch_command_batch(
+        state,
+        host,
+        vec![target],
+        Bytes::from(command.into_bytes()),
+        CommandBatchSource::AiFill,
+        now_secs,
+    );
+    if state.danger_dialog.is_open() && !was_dialog_open {
+        state.ai_assistant.notice = Some("高危命令需在确认框中确认后才会填入命令行。".to_owned());
+    } else {
+        state.ai_assistant.notice =
+            Some("已填入命令行（未自动执行），请确认后再按回车。".to_owned());
+    }
+    result
 }
 
 fn process_pane_output_line_auto_expect(
@@ -6263,7 +6913,8 @@ fn dispatch_command_batch(
             CommandBatchSource::TerminalPaste
             | CommandBatchSource::SnippetSingle
             | CommandBatchSource::SnippetBroadcast
-            | CommandBatchSource::AutoExpect => payload_text.clone().unwrap_or_default(),
+            | CommandBatchSource::AutoExpect
+            | CommandBatchSource::AiFill => payload_text.clone().unwrap_or_default(),
         };
         let strict_prod_mode = state
             .strict_danger_guard_override(summary.host_id)

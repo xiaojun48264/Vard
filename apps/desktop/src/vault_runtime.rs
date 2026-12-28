@@ -997,6 +997,20 @@ impl VaultRuntime {
             .unwrap_or_default()
     }
 
+    /// Returns persisted AI provider settings plus whether an encrypted API key is stored.
+    pub fn ai_provider_projection(&self) -> app_kernel::AiProviderProjection {
+        self.current_data()
+            .map(|d| d.settings.ai.projection())
+            .unwrap_or_default()
+    }
+
+    /// Returns the decrypted API key strictly for constructing the off-UI-thread AI request.
+    pub(crate) fn ai_api_key(&self) -> SecretString {
+        self.current_data()
+            .map(|d| d.settings.ai.api_key.clone())
+            .unwrap_or_default()
+    }
+
     /// Returns persisted online updater preferences from the unlocked **Vault** (or defaults
     /// while locked).
     pub fn update_settings(&self) -> UpdateSettings {
@@ -2602,6 +2616,57 @@ impl VaultRuntime {
                         self.mark_vault_dirty();
                         self.last_error = None;
                     }
+                    Err(reason) => {
+                        self.last_error = Some(reason);
+                    }
+                }
+                true
+            }
+            AppCommand::SetAiProviderSettings {
+                base_url,
+                model,
+                timeout_secs,
+                include_pane_context,
+                api_key,
+                clear_api_key,
+            } => {
+                let candidate = app_kernel::AiProviderSettings {
+                    base_url,
+                    model,
+                    timeout_secs,
+                    include_pane_context,
+                };
+                match app_kernel::validate_ai_provider_settings(&candidate) {
+                    Ok(validated) => match self.current_data_mut() {
+                        Ok(data) => {
+                            let ai = &mut data.settings.ai;
+                            let mut changed = ai.base_url != validated.base_url
+                                || ai.model != validated.model
+                                || ai.timeout_secs != validated.timeout_secs
+                                || ai.include_pane_context != validated.include_pane_context;
+                            ai.base_url = validated.base_url;
+                            ai.model = validated.model;
+                            ai.timeout_secs = validated.timeout_secs;
+                            ai.include_pane_context = validated.include_pane_context;
+                            if let Some(key) = api_key.as_ref().filter(|key| !key.is_empty()) {
+                                let next_key = SecretString::new(key.expose().trim());
+                                if ai.api_key != next_key {
+                                    ai.api_key = next_key;
+                                    changed = true;
+                                }
+                            } else if clear_api_key && !ai.api_key.is_empty() {
+                                ai.api_key = SecretString::default();
+                                changed = true;
+                            }
+                            if changed {
+                                self.mark_vault_dirty();
+                            }
+                            self.last_error = None;
+                        }
+                        Err(reason) => {
+                            self.last_error = Some(reason);
+                        }
+                    },
                     Err(reason) => {
                         self.last_error = Some(reason);
                     }

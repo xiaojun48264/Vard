@@ -1,3 +1,6 @@
+mod ai_assistant_seams;
+mod ai_mock_server;
+mod ai_runtime_seams;
 mod audit_replay_seams;
 mod client_import_seams;
 mod danger_guard_seams;

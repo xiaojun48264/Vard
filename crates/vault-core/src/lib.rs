@@ -28,8 +28,8 @@ pub use client_import::{
 pub use crypto::{Argon2Params, UnlockMode, VaultEnvelope, VaultFile};
 pub use model::{
     DEFAULT_ARGON2_AUTO_LOCK_TIMEOUT_SECS, GroupId, HostGroup, SecretString, SnippetId,
-    SnippetRecord, TunnelId, TunnelKind, TunnelRecord, VaultData, VaultHostEntry, VaultProxyConfig,
-    VaultSettings,
+    SnippetRecord, TunnelId, TunnelKind, TunnelRecord, VaultAiSettings, VaultData, VaultHostEntry,
+    VaultProxyConfig, VaultSettings,
 };
 pub use secret_store::{InMemorySecretStore, OsKeyringSecretStore, SecretStore, SecretStoreError};
 pub use ssh_config::{
