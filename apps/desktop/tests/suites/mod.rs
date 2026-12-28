@@ -6,6 +6,7 @@ mod client_import_seams;
 mod danger_guard_seams;
 mod env_isolation_headless_seams;
 mod env_isolation_seams;
+mod fleet_batch_seams;
 mod headless_smoke;
 mod host_explorer_headless_seams;
 mod host_explorer_seams;

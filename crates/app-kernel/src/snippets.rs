@@ -48,6 +48,8 @@ pub enum CommandBatchSource {
     AiFill,
     /// One-click SFTP `tail -f <escaped_path>` follow dispatched into a terminal **Pane**.
     SftpTailFollow,
+    /// Multi-**Host** Fleet Batch Run command dispatched over pooled exec **Channels**.
+    FleetBatch,
 }
 
 /// Narrow non-generic host interface for `feature-snippets` (`ADR-0003`, Red Line #2).
