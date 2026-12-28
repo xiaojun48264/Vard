@@ -25,9 +25,10 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use parking_lot::Mutex;
 use rune::Waker;
 use ssh_core::{
-    AuthChallenge, FleetBatchHandle, FleetBatchRequest, LocalLoopbackPty, LocalShellConfig,
-    LocalShellPty, NetworkRecoveryEvent, NetworkRecoveryFeed, NetworkRecoveryMonitor,
-    PooledTransportHandle, SshEvent, TransportKey, spawn_pty_output_tap,
+    AuthChallenge, ContainerExecConfig, ContainerExecPty, FleetBatchHandle, FleetBatchRequest,
+    LocalLoopbackPty, LocalShellConfig, LocalShellPty, NetworkRecoveryEvent, NetworkRecoveryFeed,
+    NetworkRecoveryMonitor, PooledTransportHandle, SerialConfig, SerialConsole, SshEvent,
+    TransportKey, spawn_pty_output_tap,
 };
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
@@ -199,6 +200,8 @@ enum TransportBackend {
     Loopback(LocalLoopbackPty),
     /// Native OS local shell PTY (`ConPTY` on Windows, `openpty` on Unix) over `64 x 16 KiB`.
     LocalShell(LocalShellPty),
+    ContainerExec(ContainerExecPty),
+    Serial(SerialConsole),
     /// Backed by `DesktopHost::session_bridge` (`ssh_core::SessionPool` single-transport mux).
     Pooled,
     /// A `tmux -CC` mapped Pane with its own VT Worker whose input is encoded into tmux control
@@ -232,6 +235,18 @@ impl PaneRuntime {
                 }
                 TransportBackend::LocalShell(local_shell) => {
                     local_shell.join();
+                    if let Some(worker) = self.worker.take() {
+                        worker.join();
+                    }
+                }
+                TransportBackend::ContainerExec(container) => {
+                    container.join();
+                    if let Some(worker) = self.worker.take() {
+                        worker.join();
+                    }
+                }
+                TransportBackend::Serial(serial) => {
+                    serial.join();
                     if let Some(worker) = self.worker.take() {
                         worker.join();
                     }
@@ -683,6 +698,118 @@ impl DesktopHost {
             },
             worker: Some(worker),
             backend: Some(TransportBackend::LocalShell(local_pty)),
+            metrics_transport: None,
+            record_tap,
+            tap_thread,
+            recorder: None,
+        })
+    }
+
+    fn spawn_container_exec_pane(
+        waker_slot: &Arc<Mutex<Option<Waker>>>,
+        tab_id: TabId,
+        pane_id: PaneId,
+        visible: bool,
+        appearance: &TerminalAppearanceSettings,
+        config: ContainerExecConfig,
+    ) -> Result<PaneRuntime, String> {
+        let waker_for_worker = Arc::clone(waker_slot);
+        let target = config.target.clone();
+        let (container, rx_pty_out, tx_pty_in) =
+            ContainerExecPty::spawn(config).map_err(|err| err.to_string())?;
+        let record_tap = new_pane_record_tap();
+        let (rx_pty_out, tap_thread) =
+            spawn_record_tap_forwarder(rx_pty_out, Arc::clone(&record_tap));
+        let palette = appearance.color_scheme.palette();
+        let vt_cfg = VtWorkerConfig {
+            default_fg: palette.fg,
+            default_bg: palette.bg,
+            cursor_color: Some(palette.cursor),
+            palette: Some(palette.to_256_palette()),
+            cursor_style: appearance.cursor_style.to_vt_cursor_shape(),
+            cursor_blink: appearance.cursor_blink,
+            ..VtWorkerConfig::default()
+        };
+        let worker = spawn_vt_worker(vt_cfg, rx_pty_out, tx_pty_in, move || {
+            if let Some(waker) = waker_for_worker.lock().as_ref() {
+                waker();
+            }
+        });
+        if !visible {
+            let _ = worker
+                .bridge
+                .tx_vt_ctrl
+                .try_send(VtControl::SetVisible(false));
+        }
+        Ok(PaneRuntime {
+            summary: PaneSummary {
+                pane_id,
+                tab_id,
+                host_id: HostId(u64::MAX - 1),
+                host_label: "容器终端".to_owned(),
+                environment: Environment::Dev,
+                title: target,
+                cwd: None,
+                connected: true,
+            },
+            worker: Some(worker),
+            backend: Some(TransportBackend::ContainerExec(container)),
+            metrics_transport: None,
+            record_tap,
+            tap_thread,
+            recorder: None,
+        })
+    }
+
+    fn spawn_serial_pane(
+        waker_slot: &Arc<Mutex<Option<Waker>>>,
+        tab_id: TabId,
+        pane_id: PaneId,
+        visible: bool,
+        appearance: &TerminalAppearanceSettings,
+        config: SerialConfig,
+    ) -> Result<PaneRuntime, String> {
+        let waker_for_worker = Arc::clone(waker_slot);
+        let label = config.port_name.display().to_string();
+        let (serial, rx_pty_out, tx_pty_in) =
+            SerialConsole::spawn(config).map_err(|err| err.to_string())?;
+        let record_tap = new_pane_record_tap();
+        let (rx_pty_out, tap_thread) =
+            spawn_record_tap_forwarder(rx_pty_out, Arc::clone(&record_tap));
+        let palette = appearance.color_scheme.palette();
+        let vt_cfg = VtWorkerConfig {
+            default_fg: palette.fg,
+            default_bg: palette.bg,
+            cursor_color: Some(palette.cursor),
+            palette: Some(palette.to_256_palette()),
+            cursor_style: appearance.cursor_style.to_vt_cursor_shape(),
+            cursor_blink: appearance.cursor_blink,
+            ..VtWorkerConfig::default()
+        };
+        let worker = spawn_vt_worker(vt_cfg, rx_pty_out, tx_pty_in, move || {
+            if let Some(waker) = waker_for_worker.lock().as_ref() {
+                waker();
+            }
+        });
+        if !visible {
+            let _ = worker
+                .bridge
+                .tx_vt_ctrl
+                .try_send(VtControl::SetVisible(false));
+        }
+        Ok(PaneRuntime {
+            summary: PaneSummary {
+                pane_id,
+                tab_id,
+                host_id: HostId(u64::MAX - 2),
+                host_label: "串口终端".to_owned(),
+                environment: Environment::Dev,
+                title: label,
+                cwd: None,
+                connected: true,
+            },
+            worker: Some(worker),
+            backend: Some(TransportBackend::Serial(serial)),
             metrics_transport: None,
             record_tap,
             tap_thread,
@@ -2759,6 +2886,75 @@ impl SnippetsHost for DesktopHost {
 
     fn emit_snippet_event(&mut self, event: AppEvent) {
         self.events.push(event);
+    }
+}
+
+impl DesktopHost {
+    /// Opens an interactive container Pane through the background PTY adapter.
+    pub fn open_container_exec_tab(
+        &mut self,
+        config: ContainerExecConfig,
+    ) -> Result<OpenHostPaneOutcome, String> {
+        let out = self.layout.create_tab(Some("容器终端".to_owned()));
+        let appearance = self.vault.terminal_appearance();
+        match Self::spawn_container_exec_pane(
+            &self.waker_slot,
+            out.tab_id,
+            out.pane_id,
+            true,
+            &appearance,
+            config,
+        ) {
+            Ok(runtime) => {
+                self.panes.insert(out.pane_id, runtime);
+                Ok(OpenHostPaneOutcome {
+                    host_id: HostId(u64::MAX - 1),
+                    tab_id: out.tab_id,
+                    pane_id: out.pane_id,
+                    split_id: None,
+                    parent_pane_id: None,
+                    split_axis: None,
+                    created_tab: true,
+                    visibility: out.visibility,
+                })
+            }
+            Err(err) => {
+                let _ = self.layout.close_tab(out.tab_id);
+                Err(err)
+            }
+        }
+    }
+
+    /// Opens a local serial console through background reader and writer workers.
+    pub fn open_serial_tab(&mut self, config: SerialConfig) -> Result<OpenHostPaneOutcome, String> {
+        let out = self.layout.create_tab(Some("串口终端".to_owned()));
+        let appearance = self.vault.terminal_appearance();
+        match Self::spawn_serial_pane(
+            &self.waker_slot,
+            out.tab_id,
+            out.pane_id,
+            true,
+            &appearance,
+            config,
+        ) {
+            Ok(runtime) => {
+                self.panes.insert(out.pane_id, runtime);
+                Ok(OpenHostPaneOutcome {
+                    host_id: HostId(u64::MAX - 2),
+                    tab_id: out.tab_id,
+                    pane_id: out.pane_id,
+                    split_id: None,
+                    parent_pane_id: None,
+                    split_axis: None,
+                    created_tab: true,
+                    visibility: out.visibility,
+                })
+            }
+            Err(err) => {
+                let _ = self.layout.close_tab(out.tab_id);
+                Err(err)
+            }
+        }
     }
 }
 

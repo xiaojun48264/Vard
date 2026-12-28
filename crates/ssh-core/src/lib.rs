@@ -3,6 +3,7 @@
 
 pub mod agent_proxy;
 pub mod cert;
+pub mod container_serial;
 pub mod error;
 pub mod fido2;
 pub mod fido2_platform;
@@ -24,6 +25,10 @@ pub use cert::{
     discover_sibling_cert_path, ensure_certificate_currently_valid, evaluate_cert_validity,
     inspect_certificate_for_identity, load_openssh_user_certificate,
     parse_openssh_user_certificate, resolve_certificate_path,
+};
+pub use container_serial::{
+    ContainerExecConfig, ContainerExecKind, ContainerExecPty, SerialConfig, SerialConsole,
+    SerialDataBits, SerialFlowControl, SerialParity, SerialStopBits, build_container_command,
 };
 pub use error::SshError;
 pub use fido2::{
