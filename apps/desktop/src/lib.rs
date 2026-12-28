@@ -18,6 +18,7 @@ pub mod bench;
 pub mod client_import;
 pub mod danger_dialog;
 pub mod ffi;
+pub mod fleet_view;
 pub mod headless_scenes;
 pub mod host;
 pub mod host_provider_runtime;
@@ -590,6 +591,7 @@ impl DesktopApp {
                 | AppEvent::TunnelStatusChanged { .. }
                 | AppEvent::TunnelTrafficUpdated { .. }
                 | AppEvent::TunnelValidationFailed { .. }
+                | AppEvent::FleetResultReady { .. }
                 | AppEvent::CommandBatchDispatched { .. }
                 | AppEvent::DangerGuardBlocked { .. }
                 | AppEvent::DangerGuardConfirmed { .. }
@@ -3040,6 +3042,57 @@ pub(crate) fn build_split_tree(
     }
 }
 
+fn build_fleet_results_panel(app: &DesktopApp, tokens: &EnvironmentTokens) -> El {
+    let rows = app.app_state.fleet_results.rows();
+    let body = if rows.is_empty() {
+        col()
+            .w_full()
+            .px(16.0)
+            .py(16.0)
+            .gap(8.0)
+            .child(text("暂无批量执行结果").color(tokens.fg_secondary))
+            .child(text("选择多个 Host 后运行命令，结果会在后台返回。").color(tokens.fg_muted))
+    } else {
+        let mut list = col().w_full().gap(1.0).px(8.0).py(8.0);
+        for result in rows.iter().take(100) {
+            let status = match result.status {
+                app_kernel::FleetRunStatus::Queued => "排队",
+                app_kernel::FleetRunStatus::Running => "执行中",
+                app_kernel::FleetRunStatus::Succeeded => "成功",
+                app_kernel::FleetRunStatus::Failed => "失败",
+                app_kernel::FleetRunStatus::TimedOut => "超时",
+                app_kernel::FleetRunStatus::Cancelled => "已取消",
+            };
+            list = list.child(
+                row()
+                    .key(format!("vard-fleet-row-{}", result.host_id.0))
+                    .w_full()
+                    .px(8.0)
+                    .py(6.0)
+                    .gap(8.0)
+                    .fill(tokens.surface_bg)
+                    .child(text(result.host_label.clone()).w(0.0).grow(1.0).min_w(0.0))
+                    .child(text(status).color(tokens.fg_secondary))
+                    .child(
+                        text(
+                            result
+                                .exit_code
+                                .map_or_else(|| "—".to_owned(), |code| code.to_string()),
+                        )
+                        .font(TextStyle::new(11.0, 400.0).mono()),
+                    )
+                    .child(
+                        text(format!("{} ms", result.elapsed_ms))
+                            .font(TextStyle::new(10.0, 400.0).mono())
+                            .color(tokens.fg_muted),
+                    ),
+            );
+        }
+        list
+    };
+    col().w_full().h_full().min_w(0.0).min_h(0.0).child(body)
+}
+
 fn build_unified_right_drawer(app: &DesktopApp, tokens: &EnvironmentTokens) -> El {
     let active_tab = app
         .app_state
@@ -3125,6 +3178,13 @@ fn build_unified_right_drawer(app: &DesktopApp, tokens: &EnvironmentTokens) -> E
                     "片段",
                     None,
                     AppCommand::ToggleSnippetsPanel,
+                ))
+                .child(tab_btn(
+                    RightDrawerTab::Fleet,
+                    "vard-drawer-tab-fleet",
+                    "批量执行",
+                    Some(app.app_state.fleet_results.rows().len()),
+                    AppCommand::ToggleFleetPanel,
                 ))
                 .child(tab_btn(
                     RightDrawerTab::AiAssistant,
@@ -3372,6 +3432,7 @@ fn build_unified_right_drawer(app: &DesktopApp, tokens: &EnvironmentTokens) -> E
                 a.dispatch_input(TickInput::Snippets(action), tx);
             },
         ),
+        RightDrawerTab::Fleet => build_fleet_results_panel(app, tokens),
         RightDrawerTab::AiAssistant => crate::ai_assistant::build_ai_assistant_panel(app, tokens),
     };
 

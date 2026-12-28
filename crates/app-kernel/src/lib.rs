@@ -76,6 +76,14 @@ pub use tunnel::{
 pub mod snippets;
 pub use snippets::{CommandBatchSource, SnippetDraft, SnippetId, SnippetSummary, SnippetsHost};
 
+pub mod fleet;
+pub use fleet::{
+    DEFAULT_FLEET_MAX_CONCURRENCY, DEFAULT_FLEET_OUTPUT_LIMIT, DEFAULT_FLEET_TIMEOUT, FleetCommand,
+    FleetDangerPreflight, FleetHostResult, FleetHostSelector, FleetRunStatus,
+    expand_snippet_variables, fleet_results_csv, fleet_results_json, fleet_results_markdown,
+    redact_report_text, select_fleet_hosts,
+};
+
 pub mod plugins;
 pub use plugins::{
     BuiltInRuleSummary, CustomDangerRule, CustomLogHighlightRule, DEFAULT_PLUGIN_ENTRY,
@@ -630,6 +638,7 @@ pub enum AppCommand {
     /// Dismisses the active `auto-expect` visual trigger banner/toast in the UI.
     DismissAutoExpectNotice,
     ToggleSnippetsPanel,
+    ToggleFleetPanel,
     /// Closes whichever sub-panel is currently open in the unified right tool drawer.
     CloseRightDrawer,
     /// Manually wakes any active reconnect backoff sleep (or initiates immediate reconnect) for
@@ -1021,6 +1030,9 @@ pub enum AppEvent {
     },
     TunnelValidationFailed {
         reason: String,
+    },
+    FleetResultReady {
+        result: FleetHostResult,
     },
     CommandBatchDispatched {
         targets: Vec<PaneId>,

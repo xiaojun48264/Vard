@@ -20,9 +20,10 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 use rune::Waker;
 use ssh_core::{
-    AuthChallenge, MultiplexedPtyHandle, NetworkRecoveryEvent, NetworkRecoveryProbeReport,
-    PooledTransportHandle, PtyChannelConfig, SessionPool, SessionPoolFeed, SshEvent, TransportKey,
-    build_tmux_attach_command, build_tmux_control_attach_command,
+    AuthChallenge, FleetBatchHandle, FleetBatchRequest, MultiplexedPtyHandle, NetworkRecoveryEvent,
+    NetworkRecoveryProbeReport, PooledTransportHandle, PtyChannelConfig, SessionPool,
+    SessionPoolFeed, SshEvent, TransportKey, build_tmux_attach_command,
+    build_tmux_control_attach_command, spawn_fleet_batch,
 };
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
@@ -125,6 +126,16 @@ impl DesktopSessionBridge {
             waker_slot,
             runtime: Some(runtime),
         }
+    }
+
+    /// Starts a Fleet Batch Run on the bridge's background runtime. The returned bounded result
+    /// receiver is drained from `Ingest`, and each cancellation only drops its own Exec Channel.
+    pub fn start_fleet_batch(&self, request: FleetBatchRequest) -> FleetBatchHandle {
+        let runtime = self
+            .runtime
+            .as_ref()
+            .expect("DesktopSessionBridge runtime active");
+        spawn_fleet_batch(runtime.handle(), self.pool.clone(), request)
     }
 
     /// Opens a new terminal **Pane** backed by the pooled **Transport Session** matching

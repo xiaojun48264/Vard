@@ -6,6 +6,7 @@ pub mod cert;
 pub mod error;
 pub mod fido2;
 pub mod fido2_platform;
+pub mod fleet;
 pub mod keygen;
 pub mod known_hosts;
 pub mod local_pty;
@@ -30,6 +31,7 @@ pub use fido2::{
     SSH_SK_USER_PRESENCE_REQD, SSH_SK_USER_VERIFICATION_REQD, SoftwareSkEd25519Authenticator,
 };
 pub use fido2_platform::PlatformFido2Authenticator;
+pub use fleet::{FleetBatchHandle, FleetBatchRequest, FleetTarget, spawn_fleet_batch};
 pub use keygen::{
     DeployKeyOutcome, LocalSshKeyInfo, default_ssh_dir, deploy_public_key_over_transport,
     generate_ed25519_keypair, list_local_ssh_keys, validate_key_filename,
