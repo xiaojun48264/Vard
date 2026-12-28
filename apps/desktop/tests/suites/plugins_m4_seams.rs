@@ -952,6 +952,7 @@ fn vault_host_policies_persist_strict_danger_guard_auto_expect_auto_tmux_and_liv
             strict_danger_guard: true,
             auto_expect: true,
             auto_tmux_session: Some("ops-prod".to_owned()),
+            tmux_control_mode: false,
             proxy: None,
             auto_record_session: None,
         });

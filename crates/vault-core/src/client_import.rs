@@ -1086,6 +1086,7 @@ fn insert_imported_host(
         strict_danger_guard: false,
         auto_expect: false,
         auto_tmux_session: None,
+        tmux_control_mode: false,
         proxy: None,
         auto_record_session: None,
     });

@@ -20,15 +20,16 @@ use bytes::Bytes;
 use parking_lot::Mutex;
 use rune::Waker;
 use ssh_core::{
-    AuthChallenge, MultiplexedPtyHandle, PooledTransportHandle, PtyChannelConfig, SessionPool,
-    SessionPoolFeed, SshEvent, TransportKey, build_tmux_attach_command,
+    AuthChallenge, MultiplexedPtyHandle, NetworkRecoveryEvent, NetworkRecoveryProbeReport,
+    PooledTransportHandle, PtyChannelConfig, SessionPool, SessionPoolFeed, SshEvent, TransportKey,
+    build_tmux_attach_command, build_tmux_control_attach_command,
 };
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::task::JoinHandle;
 use vt_core::{
-    PTY_OUTPUT_CHANNEL_CAPACITY, PtyOutbound, RenderSnapshot, VtControl, VtEffectEvent,
-    VtWorkerConfig, VtWorkerHandle, spawn_vt_worker,
+    PTY_OUTPUT_CHANNEL_CAPACITY, PtyOutbound, RenderSnapshot, TmuxControlEvent, TmuxControlParser,
+    VtControl, VtEffectEvent, VtWorkerConfig, VtWorkerHandle, spawn_vt_worker,
 };
 
 use crate::session_recorder::{
@@ -36,12 +37,17 @@ use crate::session_recorder::{
     tap_record_resize,
 };
 use crate::ssh_launch::SshLaunchConfig;
+use crate::tmux_control::TMUX_CONTROL_EVENT_CAPACITY;
+
+const TMUX_DETACH_DIVIDER: &[u8] = b"\r\n\x1b[38;2;139;148;158m--- [Vard] tmux \xe5\xb7\xb2\xe5\x88\x86\xe7\xa6\xbb\xef\xbc\x8c\xe5\xb7\xb2\xe6\x81\xa2\xe5\xa4\x8d\xe6\x99\xae\xe9\x80\x9a\xe7\xbb\x88\xe7\xab\xaf ---\x1b[0m\r\n";
 
 struct PooledPaneEntry {
     summary: PaneSummary,
     transport_key: TransportKey,
     pty_config: PtyChannelConfig,
     auto_tmux_session: Option<String>,
+    tmux_control_mode: bool,
+    tmux_parser_reset: Option<mpsc::Sender<()>>,
     /// Stable bounded (`64 x 16 KiB`) PTY byte feed into this Pane's `VtWorkerHandle`. Keeping a
     /// clone here prevents `VtWorkerHandle` from seeing EOF during `Reconnecting`, preserving the
     /// entire `libghostty-vt` scrollback history across reconnects.
@@ -83,6 +89,7 @@ impl Drop for PooledPaneEntry {
 /// authenticated **Transport Session**.
 pub struct DesktopSessionBridge {
     panes: HashMap<PaneId, PooledPaneEntry>,
+    tmux_controls: HashMap<PaneId, mpsc::Receiver<TmuxControlEvent>>,
     pool: SessionPool,
     feed: SessionPoolFeed,
     waker_slot: Arc<Mutex<Option<Waker>>>,
@@ -112,6 +119,7 @@ impl DesktopSessionBridge {
 
         Self {
             panes: HashMap::new(),
+            tmux_controls: HashMap::new(),
             pool,
             feed,
             waker_slot,
@@ -155,6 +163,7 @@ impl DesktopSessionBridge {
         let transport_key = launch.connect.transport_key();
         let pty_config = PtyChannelConfig::from_connect_config(&launch.connect);
         let auto_tmux_session = launch.connect.auto_tmux_session.clone();
+        let tmux_control_mode = launch.connect.tmux_control_mode;
         let palette = appearance.color_scheme.palette();
         let vt_cfg = VtWorkerConfig {
             cols: launch.connect.initial_cols.max(1),
@@ -175,14 +184,115 @@ impl DesktopSessionBridge {
 
         let record_tap = new_pane_record_tap();
         let tap_for_task = Arc::clone(&record_tap);
-        let record_tap_task = rt_handle.spawn(async move {
-            while let Some(chunk) = tap_rx_pty_output.recv().await {
-                tap_record_output(&tap_for_task, &chunk);
-                if vt_tx_pty_output.send(chunk).await.is_err() {
-                    break;
+        let mut tmux_parser_reset = None;
+        let mut tmux_events_rx = None;
+        let record_tap_task = if tmux_control_mode {
+            let (tx_events, rx_events) =
+                mpsc::channel::<TmuxControlEvent>(TMUX_CONTROL_EVENT_CAPACITY);
+            let (reset_tx, mut reset_rx) = mpsc::channel::<()>(4);
+            tmux_parser_reset = Some(reset_tx);
+            tmux_events_rx = Some(rx_events);
+            let waker_for_parser = Arc::clone(&self.waker_slot);
+            rt_handle.spawn(async move {
+                let wake = move || {
+                    if let Some(waker) = waker_for_parser.lock().as_ref() {
+                        waker();
+                    }
+                };
+                let mut parser = TmuxControlParser::new();
+                let mut in_control = false;
+                let mut detached = false;
+                loop {
+                    tokio::select! {
+                        biased;
+                        reset = reset_rx.recv() => {
+                            if reset.is_none() {
+                                break;
+                            }
+                            parser.reset();
+                            in_control = false;
+                            detached = false;
+                        }
+                        chunk = tap_rx_pty_output.recv() => {
+                            let Some(chunk) = chunk else { break; };
+                            tap_record_output(&tap_for_task, &chunk);
+                            if detached {
+                                if vt_tx_pty_output.send(chunk).await.is_err() {
+                                    break;
+                                }
+                                continue;
+                            }
+                            for event in parser.feed(&chunk) {
+                                match event {
+                                    TmuxControlEvent::PlainLine(line) => {
+                                        if !in_control {
+                                            let mut bytes = line.into_bytes();
+                                            bytes.extend_from_slice(b"\r\n");
+                                            if vt_tx_pty_output
+                                                .send(Bytes::from(bytes))
+                                                .await
+                                                .is_err()
+                                            {
+                                                return;
+                                            }
+                                        }
+                                    }
+                                    TmuxControlEvent::Exit { reason } => {
+                                        in_control = false;
+                                        detached = true;
+                                        let _ = vt_tx_pty_output
+                                            .send(Bytes::from_static(TMUX_DETACH_DIVIDER))
+                                            .await;
+                                        if tx_events
+                                            .send(TmuxControlEvent::Exit { reason })
+                                            .await
+                                            .is_err()
+                                        {
+                                            return;
+                                        }
+                                        wake();
+                                    }
+                                    other => {
+                                        in_control = true;
+                                        if tx_events.send(other).await.is_err() {
+                                            return;
+                                        }
+                                        wake();
+                                    }
+                                }
+                            }
+                            if detached {
+                                for event in parser.finish() {
+                                    if let TmuxControlEvent::PlainLine(line) = event {
+                                        let mut bytes = line.into_bytes();
+                                        bytes.extend_from_slice(b"\r\n");
+                                        if vt_tx_pty_output
+                                            .send(Bytes::from(bytes))
+                                            .await
+                                            .is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-            }
-        });
+            })
+        } else {
+            rt_handle.spawn(async move {
+                while let Some(chunk) = tap_rx_pty_output.recv().await {
+                    tap_record_output(&tap_for_task, &chunk);
+                    if vt_tx_pty_output.send(chunk).await.is_err() {
+                        break;
+                    }
+                }
+            })
+        };
+        if let Some(rx) = tmux_events_rx {
+            self.tmux_controls.insert(pane_id, rx);
+        }
 
         let (channel_handle, channel_tx_input) = self.pool.spawn_open_pty_into_output(
             rt_handle,
@@ -227,6 +337,8 @@ impl DesktopSessionBridge {
                 transport_key,
                 pty_config,
                 auto_tmux_session,
+                tmux_control_mode,
+                tmux_parser_reset,
                 tx_pty_output: Some(pane_tx_pty_output),
                 record_tap,
                 record_tap_task: Some(record_tap_task),
@@ -278,17 +390,30 @@ impl DesktopSessionBridge {
             };
 
             entry.channel.abort();
+            if let Some(reset_tx) = entry.tmux_parser_reset.as_ref() {
+                let _ = reset_tx.try_send(());
+            }
 
-            let (pre_banner, initial_command) = match entry.auto_tmux_session.as_deref() {
-                Some(session_name) if !session_name.trim().is_empty() => {
-                    (None, Some(build_tmux_attach_command(session_name.trim())))
-                }
-                _ => {
-                    let divider = format!(
-                        "\r\n\x1b[38;2;139;148;158m--- [Vard] Reconnected to {} (new shell session) ---\x1b[0m\r\n",
-                        entry.summary.host_label
-                    );
-                    (Some(Bytes::from(divider)), None)
+            let (pre_banner, initial_command) = if entry.tmux_control_mode {
+                let session = entry
+                    .auto_tmux_session
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(ssh_core::DEFAULT_TMUX_CONTROL_SESSION);
+                (None, Some(build_tmux_control_attach_command(session)))
+            } else {
+                match entry.auto_tmux_session.as_deref() {
+                    Some(session_name) if !session_name.trim().is_empty() => {
+                        (None, Some(build_tmux_attach_command(session_name.trim())))
+                    }
+                    _ => {
+                        let divider = format!(
+                            "\r\n\x1b[38;2;139;148;158m--- [Vard] Reconnected to {} (new shell session) ---\x1b[0m\r\n",
+                            entry.summary.host_label
+                        );
+                        (Some(Bytes::from(divider)), None)
+                    }
                 }
             };
 
@@ -331,15 +456,68 @@ impl DesktopSessionBridge {
         self.pool.trigger_manual_reconnect_host(host_id)
     }
 
+    /// Drains parsed `tmux -CC` control-mode events for `control_pane` without blocking.
+    pub fn drain_tmux_control_events(
+        &mut self,
+        control_pane: PaneId,
+        max_events: usize,
+    ) -> Vec<TmuxControlEvent> {
+        let mut out = Vec::new();
+        let mut disconnected = false;
+        if let Some(rx) = self.tmux_controls.get_mut(&control_pane) {
+            while out.len() < max_events {
+                match rx.try_recv() {
+                    Ok(event) => out.push(event),
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if disconnected {
+            self.tmux_controls.remove(&control_pane);
+        }
+        out
+    }
+
+    /// Returns the list of control-mode panes with active parser event streams.
+    pub fn tmux_control_panes(&self) -> Vec<PaneId> {
+        self.tmux_controls.keys().copied().collect()
+    }
+
+    /// Returns the swappable outbound PTY sender of `control_pane` (survives reconnect rebind) so
+    /// mapped `tmux` Panes can encode lossless `send-keys -H` control commands into it.
+    pub fn tmux_control_input_target(
+        &self,
+        control_pane: PaneId,
+    ) -> Option<Arc<Mutex<Option<mpsc::Sender<PtyOutbound>>>>> {
+        self.panes
+            .get(&control_pane)
+            .map(|entry| Arc::clone(&entry.input_target))
+    }
+
+    /// Forwards an OS sleep/wake or network-change event to the shared `SessionPool` so active
+    /// **Transport Sessions** are probed and dead ones reconnect immediately (non-blocking).
+    pub fn handle_network_recovery_event(
+        &self,
+        event: &NetworkRecoveryEvent,
+    ) -> NetworkRecoveryProbeReport {
+        self.pool.handle_network_recovery_event(event)
+    }
+
     /// Closes a single **Pane** (joining its VT Worker and aborting its PTY **Channel**) without
     /// disconnecting the shared **Transport Session** used by sibling **Panes**.
     pub fn close_pane(&mut self, pane_id: PaneId) -> bool {
+        self.tmux_controls.remove(&pane_id);
         self.panes.remove(&pane_id).is_some()
     }
 
     /// Closes a single **Pane** off the Rune GPU UI thread (Red Line #4: never blocks UI on
     /// `worker.join()`) without disconnecting the shared **Transport Session**.
     pub fn close_pane_nonblocking(&mut self, pane_id: PaneId) -> bool {
+        self.tmux_controls.remove(&pane_id);
         let Some(entry) = self.panes.remove(&pane_id) else {
             return false;
         };

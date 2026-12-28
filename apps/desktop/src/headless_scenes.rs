@@ -50,6 +50,7 @@ pub static HEADLESS_SCENES: &[HeadlessSceneEntry] = &[
     ("danger-guard-tmux-paste", scene_danger_guard_tmux_paste),
     ("danger-guard-broadcast", scene_danger_guard_broadcast),
     ("reconnecting-banner", scene_reconnecting_banner),
+    ("tmux-control-mode", scene_tmux_control_mode),
     // Design-parity visual comparison scenes (1360x752)
     ("design-launch", scene_design_launch),
     ("design-main", scene_design_main),
@@ -62,6 +63,10 @@ pub static HEADLESS_SCENES: &[HeadlessSceneEntry] = &[
     ("design-conn-failed", scene_design_conn_failed),
     ("design-palette", scene_design_palette),
     ("design-host-editor", scene_design_host_editor),
+    (
+        "design-host-editor-tmux-control",
+        scene_design_host_editor_tmux_control,
+    ),
     ("design-vault-lock", scene_design_vault_lock),
     ("design-metrics-popover", scene_design_metrics_popover),
     ("design-confirm-delete", scene_design_confirm_delete),
@@ -281,6 +286,7 @@ pub fn scene_cmdk_quick_connect(app: &mut DesktopApp) {
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            tmux_control_mode: false,
             proxy_mode: app_kernel::HostProxyMode::Direct,
             proxy_host: None,
             proxy_port: None,
@@ -656,6 +662,86 @@ pub fn scene_reconnecting_banner(app: &mut DesktopApp) {
     app.step_tick_for_test(1.0 / 60.0);
 }
 
+/// Native `tmux -CC` control-mode scene: remote tmux windows/panes mapped into Vard Tabs/Panes
+/// with `%output` rendered through each Pane's GPU VT Worker and Environment isolation preserved.
+pub fn scene_tmux_control_mode(app: &mut DesktopApp) {
+    app.host
+        .set_pane_host_profile_for_test(PaneId(1), "prod-tmux-01", Environment::Prod);
+    app.host.enable_tmux_control_scene_for_test(PaneId(1));
+    let events = vec![
+        vt_core::TmuxControlEvent::SessionChanged {
+            session_id: 0,
+            name: "ops".to_owned(),
+        },
+        vt_core::TmuxControlEvent::WindowAdd { window_id: 0 },
+        vt_core::TmuxControlEvent::WindowRenamed {
+            window_id: 0,
+            name: "logs".to_owned(),
+        },
+        vt_core::TmuxControlEvent::LayoutChange {
+            window_id: 0,
+            layout: "bb62,159x48,0,0{79x48,0,0,0,79x48,80,0,1}".to_owned(),
+        },
+        vt_core::TmuxControlEvent::Output {
+            pane_id: 0,
+            bytes: b"\x1b[38;2;96;165;250mprod-api-01\x1b[0m ~ tail -f /var/log/nginx/access.log\r\n\
+10.0.4.18 - - [20/Apr/2026:12:01:02 +0800] \"GET /healthz HTTP/1.1\" 200 2\r\n\
+10.0.4.21 - - [20/Apr/2026:12:01:05 +0800] \"POST /api/v1/orders HTTP/1.1\" 201 418\r\n\
+10.0.4.29 - - [20/Apr/2026:12:01:09 +0800] \"GET /metrics HTTP/1.1\" 200 812\r\n\
+\x1b[38;2;139;148;158m[ tmux window 0: logs | pane 0 ]\x1b[0m\r\n"
+                .to_vec(),
+        },
+        vt_core::TmuxControlEvent::Output {
+            pane_id: 1,
+            bytes: b"\x1b[38;2;239;68;68mprod-db-01\x1b[0m ~ watch pg_stat_activity\r\n\
+PID    USER   STATE     QUERY\r\n\
+1042   app    active    SELECT orders.* FROM orders WHERE id = $1\r\n\
+1077   app    idle      SELECT 1\r\n\
+\x1b[38;2;139;148;158m[ tmux window 0: logs | pane 1 ]\x1b[0m\r\n"
+                .to_vec(),
+        },
+        vt_core::TmuxControlEvent::WindowAdd { window_id: 1 },
+        vt_core::TmuxControlEvent::WindowRenamed {
+            window_id: 1,
+            name: "deploy".to_owned(),
+        },
+        vt_core::TmuxControlEvent::LayoutChange {
+            window_id: 1,
+            layout: "b25d,80x24,0,0,2".to_owned(),
+        },
+        vt_core::TmuxControlEvent::Output {
+            pane_id: 2,
+            bytes: b"\x1b[38;2;52;211;153mdeploy@prod-tmux-01\x1b[0m:/srv/releases$ ./rollout.sh --canary\r\n\
+[deploy] canary 10% -> healthy (2/2)\r\n\
+[deploy] canary 50% -> healthy (4/4)\r\n"
+                .to_vec(),
+        },
+    ];
+    for event in events {
+        app.host
+            .inject_tmux_control_event_for_test(PaneId(1), event);
+    }
+    let mut t = 0.0;
+    for _ in 0..8 {
+        t += 1.0 / 60.0;
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        app.step_tick_for_test(t);
+    }
+}
+
+/// Host Editor advanced section with the `tmux 控制模式` opt-in square switch enabled.
+pub fn scene_design_host_editor_tmux_control(app: &mut DesktopApp) {
+    scene_design_host_editor(app);
+    app.app_state.push_input(TickInput::HostExplorer(
+        HostExplorerAction::ToggleEditorAdvanced,
+    ));
+    app.step_tick_for_test(3.0 / 60.0);
+    app.app_state.push_input(TickInput::HostExplorer(
+        HostExplorerAction::ToggleEditorTmuxControlMode,
+    ));
+    app.step_tick_for_test(4.0 / 60.0);
+}
+
 // ---------------------------------------------------------------------------
 // Design-parity visual comparison scenes (matching `vard_design_final.html`)
 // ---------------------------------------------------------------------------
@@ -771,6 +857,7 @@ fn seed_design_fleet(app: &mut DesktopApp) -> Vec<HostId> {
             strict_danger_guard: spec.env == Environment::Prod,
             auto_expect: false,
             auto_tmux_session: None,
+            tmux_control_mode: false,
             proxy_mode: app_kernel::HostProxyMode::Direct,
             proxy_host: None,
             proxy_port: None,

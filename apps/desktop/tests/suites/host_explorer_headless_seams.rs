@@ -146,6 +146,7 @@ fn headless_sidebar_virtual_rows_and_cmdk_popup_list_render_within_bounds_withou
                 strict_danger_guard: false,
                 auto_expect: false,
                 auto_tmux_session: None,
+                tmux_control_mode: false,
                 proxy: None,
                 auto_record_session: None,
             });
@@ -588,6 +589,7 @@ fn build_two_host_vault_config(
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            tmux_control_mode: false,
             proxy: None,
             auto_record_session: None,
         });
@@ -615,6 +617,7 @@ fn build_two_host_vault_config(
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            tmux_control_mode: false,
             proxy: None,
             auto_record_session: None,
         });

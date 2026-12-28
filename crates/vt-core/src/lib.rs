@@ -7,6 +7,7 @@
 //!   waking so the Rune UI thread swaps snapshots in microseconds during `Ingest`.
 //! - Protocol-agnostic (`PtyOutbound` / `PtySignal`) with zero dependency on `russh`.
 
+mod control_mode;
 mod ffi;
 mod keys;
 mod mouse;
@@ -14,6 +15,11 @@ pub mod replay;
 mod search;
 mod worker;
 
+pub use control_mode::{
+    TMUX_CONTROL_MAX_LINE_BYTES, TMUX_CONTROL_SEND_KEYS_CHUNK_BYTES, TmuxControlEvent,
+    TmuxControlParser, encode_resize_pane, encode_send_keys_bytes, encode_send_signal,
+    parse_tmux_layout_pane_ids, unescape_tmux_output,
+};
 pub use ffi::{encode_paste, is_paste_safe};
 pub use keys::{KeyEncoder, TerminalKey, TerminalModifiers};
 pub use mouse::{

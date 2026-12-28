@@ -50,6 +50,14 @@ russh = { version = "0.66.2", default-features = false, features = ["ring", "fla
 russh-sftp = "4.0.0"
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["sync"] }
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_System_Power",
+    "Win32_UI_WindowsAndMessaging",
+] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

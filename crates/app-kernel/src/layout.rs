@@ -642,6 +642,26 @@ impl WorkspaceLayout {
         self.active_tab().map(|t| t.focused_pane_id)
     }
 
+    pub fn set_tab_title(&mut self, tab_id: TabId, title: impl Into<String>) -> bool {
+        let title = title.into();
+        let mut changed = false;
+        for tab in &mut self.tabs {
+            if tab.id == tab_id && tab.title != title {
+                tab.title = title.clone();
+                changed = true;
+            }
+        }
+        for win in &mut self.detached_windows {
+            for tab in &mut win.tabs {
+                if tab.id == tab_id && tab.title != title {
+                    tab.title = title.clone();
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     pub fn tab_summaries(&self) -> Vec<TabSummary> {
         self.tabs
             .iter()
