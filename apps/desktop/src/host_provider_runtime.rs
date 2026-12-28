@@ -336,6 +336,7 @@ fn plugin_entry_to_summary(
         strict_danger_guard: false,
         auto_expect: false,
         auto_tmux_session: None,
+        tmux_control_mode: false,
         proxy: HostProxySummary::default(),
         tags: entry.tags.clone(),
         source: HostSource::PluginProvider {

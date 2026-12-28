@@ -137,6 +137,10 @@ pub struct VaultHostEntry {
     /// Optional remote `tmux` session name to attach/reattach automatically after reconnect.
     #[serde(default)]
     pub auto_tmux_session: Option<String>,
+    /// Opt-in `tmux -CC` control mode mapping remote `tmux` windows/panes into native Vard
+    /// **Tabs**/**Panes** (defaults to `false` for normal PTY sessions).
+    #[serde(default)]
+    pub tmux_control_mode: bool,
     /// Optional per-**Host** outbound proxy (`HTTP CONNECT` / `SOCKS5` / `ProxyCommand`) override.
     /// `None` inherits read-only `ProxyCommand` from `~/.ssh/config` if present.
     #[serde(default)]

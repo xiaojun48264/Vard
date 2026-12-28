@@ -38,11 +38,13 @@ use vt_core::{GridPos, PtySignal, RenderSnapshot, Rgb, VtEffectEvent};
 
 pub mod sftp;
 pub use sftp::{
-    SftpConnectionStatus, SftpEditConflict, SftpEditId, SftpEditStatus, SftpEntry, SftpEntryKind,
-    SftpEvent, SftpHost, SftpTargetContext, SftpTransferDirection, SftpTransferId,
-    SftpTransferItem, SftpTransferStatus, join_remote_path, normalize_remote_path,
-    parent_remote_path, resolve_symlink_target_path, sanitize_filename_with_fallback,
-    sanitize_local_filename,
+    SFTP_QUICK_PREVIEW_MAX_BYTES, SFTP_SYNC_DIFF_MAX_BYTES, SftpConnectionStatus, SftpEditConflict,
+    SftpEditId, SftpEditStatus, SftpEntry, SftpEntryKind, SftpEvent, SftpFilePreview, SftpHost,
+    SftpSyncAction, SftpSyncEntry, SftpSyncPlan, SftpSyncReport, SftpTargetContext,
+    SftpTransferDirection, SftpTransferId, SftpTransferItem, SftpTransferStatus,
+    build_tail_follow_command, join_remote_path, normalize_remote_path, parent_remote_path,
+    resolve_symlink_target_path, sanitize_filename_with_fallback, sanitize_local_filename,
+    shell_single_quote,
 };
 
 pub mod totp;
@@ -534,6 +536,50 @@ pub enum AppCommand {
     },
     SftpCloseEditSession {
         edit_id: SftpEditId,
+    },
+    /// Computes a local -> remote incremental sync plan off the UI thread (zero mutations).
+    SftpComputeSyncPlan {
+        host_id: HostId,
+        local_root: PathBuf,
+        remote_root: String,
+    },
+    /// Executes (or dry-runs) a local -> remote incremental sync off the UI thread.
+    SftpExecuteSyncPlan {
+        host_id: HostId,
+        local_root: PathBuf,
+        remote_root: String,
+        include_delete: bool,
+        dry_run: bool,
+    },
+    /// Loads a bounded read-only preview of a small remote text/JSON/log/config file off-UI.
+    SftpQuickPreview {
+        host_id: HostId,
+        remote_path: String,
+    },
+    /// Loads local vs remote text content for a pre-flight sync `DiffView` off the UI thread.
+    SftpSyncDiff {
+        host_id: HostId,
+        local_root: PathBuf,
+        remote_root: String,
+        relative_path: String,
+    },
+    /// Streams a remote directory as `tar.gz` over an exec **Channel** on the shared **Transport
+    /// Session** with automatic recursive SFTP fallback when `tar` is unavailable.
+    SftpDownloadDirArchive {
+        host_id: HostId,
+        remote_path: String,
+        local_archive_path: PathBuf,
+    },
+    /// Cancels an in-flight streaming archive download for `(host_id, remote_path)`.
+    SftpCancelArchiveDownload {
+        host_id: HostId,
+        remote_path: String,
+    },
+    /// Opens/focuses a terminal **Pane** on the same **Host** and dispatches
+    /// `tail -f <shell-escaped-path>` through **Danger Guard** / read-only lock paths.
+    SftpTailFollow {
+        host_id: HostId,
+        remote_path: String,
     },
     SetMetricsEnabled(bool),
     TunnelTogglePanel,

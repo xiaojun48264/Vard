@@ -23,4 +23,8 @@ pub enum SftpError {
     EditSessionNotFound(app_kernel::SftpEditId),
     #[error("sftp channel closed: {0}")]
     ChannelClosed(String),
+    #[error("file too large to preview: {size} bytes exceeds {max_bytes} byte cap")]
+    PreviewTooLarge { size: u64, max_bytes: usize },
+    #[error("file is not a previewable text file")]
+    NotText,
 }

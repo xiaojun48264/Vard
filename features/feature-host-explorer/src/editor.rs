@@ -62,6 +62,7 @@ pub struct HostEditorState {
     pub strict_danger_guard: bool,
     pub auto_expect: bool,
     pub auto_tmux_session: Option<String>,
+    pub tmux_control_mode: bool,
     pub proxy_mode: HostProxyMode,
     pub proxy_host: String,
     pub proxy_port: String,
@@ -116,6 +117,7 @@ impl fmt::Debug for HostEditorState {
             .field("strict_danger_guard", &self.strict_danger_guard)
             .field("auto_expect", &self.auto_expect)
             .field("auto_tmux_session", &self.auto_tmux_session)
+            .field("tmux_control_mode", &self.tmux_control_mode)
             .field("proxy_mode", &self.proxy_mode)
             .field("proxy_host", &self.proxy_host)
             .field("proxy_port", &self.proxy_port)
@@ -172,6 +174,7 @@ impl HostEditorState {
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            tmux_control_mode: false,
             proxy_mode: HostProxyMode::Direct,
             proxy_host: String::new(),
             proxy_port: String::new(),
@@ -246,6 +249,7 @@ impl HostEditorState {
             strict_danger_guard: host.strict_danger_guard,
             auto_expect: host.auto_expect,
             auto_tmux_session: host.auto_tmux_session.clone(),
+            tmux_control_mode: host.tmux_control_mode,
             proxy_mode: host.proxy.mode,
             proxy_host: host.proxy.host.clone().unwrap_or_default(),
             proxy_port: host.proxy.port.map(|p| p.to_string()).unwrap_or_default(),
@@ -805,6 +809,7 @@ impl HostEditorState {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_owned),
+            tmux_control_mode: self.tmux_control_mode,
             proxy_mode: self.proxy_mode,
             proxy_host,
             proxy_port,

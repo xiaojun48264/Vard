@@ -169,6 +169,7 @@ fn audit_log_captures_all_four_event_families_redacts_secrets_filters_and_export
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            tmux_control_mode: false,
             proxy_mode: app_kernel::HostProxyMode::Direct,
             proxy_host: None,
             proxy_port: None,

@@ -186,6 +186,7 @@ pub enum HostExplorerAction {
     ToggleEditorForwardAgent,
     ToggleEditorStrictDangerGuard,
     ToggleEditorAutoExpect,
+    ToggleEditorTmuxControlMode,
     SetEditorProxyMode(HostProxyMode),
     ClearEditorProxyPassword,
     ToggleEditorFido2RequirePin,
@@ -817,6 +818,13 @@ impl HostExplorerState {
                     return false;
                 }
                 self.editor.auto_expect = !self.editor.auto_expect;
+                true
+            }
+            HostExplorerAction::ToggleEditorTmuxControlMode => {
+                if !self.editor.open {
+                    return false;
+                }
+                self.editor.tmux_control_mode = !self.editor.tmux_control_mode;
                 true
             }
             HostExplorerAction::SetEditorProxyMode(mode) => {

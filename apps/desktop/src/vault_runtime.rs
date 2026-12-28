@@ -1235,6 +1235,7 @@ impl VaultRuntime {
             entry.strict_danger_guard = draft.strict_danger_guard;
             entry.auto_expect = draft.auto_expect;
             entry.auto_tmux_session = auto_tmux_session;
+            entry.tmux_control_mode = draft.tmux_control_mode;
             entry.proxy = next_proxy;
             data.sync
                 .edited("host", entry.id.0, crate::vault_sync::now());
@@ -1308,6 +1309,7 @@ impl VaultRuntime {
             strict_danger_guard: draft.strict_danger_guard,
             auto_expect: draft.auto_expect,
             auto_tmux_session,
+            tmux_control_mode: draft.tmux_control_mode,
             proxy: next_proxy,
             auto_record_session: None,
         });
@@ -1614,6 +1616,7 @@ impl VaultRuntime {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        connect.tmux_control_mode = target.tmux_control_mode;
         connect.proxy =
             resolve_proxy_for_host(target, vault_by_alias.get(target.alias.as_str()).copied());
 
@@ -1831,6 +1834,7 @@ impl VaultRuntime {
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            tmux_control_mode: false,
             proxy_mode: HostProxyMode::Direct,
             proxy_host: None,
             proxy_port: None,

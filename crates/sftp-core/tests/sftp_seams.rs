@@ -7,7 +7,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
 
-use app_kernel::{HostId, SftpEntryKind, SftpEvent, SftpTransferId, SftpTransferStatus};
+use app_kernel::{
+    HostId, SftpEntryKind, SftpEvent, SftpSyncAction, SftpTransferId, SftpTransferStatus,
+};
 use russh::keys::{Algorithm, PrivateKey};
 use russh::server::{Auth, ChannelOpenHandle, Msg, Server as _, Session};
 use russh::{Channel, ChannelId, Pty};
@@ -15,7 +17,10 @@ use russh_sftp::protocol::{
     Attrs, Data, File, FileAttributes, Handle, Name, OpenFlags, SftpHandle, Status, StatusCode,
     Version,
 };
-use sftp_core::{SftpClient, SftpTransferManager, TransferOptions};
+use sftp_core::{
+    ARCHIVE_MAX_BUFFERED_BYTES, SftpClient, SftpError, SftpTransferManager, SyncPlanOptions,
+    TransferOptions, compute_sync_plan, execute_sync_plan,
+};
 use ssh_core::{AuthChallengeKind, AuthResponse, SessionPool, SshAuthMethod, SshConnectConfig};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
@@ -34,6 +39,22 @@ type VirtualFilesMap = Arc<std::sync::Mutex<HashMap<String, Vec<(String, PathBuf
 type CustomPermissionsMap = Arc<std::sync::Mutex<HashMap<String, u32>>>;
 type SetstatLog = Arc<std::sync::Mutex<Vec<(String, FileAttributes)>>>;
 
+/// Simulated remote `exec` behavior for streaming archive tests.
+#[derive(Clone, Default)]
+enum ExecBehavior {
+    /// `tar` missing: exec succeeds then exits with status 127 and zero bytes.
+    #[default]
+    Unavailable,
+    /// Server rejects the exec request outright.
+    Rejected,
+    /// Stream `payload` in `chunk_size` chunks with optional per-chunk delay.
+    Stream {
+        payload: Arc<Vec<u8>>,
+        chunk_size: usize,
+        delay_ms: u64,
+    },
+}
+
 #[derive(Clone, Default)]
 struct SftpTestServerOpts {
     fail_writes_after: Option<Arc<AtomicUsize>>,
@@ -43,6 +64,8 @@ struct SftpTestServerOpts {
     custom_permissions: CustomPermissionsMap,
     setstat_log: SetstatLog,
     readlink_unsupported: Arc<AtomicBool>,
+    exec_behavior: ExecBehavior,
+    exec_commands: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 /// Real local-filesystem SFTP v3 server handler rooted at a temporary directory.
@@ -634,6 +657,50 @@ impl russh::server::Handler for SftpTestServer {
     ) -> Result<(), Self::Error> {
         session.channel_success(channel)?;
         session.data(channel, b"PTY-READY\r\n".to_vec())?;
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel_id: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let command = String::from_utf8_lossy(data).into_owned();
+        self.opts
+            .exec_commands
+            .lock()
+            .expect("exec log lock")
+            .push(command);
+        match self.opts.exec_behavior.clone() {
+            ExecBehavior::Rejected => {
+                session.channel_failure(channel_id)?;
+                session.close(channel_id)?;
+            }
+            ExecBehavior::Unavailable => {
+                session.channel_success(channel_id)?;
+                session.exit_status_request(channel_id, 127)?;
+                session.eof(channel_id)?;
+                session.close(channel_id)?;
+            }
+            ExecBehavior::Stream {
+                payload,
+                chunk_size,
+                delay_ms,
+            } => {
+                session.channel_success(channel_id)?;
+                let chunk_size = chunk_size.max(1);
+                for piece in payload.chunks(chunk_size) {
+                    session.data(channel_id, piece.to_vec())?;
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    }
+                }
+                session.exit_status_request(channel_id, 0)?;
+                session.eof(channel_id)?;
+                session.close(channel_id)?;
+            }
+        }
         Ok(())
     }
 
@@ -2990,4 +3057,420 @@ async fn host_to_host_sftp_transfer_manager_supports_progress_cancellation_and_e
     pool.disconnect_all().await;
     server_a.abort();
     server_b.abort();
+}
+
+// ---- Incremental sync, streaming archive download, and quick preview seams ----
+
+async fn connect_test_sftp(
+    root: &Path,
+    opts: SftpTestServerOpts,
+) -> (
+    SessionPool,
+    SftpClient,
+    Arc<SftpServerMetrics>,
+    tokio::task::JoinHandle<()>,
+    SshConnectConfig,
+) {
+    let (addr, metrics, task) = start_sftp_server_full(root, opts).await;
+    let kh_dir = TempDir::new().expect("kh tempdir");
+    let mut cfg = SshConnectConfig::new(
+        HostId(951),
+        addr.ip().to_string(),
+        addr.port(),
+        "ops",
+        SshAuthMethod::Password("secret".to_owned()),
+    );
+    cfg.known_hosts_path = Some(kh_dir.path().join("known_hosts"));
+    let (pool, feed) = SessionPool::new(|| {});
+    spawn_auto_tofu(feed.rx_auth_challenges);
+    let transport = pool
+        .acquire_session(&cfg)
+        .await
+        .expect("acquire pooled transport");
+    let sftp = SftpClient::open_from_transport(&transport)
+        .await
+        .expect("open sftp client");
+    (pool, sftp, metrics, task, cfg)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sync_plan_computes_add_overwrite_delete_unchanged_and_dry_run_is_zero_mutation() {
+    let remote_root = TempDir::new().expect("remote tempdir");
+    let local_root = TempDir::new().expect("local tempdir");
+
+    // Remote baseline tree.
+    fs::write(remote_root.path().join("unchanged.txt"), b"identical").expect("remote unchanged");
+    fs::write(
+        remote_root.path().join("overwrite.txt"),
+        b"remote-old-longer",
+    )
+    .expect("remote overwrite");
+    fs::write(remote_root.path().join("extra.txt"), b"remote only").expect("remote extra");
+
+    // Local tree.
+    fs::write(local_root.path().join("unchanged.txt"), b"identical").expect("local unchanged");
+    fs::write(local_root.path().join("overwrite.txt"), b"local-new").expect("local overwrite");
+    fs::write(local_root.path().join("added.txt"), b"brand new").expect("local added");
+    fs::create_dir(local_root.path().join("nested")).expect("local nested dir");
+    fs::write(
+        local_root.path().join("nested").join("file.txt"),
+        b"nested body",
+    )
+    .expect("local nested file");
+
+    let (pool, sftp, _metrics, server_task, _cfg) =
+        connect_test_sftp(remote_root.path(), SftpTestServerOpts::default()).await;
+
+    let cancel = AtomicBool::new(false);
+    let plan = compute_sync_plan(
+        &sftp,
+        local_root.path(),
+        "/",
+        SyncPlanOptions::default(),
+        &cancel,
+    )
+    .await
+    .expect("compute sync plan");
+
+    assert_eq!(plan.add_count(), 2, "plan entries: {:?}", plan.entries);
+    assert_eq!(
+        plan.overwrite_count(),
+        1,
+        "plan entries: {:?}",
+        plan.entries
+    );
+    assert_eq!(
+        plan.delete_extraneous_count(),
+        1,
+        "plan entries: {:?}",
+        plan.entries
+    );
+    assert_eq!(
+        plan.unchanged_count(),
+        1,
+        "plan entries: {:?}",
+        plan.entries
+    );
+    assert_eq!(plan.delete_paths(), vec!["/extra.txt".to_owned()]);
+
+    let action_for = |rel: &str| {
+        plan.entries
+            .iter()
+            .find(|e| e.relative_path == rel)
+            .map(|e| e.action)
+    };
+    assert_eq!(action_for("added.txt"), Some(SftpSyncAction::Add));
+    assert_eq!(action_for("nested/file.txt"), Some(SftpSyncAction::Add));
+    assert_eq!(action_for("overwrite.txt"), Some(SftpSyncAction::Overwrite));
+    assert_eq!(
+        action_for("extra.txt"),
+        Some(SftpSyncAction::DeleteExtraneous)
+    );
+    assert_eq!(action_for("unchanged.txt"), Some(SftpSyncAction::Unchanged));
+
+    // Dry-run with delete enabled: exact report, ZERO remote mutations.
+    let dry_report = execute_sync_plan(&sftp, &plan, true, true, &cancel, |_| {})
+        .await
+        .expect("dry run");
+    assert!(dry_report.dry_run);
+    assert_eq!(dry_report.added, 2);
+    assert_eq!(dry_report.overwritten, 1);
+    assert_eq!(dry_report.deleted, 1);
+    assert_eq!(dry_report.unchanged, 1);
+    assert_eq!(dry_report.bytes_transferred, 0);
+    assert_eq!(
+        fs::read(remote_root.path().join("overwrite.txt")).unwrap(),
+        b"remote-old-longer"
+    );
+    assert!(remote_root.path().join("extra.txt").exists());
+    assert!(!remote_root.path().join("added.txt").exists());
+    assert!(!remote_root.path().join("nested").exists());
+
+    // Real execution with delete disabled (safe default): overwrite + add only.
+    let report_no_delete = execute_sync_plan(&sftp, &plan, false, false, &cancel, |_| {})
+        .await
+        .expect("execute without delete");
+    assert_eq!(report_no_delete.added, 2);
+    assert_eq!(report_no_delete.overwritten, 1);
+    assert_eq!(report_no_delete.deleted, 0);
+    assert_eq!(
+        fs::read(remote_root.path().join("overwrite.txt")).unwrap(),
+        b"local-new"
+    );
+    assert_eq!(
+        fs::read(remote_root.path().join("added.txt")).unwrap(),
+        b"brand new"
+    );
+    assert_eq!(
+        fs::read(remote_root.path().join("nested").join("file.txt")).unwrap(),
+        b"nested body"
+    );
+    assert!(
+        remote_root.path().join("extra.txt").exists(),
+        "delete-disabled sync must NEVER remove extraneous remote files"
+    );
+
+    // Recompute: only the extraneous file remains actionable; explicit delete removes it.
+    let plan2 = compute_sync_plan(
+        &sftp,
+        local_root.path(),
+        "/",
+        SyncPlanOptions::default(),
+        &cancel,
+    )
+    .await
+    .expect("recompute sync plan");
+    assert_eq!(plan2.add_count(), 0);
+    assert_eq!(plan2.overwrite_count(), 0);
+    assert_eq!(plan2.unchanged_count(), 4);
+    assert_eq!(plan2.delete_extraneous_count(), 1);
+
+    let report_delete = execute_sync_plan(&sftp, &plan2, true, false, &cancel, |_| {})
+        .await
+        .expect("execute with delete");
+    assert_eq!(report_delete.deleted, 1);
+    assert!(!remote_root.path().join("extra.txt").exists());
+
+    sftp.close().await.expect("close sftp");
+    pool.disconnect_all().await;
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn archive_streaming_is_bounded_reports_progress_and_preserves_sibling_pty() {
+    let remote_root = TempDir::new().expect("remote tempdir");
+    fs::create_dir(remote_root.path().join("logs")).expect("logs dir");
+    fs::write(
+        remote_root.path().join("logs").join("app.log"),
+        b"hello logs",
+    )
+    .expect("seed log");
+
+    let payload: Vec<u8> = (0..(2 * 1024 * 1024)).map(|i| (i % 251) as u8).collect();
+    let opts = SftpTestServerOpts {
+        exec_behavior: ExecBehavior::Stream {
+            payload: Arc::new(payload.clone()),
+            chunk_size: 8 * 1024,
+            delay_ms: 0,
+        },
+        ..Default::default()
+    };
+    let (pool, sftp, metrics, server_task, cfg) =
+        connect_test_sftp(remote_root.path(), opts.clone()).await;
+
+    // Open a sibling PTY channel on the same Transport Session before archiving.
+    let mut pty = pool.open_pty(&cfg).await.expect("open sibling PTY");
+    let banner = tokio::time::timeout(Duration::from_secs(3), pty.rx_pty_output.recv())
+        .await
+        .expect("PTY banner timeout")
+        .expect("PTY banner");
+    assert!(String::from_utf8_lossy(&banner).contains("PTY-READY"));
+
+    let out_dir = TempDir::new().expect("out tempdir");
+    let archive_path = out_dir.path().join("logs.tar.gz");
+    let cancel = AtomicBool::new(false);
+    let mut progress = Vec::new();
+    let result = sftp
+        .download_dir_archive_streaming("/logs", &archive_path, &cancel, |p| progress.push(p))
+        .await
+        .expect("stream archive");
+
+    assert!(!result.used_fallback);
+    assert_eq!(result.local_path, archive_path);
+    assert_eq!(result.bytes_written, payload.len() as u64);
+    assert!(
+        result.peak_buffered_bytes <= ARCHIVE_MAX_BUFFERED_BYTES,
+        "peak buffered {} exceeded bound {}",
+        result.peak_buffered_bytes,
+        ARCHIVE_MAX_BUFFERED_BYTES
+    );
+    assert!(!progress.is_empty(), "progress callbacks must be reported");
+    assert_eq!(
+        progress.last().unwrap().bytes_transferred,
+        payload.len() as u64
+    );
+    assert!(progress.iter().all(|p| !p.used_fallback));
+    assert_eq!(fs::read(&archive_path).expect("read archive"), payload);
+
+    let commands = opts.exec_commands.lock().unwrap().clone();
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0], "tar -czf - -C '/' 'logs'");
+    assert_eq!(
+        metrics.new_client_count.load(Ordering::SeqCst),
+        1,
+        "archive exec must reuse the shared Transport Session"
+    );
+
+    // Verify sibling PTY + SFTP channels on the same pooled transport still work after archive.
+    let mut pty2 = pool
+        .open_pty(&cfg)
+        .await
+        .expect("open sibling PTY after archive");
+    let banner2 = tokio::time::timeout(Duration::from_secs(3), pty2.rx_pty_output.recv())
+        .await
+        .expect("PTY2 banner timeout")
+        .expect("PTY2 banner");
+    assert!(String::from_utf8_lossy(&banner2).contains("PTY-READY"));
+    assert_eq!(metrics.new_client_count.load(Ordering::SeqCst), 1);
+    let entries = sftp
+        .list_dir("/logs")
+        .await
+        .expect("sftp still works after exec archive");
+    assert_eq!(entries.len(), 1);
+
+    sftp.close().await.expect("close sftp");
+    pool.disconnect_all().await;
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn archive_falls_back_to_recursive_sftp_when_tar_is_unavailable_or_rejected() {
+    let remote_root = TempDir::new().expect("remote tempdir");
+    fs::create_dir(remote_root.path().join("site")).expect("site dir");
+    fs::write(
+        remote_root.path().join("site").join("index.html"),
+        b"<h1>hi</h1>",
+    )
+    .expect("index");
+    fs::create_dir(remote_root.path().join("site").join("assets")).expect("assets dir");
+    fs::write(
+        remote_root
+            .path()
+            .join("site")
+            .join("assets")
+            .join("app.js"),
+        b"console.log('ok');",
+    )
+    .expect("app.js");
+
+    for behavior in [ExecBehavior::Unavailable, ExecBehavior::Rejected] {
+        let opts = SftpTestServerOpts {
+            exec_behavior: behavior,
+            ..Default::default()
+        };
+        let (pool, sftp, _metrics, server_task, _cfg) =
+            connect_test_sftp(remote_root.path(), opts).await;
+        let out_dir = TempDir::new().expect("out tempdir");
+        let archive_path = out_dir.path().join("site.tar.gz");
+        let cancel = AtomicBool::new(false);
+        let mut progress = Vec::new();
+        let result = sftp
+            .download_dir_archive_streaming("/site", &archive_path, &cancel, |p| progress.push(p))
+            .await
+            .expect("fallback download");
+
+        assert!(result.used_fallback, "expected recursive SFTP fallback");
+        assert_eq!(result.local_path, out_dir.path().join("site"));
+        assert!(
+            !archive_path.exists(),
+            "partial archive must be removed on fallback"
+        );
+        assert_eq!(
+            fs::read(out_dir.path().join("site").join("index.html")).unwrap(),
+            b"<h1>hi</h1>"
+        );
+        assert_eq!(
+            fs::read(out_dir.path().join("site").join("assets").join("app.js")).unwrap(),
+            b"console.log('ok');"
+        );
+        assert_eq!(result.files_completed, 2);
+        assert!(progress.iter().any(|p| p.used_fallback));
+
+        sftp.close().await.expect("close sftp");
+        pool.disconnect_all().await;
+        server_task.abort();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn archive_cancellation_aborts_cleanly_and_removes_partial_archive() {
+    let remote_root = TempDir::new().expect("remote tempdir");
+    fs::create_dir(remote_root.path().join("big")).expect("big dir");
+    fs::write(remote_root.path().join("big").join("file.bin"), b"x").expect("seed file");
+    let payload: Vec<u8> = vec![0xAB; 2 * 1024 * 1024];
+    let opts = SftpTestServerOpts {
+        exec_behavior: ExecBehavior::Stream {
+            payload: Arc::new(payload),
+            chunk_size: 8 * 1024,
+            delay_ms: 10,
+        },
+        ..Default::default()
+    };
+    let (pool, sftp, _metrics, server_task, _cfg) =
+        connect_test_sftp(remote_root.path(), opts).await;
+    let out_dir = TempDir::new().expect("out tempdir");
+    let archive_path = out_dir.path().join("big.tar.gz");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_bg = Arc::clone(&cancel);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        cancel_bg.store(true, Ordering::Release);
+    });
+
+    let result = sftp
+        .download_dir_archive_streaming("/big", &archive_path, &cancel, |_| {})
+        .await;
+    assert!(
+        matches!(result, Err(SftpError::Cancelled)),
+        "got: {result:?}"
+    );
+    assert!(
+        !archive_path.exists(),
+        "cancelled archive must remove partial file"
+    );
+
+    sftp.close().await.expect("close sftp");
+    pool.disconnect_all().await;
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn quick_preview_enforces_strict_byte_cap_and_rejects_binary() {
+    let remote_root = TempDir::new().expect("remote tempdir");
+    fs::write(remote_root.path().join("app.log"), b"line 1\nline 2\n").expect("seed log");
+    fs::write(remote_root.path().join("large.log"), vec![b'a'; 300]).expect("seed large");
+    fs::write(remote_root.path().join("binary.dat"), b"abc\0def").expect("seed binary");
+
+    let (pool, sftp, _metrics, server_task, _cfg) =
+        connect_test_sftp(remote_root.path(), SftpTestServerOpts::default()).await;
+
+    let preview = sftp
+        .read_file_preview("/app.log", 128 * 1024)
+        .await
+        .expect("preview small log");
+    assert_eq!(preview.content, "line 1\nline 2\n");
+    assert_eq!(preview.byte_len, 14);
+
+    let too_large = sftp.read_file_preview("/large.log", 256).await;
+    assert!(
+        matches!(
+            too_large,
+            Err(SftpError::PreviewTooLarge {
+                size: 300,
+                max_bytes: 256
+            })
+        ),
+        "got: {too_large:?}"
+    );
+    let exact_cap = sftp.read_file_preview("/large.log", 300).await;
+    assert!(exact_cap.is_ok(), "exact cap must be allowed");
+
+    let binary = sftp.read_file_preview("/binary.dat", 1024).await;
+    assert!(matches!(binary, Err(SftpError::NotText)), "got: {binary:?}");
+
+    sftp.close().await.expect("close sftp");
+    pool.disconnect_all().await;
+    server_task.abort();
+}
+
+#[test]
+fn archive_command_quotes_spaces_and_single_quotes_robustly() {
+    assert_eq!(
+        sftp_core::archive::archive_command_for_remote_dir("/var/log/app's data"),
+        "tar -czf - -C '/var/log' 'app'\\''s data'"
+    );
+    assert_eq!(
+        sftp_core::archive::archive_command_for_remote_dir("/srv/www"),
+        "tar -czf - -C '/srv' 'www'"
+    );
 }

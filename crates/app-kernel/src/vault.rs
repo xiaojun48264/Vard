@@ -270,6 +270,7 @@ pub struct HostSummary {
     pub strict_danger_guard: bool,
     pub auto_expect: bool,
     pub auto_tmux_session: Option<String>,
+    pub tmux_control_mode: bool,
     pub proxy: HostProxySummary,
     pub tags: Vec<String>,
     pub source: HostSource,
@@ -310,6 +311,9 @@ pub struct HostDraft {
     pub strict_danger_guard: bool,
     pub auto_expect: bool,
     pub auto_tmux_session: Option<String>,
+    /// Opt-in `tmux -CC` control mode mapping remote `tmux` windows/panes into native Vard
+    /// **Tabs**/**Panes**.
+    pub tmux_control_mode: bool,
     /// Outbound proxy mode (`Direct`, `HttpConnect`, `Socks5`, or `ProxyCommand`).
     pub proxy_mode: HostProxyMode,
     pub proxy_host: Option<String>,

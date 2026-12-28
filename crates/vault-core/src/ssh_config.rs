@@ -87,6 +87,7 @@ pub struct MergedHost {
     pub strict_danger_guard: bool,
     pub auto_expect: bool,
     pub auto_tmux_session: Option<String>,
+    pub tmux_control_mode: bool,
     pub proxy: HostProxySummary,
     pub tags: Vec<String>,
     pub source: HostSource,
@@ -117,6 +118,7 @@ impl MergedHost {
             strict_danger_guard: self.strict_danger_guard,
             auto_expect: self.auto_expect,
             auto_tmux_session: self.auto_tmux_session.clone(),
+            tmux_control_mode: self.tmux_control_mode,
             proxy: self.proxy.clone(),
             tags: self.tags.clone(),
             source: self.source.clone(),
@@ -324,6 +326,7 @@ pub fn merge_vault_and_ssh_hosts(
                 strict_danger_guard: vh.strict_danger_guard,
                 auto_expect: vh.auto_expect,
                 auto_tmux_session: vh.auto_tmux_session.clone(),
+                tmux_control_mode: vh.tmux_control_mode,
                 proxy: vh
                     .proxy
                     .as_ref()
@@ -372,6 +375,7 @@ pub fn merge_vault_and_ssh_hosts(
                 strict_danger_guard: vh.strict_danger_guard,
                 auto_expect: vh.auto_expect,
                 auto_tmux_session: vh.auto_tmux_session.clone(),
+                tmux_control_mode: vh.tmux_control_mode,
                 proxy: vh
                     .proxy
                     .as_ref()
@@ -414,6 +418,7 @@ pub fn merge_vault_and_ssh_hosts(
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            tmux_control_mode: false,
             proxy: proxy_summary_from_command(imp.proxy_command.as_deref()),
             tags: Vec::new(),
             source: HostSource::SshConfigReadOnly,

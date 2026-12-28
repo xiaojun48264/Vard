@@ -10,6 +10,7 @@ pub mod keygen;
 pub mod known_hosts;
 pub mod local_pty;
 pub mod metrics;
+pub mod network_recovery;
 pub mod pool;
 pub mod proxy;
 pub mod reconnect;
@@ -44,14 +45,22 @@ pub use metrics::{
     METRICS_SAMPLE_CHANNEL_CAPACITY, MetricsCollector, MetricsPollerConfig, MetricsPollerHandle,
     parse_metrics_output, spawn_metrics_poller,
 };
+pub use network_recovery::{
+    DEFAULT_NETWORK_RECOVERY_POLL_INTERVAL, NETWORK_RECOVERY_CHANNEL_CAPACITY,
+    NetworkRecoveryDetector, NetworkRecoveryEvent, NetworkRecoveryEventKind, NetworkRecoveryFeed,
+    NetworkRecoveryMonitor, POWER_RESUME_SKEW_THRESHOLD,
+};
 pub use pool::{
-    MultiplexedPtyChannel, MultiplexedPtyHandle, PendingPooledPty, PooledTransportHandle,
-    PtyChannelConfig, SessionPool, SessionPoolFeed, transport_key_for,
+    MultiplexedPtyChannel, MultiplexedPtyHandle, NETWORK_RECOVERY_PROBE_TIMEOUT,
+    NetworkRecoveryProbeReport, PendingPooledPty, PooledTransportHandle, PtyChannelConfig,
+    SessionPool, SessionPoolFeed, transport_key_for,
 };
 pub use proxy::{ProxyConfig, ProxySecret, expand_proxy_command_tokens};
 pub use reconnect::{
     DEFAULT_INITIAL_BACKOFF, DEFAULT_KEEPALIVE_INTERVAL, DEFAULT_KEEPALIVE_MAX,
-    DEFAULT_MAX_BACKOFF, ReconnectPolicy, build_tmux_attach_command,
+    DEFAULT_MAX_BACKOFF, DEFAULT_TMUX_CONTROL_SESSION, ReconnectPolicy,
+    build_initial_shell_command_with_tmux_control, build_tmux_attach_command,
+    build_tmux_control_attach_command,
 };
 pub use session::{
     AgentConnector, DEFAULT_SSH_CHANNEL_BUFFER_SIZE, DEFAULT_SSH_WINDOW_SIZE,

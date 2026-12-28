@@ -9,10 +9,11 @@ use std::path::PathBuf;
 use app_kernel::{
     AppCommand, ChallengeId, CommandBatchSource, DiskUsageSample, Environment, GroupId, HostDraft,
     HostId, MetricsSample, MetricsStatus, PaneId, PluginCapability, PluginManifest, ProcessSample,
-    SftpEditConflict, SftpEditId, SftpEditStatus, SftpEntry, SftpEntryKind, SftpTransferDirection,
-    SftpTransferId, SftpTransferItem, SftpTransferStatus, SnippetDraft, SplitAxis, TabId,
-    TunnelDraft, TunnelKind, UpdateChannel, UpdateKind, UpdatePhase, UpdateSettings, VaultHost,
-    VaultLockState, VaultUnlockMode, WorkspaceHost,
+    SftpEditConflict, SftpEditId, SftpEditStatus, SftpEntry, SftpEntryKind, SftpEvent,
+    SftpSyncAction, SftpSyncEntry, SftpSyncPlan, SftpTransferDirection, SftpTransferId,
+    SftpTransferItem, SftpTransferStatus, SnippetDraft, SplitAxis, TabId, TunnelDraft, TunnelKind,
+    UpdateChannel, UpdateKind, UpdatePhase, UpdateSettings, VaultHost, VaultLockState,
+    VaultUnlockMode, WorkspaceHost,
 };
 use bytes::Bytes;
 use feature_host_explorer::HostExplorerAction;
@@ -49,6 +50,7 @@ pub static HEADLESS_SCENES: &[HeadlessSceneEntry] = &[
     ("danger-guard-tmux-paste", scene_danger_guard_tmux_paste),
     ("danger-guard-broadcast", scene_danger_guard_broadcast),
     ("reconnecting-banner", scene_reconnecting_banner),
+    ("tmux-control-mode", scene_tmux_control_mode),
     // Design-parity visual comparison scenes (1360x752)
     ("design-launch", scene_design_launch),
     ("design-main", scene_design_main),
@@ -61,6 +63,10 @@ pub static HEADLESS_SCENES: &[HeadlessSceneEntry] = &[
     ("design-conn-failed", scene_design_conn_failed),
     ("design-palette", scene_design_palette),
     ("design-host-editor", scene_design_host_editor),
+    (
+        "design-host-editor-tmux-control",
+        scene_design_host_editor_tmux_control,
+    ),
     ("design-vault-lock", scene_design_vault_lock),
     ("design-metrics-popover", scene_design_metrics_popover),
     ("design-confirm-delete", scene_design_confirm_delete),
@@ -110,6 +116,12 @@ pub static HEADLESS_SCENES: &[HeadlessSceneEntry] = &[
     ("ai-prod-redaction", scene_ai_prod_redaction),
     ("ai-selection-popover", scene_ai_selection_popover),
     ("design-settings-ai", scene_design_settings_ai),
+    ("sftp-sync-preview", scene_sftp_sync_preview),
+    (
+        "sftp-sync-prod-delete-confirm",
+        scene_sftp_sync_prod_delete_confirm,
+    ),
+    ("sftp-quick-preview", scene_sftp_quick_preview),
 ];
 
 /// Path 1: Multi-**Tab** `TabStrip` + nested `SplitPane` (`dev` | (`prod` / `staging`)) inside
@@ -278,6 +290,7 @@ pub fn scene_cmdk_quick_connect(app: &mut DesktopApp) {
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            tmux_control_mode: false,
             proxy_mode: app_kernel::HostProxyMode::Direct,
             proxy_host: None,
             proxy_port: None,
@@ -653,6 +666,86 @@ pub fn scene_reconnecting_banner(app: &mut DesktopApp) {
     app.step_tick_for_test(1.0 / 60.0);
 }
 
+/// Native `tmux -CC` control-mode scene: remote tmux windows/panes mapped into Vard Tabs/Panes
+/// with `%output` rendered through each Pane's GPU VT Worker and Environment isolation preserved.
+pub fn scene_tmux_control_mode(app: &mut DesktopApp) {
+    app.host
+        .set_pane_host_profile_for_test(PaneId(1), "prod-tmux-01", Environment::Prod);
+    app.host.enable_tmux_control_scene_for_test(PaneId(1));
+    let events = vec![
+        vt_core::TmuxControlEvent::SessionChanged {
+            session_id: 0,
+            name: "ops".to_owned(),
+        },
+        vt_core::TmuxControlEvent::WindowAdd { window_id: 0 },
+        vt_core::TmuxControlEvent::WindowRenamed {
+            window_id: 0,
+            name: "logs".to_owned(),
+        },
+        vt_core::TmuxControlEvent::LayoutChange {
+            window_id: 0,
+            layout: "bb62,159x48,0,0{79x48,0,0,0,79x48,80,0,1}".to_owned(),
+        },
+        vt_core::TmuxControlEvent::Output {
+            pane_id: 0,
+            bytes: b"\x1b[38;2;96;165;250mprod-api-01\x1b[0m ~ tail -f /var/log/nginx/access.log\r\n\
+10.0.4.18 - - [20/Apr/2026:12:01:02 +0800] \"GET /healthz HTTP/1.1\" 200 2\r\n\
+10.0.4.21 - - [20/Apr/2026:12:01:05 +0800] \"POST /api/v1/orders HTTP/1.1\" 201 418\r\n\
+10.0.4.29 - - [20/Apr/2026:12:01:09 +0800] \"GET /metrics HTTP/1.1\" 200 812\r\n\
+\x1b[38;2;139;148;158m[ tmux window 0: logs | pane 0 ]\x1b[0m\r\n"
+                .to_vec(),
+        },
+        vt_core::TmuxControlEvent::Output {
+            pane_id: 1,
+            bytes: b"\x1b[38;2;239;68;68mprod-db-01\x1b[0m ~ watch pg_stat_activity\r\n\
+PID    USER   STATE     QUERY\r\n\
+1042   app    active    SELECT orders.* FROM orders WHERE id = $1\r\n\
+1077   app    idle      SELECT 1\r\n\
+\x1b[38;2;139;148;158m[ tmux window 0: logs | pane 1 ]\x1b[0m\r\n"
+                .to_vec(),
+        },
+        vt_core::TmuxControlEvent::WindowAdd { window_id: 1 },
+        vt_core::TmuxControlEvent::WindowRenamed {
+            window_id: 1,
+            name: "deploy".to_owned(),
+        },
+        vt_core::TmuxControlEvent::LayoutChange {
+            window_id: 1,
+            layout: "b25d,80x24,0,0,2".to_owned(),
+        },
+        vt_core::TmuxControlEvent::Output {
+            pane_id: 2,
+            bytes: b"\x1b[38;2;52;211;153mdeploy@prod-tmux-01\x1b[0m:/srv/releases$ ./rollout.sh --canary\r\n\
+[deploy] canary 10% -> healthy (2/2)\r\n\
+[deploy] canary 50% -> healthy (4/4)\r\n"
+                .to_vec(),
+        },
+    ];
+    for event in events {
+        app.host
+            .inject_tmux_control_event_for_test(PaneId(1), event);
+    }
+    let mut t = 0.0;
+    for _ in 0..8 {
+        t += 1.0 / 60.0;
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        app.step_tick_for_test(t);
+    }
+}
+
+/// Host Editor advanced section with the `tmux 控制模式` opt-in square switch enabled.
+pub fn scene_design_host_editor_tmux_control(app: &mut DesktopApp) {
+    scene_design_host_editor(app);
+    app.app_state.push_input(TickInput::HostExplorer(
+        HostExplorerAction::ToggleEditorAdvanced,
+    ));
+    app.step_tick_for_test(3.0 / 60.0);
+    app.app_state.push_input(TickInput::HostExplorer(
+        HostExplorerAction::ToggleEditorTmuxControlMode,
+    ));
+    app.step_tick_for_test(4.0 / 60.0);
+}
+
 // ---------------------------------------------------------------------------
 // Design-parity visual comparison scenes (matching `vard_design_final.html`)
 // ---------------------------------------------------------------------------
@@ -768,6 +861,7 @@ fn seed_design_fleet(app: &mut DesktopApp) -> Vec<HostId> {
             strict_danger_guard: spec.env == Environment::Prod,
             auto_expect: false,
             auto_tmux_session: None,
+            tmux_control_mode: false,
             proxy_mode: app_kernel::HostProxyMode::Direct,
             proxy_host: None,
             proxy_port: None,
@@ -2143,4 +2237,120 @@ pub fn scene_design_settings_ai(app: &mut DesktopApp) {
     app.app_state.shell_ui.ai_settings.hydrated = false;
     let projection = app.app_state.ai_provider.clone();
     app.app_state.shell_ui.ai_settings.hydrate(&projection);
+}
+
+fn scene_sftp_sync_sample_plan(local_root: PathBuf) -> SftpSyncPlan {
+    let remote_root = "/srv/app";
+    SftpSyncPlan {
+        local_root: local_root.clone(),
+        remote_root: remote_root.to_owned(),
+        entries: vec![
+            SftpSyncEntry {
+                relative_path: "added.txt".to_owned(),
+                action: SftpSyncAction::Add,
+                local_path: Some(local_root.join("added.txt")),
+                remote_path: format!("{remote_root}/added.txt"),
+                local_size: Some(184),
+                remote_size: None,
+                local_mtime_epoch_secs: Some(1_760_000_000),
+                remote_mtime_epoch_secs: None,
+            },
+            SftpSyncEntry {
+                relative_path: "config/app.conf".to_owned(),
+                action: SftpSyncAction::Overwrite,
+                local_path: Some(local_root.join("config/app.conf")),
+                remote_path: format!("{remote_root}/config/app.conf"),
+                local_size: Some(52),
+                remote_size: Some(48),
+                local_mtime_epoch_secs: Some(1_760_000_010),
+                remote_mtime_epoch_secs: Some(1_759_999_000),
+            },
+            SftpSyncEntry {
+                relative_path: "logs/app.log".to_owned(),
+                action: SftpSyncAction::Unchanged,
+                local_path: Some(local_root.join("logs/app.log")),
+                remote_path: format!("{remote_root}/logs/app.log"),
+                local_size: Some(4096),
+                remote_size: Some(4096),
+                local_mtime_epoch_secs: Some(1_760_000_000),
+                remote_mtime_epoch_secs: Some(1_760_000_000),
+            },
+            SftpSyncEntry {
+                relative_path: "legacy.tmp".to_owned(),
+                action: SftpSyncAction::DeleteExtraneous,
+                local_path: None,
+                remote_path: format!("{remote_root}/legacy.tmp"),
+                local_size: None,
+                remote_size: Some(812),
+                local_mtime_epoch_secs: None,
+                remote_mtime_epoch_secs: Some(1_759_900_000),
+            },
+        ],
+    }
+}
+
+fn seed_sftp_sync_preview_scene(app: &mut DesktopApp) {
+    seed_sftp_panel_with_entries(app);
+    app.step_tick_for_test(1.0 / 60.0);
+    let host_id = app.app_state.sftp.active_host_id().unwrap_or(HostId(1));
+    let local_root = app
+        .app_state
+        .sftp
+        .sync_local_root_for_remote_dir("/srv/app");
+    let _ = app
+        .app_state
+        .sftp
+        .react_open_sync_preview("/srv/app", "prod-web-01", true);
+    app.host
+        .inject_sftp_event_for_test(SftpEvent::SyncPlanReady {
+            host_id,
+            plan: scene_sftp_sync_sample_plan(local_root),
+        });
+    app.step_tick_for_test(2.0 / 60.0);
+    let _ = app.app_state.sftp.select_sync_entry("config/app.conf");
+    app.host
+        .inject_sftp_event_for_test(SftpEvent::SyncDiffReady {
+            host_id,
+            relative_path: "config/app.conf".to_owned(),
+            local_content:
+                "server_name app.internal;\nproxy_read_timeout 120s;\nworker_processes auto;\n"
+                    .to_owned(),
+            remote_content:
+                "server_name app.internal;\nproxy_read_timeout 60s;\nworker_processes 2;\n"
+                    .to_owned(),
+        });
+    app.step_tick_for_test(3.0 / 60.0);
+}
+
+/// Deterministic in-memory scene: prod incremental sync pre-flight preview with DiffView and
+/// `--delete` disabled by default (mandatory `prod` safety default).
+pub fn scene_sftp_sync_preview(app: &mut DesktopApp) {
+    seed_sftp_sync_preview_scene(app);
+}
+
+/// Deterministic in-memory scene: second-step strong confirmation dialog listing exact remote
+/// paths to delete for a prod sync plan.
+pub fn scene_sftp_sync_prod_delete_confirm(app: &mut DesktopApp) {
+    seed_sftp_sync_preview_scene(app);
+    let _ = app.app_state.sftp.react_sync_toggle_delete();
+    app.step_tick_for_test(4.0 / 60.0);
+}
+
+/// Deterministic in-memory scene: quick read-only preview modal for a small remote text/config
+/// file loaded off the UI thread.
+pub fn scene_sftp_quick_preview(app: &mut DesktopApp) {
+    seed_sftp_panel_with_entries(app);
+    app.step_tick_for_test(1.0 / 60.0);
+    let host_id = app.app_state.sftp.active_host_id().unwrap_or(HostId(1));
+    let _ = app
+        .app_state
+        .sftp
+        .react_quick_preview("/etc/nginx/nginx.conf");
+    app.host.inject_sftp_event_for_test(SftpEvent::PreviewReady {
+        host_id,
+        remote_path: "/etc/nginx/nginx.conf".to_owned(),
+        content: "worker_processes auto;\nuser nginx;\n\nevents {\n    worker_connections 2048;\n}\n\nhttp {\n    include /etc/nginx/mime.types;\n    keepalive_timeout 65;\n    server {\n        listen 443 ssl;\n        server_name app.internal;\n    }\n}\n".to_owned(),
+        byte_len: 214,
+    });
+    app.step_tick_for_test(2.0 / 60.0);
 }
