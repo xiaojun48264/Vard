@@ -639,6 +639,25 @@ pub enum AppCommand {
     DismissAutoExpectNotice,
     ToggleSnippetsPanel,
     ToggleFleetPanel,
+    SetFleetFilter(String),
+    ToggleFleetHost(HostId),
+    StartFleetBatch {
+        command: String,
+        host_ids: Vec<HostId>,
+    },
+    ConfirmFleetBatch,
+    CancelFleetBatch,
+    CancelFleetRun,
+    CancelFleetHost {
+        host_id: HostId,
+    },
+    ExportFleetReport {
+        format: String,
+    },
+    SetFleetDiffPair {
+        left: HostId,
+        right: HostId,
+    },
     /// Closes whichever sub-panel is currently open in the unified right tool drawer.
     CloseRightDrawer,
     /// Manually wakes any active reconnect backoff sleep (or initiates immediate reconnect) for

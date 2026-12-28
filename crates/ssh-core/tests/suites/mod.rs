@@ -1,6 +1,7 @@
 mod auth_m2_seams;
 mod backpressure_seams;
 mod cert_auth_seams;
+mod fleet_seams;
 mod forward_agent_seams;
 mod known_hosts_seams;
 mod local_pty_seams;

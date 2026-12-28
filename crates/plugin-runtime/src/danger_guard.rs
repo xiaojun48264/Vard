@@ -303,7 +303,8 @@ impl DangerCheckContext {
             | CommandBatchSource::SnippetBroadcast
             | CommandBatchSource::AutoExpect
             | CommandBatchSource::AiFill
-            | CommandBatchSource::SftpTailFollow => true,
+            | CommandBatchSource::SftpTailFollow
+            | CommandBatchSource::FleetBatch => true,
             CommandBatchSource::TerminalEnter => {
                 !self.is_alt_screen || self.osc133_passthrough || self.strict_prod_mode
             }
@@ -346,6 +347,7 @@ fn source_to_js(source: CommandBatchSource) -> &'static str {
         CommandBatchSource::AutoExpect => "auto_expect",
         CommandBatchSource::AiFill => "ai_fill",
         CommandBatchSource::SftpTailFollow => "sftp_tail_follow",
+        CommandBatchSource::FleetBatch => "fleet_batch",
     }
 }
 

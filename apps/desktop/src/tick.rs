@@ -8,10 +8,10 @@ use std::path::PathBuf;
 
 use app_kernel::{
     AppCommand, AppEvent, Bind, BindAction, CommandBatchSource, DEFAULT_BINDS, Environment,
-    HostExplorerHost, HostId, KeyChord, KeyRouteOutcome, KeybindOverrides, MetricsHost,
-    OpenHostTarget, Osc52ClipboardPolicy, PaneId, PersistTarget, PluginKind, PluginSafeAction,
-    PluginSettings, PluginTrustState, PtySendResult, RedactedString, SelectionExtractPurpose,
-    SftpHost, SftpTargetContext, SnippetsHost, SplitAxis, SplitId, TabId,
+    FleetDangerPreflight, FleetHostSelector, HostExplorerHost, HostId, KeyChord, KeyRouteOutcome,
+    KeybindOverrides, MetricsHost, OpenHostTarget, Osc52ClipboardPolicy, PaneId, PersistTarget,
+    PluginKind, PluginSafeAction, PluginSettings, PluginTrustState, PtySendResult, RedactedString,
+    SelectionExtractPurpose, SftpHost, SftpTargetContext, SnippetsHost, SplitAxis, SplitId, TabId,
     TerminalAppearanceSettings, TerminalHost, TunnelHost, UpdateEvent, UpdatePhase, UpdateSettings,
     UpdateStatusProjection, VaultHost, VaultLockState, VaultStatusProjection, VaultUnlockMode,
     WorkspaceHost, WorkspaceLayout, WorkspaceVisibilityDiff, effective_binds,
@@ -33,7 +33,8 @@ use plugin_runtime::{
 };
 use rune_kit::shell::{PaneState, TabDragState};
 use ssh_core::{
-    AuthChallenge, NetworkRecoveryEvent, SshEvent, TransportKey, TransportSessionState,
+    AuthChallenge, FleetBatchRequest, FleetTarget, NetworkRecoveryEvent, SshEvent, TransportKey,
+    TransportSessionState,
 };
 use vt_core::{
     GridPos, KeyEncoder, MouseButton, PtyOutbound, TerminalKey, TerminalModifiers,
@@ -367,6 +368,21 @@ pub trait TickHost:
     /// Non-blocking drain of Fleet Batch Run rows produced by the background SSH runtime.
     fn drain_fleet_results(&mut self) -> Vec<app_kernel::FleetHostResult> {
         Vec::new()
+    }
+    fn fleet_targets(&self, _selector: &FleetHostSelector) -> Result<Vec<FleetTarget>, String> {
+        Err("Fleet 批量执行不可用".to_owned())
+    }
+    fn fleet_targets_for_ids(&self, _host_ids: &[HostId]) -> Result<Vec<FleetTarget>, String> {
+        Err("Fleet 批量执行不可用".to_owned())
+    }
+    fn start_fleet_batch(&mut self, _request: FleetBatchRequest) -> Result<(), String> {
+        Err("Fleet 批量执行不可用".to_owned())
+    }
+    fn cancel_fleet_host(&mut self, _host_id: HostId) -> bool {
+        false
+    }
+    fn cancel_fleet_runs(&mut self) -> bool {
+        false
     }
     /// Dispatches a non-blocking OS desktop notification for a completed background command.
     fn send_desktop_notification(&mut self, _pane_id: PaneId, _title: String, _body: String) {}
@@ -893,6 +909,7 @@ pub struct AppState {
     pub port_forward: PortForwardState,
     pub snippets: SnippetsState,
     pub fleet_results: crate::fleet_view::FleetResultsModel,
+    pub fleet_ui: crate::fleet_view::FleetUiState,
     pub ai_provider: app_kernel::AiProviderProjection,
     pub ai_assistant: Box<crate::ai_assistant::AiAssistantState>,
     pub shell_ui: DesktopShellUi,
@@ -1007,6 +1024,7 @@ impl AppState {
             port_forward: PortForwardState::new(),
             snippets: SnippetsState::new(),
             fleet_results: crate::fleet_view::FleetResultsModel::default(),
+            fleet_ui: crate::fleet_view::FleetUiState::default(),
             ai_provider: app_kernel::AiProviderProjection::default(),
             ai_assistant: Box::default(),
             shell_ui: DesktopShellUi::new(),
@@ -1206,6 +1224,7 @@ impl AppState {
     /// Whether any full-screen/top-level modal currently blocks terminal viewport interactions.
     pub fn has_blocking_modal(&self) -> bool {
         self.has_security_modal()
+            || self.fleet_ui.pending_request.is_some()
             || self.sftp.is_diff_modal_open()
             || self.sftp.is_chmod_modal_open()
             || self.sftp.is_sync_preview_open()
@@ -1542,6 +1561,16 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
     for result in host.drain_fleet_results() {
         state.fleet_results.apply_result(result.clone());
         TerminalHost::emit_event(host, AppEvent::FleetResultReady { result });
+        changed = true;
+    }
+    if let Some(export) = state.fleet_ui.export.as_ref()
+        && let Ok(result) = export.rx.try_recv()
+    {
+        state.fleet_ui.notice = Some(match result {
+            Ok(path) => format!("已导出 Fleet 报告：{}", path.display()),
+            Err(err) => format!("Fleet 报告导出失败：{err}"),
+        });
+        state.fleet_ui.export = None;
         changed = true;
     }
 
@@ -2311,6 +2340,15 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     // auto-confirms import.
                     if key == TerminalKey::Escape {
                         state.shell_ui.client_import.close();
+                    }
+                    true
+                } else if state.fleet_ui.pending_request.is_some() {
+                    // Fleet Danger Guard pre-flight confirmation traps all keys; Escape cancels,
+                    // Enter never auto-confirms.
+                    host.record_vault_activity(frame.now_secs);
+                    if key == TerminalKey::Escape {
+                        state.fleet_ui.pending_request = None;
+                        state.fleet_ui.notice = Some("已取消 Fleet 批量执行。".to_owned());
                     }
                     true
                 } else if state.shell_ui.settings_open || state.shell_ui.ssh_diag_open {
@@ -4130,6 +4168,62 @@ fn handle_sftp_tail_follow(
     )
 }
 
+/// Runs the full **Danger Guard** pipeline over every selected Fleet target before any remote
+/// exec **Channel** is opened. A dangerous command or any `prod`/protected target requires explicit
+/// human confirmation for the entire batch.
+fn evaluate_fleet_danger_preflight(
+    state: &mut AppState,
+    command: &str,
+    targets: &[FleetTarget],
+) -> FleetDangerPreflight {
+    let mut danger_reasons: Vec<String> = Vec::new();
+    for target in targets {
+        let ctx = DangerCheckContext {
+            command_line: command.to_owned(),
+            source: CommandBatchSource::FleetBatch,
+            environment: target.environment,
+            is_alt_screen: true,
+            osc133_passthrough: true,
+            strict_prod_mode: target.protected || target.environment == Environment::Prod,
+        };
+        let blocked = match state.plugin_runtime.check_danger(&ctx) {
+            Ok(DangerGuardVerdict::Allow) => None,
+            Ok(DangerGuardVerdict::Block {
+                rule_id, reason, ..
+            }) => Some(format!("{rule_id}：{reason}")),
+            Err(err) => Some(format!("规则检查失败：{err}")),
+        };
+        if let Some(reason) = blocked
+            && !danger_reasons.contains(&reason)
+        {
+            danger_reasons.push(reason);
+        }
+    }
+    let dangerous = !danger_reasons.is_empty();
+    let mut affected_hosts: Vec<String> = Vec::new();
+    for target in targets {
+        if (dangerous || target.environment == Environment::Prod || target.protected)
+            && !affected_hosts.contains(&target.host_label)
+        {
+            affected_hosts.push(target.host_label.clone());
+        }
+    }
+    let requires_confirmation = dangerous || !affected_hosts.is_empty();
+    let reason = if dangerous {
+        Some(format!("命令命中高危规则：{}", danger_reasons.join("；")))
+    } else if requires_confirmation {
+        Some("批次包含生产或受保护 Host".to_owned())
+    } else {
+        None
+    };
+    FleetDangerPreflight {
+        requires_confirmation,
+        confirmed: false,
+        affected_hosts,
+        reason,
+    }
+}
+
 fn route_command(
     state: &mut AppState,
     host: &mut dyn TickHost,
@@ -5397,6 +5491,92 @@ fn route_command(
                 Some(RightDrawerTab::Fleet)
             };
             set_active_right_drawer_tab(state, host, next);
+            true
+        }
+        AppCommand::SetFleetFilter(filter) => {
+            state.fleet_ui.filter_edit = rune::TextEdit::new(filter);
+            true
+        }
+        AppCommand::ToggleFleetHost(host_id) => {
+            state.fleet_ui.toggle(host_id);
+            true
+        }
+        AppCommand::StartFleetBatch { command, host_ids } => {
+            if command.trim().is_empty() {
+                state.fleet_ui.notice = Some("请输入要执行的命令。".to_owned());
+                return true;
+            }
+            let targets = match host.fleet_targets_for_ids(&host_ids) {
+                Ok(targets) if !targets.is_empty() => targets,
+                Ok(_) => {
+                    state.fleet_ui.notice = Some("请先选择至少一个 Host。".to_owned());
+                    return true;
+                }
+                Err(err) => {
+                    state.fleet_ui.notice = Some(err);
+                    return true;
+                }
+            };
+            let mut request = FleetBatchRequest::new(
+                command,
+                targets,
+                app_kernel::DEFAULT_FLEET_MAX_CONCURRENCY,
+                app_kernel::DEFAULT_FLEET_TIMEOUT,
+                app_kernel::DEFAULT_FLEET_OUTPUT_LIMIT,
+            )
+            .bounded();
+            request.preflight =
+                evaluate_fleet_danger_preflight(state, &request.command, &request.targets);
+            if request.preflight.requires_confirmation {
+                state.fleet_ui.notice =
+                    Some("Danger Guard 需要确认后才能打开 Exec Channel。".to_owned());
+                state.fleet_ui.pending_request = Some(request);
+                return true;
+            }
+            match host.start_fleet_batch(request) {
+                Ok(()) => state.fleet_ui.notice = Some("Fleet 批量执行已启动。".to_owned()),
+                Err(err) => state.fleet_ui.notice = Some(err),
+            }
+            true
+        }
+        AppCommand::ConfirmFleetBatch => {
+            let Some(mut request) = state.fleet_ui.pending_request.take() else {
+                return false;
+            };
+            request.preflight.confirmed = true;
+            match host.start_fleet_batch(request) {
+                Ok(()) => state.fleet_ui.notice = Some("Fleet 批量执行已启动。".to_owned()),
+                Err(err) => state.fleet_ui.notice = Some(err),
+            }
+            true
+        }
+        AppCommand::CancelFleetBatch => {
+            state.fleet_ui.pending_request = None;
+            state.fleet_ui.notice = Some("已取消 Fleet 批量执行。".to_owned());
+            true
+        }
+        AppCommand::CancelFleetRun => {
+            let cancelled = host.cancel_fleet_runs();
+            state.fleet_ui.notice = Some(
+                if cancelled {
+                    "已请求取消正在执行的批量任务。"
+                } else {
+                    "当前没有正在执行的批量任务。"
+                }
+                .to_owned(),
+            );
+            true
+        }
+        AppCommand::CancelFleetHost { host_id } => {
+            let cancelled = host.cancel_fleet_host(host_id);
+            if cancelled {
+                state.fleet_ui.notice = Some("已请求取消该 Host。".to_owned());
+            }
+            cancelled
+        }
+        AppCommand::ExportFleetReport { .. } => true,
+        AppCommand::SetFleetDiffPair { left, right } => {
+            state.fleet_results.set_diff_pair(left.0, right.0);
             true
         }
         AppCommand::CloseRightDrawer => {
@@ -7152,7 +7332,8 @@ fn dispatch_command_batch(
             | CommandBatchSource::SnippetBroadcast
             | CommandBatchSource::AutoExpect
             | CommandBatchSource::AiFill
-            | CommandBatchSource::SftpTailFollow => payload_text.clone().unwrap_or_default(),
+            | CommandBatchSource::SftpTailFollow
+            | CommandBatchSource::FleetBatch => payload_text.clone().unwrap_or_default(),
         };
         let strict_prod_mode = state
             .strict_danger_guard_override(summary.host_id)

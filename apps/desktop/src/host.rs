@@ -10,12 +10,12 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use app_kernel::audit::AuditKind;
 use app_kernel::{
     AppCommand, AppEvent, ClosePaneOutcome, CloseTabOutcome, CreateTabOutcome, DetachedWindowId,
-    Environment, FleetHostResult, GroupId, HostDraft, HostExplorerHost, HostGroupSummary, HostId,
-    HostSummary, KnownHostEntrySummary, LOCAL_SHELL_HOST_ID, MetricsHost, MetricsSample,
-    MetricsTarget, OpenHostTarget, PaneId, PaneSummary, PersistTarget, PtySendResult,
-    ReattachTabOutcome, SelectionExtractPurpose, SftpEvent, SftpHost, SnippetDraft, SnippetId,
-    SnippetSummary, SnippetsHost, SplitAxis, SplitId, SplitPaneOutcome, SshKeySummary, TabId,
-    TabSummary, TearOffTabOutcome, TerminalAppearanceSettings, TerminalHost, TunnelDraft,
+    Environment, FleetHostResult, FleetHostSelector, GroupId, HostDraft, HostExplorerHost,
+    HostGroupSummary, HostId, HostSummary, KnownHostEntrySummary, LOCAL_SHELL_HOST_ID, MetricsHost,
+    MetricsSample, MetricsTarget, OpenHostTarget, PaneId, PaneSummary, PersistTarget,
+    PtySendResult, ReattachTabOutcome, SelectionExtractPurpose, SftpEvent, SftpHost, SnippetDraft,
+    SnippetId, SnippetSummary, SnippetsHost, SplitAxis, SplitId, SplitPaneOutcome, SshKeySummary,
+    TabId, TabSummary, TearOffTabOutcome, TerminalAppearanceSettings, TerminalHost, TunnelDraft,
     TunnelEvent, TunnelHost, TunnelId, TunnelSpec, UpdateEvent, UpdateSettings, VaultHost,
     VaultStatusProjection, WorkspaceHost, WorkspaceLayout, WorkspaceSummary,
     WorkspaceVisibilityDiff,
@@ -328,6 +328,21 @@ pub struct DesktopHost {
 }
 
 impl DesktopHost {
+    fn make_fleet_target(&self, summary: HostSummary) -> Result<ssh_core::FleetTarget, String> {
+        let launch = self.resolve_host_launch(summary.host_id)?;
+        Ok(ssh_core::FleetTarget {
+            host_id: summary.host_id,
+            host_label: summary.label,
+            environment: summary.environment,
+            protected: summary.environment == Environment::Prod
+                || self
+                    .strict_danger_guard_overrides
+                    .get(&summary.host_id)
+                    .copied()
+                    .unwrap_or(false),
+            config: launch.connect,
+        })
+    }
     /// Queues a Fleet Batch Run on the shared SSH runtime. This method only creates bounded
     /// channels and background tasks, so it is safe to call from `React`.
     pub fn start_fleet_batch(&mut self, request: FleetBatchRequest) -> Result<(), String> {
@@ -2946,6 +2961,39 @@ impl DesktopHost {
 impl TickHost for DesktopHost {
     fn drain_fleet_results(&mut self) -> Vec<FleetHostResult> {
         DesktopHost::drain_fleet_results(self)
+    }
+    fn fleet_targets(
+        &self,
+        selector: &FleetHostSelector,
+    ) -> Result<Vec<ssh_core::FleetTarget>, String> {
+        self.host_summaries()
+            .into_iter()
+            .filter(|summary| selector.matches(summary))
+            .map(|summary| self.make_fleet_target(summary))
+            .collect()
+    }
+    fn fleet_targets_for_ids(
+        &self,
+        host_ids: &[HostId],
+    ) -> Result<Vec<ssh_core::FleetTarget>, String> {
+        self.host_summaries()
+            .into_iter()
+            .filter(|summary| host_ids.contains(&summary.host_id))
+            .map(|summary| self.make_fleet_target(summary))
+            .collect()
+    }
+    fn start_fleet_batch(&mut self, request: FleetBatchRequest) -> Result<(), String> {
+        DesktopHost::start_fleet_batch(self, request)
+    }
+    fn cancel_fleet_host(&mut self, host_id: HostId) -> bool {
+        self.fleet_batches
+            .iter()
+            .any(|batch| batch.cancel_host(host_id))
+    }
+    fn cancel_fleet_runs(&mut self) -> bool {
+        let any = !self.fleet_batches.is_empty();
+        self.cancel_fleet_batches();
+        any
     }
     fn start_client_import_parse(
         &mut self,
