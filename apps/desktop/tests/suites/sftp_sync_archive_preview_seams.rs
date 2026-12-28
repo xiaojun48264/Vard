@@ -359,15 +359,21 @@ fn prod_sync_route_forces_delete_off_until_second_step_confirmation_and_traps_mo
         local_root: local_root.clone(),
         remote_root: remote_root.clone(),
         include_delete: true,
+        confirmed_delete_paths: Some(vec![format!("{remote_root}/extra.log")]),
         dry_run: false,
     }));
     run_tick(&mut state, &mut host, &frame);
     match host.handled_sftp_commands.pop() {
-        Some(AppCommand::SftpExecuteSyncPlan { include_delete, .. }) => {
+        Some(AppCommand::SftpExecuteSyncPlan {
+            include_delete,
+            confirmed_delete_paths,
+            ..
+        }) => {
             assert!(
                 !include_delete,
                 "prod route must force delete OFF before confirmation"
             );
+            assert!(confirmed_delete_paths.is_none());
         }
         other => panic!("expected execute sync command, got {other:?}"),
     }
@@ -434,18 +440,56 @@ fn prod_sync_route_forces_delete_off_until_second_step_confirmation_and_traps_mo
     assert!(state.sftp.confirm_sync_delete());
     assert!(!state.sftp.is_sync_delete_confirm_open());
     assert!(state.sftp.sync_ui().unwrap().include_delete);
+    let preview_delete_paths = state
+        .sftp
+        .sync_ui()
+        .unwrap()
+        .plan
+        .as_ref()
+        .expect("preview plan")
+        .delete_paths();
     host.handled_sftp_commands.clear();
+
+    // Confirmed prod delete with a mismatched path list must still be forced off.
     state.push_input(TickInput::Command(AppCommand::SftpExecuteSyncPlan {
         host_id,
         local_root: local_root.clone(),
         remote_root: remote_root.clone(),
         include_delete: true,
+        confirmed_delete_paths: Some(vec![format!("{remote_root}/unlisted.log")]),
         dry_run: false,
     }));
     run_tick(&mut state, &mut host, &frame);
     match host.handled_sftp_commands.pop() {
-        Some(AppCommand::SftpExecuteSyncPlan { include_delete, .. }) => {
+        Some(AppCommand::SftpExecuteSyncPlan {
+            include_delete,
+            confirmed_delete_paths,
+            ..
+        }) => {
+            assert!(!include_delete);
+            assert!(confirmed_delete_paths.is_none());
+        }
+        other => panic!("expected execute sync command, got {other:?}"),
+    }
+
+    // Exact previewed delete paths are forwarded after explicit confirmation.
+    state.push_input(TickInput::Command(AppCommand::SftpExecuteSyncPlan {
+        host_id,
+        local_root: local_root.clone(),
+        remote_root: remote_root.clone(),
+        include_delete: true,
+        confirmed_delete_paths: Some(preview_delete_paths.clone()),
+        dry_run: false,
+    }));
+    run_tick(&mut state, &mut host, &frame);
+    match host.handled_sftp_commands.pop() {
+        Some(AppCommand::SftpExecuteSyncPlan {
+            include_delete,
+            confirmed_delete_paths,
+            ..
+        }) => {
             assert!(include_delete, "confirmed prod delete must be forwarded");
+            assert_eq!(confirmed_delete_paths, Some(preview_delete_paths));
         }
         other => panic!("expected execute sync command, got {other:?}"),
     }

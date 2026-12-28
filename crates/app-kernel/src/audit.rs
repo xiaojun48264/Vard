@@ -70,7 +70,7 @@ impl AuditKind {
             Self::KnownHostOverride => "已确认替换主机密钥",
             Self::AgentForwardApproved => "已允许远端使用本机 SSH Agent 签名",
             Self::AgentForwardRejected => "已拒绝远端 SSH Agent 签名请求",
-            Self::FleetBatchRun => "Fleet 批量执行已记录",
+            Self::FleetBatchRun => "批量执行已记录",
         }
     }
 }

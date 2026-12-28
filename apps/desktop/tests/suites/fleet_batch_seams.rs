@@ -415,6 +415,14 @@ fn fleet_danger_guard_preflight_blocks_until_explicit_confirmation() {
 fn fleet_filters_snippet_variables_and_run_controls_work() {
     let host = FakeFleetHost::new();
     let mut ui = FleetUiState::default();
+    let (concurrency, timeout, output_limit) =
+        ui.build_request_settings().expect("default fleet settings");
+    assert_eq!(concurrency, 4);
+    assert_eq!(timeout, std::time::Duration::from_secs(30));
+    assert_eq!(output_limit, 256 * 1024);
+    ui.concurrency_edit = TextEdit::new("0");
+    assert!(ui.build_request_settings().is_err());
+    ui.concurrency_edit = TextEdit::new("4");
     assert_eq!(ui.visible_hosts(&host.hosts).len(), 3);
 
     ui.filter_edit = TextEdit::new("db");
@@ -516,6 +524,9 @@ fn fleet_results_track_expansion_cancel_and_diff() {
     model.choose_diff_host(HostId(1));
     model.choose_diff_host(HostId(2));
     assert_eq!(model.diff_pair(), Some((1, 2)));
+    assert_eq!(model.diff_mode(), rune_kit::diff::DiffMode::Split);
+    model.toggle_diff_mode();
+    assert_eq!(model.diff_mode(), rune_kit::diff::DiffMode::Unified);
     let (left, right) = model.diff_text().expect("diff pair resolves");
     assert!(left.contains("connections=42"));
     assert!(right.contains("connections=41"));

@@ -2,9 +2,11 @@
 
 use std::collections::BTreeSet;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use app_kernel::{
-    Environment, FleetHostResult, FleetHostSelector, GroupId, HostId, HostSummary, SnippetId,
+    DEFAULT_FLEET_OUTPUT_LIMIT, DEFAULT_FLEET_TIMEOUT, Environment, FleetHostResult,
+    FleetHostSelector, GroupId, HostId, HostSummary, MAX_FLEET_MAX_CONCURRENCY, SnippetId,
     SnippetSummary, expand_snippet_variables, fleet_results_csv, fleet_results_json,
     fleet_results_markdown,
 };
@@ -17,6 +19,7 @@ pub struct FleetResultsModel {
     rows: Vec<FleetHostResult>,
     expanded: std::collections::BTreeSet<u64>,
     diff_pair: Option<(u64, u64)>,
+    diff_mode: DiffMode,
     diff_state: DiffState,
     table: TableState,
 }
@@ -37,6 +40,7 @@ impl Default for FleetResultsModel {
             rows: Vec::new(),
             expanded: std::collections::BTreeSet::new(),
             diff_pair: None,
+            diff_mode: DiffMode::Split,
             diff_state: DiffState::default(),
             table: TableState::new().key("vard-fleet-results-table"),
         }
@@ -78,7 +82,7 @@ impl FleetResultsModel {
                 &right.stdout,
             );
             let mut state = DiffState::new(vec![file]);
-            state.set_mode(DiffMode::Unified);
+            state.set_mode(self.diff_mode);
             self.diff_state = state;
         }
     }
@@ -117,6 +121,18 @@ impl FleetResultsModel {
         self.diff_pair
     }
 
+    pub fn diff_mode(&self) -> DiffMode {
+        self.diff_mode
+    }
+
+    pub fn toggle_diff_mode(&mut self) {
+        self.diff_mode = match self.diff_mode {
+            DiffMode::Split => DiffMode::Unified,
+            DiffMode::Unified => DiffMode::Split,
+        };
+        self.diff_state.set_mode(self.diff_mode);
+    }
+
     pub fn table(&self) -> &TableState {
         &self.table
     }
@@ -126,10 +142,13 @@ impl FleetResultsModel {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct FleetUiState {
     pub filter_edit: TextEdit,
     pub command_edit: TextEdit,
+    pub concurrency_edit: TextEdit,
+    pub timeout_secs_edit: TextEdit,
+    pub output_kib_edit: TextEdit,
     pub environment_filter: Option<Environment>,
     pub group_filter: Option<GroupId>,
     pub selected_hosts: BTreeSet<HostId>,
@@ -140,7 +159,62 @@ pub struct FleetUiState {
     pub notice: Option<String>,
 }
 
+impl Default for FleetUiState {
+    fn default() -> Self {
+        Self {
+            filter_edit: TextEdit::default(),
+            command_edit: TextEdit::default(),
+            concurrency_edit: TextEdit::new("4"),
+            timeout_secs_edit: TextEdit::new(DEFAULT_FLEET_TIMEOUT.as_secs().to_string()),
+            output_kib_edit: TextEdit::new((DEFAULT_FLEET_OUTPUT_LIMIT / 1024).to_string()),
+            environment_filter: None,
+            group_filter: None,
+            selected_hosts: BTreeSet::new(),
+            selected_snippet: None,
+            snippet_variables: Vec::new(),
+            pending_request: None,
+            export: None,
+            notice: None,
+        }
+    }
+}
+
 impl FleetUiState {
+    pub fn build_request_settings(&self) -> Result<(usize, Duration, usize), String> {
+        let concurrency = self
+            .concurrency_edit
+            .text
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| "并发数必须是正整数。".to_owned())?;
+        if !(1..=MAX_FLEET_MAX_CONCURRENCY).contains(&concurrency) {
+            return Err(format!("并发数需在 1–{MAX_FLEET_MAX_CONCURRENCY} 之间。"));
+        }
+        let timeout_secs = self
+            .timeout_secs_edit
+            .text
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| "单 Host 超时时间必须是正整数（秒）。".to_owned())?;
+        if !(1..=3600).contains(&timeout_secs) {
+            return Err("单 Host 超时时间需在 1–3600 秒之间。".to_owned());
+        }
+        let output_kib = self
+            .output_kib_edit
+            .text
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| "输出上限必须是正整数（KiB）。".to_owned())?;
+        if !(1..=10_240).contains(&output_kib) {
+            return Err("输出上限需在 1–10240 KiB 之间。".to_owned());
+        }
+        Ok((
+            concurrency,
+            Duration::from_secs(timeout_secs),
+            output_kib * 1024,
+        ))
+    }
+
     pub fn selected(&self, host_id: HostId) -> bool {
         self.selected_hosts.contains(&host_id)
     }
@@ -238,7 +312,12 @@ pub struct FleetReportExport {
 }
 
 impl FleetReportExport {
-    pub fn export(rows: &[FleetHostResult], path: PathBuf, format: FleetReportFormat) -> Self {
+    pub fn export(
+        rows: &[FleetHostResult],
+        path: PathBuf,
+        format: FleetReportFormat,
+        wake: impl Fn() + Send + 'static,
+    ) -> Self {
         let rows = rows.to_vec();
         let (tx, rx) = bounded(1);
         let _ = std::thread::Builder::new()
@@ -257,6 +336,7 @@ impl FleetReportExport {
                         .map_err(|err| err.to_string())
                 });
                 let _ = tx.send(result);
+                wake();
             });
         Self { rx }
     }

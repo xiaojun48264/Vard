@@ -3085,7 +3085,6 @@ fn build_fleet_results_panel(app: &DesktopApp, tokens: &EnvironmentTokens) -> El
         .fleet_ui
         .visible_hosts(&all_hosts)
         .into_iter()
-        .take(100)
         .cloned()
         .collect::<Vec<_>>();
     let visible_ids = hosts.iter().map(|host| host.host_id).collect::<Vec<_>>();
@@ -3339,6 +3338,76 @@ fn build_fleet_results_panel(app: &DesktopApp, tokens: &EnvironmentTokens) -> El
             app.app_state.fleet_ui.clear_snippet();
             tx.instant();
         });
+    let concurrency_input = TextInput::new(&app.app_state.fleet_ui.concurrency_edit)
+        .placeholder("4")
+        .plain()
+        .width(None)
+        .height(24.0)
+        .text_style(TextStyle::new(11.0, 400.0).mono())
+        .on_edit(|app: &mut DesktopApp| &mut app.app_state.fleet_ui.concurrency_edit)
+        .build(&tokens.kit)
+        .key("vard-fleet-concurrency-input");
+    let timeout_input = TextInput::new(&app.app_state.fleet_ui.timeout_secs_edit)
+        .placeholder("30")
+        .plain()
+        .width(None)
+        .height(24.0)
+        .text_style(TextStyle::new(11.0, 400.0).mono())
+        .on_edit(|app: &mut DesktopApp| &mut app.app_state.fleet_ui.timeout_secs_edit)
+        .build(&tokens.kit)
+        .key("vard-fleet-timeout-input");
+    let output_limit_input = TextInput::new(&app.app_state.fleet_ui.output_kib_edit)
+        .placeholder("256")
+        .plain()
+        .width(None)
+        .height(24.0)
+        .text_style(TextStyle::new(11.0, 400.0).mono())
+        .on_edit(|app: &mut DesktopApp| &mut app.app_state.fleet_ui.output_kib_edit)
+        .build(&tokens.kit)
+        .key("vard-fleet-output-limit-input");
+    let execution_settings_row = row()
+        .w_full()
+        .gap(6.0)
+        .items_end()
+        .child(
+            col()
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text("并发")
+                        .font(TextStyle::new(10.0, 400.0))
+                        .color(tokens.fg_muted),
+                )
+                .child(concurrency_input),
+        )
+        .child(
+            col()
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text("超时(秒)")
+                        .font(TextStyle::new(10.0, 400.0))
+                        .color(tokens.fg_muted),
+                )
+                .child(timeout_input),
+        )
+        .child(
+            col()
+                .w(0.0)
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    text("输出上限(KiB)")
+                        .font(TextStyle::new(10.0, 400.0))
+                        .color(tokens.fg_muted),
+                )
+                .child(output_limit_input),
+        );
     let run_button = el()
         .key("vard-fleet-run")
         .role("button")
@@ -3409,6 +3478,7 @@ fn build_fleet_results_panel(app: &DesktopApp, tokens: &EnvironmentTokens) -> El
         controls = controls.child(variable_input);
     }
     controls = controls
+        .child(execution_settings_row)
         .child(
             row()
                 .gap(4.0)
@@ -3624,6 +3694,7 @@ fn build_fleet_results_panel(app: &DesktopApp, tokens: &EnvironmentTokens) -> El
             )
             .key("vard-fleet-diff-view")
             .build(app, &tokens.kit);
+            let diff_mode = app.app_state.fleet_results.diff_mode();
             list = list.child(
                 col()
                     .w_full()
@@ -3633,8 +3704,38 @@ fn build_fleet_results_panel(app: &DesktopApp, tokens: &EnvironmentTokens) -> El
                     .py(8.0)
                     .fill(tokens.surface_bg)
                     .child(
-                        text(format!("跨 Host 差异对比 · {left_label} ↔ {right_label}"))
-                            .color(tokens.fg_secondary),
+                        row()
+                            .w_full()
+                            .items_center()
+                            .gap(6.0)
+                            .child(
+                                text(format!("跨主机差异对比 · {left_label} 与 {right_label}"))
+                                    .color(tokens.fg_secondary)
+                                    .grow(1.0)
+                                    .min_w(0.0)
+                                    .truncate(),
+                            )
+                            .child(
+                                el().key("vard-fleet-diff-mode")
+                                    .role("button")
+                                    .label("切换差异视图")
+                                    .px(6.0)
+                                    .py(3.0)
+                                    .radius(4.0)
+                                    .fill(tokens.chrome_bg)
+                                    .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+                                        app.app_state.fleet_results.toggle_diff_mode();
+                                        tx.instant();
+                                    })
+                                    .child(
+                                        text(match diff_mode {
+                                            rune_kit::diff::DiffMode::Split => "视图：并排",
+                                            rune_kit::diff::DiffMode::Unified => "视图：统一",
+                                        })
+                                        .font(TextStyle::new(10.5, 500.0))
+                                        .color(tokens.terminal_fg),
+                                    ),
+                            ),
                     )
                     .child(diff_view),
             );
@@ -3710,46 +3811,76 @@ fn build_fleet_confirm_overlay(
         .key("vard-fleet-confirm-modal")
         .w(520.0)
         .max_w(520.0)
-        .gap(10.0)
-        .px(16.0)
-        .py(16.0)
+        .max_h(620.0)
         .radius(12.0)
-        .fill(tokens.surface_bg)
-        .border(1.0, tokens.err_bg)
+        .fill(tokens.elevated_bg)
+        .border(1.0, tokens.border_strong)
+        .clip_soft(12.0)
         .child(
-            text("批量执行需要二次确认")
-                .font(TextStyle::new(14.0, 600.0))
-                .color(tokens.terminal_fg),
+            col()
+                .w_full()
+                .shrink()
+                .gap(6.0)
+                .px(16.0)
+                .py(14.0)
+                .child(
+                    text("批量执行需要二次确认")
+                        .font(TextStyle::new(14.0, 600.0))
+                        .color(tokens.terminal_fg),
+                )
+                .child(
+                    text(format!(
+                        "命令防护检测到风险：{}",
+                        request
+                            .preflight
+                            .reason
+                            .as_deref()
+                            .unwrap_or("批次包含生产或受保护主机")
+                    ))
+                    .color(tokens.fg_secondary)
+                    .w_full()
+                    .wrap(),
+                ),
         )
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
         .child(
-            text(format!(
-                "Danger Guard 检测到风险：{}",
-                request
-                    .preflight
-                    .reason
-                    .as_deref()
-                    .unwrap_or("批次包含生产或受保护 Host")
-            ))
-            .color(tokens.fg_secondary),
+            col()
+                .key("vard-fleet-confirm-body")
+                .w_full()
+                .max_h(360.0)
+                .gap(8.0)
+                .px(16.0)
+                .py(10.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    text(format!(
+                        "将向全部 {} 台主机发送同一命令，生产与受保护主机已高亮：",
+                        request.targets.len()
+                    ))
+                    .color(tokens.fg_secondary)
+                    .w_full()
+                    .wrap(),
+                )
+                .child(host_rows)
+                .child(
+                    text(format!("命令：{}", request.command))
+                        .font(TextStyle::new(11.0, 400.0).mono())
+                        .color(tokens.terminal_fg)
+                        .w_full()
+                        .wrap(),
+                ),
         )
-        .child(
-            text(format!(
-                "将向全部 {} 个 Host 发送同一命令，生产与受保护目标已高亮：",
-                request.targets.len()
-            ))
-            .color(tokens.fg_secondary),
-        )
-        .child(host_rows)
-        .child(
-            text(format!("命令：{}", request.command))
-                .font(TextStyle::new(11.0, 400.0).mono())
-                .color(tokens.terminal_fg),
-        )
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
         .child(
             row()
                 .w_full()
+                .shrink()
                 .gap(8.0)
                 .justify_end()
+                .px(16.0)
+                .py(12.0)
                 .child(
                     el().key("vard-fleet-confirm-cancel")
                         .role("button")
@@ -3797,16 +3928,16 @@ fn build_fleet_confirm_overlay(
 
 fn open_fleet_export_save_dialog(app: &mut DesktopApp, format: FleetReportFormat, tx: &mut Tx) {
     let (extension, title) = match format {
-        FleetReportFormat::Json => ("json", "导出 Fleet JSON 报告"),
-        FleetReportFormat::Csv => ("csv", "导出 Fleet CSV 报告"),
-        FleetReportFormat::Markdown => ("md", "导出 Fleet Markdown 报告"),
+        FleetReportFormat::Json => ("json", "导出批量执行 JSON 报告"),
+        FleetReportFormat::Csv => ("csv", "导出批量执行 CSV 报告"),
+        FleetReportFormat::Markdown => ("md", "导出批量执行 Markdown 报告"),
     };
     let options = rune::FileDialogOptions {
         title: title.to_owned(),
         file_name: Some(format!("vard-fleet-report.{extension}")),
         ..Default::default()
     }
-    .filter("Fleet 报告", &[extension])
+    .filter("批量执行报告", &[extension])
     .add_to_recent(false);
     let rows = app.app_state.fleet_results.rows().to_vec();
     tx.save_file::<DesktopApp>(options, move |app, result, tx| match result {
@@ -3814,8 +3945,10 @@ fn open_fleet_export_save_dialog(app: &mut DesktopApp, format: FleetReportFormat
             if path.extension().and_then(|ext| ext.to_str()) != Some(extension) {
                 path.set_extension(extension);
             }
-            app.app_state.fleet_ui.export = Some(FleetReportExport::export(&rows, path, format));
-            app.app_state.fleet_ui.notice = Some("正在后台导出 Fleet 报告…".to_owned());
+            let wake = app.host.wake_callback();
+            app.app_state.fleet_ui.export =
+                Some(FleetReportExport::export(&rows, path, format, wake));
+            app.app_state.fleet_ui.notice = Some("正在后台导出批量执行报告…".to_owned());
             tx.instant();
         }
         Ok(None) => {}

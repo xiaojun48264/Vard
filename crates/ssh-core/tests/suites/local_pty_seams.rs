@@ -99,6 +99,7 @@ fn container_command_builder_preserves_interactive_args_and_selection_metadata()
             "api-0",
             "--container",
             "web",
+            "--",
             "/bin/sh"
         ]
     );

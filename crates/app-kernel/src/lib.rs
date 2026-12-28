@@ -80,8 +80,8 @@ pub mod fleet;
 pub use fleet::{
     DEFAULT_FLEET_MAX_CONCURRENCY, DEFAULT_FLEET_OUTPUT_LIMIT, DEFAULT_FLEET_TIMEOUT, FleetCommand,
     FleetDangerPreflight, FleetHostResult, FleetHostSelector, FleetRunStatus,
-    expand_snippet_variables, fleet_results_csv, fleet_results_json, fleet_results_markdown,
-    redact_report_text, select_fleet_hosts,
+    MAX_FLEET_MAX_CONCURRENCY, expand_snippet_variables, fleet_results_csv, fleet_results_json,
+    fleet_results_markdown, redact_report_text, select_fleet_hosts,
 };
 
 pub mod plugins;
@@ -130,6 +130,10 @@ pub struct HostId(pub u64);
 /// Reserved sentinel [`HostId`] assigned to native local shell **Panes** (never backed by remote
 /// SSH, SFTP, **Tunnels**, or SSH metrics).
 pub const LOCAL_SHELL_HOST_ID: HostId = HostId(u64::MAX);
+/// Reserved sentinel [`HostId`] for `docker exec` / `kubectl exec` **Panes**.
+pub const CONTAINER_EXEC_HOST_ID: HostId = HostId(u64::MAX - 1);
+/// Reserved sentinel [`HostId`] for local serial console **Panes**.
+pub const SERIAL_CONSOLE_HOST_ID: HostId = HostId(u64::MAX - 2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct GroupId(pub u64);
@@ -175,6 +179,13 @@ impl PaneSummary {
     /// Returns `true` when this **Pane** hosts a local OS shell instead of a remote SSH session.
     pub const fn is_local_shell(&self) -> bool {
         self.host_id.0 == LOCAL_SHELL_HOST_ID.0
+    }
+
+    /// Returns `true` for local/non-SSH adjacent transports (local shell, container exec, serial).
+    pub const fn is_local_transport(&self) -> bool {
+        self.is_local_shell()
+            || self.host_id.0 == CONTAINER_EXEC_HOST_ID.0
+            || self.host_id.0 == SERIAL_CONSOLE_HOST_ID.0
     }
 }
 
@@ -557,6 +568,8 @@ pub enum AppCommand {
         local_root: PathBuf,
         remote_root: String,
         include_delete: bool,
+        /// Exact remote delete paths listed in the approved preview (required for `prod --delete`).
+        confirmed_delete_paths: Option<Vec<String>>,
         dry_run: bool,
     },
     /// Loads a bounded read-only preview of a small remote text/JSON/log/config file off-UI.

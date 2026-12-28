@@ -3,8 +3,9 @@
 
 use std::path::PathBuf;
 
+use app_kernel::Environment;
 use app_kit::EnvironmentTokens;
-use rune::{El, ScrollSpec, TextStyle, Tx, col, el, row, spacer, text};
+use rune::{Color, El, ScrollSpec, TextStyle, Tx, col, el, row, spacer, text};
 use rune_kit::TextInput;
 use ssh_core::{
     ContainerExecConfig, ContainerExecKind, SerialConfig, SerialDataBits, SerialFlowControl,
@@ -31,6 +32,9 @@ pub const ADJACENT_SERIAL_OPEN_BTN_KEY: &str = "adjacent-serial-open-btn";
 pub const ADJACENT_SERIAL_ERROR_KEY: &str = "adjacent-serial-error";
 pub const ADJACENT_CONTAINER_ERROR_KEY: &str = "adjacent-container-error";
 pub const ADJACENT_CANCEL_BTN_KEY: &str = "adjacent-cancel-btn";
+pub const ADJACENT_ENV_DEV_BTN_KEY: &str = "adjacent-env-dev";
+pub const ADJACENT_ENV_STAGING_BTN_KEY: &str = "adjacent-env-staging";
+pub const ADJACENT_ENV_PROD_BTN_KEY: &str = "adjacent-env-prod";
 
 pub fn adjacent_serial_data_bits_btn_key(bits: SerialDataBits) -> String {
     format!("adjacent-serial-bits-{}", bits as u8)
@@ -68,6 +72,7 @@ pub enum AdjacentSessionMode {
 #[derive(Debug)]
 pub struct AdjacentSessionModalState {
     pub mode: AdjacentSessionMode,
+    pub environment: Environment,
     pub container_kind: ContainerExecKind,
     pub container_target_edit: rune::TextEdit,
     pub namespace_edit: rune::TextEdit,
@@ -91,6 +96,7 @@ impl AdjacentSessionModalState {
         };
         Self {
             mode,
+            environment: Environment::Dev,
             container_kind: ContainerExecKind::Docker,
             container_target_edit: rune::TextEdit::default(),
             namespace_edit: rune::TextEdit::default(),
@@ -126,6 +132,7 @@ impl AdjacentSessionModalState {
             container,
             cols: 80,
             rows: 24,
+            environment: self.environment,
         })
     }
 
@@ -150,6 +157,7 @@ impl AdjacentSessionModalState {
             parity: self.parity,
             stop_bits: self.stop_bits,
             flow_control: self.flow_control,
+            environment: self.environment,
         })
     }
 }
@@ -213,43 +221,67 @@ pub fn parse_command_line(input: &str) -> Result<Vec<String>, String> {
     Ok(args)
 }
 
-fn option_button(
-    label: &str,
-    active: bool,
-    key: String,
+type SegmentedOption = (String, String, Box<dyn Fn(&mut DesktopApp, &mut Tx)>);
+
+fn segmented_row(
     tokens: &EnvironmentTokens,
-    on_press: impl Fn(&mut DesktopApp, &mut Tx) + 'static,
+    key: &str,
+    active_index: usize,
+    options: Vec<SegmentedOption>,
 ) -> El {
-    el().key(key)
-        .role("button")
-        .label(label)
-        .px(8.0)
-        .py(4.0)
-        .radius(4.0)
-        .fill(if active {
-            tokens.active_bg
-        } else {
-            tokens.chrome_bg
-        })
-        .border(
-            1.0,
-            if active {
-                tokens.switch_on_bg
-            } else {
-                tokens.border_hairline
-            },
-        )
-        .hover_fill(tokens.hover_bg)
-        .on_press(on_press)
+    let count = options.len();
+    let mut row_el = row()
+        .key(key.to_owned())
+        .w_full()
+        .h(28.0)
+        .px(2.0)
+        .py(2.0)
+        .gap(2.0)
+        .radius(6.0)
+        .fill(tokens.chrome_bg)
+        .border(1.0, tokens.border_hairline)
+        .items_center()
+        .equal_columns(count)
         .child(
-            text(label)
-                .font(TextStyle::new(11.0, if active { 600.0 } else { 400.0 }))
-                .color(if active {
-                    tokens.terminal_fg
+            el().h(22.0)
+                .radius(5.0)
+                .fill(tokens.active_bg)
+                .motion(tokens.kit.motion.control)
+                .a11y_hidden()
+                .grid_cell(active_index),
+        );
+    for (index, (button_key, label, on_press)) in options.into_iter().enumerate() {
+        let active = index == active_index;
+        row_el = row_el.child(
+            el().key(button_key)
+                .role("tab")
+                .label(label.clone())
+                .h(22.0)
+                .px(8.0)
+                .radius(5.0)
+                .items_center()
+                .justify_center()
+                .fill(Color::TRANSPARENT)
+                .hover_fill(if active {
+                    Color::TRANSPARENT
                 } else {
-                    tokens.fg_secondary
-                }),
-        )
+                    tokens.hover_bg
+                })
+                .grid_cell(index)
+                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| on_press(app, tx))
+                .child(
+                    text(label)
+                        .font(TextStyle::new(11.0, if active { 600.0 } else { 400.0 }))
+                        .color(if active {
+                            tokens.terminal_fg
+                        } else {
+                            tokens.fg_muted
+                        })
+                        .single_line(),
+                ),
+        );
+    }
+    row_el
 }
 
 fn field(label: &str, input: El, tokens: &EnvironmentTokens) -> El {
@@ -276,62 +308,125 @@ pub fn build_adjacent_session_modal(
     let mode = state.mode;
     let container_kind = state.container_kind;
 
-    let mut mode_row = row().gap(6.0).items_center();
-    for (target_mode, label, key) in [
-        (
-            AdjacentSessionMode::Container,
-            "容器执行",
-            ADJACENT_MODE_CONTAINER_BTN_KEY,
-        ),
-        (
-            AdjacentSessionMode::Serial,
-            "串口控制台",
-            ADJACENT_MODE_SERIAL_BTN_KEY,
-        ),
-    ] {
-        mode_row = mode_row.child(option_button(
-            label,
-            mode == target_mode,
-            key.to_owned(),
-            tokens,
-            move |app, tx| {
-                if let Some(modal) = app.app_state.shell_ui.adjacent_session.as_mut() {
-                    modal.mode = target_mode;
-                    modal.error = None;
-                }
-                tx.instant();
-            },
-        ));
-    }
-
-    let body = if mode == AdjacentSessionMode::Container {
-        let mut kind_row = row().gap(6.0).items_center();
-        for (kind, label, key) in [
+    let mode_index = usize::from(mode == AdjacentSessionMode::Serial);
+    let mode_row = segmented_row(
+        tokens,
+        "adjacent-mode-row",
+        mode_index,
+        vec![
             (
-                ContainerExecKind::Docker,
-                "Docker",
-                ADJACENT_KIND_DOCKER_BTN_KEY,
-            ),
-            (
-                ContainerExecKind::Kubernetes,
-                "Kubernetes",
-                ADJACENT_KIND_K8S_BTN_KEY,
-            ),
-        ] {
-            kind_row = kind_row.child(option_button(
-                label,
-                container_kind == kind,
-                key.to_owned(),
-                tokens,
-                move |app, tx| {
+                ADJACENT_MODE_CONTAINER_BTN_KEY.to_owned(),
+                "容器执行".to_owned(),
+                Box::new(|app, tx| {
                     if let Some(modal) = app.app_state.shell_ui.adjacent_session.as_mut() {
-                        modal.container_kind = kind;
+                        modal.mode = AdjacentSessionMode::Container;
                         modal.error = None;
                     }
                     tx.instant();
-                },
-            ));
-        }
+                }),
+            ),
+            (
+                ADJACENT_MODE_SERIAL_BTN_KEY.to_owned(),
+                "串口控制台".to_owned(),
+                Box::new(|app, tx| {
+                    if let Some(modal) = app.app_state.shell_ui.adjacent_session.as_mut() {
+                        modal.mode = AdjacentSessionMode::Serial;
+                        modal.error = None;
+                    }
+                    tx.instant();
+                }),
+            ),
+        ],
+    );
+
+    let env_index = match state.environment {
+        Environment::Dev => 0,
+        Environment::Staging => 1,
+        Environment::Prod => 2,
+    };
+    let env_segmented = segmented_row(
+        tokens,
+        "adjacent-env-segmented",
+        env_index,
+        vec![
+            (
+                ADJACENT_ENV_DEV_BTN_KEY.to_owned(),
+                "开发".to_owned(),
+                Box::new(|app, tx| {
+                    if let Some(modal) = app.app_state.shell_ui.adjacent_session.as_mut() {
+                        modal.environment = Environment::Dev;
+                        modal.error = None;
+                    }
+                    tx.instant();
+                }),
+            ),
+            (
+                ADJACENT_ENV_STAGING_BTN_KEY.to_owned(),
+                "预发".to_owned(),
+                Box::new(|app, tx| {
+                    if let Some(modal) = app.app_state.shell_ui.adjacent_session.as_mut() {
+                        modal.environment = Environment::Staging;
+                        modal.error = None;
+                    }
+                    tx.instant();
+                }),
+            ),
+            (
+                ADJACENT_ENV_PROD_BTN_KEY.to_owned(),
+                "生产".to_owned(),
+                Box::new(|app, tx| {
+                    if let Some(modal) = app.app_state.shell_ui.adjacent_session.as_mut() {
+                        modal.environment = Environment::Prod;
+                        modal.error = None;
+                    }
+                    tx.instant();
+                }),
+            ),
+        ],
+    );
+    let env_row = row()
+        .key("adjacent-env-row")
+        .w_full()
+        .gap(6.0)
+        .items_center()
+        .child(
+            text("运行环境")
+                .font(TextStyle::new(11.0, 500.0))
+                .color(tokens.fg_secondary),
+        )
+        .child(el().w(0.0).grow(1.0).min_w(0.0).child(env_segmented));
+
+    let body = if mode == AdjacentSessionMode::Container {
+        let kind_index = usize::from(container_kind == ContainerExecKind::Kubernetes);
+        let kind_row = segmented_row(
+            tokens,
+            "adjacent-container-kind-row",
+            kind_index,
+            vec![
+                (
+                    ADJACENT_KIND_DOCKER_BTN_KEY.to_owned(),
+                    "Docker".to_owned(),
+                    Box::new(|app, tx| {
+                        if let Some(modal) = app.app_state.shell_ui.adjacent_session.as_mut() {
+                            modal.container_kind = ContainerExecKind::Docker;
+                            modal.error = None;
+                        }
+                        tx.instant();
+                    }),
+                ),
+                (
+                    ADJACENT_KIND_K8S_BTN_KEY.to_owned(),
+                    "Kubernetes".to_owned(),
+                    Box::new(|app, tx| {
+                        if let Some(modal) = app.app_state.shell_ui.adjacent_session.as_mut() {
+                            modal.container_kind = ContainerExecKind::Kubernetes;
+                            modal.error = None;
+                        }
+                        tx.instant();
+                    }),
+                ),
+            ],
+        );
 
         let target_input = TextInput::new(&state.container_target_edit)
             .placeholder(if container_kind == ContainerExecKind::Kubernetes {
@@ -527,83 +622,102 @@ pub fn build_adjacent_session_modal(
             .build(&tokens.kit)
             .key(ADJACENT_SERIAL_BAUD_INPUT_KEY);
 
-        let mut bits_row = row().gap(4.0).items_center();
+        let mut bits_options = Vec::new();
         for bits in [
             SerialDataBits::Five,
             SerialDataBits::Six,
             SerialDataBits::Seven,
             SerialDataBits::Eight,
         ] {
-            bits_row = bits_row.child(option_button(
-                &format!("{} 位", bits as u8),
-                state.data_bits == bits,
+            bits_options.push((
                 adjacent_serial_data_bits_btn_key(bits),
-                tokens,
-                move |app, tx| {
+                format!("{} 位", bits as u8),
+                Box::new(move |app: &mut DesktopApp, tx: &mut Tx| {
                     if let Some(modal) = app.app_state.shell_ui.adjacent_session.as_mut() {
                         modal.data_bits = bits;
                         modal.error = None;
                     }
                     tx.instant();
-                },
+                }) as Box<dyn Fn(&mut DesktopApp, &mut Tx)>,
             ));
         }
-        let mut parity_row = row().gap(4.0).items_center();
+        let bits_index = state.data_bits as usize - SerialDataBits::Five as usize;
+        let bits_row = segmented_row(tokens, "adjacent-serial-bits", bits_index, bits_options);
+
+        let mut parity_options = Vec::new();
         for (parity, label) in [
             (SerialParity::None, "无校验"),
             (SerialParity::Odd, "奇校验"),
             (SerialParity::Even, "偶校验"),
         ] {
-            parity_row = parity_row.child(option_button(
-                label,
-                state.parity == parity,
+            parity_options.push((
                 adjacent_serial_parity_btn_key(parity).to_owned(),
-                tokens,
-                move |app, tx| {
+                label.to_owned(),
+                Box::new(move |app: &mut DesktopApp, tx: &mut Tx| {
                     if let Some(modal) = app.app_state.shell_ui.adjacent_session.as_mut() {
                         modal.parity = parity;
                         modal.error = None;
                     }
                     tx.instant();
-                },
+                }) as Box<dyn Fn(&mut DesktopApp, &mut Tx)>,
             ));
         }
-        let mut stop_row = row().gap(4.0).items_center();
+        let parity_index = match state.parity {
+            SerialParity::None => 0,
+            SerialParity::Odd => 1,
+            SerialParity::Even => 2,
+        };
+        let parity_row = segmented_row(
+            tokens,
+            "adjacent-serial-parity",
+            parity_index,
+            parity_options,
+        );
+
+        let mut stop_options = Vec::new();
         for (stop, label) in [(SerialStopBits::One, "1 位"), (SerialStopBits::Two, "2 位")] {
-            stop_row = stop_row.child(option_button(
-                label,
-                state.stop_bits == stop,
+            stop_options.push((
                 adjacent_serial_stop_bits_btn_key(stop).to_owned(),
-                tokens,
-                move |app, tx| {
+                label.to_owned(),
+                Box::new(move |app: &mut DesktopApp, tx: &mut Tx| {
                     if let Some(modal) = app.app_state.shell_ui.adjacent_session.as_mut() {
                         modal.stop_bits = stop;
                         modal.error = None;
                     }
                     tx.instant();
-                },
+                }) as Box<dyn Fn(&mut DesktopApp, &mut Tx)>,
             ));
         }
-        let mut flow_row = row().gap(4.0).items_center();
+        let stop_index = match state.stop_bits {
+            SerialStopBits::One => 0,
+            SerialStopBits::Two => 1,
+        };
+        let stop_row = segmented_row(tokens, "adjacent-serial-stop", stop_index, stop_options);
+
+        let mut flow_options = Vec::new();
         for (flow, label) in [
             (SerialFlowControl::None, "无流控"),
             (SerialFlowControl::Software, "软件 XON/XOFF"),
             (SerialFlowControl::Hardware, "硬件 RTS/CTS"),
         ] {
-            flow_row = flow_row.child(option_button(
-                label,
-                state.flow_control == flow,
+            flow_options.push((
                 adjacent_serial_flow_btn_key(flow).to_owned(),
-                tokens,
-                move |app, tx| {
+                label.to_owned(),
+                Box::new(move |app: &mut DesktopApp, tx: &mut Tx| {
                     if let Some(modal) = app.app_state.shell_ui.adjacent_session.as_mut() {
                         modal.flow_control = flow;
                         modal.error = None;
                     }
                     tx.instant();
-                },
+                }) as Box<dyn Fn(&mut DesktopApp, &mut Tx)>,
             ));
         }
+        let flow_index = match state.flow_control {
+            SerialFlowControl::None => 0,
+            SerialFlowControl::Software => 1,
+            SerialFlowControl::Hardware => 2,
+        };
+        let flow_row = segmented_row(tokens, "adjacent-serial-flow", flow_index, flow_options);
 
         let mut form = col()
             .key("adjacent-serial-form")
@@ -682,22 +796,13 @@ pub fn build_adjacent_session_modal(
     };
 
     let body = body.key("adjacent-session-body");
-    let mode_row = mode_row.key("adjacent-mode-row");
-    let card = col()
-        .key(ADJACENT_MODAL_KEY)
-        .w(520.0)
-        .max_w(520.0)
-        .max_h(620.0)
-        .gap(12.0)
+    let header = col()
+        .key("adjacent-header")
+        .w_full()
+        .shrink()
+        .gap(8.0)
         .px(16.0)
-        .py(16.0)
-        .radius(12.0)
-        .fill(tokens.surface_bg)
-        .border(1.0, tokens.border_strong)
-        .clip_soft(12.0)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
+        .py(14.0)
         .child(
             row()
                 .key("adjacent-header-row")
@@ -717,7 +822,29 @@ pub fn build_adjacent_session_modal(
                 ),
         )
         .child(mode_row)
+        .child(env_row);
+    let scroll_body = col()
+        .key("adjacent-session-scroll")
+        .w_full()
+        .max_h(440.0)
+        .px(16.0)
+        .py(10.0)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
         .child(body);
+    let card = col()
+        .key(ADJACENT_MODAL_KEY)
+        .w(520.0)
+        .max_w(520.0)
+        .max_h(620.0)
+        .radius(12.0)
+        .fill(tokens.elevated_bg)
+        .border(1.0, tokens.border_strong)
+        .clip_soft(12.0)
+        .child(header)
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(scroll_body);
 
     push_centered_modal_opts(
         "vard-adjacent-session",
@@ -747,6 +874,7 @@ mod tests {
         state.container_kind = ContainerExecKind::Kubernetes;
         state.namespace_edit = rune::TextEdit::new("prod");
         state.container_name_edit = rune::TextEdit::new("web");
+        state.environment = Environment::Prod;
         state.command_edit = rune::TextEdit::new("sh -c \"echo hello world\"");
         let config = state
             .build_container_config()
@@ -755,6 +883,7 @@ mod tests {
         assert_eq!(config.target, "api-0");
         assert_eq!(config.namespace.as_deref(), Some("prod"));
         assert_eq!(config.container.as_deref(), Some("web"));
+        assert_eq!(config.environment, Environment::Prod);
         assert_eq!(config.command, vec!["sh", "-c", "echo hello world"]);
 
         state.command_edit = rune::TextEdit::new("");
@@ -775,6 +904,7 @@ mod tests {
         state.parity = SerialParity::Even;
         state.stop_bits = SerialStopBits::Two;
         state.flow_control = SerialFlowControl::Hardware;
+        state.environment = Environment::Staging;
         let config = state.build_serial_config().expect("valid serial form");
         assert_eq!(config.port_name, PathBuf::from("COM3"));
         assert_eq!(config.baud_rate, 9600);
@@ -782,6 +912,7 @@ mod tests {
         assert_eq!(config.parity, SerialParity::Even);
         assert_eq!(config.stop_bits, SerialStopBits::Two);
         assert_eq!(config.flow_control, SerialFlowControl::Hardware);
+        assert_eq!(config.environment, Environment::Staging);
 
         state.serial_port_edit = rune::TextEdit::new("  ");
         assert!(state.build_serial_config().is_err());

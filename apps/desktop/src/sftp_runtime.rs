@@ -379,12 +379,14 @@ impl DesktopSftpRuntime {
                 local_root,
                 remote_root,
                 include_delete,
+                confirmed_delete_paths,
                 dry_run,
             } => self.spawn_execute_sync_plan(
                 host_id,
                 local_root,
                 remote_root,
                 include_delete,
+                confirmed_delete_paths,
                 dry_run,
             ),
             AppCommand::SftpQuickPreview {
@@ -1105,6 +1107,7 @@ impl DesktopSftpRuntime {
         local_root: PathBuf,
         remote_root: String,
         include_delete: bool,
+        confirmed_delete_paths: Option<Vec<String>>,
         dry_run: bool,
     ) -> bool {
         let Some((rt, pool, cfg)) = self.host_dispatch_context(host_id) else {
@@ -1117,7 +1120,7 @@ impl DesktopSftpRuntime {
             let cancel = AtomicBool::new(false);
             let res = async {
                 let client = get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await?;
-                let plan = compute_sync_plan(
+                let mut plan = compute_sync_plan(
                     &client,
                     &local_root,
                     &remote_root,
@@ -1125,6 +1128,15 @@ impl DesktopSftpRuntime {
                     &cancel,
                 )
                 .await?;
+                if include_delete && let Some(allowed) = confirmed_delete_paths.as_ref() {
+                    // Only delete paths explicitly listed in the approved preview, even if the
+                    // remote tree changed between preview and execution.
+                    let allowed: HashSet<&str> = allowed.iter().map(String::as_str).collect();
+                    plan.entries.retain(|entry| {
+                        entry.action != app_kernel::SftpSyncAction::DeleteExtraneous
+                            || allowed.contains(entry.remote_path.as_str())
+                    });
+                }
                 execute_sync_plan(
                     &client,
                     &plan,

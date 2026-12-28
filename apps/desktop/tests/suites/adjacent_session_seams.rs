@@ -1,4 +1,12 @@
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use app_kernel::Environment;
 use rune::{Env, Key, KeyEvent, Mods, Runtime, TextEdit};
+use ssh_core::{
+    ContainerExecConfig, SerialConfig, SerialDataBits, SerialFlowControl, SerialParity,
+    SerialStopBits,
+};
 use vard_desktop::adjacent_session::{
     ADJACENT_CONTAINER_ERROR_KEY, ADJACENT_CONTAINER_TARGET_INPUT_KEY,
     ADJACENT_KIND_DOCKER_BTN_KEY, ADJACENT_KIND_K8S_BTN_KEY, ADJACENT_MODAL_KEY,
@@ -138,4 +146,60 @@ fn adjacent_session_modal_controls_validate_and_render_within_viewport() {
     rt.settle_all();
     assert_within_window(&rt, ADJACENT_MODAL_KEY, win_w, win_h);
     assert!(rt.presented(ADJACENT_SERIAL_PORT_INPUT_KEY).is_some());
+}
+
+#[test]
+fn container_and_serial_open_queue_off_ui_thread_and_report_errors_async() {
+    let mut app = DesktopApp::new_loopback();
+    let tabs_before = app.app_state.workspace_layout.tabs.len();
+
+    // Invalid target validation happens on the background worker; the queue call returns quickly.
+    let started = Instant::now();
+    app.host
+        .open_container_exec_tab(ContainerExecConfig {
+            kind: ssh_core::ContainerExecKind::Docker,
+            target: String::new(),
+            command: vec!["/bin/sh".to_owned()],
+            namespace: None,
+            container: None,
+            cols: 80,
+            rows: 24,
+            environment: Environment::Prod,
+        })
+        .expect("container open queued");
+    assert!(started.elapsed() < Duration::from_millis(100));
+    let outcome = loop {
+        let mut results = app.host.drain_adjacent_open_results();
+        if let Some(result) = results.pop() {
+            break result;
+        }
+        assert!(started.elapsed() < Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(outcome.outcome.is_err());
+    assert_eq!(app.app_state.workspace_layout.tabs.len(), tabs_before);
+
+    let started = Instant::now();
+    app.host
+        .open_serial_tab(SerialConfig {
+            port_name: PathBuf::from("definitely-not-a-real-serial-port"),
+            baud_rate: 115_200,
+            data_bits: SerialDataBits::Eight,
+            parity: SerialParity::None,
+            stop_bits: SerialStopBits::One,
+            flow_control: SerialFlowControl::None,
+            environment: Environment::Prod,
+        })
+        .expect("serial open queued");
+    assert!(started.elapsed() < Duration::from_millis(100));
+    let outcome = loop {
+        let mut results = app.host.drain_adjacent_open_results();
+        if let Some(result) = results.pop() {
+            break result;
+        }
+        assert!(started.elapsed() < Duration::from_secs(3));
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    assert!(outcome.outcome.is_err());
+    assert_eq!(app.app_state.workspace_layout.tabs.len(), tabs_before);
 }

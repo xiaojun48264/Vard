@@ -1,7 +1,9 @@
 //! Off-UI-thread background worker and merged projection cache for `host-provider` plugins
 //! (`ADR-0006`, Red Line #3 bounded channels, Red Line #4 zero UI-thread sync I/O).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -12,11 +14,60 @@ use app_kernel::{
 };
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use parking_lot::Mutex;
-use plugin_runtime::{HostProviderInput, VmLimits, evaluate_host_providers};
+use plugin_runtime::{HostProviderInput, VmLimits, evaluate_host_providers_with_configs};
 use rune::Waker;
 
 const HOST_PROVIDER_JOB_QUEUE_CAPACITY: usize = 8;
 const HOST_PROVIDER_RESULT_QUEUE_CAPACITY: usize = 8;
+const MAX_PROVIDER_INVENTORY_BYTES: u64 = 256 * 1024;
+
+fn provider_inventory_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("VARD_HOST_INVENTORY_DIR")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir));
+    }
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .filter(|home| !home.is_empty())
+        .map(|home| PathBuf::from(home).join(".vard").join("inventories"))
+}
+
+fn load_provider_config_from_dir(dir: &Path, provider_id: &str) -> BTreeMap<String, String> {
+    let mut config = BTreeMap::new();
+    if provider_id.is_empty() || provider_id.contains(['/', '\\']) || provider_id.contains("..") {
+        return config;
+    }
+    let json_path = dir.join(format!("{provider_id}.json"));
+    if fs::metadata(&json_path)
+        .is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_PROVIDER_INVENTORY_BYTES)
+        && let Ok(bytes) = fs::read(&json_path)
+        && let Ok(serde_json::Value::Object(map)) =
+            serde_json::from_slice::<serde_json::Value>(&bytes)
+    {
+        for key in ["inventory", "region", "tailnet", "cluster"] {
+            if let Some(value) = map.get(key).and_then(serde_json::Value::as_str) {
+                config.insert(key.to_owned(), value.to_owned());
+            }
+        }
+    }
+    if !config.contains_key("inventory") {
+        let txt_path = dir.join(format!("{provider_id}.txt"));
+        if fs::metadata(&txt_path)
+            .is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_PROVIDER_INVENTORY_BYTES)
+            && let Ok(text) = fs::read_to_string(&txt_path)
+        {
+            config.insert("inventory".to_owned(), text);
+        }
+    }
+    config
+}
+
+fn load_provider_config(provider_id: &str) -> BTreeMap<String, String> {
+    provider_inventory_dir()
+        .map(|dir| load_provider_config_from_dir(&dir, provider_id))
+        .unwrap_or_default()
+}
 
 enum HostProviderJob {
     Refresh {
@@ -55,8 +106,20 @@ impl HostProviderWorker {
                             limits,
                         } => {
                             let now_epoch_secs = current_unix_epoch_secs();
-                            let results =
-                                evaluate_host_providers(&providers, now_epoch_secs, limits);
+                            let configs = providers
+                                .iter()
+                                .map(|p| {
+                                    (p.provider_id.clone(), load_provider_config(&p.provider_id))
+                                })
+                                .collect::<HashMap<_, _>>();
+                            let results = evaluate_host_providers_with_configs(
+                                &providers,
+                                now_epoch_secs,
+                                limits,
+                                |input| {
+                                    configs.get(&input.provider_id).cloned().unwrap_or_default()
+                                },
+                            );
                             let _ = tx_outcomes.try_send(HostProviderBatchOutcome {
                                 generation,
                                 results,
@@ -351,4 +414,38 @@ fn current_unix_epoch_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_config_reads_bounded_local_inventory_json_and_text() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        fs::write(
+            dir.path().join("official-aws-ec2-hosts.json"),
+            r#"{"inventory":"prod-web-01|10.0.0.1|22|ec2-user|prod|AWS EC2|web","region":"ap-east-1","ignored":"x"}"#,
+        )
+        .expect("write json inventory");
+        fs::write(
+            dir.path().join("official-tailscale-hosts.txt"),
+            "dev-box|100.64.0.5|22|root|dev|Tailscale|\n",
+        )
+        .expect("write txt inventory");
+        let aws = load_provider_config_from_dir(dir.path(), "official-aws-ec2-hosts");
+        assert_eq!(aws.get("region").map(String::as_str), Some("ap-east-1"));
+        assert!(
+            aws.get("inventory")
+                .is_some_and(|v| v.contains("prod-web-01"))
+        );
+        assert!(!aws.contains_key("ignored"));
+        let tailscale = load_provider_config_from_dir(dir.path(), "official-tailscale-hosts");
+        assert!(
+            tailscale
+                .get("inventory")
+                .is_some_and(|v| v.contains("dev-box"))
+        );
+        assert!(load_provider_config_from_dir(dir.path(), "../escape").is_empty());
+    }
 }

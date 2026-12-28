@@ -1071,3 +1071,60 @@ fn ai_drawer_tab_respects_per_tab_right_drawer_memory() {
         Some(RightDrawerTab::AiAssistant)
     );
 }
+
+#[test]
+fn prod_conversation_taint_redacts_later_dev_followup_history() {
+    let mut state = vard_desktop::AppState::new(PaneId(1));
+    let mut host = FakeAiHost::new(Environment::Prod);
+    FakeAiHost::tick(&mut state, &mut host, 0.0);
+    FakeAiHost::push_input(
+        &mut state,
+        &mut host,
+        TickInput::Command(AppCommand::ToggleAiAssistantPanel),
+        0.05,
+    );
+    state
+        .ai_assistant
+        .composer_edit
+        .replace_text("服务器 password=TopSecret123 连接失败");
+    FakeAiHost::push_input(
+        &mut state,
+        &mut host,
+        TickInput::AiAssistant(AiAssistantAction::Send),
+        0.1,
+    );
+    let first_id = state
+        .ai_assistant
+        .streaming_request_id
+        .expect("prod request streaming");
+    host.ai_events.push_back(AiChatEvent::Done {
+        request_id: first_id,
+        redaction: app_kernel::AiRedactionReport::default(),
+    });
+    FakeAiHost::tick(&mut state, &mut host, 0.15);
+    assert!(state.ai_assistant.prod_context_tainted);
+
+    // Switch to a Dev Pane and send a follow-up; prior prod history must still be redacted.
+    host.summary.environment = Environment::Dev;
+    host.summary.host_label = "dev-app-01".to_owned();
+    FakeAiHost::tick(&mut state, &mut host, 0.2);
+    state.ai_assistant.composer_edit.replace_text("继续排查");
+    FakeAiHost::push_input(
+        &mut state,
+        &mut host,
+        TickInput::AiAssistant(AiAssistantAction::Send),
+        0.25,
+    );
+    let spec = host.submitted.last().expect("follow-up request submitted");
+    assert!(spec.redaction.password_count >= 1);
+    let payload = spec
+        .messages
+        .iter()
+        .map(|message| message.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !payload.contains("TopSecret123"),
+        "prod history leaked on dev follow-up: {payload}"
+    );
+}

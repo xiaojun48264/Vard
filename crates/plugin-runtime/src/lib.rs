@@ -43,7 +43,7 @@ pub use extensions::{PluginCommandContext, TerminalHoverContext, extract_hover_t
 pub use host_provider::{
     HostProviderContext, HostProviderInput, MAX_HOSTS_PER_PROVIDER, MAX_PROVIDER_JUMP_HOPS,
     MAX_PROVIDER_STRING_BYTES, MAX_PROVIDER_TAGS, evaluate_host_provider, evaluate_host_providers,
-    extract_trusted_host_providers,
+    evaluate_host_providers_with_configs, extract_trusted_host_providers,
 };
 pub use hot_reload::{PluginHotReloader, ReloadScanBatch, ReloadedPluginSource};
 pub use log_highlighter::{

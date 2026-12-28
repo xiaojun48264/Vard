@@ -216,16 +216,34 @@ async fn fleet_exec_runs_on_multiple_real_hosts_with_caps_and_host_cancel() {
             config(HostId(702), addr_b, dir.path().join("known_hosts-b")),
         ),
     ];
-    let request = FleetBatchRequest::new("echo concurrent", targets, 2, Duration::from_secs(3), 24);
-    let mut batch = spawn_fleet_batch(&tokio::runtime::Handle::current(), pool.clone(), request);
-    let first = tokio::time::timeout(Duration::from_secs(3), batch.rx_results.recv())
-        .await
-        .expect("first result timeout")
-        .expect("first result");
-    let second = tokio::time::timeout(Duration::from_secs(3), batch.rx_results.recv())
-        .await
-        .expect("second result timeout")
-        .expect("second result");
+    let mut request =
+        FleetBatchRequest::new("echo concurrent", targets, 2, Duration::from_secs(3), 24);
+    request.preflight.confirmed = true;
+    let mut batch = spawn_fleet_batch(
+        &tokio::runtime::Handle::current(),
+        pool.clone(),
+        request,
+        || {},
+    );
+    let mut saw_running = false;
+    let mut final_results = Vec::new();
+    while final_results.len() < 2 {
+        let result = tokio::time::timeout(Duration::from_secs(3), batch.rx_results.recv())
+            .await
+            .expect("fleet result timeout")
+            .expect("fleet result");
+        if result.status == FleetRunStatus::Running {
+            saw_running = true;
+        } else {
+            final_results.push(result);
+        }
+    }
+    assert!(
+        saw_running,
+        "running progress rows must be emitted before final results"
+    );
+    let first = &final_results[0];
+    let second = &final_results[1];
     assert_eq!(first.status, FleetRunStatus::Succeeded);
     assert_eq!(second.status, FleetRunStatus::Succeeded);
     assert!(first.stdout_truncated && second.stdout_truncated);
@@ -237,14 +255,25 @@ async fn fleet_exec_runs_on_multiple_real_hosts_with_caps_and_host_cancel() {
         "cancel-me",
         config(HostId(703), addr_a, dir.path().join("known_hosts-c")),
     )];
-    let request = FleetBatchRequest::new("cancel", cancel_targets, 1, Duration::from_secs(5), 128);
-    let mut batch_cancel =
-        spawn_fleet_batch(&tokio::runtime::Handle::current(), pool.clone(), request);
+    let mut request =
+        FleetBatchRequest::new("cancel", cancel_targets, 1, Duration::from_secs(5), 128);
+    request.preflight.confirmed = true;
+    let mut batch_cancel = spawn_fleet_batch(
+        &tokio::runtime::Handle::current(),
+        pool.clone(),
+        request,
+        || {},
+    );
     assert!(batch_cancel.cancel_host(HostId(703)));
-    let cancelled = tokio::time::timeout(Duration::from_secs(3), batch_cancel.rx_results.recv())
-        .await
-        .expect("cancel result timeout")
-        .expect("cancel result");
+    let cancelled = loop {
+        let result = tokio::time::timeout(Duration::from_secs(3), batch_cancel.rx_results.recv())
+            .await
+            .expect("cancel result timeout")
+            .expect("cancel result");
+        if result.status != FleetRunStatus::Running {
+            break result;
+        }
+    };
     assert_eq!(cancelled.status, FleetRunStatus::Cancelled);
 
     let mut pty = pool
@@ -276,7 +305,7 @@ async fn fleet_timeout_is_per_host_and_does_not_abort_other_transport_channels()
     let (pool, feed) = SessionPool::new(|| {});
     tokio::spawn(accept_tofu(feed.rx_auth_challenges));
     let dir = TempDir::new();
-    let request = FleetBatchRequest::new(
+    let mut request = FleetBatchRequest::new(
         "slow",
         vec![target(
             HostId(704),
@@ -287,11 +316,22 @@ async fn fleet_timeout_is_per_host_and_does_not_abort_other_transport_channels()
         Duration::from_millis(100),
         128,
     );
-    let mut batch = spawn_fleet_batch(&tokio::runtime::Handle::current(), pool.clone(), request);
-    let result = tokio::time::timeout(Duration::from_secs(3), batch.rx_results.recv())
-        .await
-        .expect("timeout result timeout")
-        .expect("timeout result");
+    request.preflight.confirmed = true;
+    let mut batch = spawn_fleet_batch(
+        &tokio::runtime::Handle::current(),
+        pool.clone(),
+        request,
+        || {},
+    );
+    let result = loop {
+        let result = tokio::time::timeout(Duration::from_secs(3), batch.rx_results.recv())
+            .await
+            .expect("timeout result timeout")
+            .expect("timeout result");
+        if result.status != FleetRunStatus::Running {
+            break result;
+        }
+    };
     assert_eq!(result.status, FleetRunStatus::TimedOut);
     let mut pty = pool
         .open_pty(&config(HostId(704), addr, dir.path().join("known_hosts")))

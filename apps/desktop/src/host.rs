@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc as std_mpsc;
 
 use app_kernel::audit::AuditKind;
 use app_kernel::{
@@ -49,7 +50,10 @@ use crate::session_recorder::{
 };
 use crate::sftp_runtime::DesktopSftpRuntime;
 use crate::ssh_launch::SshLaunchConfig;
-use crate::tick::{LaunchWorkspacePresetOutcome, OpenHostPaneOutcome, TickHost};
+use crate::tick::{
+    AdjacentOpenResult, AdjacentTransportKind, LaunchWorkspacePresetOutcome, OpenHostPaneOutcome,
+    TickHost,
+};
 use crate::tmux_control::{
     TMUX_CONTROL_MAX_EVENTS_PER_TICK, TMUX_PENDING_OUTPUT_CAPACITY, TmuxControlState,
     TmuxPaneBinding, TmuxWindowState,
@@ -219,6 +223,32 @@ struct PaneRuntime {
     recorder: Option<SessionRecorderHandle>,
 }
 
+enum AdjacentBackend {
+    Container(
+        ContainerExecPty,
+        tokio::sync::mpsc::Receiver<Bytes>,
+        tokio::sync::mpsc::Sender<PtyOutbound>,
+    ),
+    Serial(
+        SerialConsole,
+        tokio::sync::mpsc::Receiver<Bytes>,
+        tokio::sync::mpsc::Sender<PtyOutbound>,
+    ),
+}
+
+struct PendingAdjacentOpen {
+    kind: AdjacentTransportKind,
+    tab_id: TabId,
+    pane_id: PaneId,
+    host_id: HostId,
+    label: String,
+    title: String,
+    environment: Environment,
+    appearance: TerminalAppearanceSettings,
+    visibility: WorkspaceVisibilityDiff,
+    rx: std_mpsc::Receiver<Result<AdjacentBackend, String>>,
+}
+
 impl PaneRuntime {
     fn shutdown_blocking(mut self) {
         *self.record_tap.lock() = None;
@@ -309,6 +339,7 @@ pub struct DesktopHost {
     client_import: crate::client_import::ClientImportRuntime,
     extra_host_labels: HashMap<HostId, String>,
     session_bridge: Option<DesktopSessionBridge>,
+    pending_adjacent_opens: Vec<PendingAdjacentOpen>,
     fleet_batches: Vec<FleetBatchHandle>,
     network_recovery: Option<(NetworkRecoveryMonitor, NetworkRecoveryFeed)>,
     tmux_controls: HashMap<PaneId, TmuxControlState>,
@@ -346,11 +377,16 @@ impl DesktopHost {
     /// Queues a Fleet Batch Run on the shared SSH runtime. This method only creates bounded
     /// channels and background tasks, so it is safe to call from `React`.
     pub fn start_fleet_batch(&mut self, request: FleetBatchRequest) -> Result<(), String> {
+        let _ = self.ensure_network_recovery_monitor();
         let bridge = self
             .session_bridge
-            .as_ref()
-            .ok_or_else(|| "SSH 会话服务尚未启动".to_owned())?;
-        self.fleet_batches.push(bridge.start_fleet_batch(request));
+            .get_or_insert_with(|| DesktopSessionBridge::new(Arc::clone(&self.waker_slot)));
+        self.sftp
+            .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
+        self.tunnel
+            .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
+        let handle = bridge.start_fleet_batch(request);
+        self.fleet_batches.push(handle);
         Ok(())
     }
 
@@ -422,6 +458,7 @@ impl DesktopHost {
             client_import: crate::client_import::ClientImportRuntime::new(waker_for_client_import),
             extra_host_labels: HashMap::new(),
             session_bridge: None,
+            pending_adjacent_opens: Vec::new(),
             fleet_batches: Vec::new(),
             network_recovery: None,
             tmux_controls: HashMap::new(),
@@ -568,6 +605,7 @@ impl DesktopHost {
             client_import: crate::client_import::ClientImportRuntime::new(waker_for_client_import),
             extra_host_labels: HashMap::new(),
             session_bridge: None,
+            pending_adjacent_opens: Vec::new(),
             fleet_batches: Vec::new(),
             network_recovery: None,
             tmux_controls: HashMap::new(),
@@ -705,21 +743,33 @@ impl DesktopHost {
         })
     }
 
-    fn spawn_container_exec_pane(
-        waker_slot: &Arc<Mutex<Option<Waker>>>,
-        tab_id: TabId,
-        pane_id: PaneId,
-        visible: bool,
-        appearance: &TerminalAppearanceSettings,
-        config: ContainerExecConfig,
-    ) -> Result<PaneRuntime, String> {
-        let waker_for_worker = Arc::clone(waker_slot);
-        let target = config.target.clone();
-        let (container, rx_pty_out, tx_pty_in) =
-            ContainerExecPty::spawn(config).map_err(|err| err.to_string())?;
+    fn finish_adjacent_pane(
+        &self,
+        pending: PendingAdjacentOpen,
+        backend: AdjacentBackend,
+    ) -> PaneRuntime {
+        let PendingAdjacentOpen {
+            kind: _,
+            tab_id,
+            pane_id,
+            host_id,
+            label,
+            title,
+            environment,
+            appearance,
+            visibility: _,
+            rx: _,
+        } = pending;
+        let (rx_pty_out, tx_pty_in, transport_backend) = match backend {
+            AdjacentBackend::Container(container, rx, tx) => {
+                (rx, tx, TransportBackend::ContainerExec(container))
+            }
+            AdjacentBackend::Serial(serial, rx, tx) => (rx, tx, TransportBackend::Serial(serial)),
+        };
         let record_tap = new_pane_record_tap();
         let (rx_pty_out, tap_thread) =
             spawn_record_tap_forwarder(rx_pty_out, Arc::clone(&record_tap));
+        let waker_for_worker = Arc::clone(&self.waker_slot);
         let palette = appearance.color_scheme.palette();
         let vt_cfg = VtWorkerConfig {
             default_fg: palette.fg,
@@ -735,86 +785,24 @@ impl DesktopHost {
                 waker();
             }
         });
-        if !visible {
-            let _ = worker
-                .bridge
-                .tx_vt_ctrl
-                .try_send(VtControl::SetVisible(false));
-        }
-        Ok(PaneRuntime {
+        PaneRuntime {
             summary: PaneSummary {
                 pane_id,
                 tab_id,
-                host_id: HostId(u64::MAX - 1),
-                host_label: "容器终端".to_owned(),
-                environment: Environment::Dev,
-                title: target,
+                host_id,
+                host_label: label,
+                environment,
+                title,
                 cwd: None,
                 connected: true,
             },
             worker: Some(worker),
-            backend: Some(TransportBackend::ContainerExec(container)),
+            backend: Some(transport_backend),
             metrics_transport: None,
             record_tap,
             tap_thread,
             recorder: None,
-        })
-    }
-
-    fn spawn_serial_pane(
-        waker_slot: &Arc<Mutex<Option<Waker>>>,
-        tab_id: TabId,
-        pane_id: PaneId,
-        visible: bool,
-        appearance: &TerminalAppearanceSettings,
-        config: SerialConfig,
-    ) -> Result<PaneRuntime, String> {
-        let waker_for_worker = Arc::clone(waker_slot);
-        let label = config.port_name.display().to_string();
-        let (serial, rx_pty_out, tx_pty_in) =
-            SerialConsole::spawn(config).map_err(|err| err.to_string())?;
-        let record_tap = new_pane_record_tap();
-        let (rx_pty_out, tap_thread) =
-            spawn_record_tap_forwarder(rx_pty_out, Arc::clone(&record_tap));
-        let palette = appearance.color_scheme.palette();
-        let vt_cfg = VtWorkerConfig {
-            default_fg: palette.fg,
-            default_bg: palette.bg,
-            cursor_color: Some(palette.cursor),
-            palette: Some(palette.to_256_palette()),
-            cursor_style: appearance.cursor_style.to_vt_cursor_shape(),
-            cursor_blink: appearance.cursor_blink,
-            ..VtWorkerConfig::default()
-        };
-        let worker = spawn_vt_worker(vt_cfg, rx_pty_out, tx_pty_in, move || {
-            if let Some(waker) = waker_for_worker.lock().as_ref() {
-                waker();
-            }
-        });
-        if !visible {
-            let _ = worker
-                .bridge
-                .tx_vt_ctrl
-                .try_send(VtControl::SetVisible(false));
         }
-        Ok(PaneRuntime {
-            summary: PaneSummary {
-                pane_id,
-                tab_id,
-                host_id: HostId(u64::MAX - 2),
-                host_label: "串口终端".to_owned(),
-                environment: Environment::Dev,
-                title: label,
-                cwd: None,
-                connected: true,
-            },
-            worker: Some(worker),
-            backend: Some(TransportBackend::Serial(serial)),
-            metrics_transport: None,
-            record_tap,
-            tap_thread,
-            recorder: None,
-        })
     }
 
     fn build_single(
@@ -883,6 +871,7 @@ impl DesktopHost {
             client_import: crate::client_import::ClientImportRuntime::new(waker_for_client_import),
             extra_host_labels: HashMap::new(),
             session_bridge: None,
+            pending_adjacent_opens: Vec::new(),
             fleet_batches: Vec::new(),
             network_recovery: None,
             tmux_controls: HashMap::new(),
@@ -1017,6 +1006,7 @@ impl DesktopHost {
             client_import: crate::client_import::ClientImportRuntime::new(waker_for_client_import),
             extra_host_labels,
             session_bridge: Some(bridge),
+            pending_adjacent_opens: Vec::new(),
             fleet_batches: Vec::new(),
             network_recovery: None,
             tmux_controls: HashMap::new(),
@@ -1078,6 +1068,16 @@ impl DesktopHost {
     pub fn wake_ui(&self) {
         if let Some(waker) = self.waker_slot.lock().as_ref() {
             waker();
+        }
+    }
+
+    /// Returns a `'static` cloneable wake callback suitable for background workers.
+    pub fn wake_callback(&self) -> impl Fn() + Send + Sync + 'static {
+        let waker_slot = Arc::clone(&self.waker_slot);
+        move || {
+            if let Some(waker) = waker_slot.lock().as_ref() {
+                waker();
+            }
         }
     }
 
@@ -2890,71 +2890,134 @@ impl SnippetsHost for DesktopHost {
 }
 
 impl DesktopHost {
-    /// Opens an interactive container Pane through the background PTY adapter.
-    pub fn open_container_exec_tab(
-        &mut self,
-        config: ContainerExecConfig,
-    ) -> Result<OpenHostPaneOutcome, String> {
+    /// Queues an interactive container Pane. Blocking PTY/process setup runs off the UI thread.
+    pub fn open_container_exec_tab(&mut self, config: ContainerExecConfig) -> Result<(), String> {
+        let title = config.target.clone();
+        let environment = config.environment;
         let out = self.layout.create_tab(Some("容器终端".to_owned()));
         let appearance = self.vault.terminal_appearance();
-        match Self::spawn_container_exec_pane(
-            &self.waker_slot,
-            out.tab_id,
-            out.pane_id,
-            true,
-            &appearance,
-            config,
-        ) {
-            Ok(runtime) => {
-                self.panes.insert(out.pane_id, runtime);
-                Ok(OpenHostPaneOutcome {
-                    host_id: HostId(u64::MAX - 1),
-                    tab_id: out.tab_id,
-                    pane_id: out.pane_id,
-                    split_id: None,
-                    parent_pane_id: None,
-                    split_axis: None,
-                    created_tab: true,
-                    visibility: out.visibility,
-                })
-            }
-            Err(err) => {
-                let _ = self.layout.close_tab(out.tab_id);
-                Err(err)
-            }
+        let (tx, rx) = std_mpsc::sync_channel(1);
+        let waker_slot = Arc::clone(&self.waker_slot);
+        let spawned = std::thread::Builder::new()
+            .name("vard-container-open".to_owned())
+            .spawn(move || {
+                let result = ContainerExecPty::spawn(config)
+                    .map(|(pty, rx, tx)| AdjacentBackend::Container(pty, rx, tx))
+                    .map_err(|err| err.to_string());
+                let _ = tx.send(result);
+                if let Some(waker) = waker_slot.lock().as_ref() {
+                    waker();
+                }
+            });
+        if let Err(err) = spawned {
+            let _ = self.layout.close_tab(out.tab_id);
+            return Err(format!("无法启动容器终端线程：{err}"));
         }
+        self.pending_adjacent_opens.push(PendingAdjacentOpen {
+            kind: AdjacentTransportKind::Container,
+            tab_id: out.tab_id,
+            pane_id: out.pane_id,
+            host_id: app_kernel::CONTAINER_EXEC_HOST_ID,
+            label: "容器终端".to_owned(),
+            title,
+            environment,
+            appearance,
+            visibility: out.visibility,
+            rx,
+        });
+        Ok(())
     }
 
-    /// Opens a local serial console through background reader and writer workers.
-    pub fn open_serial_tab(&mut self, config: SerialConfig) -> Result<OpenHostPaneOutcome, String> {
+    /// Queues a local serial console. Blocking port open/config runs off the UI thread.
+    pub fn open_serial_tab(&mut self, config: SerialConfig) -> Result<(), String> {
+        let title = config.port_name.display().to_string();
+        let environment = config.environment;
         let out = self.layout.create_tab(Some("串口终端".to_owned()));
         let appearance = self.vault.terminal_appearance();
-        match Self::spawn_serial_pane(
-            &self.waker_slot,
-            out.tab_id,
-            out.pane_id,
-            true,
-            &appearance,
-            config,
-        ) {
-            Ok(runtime) => {
-                self.panes.insert(out.pane_id, runtime);
-                Ok(OpenHostPaneOutcome {
-                    host_id: HostId(u64::MAX - 2),
-                    tab_id: out.tab_id,
-                    pane_id: out.pane_id,
-                    split_id: None,
-                    parent_pane_id: None,
-                    split_axis: None,
-                    created_tab: true,
-                    visibility: out.visibility,
-                })
-            }
-            Err(err) => {
-                let _ = self.layout.close_tab(out.tab_id);
-                Err(err)
+        let (tx, rx) = std_mpsc::sync_channel(1);
+        let waker_slot = Arc::clone(&self.waker_slot);
+        let spawned = std::thread::Builder::new()
+            .name("vard-serial-open".to_owned())
+            .spawn(move || {
+                let result = SerialConsole::spawn(config)
+                    .map(|(serial, rx, tx)| AdjacentBackend::Serial(serial, rx, tx))
+                    .map_err(|err| err.to_string());
+                let _ = tx.send(result);
+                if let Some(waker) = waker_slot.lock().as_ref() {
+                    waker();
+                }
+            });
+        if let Err(err) = spawned {
+            let _ = self.layout.close_tab(out.tab_id);
+            return Err(format!("无法启动串口连接线程：{err}"));
+        }
+        self.pending_adjacent_opens.push(PendingAdjacentOpen {
+            kind: AdjacentTransportKind::Serial,
+            tab_id: out.tab_id,
+            pane_id: out.pane_id,
+            host_id: app_kernel::SERIAL_CONSOLE_HOST_ID,
+            label: "串口终端".to_owned(),
+            title,
+            environment,
+            appearance,
+            visibility: out.visibility,
+            rx,
+        });
+        Ok(())
+    }
+
+    /// Non-blocking `Ingest` drain of background container/serial open completions.
+    pub fn drain_adjacent_open_results(&mut self) -> Vec<AdjacentOpenResult> {
+        let mut results = Vec::new();
+        let pending = std::mem::take(&mut self.pending_adjacent_opens);
+        for item in pending {
+            match item.rx.try_recv() {
+                Ok(Ok(backend)) => {
+                    let kind = item.kind;
+                    let tab_id = item.tab_id;
+                    let pane_id = item.pane_id;
+                    let host_id = item.host_id;
+                    let visibility = item.visibility.clone();
+                    let environment = item.environment;
+                    let runtime = self.finish_adjacent_pane(item, backend);
+                    self.panes.insert(pane_id, runtime);
+                    if environment == Environment::Prod && self.vault.prod_auto_record_sessions() {
+                        let _ = self.start_pane_recording(pane_id);
+                    }
+                    results.push(AdjacentOpenResult {
+                        kind,
+                        outcome: Ok(OpenHostPaneOutcome {
+                            host_id,
+                            tab_id,
+                            pane_id,
+                            split_id: None,
+                            parent_pane_id: None,
+                            split_axis: None,
+                            created_tab: true,
+                            visibility,
+                        }),
+                    });
+                }
+                Ok(Err(err)) => {
+                    let _ = self.layout.close_tab(item.tab_id);
+                    results.push(AdjacentOpenResult {
+                        kind: item.kind,
+                        outcome: Err(err),
+                    });
+                }
+                Err(std_mpsc::TryRecvError::Empty) => {
+                    self.pending_adjacent_opens.push(item);
+                }
+                Err(std_mpsc::TryRecvError::Disconnected) => {
+                    let _ = self.layout.close_tab(item.tab_id);
+                    results.push(AdjacentOpenResult {
+                        kind: item.kind,
+                        outcome: Err("终端连接线程意外退出。".to_owned()),
+                    });
+                }
             }
         }
+        results
     }
 }
 
@@ -3424,15 +3487,16 @@ impl TickHost for DesktopHost {
         }
     }
 
-    fn open_container_exec_tab(
-        &mut self,
-        config: ContainerExecConfig,
-    ) -> Result<OpenHostPaneOutcome, String> {
+    fn open_container_exec_tab(&mut self, config: ContainerExecConfig) -> Result<(), String> {
         DesktopHost::open_container_exec_tab(self, config)
     }
 
-    fn open_serial_tab(&mut self, config: SerialConfig) -> Result<OpenHostPaneOutcome, String> {
+    fn open_serial_tab(&mut self, config: SerialConfig) -> Result<(), String> {
         DesktopHost::open_serial_tab(self, config)
+    }
+
+    fn drain_adjacent_open_results(&mut self) -> Vec<AdjacentOpenResult> {
+        DesktopHost::drain_adjacent_open_results(self)
     }
 
     fn toggle_pane_recording(&mut self, pane_id: PaneId) -> bool {
@@ -3697,6 +3761,7 @@ impl TickHost for DesktopHost {
             match self.resolve_host_launch(host_id) {
                 Ok(launch) => {
                     Self::record_jump_hop_labels(&mut self.extra_host_labels, &launch);
+                    let _ = self.ensure_network_recovery_monitor();
                     let bridge = self.session_bridge.get_or_insert_with(|| {
                         DesktopSessionBridge::new(Arc::clone(&self.waker_slot))
                     });
@@ -3732,6 +3797,7 @@ impl TickHost for DesktopHost {
                 let fallback_cfg = match self.resolve_host_launch(spec.host_id) {
                     Ok(launch) => {
                         Self::record_jump_hop_labels(&mut self.extra_host_labels, &launch);
+                        let _ = self.ensure_network_recovery_monitor();
                         let bridge = self.session_bridge.get_or_insert_with(|| {
                             DesktopSessionBridge::new(Arc::clone(&self.waker_slot))
                         });

@@ -437,8 +437,12 @@ pub fn build_detached_window_view(
     });
 
     if window_owns_focus {
-        let auth_host_label = focused_summary
-            .map(|s| s.host_label.clone())
+        let auth_host_label = app
+            .app_state
+            .auth_dialog
+            .active_host_id()
+            .map(|hid| app.host.resolve_host_label(hid))
+            .or_else(|| focused_summary.map(|s| s.host_label.clone()))
             .unwrap_or_else(|| "SSH 主机".to_owned());
         let auth_env = app
             .app_state

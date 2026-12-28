@@ -277,6 +277,20 @@ pub enum TickInput {
     Command(AppCommand),
 }
 
+/// Kind of adjacent non-SSH transport opened from the creation modal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdjacentTransportKind {
+    Container,
+    Serial,
+}
+
+/// Completion of a background Container Exec / Serial Pane open.
+#[derive(Clone, Debug)]
+pub struct AdjacentOpenResult {
+    pub kind: AdjacentTransportKind,
+    pub outcome: Result<OpenHostPaneOutcome, String>,
+}
+
 /// Result of opening a **Host** into a new workspace **Pane** (split or new **Tab**).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OpenHostPaneOutcome {
@@ -372,13 +386,13 @@ pub trait TickHost:
         Vec::new()
     }
     fn fleet_targets(&self, _selector: &FleetHostSelector) -> Result<Vec<FleetTarget>, String> {
-        Err("Fleet 批量执行不可用".to_owned())
+        Err("批量执行不可用".to_owned())
     }
     fn fleet_targets_for_ids(&self, _host_ids: &[HostId]) -> Result<Vec<FleetTarget>, String> {
-        Err("Fleet 批量执行不可用".to_owned())
+        Err("批量执行不可用".to_owned())
     }
     fn start_fleet_batch(&mut self, _request: FleetBatchRequest) -> Result<(), String> {
-        Err("Fleet 批量执行不可用".to_owned())
+        Err("批量执行不可用".to_owned())
     }
     fn cancel_fleet_host(&mut self, _host_id: HostId) -> bool {
         false
@@ -432,17 +446,19 @@ pub trait TickHost:
         Err("opening local shell tab is not supported by this host".to_owned())
     }
 
-    /// Opens an interactive container exec **Tab** (`docker exec -it` / `kubectl exec -it`).
-    fn open_container_exec_tab(
-        &mut self,
-        _config: ContainerExecConfig,
-    ) -> Result<OpenHostPaneOutcome, String> {
+    /// Queues an interactive container exec **Tab** (`docker exec -it` / `kubectl exec -it`).
+    fn open_container_exec_tab(&mut self, _config: ContainerExecConfig) -> Result<(), String> {
         Err("opening container exec tab is not supported by this host".to_owned())
     }
 
-    /// Opens a local serial console **Tab** over background reader/writer threads.
-    fn open_serial_tab(&mut self, _config: SerialConfig) -> Result<OpenHostPaneOutcome, String> {
+    /// Queues a local serial console **Tab** over background reader/writer threads.
+    fn open_serial_tab(&mut self, _config: SerialConfig) -> Result<(), String> {
         Err("opening serial tab is not supported by this host".to_owned())
+    }
+
+    /// Non-blocking drain of background Container Exec / Serial Pane open completions.
+    fn drain_adjacent_open_results(&mut self) -> Vec<AdjacentOpenResult> {
+        Vec::new()
     }
 
     /// Creates a new **Tab** reproducing the exact split-pane topology from `preset` and connects
@@ -950,6 +966,8 @@ pub struct AppState {
     focused_pane_id: Option<PaneId>,
     pending_inputs: VecDeque<TickInput>,
     pending_pty_outbound: VecDeque<(PaneId, PtyOutbound)>,
+    pending_pane_plugin_cleanup: Vec<PaneId>,
+    tmux_sync_pending: bool,
     last_key_handled: bool,
     last_synced_metrics_collection: Option<(bool, Option<PaneId>)>,
     layout_dirty_since: Option<f64>,
@@ -1061,6 +1079,8 @@ impl AppState {
             focused_pane_id: layout.focused_pane_id,
             pending_inputs: VecDeque::new(),
             pending_pty_outbound: VecDeque::new(),
+            pending_pane_plugin_cleanup: Vec::new(),
+            tmux_sync_pending: false,
             last_key_handled: false,
             last_synced_metrics_collection: None,
             layout_dirty_since: None,
@@ -1237,14 +1257,20 @@ impl AppState {
             || self.audit_view.open
     }
 
+    /// Whether an SFTP preview/diff/sync modal is currently blocking terminal input.
+    pub fn has_sftp_blocking_modal(&self) -> bool {
+        self.sftp.is_sync_delete_confirm_open()
+            || self.sftp.is_sync_preview_open()
+            || self.sftp.is_preview_modal_open()
+            || self.sftp.is_diff_modal_open()
+            || self.sftp.is_chmod_modal_open()
+    }
+
     /// Whether any full-screen/top-level modal currently blocks terminal viewport interactions.
     pub fn has_blocking_modal(&self) -> bool {
         self.has_security_modal()
             || self.fleet_ui.pending_request.is_some()
-            || self.sftp.is_diff_modal_open()
-            || self.sftp.is_chmod_modal_open()
-            || self.sftp.is_sync_preview_open()
-            || self.sftp.is_preview_modal_open()
+            || self.has_sftp_blocking_modal()
             || self.host_explorer.is_modal_open()
             || self.has_shell_blocking_modal()
     }
@@ -1579,12 +1605,36 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         TerminalHost::emit_event(host, AppEvent::FleetResultReady { result });
         changed = true;
     }
+    for opened in host.drain_adjacent_open_results() {
+        match opened.outcome {
+            Ok(out) => changed |= apply_adjacent_terminal_tab_opened(state, host, out),
+            Err(err) => {
+                let mode = match opened.kind {
+                    AdjacentTransportKind::Container => {
+                        crate::adjacent_session::AdjacentSessionMode::Container
+                    }
+                    AdjacentTransportKind::Serial => {
+                        crate::adjacent_session::AdjacentSessionMode::Serial
+                    }
+                };
+                if state.shell_ui.adjacent_session.is_none() {
+                    state.shell_ui.adjacent_session = Some(
+                        crate::adjacent_session::AdjacentSessionModalState::new(mode),
+                    );
+                }
+                if let Some(modal) = state.shell_ui.adjacent_session.as_mut() {
+                    modal.error = Some(err);
+                }
+                changed = true;
+            }
+        }
+    }
     if let Some(export) = state.fleet_ui.export.as_ref()
         && let Ok(result) = export.rx.try_recv()
     {
         state.fleet_ui.notice = Some(match result {
-            Ok(path) => format!("已导出 Fleet 报告：{}", path.display()),
-            Err(err) => format!("Fleet 报告导出失败：{err}"),
+            Ok(path) => format!("已导出批量执行报告：{}", path.display()),
+            Err(err) => format!("批量执行报告导出失败：{err}"),
         });
         state.fleet_ui.export = None;
         changed = true;
@@ -1728,10 +1778,11 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         changed = true;
     }
 
-    // Native Tab/Pane sync from remote `tmux -CC` control-mode notifications.
+    // Native Tab/Pane sync from remote `tmux -CC` control-mode notifications: drain host events
+    // here, then apply UI/visibility side effects in `React` to preserve phase purity.
     if host.ingest_tmux_control() {
+        state.tmux_sync_pending = true;
         changed = true;
-        changed |= sync_tmux_workspace_state(state, host);
     }
 
     changed |= sync_focused_transport_status(state, host);
@@ -2169,7 +2220,8 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
             .collect();
         for pane_id in stale {
             state.terminals.remove(&pane_id);
-            cleanup_closed_pane_plugin_state(state, pane_id);
+            cleanup_closed_pane_ui_state(state, pane_id);
+            state.pending_pane_plugin_cleanup.push(pane_id);
             state
                 .pending_pty_outbound
                 .retain(|(queued_pane, _)| *queued_pane != pane_id);
@@ -2192,7 +2244,7 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
     changed |= state.host_explorer.derive(host);
 
     let sftp_ctx = focused_summary
-        .filter(|s| !s.is_local_shell())
+        .filter(|s| !s.is_local_transport())
         .map(|s| SftpTargetContext {
             pane_id: s.pane_id,
             host_id: s.host_id,
@@ -2256,6 +2308,14 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
 pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameCtx) -> bool {
     let mut changed = flush_pending_pty_outbound(state, host, frame.now_secs);
     changed |= state.expire_pane_write_unlocks(frame.now_secs);
+    for pane_id in std::mem::take(&mut state.pending_pane_plugin_cleanup) {
+        state.plugin_runtime.clear_auto_expect_pane(pane_id);
+        changed = true;
+    }
+    if state.tmux_sync_pending {
+        state.tmux_sync_pending = false;
+        changed |= sync_tmux_workspace_state(state, host);
+    }
 
     // Apply any metrics target derived purely in Phase 2 (`Derive`) via side-effecting React sync.
     changed |= reconcile_metrics_collection(state, host);
@@ -2371,7 +2431,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     host.record_vault_activity(frame.now_secs);
                     if key == TerminalKey::Escape {
                         state.fleet_ui.pending_request = None;
-                        state.fleet_ui.notice = Some("已取消 Fleet 批量执行。".to_owned());
+                        state.fleet_ui.notice = Some("已取消批量执行。".to_owned());
                     }
                     true
                 } else if state.shell_ui.settings_open || state.shell_ui.ssh_diag_open {
@@ -2634,15 +2694,11 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.auth_dialog.is_open() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.auth_dialog.handle_paste(&text);
-                } else if state.sftp.is_sync_delete_confirm_open()
-                    || state.sftp.is_sync_preview_open()
-                    || state.sftp.is_preview_modal_open()
-                    || state.sftp.is_diff_modal_open()
-                {
+                } else if state.has_sftp_blocking_modal() {
                     host.record_vault_activity(frame.now_secs);
-                } else if state.sftp.is_chmod_modal_open() {
-                    host.record_vault_activity(frame.now_secs);
-                    changed |= state.sftp.react_paste(&text);
+                    if state.sftp.is_chmod_modal_open() {
+                        changed |= state.sftp.react_paste(&text);
+                    }
                 } else if state.host_explorer.is_modal_open() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.host_explorer.react_paste(&text, host);
@@ -2703,15 +2759,11 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.auth_dialog.is_open() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.auth_dialog.handle_ime_commit(&text);
-                } else if state.sftp.is_sync_delete_confirm_open()
-                    || state.sftp.is_sync_preview_open()
-                    || state.sftp.is_preview_modal_open()
-                    || state.sftp.is_diff_modal_open()
-                {
+                } else if state.has_sftp_blocking_modal() {
                     host.record_vault_activity(frame.now_secs);
-                } else if state.sftp.is_chmod_modal_open() {
-                    host.record_vault_activity(frame.now_secs);
-                    changed |= state.sftp.react_ime_commit(&text);
+                    if state.sftp.is_chmod_modal_open() {
+                        changed |= state.sftp.react_ime_commit(&text);
+                    }
                 } else if state.host_explorer.is_modal_open() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.host_explorer.react_ime_commit(&text, host);
@@ -3154,9 +3206,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 if vault_unlocked {
                     host.record_vault_activity(frame.now_secs);
                     match host.open_container_exec_tab(config) {
-                        Ok(out) => {
-                            changed |= apply_adjacent_terminal_tab_opened(state, host, out);
-                        }
+                        Ok(()) => {}
                         Err(err) => {
                             if let Some(modal) = state.shell_ui.adjacent_session.as_mut() {
                                 modal.error = Some(err);
@@ -3170,9 +3220,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 if vault_unlocked {
                     host.record_vault_activity(frame.now_secs);
                     match host.open_serial_tab(config) {
-                        Ok(out) => {
-                            changed |= apply_adjacent_terminal_tab_opened(state, host, out);
-                        }
+                        Ok(()) => {}
                         Err(err) => {
                             if let Some(modal) = state.shell_ui.adjacent_session.as_mut() {
                                 modal.error = Some(err);
@@ -3581,7 +3629,7 @@ fn reconcile_osc52_read_gates(state: &mut AppState, host: &mut dyn TickHost) -> 
     changed
 }
 
-fn cleanup_closed_pane_plugin_state(state: &mut AppState, pane_id: PaneId) {
+fn cleanup_closed_pane_ui_state(state: &mut AppState, pane_id: PaneId) {
     state.highlight_caches.remove(&pane_id);
     state.plugin_hover_eval_cache.remove(&pane_id);
     state.bastion_interaction_panes.remove(&pane_id);
@@ -3590,7 +3638,19 @@ fn cleanup_closed_pane_plugin_state(state: &mut AppState, pane_id: PaneId) {
     state.synced_osc52_read_allowed.remove(&pane_id);
     state.pane_locks.remove(&pane_id);
     state.pane_unlock_countdowns.remove(&pane_id);
+}
+
+fn cleanup_closed_pane_plugin_state(state: &mut AppState, pane_id: PaneId) {
+    cleanup_closed_pane_ui_state(state, pane_id);
     state.plugin_runtime.clear_auto_expect_pane(pane_id);
+}
+
+fn remove_closed_pane_state(state: &mut AppState, pane_id: PaneId) {
+    state.terminals.remove(&pane_id);
+    cleanup_closed_pane_plugin_state(state, pane_id);
+    state
+        .pending_pty_outbound
+        .retain(|(queued_pane, _)| *queued_pane != pane_id);
 }
 
 /// Initializes default read-only locks for newly observed **Panes** (default-on for `prod`
@@ -3610,22 +3670,7 @@ fn sync_pane_read_only_locks(state: &mut AppState, host: &dyn TickHost, now_secs
         changed = true;
     }
     for pane_id in live {
-        if state.pane_locks.contains_key(&pane_id) {
-            continue;
-        }
-        if let Some(summary) = host.pane_summary(pane_id) {
-            let locked = state.prod_read_only_default
-                && summary.environment == Environment::Prod
-                && !summary.is_local_shell();
-            state.pane_locks.insert(
-                pane_id,
-                PaneReadOnlyLock {
-                    locked,
-                    timed_unlock_until_secs: None,
-                },
-            );
-            changed = true;
-        }
+        changed |= ensure_pane_read_only_lock(state, host, pane_id);
     }
     let mut next_countdowns = HashMap::new();
     for (&pane_id, lock) in &state.pane_locks {
@@ -3638,6 +3683,27 @@ fn sync_pane_read_only_locks(state: &mut AppState, host: &dyn TickHost, now_secs
         changed = true;
     }
     changed
+}
+
+/// Inserts the default read-only lock state for `pane_id` if it has not been initialized yet.
+fn ensure_pane_read_only_lock(state: &mut AppState, host: &dyn TickHost, pane_id: PaneId) -> bool {
+    if state.pane_locks.contains_key(&pane_id) {
+        return false;
+    }
+    let Some(summary) = host.pane_summary(pane_id) else {
+        return false;
+    };
+    let locked = state.prod_read_only_default
+        && summary.environment == Environment::Prod
+        && !summary.is_local_shell();
+    state.pane_locks.insert(
+        pane_id,
+        PaneReadOnlyLock {
+            locked,
+            timed_unlock_until_secs: None,
+        },
+    );
+    true
 }
 
 fn sync_focus_flags(state: &mut AppState, focused: Option<PaneId>) {
@@ -3669,7 +3735,7 @@ fn flush_ingested_cwd_updates(host: &mut dyn TickHost) -> bool {
 fn sync_sftp_target_from_focused_pane(state: &mut AppState, host: &mut dyn TickHost) -> bool {
     let sftp_ctx = host.focused_pane().and_then(|id| {
         host.pane_summary(id)
-            .filter(|s| !s.is_local_shell())
+            .filter(|s| !s.is_local_transport())
             .map(|s| SftpTargetContext {
                 pane_id: s.pane_id,
                 host_id: s.host_id,
@@ -3715,11 +3781,7 @@ fn sync_tmux_workspace_state(state: &mut AppState, host: &mut dyn TickHost) -> b
         .filter(|pane_id| !live.contains(pane_id))
         .collect();
     for pane_id in stale {
-        state.terminals.remove(&pane_id);
-        cleanup_closed_pane_plugin_state(state, pane_id);
-        state
-            .pending_pty_outbound
-            .retain(|(queued_pane, _)| *queued_pane != pane_id);
+        remove_closed_pane_state(state, pane_id);
     }
     let visible: HashSet<PaneId> = layout.visible_pane_ids().into_iter().collect();
     let focused = host.focused_pane().or(layout.focused_pane_id);
@@ -4257,6 +4319,9 @@ fn handle_sftp_tail_follow(
         state.shell_ui.zoomed_pane = None;
         focus_pane_and_sync_visibility(state, host, pane_id);
     }
+    // Initialize the newly opened Pane's default read-only lock before dispatching so a fresh
+    // prod Pane cannot bypass the lock during its first React tick.
+    let _ = ensure_pane_read_only_lock(state, host, pane_id);
 
     let command = format!("{}\n", app_kernel::build_tail_follow_command(remote_path));
     dispatch_command_batch(
@@ -4396,11 +4461,7 @@ fn route_command(
             state.shell_ui.per_tab_right_drawer.remove(&tab_id);
             state.tab_command_alerts.remove(&tab_id);
             for closed_pid in &out.closed_pane_ids {
-                state.terminals.remove(closed_pid);
-                cleanup_closed_pane_plugin_state(state, *closed_pid);
-                state
-                    .pending_pty_outbound
-                    .retain(|(queued_pane, _)| queued_pane != closed_pid);
+                remove_closed_pane_state(state, *closed_pid);
             }
             apply_visibility_diff(state, host, &out.visibility);
             sync_layout_projection(state, host);
@@ -4519,11 +4580,7 @@ fn route_command(
             let Some(out) = host.close_pane(pane_id) else {
                 return false;
             };
-            state.terminals.remove(&pane_id);
-            cleanup_closed_pane_plugin_state(state, pane_id);
-            state
-                .pending_pty_outbound
-                .retain(|(queued_pane, _)| *queued_pane != pane_id);
+            remove_closed_pane_state(state, pane_id);
             apply_visibility_diff(state, host, &out.visibility);
             sync_layout_projection(state, host);
             sync_focus_flags(state, out.new_focused_pane_id);
@@ -5312,16 +5369,22 @@ fn route_command(
                     local_root,
                     remote_root,
                     include_delete,
+                    confirmed_delete_paths,
                     dry_run,
                 } => {
                     // Defense-in-depth: prod --delete is forced off unless the second-step strong
-                    // confirmation was explicitly passed in feature state.
-                    let include_delete = state.sftp.effective_sync_include_delete(include_delete);
+                    // confirmation was explicitly passed AND matches the previewed delete paths.
+                    let (include_delete, confirmed_delete_paths) =
+                        state.sftp.effective_sync_delete_authorization(
+                            include_delete,
+                            confirmed_delete_paths.as_deref(),
+                        );
                     AppCommand::SftpExecuteSyncPlan {
                         host_id,
                         local_root,
                         remote_root,
                         include_delete,
+                        confirmed_delete_paths,
                         dry_run,
                     }
                 }
@@ -5351,7 +5414,7 @@ fn route_command(
                 &active_tab.root,
                 &mut |pane_id| {
                     if let Some(summary) = host.pane_summary(pane_id) {
-                        if summary.is_local_shell() {
+                        if summary.is_local_transport() {
                             app_kernel::WorkspacePresetLeaf {
                                 host_id: None,
                                 initial_dir: summary.cwd,
@@ -5618,24 +5681,31 @@ fn route_command(
                     return true;
                 }
             };
+            let (max_concurrency, per_host_timeout, output_limit) =
+                match state.fleet_ui.build_request_settings() {
+                    Ok(settings) => settings,
+                    Err(err) => {
+                        state.fleet_ui.notice = Some(err);
+                        return true;
+                    }
+                };
             let mut request = FleetBatchRequest::new(
                 command,
                 targets,
-                app_kernel::DEFAULT_FLEET_MAX_CONCURRENCY,
-                app_kernel::DEFAULT_FLEET_TIMEOUT,
-                app_kernel::DEFAULT_FLEET_OUTPUT_LIMIT,
+                max_concurrency,
+                per_host_timeout,
+                output_limit,
             )
             .bounded();
             request.preflight =
                 evaluate_fleet_danger_preflight(state, &request.command, &request.targets);
             if request.preflight.requires_confirmation {
-                state.fleet_ui.notice =
-                    Some("Danger Guard 需要确认后才能打开 Exec Channel。".to_owned());
+                state.fleet_ui.notice = Some("命令防护需要确认后才能开始批量执行。".to_owned());
                 state.fleet_ui.pending_request = Some(request);
                 return true;
             }
             match host.start_fleet_batch(request) {
-                Ok(()) => state.fleet_ui.notice = Some("Fleet 批量执行已启动。".to_owned()),
+                Ok(()) => state.fleet_ui.notice = Some("批量执行已启动。".to_owned()),
                 Err(err) => state.fleet_ui.notice = Some(err),
             }
             true
@@ -5646,14 +5716,14 @@ fn route_command(
             };
             request.preflight.confirmed = true;
             match host.start_fleet_batch(request) {
-                Ok(()) => state.fleet_ui.notice = Some("Fleet 批量执行已启动。".to_owned()),
+                Ok(()) => state.fleet_ui.notice = Some("批量执行已启动。".to_owned()),
                 Err(err) => state.fleet_ui.notice = Some(err),
             }
             true
         }
         AppCommand::CancelFleetBatch => {
             state.fleet_ui.pending_request = None;
-            state.fleet_ui.notice = Some("已取消 Fleet 批量执行。".to_owned());
+            state.fleet_ui.notice = Some("已取消批量执行。".to_owned());
             true
         }
         AppCommand::CancelFleetRun => {
@@ -6705,12 +6775,14 @@ fn send_ai_drawer_prompt(state: &mut AppState, host: &mut dyn TickHost, _now_sec
     let mut messages =
         crate::ai_assistant::build_drawer_chat_messages(&history, &prompt, &context_text);
     let prod_context = env == Environment::Prod
+        || state.ai_assistant.prod_context_tainted
         || state
             .ai_assistant
             .context_chips
             .iter()
             .any(|chip| chip.environment == Environment::Prod);
     let redaction = if prod_context {
+        state.ai_assistant.prod_context_tainted = true;
         crate::ai_assistant::apply_prod_redaction(&mut messages)
     } else {
         app_kernel::AiRedactionReport::default()
@@ -6780,16 +6852,22 @@ fn start_ai_inline_request(
     let mut messages = vec![app_kernel::AiChatMessage::system(
         crate::ai_assistant::build_ai_inline_system_prompt(mode, &context_text, trimmed),
     )];
-    let redaction = if env == Environment::Prod {
+    let prod_context = env == Environment::Prod
+        || state
+            .ai_assistant
+            .context_chips
+            .iter()
+            .any(|chip| chip.environment == Environment::Prod);
+    let redaction = if prod_context {
         crate::ai_assistant::apply_prod_redaction(&mut messages)
     } else {
         app_kernel::AiRedactionReport::default()
     };
     if let Some(surface) = state.terminals.get_mut(&pane_id) {
         surface.ai_popover_begin_request(mode);
-        surface.ai_popover_set_redacted(redaction.is_redacted());
+        surface.ai_popover_set_redacted(prod_context);
     }
-    if redaction.is_redacted() {
+    if prod_context {
         state.ai_assistant.last_redaction = Some(redaction);
     }
     let spec = crate::ai_runtime::AiChatRequestSpec {
@@ -6942,7 +7020,7 @@ fn handle_ai_fill_command(
         return true;
     };
     if host.pane_summary(target).is_none() {
-        state.ai_assistant.error = Some("目标终端窗格不可用。".to_owned());
+        state.ai_assistant.error = Some("当前终端窗格不可用。".to_owned());
         state.ai_assistant.notice = None;
         return true;
     }

@@ -388,7 +388,7 @@ async fn run_chat(
     if !request.api_key.is_empty() {
         let mut value =
             reqwest::header::HeaderValue::from_str(&format!("Bearer {}", request.api_key.expose()))
-                .map_err(|_| AiRunError::Message("API Key 包含无效字符。".to_owned()))?;
+                .map_err(|_| AiRunError::Message("访问密钥包含无效字符。".to_owned()))?;
         value.set_sensitive(true);
         builder = builder.header(reqwest::header::AUTHORIZATION, value);
     }

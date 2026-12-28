@@ -25,41 +25,27 @@ pub struct FleetDangerPreflight {
 }
 
 impl FleetDangerPreflight {
+    /// Conservative transport-layer fallback preflight. It intentionally does not duplicate the
+    /// **Danger Guard** rule engine: headless/transport callers that have not run the shared
+    /// plugin-backed Danger Guard pipeline (`apps/desktop`) fail closed and require explicit human
+    /// confirmation listing every selected **Host**.
     pub fn evaluate(
         command: &str,
         targets: impl IntoIterator<Item = (String, Environment, bool)>,
     ) -> Self {
-        let lower = command.to_ascii_lowercase();
-        let dangerous = [
-            "rm -rf",
-            "drop table",
-            "truncate ",
-            "reboot",
-            "shutdown",
-            "kubectl delete",
-        ]
-        .iter()
-        .any(|needle| lower.contains(needle));
         let mut affected_hosts = Vec::new();
-        let mut protected = false;
-        for (label, environment, is_protected) in targets {
-            if dangerous || is_protected || environment == Environment::Prod {
+        for (label, _environment, _is_protected) in targets {
+            if !affected_hosts.contains(&label) {
                 affected_hosts.push(label);
             }
-            protected |= is_protected || environment == Environment::Prod;
         }
-        let requires_confirmation = dangerous || protected;
+        let requires_confirmation = !command.trim().is_empty() && !affected_hosts.is_empty();
         Self {
             requires_confirmation,
             confirmed: false,
             affected_hosts,
-            reason: requires_confirmation.then(|| {
-                if dangerous {
-                    "命令命中高危规则".to_owned()
-                } else {
-                    "批次包含受保护 Host".to_owned()
-                }
-            }),
+            reason: requires_confirmation
+                .then(|| "批量执行需先完成命令防护检查并由人工确认".to_owned()),
         }
     }
 }
@@ -255,9 +241,14 @@ pub fn fleet_results_csv(results: &[FleetHostResult]) -> String {
 }
 
 pub fn fleet_results_markdown(results: &[FleetHostResult]) -> String {
+    let redacted: Vec<FleetHostResult> = results
+        .iter()
+        .cloned()
+        .map(FleetHostResult::redacted)
+        .collect();
     let mut out =
         String::from("| Host | Environment | 状态 | 退出码 | 耗时 |\n|---|---|---|---:|---:|\n");
-    for result in results {
+    for result in &redacted {
         out.push_str(&format!(
             "| {} | {:?} | {:?} | {} | {} ms |\n",
             result.host_label,
@@ -268,6 +259,23 @@ pub fn fleet_results_markdown(results: &[FleetHostResult]) -> String {
                 .map_or_else(|| "—".to_owned(), |code| code.to_string()),
             result.elapsed_ms,
         ));
+    }
+    for result in &redacted {
+        out.push_str(&format!("\n### {}\n\n", result.host_label));
+        out.push_str("```text\n");
+        out.push_str(&result.stdout);
+        if !result.stdout.ends_with('\n') && !result.stdout.is_empty() {
+            out.push('\n');
+        }
+        out.push_str("```\n");
+        if !result.stderr.is_empty() {
+            out.push_str("\n**stderr**\n\n```text\n");
+            out.push_str(&result.stderr);
+            if !result.stderr.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str("```\n");
+        }
     }
     out
 }

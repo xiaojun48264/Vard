@@ -1490,8 +1490,7 @@ pub fn scene_fleet_danger_confirm(app: &mut DesktopApp) {
         reason: Some("命令命中高危规则：pipe-to-shell：直接通过管道执行远程脚本".to_owned()),
     };
     app.app_state.fleet_ui.pending_request = Some(request);
-    app.app_state.fleet_ui.notice =
-        Some("Danger Guard 需要确认后才能打开 Exec Channel。".to_owned());
+    app.app_state.fleet_ui.notice = Some("命令防护需要确认后才能开始批量执行。".to_owned());
     app.app_state.shell_ui.right_drawer_tab = Some(crate::ui_overlays::RightDrawerTab::Fleet);
     app.step_tick_for_test(1.0 / 60.0);
 }

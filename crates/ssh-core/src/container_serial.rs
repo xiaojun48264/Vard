@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
+use app_kernel::Environment;
 use bytes::Bytes;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TryRecvError;
@@ -39,6 +40,7 @@ pub struct ContainerExecConfig {
     pub container: Option<String>,
     pub cols: u16,
     pub rows: u16,
+    pub environment: Environment,
 }
 
 impl ContainerExecConfig {
@@ -51,6 +53,7 @@ impl ContainerExecConfig {
             container: None,
             cols: 80,
             rows: 24,
+            environment: Environment::Dev,
         }
     }
 
@@ -63,6 +66,7 @@ impl ContainerExecConfig {
             container: None,
             cols: 80,
             rows: 24,
+            environment: Environment::Dev,
         }
     }
 
@@ -105,6 +109,7 @@ pub fn build_container_command(
             if let Some(container) = &config.container {
                 args.extend(["--container".to_owned(), container.clone()]);
             }
+            args.push("--".to_owned());
         }
     }
     args.extend(config.command.iter().cloned());
@@ -212,6 +217,7 @@ pub struct SerialConfig {
     pub parity: SerialParity,
     pub stop_bits: SerialStopBits,
     pub flow_control: SerialFlowControl,
+    pub environment: Environment,
 }
 
 impl SerialConfig {
@@ -504,6 +510,7 @@ mod serial_platform {
                 parity,
                 stop_bits,
                 flow_control: flow,
+                environment: Environment::Dev,
             }
         }
 

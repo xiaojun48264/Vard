@@ -223,7 +223,7 @@ pub struct RedactedText {
 pub fn validate_ai_base_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
-        return Err("请输入 AI 服务地址（Base URL）。".to_owned());
+        return Err("请输入 AI 服务地址。".to_owned());
     }
     if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("服务地址不能包含空白或控制字符。".to_owned());

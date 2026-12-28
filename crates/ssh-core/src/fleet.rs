@@ -106,6 +106,7 @@ pub fn spawn_fleet_batch(
     runtime: &tokio::runtime::Handle,
     pool: SessionPool,
     request: FleetBatchRequest,
+    wake: impl Fn() + Send + Sync + 'static,
 ) -> FleetBatchHandle {
     let request = request.bounded();
     let (tx_results, rx_results) = mpsc::channel(RESULT_QUEUE_CAPACITY);
@@ -124,6 +125,7 @@ pub fn spawn_fleet_batch(
         tx_results,
         all_rx,
         host_receivers,
+        Arc::new(wake),
     ));
     FleetBatchHandle {
         rx_results,
@@ -139,6 +141,7 @@ async fn run_fleet_batch(
     tx_results: mpsc::Sender<FleetHostResult>,
     all_rx: watch::Receiver<bool>,
     host_receivers: HashMap<HostId, watch::Receiver<bool>>,
+    wake: Arc<dyn Fn() + Send + Sync>,
 ) {
     if !request.is_dispatch_allowed() {
         for target in request.targets {
@@ -151,11 +154,12 @@ async fn run_fleet_batch(
                     exit_code: None,
                     elapsed_ms: 0,
                     stdout: String::new(),
-                    stderr: "Danger Guard 需要确认后才能打开 Exec Channel".to_owned(),
+                    stderr: "命令防护需要确认后才能打开远程执行通道".to_owned(),
                     stdout_truncated: false,
                     stderr_truncated: false,
                 })
                 .await;
+            wake();
         }
         return;
     }
@@ -173,8 +177,23 @@ async fn run_fleet_batch(
         let command = request.command.clone();
         let timeout = request.per_host_timeout;
         let output_limit = request.output_limit;
+        let wake = Arc::clone(&wake);
         workers.push(tokio::spawn(async move {
             let _permit = permit.acquire_owned().await.ok();
+            let running = FleetHostResult {
+                host_id: target.host_id,
+                host_label: target.host_label.clone(),
+                environment: target.environment,
+                status: FleetRunStatus::Running,
+                exit_code: None,
+                elapsed_ms: 0,
+                stdout: String::new(),
+                stderr: String::new(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+            };
+            let _ = tx.send(running).await;
+            wake();
             let result = execute_target(
                 &pool,
                 target,
@@ -186,6 +205,7 @@ async fn run_fleet_batch(
             )
             .await;
             let _ = tx.send(result).await;
+            wake();
         }));
     }
     for worker in workers {

@@ -2,8 +2,8 @@ use app_kernel::{Environment, HostId, PaneId, PluginCapability, PluginTrustState
 use plugin_runtime::{
     AutoExpectContext, AutoExpectDecision, AutoExpectStage, HostProviderContext,
     PaneHighlightCache, PluginRuntime, PluginRuntimeConfig, VmLimits, approve_plugin_trust,
-    bundled_official_plugins, evaluate_host_provider, extract_trusted_host_providers,
-    set_trusted_plugin_enabled, validate_plugin_manifest,
+    bundled_official_plugins, evaluate_host_provider, evaluate_host_providers_with_configs,
+    extract_trusted_host_providers, set_trusted_plugin_enabled, validate_plugin_manifest,
 };
 use vt_core::{Cell, CellWidth, RenderSnapshot, ViewportGrid, ViewportRow};
 
@@ -520,4 +520,32 @@ fn official_bastion_auto_expect_templates_are_bounded_rate_limited_and_safe() {
         )
         .expect("unknown eval");
     assert_eq!(unknown, AutoExpectDecision::NoMatch);
+}
+
+#[test]
+fn official_host_providers_receive_runtime_supplied_inventory_configs() {
+    let mut runtime = PluginRuntime::new(PluginRuntimeConfig::default()).expect("boot runtime");
+    enable_official_pack(&mut runtime, "official-aws-ec2-hosts");
+    let inputs = runtime.trusted_host_provider_inputs();
+    assert_eq!(inputs.len(), 1);
+    let results = evaluate_host_providers_with_configs(
+        &inputs,
+        1_700_000_000,
+        VmLimits::default(),
+        |input| {
+            assert_eq!(input.provider_id, "official-aws-ec2-hosts");
+            let mut config = std::collections::BTreeMap::new();
+            config.insert(
+                "inventory".to_owned(),
+                "cloud-web-01|10.9.0.8|22|ec2-user|prod|AWS EC2|edge".to_owned(),
+            );
+            config.insert("region".to_owned(), "ap-east-1".to_owned());
+            config
+        },
+    );
+    assert_eq!(results.len(), 1);
+    assert!(results[0].error.is_none());
+    assert_eq!(results[0].hosts.len(), 1);
+    assert_eq!(results[0].hosts[0].alias, "cloud-web-01");
+    assert!(results[0].hosts[0].tags.contains(&"ap-east-1".to_owned()));
 }

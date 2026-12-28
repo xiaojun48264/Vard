@@ -13,6 +13,8 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use zeroize::{Zeroize, Zeroizing};
+
 use app_kernel::{Environment, HostAuthMode, HostId, TunnelId};
 use serde_json::Value;
 
@@ -217,6 +219,7 @@ pub fn parse_xshell_directory(root: &Path) -> ClientImportReport {
             report.push_warning(format!("{} 编码无法识别，已跳过", file.relative));
             continue;
         };
+        let text = Zeroizing::new(text);
         let parsed = parse_xshell_ini(
             &text,
             &file.relative,
@@ -257,8 +260,9 @@ pub fn parse_finalshell_directory(root: &Path) -> ClientImportReport {
                 continue;
             }
         };
-        let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
-        let value: Value = match serde_json::from_slice(bytes) {
+        let bytes = Zeroizing::new(bytes.to_vec());
+        let bytes_slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+        let mut value: Value = match serde_json::from_slice(bytes_slice) {
             Ok(value) => value,
             Err(err) => {
                 report.skipped_files += 1;
@@ -274,6 +278,7 @@ pub fn parse_finalshell_directory(root: &Path) -> ClientImportReport {
             file.group_path.as_deref(),
             &mut report,
         );
+        zeroize_json_secrets(&mut value);
         if report.hosts.len() == before {
             report.skipped_files += 1;
         }
@@ -413,6 +418,7 @@ fn parse_xshell_ini(
     group_path: Option<&str>,
 ) -> Option<ImportedHost> {
     let mut entries: Vec<(String, String)> = Vec::new();
+    let mut credential_status = ImportCredentialStatus::None;
     for raw_line in text.lines() {
         let line = raw_line.trim();
         if line.is_empty()
@@ -429,7 +435,17 @@ fn parse_xshell_ini(
         if key.is_empty() {
             continue;
         }
-        entries.push((key, value.trim().to_owned()));
+        let value = value.trim();
+        if key.contains("password") || key.contains("passphrase") {
+            if !value.is_empty() && looks_encrypted_secret(&key, value) {
+                credential_status = ImportCredentialStatus::UnsupportedEncryptedBlob;
+            } else if credential_status == ImportCredentialStatus::None {
+                credential_status = ImportCredentialStatus::NeedsUserInput;
+            }
+            // Never keep imported credential plaintext in parser memory structures.
+            continue;
+        }
+        entries.push((key, value.to_owned()));
     }
 
     let get_first = |keys: &[&str]| -> Option<String> {
@@ -476,12 +492,6 @@ fn parse_xshell_ini(
             }
         }
     }
-    let credential_status = detect_credential_status(
-        entries
-            .iter()
-            .filter(|(key, _value)| key.contains("password") || key.contains("passphrase"))
-            .map(|(key, value)| (key.as_str(), value.as_str())),
-    );
     Some(ImportedHost {
         alias: alias.to_owned(),
         hostname,
@@ -624,6 +634,44 @@ fn parse_finalshell_item(
         credential_status,
         source_file: relative.to_owned(),
     });
+}
+
+fn zeroize_json_strings(value: &mut Value) {
+    match value {
+        Value::String(text) => text.zeroize(),
+        Value::Array(items) => {
+            for item in items {
+                zeroize_json_strings(item);
+            }
+        }
+        Value::Object(map) => {
+            for child in map.values_mut() {
+                zeroize_json_strings(child);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn zeroize_json_secrets(value: &mut Value) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                zeroize_json_secrets(item);
+            }
+        }
+        Value::Object(map) => {
+            for (key, child) in map.iter_mut() {
+                let lower = key.to_ascii_lowercase();
+                if lower.contains("password") || lower.contains("passphrase") {
+                    zeroize_json_strings(child);
+                } else {
+                    zeroize_json_secrets(child);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 fn json_u16(value: &Value) -> Option<u16> {

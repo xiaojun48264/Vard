@@ -14,9 +14,9 @@ use app_kernel::{
     MAX_AI_CONVERSATION_MESSAGES, MAX_AI_MESSAGE_CHARS, PaneId, PaneSummary, RedactedString,
     redact_sensitive_text, validate_ai_provider_settings,
 };
-use app_kit::EnvironmentTokens;
+use app_kit::{EnvironmentTokens, icons};
 use feature_terminal_surface::TerminalSurfaceState;
-use rune::{El, ScrollSpec, TextEdit, TextStyle, Tx, col, el, row, spacer, text};
+use rune::{El, ScrollSpec, TextEdit, TextStyle, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{Spinner, TextArea, TextInput};
 use zeroize::Zeroize;
 
@@ -166,6 +166,9 @@ pub struct AiAssistantState {
     pub error: Option<String>,
     pub notice: Option<String>,
     pub last_redaction: Option<AiRedactionReport>,
+    /// Once any request in this conversation carries `prod` context, every subsequent request in
+    /// the same conversation is redacted until the conversation is cleared/reset.
+    pub prod_context_tainted: bool,
     pub inline_requests: HashMap<u64, InlineRequestTarget>,
     pub last_command_outputs: HashMap<PaneId, String>,
     pub last_output_request: HashMap<PaneId, u64>,
@@ -183,6 +186,7 @@ impl Default for AiAssistantState {
             error: None,
             notice: None,
             last_redaction: None,
+            prod_context_tainted: false,
             inline_requests: HashMap::new(),
             last_command_outputs: HashMap::new(),
             last_output_request: HashMap::new(),
@@ -361,6 +365,7 @@ impl AiAssistantState {
         self.error = None;
         self.notice = None;
         self.last_redaction = None;
+        self.prod_context_tainted = false;
         self.streaming_request_id = None;
         self.inline_requests.clear();
     }
@@ -382,6 +387,7 @@ impl AiAssistantState {
         self.error = None;
         self.notice = None;
         self.last_redaction = None;
+        self.prod_context_tainted = false;
         self.inline_requests.clear();
         self.last_command_outputs.clear();
         self.last_output_request.clear();
@@ -867,7 +873,7 @@ pub fn build_ai_settings_tab(
                 .gap(8.0)
                 .items_center()
                 .child(
-                    text("AI 助手（BYOK / 本地模型）")
+                    text("AI 助手（自带密钥 / 本地模型）")
                         .font(TextStyle::new(12.5, 600.0))
                         .color(tokens.terminal_fg)
                         .single_line(),
@@ -885,9 +891,9 @@ pub fn build_ai_settings_tab(
                         })
                         .child(
                             text(if projection.has_api_key {
-                                "已保存 API Key"
+                                "已保存访问密钥"
                             } else {
-                                "未保存 API Key"
+                                "未保存访问密钥"
                             })
                             .font(TextStyle::new(9.5, 600.0))
                             .color(if projection.has_api_key {
@@ -899,7 +905,7 @@ pub fn build_ai_settings_tab(
                 ),
         )
         .child(
-            text("兼容 OpenAI Chat Completions 接口（Ollama / DeepSeek / OpenAI / 兼容网关）。API Key 加密保存在凭据库中，仅发送到你配置的服务地址。")
+            text("兼容常见大模型对话服务（Ollama / DeepSeek / OpenAI / 兼容网关）。访问密钥加密保存在凭据库中，仅发送到你配置的服务地址。")
                 .font(hint_style)
                 .color(tokens.fg_muted)
                 .w_full()
@@ -907,7 +913,7 @@ pub fn build_ai_settings_tab(
         )
         .child(text_field(
             SETTINGS_AI_BASE_URL_INPUT_KEY,
-            "服务地址（Base URL）",
+            "服务地址",
             "http://127.0.0.1:11434/v1 或 https://api.openai.com/v1",
             &form.base_url_edit,
             |app| &mut app.app_state.shell_ui.ai_settings.base_url_edit,
@@ -961,7 +967,7 @@ pub fn build_ai_settings_tab(
                         .w_full()
                         .items_center()
                         .child(
-                            text("API Key（可选，加密保存）")
+                            text("访问密钥（可选，加密保存）")
                                 .font(label_style)
                                 .color(tokens.fg_secondary),
                         )
@@ -983,7 +989,7 @@ pub fn build_ai_settings_tab(
                                     form.clear_api_key_input();
                                     form.clear_api_key = true;
                                     form.validation_error = None;
-                                    form.notice = Some("保存后将清除已保存的 API Key。".to_owned());
+                                    form.notice = Some("保存后将清除已保存的访问密钥。".to_owned());
                                     tx.instant();
                                 })
                                 .child(
@@ -1004,11 +1010,11 @@ pub fn build_ai_settings_tab(
                         .border(1.0, tokens.border_strong)
                         .child(
                             TextInput::new(&form.api_key_edit)
-                                .label("API Key")
+                                .label("访问密钥")
                                 .placeholder(if projection.has_api_key {
                                     "已保存（留空保持不变）"
                                 } else {
-                                    "输入 API Key（本地 Ollama 可留空）"
+                                    "输入访问密钥（本地 Ollama 可留空）"
                                 })
                                 .plain()
                                 .secure()
@@ -1245,10 +1251,8 @@ pub fn build_ai_assistant_panel(app: &DesktopApp, tokens: &EnvironmentTokens) ->
         );
     }
 
-    let show_redaction = env == Environment::Prod
-        || state
-            .last_redaction
-            .is_some_and(|report| report.is_redacted());
+    let show_redaction =
+        env == Environment::Prod || state.prod_context_tainted || state.last_redaction.is_some();
     if show_redaction {
         let indicator_text = state
             .last_redaction
@@ -1341,11 +1345,7 @@ pub fn build_ai_assistant_panel(app: &DesktopApp, tokens: &EnvironmentTokens) ->
                                     tx,
                                 );
                             })
-                            .child(
-                                text("×")
-                                    .font(TextStyle::new(12.0, 600.0))
-                                    .color(tokens.fg_muted),
-                            ),
+                            .child(icon(&icons::CLOSE, 10.0).color(tokens.fg_muted)),
                     ),
             );
         }

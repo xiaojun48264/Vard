@@ -135,7 +135,12 @@ impl DesktopSessionBridge {
             .runtime
             .as_ref()
             .expect("DesktopSessionBridge runtime active");
-        spawn_fleet_batch(runtime.handle(), self.pool.clone(), request)
+        let waker_slot = Arc::clone(&self.waker_slot);
+        spawn_fleet_batch(runtime.handle(), self.pool.clone(), request, move || {
+            if let Some(waker) = waker_slot.lock().as_ref() {
+                waker();
+            }
+        })
     }
 
     /// Opens a new terminal **Pane** backed by the pooled **Transport Session** matching

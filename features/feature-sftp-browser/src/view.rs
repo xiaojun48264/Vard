@@ -2666,8 +2666,8 @@ pub fn build_sftp_sync_overlay<S: 'static>(
         .items_center()
         .child(
             el().px(6.0).py(2.0).radius(4.0).fill(dev_b.bg).child(
-                text("SYNC")
-                    .font(TextStyle::new(10.0, 600.0).mono())
+                text("同步")
+                    .font(TextStyle::new(10.0, 600.0))
                     .color(dev_b.fg),
             ),
         )
@@ -3100,7 +3100,7 @@ pub fn build_sftp_sync_delete_confirm_overlay<S: 'static>(
         )
         .child(
             text(format!(
-                "目标主机：{}（{}）",
+                "远端主机：{}（{}）",
                 sync.host_label, sync.remote_root
             ))
             .font(TextStyle::new(11.5, 500.0))
@@ -3119,7 +3119,7 @@ pub fn build_sftp_sync_delete_confirm_overlay<S: 'static>(
         .child(path_list);
 
     let get_mut_cancel = Rc::clone(&get_mut);
-    let cancel_btn = Button::new("取消 (Esc)")
+    let cancel_btn = Button::new("取消")
         .variant(ButtonVariant::Contrast)
         .build(kit)
         .key(SFTP_SYNC_DELETE_CONFIRM_CANCEL_BTN_KEY)
@@ -3155,7 +3155,7 @@ pub fn build_sftp_sync_delete_confirm_overlay<S: 'static>(
         .width(560.0)
         .body_padded(true)
         .body_scrollable(true)
-        .description("生产环境安全确认：Enter 不会确认，Esc 取消。")
+        .description("此操作无法撤销")
         .child(body)
         .footer(footer)
         .on_close(move |s: &mut S| {

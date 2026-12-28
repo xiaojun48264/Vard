@@ -48,11 +48,14 @@ fn fleet_reports_redact_secrets_in_all_supported_formats() {
             .contains("super-secret")
     );
     assert!(!fleet_results_csv(std::slice::from_ref(&result)).contains("super-secret"));
-    assert!(fleet_results_markdown(std::slice::from_ref(&result)).contains("prod-db"));
+    let markdown = fleet_results_markdown(std::slice::from_ref(&result));
+    assert!(markdown.contains("prod-db"));
+    assert!(markdown.contains("[已脱敏]"));
+    assert!(!markdown.contains("super-secret"));
 }
 
 #[test]
-fn fleet_preflight_lists_all_prod_hosts_before_dispatch() {
+fn fleet_preflight_fails_closed_and_lists_all_hosts_until_confirmed() {
     let verdict = FleetDangerPreflight::evaluate(
         "kubectl get pods",
         [
@@ -61,6 +64,6 @@ fn fleet_preflight_lists_all_prod_hosts_before_dispatch() {
         ],
     );
     assert!(verdict.requires_confirmation);
-    assert_eq!(verdict.affected_hosts, ["prod-a"]);
+    assert_eq!(verdict.affected_hosts, ["dev-1", "prod-a"]);
     assert!(!verdict.confirmed);
 }

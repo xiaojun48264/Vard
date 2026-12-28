@@ -178,12 +178,16 @@ struct NativeOsNotifications {
 #[cfg(windows)]
 struct NativeNotificationContext {
     tx: SyncSender<NetworkRecoveryEvent>,
+    wake: Arc<dyn Fn() + Send + Sync>,
 }
 
 #[cfg(windows)]
 impl NativeOsNotifications {
-    fn register(tx: SyncSender<NetworkRecoveryEvent>) -> Option<Self> {
-        let mut context = Box::new(NativeNotificationContext { tx });
+    fn register(
+        tx: SyncSender<NetworkRecoveryEvent>,
+        wake: Arc<dyn Fn() + Send + Sync>,
+    ) -> Option<Self> {
+        let mut context = Box::new(NativeNotificationContext { tx, wake });
         let context_ptr = (&mut *context as *mut NativeNotificationContext).cast::<c_void>();
         let mut interface_handle: HANDLE = null_mut();
         let interface_status = unsafe {
@@ -251,10 +255,15 @@ unsafe extern "system" fn native_interface_changed(
     _row: *const MIB_IPINTERFACE_ROW,
     _notification_type: MIB_NOTIFICATION_TYPE,
 ) {
-    if let Some(context) = unsafe { context.cast::<NativeNotificationContext>().as_ref() } {
-        let _ = context.tx.try_send(NetworkRecoveryEvent::network_changed(
-            "Windows IP interface notification",
-        ));
+    if let Some(context) = unsafe { context.cast::<NativeNotificationContext>().as_ref() }
+        && context
+            .tx
+            .try_send(NetworkRecoveryEvent::network_changed(
+                "Windows IP interface notification",
+            ))
+            .is_ok()
+    {
+        (context.wake)();
     }
 }
 
@@ -266,8 +275,12 @@ unsafe extern "system" fn native_power_changed(
 ) -> u32 {
     if matches!(notification_type, 0x12 | 0x07)
         && let Some(context) = unsafe { context.cast::<NativeNotificationContext>().as_ref() }
+        && context
+            .tx
+            .try_send(NetworkRecoveryEvent::power_resume())
+            .is_ok()
     {
-        let _ = context.tx.try_send(NetworkRecoveryEvent::power_resume());
+        (context.wake)();
     }
     0
 }
@@ -276,7 +289,7 @@ impl NetworkRecoveryMonitor {
     /// Spawns the platform watcher with the default polling cadence.
     pub fn spawn<W>(wake: W) -> (Self, NetworkRecoveryFeed)
     where
-        W: Fn() + Send + 'static,
+        W: Fn() + Send + Sync + 'static,
     {
         Self::spawn_with_interval(wake, DEFAULT_NETWORK_RECOVERY_POLL_INTERVAL)
     }
@@ -284,7 +297,7 @@ impl NetworkRecoveryMonitor {
     /// Spawns the watcher with an explicit polling interval (used by tests).
     pub fn spawn_with_interval<W>(wake: W, interval: Duration) -> (Self, NetworkRecoveryFeed)
     where
-        W: Fn() + Send + 'static,
+        W: Fn() + Send + Sync + 'static,
     {
         let (tx_events, rx_events) = sync_channel(NETWORK_RECOVERY_CHANNEL_CAPACITY);
         let (stop_tx, stop_rx) = sync_channel::<()>(1);
@@ -292,12 +305,16 @@ impl NetworkRecoveryMonitor {
         let stopped_for_thread = Arc::clone(&stopped);
         let tx_for_thread = tx_events.clone();
         let interval = interval.max(Duration::from_millis(10));
+        let wake_for_thread: Arc<dyn Fn() + Send + Sync> = Arc::new(wake);
 
         let thread = std::thread::Builder::new()
             .name("vard-network-recovery".to_owned())
             .spawn(move || {
                 #[cfg(windows)]
-                let _native_notifications = NativeOsNotifications::register(tx_for_thread.clone());
+                let _native_notifications = NativeOsNotifications::register(
+                    tx_for_thread.clone(),
+                    Arc::clone(&wake_for_thread),
+                );
                 let mut detector = NetworkRecoveryDetector::new();
                 let mut last_wall = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
@@ -339,7 +356,7 @@ impl NetworkRecoveryMonitor {
                     last_route = route;
                     for event in events {
                         if tx_for_thread.try_send(event).is_ok() {
-                            wake();
+                            wake_for_thread();
                         }
                     }
                 }

@@ -822,6 +822,34 @@ impl SftpBrowserState {
         had
     }
 
+    /// Defense-in-depth effective delete authorization. For `prod`, remote deletion is only allowed
+    /// after the second-step confirmation AND when the requested path list exactly matches the
+    /// previewed plan's current delete paths.
+    pub fn effective_sync_delete_authorization(
+        &self,
+        requested: bool,
+        confirmed_delete_paths: Option<&[String]>,
+    ) -> (bool, Option<Vec<String>>) {
+        if !requested {
+            return (false, None);
+        }
+        match self.sync.as_ref() {
+            Some(sync) if !sync.is_prod => (true, None),
+            Some(sync) if sync.delete_confirmed => {
+                let preview_paths = sync
+                    .plan
+                    .as_ref()
+                    .map(SftpSyncPlan::delete_paths)
+                    .unwrap_or_default();
+                match confirmed_delete_paths {
+                    Some(paths) if paths == preview_paths.as_slice() => (true, Some(preview_paths)),
+                    _ => (false, None),
+                }
+            }
+            _ => (false, None),
+        }
+    }
+
     /// Defense-in-depth effective delete flag: `prod` can only delete after second-step confirm.
     pub fn effective_sync_include_delete(&self, requested: bool) -> bool {
         if !requested {
@@ -835,12 +863,18 @@ impl SftpBrowserState {
 
     /// Requests execution (or dry-run preflight) of the current sync plan off the UI thread.
     pub fn react_sync_execute(&mut self, dry_run: bool) -> Option<AppCommand> {
-        let include_delete = {
+        let (include_delete, confirmed_delete_paths) = {
             let sync = self.sync.as_ref()?;
             if sync.scanning || sync.executing || sync.plan.is_none() {
                 return None;
             }
-            sync.include_delete && (!sync.is_prod || sync.delete_confirmed)
+            let include = sync.include_delete && (!sync.is_prod || sync.delete_confirmed);
+            let confirmed = if include && sync.is_prod {
+                sync.plan.as_ref().map(SftpSyncPlan::delete_paths)
+            } else {
+                None
+            };
+            (include, confirmed)
         };
         let sync = self.sync.as_mut()?;
         sync.executing = true;
@@ -851,6 +885,7 @@ impl SftpBrowserState {
             local_root: sync.local_root.clone(),
             remote_root: sync.remote_root.clone(),
             include_delete,
+            confirmed_delete_paths,
             dry_run,
         })
     }

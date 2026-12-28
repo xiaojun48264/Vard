@@ -1640,6 +1640,7 @@ fn desktop_sftp_runtime_sync_plan_dry_run_and_bounded_quick_preview_off_ui_threa
         local_root: local_root.path().to_path_buf(),
         remote_root: "/sync_root".to_owned(),
         include_delete: true,
+        confirmed_delete_paths: None,
         dry_run: true,
     }));
     let ev = wait_event(&mut sftp_rt, &mut |ev| {
@@ -1666,6 +1667,7 @@ fn desktop_sftp_runtime_sync_plan_dry_run_and_bounded_quick_preview_off_ui_threa
         local_root: local_root.path().to_path_buf(),
         remote_root: "/sync_root".to_owned(),
         include_delete: false,
+        confirmed_delete_paths: None,
         dry_run: false,
     }));
     let ev = wait_event(&mut sftp_rt, &mut |ev| {
