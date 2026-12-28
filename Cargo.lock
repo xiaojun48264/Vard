@@ -4400,6 +4400,7 @@ dependencies = [
  "data-encoding",
  "futures",
  "hmac 0.13.0",
+ "libc",
  "libloading",
  "parking_lot",
  "rand 0.10.5",

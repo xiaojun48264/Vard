@@ -259,6 +259,7 @@ pub const SETTINGS_PROD_READONLY_DEFAULT_TOGGLE_KEY: &str = "settings-prod-reado
 pub const SETTINGS_SESSION_LOG_DIR_INPUT_KEY: &str = "settings-session-log-dir-input";
 pub const SETTINGS_SESSION_LOG_DIR_SAVE_BTN_KEY: &str = "settings-session-log-dir-save-btn";
 pub const LAUNCH_LOCAL_SHELL_BTN_KEY: &str = "vard-launch-local-shell-btn";
+pub const LAUNCH_ADJACENT_SESSION_BTN_KEY: &str = "vard-launch-adjacent-session-btn";
 pub const BROADCAST_BANNER_KEY: &str = "vard-broadcast-banner";
 pub const BROADCAST_SELECT_ALL_BTN_KEY: &str = "vard-broadcast-select-all-btn";
 pub const BROADCAST_EXIT_BTN_KEY: &str = "vard-broadcast-exit-btn";
@@ -1008,6 +1009,7 @@ pub struct DesktopShellUi {
     pub plugin_trust_dialog: Option<PluginTrustDialogState>,
     pub update_restart_confirm: Option<UpdateRestartConfirmState>,
     pub workspace_preset_modal: Option<WorkspacePresetModalState>,
+    pub adjacent_session: Option<crate::adjacent_session::AdjacentSessionModalState>,
     pub connection_stage: Option<ConnectionUiStage>,
     pub term_font_size: f32,
     pub terminal_font_family_edit: TextEdit,
@@ -1048,6 +1050,9 @@ impl DesktopShellUi {
             return true;
         }
         if self.workspace_preset_modal.take().is_some() {
+            return true;
+        }
+        if self.adjacent_session.take().is_some() {
             return true;
         }
         if self.delete_confirm.take().is_some() {
@@ -1096,6 +1101,7 @@ pub fn build_launch_canvas(
     on_new_host: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
     on_open_palette: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
     on_open_local_shell: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    on_open_adjacent: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
 ) -> El {
     let brand_header = row()
         .w_full()
@@ -1357,6 +1363,23 @@ pub fn build_launch_canvas(
                 })
                 .child(
                     text(">_ 新建本地终端")
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(tokens.switch_on_bg),
+                ),
+        )
+        .child(
+            el().key(LAUNCH_ADJACENT_SESSION_BTN_KEY)
+                .role("button")
+                .label("新建容器或串口会话")
+                .px(6.0)
+                .py(2.0)
+                .radius(4.0)
+                .hover_fill(tokens.hover_bg)
+                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    on_open_adjacent(app, tx);
+                })
+                .child(
+                    text("容器 / 串口")
                         .font(TextStyle::new(12.0, 500.0))
                         .color(tokens.switch_on_bg),
                 ),

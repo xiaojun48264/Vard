@@ -3424,6 +3424,17 @@ impl TickHost for DesktopHost {
         }
     }
 
+    fn open_container_exec_tab(
+        &mut self,
+        config: ContainerExecConfig,
+    ) -> Result<OpenHostPaneOutcome, String> {
+        DesktopHost::open_container_exec_tab(self, config)
+    }
+
+    fn open_serial_tab(&mut self, config: SerialConfig) -> Result<OpenHostPaneOutcome, String> {
+        DesktopHost::open_serial_tab(self, config)
+    }
+
     fn toggle_pane_recording(&mut self, pane_id: PaneId) -> bool {
         let is_recording = self
             .panes
