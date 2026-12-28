@@ -17,15 +17,17 @@ pub use render::{
 };
 
 use app_kernel::{
-    AppCommand, AppEvent, Bind, BindAction, DEFAULT_BINDS, Environment, KeyRouteOutcome, PaneId,
-    PaneSummary, PluginHoverCardProjection, RowHighlightSpan, SelectionExtractPurpose, SplitAxis,
-    SshCertSummary, SshCertValidity, TerminalAppearanceSettings, TerminalColorScheme, TerminalHost,
-    TerminalZoomOp, route_key_layered,
+    AiSelectionMode, AppCommand, AppEvent, Bind, BindAction, DEFAULT_BINDS, Environment,
+    KeyRouteOutcome, PaneId, PaneSummary, PluginHoverCardProjection, RowHighlightSpan,
+    SelectionExtractPurpose, SplitAxis, SshCertSummary, SshCertValidity,
+    TerminalAppearanceSettings, TerminalColorScheme, TerminalHost, TerminalZoomOp,
+    route_key_layered,
 };
 use app_kit::{EnvironmentTokens, icons};
 use bytes::Bytes;
 use rune::{
-    Color, El, Family, PointerButton, TextEdit, TextStyle, TxHandler, col, el, icon, row, text,
+    Color, El, Family, PointerButton, ScrollSpec, TextEdit, TextStyle, TxHandler, col, el, icon,
+    row, spacer, text,
 };
 use vt_core::{
     CellWidth, CommandBlockSummary, GridPos, KeyEncoder, MouseButton, MouseEncoder, MouseEvent,
@@ -48,6 +50,61 @@ pub const TERMINAL_FIND_NEXT_BTN_KEY: &str = "terminal-find-next-btn";
 pub const TERMINAL_FIND_CASE_BTN_KEY: &str = "terminal-find-case-btn";
 pub const TERMINAL_FIND_REGEX_BTN_KEY: &str = "terminal-find-regex-btn";
 pub const TERMINAL_FIND_CLOSE_BTN_KEY: &str = "terminal-find-close-btn";
+pub const AI_SELECTION_POPOVER_KEY: &str = "terminal-ai-selection-popover";
+pub const AI_SELECTION_POPOVER_BODY_KEY: &str = "terminal-ai-selection-popover-body";
+pub const AI_SELECTION_POPOVER_TITLE_KEY: &str = "terminal-ai-selection-popover-title";
+pub const AI_SELECTION_EXPLAIN_BTN_KEY: &str = "terminal-ai-selection-explain-btn";
+pub const AI_SELECTION_FIX_BTN_KEY: &str = "terminal-ai-selection-fix-btn";
+pub const AI_SELECTION_ATTACH_BTN_KEY: &str = "terminal-ai-selection-attach-btn";
+pub const AI_SELECTION_CLOSE_BTN_KEY: &str = "terminal-ai-selection-close-btn";
+pub const AI_SELECTION_RESPONSE_KEY: &str = "terminal-ai-selection-response";
+pub const AI_SELECTION_REDACTED_BADGE_KEY: &str = "terminal-ai-selection-redacted";
+pub const AI_SELECTION_ERROR_KEY: &str = "terminal-ai-selection-error";
+pub const AI_SELECTION_HINT_KEY: &str = "terminal-ai-selection-hint";
+
+/// Returns a stable Rune element key for a fill-only command button inside the selection popover.
+pub fn ai_selection_fill_command_btn_key(index: usize) -> String {
+    format!("terminal-ai-selection-fill-{index}")
+}
+
+/// Actions offered by the lightweight floating terminal selection popover.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AiSelectionPopoverAction {
+    /// Inline explanation without leaving the terminal.
+    Explain,
+    /// Inline fix suggestion without leaving the terminal.
+    Fix,
+    /// Open/focus the right-drawer AI assistant and attach the selection as a context chip.
+    AttachToAssistant,
+    /// Dismiss the popover without clearing the selection.
+    Close,
+}
+
+/// Private UI state for the selection popover's inline AI response.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AiSelectionPopoverUiState {
+    pub dismissed: bool,
+    pub active_mode: Option<AiSelectionMode>,
+    pub loading: bool,
+    pub done: bool,
+    pub response: String,
+    pub commands: Vec<String>,
+    pub error: Option<String>,
+    pub redacted: bool,
+}
+
+/// Pre-erased `TxHandler` callbacks wired by Tier 4 for the selection popover actions.
+#[derive(Default)]
+pub struct AiSelectionPopoverHandlers {
+    pub on_explain: Option<TxHandler>,
+    pub on_fix: Option<TxHandler>,
+    pub on_attach: Option<TxHandler>,
+    pub on_close: Option<TxHandler>,
+    pub fill_command_handlers: Vec<(String, TxHandler)>,
+}
+
+/// Maximum characters rendered inside the inline selection popover response.
+pub const MAX_AI_SELECTION_RESPONSE_CHARS: usize = 16_000;
 
 /// Returns a stable Rune element key for a specific **Pane**'s outer frame.
 pub fn pane_frame_key(pane_id: PaneId) -> String {
@@ -416,6 +473,7 @@ pub struct TerminalSurfaceState {
     find_edit: TextEdit,
     find_case_sensitive: bool,
     find_regex: bool,
+    ai_popover: AiSelectionPopoverUiState,
 }
 
 impl TerminalSurfaceState {
@@ -485,6 +543,7 @@ impl TerminalSurfaceState {
             find_edit: TextEdit::default(),
             find_case_sensitive: false,
             find_regex: false,
+            ai_popover: AiSelectionPopoverUiState::default(),
         }
     }
 
@@ -827,7 +886,137 @@ impl TerminalSurfaceState {
         self.drag_moved = false;
         self.selection_granularity = SelectionGranularity::Char;
         self.selection_base_range = None;
+        self.ai_popover = AiSelectionPopoverUiState::default();
         self.selection.take().is_some()
+    }
+
+    /// Returns the selection popover's inline AI response state.
+    pub fn ai_popover_state(&self) -> &AiSelectionPopoverUiState {
+        &self.ai_popover
+    }
+
+    /// Returns `true` when a completed, non-dismissed text selection should show the floating
+    /// `解释 / 修复` popover.
+    pub fn ai_popover_visible(&self) -> bool {
+        self.selection.is_some_and(|sel| !sel.active_drag) && !self.ai_popover.dismissed
+    }
+
+    /// Programmatically sets a completed selection (used by deterministic headless scenes).
+    pub fn set_selection_for_scene(&mut self, anchor: GridPos, focus: GridPos) {
+        self.drag_moved = true;
+        self.selection_granularity = SelectionGranularity::Char;
+        self.selection_base_range = None;
+        self.ai_popover = AiSelectionPopoverUiState::default();
+        self.selection = Some(TerminalSelection {
+            anchor,
+            focus,
+            active_drag: false,
+        });
+    }
+
+    /// Dismisses the selection popover without clearing the selection.
+    pub fn dismiss_ai_popover(&mut self) -> bool {
+        if self.ai_popover.dismissed {
+            false
+        } else {
+            self.ai_popover.dismissed = true;
+            true
+        }
+    }
+
+    /// Phase 3 (`React`): handles a selection popover action, emitting an extraction command to
+    /// obtain the selected text from the VT Worker (never sends PTY bytes).
+    pub fn react_ai_selection_action(
+        &mut self,
+        action: AiSelectionPopoverAction,
+        host: &mut dyn TerminalHost,
+    ) -> bool {
+        let Some(sel) = self.selection else {
+            return false;
+        };
+        match action {
+            AiSelectionPopoverAction::Close => self.dismiss_ai_popover(),
+            AiSelectionPopoverAction::Explain | AiSelectionPopoverAction::Fix => {
+                let (mode, purpose) = if action == AiSelectionPopoverAction::Explain {
+                    (AiSelectionMode::Explain, SelectionExtractPurpose::AiExplain)
+                } else {
+                    (AiSelectionMode::Fix, SelectionExtractPurpose::AiFix)
+                };
+                self.ai_popover = AiSelectionPopoverUiState {
+                    active_mode: Some(mode),
+                    loading: true,
+                    ..AiSelectionPopoverUiState::default()
+                };
+                host.push_command(AppCommand::ExtractSelection {
+                    pane_id: self.pane_id,
+                    start: sel.start(),
+                    end: sel.end(),
+                    purpose,
+                });
+                true
+            }
+            AiSelectionPopoverAction::AttachToAssistant => {
+                host.push_command(AppCommand::ExtractSelection {
+                    pane_id: self.pane_id,
+                    start: sel.start(),
+                    end: sel.end(),
+                    purpose: SelectionExtractPurpose::AiAttachToAssistant,
+                });
+                true
+            }
+        }
+    }
+
+    /// Marks the inline popover request as started in `mode`.
+    pub fn ai_popover_begin_request(&mut self, mode: AiSelectionMode) {
+        self.ai_popover = AiSelectionPopoverUiState {
+            active_mode: Some(mode),
+            loading: true,
+            ..AiSelectionPopoverUiState::default()
+        };
+    }
+
+    /// Updates the `prod` redaction indicator for the inline popover.
+    pub fn ai_popover_set_redacted(&mut self, redacted: bool) {
+        self.ai_popover.redacted = redacted;
+    }
+
+    /// Appends one streamed inline explanation/fix delta (bounded).
+    pub fn ai_popover_push_delta(&mut self, text: &str) -> bool {
+        if text.is_empty() {
+            return false;
+        }
+        let remaining =
+            MAX_AI_SELECTION_RESPONSE_CHARS.saturating_sub(self.ai_popover.response.len());
+        if remaining == 0 {
+            return false;
+        }
+        if text.len() <= remaining {
+            self.ai_popover.response.push_str(text);
+        } else {
+            let mut end = remaining;
+            while !text.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.ai_popover.response.push_str(&text[..end]);
+        }
+        true
+    }
+
+    /// Marks the inline popover response complete with optional fill-only command proposals.
+    pub fn ai_popover_finish(&mut self, redacted: bool, commands: Vec<String>) {
+        self.ai_popover.loading = false;
+        self.ai_popover.done = true;
+        self.ai_popover.error = None;
+        self.ai_popover.redacted = redacted;
+        self.ai_popover.commands = commands;
+    }
+
+    /// Marks the inline popover request failed with a concise Simplified Chinese message.
+    pub fn ai_popover_fail(&mut self, message: impl Into<String>) {
+        self.ai_popover.loading = false;
+        self.ai_popover.done = false;
+        self.ai_popover.error = Some(message.into());
     }
 
     pub fn has_selection(&self) -> bool {
@@ -1623,6 +1812,7 @@ impl TerminalSurfaceState {
         self.drag_moved = false;
         self.selection_granularity = SelectionGranularity::Char;
         self.selection_base_range = None;
+        self.ai_popover = AiSelectionPopoverUiState::default();
         self.selection = Some(TerminalSelection {
             anchor: pos,
             focus: pos,
@@ -1637,6 +1827,7 @@ impl TerminalSurfaceState {
         self.drag_moved = true;
         self.selection_granularity = SelectionGranularity::Word;
         self.selection_base_range = Some((start, end));
+        self.ai_popover = AiSelectionPopoverUiState::default();
         self.selection = Some(TerminalSelection {
             anchor: start,
             focus: end,
@@ -1651,6 +1842,7 @@ impl TerminalSurfaceState {
         self.drag_moved = true;
         self.selection_granularity = SelectionGranularity::Line;
         self.selection_base_range = Some((start, end));
+        self.ai_popover = AiSelectionPopoverUiState::default();
         self.selection = Some(TerminalSelection {
             anchor: start,
             focus: end,
@@ -1718,6 +1910,7 @@ impl TerminalSurfaceState {
         sel.active_drag = false;
         if !self.drag_moved && sel.anchor == sel.focus {
             self.selection = None;
+            self.ai_popover = AiSelectionPopoverUiState::default();
         } else {
             self.selection = Some(sel);
         }
@@ -2699,6 +2892,259 @@ impl TerminalSurfaceState {
             handlers,
             overlay_layer,
         );
+    }
+
+    /// Builds the lightweight floating AI selection action popover (`解释 / 修复` +
+    /// `引入到右侧助手`) into `overlay_layer` when a completed terminal selection is active.
+    pub fn build_ai_selection_popover_overlay(
+        &self,
+        tokens: &EnvironmentTokens,
+        handlers: AiSelectionPopoverHandlers,
+        overlay_layer: &mut Vec<El>,
+    ) {
+        if !self.ai_popover_visible() {
+            return;
+        }
+        let Some(sel) = self.selection else {
+            return;
+        };
+        let end = sel.end();
+        let viewport_top = self.viewport_top_screen_row();
+        let max_row = self.snapshot.rows.saturating_sub(1) as usize;
+        let vrow = end.row.saturating_sub(viewport_top).min(max_row);
+        let max_col = self.snapshot.cols.saturating_sub(1);
+        let x = self.viewport_origin[0]
+            + VIEWPORT_PAD_X
+            + f32::from(end.col.min(max_col)) * self.cell_w;
+        let y = self.viewport_origin[1] + VIEWPORT_PAD_Y + ((vrow + 1) as f32) * self.cell_h;
+        let anchor_rect = [x, y, self.cell_w.max(4.0), self.cell_h.max(8.0)];
+
+        let AiSelectionPopoverHandlers {
+            on_explain,
+            on_fix,
+            on_attach,
+            on_close,
+            mut fill_command_handlers,
+        } = handlers;
+
+        let action_btn =
+            |key: &'static str, label: &'static str, handler: Option<TxHandler>, primary: bool| {
+                let mut btn = el()
+                    .key(key)
+                    .role("button")
+                    .label(label)
+                    .h(24.0)
+                    .px(9.0)
+                    .radius(5.0)
+                    .items_center()
+                    .justify_center()
+                    .fill(if primary {
+                        tokens.btn_primary_bg
+                    } else {
+                        tokens.active_bg
+                    })
+                    .border(1.0, tokens.border_strong)
+                    .hover_fill(tokens.hover_bg)
+                    .child(
+                        text(label)
+                            .font(TextStyle::new(11.0, 600.0))
+                            .color(if primary {
+                                tokens.btn_primary_fg
+                            } else {
+                                tokens.terminal_fg
+                            })
+                            .single_line(),
+                    );
+                if let Some(h) = handler {
+                    btn = btn.on_press(h);
+                }
+                btn
+            };
+
+        let state = &self.ai_popover;
+        let mut header_row = row()
+            .w_full()
+            .gap(6.0)
+            .items_center()
+            .child(
+                text("解释 / 修复")
+                    .key(AI_SELECTION_POPOVER_TITLE_KEY)
+                    .font(TextStyle::new(11.5, 600.0))
+                    .color(tokens.terminal_fg)
+                    .single_line(),
+            )
+            .child(spacer());
+        if let Some(close) = on_close {
+            header_row = header_row.child(
+                el().key(AI_SELECTION_CLOSE_BTN_KEY)
+                    .role("button")
+                    .label("关闭")
+                    .size(20.0, 20.0)
+                    .radius(4.0)
+                    .items_center()
+                    .justify_center()
+                    .hover_fill(tokens.hover_bg)
+                    .on_press(close)
+                    .child(icon(&icons::CLOSE, 10.0).color(tokens.fg_muted)),
+            );
+        }
+
+        let actions = row()
+            .w_full()
+            .gap(6.0)
+            .items_center()
+            .child(action_btn(
+                AI_SELECTION_EXPLAIN_BTN_KEY,
+                "解释",
+                on_explain,
+                state.active_mode == Some(AiSelectionMode::Explain) && state.done,
+            ))
+            .child(action_btn(
+                AI_SELECTION_FIX_BTN_KEY,
+                "修复",
+                on_fix,
+                state.active_mode == Some(AiSelectionMode::Fix) && state.done,
+            ))
+            .child(action_btn(
+                AI_SELECTION_ATTACH_BTN_KEY,
+                "引入到右侧助手",
+                on_attach,
+                false,
+            ));
+
+        let mut body = col()
+            .key(AI_SELECTION_POPOVER_BODY_KEY)
+            .w_full()
+            .min_w(0.0)
+            .gap(7.0)
+            .child(header_row)
+            .child(actions);
+
+        if state.redacted {
+            body = body.child(
+                el().key(AI_SELECTION_REDACTED_BADGE_KEY)
+                    .px(6.0)
+                    .py(2.0)
+                    .radius(4.0)
+                    .fill(tokens.warn_bg)
+                    .child(
+                        text("生产环境上下文已脱敏")
+                            .font(TextStyle::new(9.5, 600.0))
+                            .color(tokens.warn_fg)
+                            .single_line(),
+                    ),
+            );
+        }
+        if state.loading {
+            body = body.child(
+                row().gap(6.0).items_center().child(
+                    text(format!(
+                        "正在生成{}建议…",
+                        state
+                            .active_mode
+                            .unwrap_or(AiSelectionMode::Explain)
+                            .label()
+                    ))
+                    .font(TextStyle::new(11.0, 400.0))
+                    .color(tokens.fg_secondary),
+                ),
+            );
+        }
+        if let Some(error) = state.error.as_deref() {
+            body = body.child(
+                text(error.to_owned())
+                    .key(AI_SELECTION_ERROR_KEY)
+                    .font(TextStyle::new(11.0, 500.0).lh(15.0))
+                    .color(tokens.err_fg)
+                    .w_full()
+                    .wrap(),
+            );
+        }
+        if !state.response.is_empty() {
+            body = body.child(
+                col()
+                    .key(AI_SELECTION_RESPONSE_KEY)
+                    .w_full()
+                    .min_w(0.0)
+                    .max_h(180.0)
+                    .gap(5.0)
+                    .scroll(ScrollSpec { stick_bottom: true })
+                    .child(
+                        text(state.response.clone())
+                            .font(TextStyle::new(11.0, 400.0).lh(16.0))
+                            .color(tokens.terminal_fg)
+                            .w_full()
+                            .wrap(),
+                    ),
+            );
+        }
+        if !state.commands.is_empty() {
+            let mut commands_col = col()
+                .key("terminal-ai-selection-commands")
+                .w_full()
+                .min_w(0.0)
+                .gap(5.0);
+            for (idx, command) in state.commands.iter().enumerate() {
+                let handler = fill_command_handlers
+                    .iter()
+                    .position(|(cmd, _)| cmd == command)
+                    .map(|pos| fill_command_handlers.remove(pos).1);
+                let mut row_el = row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .items_center()
+                    .child(
+                        text(command.clone())
+                            .font(TextStyle::new(10.5, 400.0).mono())
+                            .color(tokens.terminal_fg)
+                            .truncate()
+                            .shrink(),
+                    )
+                    .child(spacer());
+                if let Some(handler) = handler {
+                    row_el = row_el.child(
+                        el().key(ai_selection_fill_command_btn_key(idx))
+                            .role("button")
+                            .label("填入命令行")
+                            .h(22.0)
+                            .px(8.0)
+                            .radius(4.0)
+                            .items_center()
+                            .justify_center()
+                            .fill(tokens.active_bg)
+                            .border(1.0, tokens.border_strong)
+                            .hover_fill(tokens.hover_bg)
+                            .on_press(handler)
+                            .child(
+                                text("填入命令行")
+                                    .font(TextStyle::new(10.5, 600.0))
+                                    .color(tokens.terminal_fg)
+                                    .single_line(),
+                            ),
+                    );
+                }
+                commands_col = commands_col.child(row_el);
+            }
+            body = body.child(commands_col).child(
+                text("仅填入命令行，不会自动执行")
+                    .key(AI_SELECTION_HINT_KEY)
+                    .font(TextStyle::new(10.0, 400.0))
+                    .color(tokens.fg_muted),
+            );
+        }
+
+        rune_kit::HoverCard::new(AI_SELECTION_POPOVER_KEY)
+            .anchor_rect(anchor_rect)
+            .boundary(pane_viewport_key(self.pane_id))
+            .placement(rune_kit::Placement::Top)
+            .gutter(8.0)
+            .min_width(260.0)
+            .max_width(420.0)
+            .open(true)
+            .label("终端选区 AI 操作")
+            .child(body)
+            .build_overlay(&tokens.kit, overlay_layer);
     }
 
     /// Composes the complete flush Pane frame (27px micro-header + viewport) styled with

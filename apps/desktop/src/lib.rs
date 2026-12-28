@@ -9,6 +9,8 @@
 
 #![deny(unsafe_code)]
 
+pub mod ai_assistant;
+pub mod ai_runtime;
 pub mod audit;
 pub mod audit_view;
 pub mod auth_dialog;
@@ -58,7 +60,10 @@ use feature_host_explorer::{
 use feature_port_forward::{PortForwardAction, build_port_forward_panel};
 use feature_sftp_browser::SftpContextTarget;
 use feature_snippets::SnippetsAction;
-use feature_terminal_surface::{HoverCardHandlers, HoverLinkAction, PaneHeaderActions};
+use feature_terminal_surface::{
+    AiSelectionPopoverAction, AiSelectionPopoverHandlers, HoverCardHandlers, HoverLinkAction,
+    PaneHeaderActions,
+};
 use rune::{
     App, AppSpec, Color, ColorScheme, Cx, El, Icon, Ime, Key, KeyEvent, Mods, PasteHandler, Phase,
     PointerButton, PointerPress, ScrollSpec, TextStyle, Titlebar, Transition, Tx, TxHandler, Vec2,
@@ -1507,6 +1512,43 @@ pub fn on_ime(app: &mut DesktopApp, event: &Ime, tx: &mut Tx) -> bool {
     true
 }
 
+#[inline(never)]
+fn build_ai_toggle_button(tokens: &EnvironmentTokens, ai_open: bool) -> El {
+    row()
+        .key(crate::ai_assistant::AI_TOGGLE_BUTTON_KEY)
+        .role("button")
+        .label("切换 AI 助手")
+        .no_window_drag()
+        .h(26.0)
+        .px(7.0)
+        .gap(5.0)
+        .radius(5.0)
+        .items_center()
+        .fill(if ai_open {
+            tokens.active_bg
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(tokens.hover_bg)
+        .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+            app.dispatch_input(TickInput::Command(AppCommand::ToggleAiAssistantPanel), tx);
+        })
+        .child(icon(&icons::AI_ASSISTANT, 13.0).color(if ai_open {
+            tokens.terminal_fg
+        } else {
+            tokens.fg_secondary
+        }))
+        .child(
+            text("AI 助手")
+                .font(TextStyle::new(11.5, if ai_open { 500.0 } else { 400.0 }))
+                .color(if ai_open {
+                    tokens.terminal_fg
+                } else {
+                    tokens.fg_secondary
+                }),
+        )
+}
+
 fn v_divider(tokens: &EnvironmentTokens, height: f32) -> El {
     el().w(1.0).h(height).fill(tokens.border_hairline)
 }
@@ -1964,6 +2006,9 @@ fn build_workspace_tab_bar(
                 }),
         );
 
+    let ai_open = active_drawer == Some(RightDrawerTab::AiAssistant);
+    let ai_toggle_btn = build_ai_toggle_button(tokens, ai_open);
+
     let vault_open = app.app_state.shell_ui.vault_popover_open;
     let vault_btn = row()
         .key(VAULT_TRIGGER_BUTTON_KEY)
@@ -2020,6 +2065,8 @@ fn build_workspace_tab_bar(
                     .plugin_settings_ui
                     .session_log_dir_edit
                     .replace_text(&current_dir);
+            } else if app.app_state.shell_ui.settings_tab == SettingsTab::AiAssistant {
+                app.app_state.shell_ui.ai_settings.hydrated = false;
             }
         })
         .child(icon(&icons::SETTINGS, 14.0).color(tokens.fg_secondary));
@@ -2065,6 +2112,7 @@ fn build_workspace_tab_bar(
         .child(sftp_toggle_btn)
         .child(tunnels_toggle_btn)
         .child(snippets_toggle_btn)
+        .child(ai_toggle_btn)
         .child(v_divider(tokens, 16.0));
 
     if should_show_topbar_update_badge(&app.app_state.update_status, &app.app_state.update_settings)
@@ -3078,6 +3126,13 @@ fn build_unified_right_drawer(app: &DesktopApp, tokens: &EnvironmentTokens) -> E
                     None,
                     AppCommand::ToggleSnippetsPanel,
                 ))
+                .child(tab_btn(
+                    RightDrawerTab::AiAssistant,
+                    crate::ai_assistant::AI_DRAWER_TAB_BTN_KEY,
+                    "AI 助手",
+                    None,
+                    AppCommand::ToggleAiAssistantPanel,
+                ))
                 .child(spacer())
                 .child(
                     el().key(RIGHT_DRAWER_CLOSE_BTN_KEY)
@@ -3317,6 +3372,7 @@ fn build_unified_right_drawer(app: &DesktopApp, tokens: &EnvironmentTokens) -> E
                 a.dispatch_input(TickInput::Snippets(action), tx);
             },
         ),
+        RightDrawerTab::AiAssistant => crate::ai_assistant::build_ai_assistant_panel(app, tokens),
     };
 
     col()
@@ -4192,6 +4248,9 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         }
     }
 
+    // Overlay layer 4b: Terminal Selection AI Action Popover (`解释 / 修复` + `引入到右侧助手`).
+    build_ai_selection_overlay(app, tokens, &mut overlays);
+
     // Overlay layer 5: Quick Connect (⌘K), Host Editor, SFTP DiffView.
     if !app.app_state.has_security_modal() {
         build_quick_connect_overlay(
@@ -4283,6 +4342,8 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                 keybinds_ui: &app.app_state.shell_ui.keybinds_ui,
                 update_settings: &app.app_state.update_settings,
                 update_status: &app.app_state.update_status,
+                ai_settings: &app.app_state.shell_ui.ai_settings,
+                ai_provider: &app.app_state.ai_provider,
             },
             ui_overlays::SettingsModalCallbacks {
                 on_select_tab: |app: &mut DesktopApp, tab: SettingsTab, tx: &mut Tx| {
@@ -4291,6 +4352,7 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                         app.app_state.shell_ui.ssh_key_manager.clear_transient();
                         app.app_state.shell_ui.plugin_settings_ui.clear_transient();
                         app.app_state.shell_ui.keybinds_ui.clear_transient();
+                        app.app_state.shell_ui.ai_settings.clear_transient();
                     }
                     app.app_state.shell_ui.settings_tab = tab;
                     if tab == SettingsTab::VaultSecurity {
@@ -4305,6 +4367,8 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                             .plugin_settings_ui
                             .session_log_dir_edit
                             .replace_text(&current_dir);
+                    } else if tab == SettingsTab::AiAssistant {
+                        app.app_state.shell_ui.ai_settings.hydrated = false;
                     }
                 },
                 on_select_theme: |app: &mut DesktopApp,
@@ -4392,6 +4456,7 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                     audit_view::open_viewer(app, audit_view::AuditViewTab::AuditLog);
                     tx.instant();
                 },
+                on_save_ai_settings: crate::ai_assistant::submit_ai_settings,
                 on_close: |app: &mut DesktopApp, _tx: &mut Tx| {
                     app.app_state.shell_ui.close_settings();
                 },
@@ -4603,6 +4668,88 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
 
     let root = rune_kit::root(base, overlays);
     root.on_paste_handler(paste_handler)
+}
+
+#[inline(never)]
+fn build_ai_selection_overlay(
+    app: &DesktopApp,
+    tokens: &EnvironmentTokens,
+    overlays: &mut Vec<El>,
+) {
+    if app.app_state.has_blocking_modal() {
+        return;
+    }
+    let Some(focused_pane_id) = app.app_state.focused_pane_id() else {
+        return;
+    };
+    let Some(surface) = app.app_state.terminal(focused_pane_id) else {
+        return;
+    };
+    if !surface.ai_popover_visible() {
+        return;
+    }
+    let fill_command_handlers = surface
+        .ai_popover_state()
+        .commands
+        .iter()
+        .map(|command| {
+            let command_text = command.clone();
+            (
+                command.clone(),
+                TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    app.dispatch_input(
+                        TickInput::Command(AppCommand::AiFillCommand {
+                            pane_id: Some(focused_pane_id),
+                            command: command_text.clone(),
+                        }),
+                        tx,
+                    );
+                }),
+            )
+        })
+        .collect();
+    let handlers = AiSelectionPopoverHandlers {
+        on_explain: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
+            app.dispatch_input(
+                TickInput::AiSelectionAction {
+                    pane_id: focused_pane_id,
+                    action: AiSelectionPopoverAction::Explain,
+                },
+                tx,
+            );
+        })),
+        on_fix: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
+            app.dispatch_input(
+                TickInput::AiSelectionAction {
+                    pane_id: focused_pane_id,
+                    action: AiSelectionPopoverAction::Fix,
+                },
+                tx,
+            );
+        })),
+        on_attach: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
+            app.dispatch_input(
+                TickInput::AiSelectionAction {
+                    pane_id: focused_pane_id,
+                    action: AiSelectionPopoverAction::AttachToAssistant,
+                },
+                tx,
+            );
+        })),
+        on_close: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
+            app.dispatch_input(
+                TickInput::AiSelectionAction {
+                    pane_id: focused_pane_id,
+                    action: AiSelectionPopoverAction::Close,
+                },
+                tx,
+            );
+        })),
+        fill_command_handlers,
+    };
+    let mut popover_overlays = Vec::new();
+    surface.build_ai_selection_popover_overlay(tokens, handlers, &mut popover_overlays);
+    overlays.extend(popover_overlays);
 }
 
 pub(crate) fn build_environment_warning_stripe(tokens: &EnvironmentTokens) -> Option<El> {

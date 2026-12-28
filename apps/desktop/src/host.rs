@@ -283,6 +283,8 @@ pub struct DesktopHost {
     events: Vec<AppEvent>,
     pending_copy_replies: VecDeque<(PaneId, SelectionExtractPurpose, Receiver<String>)>,
     pending_last_command_output_replies: VecDeque<(PaneId, Receiver<Option<String>>)>,
+    pending_ai_command_output_replies: VecDeque<(PaneId, Receiver<Option<String>>)>,
+    ai: crate::ai_runtime::DesktopAiRuntime,
     desktop_notifier: Option<Arc<dyn DesktopNotifier>>,
     layout_dirty: bool,
     persist_scheduled_count: Arc<AtomicU64>,
@@ -338,11 +340,13 @@ impl DesktopHost {
             audit: crate::audit::AuditLog::new(vault.audit_path(), waker_slot.clone()),
             active_audit_tunnels: HashMap::new(),
             recording_dir_override: None,
+            ai: crate::ai_runtime::DesktopAiRuntime::new(waker_slot.clone()),
             waker_slot,
             commands: VecDeque::new(),
             events: Vec::new(),
             pending_copy_replies: VecDeque::new(),
             pending_last_command_output_replies: VecDeque::new(),
+            pending_ai_command_output_replies: VecDeque::new(),
             desktop_notifier: None,
             layout_dirty: false,
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
@@ -481,11 +485,13 @@ impl DesktopHost {
             audit: crate::audit::AuditLog::new(vault.audit_path(), waker_slot.clone()),
             active_audit_tunnels: HashMap::new(),
             recording_dir_override: None,
+            ai: crate::ai_runtime::DesktopAiRuntime::new(waker_slot.clone()),
             waker_slot,
             commands: VecDeque::new(),
             events: Vec::new(),
             pending_copy_replies: VecDeque::new(),
             pending_last_command_output_replies: VecDeque::new(),
+            pending_ai_command_output_replies: VecDeque::new(),
             desktop_notifier: None,
             layout_dirty: false,
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
@@ -681,11 +687,13 @@ impl DesktopHost {
             audit: crate::audit::AuditLog::new(vault.audit_path(), waker_slot.clone()),
             active_audit_tunnels: HashMap::new(),
             recording_dir_override: None,
+            ai: crate::ai_runtime::DesktopAiRuntime::new(waker_slot.clone()),
             waker_slot,
             commands: VecDeque::new(),
             events: Vec::new(),
             pending_copy_replies: VecDeque::new(),
             pending_last_command_output_replies: VecDeque::new(),
+            pending_ai_command_output_replies: VecDeque::new(),
             desktop_notifier: None,
             layout_dirty: false,
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
@@ -812,11 +820,13 @@ impl DesktopHost {
             audit: crate::audit::AuditLog::new(vault.audit_path(), waker_slot.clone()),
             active_audit_tunnels: HashMap::new(),
             recording_dir_override: None,
+            ai: crate::ai_runtime::DesktopAiRuntime::new(waker_slot.clone()),
             waker_slot,
             commands: VecDeque::new(),
             events: Vec::new(),
             pending_copy_replies: VecDeque::new(),
             pending_last_command_output_replies: VecDeque::new(),
+            pending_ai_command_output_replies: VecDeque::new(),
             desktop_notifier: None,
             layout_dirty: false,
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
@@ -2397,6 +2407,10 @@ impl VaultHost for DesktopHost {
         self.vault.terminal_appearance()
     }
 
+    fn ai_provider_projection(&self) -> app_kernel::AiProviderProjection {
+        self.vault.ai_provider_projection()
+    }
+
     fn command_alert_threshold_secs(&self) -> u64 {
         self.vault.command_alert_threshold_secs()
     }
@@ -2861,6 +2875,69 @@ impl TickHost for DesktopHost {
         }
         self.pending_last_command_output_replies = remaining;
         completed
+    }
+
+    fn request_ai_last_command_output(&mut self, pane_id: PaneId) -> bool {
+        if !self.panes.contains_key(&pane_id)
+            || self
+                .pending_ai_command_output_replies
+                .iter()
+                .any(|(id, _)| *id == pane_id)
+        {
+            return false;
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        if self.send_vt_control(pane_id, VtControl::CopyLastCommandOutput { reply: tx }) {
+            self.pending_ai_command_output_replies
+                .push_back((pane_id, rx));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn drain_ai_last_command_outputs(&mut self) -> Vec<(PaneId, Option<String>)> {
+        let mut completed = Vec::new();
+        let mut remaining = VecDeque::with_capacity(self.pending_ai_command_output_replies.len());
+        while let Some((pane_id, rx)) = self.pending_ai_command_output_replies.pop_front() {
+            match rx.try_recv() {
+                Ok(output) => completed.push((pane_id, output)),
+                Err(TryRecvError::Empty) => remaining.push_back((pane_id, rx)),
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+        self.pending_ai_command_output_replies = remaining;
+        completed
+    }
+
+    fn submit_ai_chat(
+        &mut self,
+        spec: crate::ai_runtime::AiChatRequestSpec,
+    ) -> Result<u64, String> {
+        let projection = self.vault.ai_provider_projection();
+        let validated = app_kernel::validate_ai_provider_settings(&projection.settings)?;
+        let request = crate::ai_runtime::AiChatRequest {
+            base_url: validated.base_url,
+            model: validated.model,
+            api_key: self.vault.ai_api_key(),
+            timeout: std::time::Duration::from_secs(validated.timeout_secs),
+            messages: spec.messages,
+            kind: spec.kind,
+            redaction: spec.redaction,
+        };
+        self.ai.submit(request)
+    }
+
+    fn cancel_ai_chat(&mut self, request_id: u64) -> bool {
+        self.ai.cancel(request_id)
+    }
+
+    fn cancel_all_ai_chat(&mut self) {
+        self.ai.cancel_all();
+    }
+
+    fn drain_ai_events(&mut self) -> Vec<crate::ai_runtime::AiChatEvent> {
+        self.ai.drain_events()
     }
 
     fn send_desktop_notification(&mut self, _pane_id: PaneId, title: String, body: String) {

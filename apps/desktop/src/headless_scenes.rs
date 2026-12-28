@@ -112,6 +112,10 @@ pub static HEADLESS_SCENES: &[HeadlessSceneEntry] = &[
         scene_design_workspace_preset_modal,
     ),
     ("design-sftp-dual-pane", scene_design_sftp_dual_pane),
+    ("ai-assistant-drawer", scene_ai_assistant_drawer),
+    ("ai-prod-redaction", scene_ai_prod_redaction),
+    ("ai-selection-popover", scene_ai_selection_popover),
+    ("design-settings-ai", scene_design_settings_ai),
     ("sftp-sync-preview", scene_sftp_sync_preview),
     (
         "sftp-sync-prod-delete-confirm",
@@ -2019,6 +2023,220 @@ pub fn scene_design_sftp_dual_pane(app: &mut DesktopApp) {
         },
     ]);
     app.step_tick_for_test(4.0 / 60.0);
+}
+
+fn seed_ai_provider(app: &mut DesktopApp) {
+    app.app_state.ai_provider = app_kernel::AiProviderProjection {
+        settings: app_kernel::AiProviderSettings {
+            base_url: "http://127.0.0.1:11434/v1".to_owned(),
+            model: "qwen2.5:7b".to_owned(),
+            timeout_secs: 60,
+            include_pane_context: true,
+        },
+        has_api_key: true,
+    };
+    app.app_state.shell_ui.ai_settings.hydrated = false;
+}
+
+fn snapshot_with_failed_command(
+    lines: &[&str],
+    command: &str,
+    exit_code: i32,
+    preview: &str,
+) -> RenderSnapshot {
+    let mut snap = build_design_snapshot(lines, true);
+    snap.last_command_block = Some(vt_core::CommandBlockSummary {
+        command_line: Some(command.to_owned()),
+        exit_code: Some(exit_code),
+        duration_ms: 420,
+        output_lines: 12,
+        output_bytes: 1_284,
+        truncated: false,
+        folded: false,
+        preview_line: Some(preview.to_owned()),
+    });
+    snap
+}
+
+/// Deterministic in-memory scene: dedicated right-drawer `AI 助手` with streaming-ready
+/// conversation, removable structured context chips, and fill-only command proposal cards.
+pub fn scene_ai_assistant_drawer(app: &mut DesktopApp) {
+    let _ids = seed_design_fleet(app);
+    app.host
+        .set_pane_host_profile_for_test(PaneId(1), "dev-app-01", Environment::Dev);
+    app.host
+        .update_pane_cwd(PaneId(1), "/srv/vard-api".to_owned());
+    app.host.inject_pane_snapshot_for_scene(
+        PaneId(1),
+        snapshot_with_failed_command(
+            &[
+                "ops@dev-app-01:/srv/vard-api$ journalctl -u api -n 50 --no-pager",
+                "Dec 27 21:40:12 dev-app-01 api[412]: ERROR connection refused to 10.10.1.10:5432",
+                "Dec 27 21:40:13 dev-app-01 api[412]: WARN retrying database connection (2/5)",
+                "ops@dev-app-01:/srv/vard-api$ ",
+            ],
+            "journalctl -u api -n 50 --no-pager",
+            1,
+            "ERROR connection refused to 10.10.1.10:5432",
+        ),
+    );
+    seed_ai_provider(app);
+    let state = &mut app.app_state.ai_assistant;
+    state.push_context_chip(
+        app_kernel::AiContextChipKind::TerminalSelection,
+        "终端选中文本",
+        "dev-app-01",
+        Environment::Dev,
+        "ERROR connection refused to 10.10.1.10:5432",
+    );
+    state.push_context_chip(
+        app_kernel::AiContextChipKind::CommandOutput,
+        "最近失败命令输出",
+        "dev-app-01",
+        Environment::Dev,
+        "Dec 27 21:40:12 dev-app-01 api[412]: ERROR connection refused to 10.10.1.10:5432\nDec 27 21:40:13 dev-app-01 api[412]: WARN retrying database connection (2/5)",
+    );
+    state
+        .messages
+        .push(crate::ai_assistant::AiConversationEntry::user(
+            "请分析最近一次失败命令，并给出排查与修复步骤。",
+        ));
+    let mut assistant = crate::ai_assistant::AiConversationEntry::user(
+        "失败原因是 API 无法连接 PostgreSQL（10.10.1.10:5432）。建议先确认数据库进程与端口监听状态，再检查连接配置：\n\n```sh\nsudo systemctl status postgresql\n```\n\n确认服务恢复后可重启 API 并观察日志。",
+    );
+    assistant.role = crate::ai_assistant::AiConversationRole::Assistant;
+    assistant.commands = vec![
+        "sudo systemctl status postgresql".to_owned(),
+        "sudo systemctl restart api".to_owned(),
+    ];
+    state.messages.push(assistant);
+    app.app_state
+        .push_input(TickInput::Command(AppCommand::ToggleAiAssistantPanel));
+    app.step_tick_for_test(2.0 / 60.0);
+    app.step_tick_for_test(3.0 / 60.0);
+    // Loopback scenes have no Vault; seed the configured provider projection for rendering.
+    seed_ai_provider(app);
+}
+
+/// Deterministic in-memory scene: `prod` Host AI drawer with automatic redaction indicator and
+/// redaction counts after context was scrubbed before an outbound request.
+pub fn scene_ai_prod_redaction(app: &mut DesktopApp) {
+    let _ids = seed_design_fleet(app);
+    app.host
+        .set_pane_host_profile_for_test(PaneId(1), "prod-db-01", Environment::Prod);
+    app.host
+        .update_pane_cwd(PaneId(1), "/var/lib/postgresql".to_owned());
+    app.app_state.set_pane_read_only_lock(PaneId(1), false);
+    app.host.inject_pane_snapshot_for_scene(
+        PaneId(1),
+        snapshot_with_failed_command(
+            &[
+                "ops@prod-db-01:/var/lib/postgresql$ psql -h 10.10.1.10 -U ops -c 'SELECT pg_is_in_recovery();'",
+                "psql: error: connection to server at \"10.10.1.10\", port 5432 failed: Connection refused",
+                "ops@prod-db-01:/var/lib/postgresql$ ",
+            ],
+            "psql -h 10.10.1.10 -U ops -c 'SELECT pg_is_in_recovery();'",
+            2,
+            "psql: error: connection to server at \"10.10.1.10\", port 5432 failed: Connection refused",
+        ),
+    );
+    seed_ai_provider(app);
+    let state = &mut app.app_state.ai_assistant;
+    let chip_id = state.push_context_chip(
+        app_kernel::AiContextChipKind::TerminalSelection,
+        "终端选中文本",
+        "prod-db-01",
+        Environment::Prod,
+        "psql: error: connection to server at \"10.10.1.10\", port 5432 failed (password=SuperSecret! token sk-live-0123456789abcdef)",
+    );
+    if let Some(chip) = state.context_chips.iter_mut().find(|c| c.id == chip_id) {
+        chip.redacted = true;
+    }
+    state
+        .messages
+        .push(crate::ai_assistant::AiConversationEntry::user(
+            "请解释最近的失败命令并给出修复建议（已附加生产环境上下文）。",
+        ));
+    let mut assistant = crate::ai_assistant::AiConversationEntry::user(
+        "数据库主库当前拒绝连接。请先在维护窗口确认实例状态，再决定是否恢复：\n\n```sh\nsudo systemctl status postgresql\n```\n\n本次发送的生产环境上下文已自动脱敏（IP / 令牌 / 密码 / 私钥）。",
+    );
+    assistant.role = crate::ai_assistant::AiConversationRole::Assistant;
+    assistant.commands = vec!["sudo systemctl status postgresql".to_owned()];
+    state.messages.push(assistant);
+    state.last_redaction = Some(app_kernel::AiRedactionReport {
+        ip_count: 2,
+        token_count: 1,
+        password_count: 1,
+        private_key_count: 1,
+    });
+    app.app_state
+        .push_input(TickInput::Command(AppCommand::ToggleAiAssistantPanel));
+    app.step_tick_for_test(2.0 / 60.0);
+    app.step_tick_for_test(3.0 / 60.0);
+    seed_ai_provider(app);
+}
+
+/// Deterministic in-memory scene: terminal text selection with the lightweight floating
+/// `解释 / 修复` popover showing an inline explanation and fill-only command button.
+pub fn scene_ai_selection_popover(app: &mut DesktopApp) {
+    let _ids = seed_design_fleet(app);
+    app.host
+        .set_pane_host_profile_for_test(PaneId(1), "dev-app-01", Environment::Dev);
+    app.host
+        .update_pane_cwd(PaneId(1), "/srv/vard-api".to_owned());
+    app.host.inject_pane_snapshot_for_scene(
+        PaneId(1),
+        build_design_snapshot(
+            &[
+                "Last login: Sun Dec 27 21:38:02 2026 from 10.30.0.1",
+                "ops@dev-app-01:/srv/vard-api$ curl -sS http://127.0.0.1:8080/healthz",
+                "curl: (7) Failed to connect to 127.0.0.1 port 8080: Connection refused",
+                "ops@dev-app-01:/srv/vard-api$ ",
+            ],
+            true,
+        ),
+    );
+    seed_ai_provider(app);
+    app.step_tick_for_test(0.0);
+    app.step_tick_for_test(1.0 / 60.0);
+    let snap = app
+        .app_state
+        .terminal(PaneId(1))
+        .map(|s| s.snapshot().clone())
+        .unwrap_or_default();
+    let top = snap.scrollback_len.saturating_sub(snap.viewport_offset);
+    if let Some(surface) = app.app_state.terminal_mut(PaneId(1)) {
+        surface.set_selection_for_scene(
+            vt_core::GridPos {
+                row: top + 2,
+                col: 0,
+            },
+            vt_core::GridPos {
+                row: top + 2,
+                col: 63,
+            },
+        );
+        surface.ai_popover_begin_request(app_kernel::AiSelectionMode::Explain);
+        surface.ai_popover_push_delta(
+            "该报错表示本机 8080 端口暂无服务监听：请确认 API 进程是否已启动，并检查端口占用与启动日志。",
+        );
+        surface.ai_popover_finish(false, vec!["ss -ltnp | grep 8080".to_owned()]);
+    }
+    app.step_tick_for_test(2.0 / 60.0);
+    app.step_tick_for_test(3.0 / 60.0);
+}
+
+/// Deterministic in-memory scene: Settings → `AI 助手` BYOK / local LLM configuration tab.
+pub fn scene_design_settings_ai(app: &mut DesktopApp) {
+    scene_design_main(app);
+    app.app_state.shell_ui.settings_tab = SettingsTab::AiAssistant;
+    app.app_state.shell_ui.settings_open = true;
+    app.step_tick_for_test(2.0 / 60.0);
+    app.step_tick_for_test(3.0 / 60.0);
+    seed_ai_provider(app);
+    app.app_state.shell_ui.ai_settings.hydrated = false;
+    let projection = app.app_state.ai_provider.clone();
+    app.app_state.shell_ui.ai_settings.hydrate(&projection);
 }
 
 fn scene_sftp_sync_sample_plan(local_root: PathBuf) -> SftpSyncPlan {

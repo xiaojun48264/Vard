@@ -338,6 +338,7 @@ pub enum RightDrawerTab {
     Sftp,
     Tunnels,
     Snippets,
+    AiAssistant,
 }
 
 /// User theme preference; defaults to [`ThemeMode::System`] (follow OS appearance).
@@ -377,6 +378,7 @@ pub enum SettingsTab {
     Plugins,
     Binds,
     VaultSecurity,
+    AiAssistant,
     AboutUpdate,
 }
 
@@ -991,6 +993,7 @@ pub struct DesktopShellUi {
     pub ssh_key_manager: SshKeyManagerUiState,
     pub plugin_settings_ui: PluginSettingsFormState,
     pub keybinds_ui: KeybindsSettingsUiState,
+    pub ai_settings: Box<crate::ai_assistant::AiSettingsFormState>,
     pub client_import: crate::client_import::ClientImportUiState,
     pub recording_toast: Option<RecordingToastState>,
     pub ssh_diag_open: bool,
@@ -1032,6 +1035,7 @@ impl DesktopShellUi {
         self.ssh_key_manager.clear_transient();
         self.plugin_settings_ui.clear_transient();
         self.keybinds_ui.clear_transient();
+        self.ai_settings.clear_transient();
         self.client_import.close();
         if !self.vault_backup.in_flight {
             self.vault_backup.close();
@@ -2370,6 +2374,8 @@ pub struct SettingsModalProps<'a> {
     pub keybinds_ui: &'a KeybindsSettingsUiState,
     pub update_settings: &'a UpdateSettings,
     pub update_status: &'a UpdateStatusProjection,
+    pub ai_settings: &'a crate::ai_assistant::AiSettingsFormState,
+    pub ai_provider: &'a app_kernel::AiProviderProjection,
 }
 
 /// Bundled action callbacks dispatched from the 5-tab Settings modal.
@@ -2402,6 +2408,7 @@ pub struct SettingsModalCallbacks {
     pub on_cycle_deploy_host: fn(&mut DesktopApp, &mut Tx),
     pub on_request_delete_known_host: fn(&mut DesktopApp, usize, String, String, bool, &mut Tx),
     pub on_open_audit_view: fn(&mut DesktopApp, &mut Tx),
+    pub on_save_ai_settings: fn(&mut DesktopApp, &mut Tx),
     pub on_close: fn(&mut DesktopApp, &mut Tx),
 }
 
@@ -2435,6 +2442,8 @@ pub fn build_settings_modal(
         keybinds_ui,
         update_settings,
         update_status,
+        ai_settings,
+        ai_provider,
     } = props;
     let SettingsModalCallbacks {
         on_select_tab,
@@ -2464,6 +2473,7 @@ pub fn build_settings_modal(
         on_cycle_deploy_host,
         on_request_delete_known_host,
         on_open_audit_view,
+        on_save_ai_settings,
         on_close,
     } = callbacks;
     let on_select_theme = move |app: &mut DesktopApp, mode: ThemeMode, tx: &mut Tx| {
@@ -2477,7 +2487,8 @@ pub fn build_settings_modal(
         SettingsTab::Plugins => 1usize,
         SettingsTab::Binds => 2usize,
         SettingsTab::VaultSecurity => 3usize,
-        SettingsTab::AboutUpdate => 4usize,
+        SettingsTab::AiAssistant => 4usize,
+        SettingsTab::AboutUpdate => 5usize,
     };
     let nav_indicator = row()
         .key(SETTINGS_NAV_INDICATOR_KEY)
@@ -2548,6 +2559,11 @@ pub fn build_settings_modal(
             SettingsTab::VaultSecurity,
             SETTINGS_NAV_VAULT_KEY,
             "Vault 与安全",
+        ))
+        .child(nav_item(
+            SettingsTab::AiAssistant,
+            crate::ai_assistant::SETTINGS_NAV_AI_KEY,
+            "AI 助手",
         ))
         .child(nav_item(
             SettingsTab::AboutUpdate,
@@ -2680,6 +2696,7 @@ pub fn build_settings_modal(
         SettingsTab::Plugins => "插件与安全",
         SettingsTab::Binds => "快捷键",
         SettingsTab::VaultSecurity => "Vault 与安全",
+        SettingsTab::AiAssistant => "AI 助手",
         SettingsTab::AboutUpdate => "关于与更新",
     };
 
@@ -2818,6 +2835,12 @@ pub fn build_settings_modal(
         SettingsTab::AboutUpdate => {
             build_about_update_settings_tab(update_settings, update_status, tokens, on_update_command)
         }
+        SettingsTab::AiAssistant => crate::ai_assistant::build_ai_settings_tab(
+            ai_settings,
+            ai_provider,
+            tokens,
+            on_save_ai_settings,
+        ),
         SettingsTab::VaultSecurity => {
             let unlock_mode = vault_status.lock_state.effective_mode();
             let (mode_label, mode_desc, mode_bg, mode_fg) = match unlock_mode {

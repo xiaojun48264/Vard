@@ -220,6 +220,68 @@ fn default_command_alert_threshold_secs() -> u64 {
     DEFAULT_COMMAND_ALERT_THRESHOLD_SECS
 }
 
+fn default_ai_timeout_secs() -> u64 {
+    app_kernel::DEFAULT_AI_TIMEOUT_SECS
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Encrypted **Vault** AI provider settings: non-secret connection fields plus the API key stored
+/// only inside the encrypted Vault payload (redacted `Debug`, zeroized on drop).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultAiSettings {
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default = "default_ai_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_true")]
+    pub include_pane_context: bool,
+    #[serde(default)]
+    pub api_key: SecretString,
+}
+
+impl Default for VaultAiSettings {
+    fn default() -> Self {
+        Self {
+            base_url: String::new(),
+            model: String::new(),
+            timeout_secs: default_ai_timeout_secs(),
+            include_pane_context: true,
+            api_key: SecretString::default(),
+        }
+    }
+}
+
+impl VaultAiSettings {
+    /// Projects non-secret settings plus whether an API key is stored.
+    pub fn projection(&self) -> app_kernel::AiProviderProjection {
+        app_kernel::AiProviderProjection {
+            settings: self.provider_settings(),
+            has_api_key: !self.api_key.is_empty(),
+        }
+    }
+
+    /// Projects non-secret persisted provider settings.
+    pub fn provider_settings(&self) -> app_kernel::AiProviderSettings {
+        app_kernel::AiProviderSettings {
+            base_url: self.base_url.clone(),
+            model: self.model.clone(),
+            timeout_secs: self.timeout_secs,
+            include_pane_context: self.include_pane_context,
+        }
+    }
+}
+
+impl Zeroize for VaultAiSettings {
+    fn zeroize(&mut self) {
+        self.api_key.zeroize();
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultSettings {
     /// Optional idle auto-lock timeout in seconds (applies to both OS Keyring and Argon2id modes;
@@ -269,6 +331,9 @@ pub struct VaultSettings {
     /// Persisted non-secret sync target configuration (never stores credentials or passphrases).
     #[serde(default)]
     pub sync_target: Option<app_kernel::VaultSyncTargetSettings>,
+    /// Persisted BYOK / local LLM assistant settings including the encrypted API key.
+    #[serde(default)]
+    pub ai: VaultAiSettings,
 }
 
 impl Default for VaultSettings {
@@ -288,6 +353,7 @@ impl Default for VaultSettings {
             osc52_clipboard_policy: Osc52ClipboardPolicy::default(),
             desktop_notify_on_command_finish: true,
             sync_target: None,
+            ai: VaultAiSettings::default(),
         }
     }
 }
@@ -628,6 +694,7 @@ impl Zeroize for VaultData {
         self.snippets.clear();
         self.tunnels.clear();
         self.workspace_presets.clear();
+        self.settings.ai.zeroize();
     }
 }
 
@@ -635,10 +702,6 @@ impl Drop for VaultData {
     fn drop(&mut self) {
         self.zeroize();
     }
-}
-
-fn default_true() -> bool {
-    true
 }
 
 mod host_id_serde {

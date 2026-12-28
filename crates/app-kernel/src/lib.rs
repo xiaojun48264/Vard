@@ -1,9 +1,20 @@
 //! Core domain IDs, read-only summary projections, narrow dynamic `*Host` seams (ADR-0003),
 //! `AppCommand`/`AppEvent` queues, and the compile-time `Bind` shortcut whitelist.
 
+pub mod ai;
 pub mod audit;
 mod binds;
 pub mod layout;
+
+pub use ai::{
+    AiChatMessage, AiChatRole, AiContextChip, AiContextChipKind, AiProviderProjection,
+    AiProviderSettings, AiRedactionReport, AiSelectionMode, DEFAULT_AI_TIMEOUT_SECS,
+    MAX_AI_CHIP_CONTENT_CHARS, MAX_AI_COMMAND_CHARS, MAX_AI_CONTEXT_CHARS, MAX_AI_CONTEXT_CHIPS,
+    MAX_AI_CONVERSATION_MESSAGES, MAX_AI_MESSAGE_CHARS, MAX_AI_PROPOSED_COMMANDS,
+    MAX_AI_RESPONSE_CHARS, MAX_AI_TIMEOUT_SECS, MIN_AI_TIMEOUT_SECS, RedactedText,
+    ai_chat_completions_url, extract_proposed_commands, redact_sensitive_text, sanitize_ai_command,
+    validate_ai_base_url, validate_ai_provider_settings,
+};
 
 pub use binds::{
     Bind, BindAction, BindLayer, DEFAULT_BINDS, KeyChord, KeyRouteOutcome, KeySpec,
@@ -214,6 +225,12 @@ pub enum SelectionExtractPurpose {
     SearchInFind,
     /// Open the Snippets editor pre-filled with the extracted text (without modifying clipboard).
     SaveAsSnippet,
+    /// Inline `解释` request from the terminal selection popover.
+    AiExplain,
+    /// Inline `修复` request from the terminal selection popover.
+    AiFix,
+    /// Attach the extracted terminal selection to the right-drawer AI assistant context chips.
+    AiAttachToAssistant,
 }
 
 /// Commands emitted by Tier-2 features and routed centrally by `apps/desktop` during `React`.
@@ -783,6 +800,34 @@ pub enum AppCommand {
     ApplyStagedUpdateAndRestart,
     /// Persists updated [`UpdateSettings`] in the **Vault** and synchronizes the updater runtime.
     UpdateSettingsChanged(UpdateSettings),
+    /// Validates and persists BYOK / local LLM provider settings and the encrypted API key inside
+    /// the **Vault** (`None` API key preserves the stored key unless `clear_api_key` is set).
+    SetAiProviderSettings {
+        base_url: String,
+        model: String,
+        timeout_secs: u64,
+        include_pane_context: bool,
+        api_key: Option<RedactedString>,
+        clear_api_key: bool,
+    },
+    /// Toggles the dedicated `AI 助手` tab in the unified right tool drawer.
+    ToggleAiAssistantPanel,
+    /// Fill-only insertion of an AI-proposed command into the target **Pane** command line.
+    ///
+    /// Never appends `\r`/`\n`, never auto-executes, and is routed through **Danger Guard** and
+    /// the per-**Pane** read-only lock before any PTY bytes are transmitted (Red Line #6).
+    AiFillCommand {
+        pane_id: Option<PaneId>,
+        command: String,
+    },
+    /// Cancels the active right-drawer AI assistant streaming request.
+    AiCancelRequest,
+    /// Removes one structured context chip from the AI assistant composer.
+    AiRemoveContextChip {
+        id: u64,
+    },
+    /// Clears the right-drawer AI assistant conversation and context chips.
+    AiClearConversation,
 }
 
 /// Observable events produced during a tick cycle for telemetry, UI feedback, and deterministic tests.
