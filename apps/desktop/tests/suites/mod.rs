@@ -1,3 +1,4 @@
+mod adjacent_session_seams;
 mod ai_assistant_seams;
 mod ai_mock_server;
 mod ai_runtime_seams;

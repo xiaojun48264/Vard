@@ -29,6 +29,7 @@ use tokio::sync::oneshot;
 use vt_core::{Cell, CellStyle, CursorSnapshot, RenderSnapshot, Rgb, ViewportGrid, ViewportRow};
 
 use crate::DesktopApp;
+use crate::adjacent_session::{AdjacentSessionModalState, AdjacentSessionMode};
 use crate::tick::TickInput;
 use crate::ui_overlays::{
     ConnectionUiStage, DeleteConfirmState, PendingDeleteTarget, PluginTrustDialogState,
@@ -66,6 +67,11 @@ pub static HEADLESS_SCENES: &[HeadlessSceneEntry] = &[
     ("design-drawer-snippets", scene_design_drawer_snippets),
     ("design-drawer-fleet", scene_design_drawer_fleet),
     ("fleet-danger-confirm", scene_fleet_danger_confirm),
+    (
+        "adjacent-container-session",
+        scene_adjacent_container_session,
+    ),
+    ("adjacent-serial-session", scene_adjacent_serial_session),
     ("design-conn-connecting", scene_design_conn_connecting),
     ("design-conn-failed", scene_design_conn_failed),
     ("design-palette", scene_design_palette),
@@ -1394,6 +1400,31 @@ pub fn scene_design_drawer_fleet(app: &mut DesktopApp) {
         });
     }
     app.app_state.shell_ui.right_drawer_tab = Some(crate::ui_overlays::RightDrawerTab::Fleet);
+    app.step_tick_for_test(1.0 / 60.0);
+}
+
+pub fn scene_adjacent_container_session(app: &mut DesktopApp) {
+    scene_design_main(app);
+    let mut modal = AdjacentSessionModalState::new(AdjacentSessionMode::Container);
+    modal.container_kind = ssh_core::ContainerExecKind::Kubernetes;
+    modal.container_target_edit = rune::TextEdit::new("prod-api-7f9c");
+    modal.namespace_edit = rune::TextEdit::new("prod");
+    modal.container_name_edit = rune::TextEdit::new("api");
+    modal.command_edit = rune::TextEdit::new("/bin/sh");
+    app.app_state.shell_ui.adjacent_session = Some(modal);
+    app.step_tick_for_test(1.0 / 60.0);
+}
+
+pub fn scene_adjacent_serial_session(app: &mut DesktopApp) {
+    scene_design_main(app);
+    let mut modal = AdjacentSessionModalState::new(AdjacentSessionMode::Serial);
+    modal.serial_port_edit = rune::TextEdit::new(if cfg!(windows) {
+        "COM3"
+    } else {
+        "/dev/ttyUSB0"
+    });
+    modal.flow_control = ssh_core::SerialFlowControl::Software;
+    app.app_state.shell_ui.adjacent_session = Some(modal);
     app.step_tick_for_test(1.0 / 60.0);
 }
 

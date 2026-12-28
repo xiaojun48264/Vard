@@ -4,15 +4,17 @@
 //! This keeps `docker exec -it` and `kubectl exec -it` inside the existing VT Worker contract,
 //! `.cast` tap, Danger Guard, and Pane teardown path without adding a Tier-2 crate.
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use bytes::Bytes;
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TryRecvError;
 use vt_core::{PTY_OUTPUT_CHANNEL_CAPACITY, PtyOutbound};
 
 use crate::error::SshError;
@@ -238,15 +240,42 @@ impl SerialConsole {
         config: SerialConfig,
     ) -> Result<(Self, mpsc::Receiver<Bytes>, mpsc::Sender<PtyOutbound>), SshError> {
         config.validate()?;
-        let reader = OpenOptions::new().read(true).open(&config.port_name)?;
+        let path = serial_port_open_path(&config.port_name);
+        let mut options = OpenOptions::new();
+        options.read(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOCTTY);
+        }
+        let reader = options.open(&path)?;
+        configure_serial_port(&reader, &config)?;
         let writer = reader.try_clone()?;
-        Self::spawn_io(reader, writer, config.port_name.display().to_string())
+        Self::spawn_io_inner(
+            reader,
+            writer,
+            config.port_name.display().to_string(),
+            false,
+        )
     }
 
     pub fn spawn_io<R, W>(
+        reader: R,
+        writer: W,
+        label: String,
+    ) -> Result<(Self, mpsc::Receiver<Bytes>, mpsc::Sender<PtyOutbound>), SshError>
+    where
+        R: Read + Send + 'static,
+        W: Write + Send + 'static,
+    {
+        Self::spawn_io_inner(reader, writer, label, true)
+    }
+
+    fn spawn_io_inner<R, W>(
         mut reader: R,
         mut writer: W,
         label: String,
+        zero_read_is_eof: bool,
     ) -> Result<(Self, mpsc::Receiver<Bytes>, mpsc::Sender<PtyOutbound>), SshError>
     where
         R: Read + Send + 'static,
@@ -262,7 +291,8 @@ impl SerialConsole {
                 let mut buffer = vec![0; STREAM_CHUNK_BYTES];
                 while !reader_stop.load(Ordering::Acquire) {
                     match reader.read(&mut buffer) {
-                        Ok(0) => break,
+                        Ok(0) if zero_read_is_eof => break,
+                        Ok(0) => continue,
                         Ok(size) => {
                             if tx_out
                                 .blocking_send(Bytes::copy_from_slice(&buffer[..size]))
@@ -271,6 +301,7 @@ impl SerialConsole {
                                 break;
                             }
                         }
+                        Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
                     }
                 }
@@ -280,17 +311,21 @@ impl SerialConsole {
         let writer_thread = thread::Builder::new()
             .name("vard-serial-write".to_owned())
             .spawn(move || {
-                while let Some(message) = rx_in.blocking_recv() {
+                loop {
                     if writer_stop.load(Ordering::Acquire) {
                         break;
                     }
-                    if let PtyOutbound::Bytes(bytes) = message
-                        && writer.write_all(&bytes).is_err()
-                    {
-                        break;
-                    }
-                    if writer.flush().is_err() {
-                        break;
+                    match rx_in.try_recv() {
+                        Ok(PtyOutbound::Bytes(bytes)) => {
+                            if writer.write_all(&bytes).is_err() || writer.flush().is_err() {
+                                break;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(TryRecvError::Empty) => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(TryRecvError::Disconnected) => break,
                     }
                 }
             })
@@ -341,5 +376,279 @@ impl Drop for SerialConsole {
                     }
                 });
         }
+    }
+}
+
+fn serial_port_open_path(port: &Path) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let raw = port.to_string_lossy();
+        if raw.to_ascii_uppercase().starts_with("COM") && !raw.starts_with(r"\\.\") {
+            return PathBuf::from(format!(r"\\.\{raw}"));
+        }
+    }
+    port.to_path_buf()
+}
+
+#[cfg(windows)]
+fn configure_serial_port(file: &File, config: &SerialConfig) -> Result<(), SshError> {
+    serial_platform::apply(file, config)
+}
+
+#[cfg(unix)]
+fn configure_serial_port(file: &File, config: &SerialConfig) -> Result<(), SshError> {
+    serial_platform::apply(file, config)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn configure_serial_port(_file: &File, _config: &SerialConfig) -> Result<(), SshError> {
+    Err(SshError::LocalPty("当前平台不支持本地串口配置".to_owned()))
+}
+
+#[cfg(windows)]
+mod serial_platform {
+    use std::os::windows::io::AsRawHandle;
+
+    use windows_sys::Win32::Devices::Communication::{
+        COMMTIMEOUTS, DCB, EVENPARITY, GetCommState, NOPARITY, ODDPARITY, ONESTOPBIT, SetCommState,
+        SetCommTimeouts, TWOSTOPBITS,
+    };
+
+    use super::*;
+
+    const F_BINARY: u32 = 1 << 0;
+    const F_PARITY: u32 = 1 << 1;
+    const F_OUTX_CTS_FLOW: u32 = 1 << 2;
+    const F_DTR_MASK: u32 = 0b11 << 4;
+    const F_DTR_ENABLE: u32 = 0b01 << 4;
+    const F_OUT_X: u32 = 1 << 8;
+    const F_IN_X: u32 = 1 << 9;
+    const F_RTS_MASK: u32 = 0b11 << 12;
+    const F_RTS_ENABLE: u32 = 0b01 << 12;
+    const F_RTS_HANDSHAKE: u32 = 0b10 << 12;
+
+    pub(super) fn apply(file: &File, config: &SerialConfig) -> Result<(), SshError> {
+        let handle = file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+        let mut dcb = unsafe { std::mem::zeroed::<DCB>() };
+        if unsafe { GetCommState(handle, &mut dcb) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        fill_dcb(&mut dcb, config);
+        if unsafe { SetCommState(handle, &dcb) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let timeouts = COMMTIMEOUTS {
+            ReadIntervalTimeout: u32::MAX,
+            ReadTotalTimeoutMultiplier: 0,
+            ReadTotalTimeoutConstant: 100,
+            WriteTotalTimeoutMultiplier: 0,
+            WriteTotalTimeoutConstant: 1000,
+        };
+        if unsafe { SetCommTimeouts(handle, &timeouts) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn fill_dcb(dcb: &mut DCB, config: &SerialConfig) {
+        dcb.DCBlength = std::mem::size_of::<DCB>() as u32;
+        dcb.BaudRate = config.baud_rate;
+        dcb.ByteSize = config.data_bits as u8;
+        dcb.Parity = match config.parity {
+            SerialParity::None => NOPARITY,
+            SerialParity::Odd => ODDPARITY,
+            SerialParity::Even => EVENPARITY,
+        };
+        dcb.StopBits = match config.stop_bits {
+            SerialStopBits::One => ONESTOPBIT,
+            SerialStopBits::Two => TWOSTOPBITS,
+        };
+        let mut flags = dcb._bitfield;
+        flags &=
+            !(F_BINARY | F_PARITY | F_OUTX_CTS_FLOW | F_DTR_MASK | F_OUT_X | F_IN_X | F_RTS_MASK);
+        flags |= F_BINARY | F_DTR_ENABLE;
+        if config.parity != SerialParity::None {
+            flags |= F_PARITY;
+        }
+        match config.flow_control {
+            SerialFlowControl::None => {
+                flags |= F_RTS_ENABLE;
+            }
+            SerialFlowControl::Software => {
+                flags |= F_OUT_X | F_IN_X | F_RTS_ENABLE;
+                dcb.XonLim = 2048;
+                dcb.XoffLim = 512;
+                dcb.XonChar = 0x11;
+                dcb.XoffChar = 0x13;
+            }
+            SerialFlowControl::Hardware => {
+                flags |= F_OUTX_CTS_FLOW | F_RTS_HANDSHAKE;
+            }
+        }
+        dcb._bitfield = flags;
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        fn config(
+            parity: SerialParity,
+            stop_bits: SerialStopBits,
+            flow: SerialFlowControl,
+        ) -> SerialConfig {
+            SerialConfig {
+                port_name: PathBuf::from(r"\\.\COM1"),
+                baud_rate: 115_200,
+                data_bits: SerialDataBits::Eight,
+                parity,
+                stop_bits,
+                flow_control: flow,
+            }
+        }
+
+        #[test]
+        fn dcb_mapping_applies_8n1_and_hardware_flow() {
+            let mut dcb = unsafe { std::mem::zeroed::<DCB>() };
+            fill_dcb(
+                &mut dcb,
+                &config(
+                    SerialParity::None,
+                    SerialStopBits::One,
+                    SerialFlowControl::Hardware,
+                ),
+            );
+            assert_eq!(dcb.DCBlength, std::mem::size_of::<DCB>() as u32);
+            assert_eq!(dcb.BaudRate, 115_200);
+            assert_eq!(dcb.ByteSize, 8);
+            assert_eq!(dcb.Parity, NOPARITY);
+            assert_eq!(dcb.StopBits, ONESTOPBIT);
+            assert_ne!(dcb._bitfield & F_BINARY, 0);
+            assert_eq!(dcb._bitfield & F_PARITY, 0);
+            assert_ne!(dcb._bitfield & F_OUTX_CTS_FLOW, 0);
+            assert_eq!(dcb._bitfield & F_RTS_MASK, F_RTS_HANDSHAKE);
+            assert_eq!(dcb._bitfield & (F_OUT_X | F_IN_X), 0);
+        }
+
+        #[test]
+        fn dcb_mapping_applies_even_parity_two_stop_and_software_flow() {
+            let mut dcb = unsafe { std::mem::zeroed::<DCB>() };
+            fill_dcb(
+                &mut dcb,
+                &config(
+                    SerialParity::Even,
+                    SerialStopBits::Two,
+                    SerialFlowControl::Software,
+                ),
+            );
+            assert_eq!(dcb.Parity, EVENPARITY);
+            assert_eq!(dcb.StopBits, TWOSTOPBITS);
+            assert_ne!(dcb._bitfield & F_PARITY, 0);
+            assert_ne!(dcb._bitfield & F_OUT_X, 0);
+            assert_ne!(dcb._bitfield & F_IN_X, 0);
+            assert_eq!(dcb.XonChar, 0x11);
+            assert_eq!(dcb.XoffChar, 0x13);
+            assert_eq!(dcb._bitfield & F_RTS_MASK, F_RTS_ENABLE);
+        }
+    }
+}
+
+#[cfg(unix)]
+mod serial_platform {
+    use std::os::unix::io::AsRawFd;
+
+    use super::*;
+
+    fn baud_constant(rate: u32) -> Result<libc::speed_t, SshError> {
+        Ok(match rate {
+            110 => libc::B110,
+            300 => libc::B300,
+            600 => libc::B600,
+            1200 => libc::B1200,
+            2400 => libc::B2400,
+            4800 => libc::B4800,
+            9600 => libc::B9600,
+            19200 => libc::B19200,
+            38400 => libc::B38400,
+            57600 => libc::B57600,
+            115200 => libc::B115200,
+            other => {
+                return Err(SshError::LocalPty(format!("不支持的串口波特率：{other}")));
+            }
+        })
+    }
+
+    pub(super) fn apply(file: &File, config: &SerialConfig) -> Result<(), SshError> {
+        let fd = file.as_raw_fd();
+        let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+        if unsafe { libc::tcgetattr(fd, termios.as_mut_ptr()) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let mut termios = unsafe { termios.assume_init() };
+        termios.c_iflag &= !(libc::IGNBRK
+            | libc::BRKINT
+            | libc::PARMRK
+            | libc::ISTRIP
+            | libc::INLCR
+            | libc::IGNCR
+            | libc::ICRNL
+            | libc::IXON
+            | libc::IXOFF
+            | libc::IXANY);
+        termios.c_oflag &= !libc::OPOST;
+        termios.c_lflag &= !(libc::ECHO | libc::ECHONL | libc::ICANON | libc::ISIG | libc::IEXTEN);
+        termios.c_cflag &= !(libc::CSIZE | libc::PARENB | libc::PARODD | libc::CSTOPB);
+        termios.c_cflag |= libc::CLOCAL | libc::CREAD;
+        termios.c_cflag |= match config.data_bits {
+            SerialDataBits::Five => libc::CS5,
+            SerialDataBits::Six => libc::CS6,
+            SerialDataBits::Seven => libc::CS7,
+            SerialDataBits::Eight => libc::CS8,
+        };
+        if config.parity != SerialParity::None {
+            termios.c_cflag |= libc::PARENB;
+            if config.parity == SerialParity::Odd {
+                termios.c_cflag |= libc::PARODD;
+            }
+        }
+        if config.stop_bits == SerialStopBits::Two {
+            termios.c_cflag |= libc::CSTOPB;
+        }
+        match config.flow_control {
+            SerialFlowControl::None => {}
+            SerialFlowControl::Software => {
+                termios.c_iflag |= libc::IXON | libc::IXOFF | libc::IXANY;
+            }
+            SerialFlowControl::Hardware => {
+                #[cfg(any(
+                    target_os = "linux",
+                    target_os = "android",
+                    target_os = "freebsd",
+                    target_os = "netbsd",
+                    target_os = "openbsd",
+                    target_os = "dragonfly"
+                ))]
+                {
+                    termios.c_cflag |= libc::CRTSCTS;
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    termios.c_cflag |= libc::CCTS_OFLOW | libc::CRTS_IFLOW;
+                }
+            }
+        }
+        termios.c_cc[libc::VTIME] = 1;
+        termios.c_cc[libc::VMIN] = 0;
+        let speed = baud_constant(config.baud_rate)?;
+        if unsafe { libc::cfsetispeed(&mut termios, speed) } != 0
+            || unsafe { libc::cfsetospeed(&mut termios, speed) } != 0
+        {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &termios) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let _ = unsafe { libc::tcflush(fd, libc::TCIOFLUSH) };
+        Ok(())
     }
 }

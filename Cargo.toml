@@ -51,6 +51,8 @@ russh-sftp = "4.0.0"
 thiserror = "2"
 tokio = { version = "1", default-features = false, features = ["sync"] }
 windows-sys = { version = "0.61.2", features = [
+    "Win32_Devices_Communication",
+    "Win32_Devices_SerialCommunication",
     "Win32_Foundation",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",

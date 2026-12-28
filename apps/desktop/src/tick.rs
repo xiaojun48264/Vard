@@ -33,8 +33,8 @@ use plugin_runtime::{
 };
 use rune_kit::shell::{PaneState, TabDragState};
 use ssh_core::{
-    AuthChallenge, FleetBatchRequest, FleetTarget, NetworkRecoveryEvent, SshEvent, TransportKey,
-    TransportSessionState,
+    AuthChallenge, ContainerExecConfig, FleetBatchRequest, FleetTarget, NetworkRecoveryEvent,
+    SerialConfig, SshEvent, TransportKey, TransportSessionState,
 };
 use vt_core::{
     GridPos, KeyEncoder, MouseButton, PtyOutbound, TerminalKey, TerminalModifiers,
@@ -110,6 +110,8 @@ pub enum TickInput {
     SyncVault {
         test: bool,
     },
+    OpenContainerExec(ContainerExecConfig),
+    OpenSerial(SerialConfig),
     PaneFind {
         pane_id: PaneId,
         action: TerminalFindAction,
@@ -428,6 +430,19 @@ pub trait TickHost:
     /// Opens a native OS local shell **Tab** (`ConPTY` / `openpty`) tagged `本地终端`.
     fn open_local_shell_tab(&mut self) -> Result<OpenHostPaneOutcome, String> {
         Err("opening local shell tab is not supported by this host".to_owned())
+    }
+
+    /// Opens an interactive container exec **Tab** (`docker exec -it` / `kubectl exec -it`).
+    fn open_container_exec_tab(
+        &mut self,
+        _config: ContainerExecConfig,
+    ) -> Result<OpenHostPaneOutcome, String> {
+        Err("opening container exec tab is not supported by this host".to_owned())
+    }
+
+    /// Opens a local serial console **Tab** over background reader/writer threads.
+    fn open_serial_tab(&mut self, _config: SerialConfig) -> Result<OpenHostPaneOutcome, String> {
+        Err("opening serial tab is not supported by this host".to_owned())
     }
 
     /// Creates a new **Tab** reproducing the exact split-pane topology from `preset` and connects
@@ -1214,6 +1229,7 @@ impl AppState {
             || self.shell_ui.plugin_trust_dialog.is_some()
             || self.shell_ui.update_restart_confirm.is_some()
             || self.shell_ui.workspace_preset_modal.is_some()
+            || self.shell_ui.adjacent_session.is_some()
             || self.shell_ui.client_import.is_open()
             || self.shell_ui.vault_backup.is_open()
             || self.shell_ui.settings_open
@@ -2342,6 +2358,13 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                         state.shell_ui.client_import.close();
                     }
                     true
+                } else if state.shell_ui.adjacent_session.is_some() {
+                    // Adjacent transport creation modal traps all keys; Escape closes safely.
+                    host.record_vault_activity(frame.now_secs);
+                    if key == TerminalKey::Escape {
+                        state.shell_ui.adjacent_session = None;
+                    }
+                    true
                 } else if state.fleet_ui.pending_request.is_some() {
                     // Fleet Danger Guard pre-flight confirmation traps all keys; Escape cancels,
                     // Enter never auto-confirms.
@@ -3125,6 +3148,38 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 if state.window_focused != focused {
                     state.window_focused = focused;
                     changed = true;
+                }
+            }
+            TickInput::OpenContainerExec(config) => {
+                if vault_unlocked {
+                    host.record_vault_activity(frame.now_secs);
+                    match host.open_container_exec_tab(config) {
+                        Ok(out) => {
+                            changed |= apply_adjacent_terminal_tab_opened(state, host, out);
+                        }
+                        Err(err) => {
+                            if let Some(modal) = state.shell_ui.adjacent_session.as_mut() {
+                                modal.error = Some(err);
+                            }
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            TickInput::OpenSerial(config) => {
+                if vault_unlocked {
+                    host.record_vault_activity(frame.now_secs);
+                    match host.open_serial_tab(config) {
+                        Ok(out) => {
+                            changed |= apply_adjacent_terminal_tab_opened(state, host, out);
+                        }
+                        Err(err) => {
+                            if let Some(modal) = state.shell_ui.adjacent_session.as_mut() {
+                                modal.error = Some(err);
+                            }
+                            changed = true;
+                        }
+                    }
                 }
             }
             TickInput::SyncVault { test } => {
@@ -4031,6 +4086,52 @@ fn focus_pane_and_sync_visibility(
         sync_right_drawer_for_active_tab(state, host);
     }
     tab_changed
+}
+
+/// Applies the shared Pane/Tab wiring after opening a Container Exec or Serial **Pane**.
+fn apply_adjacent_terminal_tab_opened(
+    state: &mut AppState,
+    host: &mut dyn TickHost,
+    out: OpenHostPaneOutcome,
+) -> bool {
+    let appearance = state.terminal_appearance.clone();
+    state.terminals.insert(
+        out.pane_id,
+        TerminalSurfaceState::with_initial_state_and_appearance(
+            out.pane_id,
+            true,
+            true,
+            appearance.clone(),
+        ),
+    );
+    let _ = host.send_vt_control(
+        out.pane_id,
+        VtControl::ApplyAppearance(Box::new(vt_appearance_config_from(&appearance))),
+    );
+    apply_visibility_diff(state, host, &out.visibility);
+    sync_layout_projection(state, host);
+    sync_focus_flags(state, Some(out.pane_id));
+    host.mark_layout_dirty();
+    state.shell_ui.launch_mode = false;
+    state.shell_ui.connection_stage = None;
+    state.shell_ui.adjacent_session = None;
+    init_new_tab_right_drawer(state, host, out.tab_id);
+    TerminalHost::emit_event(
+        host,
+        AppEvent::TabCreated {
+            tab_id: out.tab_id,
+            pane_id: out.pane_id,
+        },
+    );
+    TerminalHost::emit_event(
+        host,
+        AppEvent::HostPaneOpened {
+            host_id: out.host_id,
+            tab_id: out.tab_id,
+            pane_id: out.pane_id,
+        },
+    );
+    true
 }
 
 fn apply_opened_host_pane(

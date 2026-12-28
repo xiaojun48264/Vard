@@ -9,6 +9,7 @@
 
 #![deny(unsafe_code)]
 
+pub mod adjacent_session;
 pub mod ai_assistant;
 pub mod ai_runtime;
 pub mod audit;
@@ -105,6 +106,7 @@ pub const TAB_STRIP_KEY: &str = "vard-tab-strip";
 pub const WORKSPACE_BAR_KEY: &str = "vard-workspace-bar";
 pub const NEW_TAB_BUTTON_KEY: &str = "vard-new-tab-btn";
 pub const TOPBAR_LOCAL_SHELL_BTN_KEY: &str = "vard-topbar-local-shell-btn";
+pub const TOPBAR_ADJACENT_SESSION_BTN_KEY: &str = "vard-topbar-adjacent-session-btn";
 pub const SPLIT_H_BUTTON_KEY: &str = "vard-split-h-btn";
 pub const SPLIT_V_BUTTON_KEY: &str = "vard-split-v-btn";
 pub const VAULT_LOCK_BUTTON_KEY: &str = "vard-vault-lock-btn";
@@ -2107,11 +2109,40 @@ fn build_workspace_tab_bar(
                 .single_line(),
         );
 
+    let adjacent_session_btn = el()
+        .key(TOPBAR_ADJACENT_SESSION_BTN_KEY)
+        .role("button")
+        .label("新建容器或串口会话")
+        .no_window_drag()
+        .h(24.0)
+        .px(7.0)
+        .gap(4.0)
+        .radius(5.0)
+        .items_center()
+        .justify_center()
+        .fill(Color::TRANSPARENT)
+        .hover_fill(tokens.hover_bg)
+        .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+            app.app_state.shell_ui.close_all_popovers();
+            app.app_state.shell_ui.adjacent_session =
+                Some(crate::adjacent_session::AdjacentSessionModalState::new(
+                    crate::adjacent_session::AdjacentSessionMode::Container,
+                ));
+            tx.instant();
+        })
+        .child(
+            text("容器 / 串口")
+                .font(TextStyle::new(11.0, 500.0))
+                .color(tokens.fg_secondary)
+                .single_line(),
+        );
+
     let mut actions = row()
         .gap(4.0)
         .items_center()
         .child(cmdk_pill)
         .child(local_shell_btn)
+        .child(adjacent_session_btn)
         .child(split_h_btn)
         .child(split_v_btn)
         .child(v_divider(tokens, 16.0))
@@ -4441,6 +4472,13 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                     app.app_state.shell_ui.launch_mode = false;
                     app.dispatch_input(TickInput::Command(AppCommand::OpenLocalShellTab), tx);
                 },
+                |app: &mut DesktopApp, tx: &mut Tx| {
+                    app.app_state.shell_ui.adjacent_session =
+                        Some(crate::adjacent_session::AdjacentSessionModalState::new(
+                            crate::adjacent_session::AdjacentSessionMode::Container,
+                        ));
+                    tx.instant();
+                },
             )
         } else if let Some(stage) = app
             .app_state
@@ -5366,6 +5404,11 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
     // Overlay layer 7c: Fleet Batch Run Danger Guard pre-flight confirmation.
     if app.app_state.fleet_ui.pending_request.is_some() {
         build_fleet_confirm_overlay(app, tokens, &mut overlays);
+    }
+
+    // Overlay layer 7d: Container Exec / Serial Session creation modal.
+    if app.app_state.shell_ui.adjacent_session.is_some() {
+        crate::adjacent_session::build_adjacent_session_modal(app, tokens, &mut overlays);
     }
 
     // Overlay layer 8: Danger Guard Dialog (highest safety priority).
