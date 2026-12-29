@@ -37,22 +37,20 @@ impl From<io::Error> for FsGuardError {
 /// Returns `true` if `meta` describes a symbolic link or (on Windows) an NTFS directory junction /
 /// mount-point reparse point.
 pub fn is_symlink_or_junction(meta: &Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt as _;
         const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
         let attrs = meta.file_attributes();
-        if (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
-            == (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
-        {
-            return true;
-        }
+        meta.file_type().is_symlink()
+            || (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
+                == (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)
     }
-    false
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 /// Verifies via `std::fs::canonicalize` that `target` resolves inside (or equal to) `root`.

@@ -2793,12 +2793,8 @@ pub(crate) fn build_pane_element(
                         tx.instant();
                         return true;
                     }
-                    if ((ev.mods.ctrl && ev.mods.shift) || ev.mods.logo)
+                    ((ev.mods.ctrl && ev.mods.shift) || ev.mods.logo)
                         && matches!(&ev.key, Key::Text(s) if s.eq_ignore_ascii_case("f"))
-                    {
-                        return true;
-                    }
-                    false
                 })
                 .build(&tokens.kit)
         }),
