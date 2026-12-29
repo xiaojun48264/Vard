@@ -1,0 +1,10 @@
+{
+  "id": "official-nginx-highlighter",
+  "name": "Nginx 日志高亮",
+  "version": "1.0.0",
+  "api_version": 1,
+  "entry": "index.js",
+  "capabilities": ["log-highlighter"],
+  "priority": 110,
+  "description": "Nginx 访问/错误日志：请求方法、路径、上游耗时与状态码着色。"
+}

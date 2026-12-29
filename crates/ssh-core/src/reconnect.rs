@@ -11,6 +11,8 @@ pub const DEFAULT_KEEPALIVE_MAX: usize = 3;
 pub const DEFAULT_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
 /// Default maximum capped exponential backoff delay between automatic retries.
 pub const DEFAULT_MAX_BACKOFF: Duration = Duration::from_secs(30);
+/// Default `tmux` session name used when `tmux_control_mode` is enabled without an explicit name.
+pub const DEFAULT_TMUX_CONTROL_SESSION: &str = "main";
 
 /// Configures automatic exponential-backoff reconnect for an established **Transport Session**
 /// after an unexpected disconnect or KeepAlive timeout.
@@ -91,8 +93,61 @@ impl ReconnectPolicy {
 /// Builds a POSIX-safe `tmux attach || tmux new` command terminated with `\n` for a **Host** that
 /// explicitly opted into `auto_tmux_session`.
 pub fn build_tmux_attach_command(session_name: &str) -> String {
-    let quoted = posix_single_quote(session_name);
+    let quoted = app_kernel::shell_single_quote(session_name);
     format!("tmux attach -t {quoted} || tmux new -s {quoted}\n")
+}
+
+/// Builds a POSIX-safe `tmux -CC` control-mode attach command terminated with `\n`.
+///
+/// Used when a **Host** opts into native `tmux` Tab/Pane mapping; re-attaches the same session on
+/// reconnect without disturbing the remote `tmux` server.
+pub fn build_tmux_control_attach_command(session_name: &str) -> String {
+    let quoted = app_kernel::shell_single_quote(session_name);
+    format!("tmux -CC attach -t {quoted} || tmux -CC new -s {quoted}\n")
+}
+
+/// Builds a POSIX-safe initial shell command combining optional workspace preset `initial_dir`,
+/// optional `auto_tmux_session`, and `tmux -CC` control-mode opt-in.
+/// Rejects control characters (`\0`, `\r`, `\n`) in `initial_dir` and session names.
+pub fn build_initial_shell_command_with_tmux_control(
+    initial_dir: Option<&str>,
+    auto_tmux_session: Option<&str>,
+    tmux_control_mode: bool,
+) -> Option<String> {
+    let clean_dir = initial_dir
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && !d.chars().any(|c| c.is_control()));
+    let clean_tmux = auto_tmux_session
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()));
+    if tmux_control_mode {
+        let session = clean_tmux.unwrap_or(DEFAULT_TMUX_CONTROL_SESSION);
+        let qsession = app_kernel::shell_single_quote(session);
+        return Some(match clean_dir {
+            Some(dir) => {
+                let qdir = app_kernel::shell_single_quote(dir);
+                format!(
+                    "cd -- {qdir} && (tmux -CC attach -t {qsession} || tmux -CC new -s {qsession} -c {qdir})\n"
+                )
+            }
+            None => build_tmux_control_attach_command(session),
+        });
+    }
+    match (clean_dir, clean_tmux) {
+        (Some(dir), Some(tmux)) => {
+            let qdir = app_kernel::shell_single_quote(dir);
+            let qtmux = app_kernel::shell_single_quote(tmux);
+            Some(format!(
+                "cd -- {qdir} && (tmux attach -t {qtmux} || tmux new -s {qtmux} -c {qdir})\n"
+            ))
+        }
+        (Some(dir), None) => {
+            let qdir = app_kernel::shell_single_quote(dir);
+            Some(format!("cd -- {qdir}\n"))
+        }
+        (None, Some(tmux)) => Some(build_tmux_attach_command(tmux)),
+        (None, None) => None,
+    }
 }
 
 /// Builds a POSIX-safe initial shell command combining optional workspace preset `initial_dir`
@@ -102,41 +157,7 @@ pub fn build_initial_shell_command(
     initial_dir: Option<&str>,
     auto_tmux_session: Option<&str>,
 ) -> Option<String> {
-    let clean_dir = initial_dir
-        .map(str::trim)
-        .filter(|d| !d.is_empty() && !d.chars().any(|c| c.is_control()));
-    let clean_tmux = auto_tmux_session
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()));
-    match (clean_dir, clean_tmux) {
-        (Some(dir), Some(tmux)) => {
-            let qdir = posix_single_quote(dir);
-            let qtmux = posix_single_quote(tmux);
-            Some(format!(
-                "cd -- {qdir} && (tmux attach -t {qtmux} || tmux new -s {qtmux} -c {qdir})\n"
-            ))
-        }
-        (Some(dir), None) => {
-            let qdir = posix_single_quote(dir);
-            Some(format!("cd -- {qdir}\n"))
-        }
-        (None, Some(tmux)) => Some(build_tmux_attach_command(tmux)),
-        (None, None) => None,
-    }
-}
-
-fn posix_single_quote(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 2);
-    out.push('\'');
-    for ch in raw.chars() {
-        if ch == '\'' {
-            out.push_str("'\"'\"'");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
+    build_initial_shell_command_with_tmux_control(initial_dir, auto_tmux_session, false)
 }
 
 /// Internal notification sent by `VardClientHandler` when `russh` terminates a **Transport

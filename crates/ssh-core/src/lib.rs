@@ -1,14 +1,18 @@
 //! SSH2 transport core (`russh`), `known_hosts` verification, `AuthChallenge` handshake bridge,
 //! bounded `64 x 16 KiB` backpressure, and M1 local loopback source.
 
+pub mod agent_proxy;
 pub mod cert;
+pub mod container_serial;
 pub mod error;
 pub mod fido2;
 pub mod fido2_platform;
+pub mod fleet;
 pub mod keygen;
 pub mod known_hosts;
 pub mod local_pty;
 pub mod metrics;
+pub mod network_recovery;
 pub mod pool;
 pub mod proxy;
 pub mod reconnect;
@@ -16,18 +20,27 @@ pub mod session;
 pub mod totp;
 pub mod tunnel;
 
+use zeroize::Zeroizing;
+
 pub use cert::{
     CERT_EXPIRING_SOON_THRESHOLD_SECS, SshCertificateInfo, current_epoch_secs,
     discover_sibling_cert_path, ensure_certificate_currently_valid, evaluate_cert_validity,
     inspect_certificate_for_identity, load_openssh_user_certificate,
     parse_openssh_user_certificate, resolve_certificate_path,
 };
-pub use error::SshError;
+pub use container_serial::{
+    ContainerExecConfig, ContainerExecKind, ContainerExecPty, DiscoveredContainerTarget,
+    SerialConfig, SerialConsole, SerialDataBits, SerialFlowControl, SerialParity, SerialStopBits,
+    build_container_command, discover_docker_containers, discover_kubernetes_pods,
+    discover_serial_ports,
+};
+pub use error::{SshError, localize_ssh_error_message};
 pub use fido2::{
     Fido2Assertion, Fido2AuthConfig, Fido2Authenticator, Fido2Pin, Fido2SignRequest,
     SSH_SK_USER_PRESENCE_REQD, SSH_SK_USER_VERIFICATION_REQD, SoftwareSkEd25519Authenticator,
 };
 pub use fido2_platform::PlatformFido2Authenticator;
+pub use fleet::{FleetBatchHandle, FleetBatchRequest, FleetTarget, spawn_fleet_batch};
 pub use keygen::{
     DeployKeyOutcome, LocalSshKeyInfo, default_ssh_dir, deploy_public_key_over_transport,
     generate_ed25519_keypair, list_local_ssh_keys, validate_key_filename,
@@ -43,14 +56,22 @@ pub use metrics::{
     METRICS_SAMPLE_CHANNEL_CAPACITY, MetricsCollector, MetricsPollerConfig, MetricsPollerHandle,
     parse_metrics_output, spawn_metrics_poller,
 };
+pub use network_recovery::{
+    DEFAULT_NETWORK_RECOVERY_POLL_INTERVAL, NETWORK_RECOVERY_CHANNEL_CAPACITY,
+    NetworkRecoveryDetector, NetworkRecoveryEvent, NetworkRecoveryEventKind, NetworkRecoveryFeed,
+    NetworkRecoveryMonitor, POWER_RESUME_SKEW_THRESHOLD,
+};
 pub use pool::{
-    MultiplexedPtyChannel, MultiplexedPtyHandle, PendingPooledPty, PooledTransportHandle,
-    PtyChannelConfig, SessionPool, SessionPoolFeed, transport_key_for,
+    MultiplexedPtyChannel, MultiplexedPtyHandle, NETWORK_RECOVERY_PROBE_TIMEOUT,
+    NetworkRecoveryProbeReport, PendingPooledPty, PooledTransportHandle, PtyChannelConfig,
+    SessionPool, SessionPoolFeed, transport_key_for,
 };
 pub use proxy::{ProxyConfig, ProxySecret, expand_proxy_command_tokens};
 pub use reconnect::{
     DEFAULT_INITIAL_BACKOFF, DEFAULT_KEEPALIVE_INTERVAL, DEFAULT_KEEPALIVE_MAX,
-    DEFAULT_MAX_BACKOFF, ReconnectPolicy, build_tmux_attach_command,
+    DEFAULT_MAX_BACKOFF, DEFAULT_TMUX_CONTROL_SESSION, ReconnectPolicy,
+    build_initial_shell_command_with_tmux_control, build_tmux_attach_command,
+    build_tmux_control_attach_command,
 };
 pub use session::{
     AgentConnector, DEFAULT_SSH_CHANNEL_BUFFER_SIZE, DEFAULT_SSH_WINDOW_SIZE,
@@ -123,20 +144,37 @@ pub enum AuthChallengeKind {
     Fido2Pin {
         device_label: String,
     },
+    /// Remote host (via a forwarded SSH Agent **Channel**) requested that Vard sign a payload
+    /// using a local agent key. Requires explicit interactive approval (`ssh-add -c` style).
+    AgentSignRequest {
+        key_fingerprint: String,
+        key_comment: Option<String>,
+    },
 }
 
 /// User response to an `AuthChallenge`.
 #[derive(Clone, PartialEq, Eq)]
 pub enum AuthResponse {
-    /// Accepts a `HostKeyTofu` challenge (never accepted for `HostKeyMismatch`).
+    /// Accepts a `HostKeyTofu` / `Fido2Touch` challenge, or approves one single
+    /// `AgentSignRequest` signature (never accepted for `HostKeyMismatch`).
     Accept,
-    /// Rejects the challenge and aborts the handshake safely.
+    /// Rejects the challenge and aborts the handshake safely (or rejects one agent signature).
     Reject,
-    /// Supplies a secret (`Passphrase`, `KeyboardInteractive`, or `Totp`).
-    Secret(String),
+    /// Supplies a secret (`Passphrase`, `KeyboardInteractive`, or `Totp`) in a zeroizing buffer.
+    Secret(Zeroizing<String>),
     /// Explicit second-step override for `HostKeyMismatch`, replacing the conflicting entry in
     /// `known_hosts`.
     ConfirmHostKeyOverride,
+    /// Approves all future `AgentSignRequest` signatures for the same key within this
+    /// **Transport Session**.
+    ApproveSession,
+}
+
+impl AuthResponse {
+    /// Constructs a zeroizing [`AuthResponse::Secret`] from any string-like value.
+    pub fn secret(value: impl Into<String>) -> Self {
+        Self::Secret(Zeroizing::new(value.into()))
+    }
 }
 
 impl fmt::Debug for AuthResponse {
@@ -146,6 +184,7 @@ impl fmt::Debug for AuthResponse {
             Self::Reject => f.write_str("Reject"),
             Self::Secret(_) => f.debug_tuple("Secret").field(&"<redacted>").finish(),
             Self::ConfirmHostKeyOverride => f.write_str("ConfirmHostKeyOverride"),
+            Self::ApproveSession => f.write_str("ApproveSession"),
         }
     }
 }

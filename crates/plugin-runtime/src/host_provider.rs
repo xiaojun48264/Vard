@@ -166,10 +166,25 @@ pub fn evaluate_host_providers(
     now_epoch_secs: u64,
     limits: VmLimits,
 ) -> Vec<HostProviderRefreshResult> {
+    evaluate_host_providers_with_configs(inputs, now_epoch_secs, limits, |_| BTreeMap::new())
+}
+
+/// Evaluates a batch of trusted `host-provider` plugins with per-provider non-secret config loaded
+/// by the background caller (for example a credential-free local inventory file).
+pub fn evaluate_host_providers_with_configs<F>(
+    inputs: &[HostProviderInput],
+    now_epoch_secs: u64,
+    limits: VmLimits,
+    config_for: F,
+) -> Vec<HostProviderRefreshResult>
+where
+    F: Fn(&HostProviderInput) -> BTreeMap<String, String>,
+{
     inputs
         .iter()
         .map(|input| {
-            let ctx = HostProviderContext::new(input.provider_id.clone(), now_epoch_secs);
+            let mut ctx = HostProviderContext::new(input.provider_id.clone(), now_epoch_secs);
+            ctx.config = config_for(input);
             evaluate_host_provider(input, &ctx, limits)
         })
         .collect()

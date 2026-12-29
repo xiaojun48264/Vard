@@ -983,20 +983,25 @@ where
                         snap.last_command_block = Some(block.clone());
                     }
                 }
-                let prev_snapshot = {
+                let (prev_snapshot, should_wake) = {
                     let mut guard = endpoints.snapshot_slot.lock();
+                    // Hold `snapshot_slot` while flipping `dirty_flag` so a UI consumer can never
+                    // `std::mem::take` a newer snapshot and then observe a stale `dirty = true`
+                    // pointing at `RenderSnapshot::default()`.
+                    let was_dirty = endpoints.dirty_flag.swap(true, Ordering::AcqRel);
                     // Preserve unconsumed dirty_rows when coalescing multiple worker snapshots
                     // before the UI thread runs `Ingest`.
-                    if endpoints.dirty_flag.load(Ordering::Acquire) {
+                    if was_dirty {
                         merge_unconsumed_dirty_rows(&mut snap, &guard);
                     }
-                    std::mem::replace(&mut *guard, snap)
+                    let prev = std::mem::replace(&mut *guard, snap);
+                    (prev, !was_dirty)
                 };
                 // Drop replaced snapshot heap buffers outside `FairMutex` to keep lock microsecond-short.
                 drop(prev_snapshot);
 
                 // Coalesce wakeups: only wake the UI when transitioning dirty false -> true.
-                if !endpoints.dirty_flag.swap(true, Ordering::AcqRel) {
+                if should_wake {
                     wake();
                 }
             } else {

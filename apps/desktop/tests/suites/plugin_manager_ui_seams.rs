@@ -708,7 +708,7 @@ fn headless_plugin_manager_and_trust_dialog_geometry_and_safety_seams() {
         app.app_state.shell_ui.delete_confirm =
             Some(vard_desktop::ui_overlays::plugin_uninstall_confirm_state(
                 "tailscale-hosts".to_owned(),
-                "Tailscale 主机发现".to_owned(),
+                "Tailscale 节点清单".to_owned(),
                 "~/.vard/plugins/tailscale-hosts".to_owned(),
             ));
     });

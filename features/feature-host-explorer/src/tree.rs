@@ -95,6 +95,7 @@ pub fn build_tree_rows(
                 HostSource::PluginProvider {
                     provider_id,
                     provider_name,
+                    ..
                 } => {
                     let sort_key = (provider_name.to_ascii_lowercase(), provider_id.clone());
                     plugin_provider_hosts
@@ -113,7 +114,23 @@ pub fn build_tree_rows(
     sort_hosts(&mut ungrouped_vault);
     sort_hosts(&mut ungrouped_ssh_ro);
     for (_, list) in plugin_provider_hosts.values_mut() {
-        sort_hosts(list);
+        list.sort_by(|a, b| {
+            let group_of = |h: &HostSummary| match &h.source {
+                HostSource::PluginProvider { group_name, .. } => {
+                    group_name.as_deref().unwrap_or("").to_ascii_lowercase()
+                }
+                _ => String::new(),
+            };
+            group_of(a)
+                .cmp(&group_of(b))
+                .then_with(|| {
+                    a.label
+                        .to_ascii_lowercase()
+                        .cmp(&b.label.to_ascii_lowercase())
+                })
+                .then_with(|| a.alias.cmp(&b.alias))
+                .then_with(|| a.host_id.cmp(&b.host_id))
+        });
     }
 
     let mut rows = Vec::new();
@@ -223,7 +240,11 @@ fn host_matches_sidebar_filter(
         HostSource::PluginProvider {
             provider_id,
             provider_name,
-        } => format!("{provider_id} {provider_name}"),
+            group_name,
+        } => format!(
+            "{provider_id} {provider_name} {}",
+            group_name.as_deref().unwrap_or("")
+        ),
         _ => String::new(),
     };
     let haystack = format!(

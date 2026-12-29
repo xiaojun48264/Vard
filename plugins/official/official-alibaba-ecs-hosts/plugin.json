@@ -1,0 +1,10 @@
+{
+  "id": "official-alibaba-ecs-hosts",
+  "name": "阿里云 ECS 清单导入",
+  "version": "1.0.0",
+  "api_version": 1,
+  "entry": "index.js",
+  "capabilities": ["host-provider"],
+  "priority": 121,
+  "description": "解析本地只读实例清单并投影阿里云 ECS 主机（不调用云 API、不写入 SSH 配置、不接触凭据）。"
+}

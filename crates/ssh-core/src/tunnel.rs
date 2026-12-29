@@ -246,6 +246,27 @@ impl TunnelManager {
                 },
             );
         }
+        // Drop guard: if this start future is aborted (e.g., Vault lock or rapid stop/rebind)
+        // while awaiting listener/forward setup, immediately revert `Starting` -> `Stopped` so
+        // the tunnel can never get stranded in a zombie `Starting` state.
+        struct StartingResetGuard<'a> {
+            manager: &'a TunnelManager,
+            tunnel_id: TunnelId,
+            armed: bool,
+        }
+        impl Drop for StartingResetGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.manager
+                        .reset_starting_to_stopped_nonblocking(self.tunnel_id);
+                }
+            }
+        }
+        let mut starting_guard = StartingResetGuard {
+            manager: self,
+            tunnel_id,
+            armed: true,
+        };
         self.emit_status(tunnel_id, host_id, TunnelStatus::Starting, None)
             .await;
 
@@ -264,6 +285,7 @@ impl TunnelManager {
             }
         };
 
+        starting_guard.armed = false;
         match start_res {
             Ok(runtime) => {
                 let bound_port = runtime.effective_bind_port;
@@ -280,7 +302,7 @@ impl TunnelManager {
                 Ok(bound_port)
             }
             Err(err) => {
-                let msg = err.to_string();
+                let msg = err.user_message();
                 self.record_error(spec, msg).await;
                 Err(err)
             }
@@ -671,6 +693,57 @@ impl TunnelManager {
             .and_then(|e| e.effective_bind_port)
     }
 
+    /// Non-blockingly resets `tunnel_id` from `Starting` back to `Stopped` when a pending start
+    /// future was cancelled/aborted before activating its runtime.
+    pub fn reset_starting_to_stopped_nonblocking(&self, tunnel_id: TunnelId) {
+        let host_id = {
+            let mut entries = self.inner.entries.lock();
+            let Some(entry) = entries.get_mut(&tunnel_id) else {
+                return;
+            };
+            if !matches!(entry.status, TunnelStatus::Starting) || entry.runtime.is_some() {
+                return;
+            }
+            entry.status = TunnelStatus::Stopped;
+            entry.effective_bind_port = None;
+            entry.spec.host_id
+        };
+        let _ = self.inner.tx_events.try_send(TunnelEvent::StatusChanged {
+            tunnel_id,
+            host_id,
+            status: TunnelStatus::Stopped,
+            effective_bind_port: None,
+        });
+        (self.inner.wake)();
+    }
+
+    /// Non-blockingly resets all currently `Starting` tunnels (with no active runtime) back to
+    /// `Stopped` so aborting pending start/rebind tasks on Vault lock leaves no zombie `Starting`
+    /// entries.
+    pub fn reset_all_starting_nonblocking(&self) {
+        let reset: Vec<(TunnelId, HostId)> = {
+            let mut entries = self.inner.entries.lock();
+            let mut out = Vec::new();
+            for (&tunnel_id, entry) in entries.iter_mut() {
+                if matches!(entry.status, TunnelStatus::Starting) && entry.runtime.is_none() {
+                    entry.status = TunnelStatus::Stopped;
+                    entry.effective_bind_port = None;
+                    out.push((tunnel_id, entry.spec.host_id));
+                }
+            }
+            out
+        };
+        for (tunnel_id, host_id) in reset {
+            let _ = self.inner.tx_events.try_send(TunnelEvent::StatusChanged {
+                tunnel_id,
+                host_id,
+                status: TunnelStatus::Stopped,
+                effective_bind_port: None,
+            });
+            (self.inner.wake)();
+        }
+    }
+
     /// Records and emits an external startup failure (e.g., pooled SSH `acquire_session` error)
     /// for `spec` so the UI card displays a clear `TunnelStatus::Error` without disrupting other
     /// tunnels or sibling **Channels**.
@@ -1018,4 +1091,77 @@ async fn send_socks5_reply(stream: &mut TcpStream, rep: u8) -> std::io::Result<(
             0,
         ])
         .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_starting_to_stopped_is_strictly_scoped_per_tunnel_and_host() {
+        let (manager, mut rx) = TunnelManager::new(|| {});
+        let spec_a = TunnelSpec::local(
+            TunnelId(1),
+            HostId(10),
+            "host-a",
+            "127.0.0.1",
+            15432,
+            "10.0.0.1",
+            5432,
+            false,
+        );
+        let spec_b = TunnelSpec::local(
+            TunnelId(2),
+            HostId(20),
+            "host-b",
+            "127.0.0.1",
+            16379,
+            "10.0.0.2",
+            6379,
+            false,
+        );
+        {
+            let mut entries = manager.inner.entries.lock();
+            entries.insert(
+                spec_a.id,
+                TunnelStateEntry {
+                    spec: spec_a.clone(),
+                    status: TunnelStatus::Starting,
+                    effective_bind_port: None,
+                    traffic: Arc::new(SharedTraffic::default()),
+                    runtime: None,
+                },
+            );
+            entries.insert(
+                spec_b.id,
+                TunnelStateEntry {
+                    spec: spec_b.clone(),
+                    status: TunnelStatus::Starting,
+                    effective_bind_port: None,
+                    traffic: Arc::new(SharedTraffic::default()),
+                    runtime: None,
+                },
+            );
+        }
+
+        // Scoped reset for TunnelId(1) must reset ONLY HostId(10)'s tunnel and leave HostId(20)
+        // in `Starting`.
+        manager.reset_starting_to_stopped_nonblocking(TunnelId(1));
+        assert_eq!(manager.status(TunnelId(1)), TunnelStatus::Stopped);
+        assert_eq!(manager.status(TunnelId(2)), TunnelStatus::Starting);
+        let ev = rx.try_recv().expect("scoped status event");
+        assert!(matches!(
+            ev,
+            TunnelEvent::StatusChanged {
+                tunnel_id: TunnelId(1),
+                host_id: HostId(10),
+                status: TunnelStatus::Stopped,
+                effective_bind_port: None,
+            }
+        ));
+        assert!(
+            rx.try_recv().is_err(),
+            "unrelated host must receive no reset event"
+        );
+    }
 }

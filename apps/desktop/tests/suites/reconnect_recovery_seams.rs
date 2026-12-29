@@ -702,6 +702,9 @@ fn full_multiplexed_reconnect_recovers_two_pty_panes_tunnel_sftp_and_metrics_wit
         feature_terminal_surface::TerminalSurfaceState::with_initial_state(pane2_id, true, false),
     );
     state.workspace_layout = host.workspace_layout();
+    // Operator explicitly unlocked both prod Panes for this reconnect-recovery scenario.
+    state.set_pane_read_only_lock(PaneId(1), false);
+    state.set_pane_read_only_lock(pane2_id, false);
 
     // Wait for BOTH Panes to receive initial gen-1 shell banner and initial metrics sample.
     pump_until(
@@ -924,10 +927,10 @@ fn full_multiplexed_reconnect_recovers_two_pty_panes_tunnel_sftp_and_metrics_wit
                 .map(|t| t.snapshot().grid.plain_text())
                 .unwrap_or_default();
             let p1_ok = p1_text.contains("PRE-DROP-PANE-1")
-                && p1_text.contains("Reconnected to prod-app-01")
+                && p1_text.contains("已重连至 prod-app-01")
                 && p1_text.contains("SHELL-GEN-2");
             let p2_ok = p2_text.contains("PRE-DROP-PANE-2")
-                && p2_text.contains("Reconnected to prod-app-01")
+                && p2_text.contains("已重连至 prod-app-01")
                 && p2_text.contains("SHELL-GEN-2");
             let sftp_done = st
                 .sftp

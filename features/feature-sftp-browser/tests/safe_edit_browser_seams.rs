@@ -43,7 +43,8 @@ fn local_change_opens_diff_preview_cancel_keeps_remote_untouched_and_confirm_upl
     let mut state = SftpBrowserState::new();
     let mut host = FakeSftpHost::default();
     let ctx = target_ctx(1, 42, "prod-edge", "/etc/nginx");
-    state.derive_focused_pane(Some(&ctx), &mut host);
+    state.derive_focused_pane(Some(&ctx));
+    state.react_pending(&mut host);
     host.commands.clear();
     host.events.clear();
 
@@ -196,7 +197,8 @@ fn conflict_event_blocks_normal_confirm_and_routes_reload_vs_force_overwrite() {
     let mut state = SftpBrowserState::new();
     let mut host = FakeSftpHost::default();
     let ctx = target_ctx(1, 99, "prod-db", "/etc/postgresql");
-    state.derive_focused_pane(Some(&ctx), &mut host);
+    state.derive_focused_pane(Some(&ctx));
+    state.react_pending(&mut host);
     host.commands.clear();
     host.events.clear();
 

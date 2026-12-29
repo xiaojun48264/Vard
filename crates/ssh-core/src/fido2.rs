@@ -460,10 +460,13 @@ impl RusshSigner for Fido2RusshSigner<'_> {
                 .await
                 .map_err(Fido2SignerError::Ssh)?;
                 match answer {
-                    AuthResponse::Secret(secret) => Some(Fido2Pin::new(secret)),
+                    AuthResponse::Secret(mut secret) => {
+                        Some(Fido2Pin::new(std::mem::take(&mut *secret)))
+                    }
                     AuthResponse::Reject
                     | AuthResponse::Accept
-                    | AuthResponse::ConfirmHostKeyOverride => {
+                    | AuthResponse::ConfirmHostKeyOverride
+                    | AuthResponse::ApproveSession => {
                         return Err(Fido2SignerError::Ssh(SshError::HandshakeCancelled));
                     }
                 }
@@ -530,7 +533,9 @@ impl RusshSigner for Fido2RusshSigner<'_> {
                 .map_err(Fido2SignerError::Ssh)?;
                 match answer {
                     AuthResponse::Accept | AuthResponse::Secret(_) => {}
-                    AuthResponse::Reject | AuthResponse::ConfirmHostKeyOverride => {
+                    AuthResponse::Reject
+                    | AuthResponse::ConfirmHostKeyOverride
+                    | AuthResponse::ApproveSession => {
                         self.cfg.authenticator.cancel_pending();
                         return Err(Fido2SignerError::Ssh(SshError::HandshakeCancelled));
                     }

@@ -479,7 +479,7 @@ async fn three_hop_proxyjump_chain_nested_direct_tcpip_and_challenges_on_every_h
                         .lock()
                         .await
                         .push((ch.host_id, format!("ki:{prompt}")));
-                    let _ = ch.reply.send(AuthResponse::Secret("778899".to_owned()));
+                    let _ = ch.reply.send(AuthResponse::secret("778899"));
                 }
                 other => panic!("unexpected challenge: {other:?}"),
             }

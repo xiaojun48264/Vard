@@ -202,6 +202,7 @@ pub const SETTINGS_PLUGIN_RELOAD_BTN_KEY: &str = "settings-plugin-reload-btn";
 pub const SETTINGS_PLUGIN_RELOAD_ERROR_KEY: &str = "settings-plugin-reload-error";
 pub const SETTINGS_PLUGIN_RELOAD_NOTICE_KEY: &str = "settings-plugin-reload-notice";
 pub const SETTINGS_PLUGIN_BUILTIN_SECTION_KEY: &str = "settings-plugin-builtin-section";
+pub const SETTINGS_PLUGIN_OFFICIAL_SECTION_KEY: &str = "settings-plugin-official-section";
 pub const SETTINGS_PLUGIN_EXTERNAL_SECTION_KEY: &str = "settings-plugin-external-section";
 pub const SETTINGS_PLUGIN_INSTALL_BTN_KEY: &str = "settings-plugin-install-btn";
 pub const SETTINGS_PLUGIN_INSTALL_FOLDER_BTN_KEY: &str = "settings-plugin-install-folder-btn";
@@ -215,6 +216,18 @@ pub const PLUGIN_TRUST_BODY_SCROLL_KEY: &str = "vard-plugin-trust-body-scroll";
 pub const PLUGIN_TRUST_SHA256_KEY: &str = "vard-plugin-trust-sha256";
 pub const PLUGIN_TRUST_CANCEL_BTN_KEY: &str = "vard-plugin-trust-cancel";
 pub const PLUGIN_TRUST_APPROVE_BTN_KEY: &str = "vard-plugin-trust-approve";
+
+pub fn settings_official_plugin_card_key(plugin_id: &str) -> String {
+    format!("settings-official-plugin-card-{plugin_id}")
+}
+
+pub fn settings_official_plugin_toggle_key(plugin_id: &str) -> String {
+    format!("settings-official-plugin-toggle-{plugin_id}")
+}
+
+pub fn settings_official_plugin_cap_key(plugin_id: &str, capability: &str) -> String {
+    format!("settings-official-plugin-cap-{plugin_id}-{capability}")
+}
 
 pub fn settings_ext_plugin_card_key(plugin_id: &str) -> String {
     format!("settings-ext-plugin-card-{plugin_id}")
@@ -241,9 +254,12 @@ pub fn settings_ext_plugin_diag_key(plugin_id: &str) -> String {
 }
 pub const SETTINGS_RECORDING_CARD_KEY: &str = "settings-session-recording-card";
 pub const SETTINGS_PROD_AUTO_RECORD_TOGGLE_KEY: &str = "settings-prod-auto-record-toggle";
+pub const SETTINGS_PROD_READONLY_CARD_KEY: &str = "settings-prod-readonly-card";
+pub const SETTINGS_PROD_READONLY_DEFAULT_TOGGLE_KEY: &str = "settings-prod-readonly-default-toggle";
 pub const SETTINGS_SESSION_LOG_DIR_INPUT_KEY: &str = "settings-session-log-dir-input";
 pub const SETTINGS_SESSION_LOG_DIR_SAVE_BTN_KEY: &str = "settings-session-log-dir-save-btn";
 pub const LAUNCH_LOCAL_SHELL_BTN_KEY: &str = "vard-launch-local-shell-btn";
+pub const LAUNCH_ADJACENT_SESSION_BTN_KEY: &str = "vard-launch-adjacent-session-btn";
 pub const BROADCAST_BANNER_KEY: &str = "vard-broadcast-banner";
 pub const BROADCAST_SELECT_ALL_BTN_KEY: &str = "vard-broadcast-select-all-btn";
 pub const BROADCAST_EXIT_BTN_KEY: &str = "vard-broadcast-exit-btn";
@@ -323,6 +339,8 @@ pub enum RightDrawerTab {
     Sftp,
     Tunnels,
     Snippets,
+    Fleet,
+    AiAssistant,
 }
 
 /// User theme preference; defaults to [`ThemeMode::System`] (follow OS appearance).
@@ -362,6 +380,7 @@ pub enum SettingsTab {
     Plugins,
     Binds,
     VaultSecurity,
+    AiAssistant,
     AboutUpdate,
 }
 
@@ -392,7 +411,9 @@ impl VaultSecurityFormState {
     /// Clears sensitive master-password text inputs without altering inline feedback or in-flight state.
     pub fn clear_sensitive_inputs(&mut self) {
         self.sync.clear_secrets();
+        self.new_password_edit.text.zeroize();
         self.new_password_edit.replace_text("");
+        self.confirm_password_edit.text.zeroize();
         self.confirm_password_edit.replace_text("");
     }
 
@@ -600,6 +621,11 @@ pub enum ContextMenuAction {
     PaneOpenTransportInspector,
     PaneToggleBroadcast,
     PaneToggleRecording(PaneId),
+    PaneToggleReadOnlyLock(PaneId),
+    PaneTimedUnlockWrites {
+        pane_id: PaneId,
+        duration_secs: u64,
+    },
     PaneToggleHostAutoRecord {
         host_id: HostId,
         next_policy: Option<bool>,
@@ -633,6 +659,24 @@ pub enum ContextMenuAction {
         is_dir: bool,
         host_label: String,
         env: Environment,
+    },
+    SftpQuickPreview {
+        host_id: HostId,
+        remote_path: String,
+    },
+    SftpTailFollow {
+        host_id: HostId,
+        remote_path: String,
+    },
+    SftpArchiveDownload {
+        host_id: HostId,
+        remote_path: String,
+    },
+    SftpSyncPreview {
+        host_id: HostId,
+        remote_path: String,
+        host_label: String,
+        is_prod: bool,
     },
 }
 
@@ -953,6 +997,8 @@ pub struct DesktopShellUi {
     pub ssh_key_manager: SshKeyManagerUiState,
     pub plugin_settings_ui: PluginSettingsFormState,
     pub keybinds_ui: KeybindsSettingsUiState,
+    pub ai_settings: Box<crate::ai_assistant::AiSettingsFormState>,
+    pub client_import: crate::client_import::ClientImportUiState,
     pub recording_toast: Option<RecordingToastState>,
     pub ssh_diag_open: bool,
     pub launch_mode: bool,
@@ -965,6 +1011,8 @@ pub struct DesktopShellUi {
     pub plugin_trust_dialog: Option<PluginTrustDialogState>,
     pub update_restart_confirm: Option<UpdateRestartConfirmState>,
     pub workspace_preset_modal: Option<WorkspacePresetModalState>,
+    pub adjacent_session: Option<crate::adjacent_session::AdjacentSessionModalState>,
+    pub stale_edit_sink: TextEdit,
     pub connection_stage: Option<ConnectionUiStage>,
     pub term_font_size: f32,
     pub terminal_font_family_edit: TextEdit,
@@ -993,6 +1041,8 @@ impl DesktopShellUi {
         self.ssh_key_manager.clear_transient();
         self.plugin_settings_ui.clear_transient();
         self.keybinds_ui.clear_transient();
+        self.ai_settings.clear_transient();
+        self.client_import.close();
         if !self.vault_backup.in_flight {
             self.vault_backup.close();
         }
@@ -1005,10 +1055,17 @@ impl DesktopShellUi {
         if self.workspace_preset_modal.take().is_some() {
             return true;
         }
+        if self.adjacent_session.take().is_some() {
+            return true;
+        }
         if self.delete_confirm.take().is_some() {
             return true;
         }
         if self.plugin_trust_dialog.take().is_some() {
+            return true;
+        }
+        if self.client_import.is_open() {
+            self.client_import.close();
             return true;
         }
         if self.context_menu.take().is_some() {
@@ -1037,17 +1094,30 @@ impl DesktopShellUi {
     }
 }
 
+/// Bundled callbacks for the cold-start / New Tab Launch canvas.
+#[derive(Clone, Copy)]
+pub struct LaunchCanvasCallbacks {
+    pub on_connect_host: fn(&mut DesktopApp, HostId, &mut Tx),
+    pub on_new_host: fn(&mut DesktopApp, &mut Tx),
+    pub on_open_palette: fn(&mut DesktopApp, &mut Tx),
+    pub on_open_local_shell: fn(&mut DesktopApp, &mut Tx),
+    pub on_open_adjacent: fn(&mut DesktopApp, &mut Tx),
+}
+
 /// Builds the OpenCode-style centered cold-start / New Tab Launch canvas (`ref_01_launch_dark.png`).
-#[allow(clippy::too_many_arguments)]
 pub fn build_launch_canvas(
     hosts: &[HostSummary],
     launch_input_edit: &TextEdit,
     tokens: &EnvironmentTokens,
-    on_connect_host: impl Fn(&mut DesktopApp, HostId, &mut Tx) + Copy + 'static,
-    on_new_host: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
-    on_open_palette: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
-    on_open_local_shell: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    callbacks: LaunchCanvasCallbacks,
 ) -> El {
+    let LaunchCanvasCallbacks {
+        on_connect_host,
+        on_new_host,
+        on_open_palette,
+        on_open_local_shell,
+        on_open_adjacent,
+    } = callbacks;
     let brand_header = row()
         .w_full()
         .gap(10.0)
@@ -1308,6 +1378,23 @@ pub fn build_launch_canvas(
                 })
                 .child(
                     text(">_ 新建本地终端")
+                        .font(TextStyle::new(12.0, 500.0))
+                        .color(tokens.switch_on_bg),
+                ),
+        )
+        .child(
+            el().key(LAUNCH_ADJACENT_SESSION_BTN_KEY)
+                .role("button")
+                .label("新建容器或串口会话")
+                .px(6.0)
+                .py(2.0)
+                .radius(4.0)
+                .hover_fill(tokens.hover_bg)
+                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    on_open_adjacent(app, tx);
+                })
+                .child(
+                    text("容器 / 串口")
                         .font(TextStyle::new(12.0, 500.0))
                         .color(tokens.switch_on_bg),
                 ),
@@ -2321,13 +2408,16 @@ pub struct SettingsModalProps<'a> {
     pub plugin_status: &'a PluginRuntimeStatusProjection,
     pub plugin_ui: &'a PluginSettingsFormState,
     pub prod_auto_record_sessions: bool,
+    pub prod_read_only_default: bool,
     pub keybind_overrides: &'a KeybindOverrides,
     pub keybinds_ui: &'a KeybindsSettingsUiState,
     pub update_settings: &'a UpdateSettings,
     pub update_status: &'a UpdateStatusProjection,
+    pub ai_settings: &'a crate::ai_assistant::AiSettingsFormState,
+    pub ai_provider: &'a app_kernel::AiProviderProjection,
 }
 
-/// Bundled action callbacks dispatched from the 5-tab Settings modal.
+/// Bundled action callbacks dispatched from the 6-tab Settings modal.
 #[derive(Clone, Copy)]
 pub struct SettingsModalCallbacks {
     pub on_select_tab: fn(&mut DesktopApp, SettingsTab, &mut Tx),
@@ -2348,6 +2438,8 @@ pub struct SettingsModalCallbacks {
     pub on_select_auto_lock_timeout: fn(&mut DesktopApp, Option<u64>, &mut Tx),
     pub on_open_backup_export: fn(&mut DesktopApp, &mut Tx),
     pub on_open_backup_import: fn(&mut DesktopApp, &mut Tx),
+    pub on_open_client_import_xshell: fn(&mut DesktopApp, &mut Tx),
+    pub on_open_client_import_finalshell: fn(&mut DesktopApp, &mut Tx),
     pub on_refresh_ssh_key_manager: fn(&mut DesktopApp, &mut Tx),
     pub on_generate_ed25519_key: fn(&mut DesktopApp, &mut Tx),
     pub on_copy_ssh_public_key: fn(&mut DesktopApp, String, String, &mut Tx),
@@ -2355,6 +2447,7 @@ pub struct SettingsModalCallbacks {
     pub on_cycle_deploy_host: fn(&mut DesktopApp, &mut Tx),
     pub on_request_delete_known_host: fn(&mut DesktopApp, usize, String, String, bool, &mut Tx),
     pub on_open_audit_view: fn(&mut DesktopApp, &mut Tx),
+    pub on_save_ai_settings: fn(&mut DesktopApp, &mut Tx),
     pub on_close: fn(&mut DesktopApp, &mut Tx),
 }
 
@@ -2383,10 +2476,13 @@ pub fn build_settings_modal(
         plugin_status,
         plugin_ui,
         prod_auto_record_sessions,
+        prod_read_only_default,
         keybind_overrides,
         keybinds_ui,
         update_settings,
         update_status,
+        ai_settings,
+        ai_provider,
     } = props;
     let SettingsModalCallbacks {
         on_select_tab,
@@ -2407,6 +2503,8 @@ pub fn build_settings_modal(
         on_select_auto_lock_timeout,
         on_open_backup_export,
         on_open_backup_import,
+        on_open_client_import_xshell,
+        on_open_client_import_finalshell,
         on_refresh_ssh_key_manager,
         on_generate_ed25519_key,
         on_copy_ssh_public_key,
@@ -2414,6 +2512,7 @@ pub fn build_settings_modal(
         on_cycle_deploy_host,
         on_request_delete_known_host,
         on_open_audit_view,
+        on_save_ai_settings,
         on_close,
     } = callbacks;
     let on_select_theme = move |app: &mut DesktopApp, mode: ThemeMode, tx: &mut Tx| {
@@ -2427,7 +2526,8 @@ pub fn build_settings_modal(
         SettingsTab::Plugins => 1usize,
         SettingsTab::Binds => 2usize,
         SettingsTab::VaultSecurity => 3usize,
-        SettingsTab::AboutUpdate => 4usize,
+        SettingsTab::AiAssistant => 4usize,
+        SettingsTab::AboutUpdate => 5usize,
     };
     let nav_indicator = row()
         .key(SETTINGS_NAV_INDICATOR_KEY)
@@ -2498,6 +2598,11 @@ pub fn build_settings_modal(
             SettingsTab::VaultSecurity,
             SETTINGS_NAV_VAULT_KEY,
             "Vault 与安全",
+        ))
+        .child(nav_item(
+            SettingsTab::AiAssistant,
+            crate::ai_assistant::SETTINGS_NAV_AI_KEY,
+            "AI 助手",
         ))
         .child(nav_item(
             SettingsTab::AboutUpdate,
@@ -2630,6 +2735,7 @@ pub fn build_settings_modal(
         SettingsTab::Plugins => "插件与安全",
         SettingsTab::Binds => "快捷键",
         SettingsTab::VaultSecurity => "Vault 与安全",
+        SettingsTab::AiAssistant => "AI 助手",
         SettingsTab::AboutUpdate => "关于与更新",
     };
 
@@ -2749,6 +2855,7 @@ pub fn build_settings_modal(
             plugin_status,
             plugin_ui,
             prod_auto_record_sessions,
+            prod_read_only_default,
             tokens,
             PluginTabCallbacks {
                 on_command: on_plugin_command,
@@ -2767,6 +2874,12 @@ pub fn build_settings_modal(
         SettingsTab::AboutUpdate => {
             build_about_update_settings_tab(update_settings, update_status, tokens, on_update_command)
         }
+        SettingsTab::AiAssistant => crate::ai_assistant::build_ai_settings_tab(
+            ai_settings,
+            ai_provider,
+            tokens,
+            on_save_ai_settings,
+        ),
         SettingsTab::VaultSecurity => {
             let unlock_mode = vault_status.lock_state.effective_mode();
             let (mode_label, mode_desc, mode_bg, mode_fg) = match unlock_mode {
@@ -2777,8 +2890,8 @@ pub fn build_settings_modal(
                     tokens.ok_fg,
                 ),
                 app_kernel::VaultUnlockMode::Argon2id => (
-                    "主密码保护 (Argon2id)",
-                    "主密钥 (DEK) 由 Argon2id 派生的密钥加密保护，仅重写信封头，无需重加密记录。",
+                    "主密码保护",
+                    "主密钥由主密码派生的密钥加密保护，仅重写信封头，无需重加密记录。",
                     tokens.warn_bg,
                     tokens.warn_fg,
                 ),
@@ -3325,7 +3438,13 @@ pub fn build_settings_modal(
             }
 
             match ssh_key_manager.active_sub_tab {
-                VaultSecuritySubTab::VaultProtection => vault_tab_col,
+                VaultSecuritySubTab::VaultProtection => vault_tab_col.child(
+                    crate::client_import::build_client_import_settings_card(
+                        tokens,
+                        on_open_client_import_xshell,
+                        on_open_client_import_finalshell,
+                    ),
+                ),
                 VaultSecuritySubTab::Sync => vault_security.sync.view(tokens),
                 VaultSecuritySubTab::SshKeys => col()
                     .key("settings-tab-body-ssh-keys")
@@ -4912,6 +5031,7 @@ fn build_plugins_settings_tab(
     plugin_status: &PluginRuntimeStatusProjection,
     plugin_ui: &PluginSettingsFormState,
     prod_auto_record_sessions: bool,
+    prod_read_only_default: bool,
     tokens: &EnvironmentTokens,
     callbacks: PluginTabCallbacks,
 ) -> El {
@@ -6008,7 +6128,61 @@ fn build_plugins_settings_tab(
         );
     }
 
-    tab_col.child(reload_card).child(recording_card)
+    let prod_readonly_card = col()
+        .key(SETTINGS_PROD_READONLY_CARD_KEY)
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .radius(8.0)
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(10.0)
+                .child(
+                    col()
+                        .w(0.0)
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text("prod 环境窗格默认只读")
+                                .font(TextStyle::new(12.0, 600.0))
+                                .color(tokens.terminal_fg),
+                        )
+                        .child(
+                            text("开启后，新打开的生产环境窗格默认进入只读锁定，阻止键盘输入、粘贴与命令片段广播写入；仍可查看回滚输出、复制文本、查看监控与只读浏览 SFTP，并可在窗格标题栏或右键菜单中临时解锁 10 分钟。")
+                                .font(TextStyle::new(11.0, 400.0).lh(15.0))
+                                .color(tokens.fg_muted)
+                                .w_full()
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    app_kit::square_switch(prod_read_only_default, tokens)
+                        .key(SETTINGS_PROD_READONLY_DEFAULT_TOGGLE_KEY)
+                        .label("prod 环境窗格默认只读")
+                        .hide_label()
+                        .on_toggle_tx(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            let next = !app.host.prod_read_only_default();
+                            on_plugin_command(
+                                app,
+                                AppCommand::SetProdReadOnlyDefault { enabled: next },
+                                tx,
+                            );
+                        })
+                        .build(&tokens.kit),
+                ),
+        );
+
+    tab_col
+        .child(reload_card)
+        .child(recording_card)
+        .child(prod_readonly_card)
 }
 
 fn build_external_plugins_section(
@@ -6018,6 +6192,7 @@ fn build_external_plugins_section(
     tokens: &EnvironmentTokens,
     callbacks: PluginTabCallbacks,
 ) -> El {
+    let official_plugins = plugin_status.official_plugins.as_slice();
     let external_plugins: Vec<&DiscoveredPluginSummary> = plugin_status
         .discovered_plugins
         .iter()
@@ -6029,11 +6204,15 @@ fn build_external_plugins_section(
         .map(|p| p.display().to_string())
         .unwrap_or_else(|| "~/.vard/plugins".to_owned());
     let has_host_providers = !plugin_status.host_providers.is_empty()
-        || external_plugins.iter().any(|p| {
-            p.trust_state == PluginTrustState::Trusted
-                && p.enabled
-                && p.capabilities.contains(&PluginCapability::HostProvider)
-        });
+        || external_plugins
+            .iter()
+            .copied()
+            .chain(official_plugins.iter())
+            .any(|p| {
+                p.trust_state == PluginTrustState::Trusted
+                    && p.enabled
+                    && p.capabilities.contains(&PluginCapability::HostProvider)
+            });
     let busy = plugin_ui.install_in_flight || plugin_ui.uninstall_in_flight;
 
     let mut section = col()
@@ -6135,7 +6314,7 @@ fn build_external_plugins_section(
                         .child(
                             el().key(SETTINGS_PLUGIN_REFRESH_PROVIDERS_BTN_KEY)
                                 .role("button")
-                                .label("刷新主机源")
+                                .label("刷新主机清单")
                                 .disabled(!has_host_providers)
                                 .h(26.0)
                                 .px(9.0)
@@ -6154,7 +6333,7 @@ fn build_external_plugins_section(
                                     );
                                 })
                                 .child(
-                                    text("刷新主机源")
+                                    text("刷新主机清单")
                                         .font(TextStyle::new(10.5, 500.0))
                                         .color(tokens.terminal_fg)
                                         .single_line(),
@@ -6250,6 +6429,12 @@ fn build_external_plugins_section(
         );
     }
 
+    let provider_map: HashMap<&str, &HostProviderStatusSummary> = plugin_status
+        .host_providers
+        .iter()
+        .map(|hp| (hp.provider_id.as_str(), hp))
+        .collect();
+
     if external_plugins.is_empty() {
         section = section.child(
             col()
@@ -6276,11 +6461,6 @@ fn build_external_plugins_section(
                 ),
         );
     } else {
-        let provider_map: HashMap<&str, &HostProviderStatusSummary> = plugin_status
-            .host_providers
-            .iter()
-            .map(|hp| (hp.provider_id.as_str(), hp))
-            .collect();
         for plugin in external_plugins {
             let previous_sha = plugin_settings
                 .trusted_plugins
@@ -6303,7 +6483,332 @@ fn build_external_plugins_section(
         }
     }
 
-    section
+    if official_plugins.is_empty() {
+        return section;
+    }
+
+    let mut official_section = col()
+        .key(SETTINGS_PLUGIN_OFFICIAL_SECTION_KEY)
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(
+            col().w_full().min_w(0.0).gap(4.0).child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .items_center()
+                    .child(
+                        text("官方精选插件包")
+                            .font(TextStyle::new(11.5, 600.0))
+                            .color(tokens.fg_secondary),
+                    )
+                    .child(
+                        el().px(6.0)
+                            .py(1.5)
+                            .radius(4.0)
+                            .fill(tokens.chrome_bg)
+                            .border(1.0, tokens.border_hairline)
+                            .child(
+                                text(format!("{} 个官方", official_plugins.len()))
+                                    .font(TextStyle::new(9.5, 600.0))
+                                    .color(tokens.fg_muted),
+                            ),
+                    )
+                    .child(spacer())
+                    .child(
+                        text("一键启用 · 记录 SHA-256 指纹与能力授权")
+                            .font(TextStyle::new(10.0, 400.0))
+                            .color(tokens.fg_muted)
+                            .truncate()
+                            .shrink(),
+                    ),
+            ),
+        );
+    for plugin in official_plugins {
+        let provider_status = provider_map.get(plugin.id.as_str()).copied();
+        official_section = official_section.child(build_official_plugin_card(
+            plugin,
+            provider_status,
+            tokens,
+            callbacks,
+        ));
+    }
+
+    col()
+        .w_full()
+        .min_w(0.0)
+        .gap(8.0)
+        .child(official_section)
+        .child(section)
+}
+
+fn build_official_plugin_card(
+    plugin: &DiscoveredPluginSummary,
+    provider_status: Option<&HostProviderStatusSummary>,
+    tokens: &EnvironmentTokens,
+    callbacks: PluginTabCallbacks,
+) -> El {
+    let has_runtime_error =
+        plugin.runtime_error.is_some() || provider_status.is_some_and(|hp| hp.last_error.is_some());
+    let (status_label, status_bg, status_fg) = match plugin.trust_state {
+        PluginTrustState::Trusted if plugin.enabled && has_runtime_error => {
+            ("运行异常", tokens.err_bg, tokens.err_fg)
+        }
+        PluginTrustState::Trusted if plugin.enabled => ("已启用", tokens.ok_bg, tokens.ok_fg),
+        PluginTrustState::Trusted => ("已停用", tokens.chrome_bg, tokens.fg_secondary),
+        PluginTrustState::PendingTrust => ("未启用", tokens.chrome_bg, tokens.fg_secondary),
+        PluginTrustState::ModifiedNeedsReapproval => ("需重新授权", tokens.warn_bg, tokens.warn_fg),
+        PluginTrustState::InvalidManifest => ("清单无效", tokens.err_bg, tokens.err_fg),
+        PluginTrustState::BuiltIn => ("官方内置", tokens.chrome_bg, tokens.fg_secondary),
+    };
+
+    let version_text = if plugin.version.trim().is_empty() {
+        "v0.0.0".to_owned()
+    } else if plugin.version.starts_with('v') {
+        plugin.version.clone()
+    } else {
+        format!("v{}", plugin.version)
+    };
+
+    let short_sha = plugin
+        .sha256
+        .as_deref()
+        .map(|hash| {
+            let prefix: String = hash.chars().take(12).collect();
+            format!("SHA-256: {prefix}…")
+        })
+        .unwrap_or_else(|| "SHA-256: 未校验".to_owned());
+
+    let trusted = plugin.trust_state == PluginTrustState::Trusted;
+    let switch_checked = trusted && plugin.enabled;
+    let toggle_command = if trusted {
+        AppCommand::SetExternalPluginEnabled {
+            plugin_id: plugin.id.clone(),
+            enabled: !plugin.enabled,
+        }
+    } else {
+        AppCommand::ApprovePluginTrust {
+            plugin_id: plugin.id.clone(),
+            sha256: plugin.sha256.clone().unwrap_or_default(),
+            capabilities: plugin.capabilities.clone(),
+        }
+    };
+    let on_command = callbacks.on_command;
+
+    let mut title_row = row()
+        .w_full()
+        .min_w(0.0)
+        .gap(6.0)
+        .items_center()
+        .child(
+            text(plugin.name.clone())
+                .font(TextStyle::new(12.0, 600.0))
+                .color(tokens.terminal_fg)
+                .truncate()
+                .shrink(),
+        )
+        .child(
+            el().px(5.0)
+                .py(1.5)
+                .radius(4.0)
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_hairline)
+                .child(
+                    text(version_text)
+                        .font(TextStyle::new(9.5, 500.0).mono())
+                        .color(tokens.fg_secondary)
+                        .single_line(),
+                ),
+        )
+        .child(
+            el().px(6.0).py(1.5).radius(4.0).fill(status_bg).child(
+                text(status_label)
+                    .font(TextStyle::new(9.5, 600.0))
+                    .color(status_fg)
+                    .single_line(),
+            ),
+        );
+
+    if plugin.error.is_none() && plugin.sha256.is_some() {
+        title_row = title_row.child(
+            app_kit::square_switch(switch_checked, tokens)
+                .key(settings_official_plugin_toggle_key(&plugin.id))
+                .label(format!("启用或停用官方插件包 {}", plugin.name))
+                .hide_label()
+                .on_toggle_tx(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    on_command(app, toggle_command.clone(), tx);
+                })
+                .build(&tokens.kit),
+        );
+    }
+
+    let mut card = col()
+        .key(settings_official_plugin_card_key(&plugin.id))
+        .w_full()
+        .min_w(0.0)
+        .px(12.0)
+        .py(10.0)
+        .gap(7.0)
+        .radius(8.0)
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .child(title_row);
+
+    if !plugin.description.trim().is_empty() {
+        card = card.child(
+            text(plugin.description.clone())
+                .font(TextStyle::new(11.0, 400.0).lh(15.5))
+                .color(tokens.fg_muted)
+                .w_full()
+                .wrap(),
+        );
+    }
+
+    if !plugin.capabilities.is_empty() {
+        let mut cap_row = row()
+            .key(format!("settings-official-plugin-caps-{}", plugin.id))
+            .w_full()
+            .min_w(0.0)
+            .gap(5.0)
+            .items_center();
+        for cap in &plugin.capabilities {
+            cap_row = cap_row.child(
+                el().key(settings_official_plugin_cap_key(&plugin.id, cap.as_str()))
+                    .px(6.0)
+                    .py(2.0)
+                    .radius(4.0)
+                    .fill(tokens.chrome_bg)
+                    .border(1.0, tokens.border_hairline)
+                    .child(
+                        text(cap.label_zh())
+                            .font(TextStyle::new(10.0, 500.0))
+                            .color(tokens.fg_secondary)
+                            .single_line(),
+                    ),
+            );
+        }
+        card = card.child(cap_row);
+    }
+
+    if plugin
+        .capabilities
+        .contains(&PluginCapability::HostProvider)
+    {
+        card = card.child(
+            text(format!(
+                "清单路径：~/.vard/inventories/{}.json（支持原生 CLI JSON 导出或 .txt 管道格式）",
+                plugin.id
+            ))
+            .font(TextStyle::new(10.0, 400.0).mono().lh(14.0))
+            .color(tokens.fg_secondary)
+            .w_full()
+            .wrap(),
+        );
+    }
+
+    card = card.child(
+        text(short_sha)
+            .font(TextStyle::new(10.0, 400.0).mono())
+            .color(tokens.fg_muted)
+            .truncate()
+            .shrink(),
+    );
+
+    if let Some(err) = plugin.error.as_deref() {
+        let localized = crate::plugin_installer::format_plugin_error_zh(err);
+        card = card.child(
+            el().key(format!("settings-official-plugin-diag-{}", plugin.id))
+                .w_full()
+                .px(9.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(tokens.err_bg)
+                .child(
+                    text(format!("清单校验异常：{localized}"))
+                        .font(TextStyle::new(10.5, 500.0).lh(15.0))
+                        .color(tokens.err_fg)
+                        .w_full()
+                        .wrap(),
+                ),
+        );
+    } else {
+        let mut diag_key_used = false;
+        if let Some(rt_err) = plugin.runtime_error.as_deref() {
+            let localized = crate::plugin_installer::format_plugin_error_zh(rt_err);
+            diag_key_used = true;
+            card = card.child(
+                el().key(format!("settings-official-plugin-diag-{}", plugin.id))
+                    .w_full()
+                    .px(9.0)
+                    .py(6.0)
+                    .radius(6.0)
+                    .fill(tokens.err_bg)
+                    .child(
+                        text(format!("运行异常（已隔离，不影响其他插件）：{localized}"))
+                            .font(TextStyle::new(10.5, 500.0).lh(15.0))
+                            .color(tokens.err_fg)
+                            .w_full()
+                            .wrap(),
+                    ),
+            );
+        }
+        if let Some(hp) = provider_status {
+            let hp_key = if diag_key_used {
+                format!("settings-official-plugin-diag-{}-provider", plugin.id)
+            } else {
+                format!("settings-official-plugin-diag-{}", plugin.id)
+            };
+            if let Some(hp_err) = hp.last_error.as_deref() {
+                let localized = crate::plugin_installer::format_plugin_error_zh(hp_err);
+                card = card.child(
+                    el().key(hp_key)
+                        .w_full()
+                        .px(9.0)
+                        .py(6.0)
+                        .radius(6.0)
+                        .fill(tokens.err_bg)
+                        .child(
+                            text(format!("只读主机清单异常：{localized}"))
+                                .font(TextStyle::new(10.5, 500.0).lh(15.0))
+                                .color(tokens.err_fg)
+                                .w_full()
+                                .wrap(),
+                        ),
+                );
+            } else {
+                let hp_text = if hp.refreshing {
+                    "正在后台刷新主机清单...".to_owned()
+                } else if let Some(ts) = hp.last_refreshed_epoch_secs {
+                    format!(
+                        "只读主机清单：已同步 {} 台只读主机 · 最近刷新 {}",
+                        hp.host_count,
+                        format_utc_hms(ts)
+                    )
+                } else {
+                    format!("只读主机清单：已就绪（{} 台只读主机）", hp.host_count)
+                };
+                card = card.child(
+                    el().key(hp_key)
+                        .w_full()
+                        .px(9.0)
+                        .py(5.0)
+                        .radius(6.0)
+                        .fill(tokens.chrome_bg)
+                        .child(
+                            text(hp_text)
+                                .font(TextStyle::new(10.5, 400.0).mono())
+                                .color(tokens.fg_secondary)
+                                .w_full()
+                                .wrap(),
+                        ),
+                );
+            }
+        }
+    }
+
+    card
 }
 
 fn build_external_plugin_card(
@@ -6554,7 +7059,7 @@ fn build_external_plugin_card(
                         .radius(6.0)
                         .fill(tokens.err_bg)
                         .child(
-                            text(format!("主机发现异常：{localized}"))
+                            text(format!("只读主机清单异常：{localized}"))
                                 .font(TextStyle::new(10.5, 500.0).lh(15.0))
                                 .color(tokens.err_fg)
                                 .w_full()
@@ -6563,15 +7068,15 @@ fn build_external_plugin_card(
                 );
             } else {
                 let hp_text = if hp.refreshing {
-                    "正在后台刷新主机源...".to_owned()
+                    "正在后台刷新主机清单...".to_owned()
                 } else if let Some(ts) = hp.last_refreshed_epoch_secs {
                     format!(
-                        "主机发现：已同步 {} 台只读主机 · 最近刷新 {}",
+                        "只读主机清单：已同步 {} 台只读主机 · 最近刷新 {}",
                         hp.host_count,
                         format_utc_hms(ts)
                     )
                 } else {
-                    format!("主机发现：已就绪（{} 台只读主机）", hp.host_count)
+                    format!("只读主机清单：已就绪（{} 台只读主机）", hp.host_count)
                 };
                 card = card.child(
                     el().key(hp_key)

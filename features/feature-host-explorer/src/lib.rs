@@ -186,6 +186,7 @@ pub enum HostExplorerAction {
     ToggleEditorForwardAgent,
     ToggleEditorStrictDangerGuard,
     ToggleEditorAutoExpect,
+    ToggleEditorTmuxControlMode,
     SetEditorProxyMode(HostProxyMode),
     ClearEditorProxyPassword,
     ToggleEditorFido2RequirePin,
@@ -819,6 +820,13 @@ impl HostExplorerState {
                 self.editor.auto_expect = !self.editor.auto_expect;
                 true
             }
+            HostExplorerAction::ToggleEditorTmuxControlMode => {
+                if !self.editor.open {
+                    return false;
+                }
+                self.editor.tmux_control_mode = !self.editor.tmux_control_mode;
+                true
+            }
             HostExplorerAction::SetEditorProxyMode(mode) => {
                 if !self.editor.open || self.editor.proxy_mode == mode {
                     return false;
@@ -867,7 +875,7 @@ impl HostExplorerState {
                     .is_some_and(|h| h.source.is_plugin_provider())
                 {
                     self.last_feedback =
-                        Some("只读主机源条目不可直接删除，可导入到 Vault".to_owned());
+                        Some("只读主机清单条目不可直接删除，可导入到凭据库".to_owned());
                     return true;
                 }
                 match host.delete_host(host_id) {
@@ -902,7 +910,7 @@ impl HostExplorerState {
             }
             HostExplorerAction::RefreshHostProviders => {
                 host.push_command(AppCommand::RefreshHostProviders);
-                self.last_feedback = Some("正在刷新主机源…".to_owned());
+                self.last_feedback = Some("正在刷新主机清单…".to_owned());
                 true
             }
             HostExplorerAction::PromoteProviderHostToVault(host_id) => {

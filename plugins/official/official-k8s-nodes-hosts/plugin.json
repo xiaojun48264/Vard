@@ -1,0 +1,10 @@
+{
+  "id": "official-k8s-nodes-hosts",
+  "name": "Kubernetes 节点清单导入",
+  "version": "1.0.0",
+  "api_version": 1,
+  "entry": "index.js",
+  "capabilities": ["host-provider"],
+  "priority": 123,
+  "description": "解析本地只读节点清单并投影 Kubernetes 节点主机（不调用集群 API、不写入 SSH 配置、不接触凭据）。"
+}

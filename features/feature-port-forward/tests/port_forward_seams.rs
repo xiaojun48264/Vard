@@ -46,6 +46,7 @@ impl FakeTunnelHost {
                     strict_danger_guard: false,
                     auto_expect: false,
                     auto_tmux_session: None,
+                    tmux_control_mode: false,
                     proxy: app_kernel::HostProxySummary::default(),
                     tags: Vec::new(),
                     source: HostSource::Vault,
@@ -73,6 +74,7 @@ impl FakeTunnelHost {
                     strict_danger_guard: false,
                     auto_expect: false,
                     auto_tmux_session: None,
+                    tmux_control_mode: false,
                     proxy: app_kernel::HostProxySummary::default(),
                     tags: Vec::new(),
                     source: HostSource::Vault,
@@ -522,4 +524,99 @@ fn flow_preview_local_port_conflict_and_copy_endpoint_seams() {
             text: "127.0.0.1:5432".to_owned(),
         }]
     );
+}
+
+#[test]
+fn tunnel_command_preview_quotes_metacharacters_and_wraps_only_valid_ipv6() {
+    use feature_port_forward::HostSshTarget;
+
+    let mut host = FakeTunnelHost::with_two_hosts();
+    let mut state = PortForwardState::new();
+    state.derive(&mut host);
+    state.react_action(PortForwardAction::OpenCreateForm, &mut host);
+
+    let target = HostSshTarget {
+        hostname: "bastion.prod.internal".to_owned(),
+        user: Some("ops".to_owned()),
+        port: 2222,
+    };
+
+    // Valid IPv6 addresses are wrapped in brackets and single-quoted so zsh/bash never globs '['.
+    let form = state.editor_mut();
+    form.kind = TunnelKind::Local;
+    form.bind_addr = "::1".to_owned();
+    form.bind_port = "8080".to_owned();
+    form.target_host = "fe80::1".to_owned();
+    form.target_port = "5432".to_owned();
+    assert_eq!(
+        form.tunnel_command_preview(Some(&target)),
+        "ssh -N -p 2222 -L '[::1]:8080:[fe80::1]:5432' -- ops@bastion.prod.internal"
+    );
+
+    // Wildcard bind address and shell metacharacters in target_host are safely single-quoted.
+    form.bind_addr = "*".to_owned();
+    form.target_host = "db;id".to_owned();
+    assert_eq!(
+        form.tunnel_command_preview(Some(&target)),
+        "ssh -N -p 2222 -L '*:8080:db;id:5432' -- ops@bastion.prod.internal"
+    );
+
+    // Missing ports use '?' and are shell-quoted so POSIX '?' never globs.
+    form.bind_addr = "127.0.0.1".to_owned();
+    form.bind_port.clear();
+    form.target_host = "10.0.0.1".to_owned();
+    form.target_port = "80".to_owned();
+    assert_eq!(
+        form.tunnel_command_preview(Some(&target)),
+        "ssh -N -p 2222 -L '127.0.0.1:?:10.0.0.1:80' -- ops@bastion.prod.internal"
+    );
+
+    // Malformed bracketed IPv6 or arbitrary colon strings are NOT double-bracketed.
+    form.bind_addr = "[::1".to_owned();
+    form.bind_port = "8080".to_owned();
+    form.target_host = "foo:bar".to_owned();
+    let preview = form.tunnel_command_preview(Some(&target));
+    assert!(!preview.contains("[[::1]"));
+    assert!(!preview.contains("[foo:bar]"));
+
+    // IPv6 copyable_endpoint wraps both plain IPv6 and zone-scoped IPv6 in brackets.
+    let ipv6_socks = TunnelSpec::dynamic(TunnelId(9), HostId(10), "v6", "::1", 1080, false);
+    assert_eq!(ipv6_socks.copyable_endpoint(None), "socks5://[::1]:1080");
+    let ipv6_zone =
+        TunnelSpec::dynamic(TunnelId(10), HostId(10), "v6z", "fe80::1%eth0", 1080, false);
+    assert_eq!(
+        ipv6_zone.copyable_endpoint(None),
+        "socks5://[fe80::1%eth0]:1080"
+    );
+
+    // Blurring the open form stops it from hijacking terminal paste while preserving form state.
+    assert!(state.captures_input());
+    state.blur_form();
+    assert!(state.is_form_open());
+    assert!(!state.captures_input());
+    assert!(!state.react_paste("should-go-to-terminal"));
+}
+
+#[test]
+fn react_paste_and_ime_commit_sync_text_edit_buffers_for_sync_form_from_edits() {
+    let mut host = FakeTunnelHost::with_two_hosts();
+    let mut state = PortForwardState::new();
+    state.derive(&mut host);
+    state.set_panel_open(true);
+    state.react_action(PortForwardAction::OpenCreateForm, &mut host);
+    state.react_action(
+        PortForwardAction::FocusFormField(TunnelFormField::Name),
+        &mut host,
+    );
+
+    assert!(state.react_paste("db-"));
+    assert!(state.react_ime_commit("隧道"));
+    assert_eq!(
+        state.editor().edit_for(TunnelFormField::Name).text,
+        "db-隧道"
+    );
+
+    // Subsequent SyncFormFromEdits must preserve pasted/IME text instead of overwriting it.
+    state.react_action(PortForwardAction::SyncFormFromEdits, &mut host);
+    assert_eq!(state.editor().name, "db-隧道");
 }

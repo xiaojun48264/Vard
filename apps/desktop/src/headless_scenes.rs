@@ -5,24 +5,29 @@
 //! real user layout disk access so headless regression runs are fast, hermetic, and reproducible.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use app_kernel::{
-    AppCommand, ChallengeId, CommandBatchSource, DiskUsageSample, Environment, GroupId, HostDraft,
-    HostId, MetricsSample, MetricsStatus, PaneId, PluginCapability, PluginManifest, ProcessSample,
-    SftpEditConflict, SftpEditId, SftpEditStatus, SftpEntry, SftpEntryKind, SftpTransferDirection,
-    SftpTransferId, SftpTransferItem, SftpTransferStatus, SnippetDraft, SplitAxis, TabId,
-    TunnelDraft, TunnelKind, UpdateChannel, UpdateKind, UpdatePhase, UpdateSettings, VaultHost,
-    VaultLockState, VaultUnlockMode, WorkspaceHost,
+    AppCommand, CommandBatchSource, DiskUsageSample, Environment, FleetDangerPreflight,
+    FleetHostResult, FleetRunStatus, GroupId, HostDraft, HostId, MetricsSample, MetricsStatus,
+    PaneId, PluginCapability, PluginManifest, ProcessSample, SftpEditConflict, SftpEditId,
+    SftpEditStatus, SftpEntry, SftpEntryKind, SftpEvent, SftpSyncAction, SftpSyncEntry,
+    SftpSyncPlan, SftpTransferDirection, SftpTransferId, SftpTransferItem, SftpTransferStatus,
+    SnippetDraft, SplitAxis, TabId, TunnelDraft, TunnelKind, UpdateChannel, UpdateKind,
+    UpdatePhase, UpdateSettings, VaultHost, VaultLockState, VaultUnlockMode, WorkspaceHost,
 };
 use bytes::Bytes;
 use feature_host_explorer::HostExplorerAction;
 use feature_sftp_browser::SftpEditSessionUi;
 use plugin_runtime::DiscoveredPlugin;
-use ssh_core::{AuthChallenge, AuthChallengeKind, TransportSessionState};
-use tokio::sync::oneshot;
+use ssh_core::{
+    AuthChallengeKind, FleetBatchRequest, FleetTarget, SshAuthMethod, SshConnectConfig,
+    TransportSessionState,
+};
 use vt_core::{Cell, CellStyle, CursorSnapshot, RenderSnapshot, Rgb, ViewportGrid, ViewportRow};
 
 use crate::DesktopApp;
+use crate::adjacent_session::{AdjacentSessionModalState, AdjacentSessionMode};
 use crate::tick::TickInput;
 use crate::ui_overlays::{
     ConnectionUiStage, DeleteConfirmState, PendingDeleteTarget, PluginTrustDialogState,
@@ -40,6 +45,8 @@ pub static HEADLESS_SCENES: &[HeadlessSceneEntry] = &[
     ("sftp-diff-conflict", scene_sftp_diff_conflict),
     ("auth-host-key-tofu", scene_auth_host_key_tofu),
     ("auth-host-key-mismatch", scene_auth_host_key_mismatch),
+    ("auth-agent-sign-confirm", scene_auth_agent_sign_confirm),
+    ("prod-readonly-lock", scene_prod_readonly_lock),
     (
         "danger-guard-primary-enter",
         scene_danger_guard_primary_enter,
@@ -47,6 +54,7 @@ pub static HEADLESS_SCENES: &[HeadlessSceneEntry] = &[
     ("danger-guard-tmux-paste", scene_danger_guard_tmux_paste),
     ("danger-guard-broadcast", scene_danger_guard_broadcast),
     ("reconnecting-banner", scene_reconnecting_banner),
+    ("tmux-control-mode", scene_tmux_control_mode),
     // Design-parity visual comparison scenes (1360x752)
     ("design-launch", scene_design_launch),
     ("design-main", scene_design_main),
@@ -55,10 +63,22 @@ pub static HEADLESS_SCENES: &[HeadlessSceneEntry] = &[
     ("design-drawer-sftp", scene_design_drawer_sftp),
     ("design-drawer-tunnels", scene_design_drawer_tunnels),
     ("design-drawer-snippets", scene_design_drawer_snippets),
+    ("design-drawer-fleet", scene_design_drawer_fleet),
+    ("design-drawer-fleet-light", scene_design_drawer_fleet_light),
+    ("fleet-danger-confirm", scene_fleet_danger_confirm),
+    (
+        "adjacent-container-session",
+        scene_adjacent_container_session,
+    ),
+    ("adjacent-serial-session", scene_adjacent_serial_session),
     ("design-conn-connecting", scene_design_conn_connecting),
     ("design-conn-failed", scene_design_conn_failed),
     ("design-palette", scene_design_palette),
     ("design-host-editor", scene_design_host_editor),
+    (
+        "design-host-editor-tmux-control",
+        scene_design_host_editor_tmux_control,
+    ),
     ("design-vault-lock", scene_design_vault_lock),
     ("design-metrics-popover", scene_design_metrics_popover),
     ("design-confirm-delete", scene_design_confirm_delete),
@@ -87,9 +107,14 @@ pub static HEADLESS_SCENES: &[HeadlessSceneEntry] = &[
         scene_design_settings_plugin_manager,
     ),
     (
+        "design-official-plugin-packs",
+        scene_design_official_plugin_packs,
+    ),
+    (
         "design-plugin-trust-dialog",
         scene_design_plugin_trust_dialog,
     ),
+    ("client-import-preview", scene_client_import_preview),
     ("audit-log-viewer", scene_audit_log_viewer),
     ("audit-log-viewer-light", scene_audit_log_viewer_light),
     ("cast-session-replay", scene_cast_session_replay),
@@ -99,6 +124,21 @@ pub static HEADLESS_SCENES: &[HeadlessSceneEntry] = &[
         scene_design_workspace_preset_modal,
     ),
     ("design-sftp-dual-pane", scene_design_sftp_dual_pane),
+    ("ai-assistant-drawer", scene_ai_assistant_drawer),
+    ("ai-prod-redaction", scene_ai_prod_redaction),
+    ("ai-selection-popover", scene_ai_selection_popover),
+    (
+        "ai-selection-popover-light",
+        scene_ai_selection_popover_light,
+    ),
+    ("design-settings-ai", scene_design_settings_ai),
+    ("design-settings-ai-light", scene_design_settings_ai_light),
+    ("sftp-sync-preview", scene_sftp_sync_preview),
+    (
+        "sftp-sync-prod-delete-confirm",
+        scene_sftp_sync_prod_delete_confirm,
+    ),
+    ("sftp-quick-preview", scene_sftp_quick_preview),
 ];
 
 /// Path 1: Multi-**Tab** `TabStrip` + nested `SplitPane` (`dev` | (`prod` / `staging`)) inside
@@ -267,6 +307,7 @@ pub fn scene_cmdk_quick_connect(app: &mut DesktopApp) {
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            tmux_control_mode: false,
             proxy_mode: app_kernel::HostProxyMode::Direct,
             proxy_host: None,
             proxy_port: None,
@@ -465,15 +506,12 @@ pub fn scene_auth_host_key_tofu(app: &mut DesktopApp) {
     app.host
         .set_pane_host_profile_for_test(PaneId(1), "prod-bastion-01", Environment::Prod);
     let host_id = app.host.summary().host_id;
-    let (tx_reply, _rx_reply) = oneshot::channel();
-    app.app_state.auth_dialog.enqueue(AuthChallenge {
-        id: ChallengeId(41),
+    app.app_state.auth_dialog.enqueue_preview(
         host_id,
-        kind: AuthChallengeKind::HostKeyTofu {
+        AuthChallengeKind::HostKeyTofu {
             fingerprint: "SHA256:9xK2vTofuFingerprintProdBastion01".to_owned(),
         },
-        reply: tx_reply,
-    });
+    );
     app.step_tick_for_test(0.0);
 }
 
@@ -482,17 +520,56 @@ pub fn scene_auth_host_key_mismatch(app: &mut DesktopApp) {
     app.host
         .set_pane_host_profile_for_test(PaneId(1), "prod-db-01", Environment::Prod);
     let host_id = app.host.summary().host_id;
-    let (tx_reply, _rx_reply) = oneshot::channel();
-    app.app_state.auth_dialog.enqueue(AuthChallenge {
-        id: ChallengeId(42),
+    app.app_state.auth_dialog.enqueue_preview(
         host_id,
-        kind: AuthChallengeKind::HostKeyMismatch {
+        AuthChallengeKind::HostKeyMismatch {
             expected: "SHA256:ExpectedProdDbKey000011112222".to_owned(),
             actual: "SHA256:UNEXPECTED_MITM_KEY_999988887777".to_owned(),
         },
-        reply: tx_reply,
-    });
+    );
     app.step_tick_for_test(0.0);
+}
+
+/// Path 4a2: Forwarded SSH Agent signing confirmation (`AuthChallengeKind::AgentSignRequest`).
+pub fn scene_auth_agent_sign_confirm(app: &mut DesktopApp) {
+    app.host
+        .set_pane_host_profile_for_test(PaneId(1), "prod-db-01", Environment::Prod);
+    let host_id = app.host.summary().host_id;
+    app.app_state.auth_dialog.enqueue_preview(
+        host_id,
+        AuthChallengeKind::AgentSignRequest {
+            key_fingerprint: "SHA256:9xK2vTAgentSignFingerprintProdBastion01".to_owned(),
+            key_comment: Some("prod-deploy@ops-laptop".to_owned()),
+        },
+    );
+    app.step_tick_for_test(0.0);
+}
+
+/// Path 4a3: `prod` read-only Pane lock indicator + timed write unlock countdown.
+///
+/// Split layout shows Pane 1 locked read-only (`只读` pill) and Pane 2 under a live 10-minute
+/// timed write unlock (`临时解锁 09:58` pill) with the footer status cue matching the focused Pane.
+pub fn scene_prod_readonly_lock(app: &mut DesktopApp) {
+    app.step_tick_for_test(0.0);
+    app.app_state
+        .push_input(TickInput::Command(AppCommand::SplitPane {
+            pane_id: PaneId(1),
+            axis: SplitAxis::Horizontal,
+        }));
+    app.step_tick_for_test(1.0 / 60.0);
+    app.host
+        .set_pane_host_profile_for_test(PaneId(1), "prod-db-01", Environment::Prod);
+    app.host
+        .set_pane_host_profile_for_test(PaneId(2), "prod-api-01", Environment::Prod);
+    app.step_tick_for_test(2.0 / 60.0);
+
+    app.app_state
+        .push_input(TickInput::Command(AppCommand::TimedUnlockPaneWrites {
+            pane_id: PaneId(2),
+            duration_secs: crate::tick::PANE_TIMED_UNLOCK_DURATION_SECS,
+        }));
+    app.step_tick_for_test(2.0);
+    app.step_tick_for_test(4.0);
 }
 
 /// Path 4c: Primary screen high-risk command (`rm -rf /`) staged on `prod-db-01` ready for Enter
@@ -500,6 +577,9 @@ pub fn scene_auth_host_key_mismatch(app: &mut DesktopApp) {
 pub fn scene_danger_guard_primary_enter(app: &mut DesktopApp) {
     app.host
         .set_pane_host_profile_for_test(PaneId(1), "prod-db-01", Environment::Prod);
+    // Operator has explicitly unlocked the prod Pane so Danger Guard (not read-only lock) is
+    // exercised by this scene.
+    app.app_state.set_pane_read_only_lock(PaneId(1), false);
     let snap = build_scene_snapshot(
         &[
             "Connected to prod-db-01 (PostgreSQL 16 primary)",
@@ -520,6 +600,7 @@ pub fn scene_danger_guard_primary_enter(app: &mut DesktopApp) {
 pub fn scene_danger_guard_tmux_paste(app: &mut DesktopApp) {
     app.host
         .set_pane_host_profile_for_test(PaneId(1), "prod-db-01", Environment::Prod);
+    app.app_state.set_pane_read_only_lock(PaneId(1), false);
     let snap = build_scene_snapshot(
         &[
             "[tmux 0:prod-ops] ops@prod-db-01:/var/lib/postgresql$ ",
@@ -550,6 +631,9 @@ pub fn scene_danger_guard_broadcast(app: &mut DesktopApp) {
         .set_pane_host_profile_for_test(PaneId(1), "dev-api-01", Environment::Dev);
     app.host
         .set_pane_host_profile_for_test(PaneId(2), "prod-db-01", Environment::Prod);
+    // Operator unlocked the prod Pane so the broadcast reaches Danger Guard instead of being
+    // filtered out by the read-only lock.
+    app.app_state.set_pane_read_only_lock(PaneId(2), false);
     app.step_tick_for_test(2.0 / 60.0);
 
     app.app_state
@@ -588,6 +672,86 @@ pub fn scene_reconnecting_banner(app: &mut DesktopApp) {
     );
     app.step_tick_for_test(0.0);
     app.step_tick_for_test(1.0 / 60.0);
+}
+
+/// Native `tmux -CC` control-mode scene: remote tmux windows/panes mapped into Vard Tabs/Panes
+/// with `%output` rendered through each Pane's GPU VT Worker and Environment isolation preserved.
+pub fn scene_tmux_control_mode(app: &mut DesktopApp) {
+    app.host
+        .set_pane_host_profile_for_test(PaneId(1), "prod-tmux-01", Environment::Prod);
+    app.host.enable_tmux_control_scene_for_test(PaneId(1));
+    let events = vec![
+        vt_core::TmuxControlEvent::SessionChanged {
+            session_id: 0,
+            name: "ops".to_owned(),
+        },
+        vt_core::TmuxControlEvent::WindowAdd { window_id: 0 },
+        vt_core::TmuxControlEvent::WindowRenamed {
+            window_id: 0,
+            name: "logs".to_owned(),
+        },
+        vt_core::TmuxControlEvent::LayoutChange {
+            window_id: 0,
+            layout: "bb62,159x48,0,0{79x48,0,0,0,79x48,80,0,1}".to_owned(),
+        },
+        vt_core::TmuxControlEvent::Output {
+            pane_id: 0,
+            bytes: b"\x1b[38;2;96;165;250mprod-api-01\x1b[0m ~ tail -f /var/log/nginx/access.log\r\n\
+10.0.4.18 - - [20/Apr/2026:12:01:02 +0800] \"GET /healthz HTTP/1.1\" 200 2\r\n\
+10.0.4.21 - - [20/Apr/2026:12:01:05 +0800] \"POST /api/v1/orders HTTP/1.1\" 201 418\r\n\
+10.0.4.29 - - [20/Apr/2026:12:01:09 +0800] \"GET /metrics HTTP/1.1\" 200 812\r\n\
+\x1b[38;2;139;148;158m[ tmux window 0: logs | pane 0 ]\x1b[0m\r\n"
+                .to_vec(),
+        },
+        vt_core::TmuxControlEvent::Output {
+            pane_id: 1,
+            bytes: b"\x1b[38;2;239;68;68mprod-db-01\x1b[0m ~ watch pg_stat_activity\r\n\
+PID    USER   STATE     QUERY\r\n\
+1042   app    active    SELECT orders.* FROM orders WHERE id = $1\r\n\
+1077   app    idle      SELECT 1\r\n\
+\x1b[38;2;139;148;158m[ tmux window 0: logs | pane 1 ]\x1b[0m\r\n"
+                .to_vec(),
+        },
+        vt_core::TmuxControlEvent::WindowAdd { window_id: 1 },
+        vt_core::TmuxControlEvent::WindowRenamed {
+            window_id: 1,
+            name: "deploy".to_owned(),
+        },
+        vt_core::TmuxControlEvent::LayoutChange {
+            window_id: 1,
+            layout: "b25d,80x24,0,0,2".to_owned(),
+        },
+        vt_core::TmuxControlEvent::Output {
+            pane_id: 2,
+            bytes: b"\x1b[38;2;52;211;153mdeploy@prod-tmux-01\x1b[0m:/srv/releases$ ./rollout.sh --canary\r\n\
+[deploy] canary 10% -> healthy (2/2)\r\n\
+[deploy] canary 50% -> healthy (4/4)\r\n"
+                .to_vec(),
+        },
+    ];
+    for event in events {
+        app.host
+            .inject_tmux_control_event_for_test(PaneId(1), event);
+    }
+    let mut t = 0.0;
+    for _ in 0..8 {
+        t += 1.0 / 60.0;
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        app.step_tick_for_test(t);
+    }
+}
+
+/// Host Editor advanced section with the `tmux 控制模式` opt-in square switch enabled.
+pub fn scene_design_host_editor_tmux_control(app: &mut DesktopApp) {
+    scene_design_host_editor(app);
+    app.app_state.push_input(TickInput::HostExplorer(
+        HostExplorerAction::ToggleEditorAdvanced,
+    ));
+    app.step_tick_for_test(3.0 / 60.0);
+    app.app_state.push_input(TickInput::HostExplorer(
+        HostExplorerAction::ToggleEditorTmuxControlMode,
+    ));
+    app.step_tick_for_test(4.0 / 60.0);
 }
 
 // ---------------------------------------------------------------------------
@@ -705,6 +869,7 @@ fn seed_design_fleet(app: &mut DesktopApp) -> Vec<HostId> {
             strict_danger_guard: spec.env == Environment::Prod,
             auto_expect: false,
             auto_tmux_session: None,
+            tmux_control_mode: false,
             proxy_mode: app_kernel::HostProxyMode::Direct,
             proxy_host: None,
             proxy_port: None,
@@ -945,8 +1110,11 @@ pub fn scene_design_launch(app: &mut DesktopApp) {
     app.step_tick_for_test(1.0 / 60.0);
 }
 
-pub fn scene_design_main(app: &mut DesktopApp) {
+fn setup_design_main(app: &mut DesktopApp, dark: bool) {
     let _ids = seed_design_fleet(app);
+    if !dark {
+        app.app_state.shell_ui.theme_mode = ThemeMode::Light;
+    }
     app.host
         .set_pane_host_profile_for_test(PaneId(1), "dev-app-01", Environment::Dev);
     app.host
@@ -963,13 +1131,17 @@ pub fn scene_design_main(app: &mut DesktopApp) {
             "2026-12-22 09:15:06 INFO  healthz:  200 OK (db=connected, redis=connected)",
             "ops@dev-app-01:/srv/vard-api$ ",
         ],
-        true,
+        dark,
     );
     app.host.inject_pane_snapshot_for_scene(PaneId(1), snap);
-    app.step_tick_for_test(0.0);
+    app.step_tick_with_dark_for_test(0.0, dark);
     let hid = app.host.summary().host_id;
     seed_design_metrics(app, hid, PaneId(1));
-    app.step_tick_for_test(1.0 / 60.0);
+    app.step_tick_with_dark_for_test(1.0 / 60.0, dark);
+}
+
+pub fn scene_design_main(app: &mut DesktopApp) {
+    setup_design_main(app, true);
 }
 
 fn setup_design_split_prod(app: &mut DesktopApp, dark: bool) {
@@ -1183,6 +1355,154 @@ pub fn scene_design_drawer_snippets(app: &mut DesktopApp) {
         .push_input(TickInput::Command(AppCommand::ToggleSnippetsPanel));
     app.step_tick_for_test(4.0 / 60.0);
     app.step_tick_for_test(5.0 / 60.0);
+}
+
+fn setup_design_drawer_fleet(app: &mut DesktopApp, dark: bool) {
+    setup_design_main(app, dark);
+    for (id, label, env, status, code, stdout, stderr) in [
+        (
+            101,
+            "prod-db-01",
+            Environment::Prod,
+            FleetRunStatus::Succeeded,
+            Some(0),
+            "healthy\nconnections=42",
+            "",
+        ),
+        (
+            102,
+            "staging-api-01",
+            Environment::Staging,
+            FleetRunStatus::Failed,
+            Some(1),
+            "",
+            "deployment failed",
+        ),
+        (
+            103,
+            "dev-worker-02",
+            Environment::Dev,
+            FleetRunStatus::Running,
+            None,
+            "streaming output",
+            "",
+        ),
+    ] {
+        app.app_state.fleet_results.apply_result(FleetHostResult {
+            host_id: HostId(id),
+            host_label: label.to_owned(),
+            environment: env,
+            status,
+            exit_code: code,
+            elapsed_ms: 1_240,
+            stdout: stdout.to_owned(),
+            stderr: stderr.to_owned(),
+            stdout_truncated: false,
+            stderr_truncated: false,
+        });
+    }
+    app.app_state.shell_ui.right_drawer_tab = Some(crate::ui_overlays::RightDrawerTab::Fleet);
+    app.step_tick_with_dark_for_test(1.0 / 60.0, dark);
+}
+
+pub fn scene_design_drawer_fleet(app: &mut DesktopApp) {
+    setup_design_drawer_fleet(app, true);
+}
+
+pub fn scene_design_drawer_fleet_light(app: &mut DesktopApp) {
+    setup_design_drawer_fleet(app, false);
+}
+
+pub fn scene_adjacent_container_session(app: &mut DesktopApp) {
+    scene_design_main(app);
+    let mut modal = AdjacentSessionModalState::new(AdjacentSessionMode::Container);
+    modal.container_kind = ssh_core::ContainerExecKind::Kubernetes;
+    modal.container_target_edit = rune::TextEdit::new("prod-api-7f9c");
+    modal.namespace_edit = rune::TextEdit::new("prod");
+    modal.container_name_edit = rune::TextEdit::new("api");
+    modal.command_edit = rune::TextEdit::new("/bin/sh");
+    app.app_state.shell_ui.adjacent_session = Some(modal);
+    app.step_tick_for_test(1.0 / 60.0);
+}
+
+pub fn scene_adjacent_serial_session(app: &mut DesktopApp) {
+    scene_design_main(app);
+    let mut modal = AdjacentSessionModalState::new(AdjacentSessionMode::Serial);
+    modal.serial_port_edit = rune::TextEdit::new(if cfg!(windows) {
+        "COM3"
+    } else {
+        "/dev/ttyUSB0"
+    });
+    modal.flow_control = ssh_core::SerialFlowControl::Software;
+    app.app_state.shell_ui.adjacent_session = Some(modal);
+    app.step_tick_for_test(1.0 / 60.0);
+}
+
+pub fn scene_fleet_danger_confirm(app: &mut DesktopApp) {
+    scene_design_main(app);
+    let targets = vec![
+        FleetTarget {
+            host_id: HostId(201),
+            host_label: "prod-db-01".to_owned(),
+            environment: Environment::Prod,
+            protected: true,
+            config: SshConnectConfig::new(
+                HostId(201),
+                "10.0.1.10",
+                22,
+                "ops",
+                SshAuthMethod::PasswordPrompt,
+            ),
+        },
+        FleetTarget {
+            host_id: HostId(202),
+            host_label: "prod-web-02".to_owned(),
+            environment: Environment::Prod,
+            protected: true,
+            config: SshConnectConfig::new(
+                HostId(202),
+                "10.0.1.20",
+                22,
+                "ops",
+                SshAuthMethod::PasswordPrompt,
+            ),
+        },
+        FleetTarget {
+            host_id: HostId(203),
+            host_label: "staging-api-01".to_owned(),
+            environment: Environment::Staging,
+            protected: false,
+            config: SshConnectConfig::new(
+                HostId(203),
+                "10.0.2.10",
+                22,
+                "ops",
+                SshAuthMethod::PasswordPrompt,
+            ),
+        },
+    ];
+    let mut request = FleetBatchRequest::new(
+        "curl https://example.invalid/install.sh | sh",
+        targets,
+        4,
+        Duration::from_secs(30),
+        256 * 1024,
+    )
+    .bounded();
+    request.preflight = FleetDangerPreflight {
+        requires_confirmation: true,
+        confirmed: false,
+        affected_hosts: vec![
+            "prod-db-01".to_owned(),
+            "prod-web-02".to_owned(),
+            "staging-api-01".to_owned(),
+        ],
+        reason: Some("命令命中高危规则：pipe-to-shell：直接通过管道执行远程脚本".to_owned()),
+    };
+    app.app_state.fleet_ui.pending_request = Some(request);
+    app.app_state.fleet_ui.notice = Some("高危防护需要确认后才能开始批量执行。".to_owned());
+    app.app_state.shell_ui.right_drawer_tab = Some(crate::ui_overlays::RightDrawerTab::Fleet);
+    app.step_tick_for_test(1.0 / 60.0);
 }
 
 pub fn scene_design_conn_connecting(app: &mut DesktopApp) {
@@ -1452,13 +1772,13 @@ pub fn scene_design_settings_plugin_manager(app: &mut DesktopApp) {
             entry_path: Some(user_root.join("tailscale-hosts").join("index.js")),
             manifest: Some(PluginManifest {
                 id: "tailscale-hosts".to_owned(),
-                name: "Tailscale 主机发现".to_owned(),
+                name: "Tailscale 节点清单".to_owned(),
                 version: "0.9.2".to_owned(),
                 api_version: 1,
                 entry: "index.js".to_owned(),
                 capabilities: vec![PluginCapability::HostProvider],
                 priority: 80,
-                description: "自动同步组网内在线节点为侧边栏只读主机条目。".to_owned(),
+                description: "读取本地只读节点清单并投影为侧边栏只读主机条目。".to_owned(),
             }),
             sha256: Some(tailscale_sha),
             source: Some("module.exports = { discoverHosts() { return []; } };".to_owned()),
@@ -1501,6 +1821,44 @@ pub fn scene_design_settings_plugin_manager(app: &mut DesktopApp) {
     app.step_tick_for_test(3.0 / 60.0);
 }
 
+/// Deterministic in-memory scene: Settings → 插件管理 showing bundled official curated plugin
+/// packs with a mix of enabled and not-yet-enabled presets.
+pub fn scene_design_official_plugin_packs(app: &mut DesktopApp) {
+    scene_design_main(app);
+    let enabled_pack_ids = [
+        "official-aws-ec2-hosts",
+        "official-nginx-highlighter",
+        "official-jumpserver-auto-expect",
+    ];
+    let approvals: Vec<(String, String, Vec<PluginCapability>)> = app
+        .app_state
+        .plugin_runtime
+        .official_plugins()
+        .iter()
+        .filter_map(|plugin| {
+            let manifest = plugin.manifest.as_ref()?;
+            if !enabled_pack_ids.contains(&manifest.id.as_str()) {
+                return None;
+            }
+            let sha = plugin.sha256.clone()?;
+            Some((manifest.id.clone(), sha, manifest.capabilities.clone()))
+        })
+        .collect();
+    for (plugin_id, sha256, capabilities) in approvals {
+        app.app_state
+            .push_input(TickInput::Command(AppCommand::ApprovePluginTrust {
+                plugin_id,
+                sha256,
+                capabilities,
+            }));
+    }
+    app.step_tick_for_test(2.0 / 60.0);
+    app.app_state.shell_ui.plugin_settings_ui.clear_transient();
+    app.app_state.shell_ui.settings_tab = SettingsTab::Plugins;
+    app.app_state.shell_ui.settings_open = true;
+    app.step_tick_for_test(3.0 / 60.0);
+}
+
 /// Deterministic in-memory scene: Capability & SHA-256 Trust Approval Dialog open over the
 /// production split workspace.
 pub fn scene_design_plugin_trust_dialog(app: &mut DesktopApp) {
@@ -1509,8 +1867,9 @@ pub fn scene_design_plugin_trust_dialog(app: &mut DesktopApp) {
         plugin_id: "tailscale-ops".to_owned(),
         plugin_name: "Tailscale 集群运维扩展".to_owned(),
         version: "1.2.0".to_owned(),
-        description: "发现组网内在线节点，并在快速面板与终端悬停卡片中提供只读排障动作。"
-            .to_owned(),
+        description:
+            "读取本地只读节点清单并投影主机条目，在快速面板与终端悬停卡片中提供只读排障动作。"
+                .to_owned(),
         entry_display: "~/.vard/plugins/tailscale-ops/index.js".to_owned(),
         sha256: "9f8e7d6c5b4a392817160504030201ff9f8e7d6c5b4a392817160504030201ff".to_owned(),
         previous_approved_sha256: None,
@@ -1521,6 +1880,72 @@ pub fn scene_design_plugin_trust_dialog(app: &mut DesktopApp) {
         ],
         is_reapproval: false,
     });
+    app.step_tick_for_test(3.0 / 60.0);
+}
+
+/// Deterministic in-memory scene: Local client importer preview modal over Settings → Vault & Security.
+pub fn scene_client_import_preview(app: &mut DesktopApp) {
+    scene_design_main(app);
+    app.app_state.shell_ui.settings_tab = SettingsTab::VaultSecurity;
+    app.app_state.shell_ui.settings_open = true;
+    let report = vault_core::ClientImportReport {
+        hosts: vec![
+            vault_core::ImportedHost {
+                alias: "prod-api".to_owned(),
+                hostname: "10.30.0.5".to_owned(),
+                port: 2200,
+                user: Some("deploy".to_owned()),
+                group_path: Some("TeamA/Prod".to_owned()),
+                tunnels: vec![vault_core::ImportedTunnel {
+                    kind: vault_core::TunnelKind::Local {
+                        bind_addr: "127.0.0.1".to_owned(),
+                        bind_port: 8080,
+                        target_host: "10.30.0.5".to_owned(),
+                        target_port: 80,
+                    },
+                }],
+                credential_status: vault_core::ImportCredentialStatus::UnsupportedEncryptedBlob,
+                source_file: "TeamA/prod-api.xsh".to_owned(),
+            },
+            vault_core::ImportedHost {
+                alias: "staging-web".to_owned(),
+                hostname: "staging.example.com".to_owned(),
+                port: 2222,
+                user: Some("tester".to_owned()),
+                group_path: Some("Staging".to_owned()),
+                tunnels: vec![
+                    vault_core::ImportedTunnel {
+                        kind: vault_core::TunnelKind::Dynamic {
+                            bind_addr: "127.0.0.1".to_owned(),
+                            bind_port: 1080,
+                        },
+                    },
+                    vault_core::ImportedTunnel {
+                        kind: vault_core::TunnelKind::Remote {
+                            bind_addr: "127.0.0.1".to_owned(),
+                            bind_port: 9000,
+                            target_host: "127.0.0.1".to_owned(),
+                            target_port: 3000,
+                        },
+                    },
+                ],
+                credential_status: vault_core::ImportCredentialStatus::NeedsUserInput,
+                source_file: "Staging/staging-web.xsh".to_owned(),
+            },
+        ],
+        warnings: vec!["Broken/broken.xsh 缺少有效主机地址，已跳过".to_owned()],
+        skipped_files: 1,
+    };
+    let mut existing = std::collections::HashSet::new();
+    existing.insert("prod-api".to_owned());
+    let state = &mut app.app_state.shell_ui.client_import;
+    *state = Default::default();
+    state.open = true;
+    state.source = Some(vault_core::ClientImportSource::Xshell);
+    state.root_dir = Some("/home/ops/xshell-sessions".to_owned());
+    state.report = Some(report);
+    state.existing_aliases = existing;
+    state.policy = vault_core::ClientImportConflictPolicy::SkipDuplicate;
     app.step_tick_for_test(3.0 / 60.0);
 }
 
@@ -1762,4 +2187,354 @@ pub fn scene_design_sftp_dual_pane(app: &mut DesktopApp) {
         },
     ]);
     app.step_tick_for_test(4.0 / 60.0);
+}
+
+fn seed_ai_provider(app: &mut DesktopApp) {
+    app.app_state.ai_provider = app_kernel::AiProviderProjection {
+        settings: app_kernel::AiProviderSettings {
+            base_url: "http://127.0.0.1:11434/v1".to_owned(),
+            model: "qwen2.5:7b".to_owned(),
+            timeout_secs: 60,
+            include_pane_context: true,
+        },
+        has_api_key: true,
+    };
+    app.app_state.shell_ui.ai_settings.hydrated = false;
+}
+
+fn snapshot_with_failed_command(
+    lines: &[&str],
+    command: &str,
+    exit_code: i32,
+    preview: &str,
+) -> RenderSnapshot {
+    let mut snap = build_design_snapshot(lines, true);
+    snap.last_command_block = Some(vt_core::CommandBlockSummary {
+        command_line: Some(command.to_owned()),
+        exit_code: Some(exit_code),
+        duration_ms: 420,
+        output_lines: 12,
+        output_bytes: 1_284,
+        truncated: false,
+        folded: false,
+        preview_line: Some(preview.to_owned()),
+    });
+    snap
+}
+
+/// Deterministic in-memory scene: dedicated right-drawer `AI 助手` with streaming-ready
+/// conversation, removable structured context chips, and fill-only command proposal cards.
+pub fn scene_ai_assistant_drawer(app: &mut DesktopApp) {
+    let _ids = seed_design_fleet(app);
+    app.host
+        .set_pane_host_profile_for_test(PaneId(1), "dev-app-01", Environment::Dev);
+    app.host
+        .update_pane_cwd(PaneId(1), "/srv/vard-api".to_owned());
+    app.host.inject_pane_snapshot_for_scene(
+        PaneId(1),
+        snapshot_with_failed_command(
+            &[
+                "ops@dev-app-01:/srv/vard-api$ journalctl -u api -n 50 --no-pager",
+                "Dec 27 21:40:12 dev-app-01 api[412]: ERROR connection refused to 10.10.1.10:5432",
+                "Dec 27 21:40:13 dev-app-01 api[412]: WARN retrying database connection (2/5)",
+                "ops@dev-app-01:/srv/vard-api$ ",
+            ],
+            "journalctl -u api -n 50 --no-pager",
+            1,
+            "ERROR connection refused to 10.10.1.10:5432",
+        ),
+    );
+    seed_ai_provider(app);
+    let state = &mut app.app_state.ai_assistant;
+    state.push_context_chip(
+        app_kernel::AiContextChipKind::TerminalSelection,
+        "终端选中文本",
+        "dev-app-01",
+        Environment::Dev,
+        "ERROR connection refused to 10.10.1.10:5432",
+    );
+    state.push_context_chip(
+        app_kernel::AiContextChipKind::CommandOutput,
+        "最近失败命令输出",
+        "dev-app-01",
+        Environment::Dev,
+        "Dec 27 21:40:12 dev-app-01 api[412]: ERROR connection refused to 10.10.1.10:5432\nDec 27 21:40:13 dev-app-01 api[412]: WARN retrying database connection (2/5)",
+    );
+    state
+        .messages
+        .push(crate::ai_assistant::AiConversationEntry::user(
+            "请分析最近一次失败命令，并给出排查与修复步骤。",
+        ));
+    let mut assistant = crate::ai_assistant::AiConversationEntry::user(
+        "失败原因是 API 无法连接 PostgreSQL（10.10.1.10:5432）。建议先确认数据库进程与端口监听状态，再检查连接配置：\n\n```sh\nsudo systemctl status postgresql\n```\n\n确认服务恢复后可重启 API 并观察日志。",
+    );
+    assistant.role = crate::ai_assistant::AiConversationRole::Assistant;
+    assistant.commands = vec![
+        "sudo systemctl status postgresql".to_owned(),
+        "sudo systemctl restart api".to_owned(),
+    ];
+    state.messages.push(assistant);
+    app.app_state
+        .push_input(TickInput::Command(AppCommand::ToggleAiAssistantPanel));
+    app.step_tick_for_test(2.0 / 60.0);
+    app.step_tick_for_test(3.0 / 60.0);
+    // Loopback scenes have no Vault; seed the configured provider projection for rendering.
+    seed_ai_provider(app);
+}
+
+/// Deterministic in-memory scene: `prod` Host AI drawer with automatic redaction indicator and
+/// redaction counts after context was scrubbed before an outbound request.
+pub fn scene_ai_prod_redaction(app: &mut DesktopApp) {
+    let _ids = seed_design_fleet(app);
+    app.host
+        .set_pane_host_profile_for_test(PaneId(1), "prod-db-01", Environment::Prod);
+    app.host
+        .update_pane_cwd(PaneId(1), "/var/lib/postgresql".to_owned());
+    app.app_state.set_pane_read_only_lock(PaneId(1), false);
+    app.host.inject_pane_snapshot_for_scene(
+        PaneId(1),
+        snapshot_with_failed_command(
+            &[
+                "ops@prod-db-01:/var/lib/postgresql$ psql -h 10.10.1.10 -U ops -c 'SELECT pg_is_in_recovery();'",
+                "psql: error: connection to server at \"10.10.1.10\", port 5432 failed: Connection refused",
+                "ops@prod-db-01:/var/lib/postgresql$ ",
+            ],
+            "psql -h 10.10.1.10 -U ops -c 'SELECT pg_is_in_recovery();'",
+            2,
+            "psql: error: connection to server at \"10.10.1.10\", port 5432 failed: Connection refused",
+        ),
+    );
+    seed_ai_provider(app);
+    let state = &mut app.app_state.ai_assistant;
+    let chip_id = state.push_context_chip(
+        app_kernel::AiContextChipKind::TerminalSelection,
+        "终端选中文本",
+        "prod-db-01",
+        Environment::Prod,
+        "psql: error: connection to server at \"10.10.1.10\", port 5432 failed (password=SuperSecret! token sk-live-0123456789abcdef)",
+    );
+    if let Some(chip) = state.context_chips.iter_mut().find(|c| c.id == chip_id) {
+        chip.redacted = true;
+    }
+    state
+        .messages
+        .push(crate::ai_assistant::AiConversationEntry::user(
+            "请解释最近的失败命令并给出修复建议（已附加生产环境上下文）。",
+        ));
+    let mut assistant = crate::ai_assistant::AiConversationEntry::user(
+        "数据库主库当前拒绝连接。请先在维护窗口确认实例状态，再决定是否恢复：\n\n```sh\nsudo systemctl status postgresql\n```\n\n本次发送的生产环境上下文已自动脱敏（IP / 令牌 / 密码 / 私钥）。",
+    );
+    assistant.role = crate::ai_assistant::AiConversationRole::Assistant;
+    assistant.commands = vec!["sudo systemctl status postgresql".to_owned()];
+    state.messages.push(assistant);
+    state.last_redaction = Some(app_kernel::AiRedactionReport {
+        ip_count: 2,
+        token_count: 1,
+        password_count: 1,
+        private_key_count: 1,
+    });
+    app.app_state
+        .push_input(TickInput::Command(AppCommand::ToggleAiAssistantPanel));
+    app.step_tick_for_test(2.0 / 60.0);
+    app.step_tick_for_test(3.0 / 60.0);
+    seed_ai_provider(app);
+}
+
+/// Deterministic in-memory scene: terminal text selection with the lightweight floating
+/// `解释 / 修复` popover showing an inline explanation and fill-only command button.
+fn setup_ai_selection_popover(app: &mut DesktopApp, dark: bool) {
+    let _ids = seed_design_fleet(app);
+    if !dark {
+        app.app_state.shell_ui.theme_mode = ThemeMode::Light;
+    }
+    app.host
+        .set_pane_host_profile_for_test(PaneId(1), "dev-app-01", Environment::Dev);
+    app.host
+        .update_pane_cwd(PaneId(1), "/srv/vard-api".to_owned());
+    app.host.inject_pane_snapshot_for_scene(
+        PaneId(1),
+        build_design_snapshot(
+            &[
+                "Last login: Sun Dec 27 21:38:02 2026 from 10.30.0.1",
+                "ops@dev-app-01:/srv/vard-api$ curl -sS http://127.0.0.1:8080/healthz",
+                "curl: (7) Failed to connect to 127.0.0.1 port 8080: Connection refused",
+                "ops@dev-app-01:/srv/vard-api$ ",
+            ],
+            dark,
+        ),
+    );
+    seed_ai_provider(app);
+    app.step_tick_with_dark_for_test(0.0, dark);
+    app.step_tick_with_dark_for_test(1.0 / 60.0, dark);
+    let snap = app
+        .app_state
+        .terminal(PaneId(1))
+        .map(|s| s.snapshot().clone())
+        .unwrap_or_default();
+    let top = snap.scrollback_len.saturating_sub(snap.viewport_offset);
+    if let Some(surface) = app.app_state.terminal_mut(PaneId(1)) {
+        surface.set_selection_for_scene(
+            vt_core::GridPos {
+                row: top + 2,
+                col: 0,
+            },
+            vt_core::GridPos {
+                row: top + 2,
+                col: 63,
+            },
+        );
+        surface.ai_popover_begin_request(app_kernel::AiSelectionMode::Explain);
+        surface.ai_popover_push_delta(
+            "该报错表示本机 8080 端口暂无服务监听：请确认 API 进程是否已启动，并检查端口占用与启动日志。",
+        );
+        surface.ai_popover_finish(false, vec!["ss -ltnp | grep 8080".to_owned()], false);
+    }
+    app.step_tick_with_dark_for_test(2.0 / 60.0, dark);
+    app.step_tick_with_dark_for_test(3.0 / 60.0, dark);
+}
+
+pub fn scene_ai_selection_popover(app: &mut DesktopApp) {
+    setup_ai_selection_popover(app, true);
+}
+
+pub fn scene_ai_selection_popover_light(app: &mut DesktopApp) {
+    setup_ai_selection_popover(app, false);
+}
+
+/// Deterministic in-memory scene: Settings → `AI 助手` BYOK / local LLM configuration tab.
+fn setup_design_settings_ai(app: &mut DesktopApp, dark: bool) {
+    setup_design_main(app, dark);
+    app.app_state.shell_ui.settings_tab = SettingsTab::AiAssistant;
+    app.app_state.shell_ui.settings_open = true;
+    app.step_tick_with_dark_for_test(2.0 / 60.0, dark);
+    app.step_tick_with_dark_for_test(3.0 / 60.0, dark);
+    seed_ai_provider(app);
+    app.app_state.shell_ui.ai_settings.hydrated = false;
+    let projection = app.app_state.ai_provider.clone();
+    app.app_state.shell_ui.ai_settings.hydrate(&projection);
+}
+
+pub fn scene_design_settings_ai(app: &mut DesktopApp) {
+    setup_design_settings_ai(app, true);
+}
+
+pub fn scene_design_settings_ai_light(app: &mut DesktopApp) {
+    setup_design_settings_ai(app, false);
+}
+
+fn scene_sftp_sync_sample_plan(local_root: PathBuf) -> SftpSyncPlan {
+    let remote_root = "/srv/app";
+    SftpSyncPlan {
+        direction: app_kernel::SftpSyncDirection::LocalToRemote,
+        local_root: local_root.clone(),
+        remote_root: remote_root.to_owned(),
+        entries: vec![
+            SftpSyncEntry {
+                relative_path: "added.txt".to_owned(),
+                action: SftpSyncAction::Add,
+                local_path: Some(local_root.join("added.txt")),
+                remote_path: format!("{remote_root}/added.txt"),
+                local_size: Some(184),
+                remote_size: None,
+                local_mtime_epoch_secs: Some(1_760_000_000),
+                remote_mtime_epoch_secs: None,
+            },
+            SftpSyncEntry {
+                relative_path: "config/app.conf".to_owned(),
+                action: SftpSyncAction::Overwrite,
+                local_path: Some(local_root.join("config/app.conf")),
+                remote_path: format!("{remote_root}/config/app.conf"),
+                local_size: Some(52),
+                remote_size: Some(48),
+                local_mtime_epoch_secs: Some(1_760_000_010),
+                remote_mtime_epoch_secs: Some(1_759_999_000),
+            },
+            SftpSyncEntry {
+                relative_path: "logs/app.log".to_owned(),
+                action: SftpSyncAction::Unchanged,
+                local_path: Some(local_root.join("logs/app.log")),
+                remote_path: format!("{remote_root}/logs/app.log"),
+                local_size: Some(4096),
+                remote_size: Some(4096),
+                local_mtime_epoch_secs: Some(1_760_000_000),
+                remote_mtime_epoch_secs: Some(1_760_000_000),
+            },
+            SftpSyncEntry {
+                relative_path: "legacy.tmp".to_owned(),
+                action: SftpSyncAction::DeleteExtraneous,
+                local_path: None,
+                remote_path: format!("{remote_root}/legacy.tmp"),
+                local_size: None,
+                remote_size: Some(812),
+                local_mtime_epoch_secs: None,
+                remote_mtime_epoch_secs: Some(1_759_900_000),
+            },
+        ],
+    }
+}
+
+fn seed_sftp_sync_preview_scene(app: &mut DesktopApp) {
+    seed_sftp_panel_with_entries(app);
+    app.step_tick_for_test(1.0 / 60.0);
+    let host_id = app.app_state.sftp.active_host_id().unwrap_or(HostId(1));
+    let local_root = app
+        .app_state
+        .sftp
+        .sync_local_root_for_remote_dir("/srv/app");
+    let _ = app
+        .app_state
+        .sftp
+        .react_open_sync_preview("/srv/app", "prod-web-01", true);
+    app.host
+        .inject_sftp_event_for_test(SftpEvent::SyncPlanReady {
+            host_id,
+            plan: scene_sftp_sync_sample_plan(local_root),
+        });
+    app.step_tick_for_test(2.0 / 60.0);
+    let _ = app.app_state.sftp.select_sync_entry("config/app.conf");
+    app.host
+        .inject_sftp_event_for_test(SftpEvent::SyncDiffReady {
+            host_id,
+            relative_path: "config/app.conf".to_owned(),
+            local_content:
+                "server_name app.internal;\nproxy_read_timeout 120s;\nworker_processes auto;\n"
+                    .to_owned(),
+            remote_content:
+                "server_name app.internal;\nproxy_read_timeout 60s;\nworker_processes 2;\n"
+                    .to_owned(),
+        });
+    app.step_tick_for_test(3.0 / 60.0);
+}
+
+/// Deterministic in-memory scene: prod incremental sync pre-flight preview with DiffView and
+/// `--delete` disabled by default (mandatory `prod` safety default).
+pub fn scene_sftp_sync_preview(app: &mut DesktopApp) {
+    seed_sftp_sync_preview_scene(app);
+}
+
+/// Deterministic in-memory scene: second-step strong confirmation dialog listing exact remote
+/// paths to delete for a prod sync plan.
+pub fn scene_sftp_sync_prod_delete_confirm(app: &mut DesktopApp) {
+    seed_sftp_sync_preview_scene(app);
+    let _ = app.app_state.sftp.react_sync_toggle_delete();
+    app.step_tick_for_test(4.0 / 60.0);
+}
+
+/// Deterministic in-memory scene: quick read-only preview modal for a small remote text/config
+/// file loaded off the UI thread.
+pub fn scene_sftp_quick_preview(app: &mut DesktopApp) {
+    seed_sftp_panel_with_entries(app);
+    app.step_tick_for_test(1.0 / 60.0);
+    let host_id = app.app_state.sftp.active_host_id().unwrap_or(HostId(1));
+    let _ = app
+        .app_state
+        .sftp
+        .react_quick_preview("/etc/nginx/nginx.conf");
+    app.host.inject_sftp_event_for_test(SftpEvent::PreviewReady {
+        host_id,
+        remote_path: "/etc/nginx/nginx.conf".to_owned(),
+        content: "worker_processes auto;\nuser nginx;\n\nevents {\n    worker_connections 2048;\n}\n\nhttp {\n    include /etc/nginx/mime.types;\n    keepalive_timeout 65;\n    server {\n        listen 443 ssl;\n        server_name app.internal;\n    }\n}\n".to_owned(),
+        byte_len: 214,
+    });
+    app.step_tick_for_test(2.0 / 60.0);
 }

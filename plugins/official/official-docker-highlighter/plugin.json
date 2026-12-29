@@ -1,0 +1,10 @@
+{
+  "id": "official-docker-highlighter",
+  "name": "Docker 日志高亮",
+  "version": "1.0.0",
+  "api_version": 1,
+  "entry": "index.js",
+  "capabilities": ["log-highlighter"],
+  "priority": 111,
+  "description": "Docker 容器日志：容器 ID、日志级别与健康检查状态着色。"
+}

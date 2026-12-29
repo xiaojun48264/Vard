@@ -158,6 +158,11 @@ impl WorkspaceHost for FakeDangerHost {
 }
 
 impl VaultHost for FakeDangerHost {
+    fn prod_read_only_default(&self) -> bool {
+        // Danger Guard tests exercise an explicitly writable prod Pane; read-only lock behavior
+        // is covered separately in prod_guardrails_seams.
+        false
+    }
     fn vault_status(&self) -> VaultStatusProjection {
         VaultStatusProjection {
             lock_state: VaultLockState::Unlocked {
@@ -682,6 +687,8 @@ fn headless_danger_guard_dialog_renders_within_bounds_highlights_prod_panes_and_
             .set_pane_host_profile_for_test(PaneId(1), "dev-api-01", Environment::Dev);
         app.host
             .set_pane_host_profile_for_test(PaneId(2), "prod-db-01", Environment::Prod);
+        // Operator explicitly unlocked the prod Pane so Danger Guard handles the broadcast.
+        app.app_state.set_pane_read_only_lock(PaneId(2), false);
         app.step_tick_for_test(0.2);
     });
     rt.frame(0.25);

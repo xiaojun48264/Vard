@@ -185,9 +185,25 @@ impl TunnelSpec {
     /// Formats a ready-to-use copyable endpoint or proxy URI for clipboard actions.
     pub fn copyable_endpoint(&self, effective_bind_port: Option<u16>) -> String {
         let port = effective_bind_port.unwrap_or(self.bind_port);
+        let addr = self.bind_addr.trim();
+        let is_ipv6 = match addr.split_once('%') {
+            Some((host, zone)) => {
+                !zone.is_empty()
+                    && zone
+                        .chars()
+                        .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+                    && host.parse::<std::net::Ipv6Addr>().is_ok()
+            }
+            None => addr.parse::<std::net::Ipv6Addr>().is_ok(),
+        };
+        let formatted_addr = if is_ipv6 {
+            format!("[{addr}]")
+        } else {
+            addr.to_owned()
+        };
         match self.kind {
-            TunnelKind::Dynamic => format!("socks5://{}:{port}", self.bind_addr),
-            TunnelKind::Local | TunnelKind::Remote => format!("{}:{port}", self.bind_addr),
+            TunnelKind::Dynamic => format!("socks5://{formatted_addr}:{port}"),
+            TunnelKind::Local | TunnelKind::Remote => format!("{formatted_addr}:{port}"),
         }
     }
 }

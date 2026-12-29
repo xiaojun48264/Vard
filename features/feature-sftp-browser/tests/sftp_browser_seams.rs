@@ -39,13 +39,47 @@ fn target_ctx(pane: u64, host: u64, label: &str, cwd: Option<&str>) -> SftpTarge
 }
 
 #[test]
+fn derive_focused_pane_is_pure_and_react_dispatches_queued_navigation_effects() {
+    let mut state = SftpBrowserState::new();
+    let mut host = FakeSftpHost::default();
+    let ctx = target_ctx(1, 10, "prod-web-1", Some("/srv/app"));
+
+    assert!(state.derive_focused_pane(Some(&ctx)));
+    assert_eq!(state.active_host_id(), Some(HostId(10)));
+    assert_eq!(state.current_path(), "/srv/app");
+    assert!(
+        host.commands.is_empty() && host.events.is_empty(),
+        "Derive must not push SFTP commands or emit events directly"
+    );
+
+    assert!(state.react_pending(&mut host));
+    assert_eq!(
+        host.commands,
+        vec![AppCommand::SftpNavigate {
+            host_id: HostId(10),
+            path: "/srv/app".to_owned(),
+        }]
+    );
+    assert_eq!(
+        host.events,
+        vec![AppEvent::SftpTargetChanged {
+            host_id: HostId(10),
+            path: "/srv/app".to_owned(),
+            followed_cwd: false,
+        }]
+    );
+    assert!(!state.react_pending(&mut host));
+}
+
+#[test]
 fn derive_follows_focused_pane_osc7_cwd_when_enabled_and_ignores_when_disabled() {
     let mut state = SftpBrowserState::new();
     let mut host = FakeSftpHost::default();
 
     // 1. Initial focused pane binds SFTP target host and path.
     let ctx1 = target_ctx(1, 10, "prod-web-1", Some("/var/www"));
-    assert!(state.derive_focused_pane(Some(&ctx1), &mut host));
+    assert!(state.derive_focused_pane(Some(&ctx1)));
+    state.react_pending(&mut host);
     assert_eq!(state.active_host_id(), Some(HostId(10)));
     assert_eq!(state.current_path(), "/var/www");
     assert_eq!(
@@ -60,7 +94,8 @@ fn derive_follows_focused_pane_osc7_cwd_when_enabled_and_ignores_when_disabled()
 
     // 2. Focused pane emits OSC 7 cd -> /var/log/nginx with follow_cwd ON -> auto-follows.
     let ctx2 = target_ctx(1, 10, "prod-web-1", Some("/var/log/nginx"));
-    assert!(state.derive_focused_pane(Some(&ctx2), &mut host));
+    assert!(state.derive_focused_pane(Some(&ctx2)));
+    state.react_pending(&mut host);
     assert_eq!(state.current_path(), "/var/log/nginx");
     assert_eq!(
         host.commands,
@@ -84,7 +119,8 @@ fn derive_follows_focused_pane_osc7_cwd_when_enabled_and_ignores_when_disabled()
     host.events.clear();
 
     let ctx3 = target_ctx(1, 10, "prod-web-1", Some("/etc/systemd"));
-    assert!(!state.derive_focused_pane(Some(&ctx3), &mut host));
+    assert!(!state.derive_focused_pane(Some(&ctx3)));
+    state.react_pending(&mut host);
     assert_eq!(state.current_path(), "/var/log/nginx");
     assert!(host.commands.is_empty());
 
@@ -103,7 +139,8 @@ fn switching_focused_pane_switches_sftp_host_and_directory_context() {
     let mut host = FakeSftpHost::default();
 
     let pane1 = target_ctx(1, 10, "dev-api", Some("/srv/api"));
-    state.derive_focused_pane(Some(&pane1), &mut host);
+    state.derive_focused_pane(Some(&pane1));
+    state.react_pending(&mut host);
     host.incoming.push(SftpEvent::DirectoryListed {
         host_id: HostId(10),
         path: "/srv/api".to_owned(),
@@ -127,7 +164,8 @@ fn switching_focused_pane_switches_sftp_host_and_directory_context() {
     host.commands.clear();
 
     let pane2 = target_ctx(2, 20, "prod-db", Some("/var/lib/postgresql"));
-    assert!(state.derive_focused_pane(Some(&pane2), &mut host));
+    assert!(state.derive_focused_pane(Some(&pane2)));
+    state.react_pending(&mut host);
     assert_eq!(state.active_pane_id(), Some(PaneId(2)));
     assert_eq!(state.active_host_id(), Some(HostId(20)));
     assert_eq!(state.active_host_label(), "prod-db");
@@ -150,7 +188,8 @@ fn ingest_updates_directory_entries_and_transfer_progress_non_blockingly() {
     let mut state = SftpBrowserState::new();
     let mut host = FakeSftpHost::default();
     let ctx = target_ctx(1, 10, "staging", Some("/opt"));
-    state.derive_focused_pane(Some(&ctx), &mut host);
+    state.derive_focused_pane(Some(&ctx));
+    state.react_pending(&mut host);
     host.commands.clear();
     host.events.clear();
 
@@ -241,7 +280,8 @@ fn drop_upload_drag_download_and_mutations_emit_narrow_app_commands() {
     state.set_default_download_dir(PathBuf::from("/local/downloads"));
     let mut host = FakeSftpHost::default();
     let ctx = target_ctx(1, 55, "prod", Some("/srv/app"));
-    state.derive_focused_pane(Some(&ctx), &mut host);
+    state.derive_focused_pane(Some(&ctx));
+    state.react_pending(&mut host);
     host.commands.clear();
 
     // Drop local files onto SFTP panel -> SftpUploadFiles into /srv/app.
@@ -329,7 +369,8 @@ fn disconnected_pane_does_not_open_sftp_until_connected_and_panel_open() {
         cwd: None,
         connected: false,
     };
-    assert!(state.derive_focused_pane(Some(&disconnected), &mut host));
+    assert!(state.derive_focused_pane(Some(&disconnected)));
+    state.react_pending(&mut host);
     assert_eq!(state.active_host_id(), Some(HostId(77)));
     assert!(!state.is_loading());
     assert!(
@@ -343,7 +384,8 @@ fn disconnected_pane_does_not_open_sftp_until_connected_and_panel_open() {
         connected: true,
         ..disconnected.clone()
     };
-    state.derive_focused_pane(Some(&connected), &mut host);
+    state.derive_focused_pane(Some(&connected));
+    state.react_pending(&mut host);
     assert!(
         host.commands.is_empty(),
         "connecting a pane with SFTP panel closed must not open an unsolicited SFTP channel: {:?}",
@@ -369,14 +411,16 @@ fn disconnected_pane_does_not_open_sftp_until_connected_and_panel_open() {
         cwd: Some("/srv/app".to_owned()),
         connected: false,
     };
-    assert!(state.derive_focused_pane(Some(&pane2_disconnected), &mut host));
+    assert!(state.derive_focused_pane(Some(&pane2_disconnected)));
+    state.react_pending(&mut host);
     assert!(host.commands.is_empty());
 
     let pane2_connected = SftpTargetContext {
         connected: true,
         ..pane2_disconnected
     };
-    assert!(state.derive_focused_pane(Some(&pane2_connected), &mut host));
+    assert!(state.derive_focused_pane(Some(&pane2_connected)));
+    state.react_pending(&mut host);
     assert_eq!(
         host.commands,
         vec![AppCommand::SftpNavigate {
@@ -393,7 +437,8 @@ fn download_destination_sanitizes_malicious_traversal_names_within_download_dir(
     state.set_default_download_dir(dl_dir.clone());
     let mut host = FakeSftpHost::default();
     let ctx = target_ctx(1, 90, "prod", Some("/srv/app"));
-    state.derive_focused_pane(Some(&ctx), &mut host);
+    state.derive_focused_pane(Some(&ctx));
+    state.react_pending(&mut host);
     host.commands.clear();
 
     let malicious_remote_paths = [
@@ -448,7 +493,8 @@ fn inline_name_prompt_supports_create_dir_and_rename_with_keyboard_and_paste_cap
     let mut state = SftpBrowserState::new();
     let mut host = FakeSftpHost::default();
     let ctx = target_ctx(1, 91, "staging", Some("/srv/app"));
-    state.derive_focused_pane(Some(&ctx), &mut host);
+    state.derive_focused_pane(Some(&ctx));
+    state.react_pending(&mut host);
     host.commands.clear();
 
     state.set_entries_for_test(vec![SftpEntry {
@@ -520,7 +566,8 @@ fn selected_directory_download_and_delete_emit_recursive_download_and_confirmati
     state.set_default_download_dir(dl_dir.clone());
     let mut host = FakeSftpHost::default();
     let ctx = target_ctx(1, 92, "prod", Some("/srv/app"));
-    state.derive_focused_pane(Some(&ctx), &mut host);
+    state.derive_focused_pane(Some(&ctx));
+    state.react_pending(&mut host);
     host.commands.clear();
 
     state.set_entries_for_test(vec![
@@ -612,7 +659,8 @@ fn chmod_modal_synchronizes_rwx_bits_octal_input_special_bits_and_recursive_flag
     let mut state = SftpBrowserState::new();
     let mut host = FakeSftpHost::default();
     let ctx = target_ctx(1, 94, "prod", Some("/srv/app"));
-    state.derive_focused_pane(Some(&ctx), &mut host);
+    state.derive_focused_pane(Some(&ctx));
+    state.react_pending(&mut host);
     host.commands.clear();
 
     state.set_entries_for_test(vec![
@@ -727,7 +775,8 @@ fn editable_breadcrumb_address_bar_navigates_on_enter_and_cancels_on_escape() {
     let mut state = SftpBrowserState::new();
     let mut host = FakeSftpHost::default();
     let ctx = target_ctx(1, 95, "staging", Some("/var/log"));
-    state.derive_focused_pane(Some(&ctx), &mut host);
+    state.derive_focused_pane(Some(&ctx));
+    state.react_pending(&mut host);
     host.commands.clear();
 
     assert!(!state.is_path_editing());
@@ -764,7 +813,8 @@ fn inline_directory_filter_filters_live_case_insensitively_with_show_hidden_and_
     let mut state = SftpBrowserState::new();
     let mut host = FakeSftpHost::default();
     let ctx = target_ctx(1, 96, "dev", Some("/etc/nginx"));
-    state.derive_focused_pane(Some(&ctx), &mut host);
+    state.derive_focused_pane(Some(&ctx));
+    state.react_pending(&mut host);
     host.commands.clear();
 
     state.set_entries_for_test(vec![
@@ -839,7 +889,8 @@ fn symlink_target_jump_resolves_relative_and_absolute_dir_and_file_targets() {
     let mut state = SftpBrowserState::new();
     let mut host = FakeSftpHost::default();
     let ctx = target_ctx(1, 97, "prod", Some("/srv/app"));
-    state.derive_focused_pane(Some(&ctx), &mut host);
+    state.derive_focused_pane(Some(&ctx));
+    state.react_pending(&mut host);
     host.commands.clear();
 
     let dir_link = SftpEntry {

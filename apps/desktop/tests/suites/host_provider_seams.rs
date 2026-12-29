@@ -148,6 +148,7 @@ module.exports = {
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            tmux_control_mode: false,
             proxy: None,
             auto_record_session: None,
         });
@@ -225,6 +226,7 @@ module.exports = {
         HostSource::PluginProvider {
             provider_id: "tailscale-sync".to_owned(),
             provider_name: "Tailscale Sync".to_owned(),
+            group_name: Some("Edge".to_owned()),
         }
     );
     assert_eq!(edge.port, 2222);

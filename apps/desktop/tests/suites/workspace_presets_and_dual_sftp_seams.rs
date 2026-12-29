@@ -122,6 +122,7 @@ fn saving_and_launching_workspace_preset_reproduces_exact_split_geometry_hosts_a
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: Some("ops-main".to_owned()),
+            tmux_control_mode: false,
             proxy_mode: app_kernel::HostProxyMode::Direct,
             proxy_host: None,
             proxy_port: None,
@@ -159,6 +160,7 @@ fn saving_and_launching_workspace_preset_reproduces_exact_split_geometry_hosts_a
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            tmux_control_mode: false,
             proxy_mode: app_kernel::HostProxyMode::Direct,
             proxy_host: None,
             proxy_port: None,
@@ -417,16 +419,14 @@ fn dual_pane_sftp_supports_local_and_host_to_host_transfer_commands_cleanly() {
         (HostId(10), "prod-api-01".to_owned()),
         (HostId(20), "prod-db-01".to_owned()),
     ]);
-    state.derive_focused_pane(
-        Some(&SftpTargetContext {
-            pane_id: app_kernel::PaneId(1),
-            host_id: HostId(10),
-            host_label: "prod-api-01".to_owned(),
-            cwd: Some("/srv/app".to_owned()),
-            connected: true,
-        }),
-        &mut host,
-    );
+    state.derive_focused_pane(Some(&SftpTargetContext {
+        pane_id: app_kernel::PaneId(1),
+        host_id: HostId(10),
+        host_label: "prod-api-01".to_owned(),
+        cwd: Some("/srv/app".to_owned()),
+        connected: true,
+    }));
+    state.react_pending(&mut host);
     host.commands.clear();
 
     // 1. Toggling dual-pane emits off-UI SftpListLocalDir (zero UI sync I/O).
@@ -562,16 +562,14 @@ fn wave7_review_security_and_integration_invariants_hold() {
     // 1. Host-to-Host SFTP sanitizes untrusted traversal filenames before joining onto dest_dir.
     let mut sftp = SftpBrowserState::new();
     let mut sftp_host = RecordingSftpHost::default();
-    sftp.derive_focused_pane(
-        Some(&SftpTargetContext {
-            pane_id: app_kernel::PaneId(1),
-            host_id: HostId(10),
-            host_label: "prod-a".to_owned(),
-            cwd: Some("/srv/app".to_owned()),
-            connected: true,
-        }),
-        &mut sftp_host,
-    );
+    sftp.derive_focused_pane(Some(&SftpTargetContext {
+        pane_id: app_kernel::PaneId(1),
+        host_id: HostId(10),
+        host_label: "prod-a".to_owned(),
+        cwd: Some("/srv/app".to_owned()),
+        connected: true,
+    }));
+    sftp.react_pending(&mut sftp_host);
     let _ = sftp.toggle_dual_pane();
     let _ = sftp.select_peer_remote(HostId(20), "prod-b".to_owned());
     sftp_host.events.push(SftpEvent::DirectoryListed {
@@ -638,6 +636,7 @@ fn wave7_review_security_and_integration_invariants_hold() {
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            tmux_control_mode: false,
             proxy_mode: app_kernel::HostProxyMode::Direct,
             proxy_host: None,
             proxy_port: None,

@@ -1,9 +1,21 @@
 //! Core domain IDs, read-only summary projections, narrow dynamic `*Host` seams (ADR-0003),
 //! `AppCommand`/`AppEvent` queues, and the compile-time `Bind` shortcut whitelist.
 
+pub mod ai;
 pub mod audit;
 mod binds;
+pub mod fs_guard;
 pub mod layout;
+
+pub use ai::{
+    AiChatMessage, AiChatRole, AiContextChip, AiContextChipKind, AiProviderProjection,
+    AiProviderSettings, AiRedactionReport, AiSelectionMode, DEFAULT_AI_TIMEOUT_SECS,
+    MAX_AI_CHIP_CONTENT_CHARS, MAX_AI_COMMAND_CHARS, MAX_AI_CONTEXT_CHARS, MAX_AI_CONTEXT_CHIPS,
+    MAX_AI_CONVERSATION_MESSAGES, MAX_AI_MESSAGE_CHARS, MAX_AI_PROPOSED_COMMANDS,
+    MAX_AI_RESPONSE_CHARS, MAX_AI_TIMEOUT_SECS, MIN_AI_TIMEOUT_SECS, RedactedText,
+    ai_chat_completions_url, extract_proposed_commands, redact_sensitive_text, sanitize_ai_command,
+    validate_ai_base_url, validate_ai_provider_settings,
+};
 
 pub use binds::{
     Bind, BindAction, BindLayer, DEFAULT_BINDS, KeyChord, KeyRouteOutcome, KeySpec,
@@ -27,11 +39,13 @@ use vt_core::{GridPos, PtySignal, RenderSnapshot, Rgb, VtEffectEvent};
 
 pub mod sftp;
 pub use sftp::{
-    SftpConnectionStatus, SftpEditConflict, SftpEditId, SftpEditStatus, SftpEntry, SftpEntryKind,
-    SftpEvent, SftpHost, SftpTargetContext, SftpTransferDirection, SftpTransferId,
-    SftpTransferItem, SftpTransferStatus, join_remote_path, normalize_remote_path,
+    SFTP_QUICK_PREVIEW_MAX_BYTES, SFTP_SYNC_DIFF_MAX_BYTES, SftpConnectionStatus, SftpEditConflict,
+    SftpEditId, SftpEditStatus, SftpEntry, SftpEntryKind, SftpEvent, SftpFilePreview, SftpHost,
+    SftpSyncAction, SftpSyncDirection, SftpSyncEntry, SftpSyncPlan, SftpSyncProgress,
+    SftpSyncReport, SftpTargetContext, SftpTransferDirection, SftpTransferId, SftpTransferItem,
+    SftpTransferStatus, build_tail_follow_command, join_remote_path, normalize_remote_path,
     parent_remote_path, resolve_symlink_target_path, sanitize_filename_with_fallback,
-    sanitize_local_filename,
+    sanitize_local_filename, shell_single_quote,
 };
 
 pub mod totp;
@@ -45,8 +59,8 @@ pub use vault::{
     BackupImportMode, DEFAULT_COMMAND_ALERT_THRESHOLD_SECS, HostAuthMode, HostDraft,
     HostExplorerHost, HostGroupSummary, HostProxyMode, HostProxySummary, HostSource, HostSummary,
     KnownHostEntrySummary, Osc52ClipboardPolicy, Osc52ReadMode, PersistTarget, RedactedString,
-    SshCertSummary, SshCertValidity, SshKeySummary, VaultHost, VaultLockState,
-    VaultStatusProjection, VaultSyncTargetSettings, VaultUnlockMode,
+    SavedAdjacentSession, SavedAdjacentTransport, SshCertSummary, SshCertValidity, SshKeySummary,
+    VaultHost, VaultLockState, VaultStatusProjection, VaultSyncTargetSettings, VaultUnlockMode,
 };
 
 pub mod metrics;
@@ -62,6 +76,15 @@ pub use tunnel::{
 
 pub mod snippets;
 pub use snippets::{CommandBatchSource, SnippetDraft, SnippetId, SnippetSummary, SnippetsHost};
+
+pub mod fleet;
+pub use fleet::{
+    DEFAULT_FLEET_MAX_CONCURRENCY, DEFAULT_FLEET_OUTPUT_LIMIT, DEFAULT_FLEET_TIMEOUT, FleetCommand,
+    FleetDangerPreflight, FleetHostResult, FleetHostSelector, FleetRunStatus,
+    MAX_FLEET_MAX_CONCURRENCY, expand_snippet_variables, extract_snippet_variables,
+    fleet_results_csv, fleet_results_json, fleet_results_markdown, redact_report_text,
+    select_fleet_hosts,
+};
 
 pub mod plugins;
 pub use plugins::{
@@ -109,6 +132,10 @@ pub struct HostId(pub u64);
 /// Reserved sentinel [`HostId`] assigned to native local shell **Panes** (never backed by remote
 /// SSH, SFTP, **Tunnels**, or SSH metrics).
 pub const LOCAL_SHELL_HOST_ID: HostId = HostId(u64::MAX);
+/// Reserved sentinel [`HostId`] for `docker exec` / `kubectl exec` **Panes**.
+pub const CONTAINER_EXEC_HOST_ID: HostId = HostId(u64::MAX - 1);
+/// Reserved sentinel [`HostId`] for local serial console **Panes**.
+pub const SERIAL_CONSOLE_HOST_ID: HostId = HostId(u64::MAX - 2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct GroupId(pub u64);
@@ -154,6 +181,13 @@ impl PaneSummary {
     /// Returns `true` when this **Pane** hosts a local OS shell instead of a remote SSH session.
     pub const fn is_local_shell(&self) -> bool {
         self.host_id.0 == LOCAL_SHELL_HOST_ID.0
+    }
+
+    /// Returns `true` for local/non-SSH adjacent transports (local shell, container exec, serial).
+    pub const fn is_local_transport(&self) -> bool {
+        self.is_local_shell()
+            || self.host_id.0 == CONTAINER_EXEC_HOST_ID.0
+            || self.host_id.0 == SERIAL_CONSOLE_HOST_ID.0
     }
 }
 
@@ -212,6 +246,12 @@ pub enum SelectionExtractPurpose {
     SearchInFind,
     /// Open the Snippets editor pre-filled with the extracted text (without modifying clipboard).
     SaveAsSnippet,
+    /// Inline `解释` request from the terminal selection popover.
+    AiExplain,
+    /// Inline `修复` request from the terminal selection popover.
+    AiFix,
+    /// Attach the extracted terminal selection to the right-drawer AI assistant context chips.
+    AiAttachToAssistant,
 }
 
 /// Commands emitted by Tier-2 features and routed centrally by `apps/desktop` during `React`.
@@ -518,6 +558,73 @@ pub enum AppCommand {
     SftpCloseEditSession {
         edit_id: SftpEditId,
     },
+    /// Computes an incremental directory sync plan (`LocalToRemote` or `RemoteToLocal`) off the UI
+    /// thread (zero mutations).
+    SftpComputeSyncPlan {
+        host_id: HostId,
+        direction: SftpSyncDirection,
+        local_root: PathBuf,
+        remote_root: String,
+    },
+    /// Executes (or dry-runs) an incremental directory sync off the UI thread.
+    SftpExecuteSyncPlan {
+        host_id: HostId,
+        direction: SftpSyncDirection,
+        local_root: PathBuf,
+        remote_root: String,
+        include_delete: bool,
+        /// Exact delete paths listed in the approved preview (required for `prod --delete`).
+        confirmed_delete_paths: Option<Vec<String>>,
+        dry_run: bool,
+    },
+    /// Explicit second-step UI confirmation authorizing `prod --delete` for the exact active
+    /// preview plan. The desktop SFTP runtime independently validates this against its stored
+    /// preview plan, exact delete paths, and the trusted **Host** **Environment**.
+    SftpConfirmSyncDelete {
+        host_id: HostId,
+        local_root: PathBuf,
+        remote_root: String,
+        delete_paths: Vec<String>,
+    },
+    /// Revokes any pending `prod --delete` authorization when the preview is closed/cancelled or
+    /// deletion is toggled back off.
+    SftpRevokeSyncDelete {
+        host_id: HostId,
+    },
+    /// Cancels an in-flight incremental sync execution for `host_id`.
+    SftpCancelSync {
+        host_id: HostId,
+    },
+    /// Loads a bounded read-only preview of a small remote text/JSON/log/config file off-UI.
+    SftpQuickPreview {
+        host_id: HostId,
+        remote_path: String,
+    },
+    /// Loads local vs remote text content for a pre-flight sync `DiffView` off the UI thread.
+    SftpSyncDiff {
+        host_id: HostId,
+        local_root: PathBuf,
+        remote_root: String,
+        relative_path: String,
+    },
+    /// Streams a remote directory as `tar.gz` over an exec **Channel** on the shared **Transport
+    /// Session** with automatic recursive SFTP fallback when `tar` is unavailable.
+    SftpDownloadDirArchive {
+        host_id: HostId,
+        remote_path: String,
+        local_archive_path: PathBuf,
+    },
+    /// Cancels an in-flight streaming archive download for `(host_id, remote_path)`.
+    SftpCancelArchiveDownload {
+        host_id: HostId,
+        remote_path: String,
+    },
+    /// Opens/focuses a terminal **Pane** on the same **Host** and dispatches
+    /// `tail -f <shell-escaped-path>` through **Danger Guard** / read-only lock paths.
+    SftpTailFollow {
+        host_id: HostId,
+        remote_path: String,
+    },
     SetMetricsEnabled(bool),
     TunnelTogglePanel,
     TunnelStart {
@@ -531,6 +638,14 @@ pub enum AppCommand {
     },
     TunnelDelete {
         tunnel_id: TunnelId,
+    },
+    /// Saves a reusable Container Exec or local Serial session entry into the encrypted **Vault**.
+    SaveAdjacentSession {
+        session: SavedAdjacentSession,
+    },
+    /// Deletes a previously saved Container Exec or local Serial session entry from the **Vault**.
+    DeleteAdjacentSession {
+        id: String,
     },
     /// Unified outgoing command batch routed centrally through Phase 3 (`React`) so downstream
     /// **Danger Guard** (`ADR-0004`) gates single-Pane commands, pastes, and multi-Pane broadcasts
@@ -567,6 +682,23 @@ pub enum AppCommand {
     /// Dismisses the active `auto-expect` visual trigger banner/toast in the UI.
     DismissAutoExpectNotice,
     ToggleSnippetsPanel,
+    ToggleFleetPanel,
+    SetFleetFilter(String),
+    ToggleFleetHost(HostId),
+    StartFleetBatch {
+        command: String,
+        host_ids: Vec<HostId>,
+    },
+    ConfirmFleetBatch,
+    CancelFleetBatch,
+    CancelFleetRun,
+    CancelFleetHost {
+        host_id: HostId,
+    },
+    SetFleetDiffPair {
+        left: HostId,
+        right: HostId,
+    },
     /// Closes whichever sub-panel is currently open in the unified right tool drawer.
     CloseRightDrawer,
     /// Manually wakes any active reconnect backoff sleep (or initiates immediate reconnect) for
@@ -685,6 +817,20 @@ pub enum AppCommand {
     TogglePaneRecording {
         pane_id: PaneId,
     },
+    /// Toggles the per-**Pane** read-only lock (blocks keyboard input, paste, and **Snippet**
+    /// broadcast writes while preserving scrollback, selection/copy, metrics, and SFTP browsing).
+    TogglePaneReadOnlyLock {
+        pane_id: PaneId,
+    },
+    /// Grants a timed write unlock for a locked **Pane**; re-engages read-only lock on expiry.
+    TimedUnlockPaneWrites {
+        pane_id: PaneId,
+        duration_secs: u64,
+    },
+    /// Updates and persists the default-on read-only lock policy for newly opened `prod` **Panes**.
+    SetProdReadOnlyDefault {
+        enabled: bool,
+    },
     /// Updates and persists the opt-in `"prod 环境自动记录"` session recording policy (default `false`).
     SetProdAutoRecordSessions {
         enabled: bool,
@@ -723,6 +869,34 @@ pub enum AppCommand {
     ApplyStagedUpdateAndRestart,
     /// Persists updated [`UpdateSettings`] in the **Vault** and synchronizes the updater runtime.
     UpdateSettingsChanged(UpdateSettings),
+    /// Validates and persists BYOK / local LLM provider settings and the encrypted API key inside
+    /// the **Vault** (`None` API key preserves the stored key unless `clear_api_key` is set).
+    SetAiProviderSettings {
+        base_url: String,
+        model: String,
+        timeout_secs: u64,
+        include_pane_context: bool,
+        api_key: Option<RedactedString>,
+        clear_api_key: bool,
+    },
+    /// Toggles the dedicated `AI 助手` tab in the unified right tool drawer.
+    ToggleAiAssistantPanel,
+    /// Fill-only insertion of an AI-proposed command into the target **Pane** command line.
+    ///
+    /// Never appends `\r`/`\n`, never auto-executes, and is routed through **Danger Guard** and
+    /// the per-**Pane** read-only lock before any PTY bytes are transmitted (Red Line #6).
+    AiFillCommand {
+        pane_id: Option<PaneId>,
+        command: String,
+    },
+    /// Cancels the active right-drawer AI assistant streaming request.
+    AiCancelRequest,
+    /// Removes one structured context chip from the AI assistant composer.
+    AiRemoveContextChip {
+        id: u64,
+    },
+    /// Clears the right-drawer AI assistant conversation and context chips.
+    AiClearConversation,
 }
 
 /// Observable events produced during a tick cycle for telemetry, UI feedback, and deterministic tests.
@@ -916,6 +1090,9 @@ pub enum AppEvent {
     },
     TunnelValidationFailed {
         reason: String,
+    },
+    FleetResultReady {
+        result: FleetHostResult,
     },
     CommandBatchDispatched {
         targets: Vec<PaneId>,

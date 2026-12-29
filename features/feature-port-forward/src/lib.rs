@@ -16,7 +16,8 @@ pub mod view;
 
 pub use view::{
     PORT_FORWARD_ADD_BTN_KEY, PORT_FORWARD_FILTER_BTN_KEY, PORT_FORWARD_FORM_CANCEL_BTN_KEY,
-    PORT_FORWARD_FORM_CONFLICT_WARN_KEY, PORT_FORWARD_FORM_FLOW_PREVIEW_KEY, PORT_FORWARD_FORM_KEY,
+    PORT_FORWARD_FORM_CMD_PREVIEW_KEY, PORT_FORWARD_FORM_CONFLICT_WARN_KEY,
+    PORT_FORWARD_FORM_COPY_CMD_BTN_KEY, PORT_FORWARD_FORM_FLOW_PREVIEW_KEY, PORT_FORWARD_FORM_KEY,
     PORT_FORWARD_FORM_SAVE_BTN_KEY, PORT_FORWARD_HEADER_KEY, PORT_FORWARD_LIST_KEY,
     PORT_FORWARD_PANEL_KEY, build_port_forward_panel, tunnel_card_key, tunnel_copy_btn_key,
     tunnel_delete_btn_key, tunnel_edit_btn_key, tunnel_kind_badge_key, tunnel_status_badge_key,
@@ -306,6 +307,104 @@ impl TunnelFormState {
             TunnelKind::Dynamic => "动态代理：在本机开启 SOCKS5 代理，无需填写目标主机",
         }
     }
+
+    /// Formats a ready-to-copy equivalent OpenSSH `-L`/`-R`/`-D` **Tunnel** command preview.
+    pub fn tunnel_command_preview(&self, host_target: Option<&HostSshTarget>) -> String {
+        let bind_addr = if self.bind_addr.trim().is_empty() {
+            "127.0.0.1".to_owned()
+        } else {
+            format_tunnel_addr(&self.bind_addr)
+        };
+        let bind_port = if self.bind_port.trim().is_empty() {
+            "?"
+        } else {
+            self.bind_port.trim()
+        };
+        let target_host = if self.target_host.trim().is_empty() {
+            "?".to_owned()
+        } else {
+            format_tunnel_addr(&self.target_host)
+        };
+        let target_port = if self.target_port.trim().is_empty() {
+            "?"
+        } else {
+            self.target_port.trim()
+        };
+        let (port_flag, host_arg) = match host_target {
+            Some(target) if !target.hostname.trim().is_empty() => {
+                let raw_dest = match target
+                    .user
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|u| !u.is_empty())
+                {
+                    Some(u) => format!("{u}@{}", target.hostname.trim()),
+                    None => target.hostname.trim().to_owned(),
+                };
+                let escaped_dest =
+                    quote_shell_token_if_needed(&raw_dest, &['.', '-', '_', '@', ':']);
+                let p_flag = if target.port != 22 && target.port > 0 {
+                    format!("-p {} ", target.port)
+                } else {
+                    String::new()
+                };
+                (p_flag, escaped_dest)
+            }
+            _ => (String::new(), "<主机>".to_owned()),
+        };
+        let (flag, raw_spec) = match self.kind {
+            TunnelKind::Local => (
+                "-L",
+                format!("{bind_addr}:{bind_port}:{target_host}:{target_port}"),
+            ),
+            TunnelKind::Remote => (
+                "-R",
+                format!("{bind_addr}:{bind_port}:{target_host}:{target_port}"),
+            ),
+            TunnelKind::Dynamic => ("-D", format!("{bind_addr}:{bind_port}")),
+        };
+        let spec_arg = quote_shell_token_if_needed(&raw_spec, &['.', '-', '_', ':']);
+        format!("ssh -N {port_flag}{flag} {spec_arg} -- {host_arg}")
+    }
+}
+
+/// Resolved SSH connection target metadata for rendering a **Tunnel** CLI preview.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HostSshTarget {
+    pub hostname: String,
+    pub user: Option<String>,
+    pub port: u16,
+}
+
+fn format_tunnel_addr(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let is_valid_ipv6 = match trimmed.split_once('%') {
+        Some((addr, zone)) => {
+            !zone.is_empty()
+                && zone
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+                && addr.parse::<std::net::Ipv6Addr>().is_ok()
+        }
+        None => trimmed.parse::<std::net::Ipv6Addr>().is_ok(),
+    };
+    if is_valid_ipv6 {
+        format!("[{trimmed}]")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn quote_shell_token_if_needed(raw: &str, allowed_extra: &[char]) -> String {
+    if !raw.is_empty()
+        && raw
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || allowed_extra.contains(&ch))
+    {
+        raw.to_owned()
+    } else {
+        app_kernel::shell_single_quote(raw)
+    }
 }
 
 /// UI interaction actions routed through `PortForwardState::react_action`.
@@ -315,6 +414,7 @@ pub enum PortForwardAction {
     ToggleHostFilter,
     ToggleTunnel(TunnelId),
     CopyTunnelEndpoint(TunnelId),
+    CopyFormProxyCommand,
     OpenCreateForm,
     OpenEditForm(TunnelId),
     CancelForm,
@@ -335,11 +435,14 @@ pub struct PortForwardState {
     focused_host: Option<(HostId, String)>,
     specs: Vec<TunnelSpec>,
     host_labels: HashMap<HostId, String>,
+    host_ssh_targets: HashMap<HostId, HostSshTarget>,
     statuses: BTreeMap<TunnelId, TunnelStatus>,
     effective_ports: BTreeMap<TunnelId, u16>,
     traffic: BTreeMap<TunnelId, TunnelTrafficSnapshot>,
     copied_tunnel_id: Option<TunnelId>,
+    form_command_copied: bool,
     form_open: bool,
+    form_focused: bool,
     editor: TunnelFormState,
 }
 
@@ -357,11 +460,14 @@ impl PortForwardState {
             focused_host: None,
             specs: Vec::new(),
             host_labels: HashMap::new(),
+            host_ssh_targets: HashMap::new(),
             statuses: BTreeMap::new(),
             effective_ports: BTreeMap::new(),
             traffic: BTreeMap::new(),
             copied_tunnel_id: None,
+            form_command_copied: false,
             form_open: false,
+            form_focused: false,
             editor: TunnelFormState::default(),
         }
     }
@@ -377,6 +483,7 @@ impl PortForwardState {
         self.panel_open = open;
         if !open {
             self.form_open = false;
+            self.form_focused = false;
         }
         true
     }
@@ -388,6 +495,17 @@ impl PortForwardState {
 
     pub fn is_form_open(&self) -> bool {
         self.form_open
+    }
+
+    /// Returns `true` while the Tunnel create/edit form is open AND actively focused.
+    pub fn captures_input(&self) -> bool {
+        self.panel_open && self.form_open && self.form_focused
+    }
+
+    /// Blurs keyboard/paste capture on the Tunnel form (e.g., when clicking back onto a terminal
+    /// Pane) without discarding the user's draft fields.
+    pub fn blur_form(&mut self) {
+        self.form_focused = false;
     }
 
     pub fn filter_focused_host_only(&self) -> bool {
@@ -408,6 +526,29 @@ impl PortForwardState {
 
     pub fn copied_tunnel_id(&self) -> Option<TunnelId> {
         self.copied_tunnel_id
+    }
+
+    pub fn form_command_copied(&self) -> bool {
+        self.form_command_copied
+    }
+
+    pub fn editor_tunnel_command_preview(&self) -> String {
+        let host_id = self
+            .editor
+            .host_id
+            .or_else(|| self.focused_host.as_ref().map(|(id, _)| *id));
+        let fallback_target = host_id
+            .and_then(|id| self.host_labels.get(&id).cloned())
+            .or_else(|| self.focused_host.as_ref().map(|(_, label)| label.clone()))
+            .map(|hostname| HostSshTarget {
+                hostname,
+                user: None,
+                port: 22,
+            });
+        let host_target = host_id
+            .and_then(|id| self.host_ssh_targets.get(&id))
+            .or(fallback_target.as_ref());
+        self.editor.tunnel_command_preview(host_target)
     }
 
     /// Checks whether the form's local bind address/port (`-L` or `-D`) overlaps with another
@@ -577,13 +718,30 @@ impl PortForwardState {
             changed = true;
         }
 
-        let next_labels: HashMap<HostId, String> = host
-            .host_summaries()
-            .into_iter()
-            .map(|h| (h.host_id, h.label))
+        let summaries = host.host_summaries();
+        let next_labels: HashMap<HostId, String> = summaries
+            .iter()
+            .map(|h| (h.host_id, h.label.clone()))
             .collect();
         if self.host_labels != next_labels {
             self.host_labels = next_labels;
+            changed = true;
+        }
+        let next_targets: HashMap<HostId, HostSshTarget> = summaries
+            .into_iter()
+            .map(|h| {
+                (
+                    h.host_id,
+                    HostSshTarget {
+                        hostname: h.hostname,
+                        user: h.user,
+                        port: h.port,
+                    },
+                )
+            })
+            .collect();
+        if self.host_ssh_targets != next_targets {
+            self.host_ssh_targets = next_targets;
             changed = true;
         }
 
@@ -603,12 +761,25 @@ impl PortForwardState {
                 self.react_toggle_tunnel(tunnel_id, host)
             }
             PortForwardAction::CopyTunnelEndpoint(tunnel_id) => {
+                self.form_command_copied = false;
                 self.react_copy_tunnel_endpoint(tunnel_id, host)
+            }
+            PortForwardAction::CopyFormProxyCommand => {
+                let text = self.editor_tunnel_command_preview();
+                self.form_command_copied = true;
+                self.copied_tunnel_id = None;
+                host.push_tunnel_command(AppCommand::CopyText {
+                    pane_id: PaneId(0),
+                    text,
+                });
+                true
             }
             PortForwardAction::OpenCreateForm => {
                 self.copied_tunnel_id = None;
+                self.form_command_copied = false;
                 if self.form_open && self.editor.editing_id.is_none() {
                     self.form_open = false;
+                    self.form_focused = false;
                     self.editor.validation_error = None;
                     return true;
                 }
@@ -619,6 +790,7 @@ impl PortForwardState {
                     .or_else(|| self.host_labels.keys().next().copied());
                 self.editor = TunnelFormState::for_new(default_host);
                 self.form_open = true;
+                self.form_focused = true;
                 self.panel_open = true;
                 true
             }
@@ -627,7 +799,9 @@ impl PortForwardState {
                     return false;
                 };
                 self.editor = TunnelFormState::from_spec(spec);
+                self.form_command_copied = false;
                 self.form_open = true;
+                self.form_focused = true;
                 self.panel_open = true;
                 true
             }
@@ -636,11 +810,14 @@ impl PortForwardState {
                     return false;
                 }
                 self.form_open = false;
+                self.form_focused = false;
+                self.form_command_copied = false;
                 self.editor.validation_error = None;
                 true
             }
             PortForwardAction::SetFormKind(kind) => {
                 self.editor.kind = kind;
+                self.form_command_copied = false;
                 if !kind.requires_target()
                     && matches!(
                         self.editor.active_field,
@@ -654,6 +831,7 @@ impl PortForwardState {
             }
             PortForwardAction::FocusFormField(field) => {
                 self.editor.active_field = field;
+                self.form_focused = self.form_open && self.panel_open;
                 true
             }
             PortForwardAction::ToggleFormAutoStart => {
@@ -670,6 +848,7 @@ impl PortForwardState {
                     Ok(draft) => match self.react_save_draft(draft, host) {
                         Ok(_) => {
                             self.form_open = false;
+                            self.form_focused = false;
                             self.editor.validation_error = None;
                             true
                         }
@@ -688,6 +867,7 @@ impl PortForwardState {
             PortForwardAction::SaveDraft(draft) => match self.react_save_draft(draft, host) {
                 Ok(_) => {
                     self.form_open = false;
+                    self.form_focused = false;
                     self.editor.validation_error = None;
                     true
                 }
@@ -699,6 +879,7 @@ impl PortForwardState {
             PortForwardAction::DeleteTunnel(tunnel_id) => self.react_delete_tunnel(tunnel_id, host),
             PortForwardAction::SyncFormFromEdits => {
                 self.editor.sync_strings_from_edits();
+                self.form_command_copied = false;
                 true
             }
         }
@@ -807,7 +988,7 @@ impl PortForwardState {
         mods: TerminalModifiers,
         host: &mut dyn TunnelHost,
     ) -> bool {
-        if !self.form_open {
+        if !self.captures_input() {
             return false;
         }
         match key {
@@ -837,21 +1018,23 @@ impl PortForwardState {
         }
     }
 
-    /// Consumes clipboard paste strictly while the `+ Tunnel` create/edit form is open.
+    /// Consumes clipboard paste strictly while the `+ Tunnel` create/edit form is open and focused.
     pub fn react_paste(&mut self, text: &str) -> bool {
-        if !self.form_open {
+        if !self.captures_input() {
             return false;
         }
         self.append_form_text(text);
+        self.editor.sync_edits_from_strings();
         true
     }
 
-    /// Consumes IME commit text strictly while the `+ Tunnel` create/edit form is open.
+    /// Consumes IME commit text strictly while the `+ Tunnel` create/edit form is open and focused.
     pub fn react_ime_commit(&mut self, text: &str) -> bool {
-        if !self.form_open {
+        if !self.captures_input() {
             return false;
         }
         self.append_form_text(text);
+        self.editor.sync_edits_from_strings();
         true
     }
 

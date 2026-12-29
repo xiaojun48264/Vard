@@ -6,31 +6,37 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc as std_mpsc;
 
 use app_kernel::audit::AuditKind;
 use app_kernel::{
     AppCommand, AppEvent, ClosePaneOutcome, CloseTabOutcome, CreateTabOutcome, DetachedWindowId,
-    Environment, GroupId, HostDraft, HostExplorerHost, HostGroupSummary, HostId, HostSummary,
-    KnownHostEntrySummary, LOCAL_SHELL_HOST_ID, MetricsHost, MetricsSample, MetricsTarget,
-    OpenHostTarget, PaneId, PaneSummary, PersistTarget, PtySendResult, ReattachTabOutcome,
-    SelectionExtractPurpose, SftpEvent, SftpHost, SnippetDraft, SnippetId, SnippetSummary,
-    SnippetsHost, SplitAxis, SplitId, SplitPaneOutcome, SshKeySummary, TabId, TabSummary,
-    TearOffTabOutcome, TerminalAppearanceSettings, TerminalHost, TunnelDraft, TunnelEvent,
-    TunnelHost, TunnelId, TunnelSpec, UpdateEvent, UpdateSettings, VaultHost,
+    Environment, FleetHostResult, FleetHostSelector, GroupId, HostDraft, HostExplorerHost,
+    HostGroupSummary, HostId, HostSummary, KnownHostEntrySummary, LOCAL_SHELL_HOST_ID, MetricsHost,
+    MetricsSample, MetricsTarget, OpenHostTarget, PaneId, PaneSummary, PersistTarget,
+    PtySendResult, ReattachTabOutcome, SelectionExtractPurpose, SftpEvent, SftpHost, SnippetDraft,
+    SnippetId, SnippetSummary, SnippetsHost, SplitAxis, SplitId, SplitPaneOutcome, SshKeySummary,
+    TabId, TabSummary, TearOffTabOutcome, TerminalAppearanceSettings, TerminalHost, TunnelDraft,
+    TunnelEvent, TunnelHost, TunnelId, TunnelSpec, UpdateEvent, UpdateSettings, VaultHost,
     VaultStatusProjection, WorkspaceHost, WorkspaceLayout, WorkspaceSummary,
     WorkspaceVisibilityDiff,
 };
+use bytes::Bytes;
 use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded};
 use parking_lot::Mutex;
 use rune::Waker;
 use ssh_core::{
-    AuthChallenge, LocalLoopbackPty, LocalShellConfig, LocalShellPty, PooledTransportHandle,
-    SshEvent, TransportKey, spawn_pty_output_tap,
+    AuthChallenge, ContainerExecConfig, ContainerExecPty, FleetBatchHandle, FleetBatchRequest,
+    LocalLoopbackPty, LocalShellConfig, LocalShellPty, NetworkRecoveryEvent, NetworkRecoveryFeed,
+    NetworkRecoveryMonitor, PooledTransportHandle, SerialConfig, SerialConsole, SshEvent,
+    TransportKey, spawn_pty_output_tap,
 };
+use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use vt_core::{
-    GridPos, PtyOutbound, RenderSnapshot, VtControl, VtEffectEvent, VtWorkerConfig, VtWorkerHandle,
-    spawn_vt_worker,
+    GridPos, PTY_OUTPUT_CHANNEL_CAPACITY, PtyOutbound, RenderSnapshot, TmuxControlEvent, VtControl,
+    VtEffectEvent, VtWorkerConfig, VtWorkerHandle, encode_resize_pane, encode_send_keys_bytes,
+    encode_send_signal, spawn_vt_worker,
 };
 
 use crate::host_provider_runtime::DesktopHostProviderRuntime;
@@ -44,7 +50,13 @@ use crate::session_recorder::{
 };
 use crate::sftp_runtime::DesktopSftpRuntime;
 use crate::ssh_launch::SshLaunchConfig;
-use crate::tick::{LaunchWorkspacePresetOutcome, OpenHostPaneOutcome, TickHost};
+use crate::tick::{
+    AdjacentOpenResult, AdjacentTransportKind, LaunchWorkspacePresetOutcome, OpenHostPaneOutcome,
+    TickHost,
+};
+use crate::tmux_control::{
+    TMUX_CONTROL_MAX_EVENTS_PER_TICK, TmuxControlState, TmuxPaneBinding, TmuxWindowState,
+};
 use crate::tunnel_runtime::DesktopTunnelRuntime;
 use crate::updater_runtime::{DesktopUpdaterRuntime, UpdaterConfig};
 use crate::vault_runtime::{VaultBootstrapConfig, VaultRuntime};
@@ -191,8 +203,13 @@ enum TransportBackend {
     Loopback(LocalLoopbackPty),
     /// Native OS local shell PTY (`ConPTY` on Windows, `openpty` on Unix) over `64 x 16 KiB`.
     LocalShell(LocalShellPty),
+    ContainerExec(ContainerExecPty),
+    Serial(SerialConsole),
     /// Backed by `DesktopHost::session_bridge` (`ssh_core::SessionPool` single-transport mux).
     Pooled,
+    /// A `tmux -CC` mapped Pane with its own VT Worker whose input is encoded into tmux control
+    /// commands over the control pane's PTY **Channel**.
+    TmuxMapped,
 }
 
 struct PaneRuntime {
@@ -203,6 +220,39 @@ struct PaneRuntime {
     record_tap: PaneRecordTap,
     tap_thread: Option<std::thread::JoinHandle<()>>,
     recorder: Option<SessionRecorderHandle>,
+}
+
+enum AdjacentBackend {
+    Container(
+        ContainerExecPty,
+        tokio::sync::mpsc::Receiver<Bytes>,
+        tokio::sync::mpsc::Sender<PtyOutbound>,
+    ),
+    Serial(
+        SerialConsole,
+        tokio::sync::mpsc::Receiver<Bytes>,
+        tokio::sync::mpsc::Sender<PtyOutbound>,
+    ),
+}
+
+struct AdjacentOpenSpec {
+    kind: AdjacentTransportKind,
+    host_id: HostId,
+    label: &'static str,
+    title: String,
+    environment: Environment,
+    thread_name: &'static str,
+    thread_error_prefix: &'static str,
+}
+
+struct PendingAdjacentOpen {
+    kind: AdjacentTransportKind,
+    host_id: HostId,
+    label: String,
+    title: String,
+    environment: Environment,
+    appearance: TerminalAppearanceSettings,
+    rx: std_mpsc::Receiver<Result<AdjacentBackend, String>>,
 }
 
 impl PaneRuntime {
@@ -225,7 +275,19 @@ impl PaneRuntime {
                         worker.join();
                     }
                 }
-                TransportBackend::Pooled => {}
+                TransportBackend::ContainerExec(container) => {
+                    container.join();
+                    if let Some(worker) = self.worker.take() {
+                        worker.join();
+                    }
+                }
+                TransportBackend::Serial(serial) => {
+                    serial.join();
+                    if let Some(worker) = self.worker.take() {
+                        worker.join();
+                    }
+                }
+                TransportBackend::Pooled | TransportBackend::TmuxMapped => {}
             }
         }
         if let Some(worker) = self.worker.take() {
@@ -272,14 +334,23 @@ pub struct DesktopHost {
     events: Vec<AppEvent>,
     pending_copy_replies: VecDeque<(PaneId, SelectionExtractPurpose, Receiver<String>)>,
     pending_last_command_output_replies: VecDeque<(PaneId, Receiver<Option<String>>)>,
+    pending_ai_command_output_replies: VecDeque<(PaneId, Receiver<Option<String>>)>,
+    ai: crate::ai_runtime::DesktopAiRuntime,
     desktop_notifier: Option<Arc<dyn DesktopNotifier>>,
     layout_dirty: bool,
     persist_scheduled_count: Arc<AtomicU64>,
     vault: VaultRuntime,
     host_providers: DesktopHostProviderRuntime,
     plugin_installer: DesktopPluginInstallerRuntime,
+    client_import: crate::client_import::ClientImportRuntime,
     extra_host_labels: HashMap<HostId, String>,
     session_bridge: Option<DesktopSessionBridge>,
+    pending_adjacent_opens: Vec<PendingAdjacentOpen>,
+    fleet_batches: Vec<FleetBatchHandle>,
+    network_recovery: Option<(NetworkRecoveryMonitor, NetworkRecoveryFeed)>,
+    tmux_controls: HashMap<PaneId, TmuxControlState>,
+    tmux_test_events: VecDeque<(PaneId, TmuxControlEvent)>,
+    pending_tmux_backpressure_drops: HashMap<PaneId, u64>,
     sftp: DesktopSftpRuntime,
     metrics: DesktopMetricsRuntime,
     tunnel: DesktopTunnelRuntime,
@@ -295,6 +366,82 @@ pub struct DesktopHost {
 }
 
 impl DesktopHost {
+    fn make_fleet_target(&self, summary: HostSummary) -> Result<ssh_core::FleetTarget, String> {
+        let launch = self.resolve_host_launch(summary.host_id)?;
+        Ok(ssh_core::FleetTarget {
+            host_id: summary.host_id,
+            host_label: summary.label,
+            environment: summary.environment,
+            protected: summary.environment == Environment::Prod
+                || self
+                    .strict_danger_guard_overrides
+                    .get(&summary.host_id)
+                    .copied()
+                    .unwrap_or_else(|| {
+                        self.vault
+                            .host_strict_danger_guard(summary.host_id)
+                            .unwrap_or(false)
+                    }),
+            config: launch.connect,
+        })
+    }
+    /// Queues a Fleet Batch Run on the shared SSH runtime. This method only creates bounded
+    /// channels and background tasks, so it is safe to call from `React`.
+    pub fn start_fleet_batch(&mut self, request: FleetBatchRequest) -> Result<(), String> {
+        if !self.vault.status().lock_state.is_unlocked() {
+            return Err("凭据库已锁定，无法启动批量执行。".to_owned());
+        }
+        let _ = self.ensure_network_recovery_monitor();
+        let bridge = self
+            .session_bridge
+            .get_or_insert_with(|| DesktopSessionBridge::new(Arc::clone(&self.waker_slot)));
+        self.sftp
+            .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
+        self.tunnel
+            .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
+        // Cancel and drop any prior in-flight batch handles so stale rows from an older run can
+        // never bleed into the newly started batch's results table or audit log.
+        for prev in self.fleet_batches.drain(..) {
+            prev.cancel();
+        }
+        let handle = bridge.start_fleet_batch(request);
+        self.fleet_batches.push(handle);
+        Ok(())
+    }
+
+    /// Non-blocking `Ingest` drain of completed Fleet Batch Run rows.
+    pub fn drain_fleet_results(&mut self) -> Vec<FleetHostResult> {
+        let unlocked = self.vault.status().lock_state.is_unlocked();
+        let mut results = Vec::new();
+        for batch in &mut self.fleet_batches {
+            while let Ok(result) = batch.rx_results.try_recv() {
+                if !unlocked {
+                    continue;
+                }
+                if !matches!(
+                    result.status,
+                    app_kernel::FleetRunStatus::Queued | app_kernel::FleetRunStatus::Running
+                ) {
+                    self.audit.record(
+                        &result.host_label,
+                        result.environment,
+                        AuditKind::FleetBatchRun,
+                    );
+                }
+                results.push(result);
+            }
+        }
+        self.fleet_batches
+            .retain(|batch| !batch.rx_results.is_closed() || !batch.rx_results.is_empty());
+        results
+    }
+
+    pub fn cancel_fleet_batches(&self) {
+        for batch in &self.fleet_batches {
+            batch.cancel();
+        }
+    }
+
     /// Creates an empty native workspace wired to the user's **Vault** without spawning any fake
     /// `local-dev` loopback tab (used for real-server desktop startup).
     pub fn new_empty_with_vault(vault_config: VaultBootstrapConfig) -> Self {
@@ -307,6 +454,7 @@ impl DesktopHost {
         let waker_for_updater = Arc::clone(&waker_slot);
         let waker_for_host_providers = Arc::clone(&waker_slot);
         let waker_for_plugin_installer = Arc::clone(&waker_slot);
+        let waker_for_client_import = Arc::clone(&waker_slot);
         let (tx_key_deploy_done, rx_key_deploy_done) = bounded(8);
 
         let vault = VaultRuntime::bootstrap(vault_config, waker_for_vault, 0.0);
@@ -322,19 +470,28 @@ impl DesktopHost {
             audit: crate::audit::AuditLog::new(vault.audit_path(), waker_slot.clone()),
             active_audit_tunnels: HashMap::new(),
             recording_dir_override: None,
+            ai: crate::ai_runtime::DesktopAiRuntime::new(waker_slot.clone()),
             waker_slot,
             commands: VecDeque::new(),
             events: Vec::new(),
             pending_copy_replies: VecDeque::new(),
             pending_last_command_output_replies: VecDeque::new(),
+            pending_ai_command_output_replies: VecDeque::new(),
             desktop_notifier: None,
             layout_dirty: false,
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
             vault,
             host_providers: DesktopHostProviderRuntime::new(waker_for_host_providers),
             plugin_installer: DesktopPluginInstallerRuntime::new(waker_for_plugin_installer),
+            client_import: crate::client_import::ClientImportRuntime::new(waker_for_client_import),
             extra_host_labels: HashMap::new(),
             session_bridge: None,
+            pending_adjacent_opens: Vec::new(),
+            fleet_batches: Vec::new(),
+            network_recovery: None,
+            tmux_controls: HashMap::new(),
+            tmux_test_events: VecDeque::new(),
+            pending_tmux_backpressure_drops: HashMap::new(),
             sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
             metrics,
             tunnel: DesktopTunnelRuntime::new_disconnected(waker_for_tunnel),
@@ -449,6 +606,7 @@ impl DesktopHost {
         let waker_for_updater = Arc::clone(&waker_slot);
         let waker_for_host_providers = Arc::clone(&waker_slot);
         let waker_for_plugin_installer = Arc::clone(&waker_slot);
+        let waker_for_client_import = Arc::clone(&waker_slot);
         let (tx_key_deploy_done, rx_key_deploy_done) = bounded(8);
         Self {
             layout,
@@ -460,19 +618,28 @@ impl DesktopHost {
             audit: crate::audit::AuditLog::new(vault.audit_path(), waker_slot.clone()),
             active_audit_tunnels: HashMap::new(),
             recording_dir_override: None,
+            ai: crate::ai_runtime::DesktopAiRuntime::new(waker_slot.clone()),
             waker_slot,
             commands: VecDeque::new(),
             events: Vec::new(),
             pending_copy_replies: VecDeque::new(),
             pending_last_command_output_replies: VecDeque::new(),
+            pending_ai_command_output_replies: VecDeque::new(),
             desktop_notifier: None,
             layout_dirty: false,
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
             vault,
             host_providers: DesktopHostProviderRuntime::new(waker_for_host_providers),
             plugin_installer: DesktopPluginInstallerRuntime::new(waker_for_plugin_installer),
+            client_import: crate::client_import::ClientImportRuntime::new(waker_for_client_import),
             extra_host_labels: HashMap::new(),
             session_bridge: None,
+            pending_adjacent_opens: Vec::new(),
+            fleet_batches: Vec::new(),
+            network_recovery: None,
+            tmux_controls: HashMap::new(),
+            tmux_test_events: VecDeque::new(),
+            pending_tmux_backpressure_drops: HashMap::new(),
             sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
             metrics,
             tunnel: DesktopTunnelRuntime::new_disconnected(waker_for_tunnel),
@@ -560,7 +727,7 @@ impl DesktopHost {
             ..LocalShellConfig::default()
         };
         let (local_pty, rx_pty_out, tx_pty_in) =
-            LocalShellPty::spawn(cfg).map_err(|err| err.to_string())?;
+            LocalShellPty::spawn(cfg).map_err(|err| err.user_message())?;
         let shell_title = local_pty.shell_label().to_owned();
         let record_tap = new_pane_record_tap();
         let (rx_pty_out, tap_thread) =
@@ -606,6 +773,67 @@ impl DesktopHost {
         })
     }
 
+    fn finish_adjacent_pane(
+        &self,
+        tab_id: TabId,
+        pane_id: PaneId,
+        pending: PendingAdjacentOpen,
+        backend: AdjacentBackend,
+    ) -> PaneRuntime {
+        let PendingAdjacentOpen {
+            kind: _,
+            host_id,
+            label,
+            title,
+            environment,
+            appearance,
+            rx: _,
+        } = pending;
+        let (rx_pty_out, tx_pty_in, transport_backend) = match backend {
+            AdjacentBackend::Container(container, rx, tx) => {
+                (rx, tx, TransportBackend::ContainerExec(container))
+            }
+            AdjacentBackend::Serial(serial, rx, tx) => (rx, tx, TransportBackend::Serial(serial)),
+        };
+        let record_tap = new_pane_record_tap();
+        let (rx_pty_out, tap_thread) =
+            spawn_record_tap_forwarder(rx_pty_out, Arc::clone(&record_tap));
+        let waker_for_worker = Arc::clone(&self.waker_slot);
+        let palette = appearance.color_scheme.palette();
+        let vt_cfg = VtWorkerConfig {
+            default_fg: palette.fg,
+            default_bg: palette.bg,
+            cursor_color: Some(palette.cursor),
+            palette: Some(palette.to_256_palette()),
+            cursor_style: appearance.cursor_style.to_vt_cursor_shape(),
+            cursor_blink: appearance.cursor_blink,
+            ..VtWorkerConfig::default()
+        };
+        let worker = spawn_vt_worker(vt_cfg, rx_pty_out, tx_pty_in, move || {
+            if let Some(waker) = waker_for_worker.lock().as_ref() {
+                waker();
+            }
+        });
+        PaneRuntime {
+            summary: PaneSummary {
+                pane_id,
+                tab_id,
+                host_id,
+                host_label: label,
+                environment,
+                title,
+                cwd: None,
+                connected: true,
+            },
+            worker: Some(worker),
+            backend: Some(transport_backend),
+            metrics_transport: None,
+            record_tap,
+            tap_thread,
+            recorder: None,
+        }
+    }
+
     fn build_single(
         pane_id: PaneId,
         host_label: impl Into<String>,
@@ -643,6 +871,7 @@ impl DesktopHost {
         let waker_for_updater = Arc::clone(&waker_slot);
         let waker_for_host_providers = Arc::clone(&waker_slot);
         let waker_for_plugin_installer = Arc::clone(&waker_slot);
+        let waker_for_client_import = Arc::clone(&waker_slot);
         let (tx_key_deploy_done, rx_key_deploy_done) = bounded(8);
 
         Self {
@@ -655,19 +884,28 @@ impl DesktopHost {
             audit: crate::audit::AuditLog::new(vault.audit_path(), waker_slot.clone()),
             active_audit_tunnels: HashMap::new(),
             recording_dir_override: None,
+            ai: crate::ai_runtime::DesktopAiRuntime::new(waker_slot.clone()),
             waker_slot,
             commands: VecDeque::new(),
             events: Vec::new(),
             pending_copy_replies: VecDeque::new(),
             pending_last_command_output_replies: VecDeque::new(),
+            pending_ai_command_output_replies: VecDeque::new(),
             desktop_notifier: None,
             layout_dirty: false,
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
             vault,
             host_providers: DesktopHostProviderRuntime::new(waker_for_host_providers),
             plugin_installer: DesktopPluginInstallerRuntime::new(waker_for_plugin_installer),
+            client_import: crate::client_import::ClientImportRuntime::new(waker_for_client_import),
             extra_host_labels: HashMap::new(),
             session_bridge: None,
+            pending_adjacent_opens: Vec::new(),
+            fleet_batches: Vec::new(),
+            network_recovery: None,
+            tmux_controls: HashMap::new(),
+            tmux_test_events: VecDeque::new(),
+            pending_tmux_backpressure_drops: HashMap::new(),
             sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
             metrics,
             tunnel: DesktopTunnelRuntime::new_disconnected(waker_for_tunnel),
@@ -722,6 +960,7 @@ impl DesktopHost {
             waker_for_sftp,
         );
         sftp.register_host_config(launch.connect.clone());
+        sftp.register_host_environment(launch.connect.host_id, launch.environment);
         let tunnel = DesktopTunnelRuntime::new_with_pool(
             bridge.runtime_handle(),
             bridge.pool().clone(),
@@ -740,8 +979,13 @@ impl DesktopHost {
 
         let host_label = launch.host_label.clone();
         let environment = launch.environment;
+        let tmux_control_mode = launch.connect.tmux_control_mode;
+        let auto_tmux_session = launch.connect.auto_tmux_session.clone();
         let summary =
             bridge.open_pooled_pane_with_appearance(pane_id, TabId(1), launch, &appearance);
+        let tmux_host_id = summary.host_id;
+        let tmux_host_label = summary.host_label.clone();
+        let tmux_environment = summary.environment;
         let metrics = DesktopMetricsRuntime::new(waker_for_metrics);
 
         let layout = WorkspaceLayout::single_pane(TabId(1), pane_id, host_label.clone());
@@ -766,6 +1010,7 @@ impl DesktopHost {
 
         let waker_for_host_providers = Arc::clone(&waker_slot);
         let waker_for_plugin_installer = Arc::clone(&waker_slot);
+        let waker_for_client_import = Arc::clone(&waker_slot);
         let mut host = Self {
             layout,
             panes,
@@ -776,19 +1021,28 @@ impl DesktopHost {
             audit: crate::audit::AuditLog::new(vault.audit_path(), waker_slot.clone()),
             active_audit_tunnels: HashMap::new(),
             recording_dir_override: None,
+            ai: crate::ai_runtime::DesktopAiRuntime::new(waker_slot.clone()),
             waker_slot,
             commands: VecDeque::new(),
             events: Vec::new(),
             pending_copy_replies: VecDeque::new(),
             pending_last_command_output_replies: VecDeque::new(),
+            pending_ai_command_output_replies: VecDeque::new(),
             desktop_notifier: None,
             layout_dirty: false,
             persist_scheduled_count: Arc::new(AtomicU64::new(0)),
             vault,
             host_providers: DesktopHostProviderRuntime::new(waker_for_host_providers),
             plugin_installer: DesktopPluginInstallerRuntime::new(waker_for_plugin_installer),
+            client_import: crate::client_import::ClientImportRuntime::new(waker_for_client_import),
             extra_host_labels,
             session_bridge: Some(bridge),
+            pending_adjacent_opens: Vec::new(),
+            fleet_batches: Vec::new(),
+            network_recovery: None,
+            tmux_controls: HashMap::new(),
+            tmux_test_events: VecDeque::new(),
+            pending_tmux_backpressure_drops: HashMap::new(),
             sftp,
             metrics,
             tunnel,
@@ -805,6 +1059,17 @@ impl DesktopHost {
         if should_auto_record {
             let _ = host.start_pane_recording(pane_id);
         }
+        if tmux_control_mode {
+            host.register_tmux_control_pane(
+                pane_id,
+                TabId(1),
+                tmux_host_id,
+                tmux_host_label,
+                tmux_environment,
+                auto_tmux_session,
+            );
+        }
+        host.ensure_network_recovery_monitor();
         host
     }
 
@@ -836,6 +1101,69 @@ impl DesktopHost {
         if let Some(waker) = self.waker_slot.lock().as_ref() {
             waker();
         }
+    }
+
+    /// Returns a `'static` cloneable wake callback suitable for background workers.
+    pub fn wake_callback(&self) -> impl Fn() + Send + Sync + 'static {
+        let waker_slot = Arc::clone(&self.waker_slot);
+        move || {
+            if let Some(waker) = waker_slot.lock().as_ref() {
+                waker();
+            }
+        }
+    }
+
+    /// Lazily spawns the background OS sleep/wake + network route-change watcher and returns its
+    /// bounded event feed (zero UI-thread blocking; Red Line #4).
+    fn ensure_network_recovery_monitor(&mut self) -> &NetworkRecoveryFeed {
+        if self.network_recovery.is_none() {
+            let waker_slot = Arc::clone(&self.waker_slot);
+            let (monitor, feed) = NetworkRecoveryMonitor::spawn(move || {
+                if let Some(waker) = waker_slot.lock().as_ref() {
+                    waker();
+                }
+            });
+            self.network_recovery = Some((monitor, feed));
+        }
+        &self
+            .network_recovery
+            .as_ref()
+            .expect("network recovery monitor initialized")
+            .1
+    }
+
+    /// Test seam: injects a synthetic OS wake or network-change event through the same bounded
+    /// channel the platform watcher uses.
+    pub fn inject_network_recovery_event_for_test(&mut self, event: NetworkRecoveryEvent) -> bool {
+        let accepted = self.ensure_network_recovery_monitor().inject(event);
+        if accepted {
+            self.wake_ui();
+        }
+        accepted
+    }
+
+    /// Non-blocking `Ingest` drain: forwards each OS recovery event to the shared `SessionPool`
+    /// so active **Transport Sessions** are probed/reconnected immediately.
+    pub fn drain_network_recovery_events(&mut self) -> Vec<NetworkRecoveryEvent> {
+        let mut events = Vec::new();
+        if let Some((_, feed)) = self.network_recovery.as_ref() {
+            while let Some(event) = feed.try_recv() {
+                events.push(event);
+            }
+        }
+        if self.vault.status().lock_state.is_unlocked()
+            && let Some(bridge) = self.session_bridge.as_ref()
+        {
+            for event in &events {
+                let _ = bridge.handle_network_recovery_event(event);
+            }
+        }
+        events
+    }
+
+    /// Returns `true` while the background OS network/power watcher is active (used by tests).
+    pub fn has_network_recovery_monitor(&self) -> bool {
+        self.network_recovery.is_some()
     }
 
     /// Whether this host permits spawning local loopback demo tabs (enabled in tests/scenes,
@@ -984,6 +1312,23 @@ impl DesktopHost {
         format!("Host #{}", host_id.0)
     }
 
+    /// Resolves the **Environment** for `host_id` (used by `AuthDialog` so agent-forwarding sign
+    /// prompts display the true requesting **Host**'s environment badge).
+    pub fn resolve_host_environment(&self, host_id: HostId) -> Environment {
+        if let Some(pane) = self.panes.values().find(|p| p.summary.host_id == host_id) {
+            return pane.summary.environment;
+        }
+        if let Some(host) = self
+            .vault
+            .host_summaries()
+            .into_iter()
+            .find(|h| h.host_id == host_id)
+        {
+            return host.environment;
+        }
+        self.default_environment
+    }
+
     fn audit_identity(&self, id: HostId) -> (String, Environment) {
         if let Some(host) = self.host_summaries().into_iter().find(|h| h.host_id == id) {
             return (host.alias, host.environment);
@@ -1030,7 +1375,7 @@ impl DesktopHost {
             let (_, _, entry) = self
                 .host_providers
                 .find_host(host_id)
-                .ok_or_else(|| format!("host {} not found in active host providers", host_id.0))?;
+                .ok_or_else(|| format!("未找到主机 #{}，请刷新只读主机清单后重试", host_id.0))?;
             return Ok(self.vault.resolve_provider_host_launch(host_id, entry));
         }
         self.vault.resolve_host_launch(host_id)
@@ -1191,6 +1536,9 @@ impl DesktopHost {
 
     fn attach_pooled_pane(&mut self, pane_id: PaneId, tab_id: TabId, launch: SshLaunchConfig) {
         Self::record_jump_hop_labels(&mut self.extra_host_labels, &launch);
+        let _ = self.ensure_network_recovery_monitor();
+        let tmux_control_mode = launch.connect.tmux_control_mode;
+        let auto_tmux_session = launch.connect.auto_tmux_session.clone();
 
         let bridge = self
             .session_bridge
@@ -1198,11 +1546,16 @@ impl DesktopHost {
         self.sftp
             .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
         self.sftp.register_host_config(launch.connect.clone());
+        self.sftp
+            .register_host_environment(launch.connect.host_id, launch.environment);
         self.tunnel
             .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
         self.tunnel.register_host_config(launch.connect.clone());
         let appearance = self.vault.terminal_appearance();
         let summary = bridge.open_pooled_pane_with_appearance(pane_id, tab_id, launch, &appearance);
+        let tmux_host_id = summary.host_id;
+        let tmux_host_label = summary.host_label.clone();
+        let tmux_environment = summary.environment;
 
         let should_auto_record = self
             .vault
@@ -1223,6 +1576,17 @@ impl DesktopHost {
                 recorder: None,
             },
         );
+
+        if tmux_control_mode {
+            self.register_tmux_control_pane(
+                pane_id,
+                tab_id,
+                tmux_host_id,
+                tmux_host_label,
+                tmux_environment,
+                auto_tmux_session,
+            );
+        }
 
         if should_auto_record {
             let _ = self.start_pane_recording(pane_id);
@@ -1318,6 +1682,683 @@ impl DesktopHost {
             self.metrics.stop_poller();
         }
     }
+
+    fn register_tmux_control_pane(
+        &mut self,
+        control_pane: PaneId,
+        control_tab_id: TabId,
+        host_id: HostId,
+        host_label: String,
+        environment: Environment,
+        auto_tmux_session: Option<String>,
+    ) {
+        self.tmux_controls.insert(
+            control_pane,
+            TmuxControlState::new(
+                control_pane,
+                control_tab_id,
+                host_id,
+                host_label,
+                environment,
+                auto_tmux_session,
+            ),
+        );
+        if let Some(pane) = self.panes.get_mut(&control_pane) {
+            pane.summary.title = "tmux 控制".to_owned();
+        }
+    }
+
+    /// Enables tmux control-mode state on an existing (loopback) Pane for headless scenes/tests.
+    pub fn enable_tmux_control_scene_for_test(&mut self, control_pane: PaneId) {
+        if self.tmux_controls.contains_key(&control_pane) {
+            return;
+        }
+        let Some((host_id, host_label, environment)) = self.panes.get(&control_pane).map(|p| {
+            (
+                p.summary.host_id,
+                p.summary.host_label.clone(),
+                p.summary.environment,
+            )
+        }) else {
+            return;
+        };
+        let tab_id = self
+            .layout
+            .tab_for_pane(control_pane)
+            .unwrap_or(self.layout.active_tab_id);
+        self.register_tmux_control_pane(
+            control_pane,
+            tab_id,
+            host_id,
+            host_label,
+            environment,
+            None,
+        );
+    }
+
+    /// Test/scene seam: injects a parsed `tmux -CC` control event for `control_pane`.
+    pub fn inject_tmux_control_event_for_test(
+        &mut self,
+        control_pane: PaneId,
+        event: TmuxControlEvent,
+    ) {
+        self.enable_tmux_control_scene_for_test(control_pane);
+        self.tmux_test_events.push_back((control_pane, event));
+    }
+
+    /// Number of currently mapped remote `tmux` panes across all control sessions (test seam).
+    pub fn tmux_mapped_pane_count(&self) -> usize {
+        self.tmux_controls
+            .values()
+            .map(|state| state.panes.len())
+            .sum()
+    }
+
+    /// Applies queued `tmux -CC` control events and routes `%output` bytes into per-Pane VT
+    /// Workers. Returns `true` when the workspace layout/titles changed so `Ingest` syncs UI state.
+    fn ingest_tmux_control(&mut self) -> bool {
+        let mut ui_changed = false;
+        let control_ids: Vec<PaneId> = self.tmux_controls.keys().copied().collect();
+        for control_pane in control_ids {
+            if !self.tmux_controls.contains_key(&control_pane) {
+                continue;
+            }
+            let mut events = Vec::new();
+            if let Some(bridge) = self.session_bridge.as_mut() {
+                events.extend(
+                    bridge
+                        .drain_tmux_control_events(control_pane, TMUX_CONTROL_MAX_EVENTS_PER_TICK),
+                );
+            }
+            if !self.tmux_test_events.is_empty() {
+                let mut remaining = VecDeque::new();
+                while let Some((pane, event)) = self.tmux_test_events.pop_front() {
+                    if pane == control_pane {
+                        events.push(event);
+                    } else {
+                        remaining.push_back((pane, event));
+                    }
+                }
+                self.tmux_test_events = remaining;
+            }
+            // Flush older backpressured `%output` chunks FIRST so newly arriving `%output`
+            // chunks can never overtake previously queued bytes for the same Pane.
+            let _ = self.flush_pending_tmux_output(control_pane);
+            for event in events {
+                if self.apply_tmux_event(control_pane, event) {
+                    ui_changed = true;
+                }
+            }
+            let _ = self.flush_pending_tmux_output(control_pane);
+        }
+        ui_changed
+    }
+
+    fn flush_pending_tmux_output(&mut self, control_pane: PaneId) -> bool {
+        let mut progress = false;
+        let mut closed_tmux_panes: Vec<u32> = Vec::new();
+        if let Some(state) = self.tmux_controls.get_mut(&control_pane) {
+            for (&tmux_pane_id, binding) in state.panes.iter_mut() {
+                if binding.pending_output.is_empty() {
+                    continue;
+                }
+                let out = binding.flush_pending();
+                progress |= out.progressed;
+                if out.channel_closed {
+                    closed_tmux_panes.push(tmux_pane_id);
+                }
+            }
+        }
+        for tmux_pane_id in closed_tmux_panes {
+            progress |= self.remove_tmux_pane_binding(control_pane, tmux_pane_id);
+        }
+        progress
+    }
+
+    /// Non-blocking drain of per-**Pane** `tmux -CC` `%output` backpressure drop counts for
+    /// synchronous Phase 1 (`Ingest`) accounting on `TerminalSurfaceState`.
+    pub fn drain_tmux_backpressure_drops(&mut self) -> Vec<(PaneId, u64)> {
+        let mut drops: Vec<(PaneId, u64)> = self.pending_tmux_backpressure_drops.drain().collect();
+        drops.sort_by_key(|(pane_id, _)| pane_id.0);
+        drops
+    }
+
+    fn apply_tmux_event(&mut self, control_pane: PaneId, event: TmuxControlEvent) -> bool {
+        if !self.tmux_controls.contains_key(&control_pane) {
+            return false;
+        }
+        match event {
+            TmuxControlEvent::Output { pane_id, bytes } => {
+                let mut changed = self.ensure_tmux_pane_for_output(control_pane, pane_id);
+                let mut backpressured_pane = None;
+                let mut dropped_for_pane: Option<(PaneId, u64)> = None;
+                let mut closed_pane = false;
+                if let Some(state) = self.tmux_controls.get_mut(&control_pane)
+                    && let Some(binding) = state.panes.get_mut(&pane_id)
+                {
+                    let vard_pane = binding.pane_id;
+                    let out = binding.push_output(Bytes::from(bytes));
+                    if out.dropped_chunks > 0 {
+                        state.dropped_output_chunks = state
+                            .dropped_output_chunks
+                            .saturating_add(out.dropped_chunks);
+                        state.dropped_output_bytes =
+                            state.dropped_output_bytes.saturating_add(out.dropped_bytes);
+                        dropped_for_pane = Some((vard_pane, out.dropped_chunks));
+                    }
+                    if out.backpressured {
+                        backpressured_pane = Some(vard_pane);
+                    }
+                    closed_pane = out.channel_closed;
+                }
+                if let Some((vard_pane, chunks)) = dropped_for_pane {
+                    *self
+                        .pending_tmux_backpressure_drops
+                        .entry(vard_pane)
+                        .or_insert(0) += chunks;
+                }
+                if closed_pane {
+                    changed |= self.remove_tmux_pane_binding(control_pane, pane_id);
+                }
+                if let Some(vard_pane) = backpressured_pane {
+                    self.events
+                        .push(AppEvent::PtyBackpressure { pane_id: vard_pane });
+                }
+                changed
+            }
+            TmuxControlEvent::WindowAdd { window_id } => {
+                if let Some(state) = self.tmux_controls.get_mut(&control_pane) {
+                    if !state.windows.contains_key(&window_id)
+                        && !state.pending_window_titles.contains_key(&window_id)
+                    {
+                        state
+                            .pending_window_titles
+                            .insert(window_id, format!("tmux @{window_id}"));
+                    }
+                    if state.active_window.is_none() {
+                        state.active_window = Some(window_id);
+                    }
+                }
+                false
+            }
+            TmuxControlEvent::WindowClose { window_id } => {
+                self.close_tmux_window(control_pane, window_id)
+            }
+            TmuxControlEvent::WindowRenamed { window_id, name } => {
+                let mut tab_title = None;
+                if let Some(state) = self.tmux_controls.get_mut(&control_pane) {
+                    if let Some(window) = state.windows.get_mut(&window_id) {
+                        window.title = name.clone();
+                        tab_title = Some((window.tab_id, name.clone()));
+                    } else {
+                        state.pending_window_titles.insert(window_id, name.clone());
+                    }
+                }
+                if let Some((tab_id, title)) = tab_title {
+                    self.layout.set_tab_title(tab_id, title);
+                    if let Some(window) = self
+                        .tmux_controls
+                        .get(&control_pane)
+                        .and_then(|state| state.windows.get(&window_id))
+                    {
+                        for tmux_pane in window.panes.clone() {
+                            if let Some(vard_pane) = self
+                                .tmux_controls
+                                .get(&control_pane)
+                                .and_then(|state| state.panes.get(&tmux_pane))
+                                .map(|binding| binding.pane_id)
+                                && let Some(pane) = self.panes.get_mut(&vard_pane)
+                            {
+                                pane.summary.title = format!("{name} (%{tmux_pane})");
+                            }
+                        }
+                    }
+                    return true;
+                }
+                false
+            }
+            TmuxControlEvent::WindowPaneChanged { window_id, pane_id } => {
+                if let Some(state) = self.tmux_controls.get_mut(&control_pane) {
+                    state.active_window = Some(window_id);
+                }
+                self.ensure_tmux_pane_in_window(control_pane, window_id, pane_id)
+            }
+            TmuxControlEvent::LayoutChange { window_id, layout } => {
+                let split_steps = vt_core::plan_tmux_layout_splits(&layout);
+                if split_steps.is_empty() {
+                    return false;
+                }
+                let live_ids: std::collections::HashSet<u32> =
+                    split_steps.iter().map(|step| step.pane_id).collect();
+                let mut changed = false;
+                for step in split_steps {
+                    let axis = match step.direction {
+                        Some(vt_core::TmuxSplitDirection::Vertical) => SplitAxis::Vertical,
+                        _ => SplitAxis::Horizontal,
+                    };
+                    changed |= self.ensure_tmux_pane_in_window_with_parent(
+                        control_pane,
+                        window_id,
+                        step.pane_id,
+                        step.parent_pane_id,
+                        axis,
+                    );
+                }
+                let stale_panes: Vec<u32> = self
+                    .tmux_controls
+                    .get(&control_pane)
+                    .and_then(|state| state.windows.get(&window_id))
+                    .map(|window| {
+                        window
+                            .panes
+                            .iter()
+                            .copied()
+                            .filter(|pane_id| !live_ids.contains(pane_id))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for stale_pane_id in stale_panes {
+                    changed |= self.remove_tmux_pane_binding(control_pane, stale_pane_id);
+                }
+                changed
+            }
+            TmuxControlEvent::SessionChanged { name, .. }
+            | TmuxControlEvent::SessionRenamed { name } => {
+                let mut changed = false;
+                let control_tab = self.tmux_controls.get_mut(&control_pane).map(|state| {
+                    if state.session_name.as_deref() != Some(name.as_str()) {
+                        state.session_name = Some(name.clone());
+                        true
+                    } else {
+                        false
+                    }
+                });
+                if control_tab == Some(true) {
+                    let tab_id = self
+                        .tmux_controls
+                        .get(&control_pane)
+                        .map(|state| state.control_tab_id);
+                    if let Some(tab_id) = tab_id {
+                        changed |= self.layout.set_tab_title(tab_id, format!("tmux: {name}"));
+                    }
+                }
+                changed
+            }
+            TmuxControlEvent::SessionWindowChanged { window_id, .. } => {
+                if let Some(state) = self.tmux_controls.get_mut(&control_pane) {
+                    state.active_window = Some(window_id);
+                }
+                false
+            }
+            TmuxControlEvent::PaneDied { pane_id } => {
+                self.remove_tmux_pane_binding(control_pane, pane_id)
+            }
+            TmuxControlEvent::Exit { .. } => self.close_all_tmux_windows(control_pane),
+            TmuxControlEvent::Begin { .. }
+            | TmuxControlEvent::End { .. }
+            | TmuxControlEvent::Error { .. }
+            | TmuxControlEvent::BlockLine { .. }
+            | TmuxControlEvent::PaneModeChanged { .. }
+            | TmuxControlEvent::ClientDetached { .. }
+            | TmuxControlEvent::PlainLine(_) => false,
+        }
+    }
+
+    fn ensure_tmux_pane_for_output(&mut self, control_pane: PaneId, tmux_pane_id: u32) -> bool {
+        if self
+            .tmux_controls
+            .get(&control_pane)
+            .is_some_and(|state| state.panes.contains_key(&tmux_pane_id))
+        {
+            return false;
+        }
+        let window_id = match self.tmux_controls.get(&control_pane) {
+            Some(state) => {
+                if let Some(active) = state.active_window
+                    && (state.windows.contains_key(&active)
+                        || state.pending_window_titles.contains_key(&active))
+                {
+                    active
+                } else if state.windows.len() == 1 {
+                    *state.windows.keys().next().unwrap_or(&0)
+                } else {
+                    state
+                        .pending_window_titles
+                        .keys()
+                        .min()
+                        .copied()
+                        .unwrap_or_default()
+                }
+            }
+            None => return false,
+        };
+        self.ensure_tmux_pane_in_window(control_pane, window_id, tmux_pane_id)
+    }
+
+    fn ensure_tmux_window(&mut self, control_pane: PaneId, window_id: u32) -> bool {
+        let exists = self
+            .tmux_controls
+            .get(&control_pane)
+            .is_some_and(|state| state.windows.contains_key(&window_id));
+        if exists {
+            return false;
+        }
+        let Some(title) = self
+            .tmux_controls
+            .get(&control_pane)
+            .map(|state| state.window_title(window_id))
+        else {
+            return false;
+        };
+        let out = self.layout.create_tab(Some(title.clone()));
+        if let Some(state) = self.tmux_controls.get_mut(&control_pane) {
+            state.pending_window_titles.remove(&window_id);
+            state.windows.insert(
+                window_id,
+                TmuxWindowState {
+                    window_id,
+                    tab_id: out.tab_id,
+                    title,
+                    panes: Vec::new(),
+                },
+            );
+            state.window_first_pane.insert(window_id, out.pane_id);
+        }
+        true
+    }
+
+    fn ensure_tmux_pane_in_window(
+        &mut self,
+        control_pane: PaneId,
+        window_id: u32,
+        tmux_pane_id: u32,
+    ) -> bool {
+        self.ensure_tmux_pane_in_window_with_parent(
+            control_pane,
+            window_id,
+            tmux_pane_id,
+            None,
+            SplitAxis::Horizontal,
+        )
+    }
+
+    fn ensure_tmux_pane_in_window_with_parent(
+        &mut self,
+        control_pane: PaneId,
+        window_id: u32,
+        tmux_pane_id: u32,
+        parent_tmux_pane_id: Option<u32>,
+        axis: SplitAxis,
+    ) -> bool {
+        if self
+            .tmux_controls
+            .get(&control_pane)
+            .is_some_and(|state| state.panes.contains_key(&tmux_pane_id))
+        {
+            return false;
+        }
+        let _ = self.ensure_tmux_window(control_pane, window_id);
+        let target = {
+            let Some(state) = self.tmux_controls.get(&control_pane) else {
+                return false;
+            };
+            let Some(window) = state.windows.get(&window_id) else {
+                return false;
+            };
+            if let Some(first) = state.window_first_pane.get(&window_id).copied() {
+                Some((window.tab_id, Some(first), None))
+            } else if let Some(parent_tmux) = parent_tmux_pane_id
+                .filter(|id| state.panes.contains_key(id))
+                .or_else(|| window.panes.first().copied())
+            {
+                let parent = state.panes.get(&parent_tmux).map(|binding| binding.pane_id);
+                parent.map(|parent| (window.tab_id, None, Some(parent)))
+            } else {
+                None
+            }
+        };
+        let Some((expected_tab, first_pane, split_parent)) = target else {
+            return false;
+        };
+        let (tab_id, vard_pane) = if let Some(first) = first_pane {
+            (expected_tab, first)
+        } else if let Some(parent) = split_parent {
+            let Some(out) = self.layout.split_pane(parent, axis) else {
+                return false;
+            };
+            (out.tab_id, out.new_pane_id)
+        } else {
+            return false;
+        };
+        if let Some(state) = self.tmux_controls.get_mut(&control_pane) {
+            state.window_first_pane.remove(&window_id);
+            if let Some(window) = state.windows.get_mut(&window_id) {
+                window.panes.push(tmux_pane_id);
+            }
+            state.active_window = Some(window_id);
+        }
+        self.create_tmux_pane_runtime(
+            control_pane,
+            vard_pane,
+            tab_id,
+            tmux_pane_id,
+            Some(window_id),
+        );
+        true
+    }
+
+    fn create_tmux_pane_runtime(
+        &mut self,
+        control_pane: PaneId,
+        vard_pane: PaneId,
+        tab_id: TabId,
+        tmux_pane_id: u32,
+        window_id: Option<u32>,
+    ) {
+        let Some((host_id, host_label, environment, connected)) =
+            self.panes.get(&control_pane).map(|pane| {
+                (
+                    pane.summary.host_id,
+                    pane.summary.host_label.clone(),
+                    pane.summary.environment,
+                    pane.summary.connected,
+                )
+            })
+        else {
+            return;
+        };
+        let appearance = self.vault.terminal_appearance();
+        let palette = appearance.color_scheme.palette();
+        let vt_cfg = VtWorkerConfig {
+            cols: 80,
+            rows: 24,
+            default_fg: palette.fg,
+            default_bg: palette.bg,
+            cursor_color: Some(palette.cursor),
+            palette: Some(palette.to_256_palette()),
+            cursor_style: appearance.cursor_style.to_vt_cursor_shape(),
+            cursor_blink: appearance.cursor_blink,
+            ..VtWorkerConfig::default()
+        };
+        let (tx_out, rx_out) = mpsc::channel::<Bytes>(PTY_OUTPUT_CHANNEL_CAPACITY);
+        let (tx_in, rx_in) = mpsc::channel::<PtyOutbound>(PTY_OUTPUT_CHANNEL_CAPACITY);
+        let waker_for_worker = Arc::clone(&self.waker_slot);
+        let worker = spawn_vt_worker(vt_cfg, rx_out, tx_in, move || {
+            if let Some(waker) = waker_for_worker.lock().as_ref() {
+                waker();
+            }
+        });
+        let input_task = self.session_bridge.as_ref().map(|bridge| {
+            let rt = bridge.runtime_handle();
+            let target = bridge.tmux_control_input_target(control_pane);
+            rt.spawn(async move {
+                let Some(target) = target else {
+                    return;
+                };
+                let mut rx_in = rx_in;
+                while let Some(outbound) = rx_in.recv().await {
+                    let encoded = match &outbound {
+                        PtyOutbound::Bytes(bytes) => encode_send_keys_bytes(tmux_pane_id, bytes),
+                        PtyOutbound::Resize { cols, rows, .. } => {
+                            encode_resize_pane(tmux_pane_id, *cols, *rows)
+                        }
+                        PtyOutbound::Signal(signal) => {
+                            encode_send_signal(tmux_pane_id, *signal).unwrap_or_default()
+                        }
+                    };
+                    if encoded.is_empty() {
+                        continue;
+                    }
+                    let maybe_tx = target.lock().clone();
+                    let Some(tx) = maybe_tx else {
+                        continue;
+                    };
+                    if tx
+                        .send(PtyOutbound::Bytes(Bytes::from(encoded)))
+                        .await
+                        .is_err()
+                    {
+                        // The control channel may be mid-reconnect before `rebind_host_panes`
+                        // swaps in the new sender; stay alive until `rx_in` closes.
+                        continue;
+                    }
+                }
+            })
+        });
+        let summary = PaneSummary {
+            pane_id: vard_pane,
+            tab_id,
+            host_id,
+            host_label,
+            environment,
+            title: format!("tmux %{tmux_pane_id}"),
+            cwd: None,
+            connected,
+        };
+        self.panes.insert(
+            vard_pane,
+            PaneRuntime {
+                summary,
+                worker: Some(worker),
+                backend: Some(TransportBackend::TmuxMapped),
+                metrics_transport: None,
+                record_tap: new_pane_record_tap(),
+                tap_thread: None,
+                recorder: None,
+            },
+        );
+        if let Some(state) = self.tmux_controls.get_mut(&control_pane) {
+            state.panes.insert(
+                tmux_pane_id,
+                TmuxPaneBinding::new(tmux_pane_id, vard_pane, window_id, tx_out, input_task),
+            );
+            state.pane_to_tmux.insert(vard_pane, tmux_pane_id);
+        }
+    }
+
+    fn close_tmux_window(&mut self, control_pane: PaneId, window_id: u32) -> bool {
+        let removed = self.tmux_controls.get_mut(&control_pane).and_then(|state| {
+            state.pending_window_titles.remove(&window_id);
+            state.window_first_pane.remove(&window_id);
+            let removed = state.windows.remove(&window_id);
+            if state.active_window == Some(window_id) {
+                state.active_window = state.windows.keys().min().copied();
+            }
+            removed
+        });
+        let Some(window) = removed else {
+            return false;
+        };
+        for tmux_pane in window.panes {
+            let binding = self
+                .tmux_controls
+                .get_mut(&control_pane)
+                .and_then(|state| state.panes.remove(&tmux_pane));
+            if let Some(binding) = binding {
+                let vard_pane = binding.pane_id;
+                if let Some(state) = self.tmux_controls.get_mut(&control_pane) {
+                    state.pane_to_tmux.remove(&vard_pane);
+                }
+                drop(binding);
+                if let Some(pane) = self.panes.remove(&vard_pane) {
+                    pane.shutdown_nonblocking();
+                }
+                let _ = self.layout.close_pane(vard_pane);
+            }
+        }
+        if self.layout.tabs.iter().any(|tab| tab.id == window.tab_id) {
+            if self.layout.tabs.len() > 1 {
+                let _ = self.layout.close_tab(window.tab_id);
+            } else {
+                let _ = self.layout.close_last_tab_to_empty(window.tab_id);
+            }
+        }
+        true
+    }
+
+    fn remove_tmux_pane_binding(&mut self, control_pane: PaneId, tmux_pane_id: u32) -> bool {
+        let binding = self
+            .tmux_controls
+            .get_mut(&control_pane)
+            .and_then(|state| state.panes.remove(&tmux_pane_id));
+        let Some(binding) = binding else {
+            return false;
+        };
+        let vard_pane = binding.pane_id;
+        if let Some(state) = self.tmux_controls.get_mut(&control_pane) {
+            state.pane_to_tmux.remove(&vard_pane);
+            for window in state.windows.values_mut() {
+                window.panes.retain(|pane| *pane != tmux_pane_id);
+            }
+        }
+        drop(binding);
+        if let Some(pane) = self.panes.remove(&vard_pane) {
+            pane.shutdown_nonblocking();
+        }
+        let _ = self.layout.close_pane(vard_pane);
+        true
+    }
+
+    fn close_all_tmux_windows(&mut self, control_pane: PaneId) -> bool {
+        let window_ids: Vec<u32> = self
+            .tmux_controls
+            .get(&control_pane)
+            .map(|state| state.windows.keys().copied().collect())
+            .unwrap_or_default();
+        let mut changed = false;
+        for window_id in window_ids {
+            changed |= self.close_tmux_window(control_pane, window_id);
+        }
+        if let Some(state) = self.tmux_controls.get_mut(&control_pane) {
+            if !state.pending_window_titles.is_empty() || state.active_window.is_some() {
+                changed = true;
+            }
+            state.pending_window_titles.clear();
+            state.window_first_pane.clear();
+            state.active_window = None;
+        }
+        changed
+    }
+
+    /// Cleans up tmux mappings when a Pane/Tab closes: closing the control Pane also closes every
+    /// mapped window/tab (no orphaned panes); closing a mapped Pane removes only its binding.
+    fn cleanup_tmux_for_closed_pane(&mut self, pane_id: PaneId) {
+        if self.tmux_controls.contains_key(&pane_id) {
+            self.close_all_tmux_windows(pane_id);
+            if let Some(state) = self.tmux_controls.remove(&pane_id) {
+                drop(state);
+            }
+            return;
+        }
+        for state in self.tmux_controls.values_mut() {
+            if let Some(tmux_pane) = state.pane_to_tmux.remove(&pane_id) {
+                state.panes.remove(&tmux_pane);
+                for window in state.windows.values_mut() {
+                    window.panes.retain(|pane| *pane != tmux_pane);
+                }
+            }
+        }
+    }
 }
 
 impl Drop for DesktopHost {
@@ -1343,13 +2384,8 @@ impl TerminalHost for DesktopHost {
         }
         let pane = self.panes.get(&pane_id)?;
         if let Some(worker) = pane.worker.as_ref() {
-            // Microsecond O(1) swap: only lock `FairMutex` when dirty, moving the snapshot out
-            // without deep-cloning cells under the lock (ADR-0001).
-            if !worker.bridge.dirty.swap(false, Ordering::Acquire) {
-                return None;
-            }
-            let mut guard = worker.bridge.snapshot.lock();
-            return Some(std::mem::take(&mut *guard));
+            // Microsecond O(1) swap under `FairMutex` (ADR-0001).
+            return worker.bridge.take_dirty_snapshot();
         }
         if matches!(pane.backend, Some(TransportBackend::Pooled)) {
             return self
@@ -1498,6 +2534,7 @@ impl WorkspaceHost for DesktopHost {
         for closed_pid in &out.closed_pane_ids {
             self.sftp.close_edit_sessions_for_pane(*closed_pid);
             let _ = self.stop_pane_recording(*closed_pid);
+            self.cleanup_tmux_for_closed_pane(*closed_pid);
             if let Some(pane) = self.panes.remove(closed_pid) {
                 if matches!(pane.backend, Some(TransportBackend::Pooled)) {
                     if let Some(bridge) = self.session_bridge.as_mut() {
@@ -1598,6 +2635,7 @@ impl WorkspaceHost for DesktopHost {
             self.sftp.close_edit_sessions_for_tab(closed_tab_id);
         }
         let _ = self.stop_pane_recording(pane_id);
+        self.cleanup_tmux_for_closed_pane(pane_id);
         if let Some(pane) = self.panes.remove(&pane_id) {
             if matches!(pane.backend, Some(TransportBackend::Pooled)) {
                 if let Some(bridge) = self.session_bridge.as_mut() {
@@ -1633,6 +2671,10 @@ impl VaultHost for DesktopHost {
         self.vault.terminal_appearance()
     }
 
+    fn ai_provider_projection(&self) -> app_kernel::AiProviderProjection {
+        self.vault.ai_provider_projection()
+    }
+
     fn command_alert_threshold_secs(&self) -> u64 {
         self.vault.command_alert_threshold_secs()
     }
@@ -1647,6 +2689,10 @@ impl VaultHost for DesktopHost {
 
     fn prod_auto_record_sessions(&self) -> bool {
         self.vault.prod_auto_record_sessions()
+    }
+
+    fn prod_read_only_default(&self) -> bool {
+        self.vault.prod_read_only_default()
     }
 
     fn session_log_dir(&self) -> Option<String> {
@@ -1670,6 +2716,9 @@ impl VaultHost for DesktopHost {
     }
 
     fn host_summaries(&self) -> Vec<HostSummary> {
+        if !self.vault.status().lock_state.is_unlocked() {
+            return Vec::new();
+        }
         let mut summaries = self.vault.host_summaries();
         let taken_aliases: HashSet<String> = summaries.iter().map(|h| h.alias.clone()).collect();
         summaries.extend(self.host_providers.host_summaries(&taken_aliases));
@@ -1759,6 +2808,21 @@ impl VaultHost for DesktopHost {
         self.vault.delete_workspace_preset(preset_id)
     }
 
+    fn saved_adjacent_sessions(&self) -> Vec<app_kernel::SavedAdjacentSession> {
+        self.vault.saved_adjacent_sessions()
+    }
+
+    fn save_adjacent_session(
+        &mut self,
+        session: app_kernel::SavedAdjacentSession,
+    ) -> Result<(), String> {
+        self.vault.save_adjacent_session(session)
+    }
+
+    fn delete_adjacent_session(&mut self, id: &str) -> Result<bool, String> {
+        self.vault.delete_adjacent_session(id)
+    }
+
     fn sync_target_settings(&self) -> Option<app_kernel::VaultSyncTargetSettings> {
         self.vault.sync_target_settings()
     }
@@ -1812,6 +2876,14 @@ impl SftpHost for DesktopHost {
                 }
                 SftpEvent::EditUploadCompleted { host_id, .. } => {
                     self.audit_event(*host_id, AuditKind::SftpOverwrite)
+                }
+                SftpEvent::SyncExecuted { host_id, report } if !report.dry_run => {
+                    if report.overwritten > 0 {
+                        self.audit_event(*host_id, AuditKind::SftpOverwrite);
+                    }
+                    if report.deleted > 0 {
+                        self.audit_event(*host_id, AuditKind::SftpDelete);
+                    }
                 }
                 _ => (),
             }
@@ -1917,7 +2989,226 @@ impl SnippetsHost for DesktopHost {
     }
 }
 
+impl DesktopHost {
+    fn spawn_adjacent_open<F>(&mut self, spec: AdjacentOpenSpec, open_fn: F) -> Result<(), String>
+    where
+        F: FnOnce() -> Result<AdjacentBackend, String> + Send + 'static,
+    {
+        let appearance = self.vault.terminal_appearance();
+        let (tx, rx) = std_mpsc::sync_channel(1);
+        let waker_slot = Arc::clone(&self.waker_slot);
+        let spawned = std::thread::Builder::new()
+            .name(spec.thread_name.to_owned())
+            .spawn(move || {
+                let result = open_fn();
+                let _ = tx.send(result);
+                if let Some(waker) = waker_slot.lock().as_ref() {
+                    waker();
+                }
+            });
+        if spawned.is_err() {
+            return Err(format!("{}，请稍后重试。", spec.thread_error_prefix));
+        }
+        self.pending_adjacent_opens.push(PendingAdjacentOpen {
+            kind: spec.kind,
+            host_id: spec.host_id,
+            label: spec.label.to_owned(),
+            title: spec.title,
+            environment: spec.environment,
+            appearance,
+            rx,
+        });
+        Ok(())
+    }
+
+    /// Queues an interactive container Pane. Blocking PTY/process setup runs off the UI thread,
+    /// and the Tab is only created after the backend opens cleanly (preventing phantom Tabs or
+    /// leaked handles on cancel/error).
+    pub fn open_container_exec_tab(&mut self, config: ContainerExecConfig) -> Result<(), String> {
+        let spec = AdjacentOpenSpec {
+            kind: AdjacentTransportKind::Container,
+            host_id: app_kernel::CONTAINER_EXEC_HOST_ID,
+            label: "容器终端",
+            title: config.target.clone(),
+            environment: config.environment,
+            thread_name: "vard-container-open",
+            thread_error_prefix: "无法启动容器终端线程",
+        };
+        self.spawn_adjacent_open(spec, move || {
+            ContainerExecPty::spawn(config)
+                .map(|(pty, rx, tx)| AdjacentBackend::Container(pty, rx, tx))
+                .map_err(|err| adjacent_spawn_error_message(&err))
+        })
+    }
+
+    /// Queues a local serial console. Blocking port open/config runs off the UI thread, and the
+    /// Tab is only created after the port opens cleanly.
+    pub fn open_serial_tab(&mut self, config: SerialConfig) -> Result<(), String> {
+        let spec = AdjacentOpenSpec {
+            kind: AdjacentTransportKind::Serial,
+            host_id: app_kernel::SERIAL_CONSOLE_HOST_ID,
+            label: "串口终端",
+            title: config.port_name.display().to_string(),
+            environment: config.environment,
+            thread_name: "vard-serial-open",
+            thread_error_prefix: "无法启动串口连接线程",
+        };
+        self.spawn_adjacent_open(spec, move || {
+            SerialConsole::spawn(config)
+                .map(|(serial, rx, tx)| AdjacentBackend::Serial(serial, rx, tx))
+                .map_err(|err| adjacent_spawn_error_message(&err))
+        })
+    }
+}
+
+fn adjacent_spawn_error_message(err: &ssh_core::SshError) -> String {
+    match err {
+        ssh_core::SshError::LocalPty(msg) if ssh_core::error::is_clean_chinese_message(msg) => {
+            msg.trim().to_owned()
+        }
+        ssh_core::SshError::Io(io_err) => match io_err.kind() {
+            std::io::ErrorKind::NotFound => {
+                "未找到对应的命令或串口设备，请确认已安装或已连接。".to_owned()
+            }
+            std::io::ErrorKind::PermissionDenied => {
+                "权限不足，无法访问目标设备或容器服务。".to_owned()
+            }
+            std::io::ErrorKind::TimedOut => "打开终端连接超时，请检查目标状态后重试。".to_owned(),
+            std::io::ErrorKind::InvalidInput => "终端配置参数无效，请核对后重试。".to_owned(),
+            _ => "打开本地容器或串口终端失败，请检查设备与服务状态。".to_owned(),
+        },
+        _ => "打开本地容器或串口终端失败，请检查目标配置与服务状态。".to_owned(),
+    }
+}
+
+impl DesktopHost {
+    /// Non-blocking `Ingest` drain of background container/serial open completions.
+    pub fn drain_adjacent_open_results(&mut self) -> Vec<AdjacentOpenResult> {
+        let mut results = Vec::new();
+        let pending = std::mem::take(&mut self.pending_adjacent_opens);
+        if !self.vault.status().lock_state.is_unlocked() {
+            // Drop any pending/completed container or serial handles immediately on Vault lock
+            // without creating live Tabs, PaneRuntimes, or .cast recordings.
+            drop(pending);
+            return results;
+        }
+        for item in pending {
+            match item.rx.try_recv() {
+                Ok(Ok(backend)) => {
+                    let kind = item.kind;
+                    let host_id = item.host_id;
+                    let environment = item.environment;
+                    let out = self.layout.create_tab(Some(item.label.clone()));
+                    let runtime = self.finish_adjacent_pane(out.tab_id, out.pane_id, item, backend);
+                    self.panes.insert(out.pane_id, runtime);
+                    if environment == Environment::Prod && self.vault.prod_auto_record_sessions() {
+                        let _ = self.start_pane_recording(out.pane_id);
+                    }
+                    results.push(AdjacentOpenResult {
+                        kind,
+                        outcome: Ok(OpenHostPaneOutcome {
+                            host_id,
+                            tab_id: out.tab_id,
+                            pane_id: out.pane_id,
+                            split_id: None,
+                            parent_pane_id: None,
+                            split_axis: None,
+                            created_tab: true,
+                            visibility: out.visibility,
+                        }),
+                    });
+                }
+                Ok(Err(err)) => {
+                    results.push(AdjacentOpenResult {
+                        kind: item.kind,
+                        outcome: Err(err),
+                    });
+                }
+                Err(std_mpsc::TryRecvError::Empty) => {
+                    self.pending_adjacent_opens.push(item);
+                }
+                Err(std_mpsc::TryRecvError::Disconnected) => {
+                    results.push(AdjacentOpenResult {
+                        kind: item.kind,
+                        outcome: Err("终端连接线程意外退出。".to_owned()),
+                    });
+                }
+            }
+        }
+        results
+    }
+}
+
 impl TickHost for DesktopHost {
+    fn drain_fleet_results(&mut self) -> Vec<FleetHostResult> {
+        DesktopHost::drain_fleet_results(self)
+    }
+    fn fleet_targets(
+        &self,
+        selector: &FleetHostSelector,
+    ) -> Result<Vec<ssh_core::FleetTarget>, String> {
+        self.host_summaries()
+            .into_iter()
+            .filter(|summary| selector.matches(summary))
+            .map(|summary| self.make_fleet_target(summary))
+            .collect()
+    }
+    fn fleet_targets_for_ids(
+        &self,
+        host_ids: &[HostId],
+    ) -> Result<Vec<ssh_core::FleetTarget>, String> {
+        self.host_summaries()
+            .into_iter()
+            .filter(|summary| host_ids.contains(&summary.host_id))
+            .map(|summary| self.make_fleet_target(summary))
+            .collect()
+    }
+    fn start_fleet_batch(&mut self, request: FleetBatchRequest) -> Result<(), String> {
+        DesktopHost::start_fleet_batch(self, request)
+    }
+    fn cancel_fleet_host(&mut self, host_id: HostId) -> bool {
+        let mut cancelled = false;
+        for batch in &self.fleet_batches {
+            if batch.cancel_host(host_id) {
+                cancelled = true;
+            }
+        }
+        cancelled
+    }
+    fn cancel_fleet_runs(&mut self) -> bool {
+        let any = !self.fleet_batches.is_empty();
+        self.cancel_fleet_batches();
+        any
+    }
+    fn close_all_sftp_edit_sessions(&mut self) {
+        self.sftp.cancel_all_on_vault_lock_nonblocking();
+        self.tunnel.cancel_all_on_vault_lock_nonblocking();
+        self.fleet_batches.clear();
+        self.pending_adjacent_opens.clear();
+    }
+    fn start_client_import_parse(
+        &mut self,
+        source: vault_core::ClientImportSource,
+        root_dir: PathBuf,
+    ) -> Result<(), String> {
+        self.client_import.submit_parse(source, root_dir)
+    }
+
+    fn drain_client_import_outcomes(
+        &mut self,
+    ) -> Vec<crate::client_import::ClientImportParseOutcome> {
+        self.client_import.drain_outcomes()
+    }
+
+    fn apply_client_import(
+        &mut self,
+        report: &vault_core::ClientImportReport,
+        policy: vault_core::ClientImportConflictPolicy,
+        now_secs: f64,
+    ) -> Result<vault_core::ClientImportApplySummary, String> {
+        self.vault.apply_client_import(report, policy, now_secs)
+    }
+
     fn audit_event(&mut self, id: HostId, kind: AuditKind) {
         let (alias, env) = self.audit_identity(id);
         self.audit.record(&alias, env, kind);
@@ -2064,6 +3355,69 @@ impl TickHost for DesktopHost {
         completed
     }
 
+    fn request_ai_last_command_output(&mut self, pane_id: PaneId) -> bool {
+        if !self.panes.contains_key(&pane_id)
+            || self
+                .pending_ai_command_output_replies
+                .iter()
+                .any(|(id, _)| *id == pane_id)
+        {
+            return false;
+        }
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        if self.send_vt_control(pane_id, VtControl::CopyLastCommandOutput { reply: tx }) {
+            self.pending_ai_command_output_replies
+                .push_back((pane_id, rx));
+            true
+        } else {
+            false
+        }
+    }
+
+    fn drain_ai_last_command_outputs(&mut self) -> Vec<(PaneId, Option<String>)> {
+        let mut completed = Vec::new();
+        let mut remaining = VecDeque::with_capacity(self.pending_ai_command_output_replies.len());
+        while let Some((pane_id, rx)) = self.pending_ai_command_output_replies.pop_front() {
+            match rx.try_recv() {
+                Ok(output) => completed.push((pane_id, output)),
+                Err(TryRecvError::Empty) => remaining.push_back((pane_id, rx)),
+                Err(TryRecvError::Disconnected) => {}
+            }
+        }
+        self.pending_ai_command_output_replies = remaining;
+        completed
+    }
+
+    fn submit_ai_chat(
+        &mut self,
+        spec: crate::ai_runtime::AiChatRequestSpec,
+    ) -> Result<u64, String> {
+        let projection = self.vault.ai_provider_projection();
+        let validated = app_kernel::validate_ai_provider_settings(&projection.settings)?;
+        let request = crate::ai_runtime::AiChatRequest {
+            base_url: validated.base_url,
+            model: validated.model,
+            api_key: self.vault.ai_api_key(),
+            timeout: std::time::Duration::from_secs(validated.timeout_secs),
+            messages: spec.messages,
+            kind: spec.kind,
+            redaction: spec.redaction,
+        };
+        self.ai.submit(request)
+    }
+
+    fn cancel_ai_chat(&mut self, request_id: u64) -> bool {
+        self.ai.cancel(request_id)
+    }
+
+    fn cancel_all_ai_chat(&mut self) {
+        self.ai.cancel_all();
+    }
+
+    fn drain_ai_events(&mut self) -> Vec<crate::ai_runtime::AiChatEvent> {
+        self.ai.drain_events()
+    }
+
     fn send_desktop_notification(&mut self, _pane_id: PaneId, title: String, body: String) {
         if let Some(sink) = &self.desktop_notifier {
             sink.notify(&title, &body);
@@ -2100,6 +3454,18 @@ impl TickHost for DesktopHost {
         self.session_bridge
             .as_mut()
             .map_or_else(Vec::new, DesktopSessionBridge::drain_ssh_events)
+    }
+
+    fn drain_network_recovery_events(&mut self) -> Vec<NetworkRecoveryEvent> {
+        DesktopHost::drain_network_recovery_events(self)
+    }
+
+    fn ingest_tmux_control(&mut self) -> bool {
+        DesktopHost::ingest_tmux_control(self)
+    }
+
+    fn drain_tmux_backpressure_drops(&mut self) -> Vec<(PaneId, u64)> {
+        DesktopHost::drain_tmux_backpressure_drops(self)
     }
 
     fn set_pane_connected(&mut self, pane_id: PaneId, connected: bool) {
@@ -2253,6 +3619,18 @@ impl TickHost for DesktopHost {
         }
     }
 
+    fn open_container_exec_tab(&mut self, config: ContainerExecConfig) -> Result<(), String> {
+        DesktopHost::open_container_exec_tab(self, config)
+    }
+
+    fn open_serial_tab(&mut self, config: SerialConfig) -> Result<(), String> {
+        DesktopHost::open_serial_tab(self, config)
+    }
+
+    fn drain_adjacent_open_results(&mut self) -> Vec<AdjacentOpenResult> {
+        DesktopHost::drain_adjacent_open_results(self)
+    }
+
     fn toggle_pane_recording(&mut self, pane_id: PaneId) -> bool {
         let is_recording = self
             .panes
@@ -2294,10 +3672,10 @@ impl TickHost for DesktopHost {
                         self.vault
                             .schedule_layout_persist(path, bytes, &mut self.events);
                     }
-                    Err(err) => {
+                    Err(_) => {
                         self.events.push(AppEvent::PersistFailed {
                             target: PersistTarget::Layout,
-                            reason: err.to_string(),
+                            reason: "工作区布局序列化失败".to_owned(),
                         });
                     }
                 }
@@ -2436,7 +3814,7 @@ impl TickHost for DesktopHost {
         let canonical = match ssh_core::validate_openssh_public_key(&public_key_openssh) {
             Ok(key) => key,
             Err(err) => {
-                let reason = err.to_string();
+                let reason = err.user_message();
                 self.last_ssh_key_deploy_notice = None;
                 self.last_ssh_key_deploy_error = Some(reason.clone());
                 self.events.push(AppEvent::SshKeyManagerFailed { reason });
@@ -2469,8 +3847,8 @@ impl TickHost for DesktopHost {
             let outcome = match pool.acquire_session(&launch.connect).await {
                 Ok(transport) => ssh_core::deploy_public_key_over_transport(&transport, &canonical)
                     .await
-                    .map_err(|err| err.to_string()),
-                Err(err) => Err(format!("连接目标主机失败：{err}")),
+                    .map_err(|err| err.user_message()),
+                Err(err) => Err(format!("连接目标主机失败：{}", err.user_message())),
             };
             let _ = tx_done.try_send((host_id, outcome));
             if let Some(waker) = waker_slot.lock().as_ref() {
@@ -2494,7 +3872,15 @@ impl TickHost for DesktopHost {
             | AppCommand::SftpUploadFiles { host_id, .. }
             | AppCommand::SftpDownloadFile { host_id, .. }
             | AppCommand::SftpDownloadDir { host_id, .. }
-            | AppCommand::SftpOpenRemoteEdit { host_id, .. } => vec![*host_id],
+            | AppCommand::SftpOpenRemoteEdit { host_id, .. }
+            | AppCommand::SftpComputeSyncPlan { host_id, .. }
+            | AppCommand::SftpExecuteSyncPlan { host_id, .. }
+            | AppCommand::SftpConfirmSyncDelete { host_id, .. }
+            | AppCommand::SftpRevokeSyncDelete { host_id }
+            | AppCommand::SftpQuickPreview { host_id, .. }
+            | AppCommand::SftpSyncDiff { host_id, .. }
+            | AppCommand::SftpDownloadDirArchive { host_id, .. }
+            | AppCommand::SftpCancelArchiveDownload { host_id, .. } => vec![*host_id],
             AppCommand::SftpTransferHostToHost {
                 source_host_id,
                 dest_host_id,
@@ -2509,12 +3895,15 @@ impl TickHost for DesktopHost {
             match self.resolve_host_launch(host_id) {
                 Ok(launch) => {
                     Self::record_jump_hop_labels(&mut self.extra_host_labels, &launch);
+                    let _ = self.ensure_network_recovery_monitor();
                     let bridge = self.session_bridge.get_or_insert_with(|| {
                         DesktopSessionBridge::new(Arc::clone(&self.waker_slot))
                     });
                     self.sftp
                         .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
                     self.sftp.register_host_config(launch.connect.clone());
+                    self.sftp
+                        .register_host_environment(host_id, launch.environment);
                     self.tunnel
                         .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
                     self.tunnel.register_host_config(launch.connect);
@@ -2538,18 +3927,24 @@ impl TickHost for DesktopHost {
     fn handle_tunnel_command(&mut self, cmd: AppCommand) -> bool {
         match cmd {
             AppCommand::TunnelStart { tunnel_id } => {
+                if !self.vault.status().lock_state.is_unlocked() {
+                    return false;
+                }
                 let Some(spec) = self.vault.tunnel_spec(tunnel_id) else {
                     return false;
                 };
                 let fallback_cfg = match self.resolve_host_launch(spec.host_id) {
                     Ok(launch) => {
                         Self::record_jump_hop_labels(&mut self.extra_host_labels, &launch);
+                        let _ = self.ensure_network_recovery_monitor();
                         let bridge = self.session_bridge.get_or_insert_with(|| {
                             DesktopSessionBridge::new(Arc::clone(&self.waker_slot))
                         });
                         self.sftp
                             .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
                         self.sftp.register_host_config(launch.connect.clone());
+                        self.sftp
+                            .register_host_environment(spec.host_id, launch.environment);
                         self.tunnel
                             .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
                         self.tunnel.register_host_config(launch.connect.clone());
@@ -2704,7 +4099,7 @@ impl TickHost for DesktopHost {
         let (_, _, entry) = self
             .host_providers
             .find_host(host_id)
-            .ok_or_else(|| "未找到该只读主机源条目，请刷新主机源后重试".to_owned())?;
+            .ok_or_else(|| "未找到该只读主机清单条目，请刷新主机清单后重试".to_owned())?;
         let entry_cloned = entry.clone();
         self.vault.promote_provider_host_to_vault(&entry_cloned)
     }

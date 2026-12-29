@@ -173,6 +173,150 @@ pub struct SftpTargetContext {
     pub connected: bool,
 }
 
+/// Strict byte cap for read-only quick preview of small remote text/JSON/log/config files.
+pub const SFTP_QUICK_PREVIEW_MAX_BYTES: usize = 128 * 1024;
+
+/// Strict byte cap per side when rendering a pre-flight sync `DiffView` for a text file.
+pub const SFTP_SYNC_DIFF_MAX_BYTES: usize = 256 * 1024;
+
+/// Direction of an incremental directory sync operation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SftpSyncDirection {
+    /// Upload local changes to remote (`local -> remote`).
+    #[default]
+    LocalToRemote,
+    /// Download remote changes to local (`remote -> local`).
+    RemoteToLocal,
+}
+
+/// Structured action for one relative path in an incremental directory sync plan.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SftpSyncAction {
+    /// Source file does not exist on the destination side yet.
+    Add,
+    /// Both sides exist with differing content (size or mtime/hash mismatch).
+    Overwrite,
+    /// Destination file does not exist on the source side (`--delete` candidate).
+    DeleteExtraneous,
+    /// Both sides already match.
+    Unchanged,
+}
+
+/// One planned incremental sync entry keyed by POSIX-style relative path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SftpSyncEntry {
+    pub relative_path: String,
+    pub action: SftpSyncAction,
+    pub local_path: Option<PathBuf>,
+    pub remote_path: String,
+    pub local_size: Option<u64>,
+    pub remote_size: Option<u64>,
+    pub local_mtime_epoch_secs: Option<u64>,
+    pub remote_mtime_epoch_secs: Option<u64>,
+}
+
+/// Deterministic incremental directory sync plan (dry-run safe).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SftpSyncPlan {
+    pub direction: SftpSyncDirection,
+    pub local_root: PathBuf,
+    pub remote_root: String,
+    pub entries: Vec<SftpSyncEntry>,
+}
+
+impl SftpSyncPlan {
+    pub fn count_action(&self, action: SftpSyncAction) -> usize {
+        self.entries
+            .iter()
+            .filter(|entry| entry.action == action)
+            .count()
+    }
+
+    pub fn add_count(&self) -> usize {
+        self.count_action(SftpSyncAction::Add)
+    }
+
+    pub fn overwrite_count(&self) -> usize {
+        self.count_action(SftpSyncAction::Overwrite)
+    }
+
+    pub fn delete_extraneous_count(&self) -> usize {
+        self.count_action(SftpSyncAction::DeleteExtraneous)
+    }
+
+    pub fn unchanged_count(&self) -> usize {
+        self.count_action(SftpSyncAction::Unchanged)
+    }
+
+    /// Exact destination paths that would be deleted when `--delete` is explicitly enabled.
+    pub fn delete_paths(&self) -> Vec<String> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.action == SftpSyncAction::DeleteExtraneous)
+            .map(|entry| match self.direction {
+                SftpSyncDirection::LocalToRemote => entry.remote_path.clone(),
+                SftpSyncDirection::RemoteToLocal => entry.relative_path.clone(),
+            })
+            .collect()
+    }
+
+    /// Total bytes that would be transferred for `Add` / `Overwrite` entries.
+    pub fn transfer_bytes(&self) -> u64 {
+        self.entries
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.action,
+                    SftpSyncAction::Add | SftpSyncAction::Overwrite
+                )
+            })
+            .map(|entry| match self.direction {
+                SftpSyncDirection::LocalToRemote => entry.local_size.unwrap_or(0),
+                SftpSyncDirection::RemoteToLocal => entry.remote_size.unwrap_or(0),
+            })
+            .sum()
+    }
+
+    pub fn has_changes(&self, include_delete: bool) -> bool {
+        self.entries.iter().any(|entry| match entry.action {
+            SftpSyncAction::Add | SftpSyncAction::Overwrite => true,
+            SftpSyncAction::DeleteExtraneous => include_delete,
+            SftpSyncAction::Unchanged => false,
+        })
+    }
+}
+
+/// Live progress snapshot emitted while executing an incremental sync plan.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SftpSyncProgress {
+    pub bytes_transferred: u64,
+    pub total_bytes: u64,
+    pub files_completed: u64,
+    pub total_files: u64,
+    pub deleted: u64,
+    pub current_file: Option<String>,
+}
+
+/// Outcome report of a sync execution or dry-run preflight.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SftpSyncReport {
+    pub dry_run: bool,
+    pub include_delete: bool,
+    pub added: u64,
+    pub overwritten: u64,
+    pub deleted: u64,
+    pub unchanged: u64,
+    pub bytes_transferred: u64,
+}
+
+/// Bounded read-only remote file preview projection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SftpFilePreview {
+    pub remote_path: String,
+    pub content: String,
+    pub byte_len: u64,
+}
+
 /// Non-blocking cross-thread events emitted by `sftp-core` and drained in Phase 1 (`Ingest`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SftpEvent {
@@ -258,6 +402,80 @@ pub enum SftpEvent {
         path: PathBuf,
         message: String,
     },
+    /// Off-UI incremental sync plan computation completed (dry-run, zero mutations).
+    SyncPlanReady {
+        host_id: HostId,
+        plan: SftpSyncPlan,
+    },
+    /// Incremental sync plan computation failed.
+    SyncPlanFailed {
+        host_id: HostId,
+        message: String,
+    },
+    /// Incremental sync live progress snapshot emitted off the UI thread.
+    SyncProgress {
+        host_id: HostId,
+        progress: SftpSyncProgress,
+    },
+    /// Incremental sync execution (or dry-run) finished.
+    SyncExecuted {
+        host_id: HostId,
+        report: SftpSyncReport,
+    },
+    /// Incremental sync execution failed.
+    SyncFailed {
+        host_id: HostId,
+        message: String,
+    },
+    /// Pre-flight text diff content for one sync plan entry loaded off the UI thread.
+    SyncDiffReady {
+        host_id: HostId,
+        relative_path: String,
+        local_content: String,
+        remote_content: String,
+    },
+    /// Pre-flight text diff could not be loaded for one sync plan entry.
+    SyncDiffFailed {
+        host_id: HostId,
+        relative_path: String,
+        message: String,
+    },
+    /// Bounded read-only quick preview content loaded off the UI thread.
+    PreviewReady {
+        host_id: HostId,
+        remote_path: String,
+        content: String,
+        byte_len: u64,
+    },
+    /// Quick preview rejected or failed (size cap / binary / remote error).
+    PreviewFailed {
+        host_id: HostId,
+        remote_path: String,
+        message: String,
+    },
+    /// Streaming `tar.gz` archive download progress (or recursive SFTP fallback progress).
+    ArchiveProgress {
+        host_id: HostId,
+        remote_path: String,
+        local_path: PathBuf,
+        bytes_transferred: u64,
+        used_fallback: bool,
+    },
+    /// Streaming `tar.gz` archive download completed (or fell back to recursive SFTP).
+    ArchiveCompleted {
+        host_id: HostId,
+        remote_path: String,
+        local_path: PathBuf,
+        used_fallback: bool,
+        bytes_written: u64,
+        files_completed: u64,
+    },
+    /// Streaming archive download failed or was cancelled.
+    ArchiveFailed {
+        host_id: HostId,
+        remote_path: String,
+        message: String,
+    },
 }
 
 /// Narrow non-generic host interface for `feature-sftp-browser` (`ADR-0003`).
@@ -271,6 +489,30 @@ pub trait SftpHost {
     fn push_sftp_command(&mut self, cmd: AppCommand);
     /// Emits an observable `AppEvent`.
     fn emit_sftp_event(&mut self, event: AppEvent);
+}
+
+/// Quotes an arbitrary remote POSIX path as one POSIX shell word using single-quote escaping.
+///
+/// Safe for paths containing spaces, quotes, `$`, backticks, semicolons, newlines, and other
+/// shell metacharacters: `'` becomes `'\''` inside the single-quoted literal.
+pub fn shell_single_quote(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('\'');
+    for ch in raw.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Builds the exact `tail -f <shell-escaped-path>` command for remote log following.
+pub fn build_tail_follow_command(remote_path: &str) -> String {
+    let normalized = normalize_remote_path(remote_path);
+    format!("tail -f {}", shell_single_quote(&normalized))
 }
 
 /// Normalizes a remote POSIX path (also stripping `file://host` prefixes and decoding `%XX`
@@ -432,7 +674,11 @@ pub fn sanitize_filename_with_fallback(name: &str, fallback: &str) -> String {
         return fallback.to_owned();
     }
 
-    let stem = cleaned.split('.').next().unwrap_or(&cleaned);
+    let stem = cleaned
+        .split('.')
+        .next()
+        .unwrap_or(&cleaned)
+        .trim_end_matches(' ');
     if is_windows_reserved_device_name(stem) {
         cleaned.insert(0, '_');
     }

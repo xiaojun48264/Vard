@@ -1,11 +1,13 @@
 mod auth_m2_seams;
 mod backpressure_seams;
 mod cert_auth_seams;
+mod fleet_seams;
 mod forward_agent_seams;
 mod known_hosts_seams;
 mod local_pty_seams;
 mod loopback_seams;
 mod metrics_seams;
+mod network_recovery_seams;
 mod pool_seams;
 mod proxy_seams;
 mod proxyjump_seams;

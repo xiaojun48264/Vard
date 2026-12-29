@@ -1,0 +1,10 @@
+{
+  "id": "official-systemd-highlighter",
+  "name": "systemd / journalctl 高亮",
+  "version": "1.0.0",
+  "api_version": 1,
+  "entry": "index.js",
+  "capabilities": ["log-highlighter"],
+  "priority": 112,
+  "description": "systemd / journalctl 日志：单元名、优先级、PID 与时间戳着色。"
+}

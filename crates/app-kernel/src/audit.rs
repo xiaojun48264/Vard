@@ -16,10 +16,13 @@ pub enum AuditKind {
     TunnelStopped,
     KnownHostApproved,
     KnownHostOverride,
+    AgentForwardApproved,
+    AgentForwardRejected,
+    FleetBatchRun,
 }
 
 impl AuditKind {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 13] = [
         Self::DangerBlocked,
         Self::DangerCancelled,
         Self::DangerOverride,
@@ -30,6 +33,9 @@ impl AuditKind {
         Self::TunnelStopped,
         Self::KnownHostApproved,
         Self::KnownHostOverride,
+        Self::AgentForwardApproved,
+        Self::AgentForwardRejected,
+        Self::FleetBatchRun,
     ];
 
     pub fn label(self) -> &'static str {
@@ -44,6 +50,9 @@ impl AuditKind {
             Self::TunnelStopped => "隧道停止",
             Self::KnownHostApproved => "信任密钥",
             Self::KnownHostOverride => "替换密钥",
+            Self::AgentForwardApproved => "代理签名允许",
+            Self::AgentForwardRejected => "代理签名拒绝",
+            Self::FleetBatchRun => "批量执行",
         }
     }
 
@@ -59,6 +68,9 @@ impl AuditKind {
             Self::TunnelStopped => "隧道已停止",
             Self::KnownHostApproved => "已信任主机密钥",
             Self::KnownHostOverride => "已确认替换主机密钥",
+            Self::AgentForwardApproved => "已允许远端使用本机 SSH Agent 签名",
+            Self::AgentForwardRejected => "已拒绝远端 SSH Agent 签名请求",
+            Self::FleetBatchRun => "批量执行已记录",
         }
     }
 }

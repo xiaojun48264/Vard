@@ -343,10 +343,14 @@ fn score_host_term(term: &str, host: &HostSummary, group_path: Option<&str>) -> 
     if let app_kernel::HostSource::PluginProvider {
         provider_id,
         provider_name,
+        group_name,
     } = &host.source
     {
         consider(provider_name, 20);
         consider(provider_id, 15);
+        if let Some(group) = group_name.as_deref() {
+            consider(group, 18);
+        }
     }
 
     best

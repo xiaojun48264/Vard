@@ -75,6 +75,7 @@ fn build_seeded_runtime(win_w: f32, win_h: f32) -> (TempDir, Runtime<DesktopApp>
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            tmux_control_mode: false,
             proxy: None,
             auto_record_session: None,
         });
@@ -1232,6 +1233,7 @@ fn quick_connect_popup_list_items_have_vertical_spacing_and_preserve_scroll_and_
                 strict_danger_guard: false,
                 auto_expect: false,
                 auto_tmux_session: None,
+                tmux_control_mode: false,
                 proxy: None,
                 auto_record_session: None,
             });
@@ -1651,4 +1653,122 @@ fn tab_strip_right_click_context_menu_supports_duplicate_and_close_actions() {
         "关闭其他标签 must leave only Tab 2"
     );
     assert_eq!(rt.state.app_state.workspace_layout.tabs[0].id, tab2_id);
+}
+
+#[test]
+fn terminal_context_menu_paste_delivers_clipboard_text_and_respects_danger_guard() {
+    use app_kernel::PaneId;
+    use rune::ClipboardContent;
+    use std::time::{Duration, Instant};
+
+    // Simulate the real native OS async clipboard worker (which receives outbound requests AFTER
+    // `rt.frame()` finishes committing the closed context menu modal, rather than answering
+    // synchronously inside `on_press`).
+    let mut rt = Runtime::new(
+        DesktopApp::new_loopback(),
+        view,
+        (1140.0, 740.0),
+        Env::new(true, 1.0),
+    );
+    rt.on_key = Some(on_key);
+    let mut t = 0.0;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+
+    let pane_id = PaneId(1);
+    let vp_key = feature_terminal_surface::pane_viewport_key(pane_id);
+    let vp_rect = rt.presented(&vp_key).expect("terminal viewport rect").0;
+    let vx = vp_rect[0] + vp_rect[2] * 0.5;
+    let vy = vp_rect[1] + vp_rect[3] * 0.5;
+
+    // Focus the terminal first via left-click (matching normal terminal usage on Windows).
+    rt.pointer_move(vx, vy);
+    rt.pointer_down(vx, vy);
+    rt.pointer_up(vx, vy);
+    t += 0.05;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+
+    let click_context_menu_paste = |rt: &mut Runtime<DesktopApp>, t: &mut f64, clip_text: &str| {
+        // Right-click terminal viewport to open context menu.
+        rt.pointer_move(vx, vy);
+        rt.secondary_down(vx, vy);
+        rt.secondary_up(vx, vy);
+        *t += 0.05;
+        rt.frame(*t);
+        assert!(
+            rt.presented(CONTEXT_MENU_KEY).is_some(),
+            "right-clicking terminal viewport must open context menu"
+        );
+
+        // Click "粘贴" (index 1 in terminal context menu -> ctx-menu-item-1).
+        let (px, py) = rt.find("ctx-menu-item-1").expect("粘贴 menu item");
+        rt.pointer_move(px, py);
+        rt.pointer_down(px, py);
+        rt.pointer_up(px, py);
+        *t += 0.05;
+        rt.frame(*t);
+
+        // Native Windows clipboard worker drains outbound requests after the frame commits and
+        // replies asynchronously on the next turn.
+        let paste_reqs = rt.take_paste_requests();
+        let read_reqs = rt.take_clipboard_read_requests();
+        assert!(
+            !paste_reqs.is_empty() || !read_reqs.is_empty(),
+            "clicking terminal context menu '粘贴' must emit a live clipboard request \
+             (not be dropped or cancelled by closing the context menu modal)"
+        );
+        for req in paste_reqs {
+            let _ = rt.complete_paste(req.id, Some(ClipboardContent::new(clip_text)));
+        }
+        for req in read_reqs {
+            assert!(
+                rt.complete_clipboard_read(req.id, ClipboardContent::new(clip_text)),
+                "clipboard read request must still be active when native worker replies"
+            );
+        }
+        *t += 0.05;
+        rt.state.step_tick_for_test(*t);
+        rt.frame(*t);
+    };
+
+    click_context_menu_paste(&mut rt, &mut t, "echo ctx_paste_ok");
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut echoed = false;
+    while Instant::now() < deadline {
+        t += 0.05;
+        rt.state.step_tick_for_test(t);
+        rt.frame(t);
+        if rt
+            .state
+            .app_state
+            .terminal(pane_id)
+            .is_some_and(|s| s.snapshot().grid.plain_text().contains("echo ctx_paste_ok"))
+        {
+            echoed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        echoed,
+        "clicking terminal context menu '粘贴' must paste clipboard text into PTY (got: {:?})",
+        rt.state
+            .app_state
+            .terminal(pane_id)
+            .map(|s| s.snapshot().grid.plain_text())
+    );
+
+    // Pasting a dangerous command via context menu must still be intercepted by Danger Guard.
+    click_context_menu_paste(&mut rt, &mut t, "rm -rf /\n");
+    for _ in 0..4 {
+        t += 0.05;
+        rt.state.step_tick_for_test(t);
+        rt.frame(t);
+    }
+    assert!(
+        rt.state.app_state.danger_dialog.is_open(),
+        "dangerous paste from context menu must trigger Danger Guard confirmation"
+    );
 }

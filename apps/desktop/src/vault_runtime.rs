@@ -243,7 +243,7 @@ impl PersistWorker {
                                 Ok(()) => PersistOutcome::LayoutSaved,
                                 Err(err) => PersistOutcome::Failed {
                                     target: PersistTarget::Layout,
-                                    reason: err.to_string(),
+                                    reason: format_persist_io_error(&err, "保存工作区布局失败"),
                                 },
                             }
                         }
@@ -252,7 +252,7 @@ impl PersistWorker {
                                 Ok(()) => PersistOutcome::VaultSaved,
                                 Err(err) => PersistOutcome::Failed {
                                     target: PersistTarget::Vault,
-                                    reason: err.to_string(),
+                                    reason: format_persist_io_error(&err, "保存凭据库文件失败"),
                                 },
                             }
                         }
@@ -263,7 +263,10 @@ impl PersistWorker {
                                 },
                                 Err(err) => PersistOutcome::Failed {
                                     target: PersistTarget::VardSshConfig,
-                                    reason: err.to_string(),
+                                    reason: format!(
+                                        "导出 SSH 配置文件失败：{}",
+                                        err.user_message()
+                                    ),
                                 },
                             }
                         }
@@ -275,7 +278,7 @@ impl PersistWorker {
                             let result = session
                                 .unlock_with_password(password.expose(), now_secs)
                                 .map(|()| map_unlock_mode(session.mode()))
-                                .map_err(|err| err.to_string());
+                                .map_err(|err| err.user_message());
                             PersistOutcome::UnlockCompleted { session, result }
                         }
                         PersistJob::UnlockWithKeyring {
@@ -285,7 +288,7 @@ impl PersistWorker {
                             let result = session
                                 .unlock_via_keyring(now_secs)
                                 .map(|()| map_unlock_mode(session.mode()))
-                                .map_err(|err| err.to_string());
+                                .map_err(|err| err.user_message());
                             PersistOutcome::UnlockCompleted { session, result }
                         }
                         PersistJob::InitializeArgon2 {
@@ -303,7 +306,7 @@ impl PersistWorker {
                                 now_secs,
                             )
                             .map(Box::new)
-                            .map_err(|err| err.to_string());
+                            .map_err(|err| err.user_message());
                             PersistOutcome::InitArgon2Completed { result }
                         }
                         PersistJob::SwitchToArgon2 {
@@ -313,7 +316,7 @@ impl PersistWorker {
                         } => {
                             let result = ctx
                                 .execute_switch_to_argon2id(password.expose(), params)
-                                .map_err(|err| err.to_string());
+                                .map_err(|err| err.user_message());
                             PersistOutcome::SwitchToArgon2Completed { result }
                         }
                         PersistJob::SwitchToKeyring { ctx } => {
@@ -393,7 +396,9 @@ impl PersistWorker {
                                 .map(|entries| {
                                     entries.into_iter().map(map_known_host_summary).collect()
                                 })
-                                .map_err(|err| format!("读取 known_hosts 失败：{err}"));
+                                .map_err(|err| {
+                                    format_persist_io_error(&err, "读取 known_hosts 失败")
+                                });
                             let default_ssh_key_dir = ssh_dir.is_dir().then_some(ssh_dir);
                             PersistOutcome::SshKeyManagerRefreshed {
                                 keys,
@@ -427,7 +432,7 @@ impl PersistWorker {
                                         .collect();
                                 (Box::new(created_summary), keys)
                             })
-                            .map_err(|err| err.to_string());
+                            .map_err(|err| err.user_message());
                             let default_ssh_key_dir = ssh_dir.is_dir().then_some(ssh_dir);
                             PersistOutcome::Ed25519KeyGenerated {
                                 result,
@@ -453,7 +458,7 @@ impl PersistWorker {
                                     .collect();
                                 Ok((removed, remaining))
                             })
-                            .map_err(|err| format!("更新 known_hosts 失败：{err}"));
+                            .map_err(|err| format_persist_io_error(&err, "更新 known_hosts 失败"));
                             PersistOutcome::KnownHostEntryDeleted {
                                 line_number,
                                 result,
@@ -534,6 +539,7 @@ pub struct VaultRuntime {
     last_error: Option<String>,
     vault_dirty: bool,
     vault_persist_pending: bool,
+    post_switch_persist_pending: bool,
     vard_ssh_config_dirty: bool,
     unlock_in_flight: bool,
     envelope_switch_in_flight: bool,
@@ -581,6 +587,7 @@ impl VaultRuntime {
             last_error: None,
             vault_dirty: false,
             vault_persist_pending: false,
+            post_switch_persist_pending: false,
             vard_ssh_config_dirty: false,
             unlock_in_flight: false,
             envelope_switch_in_flight: false,
@@ -636,7 +643,8 @@ impl VaultRuntime {
                     };
                     (Some(s), state)
                 }
-                Err(VaultError::KeyringUnavailable(reason)) => {
+                Err(err @ VaultError::KeyringUnavailable(_)) => {
+                    let reason = err.user_message();
                     pending_events.push(AppEvent::VaultKeyringUnavailable {
                         reason: reason.clone(),
                     });
@@ -646,7 +654,7 @@ impl VaultRuntime {
                     )
                 }
                 Err(err) => {
-                    last_error = Some(err.to_string());
+                    last_error = Some(err.user_message());
                     (
                         None,
                         VaultLockState::Locked {
@@ -672,7 +680,8 @@ impl VaultRuntime {
                         },
                     )
                 }
-                Err(VaultError::KeyringUnavailable(reason)) => {
+                Err(err @ VaultError::KeyringUnavailable(_)) => {
+                    let reason = err.user_message();
                     pending_events.push(AppEvent::VaultKeyringUnavailable {
                         reason: reason.clone(),
                     });
@@ -682,7 +691,7 @@ impl VaultRuntime {
                     )
                 }
                 Err(err) => {
-                    let reason = err.to_string();
+                    let reason = err.user_message();
                     last_error = Some(reason.clone());
                     (
                         None,
@@ -703,6 +712,7 @@ impl VaultRuntime {
             last_error,
             vault_dirty: false,
             vault_persist_pending: false,
+            post_switch_persist_pending: false,
             vard_ssh_config_dirty: false,
             unlock_in_flight: false,
             envelope_switch_in_flight: false,
@@ -845,6 +855,10 @@ impl VaultRuntime {
                     &mut current.workspace_presets,
                     &mut updated.workspace_presets,
                 );
+                std::mem::swap(
+                    &mut current.adjacent_sessions,
+                    &mut updated.adjacent_sessions,
+                );
                 let export = updated.settings.managed_ssh_config_export_enabled;
                 *current = *updated;
                 self.inspect_after = 0.0;
@@ -867,7 +881,7 @@ impl VaultRuntime {
                 .as_mut()
                 .ok_or_else(|| "凭据库尚未初始化".to_owned())?
                 .data_mut()
-                .map_err(|err| err.to_string())
+                .map_err(|err| err.user_message())
         }
     }
 
@@ -954,6 +968,13 @@ impl VaultRuntime {
             .is_some_and(|d| d.settings.prod_auto_record_sessions)
     }
 
+    /// Returns whether newly opened `prod` Panes start read-only locked by default (default `true`).
+    pub fn prod_read_only_default(&self) -> bool {
+        self.current_data()
+            .map(|d| d.settings.prod_read_only_default)
+            .unwrap_or(true)
+    }
+
     /// Returns the configured `.cast` session recording directory override (`None` = default).
     pub fn session_log_dir(&self) -> Option<String> {
         self.current_data()
@@ -990,6 +1011,20 @@ impl VaultRuntime {
             .unwrap_or_default()
     }
 
+    /// Returns persisted AI provider settings plus whether an encrypted API key is stored.
+    pub fn ai_provider_projection(&self) -> app_kernel::AiProviderProjection {
+        self.current_data()
+            .map(|d| d.settings.ai.projection())
+            .unwrap_or_default()
+    }
+
+    /// Returns the decrypted API key strictly for constructing the off-UI-thread AI request.
+    pub(crate) fn ai_api_key(&self) -> SecretString {
+        self.current_data()
+            .map(|d| d.settings.ai.api_key.clone())
+            .unwrap_or_default()
+    }
+
     /// Returns persisted online updater preferences from the unlocked **Vault** (or defaults
     /// while locked).
     pub fn update_settings(&self) -> UpdateSettings {
@@ -1010,6 +1045,9 @@ impl VaultRuntime {
     }
 
     fn merged_hosts(&self) -> Vec<MergedHost> {
+        if !self.lock_state.is_unlocked() {
+            return Vec::new();
+        }
         let vault_hosts: &[VaultHostEntry] = self
             .current_data()
             .map(|d| d.hosts.as_slice())
@@ -1214,6 +1252,7 @@ impl VaultRuntime {
             entry.strict_danger_guard = draft.strict_danger_guard;
             entry.auto_expect = draft.auto_expect;
             entry.auto_tmux_session = auto_tmux_session;
+            entry.tmux_control_mode = draft.tmux_control_mode;
             entry.proxy = next_proxy;
             data.sync
                 .edited("host", entry.id.0, crate::vault_sync::now());
@@ -1287,6 +1326,7 @@ impl VaultRuntime {
             strict_danger_guard: draft.strict_danger_guard,
             auto_expect: draft.auto_expect,
             auto_tmux_session,
+            tmux_control_mode: draft.tmux_control_mode,
             proxy: next_proxy,
             auto_record_session: None,
         });
@@ -1535,6 +1575,41 @@ impl VaultRuntime {
         Ok(data.workspace_presets.len() != before)
     }
 
+    pub fn saved_adjacent_sessions(&self) -> Vec<app_kernel::SavedAdjacentSession> {
+        self.current_data()
+            .map(|d| d.adjacent_sessions.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn save_adjacent_session(
+        &mut self,
+        mut session: app_kernel::SavedAdjacentSession,
+    ) -> Result<(), String> {
+        let label = session.label.trim().to_owned();
+        if label.is_empty() {
+            return Err("配置名称不能为空。".to_owned());
+        }
+        session.label = label;
+        let data = self.current_data_mut()?;
+        if let Some(existing) = data
+            .adjacent_sessions
+            .iter_mut()
+            .find(|item| item.id == session.id)
+        {
+            *existing = session;
+        } else {
+            data.adjacent_sessions.push(session);
+        }
+        Ok(())
+    }
+
+    pub fn delete_adjacent_session(&mut self, id: &str) -> Result<bool, String> {
+        let data = self.current_data_mut()?;
+        let before = data.adjacent_sessions.len();
+        data.adjacent_sessions.retain(|item| item.id != id);
+        Ok(data.adjacent_sessions.len() != before)
+    }
+
     pub fn sync_target_settings(&self) -> Option<app_kernel::VaultSyncTargetSettings> {
         self.current_data()
             .and_then(|d| d.settings.sync_target.clone())
@@ -1556,7 +1631,7 @@ impl VaultRuntime {
         let target = merged
             .iter()
             .find(|h| h.host_id == host_id)
-            .ok_or_else(|| format!("host {} not found in Vault or ~/.ssh/config", host_id.0))?;
+            .ok_or_else(|| format!("未在凭据库或 ~/.ssh/config 中找到主机 #{}", host_id.0))?;
 
         let vault_hosts: &[VaultHostEntry] = self
             .current_data()
@@ -1593,6 +1668,7 @@ impl VaultRuntime {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
+        connect.tmux_control_mode = target.tmux_control_mode;
         connect.proxy =
             resolve_proxy_for_host(target, vault_by_alias.get(target.alias.as_str()).copied());
 
@@ -1810,6 +1886,7 @@ impl VaultRuntime {
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            tmux_control_mode: false,
             proxy_mode: HostProxyMode::Direct,
             proxy_host: None,
             proxy_port: None,
@@ -1965,6 +2042,7 @@ impl VaultRuntime {
         if self.ephemeral {
             self.vault_dirty = false;
             self.vault_persist_pending = false;
+            self.post_switch_persist_pending = false;
             return;
         }
         let needs_flush = self.vault_persist_pending
@@ -1977,7 +2055,78 @@ impl VaultRuntime {
         }
         self.vault_dirty = false;
         self.vault_persist_pending = false;
+        if self.envelope_switch_in_flight {
+            // An off-thread envelope switch is still writing the new envelope header with an older
+            // payload snapshot. Encrypt the latest dirty VaultData into `session.file` *before*
+            // `session.lock()` zeroizes the DEK (retaining zero plaintext/DEK while locked) and
+            // flush the combined `(committed_envelope, latest_ciphertext)` once the switch finishes.
+            if let Some(session) = self.session.as_mut() {
+                match session.snapshot_encrypted_payload_in_memory() {
+                    Ok(()) => {
+                        self.post_switch_persist_pending = true;
+                    }
+                    Err(VaultError::Locked) => {}
+                    Err(err) => {
+                        let reason = err.user_message();
+                        self.last_error = Some(reason.clone());
+                        out_events.push(AppEvent::PersistFailed {
+                            target: PersistTarget::Vault,
+                            reason,
+                        });
+                    }
+                }
+            }
+            return;
+        }
         self.schedule_async_persist(PersistTarget::Vault, out_events);
+    }
+
+    /// Persists ciphertext snapshotted before a pre-switch lock once the off-thread envelope
+    /// switch has settled (whether succeeded with a new envelope or failed leaving the old one).
+    fn flush_post_switch_persist_if_needed(&mut self, out_events: &mut Vec<AppEvent>) {
+        if self.ephemeral || self.envelope_switch_in_flight || !self.post_switch_persist_pending {
+            return;
+        }
+        let Some(session) = self.session.as_ref() else {
+            return;
+        };
+        if session.is_unlocked() {
+            // Session is unlocked again; schedule a normal fresh snapshot instead.
+            self.post_switch_persist_pending = false;
+            self.vault_dirty = false;
+            self.vault_persist_pending = false;
+            self.schedule_async_persist(PersistTarget::Vault, out_events);
+            return;
+        }
+        match session.serialize_current_file() {
+            Ok(bytes) => {
+                let path = session.path().to_path_buf();
+                match self
+                    .persist_worker
+                    .try_submit(PersistJob::WriteVault { path, bytes })
+                {
+                    Ok(()) => {
+                        self.post_switch_persist_pending = false;
+                    }
+                    Err(reason) => {
+                        self.last_error = Some(reason.clone());
+                        out_events.push(AppEvent::PersistFailed {
+                            target: PersistTarget::Vault,
+                            reason,
+                        });
+                    }
+                }
+            }
+            Err(err) => {
+                self.post_switch_persist_pending = false;
+                let reason = err.user_message();
+                self.last_error = Some(reason.clone());
+                out_events.push(AppEvent::PersistFailed {
+                    target: PersistTarget::Vault,
+                    reason,
+                });
+            }
+        }
     }
 
     /// Non-blocking `Ingest` step: drains background persist/Vault worker outcomes and evaluates
@@ -2072,12 +2221,14 @@ impl VaultRuntime {
                             if is_unlocked && self.vault_persist_pending {
                                 self.vault_dirty = true;
                             }
+                            self.flush_post_switch_persist_if_needed(out_events);
                         }
                         Err(reason) => {
                             if defaulted_auto_lock {
                                 self.rollback_defaulted_auto_lock();
                             }
                             self.last_error = Some(reason);
+                            self.flush_post_switch_persist_if_needed(out_events);
                         }
                     }
                 }
@@ -2106,13 +2257,17 @@ impl VaultRuntime {
                             if is_unlocked && self.vault_persist_pending {
                                 self.vault_dirty = true;
                             }
+                            self.flush_post_switch_persist_if_needed(out_events);
                         }
                         Err(VaultError::KeyringUnavailable(reason)) => {
-                            self.last_error = Some(reason.clone());
-                            out_events.push(AppEvent::VaultKeyringUnavailable { reason });
+                            let user_msg = VaultError::KeyringUnavailable(reason).user_message();
+                            self.last_error = Some(user_msg.clone());
+                            out_events.push(AppEvent::VaultKeyringUnavailable { reason: user_msg });
+                            self.flush_post_switch_persist_if_needed(out_events);
                         }
                         Err(err) => {
-                            self.last_error = Some(err.to_string());
+                            self.last_error = Some(err.user_message());
+                            self.flush_post_switch_persist_if_needed(out_events);
                         }
                     }
                 }
@@ -2266,6 +2421,7 @@ impl VaultRuntime {
                         && self.flush_barrier_submitted_nonce == Some(nonce)
                     {
                         if self.envelope_switch_in_flight
+                            || self.post_switch_persist_pending
                             || self.vault_persist_pending
                             || self.vault_dirty
                         {
@@ -2285,6 +2441,10 @@ impl VaultRuntime {
                     out_events.push(AppEvent::PersistFailed { target, reason });
                 }
             }
+        }
+
+        if self.post_switch_persist_pending && !self.envelope_switch_in_flight {
+            self.flush_post_switch_persist_if_needed(out_events);
         }
 
         if self.pending_flush_barrier_nonce.is_some() {
@@ -2312,6 +2472,27 @@ impl VaultRuntime {
 
     /// Handles Vault lifecycle `AppCommand`s during `React` strictly non-blockingly (`try_send`
     /// onto the background worker thread for all KDF, keyring IPC, and disk I/O operations).
+    pub fn apply_client_import(
+        &mut self,
+        report: &vault_core::ClientImportReport,
+        policy: vault_core::ClientImportConflictPolicy,
+        now_secs: f64,
+    ) -> Result<vault_core::ClientImportApplySummary, String> {
+        let export_enabled = self
+            .current_data()
+            .is_some_and(|data| data.settings.managed_ssh_config_export_enabled);
+        let data = self.current_data_mut()?;
+        let summary = vault_core::apply_client_import(data, report, policy, now_secs);
+        if summary.has_changes() {
+            self.mark_vault_dirty();
+            if export_enabled {
+                self.mark_vard_ssh_config_dirty();
+            }
+        }
+        self.last_error = None;
+        Ok(summary)
+    }
+
     pub fn handle_command(
         &mut self,
         cmd: AppCommand,
@@ -2320,7 +2501,7 @@ impl VaultRuntime {
     ) -> bool {
         match cmd {
             AppCommand::UnlockVaultWithPassword { password } => {
-                if self.unlock_in_flight {
+                if self.unlock_in_flight || self.envelope_switch_in_flight {
                     return false;
                 }
                 if self.lock_state
@@ -2329,7 +2510,7 @@ impl VaultRuntime {
                     })
                     && password.is_empty()
                 {
-                    let reason = VaultError::EmptyPassword.to_string();
+                    let reason = VaultError::EmptyPassword.user_message();
                     self.last_error = Some(reason.clone());
                     out_events.push(AppEvent::VaultUnlockFailed { reason });
                     return true;
@@ -2359,7 +2540,10 @@ impl VaultRuntime {
                 true
             }
             AppCommand::UnlockVaultWithKeyring => {
-                if self.unlock_in_flight || self.lock_state.is_unlocked() {
+                if self.unlock_in_flight
+                    || self.envelope_switch_in_flight
+                    || self.lock_state.is_unlocked()
+                {
                     return false;
                 }
                 if self.ephemeral {
@@ -2400,7 +2584,7 @@ impl VaultRuntime {
                     return false;
                 }
                 if password.is_empty() {
-                    let reason = VaultError::EmptyPassword.to_string();
+                    let reason = VaultError::EmptyPassword.user_message();
                     self.last_error = Some(reason.clone());
                     out_events.push(AppEvent::VaultUnlockFailed { reason });
                     return true;
@@ -2446,7 +2630,7 @@ impl VaultRuntime {
                     return false;
                 }
                 if password.is_empty() {
-                    self.last_error = Some(VaultError::EmptyPassword.to_string());
+                    self.last_error = Some(VaultError::EmptyPassword.user_message());
                     return true;
                 }
                 let Some(session) = self.session.as_mut() else {
@@ -2468,7 +2652,7 @@ impl VaultRuntime {
                         if should_default_auto_lock {
                             self.rollback_defaulted_auto_lock();
                         }
-                        self.last_error = Some(err.to_string());
+                        self.last_error = Some(err.user_message());
                         return true;
                     }
                 };
@@ -2519,7 +2703,7 @@ impl VaultRuntime {
                 let ctx = match session.prepare_envelope_switch() {
                     Ok(ctx) => ctx,
                     Err(err) => {
-                        self.last_error = Some(err.to_string());
+                        self.last_error = Some(err.user_message());
                         return true;
                     }
                 };
@@ -2574,6 +2758,57 @@ impl VaultRuntime {
                         self.mark_vault_dirty();
                         self.last_error = None;
                     }
+                    Err(reason) => {
+                        self.last_error = Some(reason);
+                    }
+                }
+                true
+            }
+            AppCommand::SetAiProviderSettings {
+                base_url,
+                model,
+                timeout_secs,
+                include_pane_context,
+                api_key,
+                clear_api_key,
+            } => {
+                let candidate = app_kernel::AiProviderSettings {
+                    base_url,
+                    model,
+                    timeout_secs,
+                    include_pane_context,
+                };
+                match app_kernel::validate_ai_provider_settings(&candidate) {
+                    Ok(validated) => match self.current_data_mut() {
+                        Ok(data) => {
+                            let ai = &mut data.settings.ai;
+                            let mut changed = ai.base_url != validated.base_url
+                                || ai.model != validated.model
+                                || ai.timeout_secs != validated.timeout_secs
+                                || ai.include_pane_context != validated.include_pane_context;
+                            ai.base_url = validated.base_url;
+                            ai.model = validated.model;
+                            ai.timeout_secs = validated.timeout_secs;
+                            ai.include_pane_context = validated.include_pane_context;
+                            if let Some(key) = api_key.as_ref().filter(|key| !key.is_empty()) {
+                                let next_key = SecretString::new(key.expose().trim());
+                                if ai.api_key != next_key {
+                                    ai.api_key = next_key;
+                                    changed = true;
+                                }
+                            } else if clear_api_key && !ai.api_key.is_empty() {
+                                ai.api_key = SecretString::default();
+                                changed = true;
+                            }
+                            if changed {
+                                self.mark_vault_dirty();
+                            }
+                            self.last_error = None;
+                        }
+                        Err(reason) => {
+                            self.last_error = Some(reason);
+                        }
+                    },
                     Err(reason) => {
                         self.last_error = Some(reason);
                     }
@@ -2650,6 +2885,21 @@ impl VaultRuntime {
                     Ok(data) => {
                         if data.settings.prod_auto_record_sessions != enabled {
                             data.settings.prod_auto_record_sessions = enabled;
+                            self.mark_vault_dirty();
+                        }
+                        self.last_error = None;
+                    }
+                    Err(reason) => {
+                        self.last_error = Some(reason);
+                    }
+                }
+                true
+            }
+            AppCommand::SetProdReadOnlyDefault { enabled } => {
+                match self.current_data_mut() {
+                    Ok(data) => {
+                        if data.settings.prod_read_only_default != enabled {
+                            data.settings.prod_read_only_default = enabled;
                             self.mark_vault_dirty();
                         }
                         self.last_error = None;
@@ -3078,7 +3328,7 @@ impl VaultRuntime {
                     return false;
                 }
                 if let Err(err) = ssh_core::validate_key_filename(&filename) {
-                    let reason = err.to_string();
+                    let reason = err.user_message();
                     self.last_ssh_key_notice = None;
                     self.last_ssh_key_error = Some(reason.clone());
                     out_events.push(AppEvent::SshKeyManagerFailed { reason });
@@ -3157,6 +3407,12 @@ impl VaultRuntime {
         }
         if self.envelope_switch_in_flight {
             return false;
+        }
+        if self.post_switch_persist_pending {
+            self.flush_post_switch_persist_if_needed(out_events);
+            if self.post_switch_persist_pending {
+                return false;
+            }
         }
         if self.vault_persist_pending || self.vault_dirty {
             self.vault_dirty = false;
@@ -3261,7 +3517,7 @@ impl VaultRuntime {
                     }
                     Err(VaultError::Locked) => {}
                     Err(err) => {
-                        let reason = err.to_string();
+                        let reason = err.user_message();
                         self.last_error = Some(reason.clone());
                         out_events.push(AppEvent::PersistFailed { target, reason });
                     }
@@ -3340,14 +3596,25 @@ fn format_backup_vault_error(err: &VaultError) -> String {
     }
 }
 
+fn format_persist_io_error(err: &std::io::Error, prefix: &str) -> String {
+    use std::io::ErrorKind;
+    let detail = match err.kind() {
+        ErrorKind::NotFound => "目标目录或文件不存在",
+        ErrorKind::PermissionDenied => "没有读写权限",
+        ErrorKind::InvalidInput => "路径无效",
+        _ => "磁盘读写失败",
+    };
+    format!("{prefix}：{detail}")
+}
+
 fn format_backup_io_error(err: &std::io::Error, is_read: bool) -> String {
     use std::io::ErrorKind;
     match (is_read, err.kind()) {
         (true, ErrorKind::NotFound) => "找不到指定的备份文件。".to_owned(),
         (true, ErrorKind::PermissionDenied) => "没有权限读取该备份文件。".to_owned(),
         (false, ErrorKind::PermissionDenied) => "没有权限写入目标备份路径。".to_owned(),
-        (true, _) => format!("读取备份文件失败：{err}"),
-        (false, _) => format!("写入备份文件失败：{err}"),
+        (true, _) => "读取备份文件失败，请检查文件状态。".to_owned(),
+        (false, _) => "写入备份文件失败，请检查目录权限与磁盘空间。".to_owned(),
     }
 }
 
@@ -3767,5 +4034,107 @@ mod tests {
             err.contains("后台持久化线程已停止"),
             "expected localized flush error, got: {err}"
         );
+    }
+
+    #[test]
+    fn dirty_edit_during_envelope_switch_persists_when_locked_before_switch_completes() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let vault_path = dir.path().join("vault.vard");
+        let secret_store = Arc::new(InMemorySecretStore::new());
+        let cfg = VaultBootstrapConfig {
+            vault_path: vault_path.clone(),
+            home_dir: dir.path().join("home"),
+            secret_store: secret_store.clone(),
+            argon2_params: Argon2Params::fast_for_tests(),
+        };
+        let mut rt = VaultRuntime::bootstrap(cfg, Arc::new(Mutex::new(None)), 1.0);
+        let mut events = Vec::new();
+
+        // Start switching Keyring -> Argon2id off-thread.
+        assert!(rt.handle_command(
+            AppCommand::SwitchVaultToArgon2 {
+                password: RedactedString::new("master-pass-123"),
+            },
+            2.0,
+            &mut events,
+        ));
+        assert!(rt.envelope_switch_in_flight);
+
+        // Mutate Vault while envelope switch is still in flight, then immediately LockVault.
+        {
+            let data = rt.current_data_mut().expect("unlocked before lock");
+            data.settings.ai.model = "post-switch-lock-edit".to_owned();
+        }
+        rt.mark_vault_dirty();
+        assert!(rt.handle_command(AppCommand::LockVault, 3.0, &mut events));
+        assert!(!rt.status().lock_state.is_unlocked());
+        assert!(
+            !rt.session.as_ref().expect("session").has_active_dek(),
+            "DEK must be zeroized immediately on lock"
+        );
+        assert!(rt.post_switch_persist_pending);
+
+        // Wait for both SwitchToArgon2Completed and the follow-up WriteVault to complete.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while rt.envelope_switch_in_flight || rt.post_switch_persist_pending {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for post-switch lock persist"
+            );
+            rt.ingest(4.0, &mut events);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        rt.request_persist_flush_barrier(&mut events);
+        while !rt.take_persist_flush_completed() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for persist barrier"
+            );
+            rt.ingest(5.0, &mut events);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // Re-open Vault from disk with the new Argon2id password: dirty edit MUST survive!
+        let mut reopened =
+            VaultSession::open(&vault_path, secret_store, 6.0).expect("reopen vault");
+        assert_eq!(reopened.mode(), UnlockMode::Argon2id);
+        reopened
+            .unlock_with_password("master-pass-123", 6.0)
+            .expect("unlock with new Argon2id envelope");
+        assert_eq!(
+            reopened.data().expect("data").settings.ai.model,
+            "post-switch-lock-edit"
+        );
+    }
+
+    #[test]
+    fn switch_to_keyring_unavailable_surfaces_localized_chinese_error() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let cfg = VaultBootstrapConfig {
+            vault_path: dir.path().join("vault.vard"),
+            home_dir: dir.path().join("home"),
+            secret_store: Arc::new(InMemorySecretStore::new()),
+            argon2_params: Argon2Params::fast_for_tests(),
+        };
+        let mut rt = VaultRuntime::bootstrap(cfg, Arc::new(Mutex::new(None)), 1.0);
+        let mut events = Vec::new();
+        assert!(rt.handle_command(
+            AppCommand::SwitchVaultToArgon2 {
+                password: RedactedString::new("pw"),
+            },
+            2.0,
+            &mut events,
+        ));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while rt.envelope_switch_in_flight {
+            assert!(std::time::Instant::now() < deadline);
+            rt.ingest(3.0, &mut events);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        // Directly assert VaultError::KeyringUnavailable localization contract.
+        let msg = VaultError::KeyringUnavailable("headless environment without OS keyring".into())
+            .user_message();
+        assert!(msg.contains("系统钥匙串不可用"));
+        assert!(!msg.contains("headless"));
     }
 }

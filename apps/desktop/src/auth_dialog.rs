@@ -18,12 +18,18 @@ use rune_kit::{Button, ButtonVariant, Dialog, Spinner, TextInput};
 use ssh_core::{AuthChallenge, AuthChallengeKind, AuthResponse};
 use tokio::sync::oneshot;
 use vt_core::{TerminalKey, TerminalModifiers};
+use zeroize::{Zeroize, Zeroizing};
 
 pub const AUTH_DIALOG_KEY: &str = "auth-challenge";
 pub const AUTH_DIALOG_PANEL_KEY: &str = "auth-challenge-dialog";
 pub const AUTH_FIDO2_TOUCH_BOX_KEY: &str = "auth-fido2-touch-box";
 pub const AUTH_FIDO2_TOUCH_CANCEL_BTN_KEY: &str = "auth-fido2-touch-cancel-btn";
 pub const AUTH_FIDO2_TOUCH_CONFIRM_BTN_KEY: &str = "auth-fido2-touch-confirm-btn";
+pub const AUTH_AGENT_SIGN_BOX_KEY: &str = "auth-agent-sign-box";
+pub const AUTH_AGENT_SIGN_ENV_BADGE_KEY: &str = "auth-agent-sign-env-badge";
+pub const AUTH_AGENT_SIGN_REJECT_BTN_KEY: &str = "auth-agent-sign-reject-btn";
+pub const AUTH_AGENT_SIGN_ONCE_BTN_KEY: &str = "auth-agent-sign-once-btn";
+pub const AUTH_AGENT_SIGN_SESSION_BTN_KEY: &str = "auth-agent-sign-session-btn";
 
 /// User actions dispatched from the `AuthChallenge` modal dialog during `React`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -32,6 +38,10 @@ pub enum AuthDialogAction {
     AcceptTofu,
     /// Confirms an interactive `Fido2Touch` prompt (software/HID authenticator).
     AcceptFido2Touch,
+    /// Approves exactly one forwarded-agent `AgentSignRequest` signature.
+    ApproveAgentSignOnce,
+    /// Approves all future forwarded-agent signatures for the key in this **Transport Session**.
+    ApproveAgentSignSession,
     /// Step 1 of overriding a `HostKeyMismatch` warning.
     ArmMismatchOverride,
     /// Step 2 of overriding a `HostKeyMismatch` warning (only effective once armed).
@@ -49,6 +59,8 @@ struct ActiveChallenge {
     host_id: HostId,
     kind: AuthChallengeKind,
     reply: Option<oneshot::Sender<AuthResponse>>,
+    /// Keeps synthetic headless/UI-preview challenges open without leaking receivers.
+    _preview_rx: Option<oneshot::Receiver<AuthResponse>>,
 }
 
 impl ActiveChallenge {
@@ -57,13 +69,28 @@ impl ActiveChallenge {
             host_id: challenge.host_id,
             kind: challenge.kind,
             reply: Some(challenge.reply),
+            _preview_rx: None,
         }
     }
 
-    fn send_reply(&mut self, response: AuthResponse) {
-        if let Some(reply) = self.reply.take() {
-            let _ = reply.send(response);
+    fn preview(host_id: HostId, kind: AuthChallengeKind) -> Self {
+        let (tx, rx) = oneshot::channel();
+        Self {
+            host_id,
+            kind,
+            reply: Some(tx),
+            _preview_rx: Some(rx),
         }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.reply.as_ref().is_none_or(oneshot::Sender::is_closed)
+    }
+
+    fn send_reply(&mut self, response: AuthResponse) -> bool {
+        self.reply
+            .take()
+            .is_some_and(|reply| reply.send(response).is_ok())
     }
 }
 
@@ -72,10 +99,16 @@ impl ActiveChallenge {
 pub struct AuthDialogState {
     active: Option<ActiveChallenge>,
     queued: VecDeque<AuthChallenge>,
-    secret_input: String,
+    secret_input: Zeroizing<String>,
     secret_edit: TextEdit,
     mismatch_override_armed: bool,
     pub(crate) approval: Option<(HostId, app_kernel::audit::AuditKind)>,
+}
+
+impl Drop for AuthDialogState {
+    fn drop(&mut self) {
+        self.clear_secret_buffers();
+    }
 }
 
 impl fmt::Debug for AuthDialogState {
@@ -102,6 +135,15 @@ impl AuthDialogState {
         self.active.as_ref().map(|a| a.host_id)
     }
 
+    /// Returns `true` while a forwarded SSH Agent signing confirmation is active. This modal has
+    /// no text input, so every key must be trapped exclusively (Enter never approves; Esc rejects).
+    pub fn is_agent_sign_request_open(&self) -> bool {
+        matches!(
+            self.active.as_ref().map(|a| &a.kind),
+            Some(AuthChallengeKind::AgentSignRequest { .. })
+        )
+    }
+
     pub fn secret_len(&self) -> usize {
         self.secret_input.chars().count()
     }
@@ -115,7 +157,28 @@ impl AuthDialogState {
     }
 
     pub fn sync_secret_from_edit(&mut self) {
-        self.secret_input = self.secret_edit.text.clone();
+        self.secret_input.zeroize();
+        self.secret_input.push_str(&self.secret_edit.text);
+    }
+
+    fn clear_secret_buffers(&mut self) {
+        self.secret_input.zeroize();
+        self.secret_edit.text.zeroize();
+        self.secret_edit.replace_text("");
+    }
+
+    /// Rejects all active and queued authentication challenges and zeroizes secret input buffers
+    /// when the **Vault** locks so credentials never linger in memory or reappear after unlock.
+    pub fn clear_on_vault_lock(&mut self) {
+        if let Some(mut active) = self.active.take() {
+            let _ = active.send_reply(AuthResponse::Reject);
+        }
+        while let Some(queued) = self.queued.pop_front() {
+            let _ = queued.reply.send(AuthResponse::Reject);
+        }
+        self.clear_secret_buffers();
+        self.mismatch_override_armed = false;
+        self.approval = None;
     }
 
     pub fn mismatch_override_armed(&self) -> bool {
@@ -157,6 +220,21 @@ impl AuthDialogState {
                 self.finish_active(AuthResponse::Accept);
                 true
             }
+            AuthDialogAction::ApproveAgentSignOnce | AuthDialogAction::ApproveAgentSignSession => {
+                let is_agent_sign = matches!(
+                    self.active.as_ref().map(|a| &a.kind),
+                    Some(AuthChallengeKind::AgentSignRequest { .. })
+                );
+                if !is_agent_sign {
+                    return false;
+                }
+                let response = match action {
+                    AuthDialogAction::ApproveAgentSignSession => AuthResponse::ApproveSession,
+                    _ => AuthResponse::Accept,
+                };
+                self.finish_active(response);
+                true
+            }
             AuthDialogAction::ArmMismatchOverride => {
                 let is_mismatch = matches!(
                     self.active.as_ref().map(|a| &a.kind),
@@ -183,6 +261,9 @@ impl AuthDialogState {
                 if !self.accepts_secret_text() {
                     return false;
                 }
+                if self.secret_edit.text != self.secret_input.as_str() {
+                    self.sync_secret_from_edit();
+                }
                 let secret = std::mem::take(&mut self.secret_input);
                 self.finish_active(AuthResponse::Secret(secret));
                 true
@@ -203,8 +284,7 @@ impl AuthDialogState {
                     // Drop the active challenge without sending a reply so the oneshot closes
                     // immediately and aborts the handshake.
                     self.active = None;
-                    self.secret_input.clear();
-                    self.secret_edit.replace_text("");
+                    self.clear_secret_buffers();
                     self.mismatch_override_armed = false;
                     self.promote_next();
                     true
@@ -242,16 +322,19 @@ impl AuthDialogState {
                 | AuthChallengeKind::Fido2Pin { .. } => {
                     self.apply_action(AuthDialogAction::SubmitSecret)
                 }
+                // Enter must NEVER auto-approve a forwarded SSH Agent signature request.
+                AuthChallengeKind::AgentSignRequest { .. } => true,
             },
             TerminalKey::Backspace => {
                 if self.accepts_secret_text() {
                     let popped = self.secret_input.pop().is_some();
                     if popped {
-                        self.secret_edit.replace_text(&self.secret_input);
+                        self.secret_edit.text.zeroize();
+                        self.secret_edit.replace_text(self.secret_input.as_str());
                     }
                     popped
                 } else {
-                    false
+                    matches!(active.kind, AuthChallengeKind::AgentSignRequest { .. })
                 }
             }
             TerminalKey::Text(text_input)
@@ -259,7 +342,7 @@ impl AuthDialogState {
             {
                 self.append_secret_text(text_input)
             }
-            _ => false,
+            _ => matches!(active.kind, AuthChallengeKind::AgentSignRequest { .. }),
         }
     }
 
@@ -287,7 +370,8 @@ impl AuthDialogState {
             }
         }
         if pushed {
-            self.secret_edit.replace_text(&self.secret_input);
+            self.secret_edit.text.zeroize();
+            self.secret_edit.replace_text(self.secret_input.as_str());
         }
         pushed
     }
@@ -304,16 +388,59 @@ impl AuthDialogState {
         )
     }
 
+    /// Enqueues a synthetic UI-preview challenge whose receiver stays alive until dismissed
+    /// (used by deterministic headless snapshot scenes so `purge_closed` does not auto-close them).
+    pub fn enqueue_preview(&mut self, host_id: HostId, kind: AuthChallengeKind) -> bool {
+        self.clear_secret_buffers();
+        self.mismatch_override_armed = false;
+        self.active = Some(ActiveChallenge::preview(host_id, kind));
+        true
+    }
+
+    /// Purges expired or cancelled challenges whose `oneshot::Receiver` has already been dropped
+    /// (for example, a timed-out `ForwardAgent` signing request), returning audit entries to log.
+    pub fn purge_closed(&mut self) -> Vec<(HostId, app_kernel::audit::AuditKind)> {
+        let mut audits = Vec::new();
+        let mut retained = VecDeque::with_capacity(self.queued.len());
+        while let Some(challenge) = self.queued.pop_front() {
+            if challenge.reply.is_closed() {
+                if matches!(challenge.kind, AuthChallengeKind::AgentSignRequest { .. }) {
+                    audits.push((
+                        challenge.host_id,
+                        app_kernel::audit::AuditKind::AgentForwardRejected,
+                    ));
+                }
+            } else {
+                retained.push_back(challenge);
+            }
+        }
+        self.queued = retained;
+
+        while self.active.as_ref().is_some_and(ActiveChallenge::is_closed) {
+            if let Some(active) = self.active.take()
+                && matches!(active.kind, AuthChallengeKind::AgentSignRequest { .. })
+            {
+                audits.push((
+                    active.host_id,
+                    app_kernel::audit::AuditKind::AgentForwardRejected,
+                ));
+            }
+            self.clear_secret_buffers();
+            self.mismatch_override_armed = false;
+            self.promote_next();
+        }
+        audits
+    }
+
     fn activate(&mut self, challenge: AuthChallenge) {
-        self.secret_input.clear();
-        self.secret_edit.replace_text("");
+        self.clear_secret_buffers();
         self.mismatch_override_armed = false;
         self.active = Some(ActiveChallenge::from_challenge(challenge));
     }
 
     fn finish_active(&mut self, response: AuthResponse) {
         if let Some(mut active) = self.active.take() {
-            self.approval = match (&active.kind, &response) {
+            let planned_audit = match (&active.kind, &response) {
                 (AuthChallengeKind::HostKeyTofu { .. }, AuthResponse::Accept) => Some((
                     active.host_id,
                     app_kernel::audit::AuditKind::KnownHostApproved,
@@ -325,12 +452,32 @@ impl AuthDialogState {
                     active.host_id,
                     app_kernel::audit::AuditKind::KnownHostOverride,
                 )),
+                (
+                    AuthChallengeKind::AgentSignRequest { .. },
+                    AuthResponse::Accept | AuthResponse::ApproveSession,
+                ) => Some((
+                    active.host_id,
+                    app_kernel::audit::AuditKind::AgentForwardApproved,
+                )),
+                (AuthChallengeKind::AgentSignRequest { .. }, AuthResponse::Reject) => Some((
+                    active.host_id,
+                    app_kernel::audit::AuditKind::AgentForwardRejected,
+                )),
                 _ => None,
             };
-            active.send_reply(response);
+            let delivered = active.send_reply(response);
+            self.approval = if delivered {
+                planned_audit
+            } else if matches!(active.kind, AuthChallengeKind::AgentSignRequest { .. }) {
+                Some((
+                    active.host_id,
+                    app_kernel::audit::AuditKind::AgentForwardRejected,
+                ))
+            } else {
+                None
+            };
         }
-        self.secret_input.clear();
-        self.secret_edit.replace_text("");
+        self.clear_secret_buffers();
         self.mismatch_override_armed = false;
         self.promote_next();
     }
@@ -348,6 +495,7 @@ impl AuthDialogState {
 pub fn build_auth_dialog<S: 'static>(
     state: &AuthDialogState,
     host_label: &str,
+    environment: app_kernel::Environment,
     tokens: &EnvironmentTokens,
     get_mut: impl Fn(&mut S) -> &mut AuthDialogState + Copy + 'static,
     on_action: impl Fn(&mut S, AuthDialogAction) + Copy + 'static,
@@ -679,6 +827,130 @@ pub fn build_auth_dialog<S: 'static>(
                 on_action,
                 layer,
             );
+        }
+        AuthChallengeKind::AgentSignRequest {
+            key_fingerprint,
+            key_comment,
+        } => {
+            let env_badge = EnvironmentTokens::badge_for(environment, tokens.dark);
+            let env_label = if environment == app_kernel::Environment::Prod {
+                format!("{} · 生产环境", env_badge.label)
+            } else {
+                env_badge.label.to_owned()
+            };
+            let comment_text = key_comment
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .unwrap_or("无注释")
+                .to_owned();
+
+            let info_box = col()
+                .key(AUTH_AGENT_SIGN_BOX_KEY)
+                .w_full()
+                .px(12.0)
+                .py(10.0)
+                .gap(8.0)
+                .radius(8.0)
+                .fill(tokens.surface_bg)
+                .border(1.0, tokens.border_hairline)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .items_center()
+                        .child(text("请求主机").font(label_style).color(tokens.fg_muted))
+                        .child(spacer())
+                        .child(
+                            text(host_label.to_owned())
+                                .font(mono_style)
+                                .color(tokens.terminal_fg),
+                        )
+                        .child(
+                            el().key(AUTH_AGENT_SIGN_ENV_BADGE_KEY)
+                                .px(6.0)
+                                .py(1.5)
+                                .radius(4.0)
+                                .fill(env_badge.bg)
+                                .child(
+                                    text(env_label)
+                                        .font(TextStyle::new(9.5, 600.0).mono())
+                                        .color(env_badge.fg)
+                                        .single_line(),
+                                ),
+                        ),
+                )
+                .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+                .child(
+                    col()
+                        .w_full()
+                        .gap(2.0)
+                        .child(text("密钥指纹").font(label_style).color(tokens.fg_muted))
+                        .child(
+                            text(key_fingerprint.clone())
+                                .font(mono_style)
+                                .color(tokens.terminal_fg)
+                                .wrap(),
+                        ),
+                )
+                .child(
+                    col()
+                        .w_full()
+                        .gap(2.0)
+                        .child(text("密钥注释").font(label_style).color(tokens.fg_muted))
+                        .child(
+                            text(comment_text)
+                                .font(mono_style)
+                                .color(tokens.fg_secondary)
+                                .wrap(),
+                        ),
+                );
+
+            let footer = row()
+                .w_full()
+                .gap(8.0)
+                .items_center()
+                .child(
+                    Button::new("拒绝")
+                        .variant(ButtonVariant::Neutral)
+                        .on_press(move |s: &mut S| on_action(s, AuthDialogAction::Reject))
+                        .build(kit)
+                        .key(AUTH_AGENT_SIGN_REJECT_BTN_KEY),
+                )
+                .child(spacer())
+                .child(
+                    Button::new("仅本次允许")
+                        .variant(ButtonVariant::Outline)
+                        .on_press(move |s: &mut S| {
+                            on_action(s, AuthDialogAction::ApproveAgentSignOnce)
+                        })
+                        .build(kit)
+                        .key(AUTH_AGENT_SIGN_ONCE_BTN_KEY),
+                )
+                .child(
+                    Button::new("本会话始终允许")
+                        .variant(ButtonVariant::Contrast)
+                        .on_press(move |s: &mut S| {
+                            on_action(s, AuthDialogAction::ApproveAgentSignSession)
+                        })
+                        .build(kit)
+                        .key(AUTH_AGENT_SIGN_SESSION_BTN_KEY),
+                );
+
+            Dialog::new(AUTH_DIALOG_KEY, "确认 SSH Agent 签名请求")
+                .open(true)
+                .click_outside(false)
+                .fit()
+                .width(520.0)
+                .body_padded(true)
+                .body_scrollable(true)
+                .description(format!(
+                    "远端主机 {host_label} 请求使用本机 SSH Agent 私钥签名。请核对请求来源与密钥后决定是否允许。"
+                ))
+                .child(info_box)
+                .footer(footer)
+                .on_close(move |s: &mut S| on_action(s, AuthDialogAction::Reject))
+                .build(kit, layer);
         }
     }
 }

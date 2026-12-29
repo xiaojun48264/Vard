@@ -10,7 +10,7 @@ use app_kernel::{
 };
 use feature_sftp_browser::SftpEditSessionUi;
 use vard_desktop::AppState;
-use vard_desktop::tick::{FrameCtx, TickHost, TickInput, run_tick};
+use vard_desktop::tick::{FrameCtx, TickHost, TickInput, phase_derive, phase_react, run_tick};
 use vt_core::{
     GridPos, MouseButton, PtyOutbound, RenderSnapshot, TerminalKey, TerminalModifiers, VtControl,
     VtEffectEvent,
@@ -276,6 +276,41 @@ impl TickHost for MultiPaneSftpFakeHost {
 }
 
 #[test]
+fn react_phase_never_derives_sftp_target_focused_projection() {
+    let mut host = MultiPaneSftpFakeHost::two_pane_split();
+    let mut state = AppState::from_layout(&host.layout);
+    let frame = FrameCtx {
+        now_secs: 0.0,
+        dark: true,
+    };
+    run_tick(&mut state, &mut host, &frame);
+    assert_eq!(state.sftp.active_host_id(), Some(HostId(101)));
+    host.handled_sftp_commands.clear();
+
+    // Simulate focus changing after Derive but before React (as an in-frame constraint).
+    host.set_focused_pane(PaneId(2));
+    let _ = phase_react(&mut state, &mut host, &frame);
+    assert_eq!(
+        state.sftp.active_host_id(),
+        Some(HostId(101)),
+        "phase_react must not run SFTP derive_focused_pane"
+    );
+    assert!(host.handled_sftp_commands.is_empty());
+
+    // The next Derive projects the new focused target and React emits queued navigation once.
+    assert!(phase_derive(&mut state, &mut host, &frame));
+    assert_eq!(state.sftp.active_host_id(), Some(HostId(202)));
+    let _ = phase_react(&mut state, &mut host, &frame);
+    assert_eq!(
+        host.handled_sftp_commands,
+        vec![AppCommand::SftpNavigate {
+            host_id: HostId(202),
+            path: "/srv/prod-api".to_owned(),
+        }]
+    );
+}
+
+#[test]
 fn focused_pane_osc7_cwd_changed_auto_follows_in_single_tick_when_enabled_and_stays_put_when_disabled()
  {
     let mut host = MultiPaneSftpFakeHost::two_pane_split();
@@ -355,8 +390,9 @@ fn focused_pane_osc7_cwd_changed_auto_follows_in_single_tick_when_enabled_and_st
         "SFTP must not navigate on OSC 7 when follow-CWD is disabled"
     );
 
-    // 4. Turn follow-CWD back ON -> immediately catches up to Pane 1's latest CWD (/tmp/scratch).
+    // 4. Turn follow-CWD back ON -> next frame's Derive catches up to Pane 1's latest CWD.
     state.push_input(TickInput::Command(AppCommand::SftpSetFollowCwd(true)));
+    run_tick(&mut state, &mut host, &frame);
     run_tick(&mut state, &mut host, &frame);
     assert_eq!(state.sftp.current_path(), "/tmp/scratch");
     assert_eq!(
@@ -382,7 +418,15 @@ fn switching_focused_pane_updates_sftp_host_and_cwd_and_ingest_streams_transfer_
     host.events.clear();
 
     // Switch focus from Pane 1 (Host 101, dev) -> Pane 2 (Host 202, prod).
+    // Focus is applied in React; the next frame's Derive projects it into SFTP.
     state.push_input(TickInput::Command(AppCommand::FocusPane(PaneId(2))));
+    run_tick(&mut state, &mut host, &frame);
+    assert_eq!(state.focused_pane_id(), Some(PaneId(2)));
+    assert_eq!(
+        state.sftp.active_pane_id(),
+        Some(PaneId(1)),
+        "React must not re-run SFTP derive inside the same frame"
+    );
     run_tick(&mut state, &mut host, &frame);
 
     assert_eq!(state.focused_pane_id(), Some(PaneId(2)));
@@ -710,8 +754,9 @@ fn sftp_chmod_modal_blocks_prod_pane_input_and_routes_sftp_chmod_command() {
         dark: true,
     };
 
-    // Focus Pane 2 (prod-api, HostId(202)).
+    // Focus Pane 2 (prod-api, HostId(202)) and let the next Derive project SFTP target.
     state.push_input(TickInput::Command(AppCommand::FocusPane(PaneId(2))));
+    run_tick(&mut state, &mut host, &frame);
     run_tick(&mut state, &mut host, &frame);
     host.handled_sftp_commands.clear();
     host.pty_outbound.clear();

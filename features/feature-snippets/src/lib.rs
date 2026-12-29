@@ -180,10 +180,11 @@ impl SnippetsState {
         changed
     }
 
-    /// Returns `true` while the Snippets panel or CRUD editor owns keyboard/paste/IME focus so
-    /// input never leaks accidentally into a remote PTY.
+    /// Returns `true` while the Snippets panel or CRUD editor actively holds keyboard/paste/IME
+    /// focus so input never leaks accidentally into a remote PTY, while allowing clicks back onto
+    /// a terminal Pane to blur focus cleanly.
     pub fn captures_input(&self) -> bool {
-        self.panel_open && (self.editor_open || self.input_focused)
+        self.panel_open && self.input_focused
     }
 
     pub fn needs_derive(&self) -> bool {
@@ -636,8 +637,9 @@ impl SnippetsState {
                 changed
             }
             SnippetsAction::FocusEditorField(field) => {
-                let changed = self.editor_field != field;
+                let changed = self.editor_field != field || !self.input_focused;
                 self.editor_field = field;
+                self.input_focused = self.panel_open;
                 changed
             }
             SnippetsAction::SaveEditor => {

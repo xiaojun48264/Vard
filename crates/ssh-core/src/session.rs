@@ -6,7 +6,7 @@
 //! - Bounded `64 x 16 KiB` PTY output channel with end-to-end SSH2 `WINDOW_ADJUST` backpressure
 //! - `PtySignal` -> `russh::Sig` mapping at the `ssh-core` boundary
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -330,6 +330,9 @@ pub struct SshConnectConfig {
     pub reconnect_policy: ReconnectPolicy,
     /// Optional `tmux` session name to automatically attach on newly opened and reconnected PTY channels.
     pub auto_tmux_session: Option<String>,
+    /// Opt-in `tmux -CC` control-mode attach that maps remote `tmux` windows/panes into native
+    /// Vard **Tabs**/**Panes** (defaults to `false` for normal PTY sessions).
+    pub tmux_control_mode: bool,
     /// Optional initial working directory (from a saved Workspace Preset) to enter on shell start.
     pub initial_dir: Option<String>,
     /// Whether to request OpenSSH SSH Agent forwarding (`auth-agent-req@openssh.com`) and proxy
@@ -339,6 +342,12 @@ pub struct SshConnectConfig {
     /// Local SSH Agent connector used when `forward_agent` is enabled (defaults to
     /// [`AgentConnector::System`]).
     pub forward_agent_connector: AgentConnector,
+    /// Whether remote forwarded-agent signing requests require interactive user confirmation
+    /// (`ssh-add -c` style). Defaults to `true` for zero-trust safety.
+    pub forward_agent_confirm: bool,
+    /// Bounded timeout waiting for interactive forwarded-agent sign confirmation before failing
+    /// closed with `SSH_AGENT_FAILURE`.
+    pub forward_agent_confirm_timeout: Duration,
     /// Optional outbound HTTP `CONNECT` / SOCKS5 proxy or `ProxyCommand` for the outermost
     /// transport connection (or first hop in a `ProxyJump` **Jump Chain**).
     pub proxy: Option<ProxyConfig>,
@@ -366,8 +375,14 @@ impl fmt::Debug for SshConnectConfig {
             .field("keepalive_max", &self.keepalive_max)
             .field("reconnect_policy", &self.reconnect_policy)
             .field("auto_tmux_session", &self.auto_tmux_session)
+            .field("tmux_control_mode", &self.tmux_control_mode)
             .field("forward_agent", &self.forward_agent)
             .field("forward_agent_connector", &self.forward_agent_connector)
+            .field("forward_agent_confirm", &self.forward_agent_confirm)
+            .field(
+                "forward_agent_confirm_timeout",
+                &self.forward_agent_confirm_timeout,
+            )
             .field("proxy", &self.proxy)
             .finish()
     }
@@ -401,9 +416,12 @@ impl SshConnectConfig {
             keepalive_max: DEFAULT_KEEPALIVE_MAX,
             reconnect_policy: ReconnectPolicy::default(),
             auto_tmux_session: None,
+            tmux_control_mode: false,
             initial_dir: None,
             forward_agent: false,
             forward_agent_connector: AgentConnector::System,
+            forward_agent_confirm: true,
+            forward_agent_confirm_timeout: crate::agent_proxy::DEFAULT_AGENT_SIGN_CONFIRM_TIMEOUT,
             proxy: None,
         }
     }
@@ -601,8 +619,13 @@ pub(crate) fn validate_jump_chain(
 pub(crate) fn initial_shell_command(
     initial_dir: Option<&str>,
     auto_tmux_session: Option<&str>,
+    tmux_control_mode: bool,
 ) -> Option<String> {
-    crate::reconnect::build_initial_shell_command(initial_dir, auto_tmux_session)
+    crate::reconnect::build_initial_shell_command_with_tmux_control(
+        initial_dir,
+        auto_tmux_session,
+        tmux_control_mode,
+    )
 }
 
 /// Notification context passed to `run_pty_channel_io` to emit `SshEvent::ChannelOpened`
@@ -847,6 +870,9 @@ pub(crate) struct VardClientHandler {
     pub(crate) tx_disconnect: Option<oneshot::Sender<DisconnectNotice>>,
     pub(crate) forward_agent: bool,
     pub(crate) forward_agent_connector: AgentConnector,
+    pub(crate) forward_agent_confirm: bool,
+    pub(crate) forward_agent_confirm_timeout: Duration,
+    pub(crate) agent_forward_approvals: Arc<SyncMutex<HashSet<Vec<u8>>>>,
     pub(crate) agent_forward_cancel: tokio::sync::watch::Sender<bool>,
 }
 
@@ -859,7 +885,9 @@ impl Drop for VardClientHandler {
     }
 }
 
-async fn wait_for_agent_forward_cancel(cancel_rx: &mut tokio::sync::watch::Receiver<bool>) {
+pub(crate) async fn wait_for_agent_forward_cancel(
+    cancel_rx: &mut tokio::sync::watch::Receiver<bool>,
+) {
     if *cancel_rx.borrow() {
         return;
     }
@@ -913,7 +941,8 @@ impl client::Handler for VardClientHandler {
                     }
                     AuthResponse::Reject
                     | AuthResponse::Secret(_)
-                    | AuthResponse::ConfirmHostKeyOverride => Err(SshError::HostKeyRejected),
+                    | AuthResponse::ConfirmHostKeyOverride
+                    | AuthResponse::ApproveSession => Err(SshError::HostKeyRejected),
                 }
             }
             KnownHostStatus::Revoked { fingerprint, .. } => {
@@ -947,7 +976,10 @@ impl client::Handler for VardClientHandler {
                         .map_err(|e| SshError::Io(std::io::Error::other(e.to_string())))??;
                         Ok(true)
                     }
-                    AuthResponse::Accept | AuthResponse::Reject | AuthResponse::Secret(_) => {
+                    AuthResponse::Accept
+                    | AuthResponse::Reject
+                    | AuthResponse::Secret(_)
+                    | AuthResponse::ApproveSession => {
                         Err(SshError::HostKeyMismatch { expected, actual })
                     }
                 }
@@ -1025,12 +1057,22 @@ impl client::Handler for VardClientHandler {
         let mut agent_stream = agent.into_inner();
         let mut channel_stream = channel.into_stream();
         let mut cancel_rx = self.agent_forward_cancel.subscribe();
+        let ctx = crate::agent_proxy::AgentProxyContext {
+            host_id: self.host_id,
+            tx_challenges: self.tx_challenges.clone(),
+            wake: Arc::clone(&self.wake),
+            confirm: self.forward_agent_confirm,
+            timeout: self.forward_agent_confirm_timeout,
+            approvals: Arc::clone(&self.agent_forward_approvals),
+        };
         tokio::spawn(async move {
-            tokio::select! {
-                biased;
-                _ = wait_for_agent_forward_cancel(&mut cancel_rx) => {}
-                _ = tokio::io::copy_bidirectional(&mut channel_stream, &mut agent_stream) => {}
-            }
+            let _ = crate::agent_proxy::run_agent_proxy(
+                &mut channel_stream,
+                &mut agent_stream,
+                &mut cancel_rx,
+                &ctx,
+            )
+            .await;
         });
         Ok(())
     }
@@ -1163,6 +1205,9 @@ async fn run_ssh_session_inner(
             tx_disconnect: None,
             forward_agent: false,
             forward_agent_connector: AgentConnector::System,
+            forward_agent_confirm: true,
+            forward_agent_confirm_timeout: crate::agent_proxy::DEFAULT_AGENT_SIGN_CONFIRM_TIMEOUT,
+            agent_forward_approvals: Arc::new(SyncMutex::new(HashSet::new())),
             agent_forward_cancel: tokio::sync::watch::channel(false).0,
         };
 
@@ -1216,6 +1261,9 @@ async fn run_ssh_session_inner(
         tx_disconnect: None,
         forward_agent: config.forward_agent,
         forward_agent_connector: config.forward_agent_connector.clone(),
+        forward_agent_confirm: config.forward_agent_confirm,
+        forward_agent_confirm_timeout: config.forward_agent_confirm_timeout,
+        agent_forward_approvals: Arc::new(SyncMutex::new(HashSet::new())),
         agent_forward_cancel: tokio::sync::watch::channel(false).0,
     };
 
@@ -1272,6 +1320,7 @@ async fn run_ssh_session_inner(
     let initial_command = initial_shell_command(
         config.initial_dir.as_deref(),
         config.auto_tmux_session.as_deref(),
+        config.tmux_control_mode,
     );
     let exit_status = run_pty_channel_io(
         channel,
@@ -1354,10 +1403,11 @@ pub(crate) async fn authenticate_credentials(
             )
             .await?;
             let password = match answer {
-                AuthResponse::Secret(secret) => Zeroizing::new(secret),
+                AuthResponse::Secret(secret) => secret,
                 AuthResponse::Reject
                 | AuthResponse::Accept
-                | AuthResponse::ConfirmHostKeyOverride => {
+                | AuthResponse::ConfirmHostKeyOverride
+                | AuthResponse::ApproveSession => {
                     return Err(SshError::HandshakeCancelled);
                 }
             };
@@ -1544,10 +1594,11 @@ async fn load_private_key_with_challenge(
             )
             .await?;
             match response {
-                AuthResponse::Secret(pass) => Ok(decode_secret_key(pem, Some(&pass))?),
+                AuthResponse::Secret(pass) => Ok(decode_secret_key(pem, Some(pass.as_str()))?),
                 AuthResponse::Reject
                 | AuthResponse::Accept
-                | AuthResponse::ConfirmHostKeyOverride => Err(SshError::HandshakeCancelled),
+                | AuthResponse::ConfirmHostKeyOverride
+                | AuthResponse::ApproveSession => Err(SshError::HandshakeCancelled),
             }
         }
         Err(err) => Err(SshError::Key(err)),
@@ -1608,10 +1659,10 @@ async fn authenticate_totp(
                 ));
             }
             KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
-                let mut responses = Vec::with_capacity(prompts.len());
+                let mut responses: Vec<Zeroizing<String>> = Vec::with_capacity(prompts.len());
                 for _prompt in prompts {
                     let code = match mode {
-                        TotpAuthMode::Auto(cfg) => cfg.generate_now()?,
+                        TotpAuthMode::Auto(cfg) => Zeroizing::new(cfg.generate_now()?),
                         TotpAuthMode::Interactive => {
                             let answer = request_challenge(
                                 host_id,
@@ -1624,7 +1675,8 @@ async fn authenticate_totp(
                                 AuthResponse::Secret(secret) => secret,
                                 AuthResponse::Reject
                                 | AuthResponse::Accept
-                                | AuthResponse::ConfirmHostKeyOverride => {
+                                | AuthResponse::ConfirmHostKeyOverride
+                                | AuthResponse::ApproveSession => {
                                     return Err(SshError::HandshakeCancelled);
                                 }
                             }
@@ -1632,8 +1684,12 @@ async fn authenticate_totp(
                     };
                     responses.push(code);
                 }
+                let wire_responses: Vec<String> = responses
+                    .into_iter()
+                    .map(|mut secret| std::mem::take(&mut *secret))
+                    .collect();
                 step = handle
-                    .authenticate_keyboard_interactive_respond(responses)
+                    .authenticate_keyboard_interactive_respond(wire_responses)
                     .await?;
             }
         }
@@ -1664,7 +1720,7 @@ async fn authenticate_keyboard_interactive(
                 instructions,
                 prompts,
             } => {
-                let mut responses = Vec::with_capacity(prompts.len());
+                let mut responses: Vec<Zeroizing<String>> = Vec::with_capacity(prompts.len());
                 for p in prompts {
                     let prompt_text = format_ki_prompt(&name, &instructions, &p.prompt);
                     let answer = request_challenge(
@@ -1680,13 +1736,18 @@ async fn authenticate_keyboard_interactive(
                         AuthResponse::Secret(secret) => responses.push(secret),
                         AuthResponse::Reject
                         | AuthResponse::Accept
-                        | AuthResponse::ConfirmHostKeyOverride => {
+                        | AuthResponse::ConfirmHostKeyOverride
+                        | AuthResponse::ApproveSession => {
                             return Err(SshError::HandshakeCancelled);
                         }
                     }
                 }
+                let wire_responses: Vec<String> = responses
+                    .into_iter()
+                    .map(|mut secret| std::mem::take(&mut *secret))
+                    .collect();
                 step = handle
-                    .authenticate_keyboard_interactive_respond(responses)
+                    .authenticate_keyboard_interactive_respond(wire_responses)
                     .await?;
             }
         }

@@ -55,6 +55,7 @@ pub enum HostSource {
     PluginProvider {
         provider_id: String,
         provider_name: String,
+        group_name: Option<String>,
     },
 }
 
@@ -270,6 +271,7 @@ pub struct HostSummary {
     pub strict_danger_guard: bool,
     pub auto_expect: bool,
     pub auto_tmux_session: Option<String>,
+    pub tmux_control_mode: bool,
     pub proxy: HostProxySummary,
     pub tags: Vec<String>,
     pub source: HostSource,
@@ -310,6 +312,9 @@ pub struct HostDraft {
     pub strict_danger_guard: bool,
     pub auto_expect: bool,
     pub auto_tmux_session: Option<String>,
+    /// Opt-in `tmux -CC` control mode mapping remote `tmux` windows/panes into native Vard
+    /// **Tabs**/**Panes**.
+    pub tmux_control_mode: bool,
     /// Outbound proxy mode (`Direct`, `HttpConnect`, `Socks5`, or `ProxyCommand`).
     pub proxy_mode: HostProxyMode,
     pub proxy_host: Option<String>,
@@ -493,6 +498,39 @@ impl Osc52ClipboardPolicy {
     }
 }
 
+/// Saved non-secret transport parameters for a reusable Container Exec or local Serial session
+/// persisted encrypted inside the **Vault** (never exported to `~/.ssh/config`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SavedAdjacentTransport {
+    Container {
+        is_kubernetes: bool,
+        target: String,
+        #[serde(default)]
+        namespace: Option<String>,
+        #[serde(default)]
+        container: Option<String>,
+        command: String,
+    },
+    Serial {
+        port_name: String,
+        baud_rate: u32,
+        data_bits: u8,
+        parity: String,
+        stop_bits: u8,
+        flow_control: String,
+    },
+}
+
+/// Reusable saved adjacent terminal configuration (Container Exec or Serial Console) persisted in
+/// the encrypted **Vault**.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SavedAdjacentSession {
+    pub id: String,
+    pub label: String,
+    pub environment: Environment,
+    pub transport: SavedAdjacentTransport,
+}
+
 /// Narrow non-generic host interface for **Vault** status, **Host**/group CRUD, and dirty
 /// signaling (`ADR-0002`, `ADR-0003`).
 pub trait VaultHost {
@@ -519,6 +557,11 @@ pub trait VaultHost {
     fn prod_auto_record_sessions(&self) -> bool {
         false
     }
+    /// Whether newly opened `prod` **Panes** start read-only locked by default (zero-trust
+    /// default-on policy persisted in `VaultSettings`).
+    fn prod_read_only_default(&self) -> bool {
+        true
+    }
     /// Optional configured directory for asciinema v2 `.cast` session recordings.
     fn session_log_dir(&self) -> Option<String> {
         None
@@ -539,7 +582,7 @@ pub trait VaultHost {
     }
     /// Persists updated online updater preferences in the **Vault**.
     fn set_update_settings(&mut self, _settings: crate::UpdateSettings) -> Result<(), String> {
-        Err("vault update settings editing is not supported by this host".to_owned())
+        Err("当前宿主不支持修改更新设置".to_owned())
     }
     fn host_summaries(&self) -> Vec<HostSummary>;
     fn group_summaries(&self) -> Vec<HostGroupSummary> {
@@ -557,38 +600,38 @@ pub trait VaultHost {
         None
     }
     fn upsert_host(&mut self, _draft: HostDraft) -> Result<HostId, String> {
-        Err("vault host editing is not supported by this host".to_owned())
+        Err("当前宿主不支持编辑主机配置".to_owned())
     }
     fn delete_host(&mut self, _host_id: HostId) -> Result<bool, String> {
-        Err("vault host deletion is not supported by this host".to_owned())
+        Err("当前宿主不支持删除主机配置".to_owned())
     }
     fn create_group(
         &mut self,
         _name: String,
         _parent_id: Option<GroupId>,
     ) -> Result<GroupId, String> {
-        Err("vault group creation is not supported by this host".to_owned())
+        Err("当前宿主不支持创建主机分组".to_owned())
     }
     fn delete_group(&mut self, _group_id: GroupId) -> Result<bool, String> {
-        Err("vault group deletion is not supported by this host".to_owned())
+        Err("当前宿主不支持删除主机分组".to_owned())
     }
     fn tunnel_specs(&self) -> Vec<TunnelSpec> {
         Vec::new()
     }
     fn upsert_tunnel(&mut self, _draft: TunnelDraft) -> Result<TunnelId, String> {
-        Err("vault tunnel editing is not supported by this host".to_owned())
+        Err("当前宿主不支持编辑隧道配置".to_owned())
     }
     fn delete_tunnel(&mut self, _tunnel_id: TunnelId) -> Result<bool, String> {
-        Err("vault tunnel deletion is not supported by this host".to_owned())
+        Err("当前宿主不支持删除隧道配置".to_owned())
     }
     fn snippet_summaries(&self) -> Vec<SnippetSummary> {
         Vec::new()
     }
     fn upsert_snippet(&mut self, _draft: SnippetDraft) -> Result<SnippetId, String> {
-        Err("vault snippet editing is not supported by this host".to_owned())
+        Err("当前宿主不支持编辑命令片段".to_owned())
     }
     fn delete_snippet(&mut self, _snippet_id: SnippetId) -> Result<bool, String> {
-        Err("vault snippet deletion is not supported by this host".to_owned())
+        Err("当前宿主不支持删除命令片段".to_owned())
     }
     fn workspace_presets(&self) -> Vec<crate::WorkspacePresetRecord> {
         Vec::new()
@@ -597,22 +640,36 @@ pub trait VaultHost {
         &mut self,
         _preset: crate::WorkspacePresetRecord,
     ) -> Result<crate::WorkspacePresetId, String> {
-        Err("workspace preset saving is not supported by this host".to_owned())
+        Err("当前宿主不支持保存工作区预设".to_owned())
     }
     fn delete_workspace_preset(
         &mut self,
         _preset_id: crate::WorkspacePresetId,
     ) -> Result<bool, String> {
-        Err("workspace preset deletion is not supported by this host".to_owned())
+        Err("当前宿主不支持删除工作区预设".to_owned())
+    }
+    fn saved_adjacent_sessions(&self) -> Vec<SavedAdjacentSession> {
+        Vec::new()
+    }
+    fn save_adjacent_session(&mut self, _session: SavedAdjacentSession) -> Result<(), String> {
+        Err("当前宿主不支持保存相邻终端会话".to_owned())
+    }
+    fn delete_adjacent_session(&mut self, _id: &str) -> Result<bool, String> {
+        Err("当前宿主不支持删除相邻终端会话".to_owned())
     }
     fn sync_target_settings(&self) -> Option<VaultSyncTargetSettings> {
         None
+    }
+    /// Read-only projection of persisted AI provider settings plus whether an encrypted API key
+    /// is stored (the key itself is never exposed through this projection).
+    fn ai_provider_projection(&self) -> crate::AiProviderProjection {
+        crate::AiProviderProjection::default()
     }
     fn set_sync_target_settings(
         &mut self,
         _target: Option<VaultSyncTargetSettings>,
     ) -> Result<(), String> {
-        Err("sync target settings editing is not supported by this host".to_owned())
+        Err("当前宿主不支持修改同步目标设置".to_owned())
     }
     fn mark_vault_dirty(&mut self);
     fn mark_vard_ssh_config_dirty(&mut self);

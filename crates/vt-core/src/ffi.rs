@@ -50,6 +50,7 @@ pub const GHOSTTY_SEMANTIC_PROMPT_COMMAND_END: c_int = 4;
 
 // ---- Terminal data queries (terminal.h) ----
 pub const GHOSTTY_TERMINAL_DATA_COLS: c_int = 1;
+pub const GHOSTTY_TERMINAL_DATA_ROWS: c_int = 2;
 pub const GHOSTTY_TERMINAL_DATA_CURSOR_X: c_int = 3;
 pub const GHOSTTY_TERMINAL_DATA_CURSOR_Y: c_int = 4;
 pub const GHOSTTY_TERMINAL_DATA_ACTIVE_SCREEN: c_int = 6;
@@ -71,6 +72,7 @@ const GHOSTTY_MODE_MOUSE_ALTERNATE_SCROLL: u16 = 1007;
 const GHOSTTY_MODE_BRACKETED_PASTE: u16 = 2004;
 
 // ---- Point & Formatter constants (point.h, formatter.h, types.h) ----
+pub const GHOSTTY_POINT_TAG_ACTIVE: c_int = 0;
 pub const GHOSTTY_POINT_TAG_SCREEN: c_int = 2;
 
 pub const GHOSTTY_FORMATTER_FORMAT_PLAIN: c_int = 0;
@@ -627,6 +629,7 @@ unsafe extern "C" {
         point: GhosttyPoint,
         out_ref: *mut GhosttyGridRef,
     ) -> c_int;
+    pub fn ghostty_grid_ref_row(grid_ref: *const GhosttyGridRef, out_row: *mut u64) -> c_int;
 
     pub fn ghostty_formatter_terminal_new(
         allocator: *const c_void,
@@ -1063,9 +1066,102 @@ impl GhosttyTerminal {
         }
     }
 
-    /// Clears both scrollback history and active viewport (`ED 3` + `ED 2` + `CUP`).
+    fn active_row_is_wrap_continuation(&self, active_row: u16) -> bool {
+        let mut gref = GhosttyGridRef::default();
+        let pt = GhosttyPoint {
+            tag: GHOSTTY_POINT_TAG_ACTIVE,
+            value: GhosttyPointValue {
+                coordinate: GhosttyPointCoordinate {
+                    x: 0,
+                    y: u32::from(active_row),
+                },
+            },
+        };
+        // SAFETY: `self.raw` is valid on this exclusive VT Worker thread; `gref` is read before any mutation.
+        let rc = unsafe { ghostty_terminal_grid_ref(self.raw, pt, &mut gref) };
+        if rc != GHOSTTY_SUCCESS {
+            return false;
+        }
+        let mut raw_row: u64 = 0;
+        // SAFETY: `gref` was populated by `ghostty_terminal_grid_ref` above.
+        if unsafe { ghostty_grid_ref_row(&gref, &mut raw_row) } != GHOSTTY_SUCCESS {
+            return false;
+        }
+        let mut wrap_continuation = false;
+        // SAFETY: `raw_row` is a valid `GhosttyRow` handle.
+        let _ = unsafe {
+            ghostty_row_get(
+                raw_row,
+                GHOSTTY_ROW_DATA_WRAP_CONTINUATION,
+                (&raw mut wrap_continuation).cast(),
+            )
+        };
+        wrap_continuation
+    }
+
+    /// Clears scrollback history and all prior viewport lines while preserving the active
+    /// primary-screen prompt/command logical line at row 0 (moving the cursor with it).
+    ///
+    /// On the alternate screen (no shell prompt), clears the viewport and scrollback directly.
     pub fn clear_buffer(&mut self) {
-        self.vt_write(b"\x1b[3J\x1b[2J\x1b[H");
+        self.set_scroll_offset_from_bottom(0);
+        if self.is_alt_screen() {
+            self.vt_write(b"\x1b[3J\x1b[2J\x1b[H");
+            return;
+        }
+
+        let mut rows: u16 = 0;
+        let mut cursor_x: u16 = 0;
+        let mut cursor_y: u16 = 0;
+        // SAFETY: `self.raw` is valid on this exclusive VT Worker thread.
+        unsafe {
+            let _ =
+                ghostty_terminal_get(self.raw, GHOSTTY_TERMINAL_DATA_ROWS, (&raw mut rows).cast());
+            let _ = ghostty_terminal_get(
+                self.raw,
+                GHOSTTY_TERMINAL_DATA_CURSOR_X,
+                (&raw mut cursor_x).cast(),
+            );
+            let _ = ghostty_terminal_get(
+                self.raw,
+                GHOSTTY_TERMINAL_DATA_CURSOR_Y,
+                (&raw mut cursor_y).cast(),
+            );
+        }
+        if rows == 0 {
+            self.vt_write(b"\x1b[3J\x1b[2J\x1b[H");
+            return;
+        }
+
+        let cursor_y = cursor_y.min(rows.saturating_sub(1));
+        let mut start_row = cursor_y;
+        while start_row > 0 && self.active_row_is_wrap_continuation(start_row) {
+            start_row -= 1;
+        }
+        let mut end_row = cursor_y;
+        while end_row + 1 < rows && self.active_row_is_wrap_continuation(end_row + 1) {
+            end_row += 1;
+        }
+
+        // Scroll the active logical line (e.g. `root@xiaojun:~# ` + any typed command, including
+        // soft-wrapped rows) to row 0, clear stray lines below it and all scrollback, and position
+        // the cursor directly without overwriting the shared DECSC/DECRC slot or sending PTY bytes.
+        use std::fmt::Write as _;
+        let mut seq = String::with_capacity(64);
+        seq.push_str("\x1b[0m\x1b[r");
+        if start_row > 0 {
+            let _ = write!(seq, "\x1b[{start_row}S");
+        }
+        let preserved_rows = end_row.saturating_sub(start_row).saturating_add(1);
+        if preserved_rows < rows {
+            let after_row_1based = preserved_rows.saturating_add(1);
+            let _ = write!(seq, "\x1b[{after_row_1based};1H\x1b[0J");
+        }
+        seq.push_str("\x1b[3J");
+        let new_row_1based = cursor_y.saturating_sub(start_row).saturating_add(1);
+        let new_col_1based = cursor_x.saturating_add(1);
+        let _ = write!(seq, "\x1b[{new_row_1based};{new_col_1based}H");
+        self.vt_write(seq.as_bytes());
     }
 
     pub fn vt_write(&mut self, bytes: &[u8]) {

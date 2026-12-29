@@ -1495,3 +1495,364 @@ fn desktop_sftp_runtime_executes_sftp_chmod_and_refreshes_listing() {
     tofu_task.abort();
     server_task.abort();
 }
+
+#[test]
+fn desktop_sftp_runtime_sync_plan_dry_run_and_bounded_quick_preview_off_ui_thread() {
+    use app_kernel::SftpEvent;
+    use ssh_core::{AuthChallengeKind, AuthResponse, SessionPool};
+    use vard_desktop::sftp_runtime::DesktopSftpRuntime;
+
+    let remote_root = TempDir::new().expect("remote tempdir");
+    let local_root = TempDir::new().expect("local tempdir");
+
+    // Remote sync target baseline.
+    fs::create_dir(remote_root.path().join("sync_root")).expect("remote sync_root");
+    fs::write(remote_root.path().join("sync_root/same.txt"), b"same").expect("remote same");
+    fs::write(
+        remote_root.path().join("sync_root/overwrite.txt"),
+        b"old-content",
+    )
+    .expect("remote overwrite");
+    fs::write(remote_root.path().join("sync_root/extra.txt"), b"extra").expect("remote extra");
+    // Bounded preview fixtures.
+    fs::write(remote_root.path().join("small.log"), b"hello preview\n").expect("small log");
+    fs::write(
+        remote_root.path().join("too_big.log"),
+        vec![b'a'; 128 * 1024 + 1],
+    )
+    .expect("big log");
+
+    // Local sync tree.
+    fs::write(local_root.path().join("same.txt"), b"same").expect("local same");
+    fs::write(
+        local_root.path().join("overwrite.txt"),
+        b"new-content-longer",
+    )
+    .expect("local overwrite");
+    fs::write(local_root.path().join("added.txt"), b"added").expect("local added");
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+    let (addr, _auth_count, _sftp_count, server_task) =
+        start_desktop_sftp_server(&rt, remote_root.path());
+
+    let kh_dir = TempDir::new().expect("kh tempdir");
+    let mut cfg = SshConnectConfig::new(
+        HostId(611),
+        addr.ip().to_string(),
+        addr.port(),
+        "ops",
+        SshAuthMethod::Password("secret".to_owned()),
+    );
+    cfg.known_hosts_path = Some(kh_dir.path().join("kh"));
+    let (pool, mut feed) = SessionPool::new(|| {});
+    let tofu_task = rt.spawn(async move {
+        while let Some(ch) = feed.rx_auth_challenges.recv().await {
+            if matches!(ch.kind, AuthChallengeKind::HostKeyTofu { .. }) {
+                let _ = ch.reply.send(AuthResponse::Accept);
+            }
+        }
+    });
+    let waker_slot = Arc::new(parking_lot::Mutex::new(None));
+    let mut sftp_rt = DesktopSftpRuntime::new_with_pool(rt.handle().clone(), pool, waker_slot);
+    sftp_rt.register_host_config(cfg);
+    sftp_rt.register_host_environment(HostId(611), Environment::Dev);
+
+    let wait_event =
+        |sftp_rt: &mut DesktopSftpRuntime, pred: &mut dyn FnMut(&SftpEvent) -> bool| -> SftpEvent {
+            let deadline = Instant::now() + Duration::from_secs(6);
+            loop {
+                for ev in sftp_rt.drain_events() {
+                    if pred(&ev) {
+                        return ev;
+                    }
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for SftpEvent");
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        };
+
+    // 1. Quick preview small text file succeeds off the UI thread.
+    assert!(sftp_rt.handle_command(AppCommand::SftpQuickPreview {
+        host_id: HostId(611),
+        remote_path: "/small.log".to_owned(),
+    }));
+    let ev = wait_event(
+        &mut sftp_rt,
+        &mut |ev| matches!(ev, SftpEvent::PreviewReady { remote_path, .. } if remote_path == "/small.log"),
+    );
+    match ev {
+        SftpEvent::PreviewReady {
+            content, byte_len, ..
+        } => {
+            assert_eq!(content, "hello preview\n");
+            assert_eq!(byte_len, 14);
+        }
+        _ => unreachable!(),
+    }
+
+    // 2. Over-cap file is rejected with the strict bounded cap (no full read/UI block).
+    assert!(sftp_rt.handle_command(AppCommand::SftpQuickPreview {
+        host_id: HostId(611),
+        remote_path: "/too_big.log".to_owned(),
+    }));
+    let ev = wait_event(
+        &mut sftp_rt,
+        &mut |ev| matches!(ev, SftpEvent::PreviewFailed { remote_path, .. } if remote_path == "/too_big.log"),
+    );
+    match ev {
+        SftpEvent::PreviewFailed { message, .. } => {
+            assert!(
+                message.contains("超过预览上限"),
+                "expected size-cap error, got: {message}"
+            );
+        }
+        _ => unreachable!(),
+    }
+
+    // 3. Sync plan computation off UI thread yields structured Add/Overwrite/Delete/Unchanged.
+    assert!(sftp_rt.handle_command(AppCommand::SftpComputeSyncPlan {
+        host_id: HostId(611),
+        direction: app_kernel::SftpSyncDirection::LocalToRemote,
+        local_root: local_root.path().to_path_buf(),
+        remote_root: "/sync_root".to_owned(),
+    }));
+    let plan_ev = wait_event(&mut sftp_rt, &mut |ev| {
+        matches!(ev, SftpEvent::SyncPlanReady { .. })
+    });
+    let SftpEvent::SyncPlanReady { plan, .. } = plan_ev else {
+        unreachable!()
+    };
+    assert_eq!(plan.add_count(), 1, "plan: {:?}", plan.entries);
+    assert_eq!(plan.overwrite_count(), 1, "plan: {:?}", plan.entries);
+    assert_eq!(
+        plan.delete_extraneous_count(),
+        1,
+        "plan: {:?}",
+        plan.entries
+    );
+    assert_eq!(plan.unchanged_count(), 1, "plan: {:?}", plan.entries);
+
+    // 4. Dry-run execute reports exact counts with ZERO remote mutations.
+    assert!(sftp_rt.handle_command(AppCommand::SftpExecuteSyncPlan {
+        host_id: HostId(611),
+        direction: app_kernel::SftpSyncDirection::LocalToRemote,
+        local_root: local_root.path().to_path_buf(),
+        remote_root: "/sync_root".to_owned(),
+        include_delete: true,
+        confirmed_delete_paths: None,
+        dry_run: true,
+    }));
+    let ev = wait_event(&mut sftp_rt, &mut |ev| {
+        matches!(ev, SftpEvent::SyncExecuted { .. })
+    });
+    let SftpEvent::SyncExecuted { report, .. } = ev else {
+        unreachable!()
+    };
+    assert!(report.dry_run);
+    assert_eq!(report.added, 1);
+    assert_eq!(report.overwritten, 1);
+    assert_eq!(report.deleted, 1);
+    assert_eq!(report.bytes_transferred, 0);
+    assert_eq!(
+        fs::read(remote_root.path().join("sync_root/overwrite.txt")).unwrap(),
+        b"old-content"
+    );
+    assert!(remote_root.path().join("sync_root/extra.txt").exists());
+    assert!(!remote_root.path().join("sync_root/added.txt").exists());
+
+    // 5. Real execute with include_delete=false overwrites/adds but never deletes extraneous.
+    assert!(sftp_rt.handle_command(AppCommand::SftpExecuteSyncPlan {
+        host_id: HostId(611),
+        direction: app_kernel::SftpSyncDirection::LocalToRemote,
+        local_root: local_root.path().to_path_buf(),
+        remote_root: "/sync_root".to_owned(),
+        include_delete: false,
+        confirmed_delete_paths: None,
+        dry_run: false,
+    }));
+    let ev = wait_event(&mut sftp_rt, &mut |ev| {
+        matches!(ev, SftpEvent::SyncExecuted { .. })
+    });
+    let SftpEvent::SyncExecuted { report, .. } = ev else {
+        unreachable!()
+    };
+    assert!(!report.dry_run);
+    assert_eq!(report.added, 1);
+    assert_eq!(report.overwritten, 1);
+    assert_eq!(report.deleted, 0);
+    assert_eq!(
+        fs::read(remote_root.path().join("sync_root/overwrite.txt")).unwrap(),
+        b"new-content-longer"
+    );
+    assert_eq!(
+        fs::read(remote_root.path().join("sync_root/added.txt")).unwrap(),
+        b"added"
+    );
+    assert!(
+        remote_root.path().join("sync_root/extra.txt").exists(),
+        "delete-disabled sync must preserve extraneous remote files"
+    );
+
+    tofu_task.abort();
+    server_task.abort();
+}
+
+#[test]
+fn desktop_sftp_runtime_prod_delete_requires_runtime_verified_confirmation_and_exact_plan() {
+    use app_kernel::SftpEvent;
+    use ssh_core::{AuthChallengeKind, AuthResponse, SessionPool};
+    use vard_desktop::sftp_runtime::DesktopSftpRuntime;
+
+    let remote_root = TempDir::new().expect("remote tempdir");
+    fs::create_dir(remote_root.path().join("sync_root")).expect("remote sync_root");
+    fs::write(
+        remote_root.path().join("sync_root/extra.txt"),
+        b"must-not-delete-without-confirmation",
+    )
+    .expect("remote extra");
+    let local_root = TempDir::new().expect("local tempdir");
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("tokio rt");
+    let (addr, _auth_count, _sftp_count, server_task) =
+        start_desktop_sftp_server(&rt, remote_root.path());
+
+    let kh_dir = TempDir::new().expect("kh tempdir");
+    let mut cfg = SshConnectConfig::new(
+        HostId(612),
+        addr.ip().to_string(),
+        addr.port(),
+        "ops",
+        SshAuthMethod::Password("secret".to_owned()),
+    );
+    cfg.known_hosts_path = Some(kh_dir.path().join("kh"));
+    let (pool, mut feed) = SessionPool::new(|| {});
+    let tofu_task = rt.spawn(async move {
+        while let Some(ch) = feed.rx_auth_challenges.recv().await {
+            if matches!(ch.kind, AuthChallengeKind::HostKeyTofu { .. }) {
+                let _ = ch.reply.send(AuthResponse::Accept);
+            }
+        }
+    });
+    let waker_slot = Arc::new(parking_lot::Mutex::new(None));
+    let mut sftp_rt = DesktopSftpRuntime::new_with_pool(rt.handle().clone(), pool, waker_slot);
+    sftp_rt.register_host_config(cfg);
+    sftp_rt.register_host_environment(HostId(612), Environment::Prod);
+
+    let wait_event =
+        |sftp_rt: &mut DesktopSftpRuntime, pred: &mut dyn FnMut(&SftpEvent) -> bool| -> SftpEvent {
+            let deadline = Instant::now() + Duration::from_secs(6);
+            loop {
+                for ev in sftp_rt.drain_events() {
+                    if pred(&ev) {
+                        return ev;
+                    }
+                }
+                assert!(Instant::now() < deadline, "timed out waiting for SftpEvent");
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        };
+
+    // Runtime stores the preview plan it computed as the trusted delete-path snapshot.
+    assert!(sftp_rt.handle_command(AppCommand::SftpComputeSyncPlan {
+        host_id: HostId(612),
+        direction: app_kernel::SftpSyncDirection::LocalToRemote,
+        local_root: local_root.path().to_path_buf(),
+        remote_root: "/sync_root".to_owned(),
+    }));
+    let plan_ev = wait_event(&mut sftp_rt, &mut |ev| {
+        matches!(ev, SftpEvent::SyncPlanReady { .. })
+    });
+    let SftpEvent::SyncPlanReady { plan, .. } = plan_ev else {
+        unreachable!()
+    };
+    let delete_paths = plan.delete_paths();
+    assert_eq!(delete_paths, vec!["/sync_root/extra.txt".to_owned()]);
+
+    // Bypass attempt 1: forged execute payload with matching paths but NO runtime confirmation.
+    assert!(sftp_rt.handle_command(AppCommand::SftpExecuteSyncPlan {
+        host_id: HostId(612),
+        direction: app_kernel::SftpSyncDirection::LocalToRemote,
+        local_root: local_root.path().to_path_buf(),
+        remote_root: "/sync_root".to_owned(),
+        include_delete: true,
+        confirmed_delete_paths: Some(delete_paths.clone()),
+        dry_run: false,
+    }));
+    let failed = wait_event(&mut sftp_rt, &mut |ev| {
+        matches!(ev, SftpEvent::SyncFailed { .. })
+    });
+    assert!(
+        matches!(
+            failed,
+            SftpEvent::SyncFailed {
+                host_id: HostId(612),
+                ..
+            }
+        ),
+        "unconfirmed prod delete must fail closed"
+    );
+    assert!(remote_root.path().join("sync_root/extra.txt").exists());
+
+    // Bypass attempt 2: confirmation command with a tampered delete path is rejected.
+    assert!(!sftp_rt.handle_command(AppCommand::SftpConfirmSyncDelete {
+        host_id: HostId(612),
+        local_root: local_root.path().to_path_buf(),
+        remote_root: "/sync_root".to_owned(),
+        delete_paths: vec!["/sync_root/other.txt".to_owned()],
+    }));
+
+    // Bypass attempt 3: exact confirmation exists, but execute payload path list is mismatched.
+    assert!(sftp_rt.handle_command(AppCommand::SftpConfirmSyncDelete {
+        host_id: HostId(612),
+        local_root: local_root.path().to_path_buf(),
+        remote_root: "/sync_root".to_owned(),
+        delete_paths: delete_paths.clone(),
+    }));
+    assert!(sftp_rt.handle_command(AppCommand::SftpExecuteSyncPlan {
+        host_id: HostId(612),
+        direction: app_kernel::SftpSyncDirection::LocalToRemote,
+        local_root: local_root.path().to_path_buf(),
+        remote_root: "/sync_root".to_owned(),
+        include_delete: true,
+        confirmed_delete_paths: Some(vec!["/sync_root/unlisted.txt".to_owned()]),
+        dry_run: false,
+    }));
+    let failed = wait_event(&mut sftp_rt, &mut |ev| {
+        matches!(ev, SftpEvent::SyncFailed { .. })
+    });
+    assert!(matches!(failed, SftpEvent::SyncFailed { .. }));
+    assert!(
+        remote_root.path().join("sync_root/extra.txt").exists(),
+        "mismatched prod delete payload must not delete any remote path"
+    );
+
+    // Exact confirm + exact execute payload + prod environment succeeds for that exact path.
+    assert!(sftp_rt.handle_command(AppCommand::SftpExecuteSyncPlan {
+        host_id: HostId(612),
+        direction: app_kernel::SftpSyncDirection::LocalToRemote,
+        local_root: local_root.path().to_path_buf(),
+        remote_root: "/sync_root".to_owned(),
+        include_delete: true,
+        confirmed_delete_paths: Some(delete_paths),
+        dry_run: false,
+    }));
+    let executed = wait_event(&mut sftp_rt, &mut |ev| {
+        matches!(ev, SftpEvent::SyncExecuted { .. })
+    });
+    let SftpEvent::SyncExecuted { report, .. } = executed else {
+        unreachable!()
+    };
+    assert_eq!(report.deleted, 1);
+    assert!(!remote_root.path().join("sync_root/extra.txt").exists());
+
+    tofu_task.abort();
+    server_task.abort();
+}

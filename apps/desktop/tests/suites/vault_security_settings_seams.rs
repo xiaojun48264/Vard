@@ -369,6 +369,7 @@ fn enable_master_password_validates_inputs_switches_to_argon2_defaults_auto_lock
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            tmux_control_mode: false,
             proxy_mode: app_kernel::HostProxyMode::Direct,
             proxy_host: None,
             proxy_port: None,
@@ -506,8 +507,8 @@ fn enable_master_password_validates_inputs_switches_to_argon2_defaults_auto_lock
         "completed switch must present status confirmation notice"
     );
     assert!(
-        tree_contains_text(&rt, "主密码保护 (Argon2id)"),
-        "Settings mode badge must update to Argon2id"
+        tree_contains_text(&rt, "主密码保护"),
+        "Settings mode badge must update to master password mode"
     );
 
     // Close Settings, open top-bar Vault popover, verify badge updated to "主密码".
@@ -943,8 +944,12 @@ fn disable_master_password_surfaces_keyring_unavailable_error_clearly_without_le
         "Settings -> Vault & Security must display keyring-unavailable error banner"
     );
     assert!(
-        tree_contains_text(&rt, "OS keyring daemon unavailable"),
-        "error banner must display exact keyring unavailability reason"
+        tree_contains_text(&rt, "系统钥匙串不可用"),
+        "error banner must display localized Simplified Chinese keyring unavailability message"
+    );
+    assert!(
+        !tree_contains_text(&rt, "OS keyring daemon unavailable"),
+        "error banner must not leak raw English OS keyring error text"
     );
 }
 
@@ -1642,6 +1647,7 @@ fn encrypted_backup_export_modal_validates_enforces_click_outside_esc_layering_a
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            tmux_control_mode: false,
             proxy_mode: app_kernel::HostProxyMode::Direct,
             proxy_host: None,
             proxy_port: None,
@@ -1945,6 +1951,7 @@ fn encrypted_backup_import_modal_supports_merge_replace_wrong_password_recovery_
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            tmux_control_mode: false,
             proxy_mode: app_kernel::HostProxyMode::Direct,
             proxy_host: None,
             proxy_port: None,
@@ -2033,6 +2040,7 @@ fn encrypted_backup_import_modal_supports_merge_replace_wrong_password_recovery_
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            tmux_control_mode: false,
             proxy_mode: app_kernel::HostProxyMode::Direct,
             proxy_host: None,
             proxy_port: None,

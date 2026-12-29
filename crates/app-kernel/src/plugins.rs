@@ -155,7 +155,7 @@ impl PluginCapability {
             Self::AutoExpect => "受控应答",
             Self::Commands => "命令面板",
             Self::TerminalHover => "悬停识别",
-            Self::HostProvider => "主机发现",
+            Self::HostProvider => "只读主机清单",
         }
     }
 
@@ -170,7 +170,7 @@ impl PluginCapability {
             Self::Commands => "向快速命令面板（Cmd/Ctrl+K）注册快捷草稿、复制文本或 HTTPS 链接动作",
             Self::TerminalHover => "在鼠标悬停于终端文本时识别目标内容并展示只读信息卡片",
             Self::HostProvider => {
-                "在后台发现并展示只读主机列表（无法访问凭据库密钥或修改 SSH 配置）"
+                "读取本地只读清单并投影主机列表（不访问网络与凭据，无法修改 SSH 配置）"
             }
         }
     }
@@ -578,6 +578,9 @@ pub struct PluginRuntimeStatusProjection {
     pub last_reload_epoch_secs: Option<u64>,
     pub last_reload_error: Option<String>,
     pub discovered_plugins: Vec<DiscoveredPluginSummary>,
+    /// Bundled first-party curated plugin packs available for one-click enablement in Plugin
+    /// Manager. Tracked separately from user-installed external plugins.
+    pub official_plugins: Vec<DiscoveredPluginSummary>,
     pub host_providers: Vec<HostProviderStatusSummary>,
 }
 

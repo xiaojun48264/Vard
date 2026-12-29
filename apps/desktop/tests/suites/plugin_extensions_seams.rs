@@ -256,6 +256,7 @@ impl FakeExtensionsHost {
             strict_danger_guard: false,
             auto_expect: false,
             auto_tmux_session: None,
+            tmux_control_mode: false,
             has_saved_password: false,
             has_saved_totp: false,
             proxy: app_kernel::HostProxySummary::default(),
@@ -332,6 +333,9 @@ impl WorkspaceHost for FakeExtensionsHost {
 }
 
 impl VaultHost for FakeExtensionsHost {
+    fn prod_read_only_default(&self) -> bool {
+        false
+    }
     fn vault_status(&self) -> VaultStatusProjection {
         VaultStatusProjection {
             lock_state: VaultLockState::Unlocked {

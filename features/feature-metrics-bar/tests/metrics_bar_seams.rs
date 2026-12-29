@@ -96,6 +96,33 @@ fn sample_for(
 }
 
 #[test]
+fn derive_sync_target_is_pure_and_react_emits_target_changed_event() {
+    let mut state = MetricsBarState::new();
+    let mut host = FakeMetricsHost::new(Some(MetricsTarget {
+        pane_id: PaneId(3),
+        host_id: HostId(30),
+        host_label: "prod-api".to_owned(),
+    }));
+
+    assert!(state.sync_target(&host));
+    assert_eq!(state.target().map(|t| t.host_id), Some(HostId(30)));
+    assert!(
+        host.events.is_empty(),
+        "Derive sync_target must not emit host events directly"
+    );
+
+    assert!(state.react_sync_target(&mut host));
+    assert_eq!(
+        host.events,
+        vec![AppEvent::MetricsTargetChanged {
+            pane_id: Some(PaneId(3)),
+            host_id: Some(HostId(30)),
+        }]
+    );
+    assert!(!state.react_sync_target(&mut host));
+}
+
+#[test]
 fn ingest_updates_rolling_history_disk_bars_and_sortable_process_table_projection() {
     let mut state = MetricsBarState::new();
     let mut host = FakeMetricsHost::new(Some(MetricsTarget {
@@ -104,7 +131,7 @@ fn ingest_updates_rolling_history_disk_bars_and_sortable_process_table_projectio
         host_label: "prod-api-1".to_owned(),
     }));
 
-    assert!(state.sync_target(&mut host));
+    assert!(state.sync_target(&host));
     assert_eq!(state.target().map(|t| t.host_id), Some(HostId(10)));
 
     // Feed more than MAX_HISTORY_POINTS samples to verify bounded rolling window.
@@ -146,7 +173,7 @@ fn switching_focused_pane_switches_monitoring_target_and_isolates_stale_samples(
         host_id: HostId(10),
         host_label: "dev-1".to_owned(),
     }));
-    state.sync_target(&mut host);
+    state.sync_target(&host);
     host.queued_samples
         .push(sample_for(HostId(10), PaneId(1), 1, Some(300)));
     assert!(state.ingest(&mut host));
@@ -158,7 +185,7 @@ fn switching_focused_pane_switches_monitoring_target_and_isolates_stale_samples(
         host_id: HostId(20),
         host_label: "prod-2".to_owned(),
     });
-    assert!(state.sync_target(&mut host));
+    assert!(state.sync_target(&host));
     assert_eq!(state.target().map(|t| t.pane_id), Some(PaneId(2)));
     assert_eq!(state.status(), &MetricsStatus::Idle);
     assert!(
@@ -184,7 +211,7 @@ fn one_click_disable_emits_command_clears_state_and_discards_late_samples() {
         host_id: HostId(10),
         host_label: "staging-1".to_owned(),
     }));
-    state.sync_target(&mut host);
+    state.sync_target(&host);
     host.queued_samples
         .push(sample_for(HostId(10), PaneId(1), 1, Some(250)));
     assert!(state.ingest(&mut host));
@@ -232,7 +259,7 @@ fn unsupported_and_malformed_samples_degrade_gracefully_and_build_panel_without_
         host_id: HostId(30),
         host_label: "freebsd-box".to_owned(),
     }));
-    wrapper.metrics.sync_target(&mut host);
+    wrapper.metrics.sync_target(&host);
 
     // 1. Unsupported OS sample -> graceful Unsupported status, zero panic.
     host.queued_samples.push(MetricsSample {

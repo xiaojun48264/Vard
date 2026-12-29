@@ -17,6 +17,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use app_kernel::{HostId, PaneId, SessionId};
 use bytes::Bytes;
@@ -28,6 +29,7 @@ use tokio::task::JoinHandle;
 use vt_core::{PTY_OUTPUT_CHANNEL_CAPACITY, PtyOutbound};
 
 use crate::error::SshError;
+use crate::network_recovery::NetworkRecoveryEvent;
 use crate::proxy::{ProxyConfig, connect_outer_transport};
 use crate::reconnect::DisconnectNotice;
 use crate::session::{
@@ -40,6 +42,19 @@ use crate::{AuthChallenge, TransportKey, TransportSessionState};
 
 const POOL_CHALLENGE_QUEUE_CAPACITY: usize = 32;
 const POOL_EVENT_QUEUE_CAPACITY: usize = 128;
+/// Bounded timeout for a single network-recovery reachability probe channel open.
+pub const NETWORK_RECOVERY_PROBE_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Summary of actions initiated by [`SessionPool::trigger_network_recovery_probe`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetworkRecoveryProbeReport {
+    /// Active connected **Transport Sessions** probed with a lightweight reachability check.
+    pub connected_probed: usize,
+    /// Reconnecting slots woken immediately (skipping remaining backoff sleep).
+    pub reconnecting_woken: usize,
+    /// Disconnected/closed slots restarted from their last known configuration.
+    pub reconnect_started: usize,
+}
 
 static NEXT_SESSION_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SLOT_ID: AtomicU64 = AtomicU64::new(1);
@@ -243,6 +258,14 @@ impl PooledTransportHandle {
     /// Opens an independent SSH2 `"session"` **Channel** on this **Transport Session**.
     pub async fn open_session_channel(&self) -> Result<Channel<client::Msg>, SshError> {
         Ok(self.inner.handle.channel_open_session().await?)
+    }
+
+    /// Opens an independent SSH2 `"session"` **Channel** on this **Transport Session** and requests
+    /// an Exec command (`exec`). Does not disturb sibling PTY/SFTP/Tunnel channels.
+    pub async fn open_exec_channel(&self, command: &str) -> Result<Channel<client::Msg>, SshError> {
+        let channel = self.open_session_channel().await?;
+        channel.exec(true, command).await?;
+        Ok(channel)
     }
 
     /// Opens an independent SSH2 `"direct-tcpip"` **Channel** on this **Transport Session** (used
@@ -687,6 +710,7 @@ impl SessionPool {
         let initial_command = initial_shell_command(
             config.initial_dir.as_deref(),
             config.auto_tmux_session.as_deref(),
+            config.tmux_control_mode,
         );
         transport
             .open_pty_channel_with_initial_command(
@@ -778,6 +802,7 @@ impl SessionPool {
             let initial_command = initial_shell_command(
                 config.initial_dir.as_deref(),
                 config.auto_tmux_session.as_deref(),
+                config.tmux_control_mode,
             );
             match run_pty_channel_io(
                 channel,
@@ -899,6 +924,205 @@ impl SessionPool {
         self.spawn_manual_reconnect_from_last_config(|slot_key| {
             slot_key.transport_key.host_id == host_id
         })
+    }
+
+    /// Probes all active pooled **Transport Sessions** after an OS wake or network/VPN change so
+    /// dead connections transition to `Reconnecting` immediately instead of waiting for the full
+    /// SSH KeepAlive timeout, while any already-reconnecting slots wake without waiting out their
+    /// remaining backoff sleep.
+    ///
+    /// Strictly non-blocking — safe to invoke directly from the Rune GPU UI thread (Red Line #4).
+    pub fn trigger_network_recovery_probe(&self) -> NetworkRecoveryProbeReport {
+        self.trigger_network_recovery_probe_with_timeout(NETWORK_RECOVERY_PROBE_TIMEOUT)
+    }
+
+    /// Same as [`Self::trigger_network_recovery_probe`] with an explicit reachability probe timeout.
+    pub fn trigger_network_recovery_probe_with_timeout(
+        &self,
+        probe_timeout: Duration,
+    ) -> NetworkRecoveryProbeReport {
+        let mut report = NetworkRecoveryProbeReport::default();
+        let rt = self
+            .inner
+            .runtime
+            .lock()
+            .clone()
+            .or_else(|| tokio::runtime::Handle::try_current().ok());
+
+        let mut to_probe: Vec<(PoolSlotKey, SessionId, Arc<PooledTransport>)> = Vec::new();
+        let mut closed_slots: Vec<PoolSlotKey> = Vec::new();
+        {
+            let sessions = self.inner.sessions.lock();
+            for (slot_key, entry) in sessions.iter() {
+                match entry {
+                    PoolEntry::Reconnecting { manual_retry, .. } => {
+                        manual_retry.notify_one();
+                        report.reconnecting_woken += 1;
+                    }
+                    PoolEntry::Connected { transport, .. } => {
+                        if transport.is_closed() {
+                            closed_slots.push(slot_key.clone());
+                        } else {
+                            to_probe.push((
+                                slot_key.clone(),
+                                transport.session_id,
+                                Arc::clone(transport),
+                            ));
+                        }
+                    }
+                    PoolEntry::Connecting { .. } => {}
+                }
+            }
+        }
+
+        report.connected_probed = to_probe.len();
+        if let Some(rt) = rt {
+            for (slot_key, session_id, transport) in to_probe {
+                let inner = Arc::clone(&self.inner);
+                rt.spawn(async move {
+                    let healthy = match tokio::time::timeout(
+                        probe_timeout,
+                        transport.handle.channel_open_session(),
+                    )
+                    .await
+                    {
+                        Ok(Ok(channel)) => {
+                            // Healthy: close the lightweight probe channel without disturbing
+                            // sibling PTY/SFTP/Tunnel channels.
+                            let _ = channel.close().await;
+                            true
+                        }
+                        _ => false,
+                    };
+                    if !healthy {
+                        let pool = SessionPool { inner };
+                        pool.force_reconnect_connected_slot(
+                            &slot_key,
+                            session_id,
+                            "network recovery probe failed",
+                        )
+                        .await;
+                    }
+                });
+            }
+        }
+
+        if !closed_slots.is_empty() {
+            let started = self.spawn_manual_reconnect_from_last_config(|slot_key| {
+                closed_slots.iter().any(|closed| closed == slot_key)
+            });
+            if started {
+                report.reconnect_started += 1;
+            }
+        }
+        report
+    }
+
+    /// Convenience seam for desktop `Ingest`: handles an injected or platform OS recovery event by
+    /// triggering an immediate pooled probe/reconnect pass.
+    pub fn handle_network_recovery_event(
+        &self,
+        event: &NetworkRecoveryEvent,
+    ) -> NetworkRecoveryProbeReport {
+        let _ = event;
+        self.trigger_network_recovery_probe()
+    }
+
+    /// Replaces a connected slot that failed its network-recovery probe with an immediately
+    /// waking `Reconnecting` slot (attempt 1 skips the initial backoff sleep) so desktop reconnect
+    /// recovery rebuilds PTY/Tunnel/SFTP/Metrics channels promptly.
+    async fn force_reconnect_connected_slot(
+        &self,
+        slot_key: &PoolSlotKey,
+        expected_session_id: SessionId,
+        reason: &str,
+    ) -> bool {
+        let Some(config) = self.inner.last_configs.lock().get(slot_key).cloned() else {
+            return false;
+        };
+        let removed = {
+            let mut sessions = self.inner.sessions.lock();
+            let matches_expected = matches!(
+                sessions.get(slot_key),
+                Some(PoolEntry::Connected { transport, .. })
+                    if transport.session_id == expected_session_id
+            );
+            if matches_expected {
+                sessions.remove(slot_key)
+            } else {
+                None
+            }
+        };
+        let Some(PoolEntry::Connected {
+            transport,
+            monitor_cancel,
+        }) = removed
+        else {
+            return false;
+        };
+        // Stop the old disconnect monitor so it cannot start a second reconnect loop.
+        let _ = monitor_cancel.send(true);
+
+        let (tx_slot, rx_slot) = watch::channel(ConnectSlotState::InProgress);
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let manual_retry = Arc::new(Notify::new());
+        // Pre-arm attempt 1 so the reconnect loop skips the initial backoff sleep.
+        manual_retry.notify_one();
+        let slot_id = NEXT_SLOT_ID.fetch_add(1, Ordering::Relaxed);
+        {
+            let mut sessions = self.inner.sessions.lock();
+            if sessions.contains_key(slot_key) {
+                drop(sessions);
+                tokio::spawn(async move {
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        transport.handle.disconnect(
+                            Disconnect::ByApplication,
+                            "reconnect superseded",
+                            "en",
+                        ),
+                    )
+                    .await;
+                });
+                return false;
+            }
+            sessions.insert(
+                slot_key.clone(),
+                PoolEntry::Reconnecting {
+                    slot_id,
+                    attempt: 1,
+                    rx: rx_slot,
+                    cancel: cancel_tx,
+                    manual_retry: Arc::clone(&manual_retry),
+                },
+            );
+        }
+        tokio::spawn(async move {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                transport.handle.disconnect(
+                    Disconnect::ByApplication,
+                    "network recovery reconnect",
+                    "en",
+                ),
+            )
+            .await;
+        });
+        let weak_inner = Arc::downgrade(&self.inner);
+        tokio::spawn(run_reconnect_loop(
+            weak_inner,
+            slot_key.clone(),
+            slot_id,
+            config,
+            tx_slot,
+            cancel_rx,
+            manual_retry,
+            Some(DisconnectNotice {
+                reason: reason.to_owned(),
+                is_keepalive_timeout: false,
+            }),
+        ));
+        true
     }
 
     fn spawn_manual_reconnect_from_last_config(
@@ -1305,6 +1529,11 @@ impl SessionPool {
             tx_disconnect: Some(tx_disconnect),
             forward_agent: config.forward_agent,
             forward_agent_connector: config.forward_agent_connector.clone(),
+            forward_agent_confirm: config.forward_agent_confirm,
+            forward_agent_confirm_timeout: config.forward_agent_confirm_timeout,
+            agent_forward_approvals: Arc::new(parking_lot::Mutex::new(
+                std::collections::HashSet::new(),
+            )),
             agent_forward_cancel: watch::channel(false).0,
         };
 

@@ -1,0 +1,10 @@
+{
+  "id": "official-kubernetes-highlighter",
+  "name": "Kubernetes 日志高亮",
+  "version": "1.0.0",
+  "api_version": 1,
+  "entry": "index.js",
+  "capabilities": ["log-highlighter"],
+  "priority": 113,
+  "description": "Kubernetes 日志：命名空间、Pod、容器与事件原因着色。"
+}

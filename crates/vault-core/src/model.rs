@@ -137,6 +137,10 @@ pub struct VaultHostEntry {
     /// Optional remote `tmux` session name to attach/reattach automatically after reconnect.
     #[serde(default)]
     pub auto_tmux_session: Option<String>,
+    /// Opt-in `tmux -CC` control mode mapping remote `tmux` windows/panes into native Vard
+    /// **Tabs**/**Panes** (defaults to `false` for normal PTY sessions).
+    #[serde(default)]
+    pub tmux_control_mode: bool,
     /// Optional per-**Host** outbound proxy (`HTTP CONNECT` / `SOCKS5` / `ProxyCommand`) override.
     /// `None` inherits read-only `ProxyCommand` from `~/.ssh/config` if present.
     #[serde(default)]
@@ -216,6 +220,68 @@ fn default_command_alert_threshold_secs() -> u64 {
     DEFAULT_COMMAND_ALERT_THRESHOLD_SECS
 }
 
+fn default_ai_timeout_secs() -> u64 {
+    app_kernel::DEFAULT_AI_TIMEOUT_SECS
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Encrypted **Vault** AI provider settings: non-secret connection fields plus the API key stored
+/// only inside the encrypted Vault payload (redacted `Debug`, zeroized on drop).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultAiSettings {
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default = "default_ai_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_true")]
+    pub include_pane_context: bool,
+    #[serde(default)]
+    pub api_key: SecretString,
+}
+
+impl Default for VaultAiSettings {
+    fn default() -> Self {
+        Self {
+            base_url: String::new(),
+            model: String::new(),
+            timeout_secs: default_ai_timeout_secs(),
+            include_pane_context: true,
+            api_key: SecretString::default(),
+        }
+    }
+}
+
+impl VaultAiSettings {
+    /// Projects non-secret settings plus whether an API key is stored.
+    pub fn projection(&self) -> app_kernel::AiProviderProjection {
+        app_kernel::AiProviderProjection {
+            settings: self.provider_settings(),
+            has_api_key: !self.api_key.is_empty(),
+        }
+    }
+
+    /// Projects non-secret persisted provider settings.
+    pub fn provider_settings(&self) -> app_kernel::AiProviderSettings {
+        app_kernel::AiProviderSettings {
+            base_url: self.base_url.clone(),
+            model: self.model.clone(),
+            timeout_secs: self.timeout_secs,
+            include_pane_context: self.include_pane_context,
+        }
+    }
+}
+
+impl Zeroize for VaultAiSettings {
+    fn zeroize(&mut self) {
+        self.api_key.zeroize();
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultSettings {
     /// Optional idle auto-lock timeout in seconds (applies to both OS Keyring and Argon2id modes;
@@ -242,6 +308,10 @@ pub struct VaultSettings {
     /// (defaults to `false`: manual start/stop by default).
     #[serde(default)]
     pub prod_auto_record_sessions: bool,
+    /// Whether newly opened `prod` **Panes** start read-only locked by default (zero-trust
+    /// default-on; existing **Panes** keep their explicit lock state).
+    #[serde(default = "default_true")]
+    pub prod_read_only_default: bool,
     /// Optional custom directory for `.cast` session recordings (`None` defaults to
     /// `~/.vard/recordings`).
     #[serde(default)]
@@ -261,6 +331,9 @@ pub struct VaultSettings {
     /// Persisted non-secret sync target configuration (never stores credentials or passphrases).
     #[serde(default)]
     pub sync_target: Option<app_kernel::VaultSyncTargetSettings>,
+    /// Persisted BYOK / local LLM assistant settings including the encrypted API key.
+    #[serde(default)]
+    pub ai: VaultAiSettings,
 }
 
 impl Default for VaultSettings {
@@ -273,12 +346,14 @@ impl Default for VaultSettings {
             terminal_appearance: TerminalAppearanceSettings::default(),
             command_alert_threshold_secs: DEFAULT_COMMAND_ALERT_THRESHOLD_SECS,
             prod_auto_record_sessions: false,
+            prod_read_only_default: true,
             session_log_dir: None,
             keybind_overrides: KeybindOverrides::new(),
             update: UpdateSettings::default(),
             osc52_clipboard_policy: Osc52ClipboardPolicy::default(),
             desktop_notify_on_command_finish: true,
             sync_target: None,
+            ai: VaultAiSettings::default(),
         }
     }
 }
@@ -298,6 +373,8 @@ pub struct VaultData {
     #[serde(default)]
     pub workspace_presets: Vec<app_kernel::WorkspacePresetRecord>,
     #[serde(default)]
+    pub adjacent_sessions: Vec<app_kernel::SavedAdjacentSession>,
+    #[serde(default)]
     pub settings: VaultSettings,
     #[serde(default)]
     pub sync: crate::sync::SyncState,
@@ -312,6 +389,7 @@ impl Default for VaultData {
             snippets: Vec::new(),
             tunnels: Vec::new(),
             workspace_presets: Vec::new(),
+            adjacent_sessions: Vec::new(),
             settings: VaultSettings::default(),
             sync: crate::sync::SyncState::default(),
         }
@@ -338,6 +416,7 @@ impl VaultData {
         let incoming_snippets = std::mem::take(&mut incoming.snippets);
         let incoming_tunnels = std::mem::take(&mut incoming.tunnels);
         let incoming_presets = std::mem::take(&mut incoming.workspace_presets);
+        let incoming_adjacent = std::mem::take(&mut incoming.adjacent_sessions);
 
         // 1. Merge groups in parent-first waves so nested hierarchies remap deterministically.
         let mut used_group_ids: HashSet<u64> = self.groups.iter().map(|g| g.id.0).collect();
@@ -602,6 +681,17 @@ impl VaultData {
             preset.id = new_id;
             self.workspace_presets.push(preset);
         }
+
+        // 6. Merge saved adjacent (Container / Serial) sessions, deduplicating by ID.
+        for session in incoming_adjacent {
+            if !self
+                .adjacent_sessions
+                .iter()
+                .any(|existing| existing.id == session.id)
+            {
+                self.adjacent_sessions.push(session);
+            }
+        }
     }
 }
 
@@ -619,6 +709,8 @@ impl Zeroize for VaultData {
         self.snippets.clear();
         self.tunnels.clear();
         self.workspace_presets.clear();
+        self.adjacent_sessions.clear();
+        self.settings.ai.zeroize();
     }
 }
 
@@ -626,10 +718,6 @@ impl Drop for VaultData {
     fn drop(&mut self) {
         self.zeroize();
     }
-}
-
-fn default_true() -> bool {
-    true
 }
 
 mod host_id_serde {
