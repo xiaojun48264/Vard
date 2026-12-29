@@ -406,10 +406,13 @@ impl russh_sftp::server::Handler for MiniFsSftp {
 
     async fn remove(&mut self, id: u32, filename: String) -> Result<Status, Self::Error> {
         let (p, _) = self.resolve(&filename);
+        #[cfg(windows)]
         let res = match fs::symlink_metadata(&p) {
             Ok(meta) if meta.file_type().is_symlink() && p.is_dir() => fs::remove_dir(&p),
             _ => fs::remove_file(&p),
         };
+        #[cfg(not(windows))]
+        let res = fs::remove_file(&p);
         res.map_err(|_| StatusCode::Failure)?;
         Ok(Status {
             id,

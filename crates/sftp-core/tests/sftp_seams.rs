@@ -471,12 +471,15 @@ impl russh_sftp::server::Handler for LocalFsSftpHandler {
                 language_tag: "en-US".to_owned(),
             });
         }
+        #[cfg(windows)]
         let res = match fs::symlink_metadata(&host_path) {
             Ok(meta) if meta.file_type().is_symlink() && host_path.is_dir() => {
                 fs::remove_dir(&host_path)
             }
             _ => fs::remove_file(&host_path),
         };
+        #[cfg(not(windows))]
+        let res = fs::remove_file(&host_path);
         res.map_err(Self::map_io_err)?;
         Ok(Status {
             id,
