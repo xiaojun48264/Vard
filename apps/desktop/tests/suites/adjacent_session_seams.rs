@@ -203,3 +203,115 @@ fn container_and_serial_open_queue_off_ui_thread_and_report_errors_async() {
     assert!(outcome.outcome.is_err());
     assert_eq!(app.app_state.workspace_layout.tabs.len(), tabs_before);
 }
+
+#[test]
+fn empty_workspace_adjacent_open_failure_leaves_zero_tabs_and_saved_session_persists_in_vault() {
+    use app_kernel::{AppCommand, VaultHost};
+    use vard_desktop::tick::TickInput;
+
+    let mut app = DesktopApp::new_workspace_with_vault(
+        vard_desktop::vault_runtime::VaultBootstrapConfig::ephemeral_in_memory(),
+    );
+    app.step_tick_for_test(0.0);
+    assert_eq!(app.app_state.workspace_layout.tabs.len(), 0);
+
+    // Failed serial open from an empty workspace must NOT leave a phantom single tab behind.
+    app.app_state
+        .push_input(TickInput::OpenSerial(SerialConfig {
+            port_name: PathBuf::from("nonexistent-com-port-999"),
+            baud_rate: 115_200,
+            data_bits: SerialDataBits::Eight,
+            parity: SerialParity::None,
+            stop_bits: SerialStopBits::One,
+            flow_control: SerialFlowControl::None,
+            environment: Environment::Prod,
+        }));
+    app.step_tick_for_test(0.1);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    loop {
+        app.step_tick_for_test(0.2);
+        if app
+            .app_state
+            .shell_ui
+            .adjacent_session
+            .as_ref()
+            .and_then(|m| m.error.as_ref())
+            .is_some()
+        {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for async serial failure"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        app.app_state.workspace_layout.tabs.len(),
+        0,
+        "failed adjacent open from empty workspace must leave 0 tabs"
+    );
+
+    // Save a Kubernetes session to the encrypted Vault and reload it into a fresh modal.
+    let mut modal = AdjacentSessionModalState::new(AdjacentSessionMode::Container);
+    modal.container_kind = ssh_core::ContainerExecKind::Kubernetes;
+    modal.container_target_edit = TextEdit::new("api-0");
+    modal.namespace_edit = TextEdit::new("prod");
+    modal.container_name_edit = TextEdit::new("web");
+    modal.environment = Environment::Prod;
+    let saved = modal.build_saved_session().expect("saved session");
+    app.app_state
+        .push_input(TickInput::Command(AppCommand::SaveAdjacentSession {
+            session: saved.clone(),
+        }));
+    app.step_tick_for_test(0.3);
+    let stored = app.host.saved_adjacent_sessions();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0], saved);
+
+    let mut reloaded = AdjacentSessionModalState::new(AdjacentSessionMode::Serial);
+    reloaded.apply_saved_session(&stored[0]);
+    assert_eq!(reloaded.mode, AdjacentSessionMode::Container);
+    assert_eq!(
+        reloaded.container_kind,
+        ssh_core::ContainerExecKind::Kubernetes
+    );
+    assert_eq!(reloaded.container_target_edit.text, "api-0");
+    assert_eq!(reloaded.namespace_edit.text, "prod");
+    assert_eq!(reloaded.container_name_edit.text, "web");
+    assert_eq!(reloaded.environment, Environment::Prod);
+
+    // Inline saved-session delete must require a two-step confirmation (1st click arms, 2nd deletes).
+    app.app_state.shell_ui.adjacent_session = Some(reloaded);
+    let mut rt = Runtime::new(app, view, (1140.0, 740.0), Env::new(true, 1.0));
+    let mut t = 0.4;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+    let (dx, dy) = rt
+        .find("adjacent-saved-container-del-0")
+        .expect("saved session delete icon button");
+    rt.pointer_move(dx, dy);
+    rt.pointer_down(dx, dy);
+    rt.pointer_up(dx, dy);
+    t += 0.05;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+    assert_eq!(
+        rt.state.host.saved_adjacent_sessions().len(),
+        1,
+        "first click on delete icon must only arm inline confirmation"
+    );
+    let (cx, cy) = rt
+        .find("adjacent-saved-container-del-confirm-0")
+        .expect("inline confirm delete button");
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    t += 0.05;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+    assert!(
+        rt.state.host.saved_adjacent_sessions().is_empty(),
+        "second click on inline confirm button must delete saved adjacent session"
+    );
+}

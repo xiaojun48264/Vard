@@ -296,7 +296,7 @@ impl SftpClient {
         let normalized = normalize_remote_path(path);
         if normalized == "/" || normalized == "." || normalized.is_empty() {
             return Err(SftpError::InvalidPath(format!(
-                "refusing to recursively chmod root or relative path `{normalized}`"
+                "拒绝递归修改根目录或相对路径的权限：{normalized}"
             )));
         }
 
@@ -435,7 +435,7 @@ impl SftpClient {
         let normalized = normalize_remote_path(path);
         if normalized == "/" || normalized == "." || normalized.is_empty() {
             return Err(SftpError::InvalidPath(format!(
-                "refusing to recursively delete root or relative path `{normalized}`"
+                "拒绝递归删除根目录或相对路径：{normalized}"
             )));
         }
 
@@ -526,6 +526,29 @@ impl SftpClient {
         remote_path: &str,
         options: TransferOptions,
         cancel: &AtomicBool,
+        on_progress: F,
+    ) -> Result<TransferProgress, SftpError>
+    where
+        F: FnMut(TransferProgress),
+    {
+        self.upload_file_resumable_within(
+            None,
+            local_path,
+            remote_path,
+            options,
+            cancel,
+            on_progress,
+        )
+        .await
+    }
+
+    pub(crate) async fn upload_file_resumable_within<F>(
+        &self,
+        local_root: Option<&Path>,
+        local_path: &Path,
+        remote_path: &str,
+        options: TransferOptions,
+        cancel: &AtomicBool,
         mut on_progress: F,
     ) -> Result<TransferProgress, SftpError>
     where
@@ -536,7 +559,8 @@ impl SftpClient {
         }
 
         let normalized_remote = normalize_remote_path(remote_path);
-        let local_meta = tokio::fs::metadata(local_path).await?;
+        let (mut local_file, local_meta) =
+            crate::sync::open_local_regular_file_no_follow_within(local_root, local_path).await?;
         let total_bytes = local_meta.len();
         let chunk_size = options.chunk_size.max(4096);
 
@@ -574,7 +598,6 @@ impl SftpClient {
                 )
             };
 
-        let mut local_file = tokio::fs::File::open(local_path).await?;
         if start_offset > 0 {
             local_file.seek(SeekFrom::Start(start_offset)).await?;
         }
@@ -638,6 +661,29 @@ impl SftpClient {
         local_path: &Path,
         options: TransferOptions,
         cancel: &AtomicBool,
+        on_progress: F,
+    ) -> Result<TransferProgress, SftpError>
+    where
+        F: FnMut(TransferProgress),
+    {
+        self.download_file_resumable_within(
+            None,
+            remote_path,
+            local_path,
+            options,
+            cancel,
+            on_progress,
+        )
+        .await
+    }
+
+    pub(crate) async fn download_file_resumable_within<F>(
+        &self,
+        local_root: Option<&Path>,
+        remote_path: &str,
+        local_path: &Path,
+        options: TransferOptions,
+        cancel: &AtomicBool,
         mut on_progress: F,
     ) -> Result<TransferProgress, SftpError>
     where
@@ -652,9 +698,51 @@ impl SftpClient {
         let total_bytes = remote_meta.size.unwrap_or(0);
         let chunk_size = options.chunk_size.max(4096);
 
+        if let Some(root_dir) = local_root {
+            if let Some(parent) = local_path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let root_owned = root_dir.to_path_buf();
+                let parent_owned = parent.to_path_buf();
+                tokio::task::spawn_blocking(move || {
+                    app_kernel::fs_guard::create_dir_all_within(&root_owned, &parent_owned).map_err(
+                        |err| match err {
+                            app_kernel::fs_guard::FsGuardError::SymlinkOrSpecial => {
+                                SftpError::InvalidPath(format!(
+                                    "拒绝在符号链接目录中写入：{}",
+                                    parent_owned.display()
+                                ))
+                            }
+                            app_kernel::fs_guard::FsGuardError::EscapesRoot => {
+                                SftpError::InvalidPath(format!(
+                                    "目标目录越出允许根目录：{}",
+                                    parent_owned.display()
+                                ))
+                            }
+                            app_kernel::fs_guard::FsGuardError::Io(io_err) => SftpError::Io(io_err),
+                        },
+                    )
+                })
+                .await
+                .map_err(|err| SftpError::Io(std::io::Error::other(err.to_string())))??;
+            }
+        } else if let Some(parent) = local_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+
         let existing_local_size = if options.resume {
-            match tokio::fs::metadata(local_path).await {
-                Ok(meta) => meta.len(),
+            match tokio::fs::symlink_metadata(local_path).await {
+                Ok(meta) => {
+                    if crate::sync::is_symlink_or_junction(&meta) || !meta.is_file() {
+                        return Err(SftpError::InvalidPath(format!(
+                            "拒绝写入符号链接或非常规文件：{}",
+                            local_path.display()
+                        )));
+                    }
+                    meta.len()
+                }
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => 0,
                 Err(err) => return Err(SftpError::Io(err)),
             }
@@ -663,35 +751,29 @@ impl SftpClient {
         };
 
         if options.resume && existing_local_size == total_bytes && total_bytes > 0 {
-            let done = TransferProgress {
-                bytes_transferred: total_bytes,
-                total_bytes,
-                resumed_from_offset: total_bytes,
-            };
-            on_progress(done);
-            return Ok(done);
-        }
-
-        if let Some(parent) = local_path.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            tokio::fs::create_dir_all(parent).await?;
+            let (_verified_file, verified_meta) =
+                crate::sync::open_local_regular_file_no_follow_within(local_root, local_path)
+                    .await?;
+            if verified_meta.len() == total_bytes {
+                let done = TransferProgress {
+                    bytes_transferred: total_bytes,
+                    total_bytes,
+                    resumed_from_offset: total_bytes,
+                };
+                on_progress(done);
+                return Ok(done);
+            }
         }
 
         let (start_offset, mut local_file) =
             if options.resume && existing_local_size > 0 && existing_local_size < total_bytes {
-                let mut f = tokio::fs::OpenOptions::new()
-                    .write(true)
-                    .open(local_path)
-                    .await?;
+                let mut f =
+                    crate::sync::open_local_file_write_no_follow(local_root, local_path, false)
+                        .await?;
                 f.seek(SeekFrom::Start(existing_local_size)).await?;
                 (existing_local_size, f)
             } else {
-                let f = tokio::fs::OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .truncate(true)
-                    .open(local_path)
+                let f = crate::sync::open_local_file_write_no_follow(local_root, local_path, true)
                     .await?;
                 (0, f)
             };
@@ -988,15 +1070,15 @@ impl SftpClient {
         }
 
         let root_meta = tokio::fs::symlink_metadata(local_dir).await?;
-        if root_meta.file_type().is_symlink() {
+        if crate::sync::is_symlink_or_junction(&root_meta) {
             return Err(SftpError::InvalidPath(format!(
-                "refusing to recursively upload symbolic link `{}`",
+                "拒绝递归上传符号链接或目录联接：{}",
                 local_dir.display()
             )));
         }
         if !root_meta.is_dir() {
             return Err(SftpError::InvalidPath(format!(
-                "local path is not a directory: `{}`",
+                "本地路径不是目录：{}",
                 local_dir.display()
             )));
         }
@@ -1026,7 +1108,7 @@ impl SftpClient {
                 }
                 let child_path = entry.path();
                 let meta = tokio::fs::symlink_metadata(&child_path).await?;
-                if meta.file_type().is_symlink() {
+                if crate::sync::is_symlink_or_junction(&meta) {
                     continue;
                 }
                 let name = entry.file_name().to_string_lossy().into_owned();
@@ -1083,17 +1165,24 @@ impl SftpClient {
             });
 
             let progress = self
-                .upload_file_resumable(&local_file, &remote_file, options.clone(), cancel, |p| {
-                    let agg =
-                        completed_bytes_base.saturating_add(p.bytes_transferred.min(p.total_bytes));
-                    on_progress(RecursiveTransferProgress {
-                        bytes_transferred: agg.min(total_bytes),
-                        total_bytes,
-                        files_completed,
-                        total_files,
-                        current_file: Some(rel_name.clone()),
-                    });
-                })
+                .upload_file_resumable_within(
+                    Some(local_dir),
+                    &local_file,
+                    &remote_file,
+                    options.clone(),
+                    cancel,
+                    |p| {
+                        let agg = completed_bytes_base
+                            .saturating_add(p.bytes_transferred.min(p.total_bytes));
+                        on_progress(RecursiveTransferProgress {
+                            bytes_transferred: agg.min(total_bytes),
+                            total_bytes,
+                            files_completed,
+                            total_files,
+                            current_file: Some(rel_name.clone()),
+                        });
+                    },
+                )
                 .await?;
 
             completed_bytes_base =
@@ -1142,16 +1231,23 @@ impl SftpClient {
         if cancel.load(Ordering::Acquire) {
             return Err(SftpError::Cancelled);
         }
+        if crate::sync::local_root_is_symlink(local_dir).await? {
+            return Err(SftpError::InvalidPath(format!(
+                "拒绝递归下载到符号链接或目录联接：{}",
+                local_dir.display()
+            )));
+        }
 
         let normalized_remote = normalize_remote_path(remote_dir);
         let root_meta = self.symlink_metadata(&normalized_remote).await?;
         if root_meta.kind != SftpEntryKind::Directory {
             return Err(SftpError::InvalidPath(format!(
-                "remote path is not a directory: `{normalized_remote}`"
+                "远端路径不是目录：{normalized_remote}"
             )));
         }
 
-        let mut local_dirs_to_create: Vec<PathBuf> = vec![local_dir.to_path_buf()];
+        let mut local_dirs_to_create: Vec<(PathBuf, String)> =
+            vec![(local_dir.to_path_buf(), String::new())];
         let mut files_to_download: Vec<(String, PathBuf, String, u64)> = Vec::new();
         let mut total_bytes: u64 = 0;
         let mut visited_remote_dirs: HashSet<String> = HashSet::new();
@@ -1190,7 +1286,7 @@ impl SftpClient {
                 let child_local = cur_local.join(&safe_segment);
                 if !child_local.starts_with(local_dir) {
                     return Err(SftpError::InvalidPath(format!(
-                        "sanitized path escaped destination root: `{}`",
+                        "目标路径越界，已拒绝写入：{}",
                         entry.path
                     )));
                 }
@@ -1202,7 +1298,7 @@ impl SftpClient {
 
                 match effective_kind {
                     SftpEntryKind::Directory => {
-                        local_dirs_to_create.push(child_local.clone());
+                        local_dirs_to_create.push((child_local.clone(), child_rel.clone()));
                         queue.push_back((entry.path, child_local, child_rel));
                     }
                     SftpEntryKind::File => {
@@ -1228,11 +1324,50 @@ impl SftpClient {
             current_file: None,
         });
 
-        for dir_path in &local_dirs_to_create {
+        if crate::sync::local_root_is_symlink(local_dir).await? {
+            return Err(SftpError::InvalidPath(format!(
+                "拒绝递归下载到符号链接或目录联接：{}",
+                local_dir.display()
+            )));
+        }
+        tokio::fs::create_dir_all(local_dir).await?;
+        let root_after = tokio::fs::symlink_metadata(local_dir).await?;
+        if crate::sync::is_symlink_or_junction(&root_after) || !root_after.is_dir() {
+            return Err(SftpError::InvalidPath(format!(
+                "拒绝递归下载到符号链接或非常规目录：{}",
+                local_dir.display()
+            )));
+        }
+        for (dir_path, rel_dir) in &local_dirs_to_create {
             if cancel.load(Ordering::Acquire) {
                 return Err(SftpError::Cancelled);
             }
-            tokio::fs::create_dir_all(dir_path).await?;
+            if rel_dir.is_empty() {
+                continue;
+            }
+            if crate::sync::local_path_has_symlink_component(local_dir, rel_dir).await? {
+                continue;
+            }
+            let root_owned = local_dir.to_path_buf();
+            let dir_owned = dir_path.clone();
+            tokio::task::spawn_blocking(move || {
+                app_kernel::fs_guard::create_dir_all_within(&root_owned, &dir_owned).map_err(
+                    |err| match err {
+                        app_kernel::fs_guard::FsGuardError::SymlinkOrSpecial => {
+                            SftpError::InvalidPath(format!(
+                                "拒绝在符号链接目录中写入：{}",
+                                dir_owned.display()
+                            ))
+                        }
+                        app_kernel::fs_guard::FsGuardError::EscapesRoot => SftpError::InvalidPath(
+                            format!("目标目录越出允许根目录：{}", dir_owned.display()),
+                        ),
+                        app_kernel::fs_guard::FsGuardError::Io(io_err) => SftpError::Io(io_err),
+                    },
+                )
+            })
+            .await
+            .map_err(|err| SftpError::Io(std::io::Error::other(err.to_string())))??;
         }
 
         let mut completed_bytes_base: u64 = 0;
@@ -1241,6 +1376,17 @@ impl SftpClient {
         for (remote_file, local_file, rel_name, file_size) in files_to_download {
             if cancel.load(Ordering::Acquire) {
                 return Err(SftpError::Cancelled);
+            }
+            if crate::sync::local_path_has_symlink_component(local_dir, &rel_name).await? {
+                files_completed = files_completed.saturating_add(1);
+                on_progress(RecursiveTransferProgress {
+                    bytes_transferred: completed_bytes_base.min(total_bytes),
+                    total_bytes,
+                    files_completed,
+                    total_files,
+                    current_file: Some(rel_name),
+                });
+                continue;
             }
             on_progress(RecursiveTransferProgress {
                 bytes_transferred: completed_bytes_base,
@@ -1251,17 +1397,24 @@ impl SftpClient {
             });
 
             let progress = self
-                .download_file_resumable(&remote_file, &local_file, options.clone(), cancel, |p| {
-                    let agg =
-                        completed_bytes_base.saturating_add(p.bytes_transferred.min(p.total_bytes));
-                    on_progress(RecursiveTransferProgress {
-                        bytes_transferred: agg.min(total_bytes),
-                        total_bytes,
-                        files_completed,
-                        total_files,
-                        current_file: Some(rel_name.clone()),
-                    });
-                })
+                .download_file_resumable_within(
+                    Some(local_dir),
+                    &remote_file,
+                    &local_file,
+                    options.clone(),
+                    cancel,
+                    |p| {
+                        let agg = completed_bytes_base
+                            .saturating_add(p.bytes_transferred.min(p.total_bytes));
+                        on_progress(RecursiveTransferProgress {
+                            bytes_transferred: agg.min(total_bytes),
+                            total_bytes,
+                            files_completed,
+                            total_files,
+                            current_file: Some(rel_name.clone()),
+                        });
+                    },
+                )
                 .await?;
 
             completed_bytes_base =

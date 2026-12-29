@@ -25,5 +25,8 @@ pub use safe_edit::{
     default_safe_edit_root, spawn_startup_stale_edit_sweep, sweep_stale_edit_sessions,
     system_editor_launcher,
 };
-pub use sync::{SyncPlanOptions, SyncProgress, compute_sync_plan, execute_sync_plan};
+pub use sync::{
+    SyncPlanOptions, SyncProgress, compute_sync_plan, execute_sync_plan, is_symlink_or_junction,
+    local_path_has_symlink_component, safe_join_local_relative,
+};
 pub use transfer::{DEFAULT_MAX_CONCURRENT_TRANSFERS, SftpTransferManager};

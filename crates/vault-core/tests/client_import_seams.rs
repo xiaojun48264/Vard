@@ -565,3 +565,142 @@ fn import_commit_is_encrypted_atomic_and_never_modifies_user_ssh_config() {
         "~/.ssh/config must remain strictly read-only (ADR-0002)"
     );
 }
+
+#[test]
+fn xshell_parser_supports_native_indexed_connection_ssh_tunneling_section() {
+    let tmp = TempDir::new().unwrap();
+    let xsh = tmp.path().join("bastion.xsh");
+    fs::write(
+        &xsh,
+        "[CONNECTION]\r\nHost=10.0.1.20\r\nPort=2222\r\n[CONNECTION:AUTHENTICATION]\r\nUserName=ops\r\n[CONNECTION:SSH:TUNNELING]\r\nCount=3\r\nForwarding_0_Type=0\r\nForwarding_0_SourceHost=127.0.0.1\r\nForwarding_0_SourcePort=15432\r\nForwarding_0_DestHost=db.internal\r\nForwarding_0_DestPort=5432\r\nForwarding_1_Type=1\r\nForwarding_1_SourcePort=9090\r\nForwarding_1_DestHost=127.0.0.1\r\nForwarding_1_DestPort=8080\r\nForwarding_2_Type=2\r\nForwarding_2_SourceHost=127.0.0.1\r\nForwarding_2_SourcePort=1080\r\n",
+    )
+    .unwrap();
+    let report = parse_xshell_directory(tmp.path());
+    assert_eq!(report.hosts.len(), 1);
+    let host = &report.hosts[0];
+    assert_eq!(host.hostname, "10.0.1.20");
+    assert_eq!(host.port, 2222);
+    assert_eq!(host.user.as_deref(), Some("ops"));
+    assert_eq!(host.tunnels.len(), 3);
+    assert!(matches!(
+        &host.tunnels[0].kind,
+        TunnelKind::Local {
+            bind_port: 15432,
+            target_port: 5432,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &host.tunnels[1].kind,
+        TunnelKind::Remote {
+            bind_port: 9090,
+            target_port: 8080,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &host.tunnels[2].kind,
+        TunnelKind::Dynamic {
+            bind_port: 1080,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn xshell_parser_ignores_proxy_section_detects_base64_secrets_ipv6_tunnels_and_caps_size() {
+    let tmp = TempDir::new().unwrap();
+    // 1. [CONNECTION:PROXY] before [CONNECTION] must not hijack hostname/port/user;
+    //    Base64 password containing G-Z/g-z must be flagged UnsupportedEncryptedBlob;
+    //    IPv6 bracketed tunnel rules must parse cleanly.
+    let xsh = tmp.path().join("edge-ipv6.xsh");
+    fs::write(
+        &xsh,
+        "[CONNECTION:PROXY]\r\nHost=proxy.corp.local\r\nPort=3128\r\nUserName=proxyuser\r\n[CONNECTION]\r\nHost=10.99.0.12\r\nPort=2222\r\n[CONNECTION:AUTHENTICATION]\r\nUserName=deploy\r\nPassword=SGVsbG9Xb3JsZFRoaXNJc0Jhc2U2NEVuY3J5cHRlZEJsb2I=\r\n[CONNECTION:SSH:TUNNELING]\r\nLocalForward=-L [::1]:8443:[2001:db8::1]:443\r\nDynamicForward=-D [::1]:1080\r\n",
+    )
+    .unwrap();
+
+    // 2. Oversized .xsh (>8 MiB) must be skipped cleanly with a warning.
+    let huge = tmp.path().join("huge.xsh");
+    fs::write(&huge, vec![b'A'; 8 * 1024 * 1024 + 64]).unwrap();
+
+    let report = parse_xshell_directory(tmp.path());
+    assert_eq!(report.hosts.len(), 1);
+    assert_eq!(report.skipped_files, 1);
+    assert!(
+        report.warnings.iter().any(|w| w.contains("超过上限")),
+        "expected oversized warning, got: {:?}",
+        report.warnings
+    );
+
+    let host = &report.hosts[0];
+    assert_eq!(host.hostname, "10.99.0.12");
+    assert_eq!(host.port, 2222);
+    assert_eq!(host.user.as_deref(), Some("deploy"));
+    assert_eq!(
+        host.credential_status,
+        ImportCredentialStatus::UnsupportedEncryptedBlob
+    );
+    assert_eq!(host.tunnels.len(), 2);
+    assert!(matches!(
+        &host.tunnels[0].kind,
+        TunnelKind::Local {
+            bind_addr,
+            bind_port: 8443,
+            target_host,
+            target_port: 443,
+        } if bind_addr == "::1" && target_host == "2001:db8::1"
+    ));
+    assert!(matches!(
+        &host.tunnels[1].kind,
+        TunnelKind::Dynamic {
+            bind_addr,
+            bind_port: 1080,
+        } if bind_addr == "::1"
+    ));
+}
+
+#[test]
+fn xshell_parser_skips_symlink_and_windows_ntfs_junction_directories() {
+    let import_root = TempDir::new().unwrap();
+    let outside = TempDir::new().unwrap();
+
+    fs::write(
+        import_root.path().join("local.xsh"),
+        "[CONNECTION]\r\nHost=10.10.0.1\r\nPort=22\r\n[CONNECTION:AUTHENTICATION]\r\nUserName=ops\r\n",
+    )
+    .unwrap();
+    fs::write(
+        outside.path().join("escaped.xsh"),
+        "[CONNECTION]\r\nHost=10.99.99.99\r\nPort=22\r\n[CONNECTION:AUTHENTICATION]\r\nUserName=root\r\n",
+    )
+    .unwrap();
+
+    let linked_dir = import_root.path().join("linked");
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                &linked_dir.to_string_lossy(),
+                &outside.path().to_string_lossy(),
+            ])
+            .status()
+            .expect("create NTFS directory junction");
+        assert!(status.success(), "mklink /J must succeed");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(outside.path(), &linked_dir).expect("create symlink dir");
+    }
+
+    let report = parse_xshell_directory(import_root.path());
+    assert_eq!(
+        report.hosts.len(),
+        1,
+        "must only import local.xsh and never traverse symlink/NTFS junction"
+    );
+    assert_eq!(report.hosts[0].hostname, "10.10.0.1");
+}

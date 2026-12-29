@@ -71,18 +71,14 @@ use rune::{
     PointerButton, PointerPress, ScrollSpec, TextStyle, Titlebar, Transition, Tx, TxHandler, Vec2,
     Waker, col, el, icon, row, spacer, text,
 };
-use rune_kit::diff::DiffView;
 use rune_kit::shell::{
     SplitView, TabItem, TabItemStatus, TabOrientation, TabReorder, TabStrip, TabTearOut,
     TearOutSpec,
 };
-use rune_kit::{
-    Cell, Spinner, SplitAxis as KitSplitAxis, SplitPane, Table, TableColumn, TextInput,
-};
+use rune_kit::{Spinner, SplitAxis as KitSplitAxis, SplitPane, TextInput};
 use ssh_core::TransportSessionState;
 use vt_core::{MouseButton, TerminalKey, TerminalModifiers};
 
-use crate::fleet_view::{FleetReportExport, FleetReportFormat};
 use crate::tick::{FrameCtx, TickInput, run_tick};
 use crate::ui_overlays::{
     ContextMenuAction, ContextMenuEntry, ContextMenuState, DeleteConfirmState, PendingDeleteTarget,
@@ -345,6 +341,7 @@ impl DesktopApp {
         app_state.transport_state = TransportSessionState::Connecting;
         let env = host.summary().environment;
         app_state.active_tokens = app_kit::EnvironmentTokens::for_environment(env, true);
+        tick::sync_initial_pane_locks(&mut app_state, &host);
         Self {
             app_state,
             host,
@@ -398,6 +395,7 @@ impl DesktopApp {
         let mut app_state = AppState::from_layout(&host.workspace_layout());
         app_state.transport_state = TransportSessionState::Connected;
         app_state.vault_status = host.vault_status();
+        tick::sync_initial_pane_locks(&mut app_state, &host);
         Self {
             app_state,
             host,
@@ -430,6 +428,7 @@ impl DesktopApp {
         let mut app_state = AppState::from_layout(&host.workspace_layout());
         app_state.transport_state = TransportSessionState::Connected;
         app_state.vault_status = host.vault_status();
+        tick::sync_initial_pane_locks(&mut app_state, &host);
         Self {
             app_state,
             host,
@@ -455,6 +454,7 @@ impl DesktopApp {
         app_state.transport_state = TransportSessionState::Connecting;
         let env = host.summary().environment;
         app_state.active_tokens = app_kit::EnvironmentTokens::for_environment(env, true);
+        tick::sync_initial_pane_locks(&mut app_state, &host);
         app_state.vault_status = host.vault_status();
         Self {
             app_state,
@@ -529,8 +529,26 @@ impl DesktopApp {
                 AppEvent::ClipboardCopyReady { text, .. } => {
                     tx.copy(text);
                 }
-                AppEvent::ClipboardPasteRequested { .. } => {
-                    tx.request_paste();
+                AppEvent::ClipboardPasteRequested { pane_id } => {
+                    if !self.app_state.vault_status.lock_state.is_unlocked()
+                        || self.app_state.has_blocking_modal()
+                        || self.app_state.shell_ui.context_menu.is_some()
+                    {
+                        continue;
+                    }
+                    tx.read_clipboard(move |app: &mut DesktopApp, content, tx| {
+                        let text = content.text().to_owned();
+                        if text.is_empty()
+                            || !app.app_state.vault_status.lock_state.is_unlocked()
+                            || app.app_state.has_blocking_modal()
+                            || app.app_state.shell_ui.context_menu.is_some()
+                            || app.app_state.focused_pane_id() != Some(pane_id)
+                        {
+                            return;
+                        }
+                        tx.focus(feature_terminal_surface::pane_viewport_key(pane_id), false);
+                        app.dispatch_input(TickInput::TerminalPanePaste { pane_id, text }, tx);
+                    });
                 }
                 AppEvent::OpenExternalUrlRequested { url } => {
                     let _ = tx.open_url(&url);
@@ -550,12 +568,27 @@ impl DesktopApp {
                         handle.close();
                     }
                 }
+                AppEvent::PtyBackpressure { pane_id } => {
+                    // Backpressure counters are accounted synchronously inside `tick.rs`
+                    // (`enqueue_pending_pty_outbound` for outbound PTY and
+                    // `drain_tmux_backpressure_drops` for inbound `tmux -CC`), so do not
+                    // double-increment here. Surface the notice if not already displayed.
+                    if self.app_state.terminal_notice.is_none() {
+                        self.app_state.terminal_notice = Some(tick::TerminalErgonomicsNotice {
+                            pane_id,
+                            tone: tick::TerminalNoticeTone::Warning,
+                            badge: "输出背压".to_owned(),
+                            message: "该窗格输出速率超过渲染上限，已省略部分积压输出以保持界面流畅"
+                                .to_owned(),
+                            created_at_secs: self.last_now,
+                        });
+                    }
+                }
                 AppEvent::PaneSnapshotUpdated { .. }
                 | AppEvent::PaneTitleChanged { .. }
                 | AppEvent::PaneCwdChanged { .. }
                 | AppEvent::PaneBell { .. }
                 | AppEvent::PaneCommandFinished { .. }
-                | AppEvent::PtyBackpressure { .. }
                 | AppEvent::PtyDisconnected { .. }
                 | AppEvent::QuickConnectRequested
                 | AppEvent::HostPaneOpened { .. }
@@ -1004,6 +1037,13 @@ impl DesktopApp {
                 }
             }
             ContextMenuAction::PanePaste(pane_id) => {
+                if let Some(surface) = self.app_state.terminal_mut(pane_id) {
+                    surface.set_find_input_focused(false);
+                }
+                self.app_state.sftp.blur_inline_inputs();
+                self.app_state.snippets.set_input_focused(false);
+                self.app_state.ai_assistant.composer_focused = false;
+                self.app_state.fleet_ui.focused_input = None;
                 self.dispatch_input(TickInput::Command(AppCommand::FocusPane(pane_id)), tx);
                 self.dispatch_input(
                     TickInput::Command(AppCommand::RequestClipboardPaste { pane_id }),
@@ -1456,6 +1496,15 @@ pub fn poll(app: &mut DesktopApp, now: f64, tx: &mut Tx) -> bool {
 }
 
 pub fn on_key(app: &mut DesktopApp, event: &KeyEvent, tx: &mut Tx) -> bool {
+    on_key_with_scope(app, event, tx, false)
+}
+
+pub(crate) fn on_key_with_scope(
+    app: &mut DesktopApp,
+    event: &KeyEvent,
+    tx: &mut Tx,
+    detached: bool,
+) -> bool {
     let Some((key, mods)) = translate_rune_key(event) else {
         return false;
     };
@@ -1465,7 +1514,12 @@ pub fn on_key(app: &mut DesktopApp, event: &KeyEvent, tx: &mut Tx) -> bool {
         .is_some_and(feature_terminal_surface::TerminalSurfaceState::is_find_capturing);
     let is_find_shortcut = (mods.ctrl && mods.shift || mods.super_key)
         && matches!(&key, vt_core::TerminalKey::Text(s) if s.eq_ignore_ascii_case("f"));
-    app.dispatch_input(TickInput::Key { key, mods }, tx);
+    let input = if detached {
+        TickInput::DetachedKey { key, mods }
+    } else {
+        TickInput::Key { key, mods }
+    };
+    app.dispatch_input(input, tx);
     let now_find_capturing = app
         .app_state
         .focused_terminal()
@@ -1492,13 +1546,8 @@ pub fn on_key(app: &mut DesktopApp, event: &KeyEvent, tx: &mut Tx) -> bool {
 /// currently owns text focus.
 pub fn on_key_capture(app: &mut DesktopApp, event: &KeyEvent, tx: &mut Tx) -> bool {
     let agent_sign_modal = app.app_state.auth_dialog.is_agent_sign_request_open();
-    let escape_on_confirm_modal = event.key == Key::Escape
-        && (app.app_state.audit_view.open
-            || app.app_state.auth_dialog.is_open()
-            || app.app_state.shell_ui.plugin_trust_dialog.is_some()
-            || app.app_state.shell_ui.delete_confirm.is_some()
-            || app.app_state.shell_ui.update_restart_confirm.is_some()
-            || app.app_state.shell_ui.workspace_preset_modal.is_some());
+    let escape_on_confirm_modal =
+        event.key == Key::Escape && app.app_state.has_escape_capturing_modal();
     if tx.text_focused() && !escape_on_confirm_modal && !agent_sign_modal {
         return false;
     }
@@ -2413,12 +2462,10 @@ pub(crate) fn build_pane_element(
         })),
         on_clear: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
             app.dispatch_input(
-                TickInput::Command(AppCommand::SendPtyBytes {
-                    pane_id,
-                    bytes: bytes::Bytes::from_static(b"\x0c"),
-                }),
+                TickInput::Command(AppCommand::ClearPaneBuffer { pane_id }),
                 tx,
             );
+            tx.instant();
         })),
         on_split: Some(TxHandler::new(move |app: &mut DesktopApp, tx: &mut Tx| {
             app.dispatch_input(
@@ -2530,8 +2577,10 @@ pub(crate) fn build_pane_element(
                         },
                     },
                     ContextMenuEntry::Action {
-                        label: if app.app_state.is_pane_read_only_locked(pane_id) {
+                        label: if app.app_state.is_pane_write_locked(pane_id, app.last_now) {
                             "解除只读锁定".to_owned()
+                        } else if app.app_state.is_pane_read_only_locked(pane_id) {
+                            "立即重新锁定只读".to_owned()
                         } else {
                             "锁定为只读".to_owned()
                         },
@@ -3077,1266 +3126,6 @@ pub(crate) fn build_split_tree(
     }
 }
 
-fn fleet_filter_chip(
-    key: String,
-    label: &str,
-    active: bool,
-    tokens: &EnvironmentTokens,
-    on_press: impl Fn(&mut DesktopApp, &mut Tx) + 'static,
-) -> El {
-    el().key(key)
-        .role("button")
-        .label(format!("筛选 {label}"))
-        .h(22.0)
-        .px(7.0)
-        .radius(5.0)
-        .items_center()
-        .justify_center()
-        .fill(if active {
-            tokens.active_bg
-        } else {
-            Color::TRANSPARENT
-        })
-        .border(
-            1.0,
-            if active {
-                tokens.border_strong
-            } else {
-                Color::TRANSPARENT
-            },
-        )
-        .hover_fill(tokens.hover_bg)
-        .on_press(on_press)
-        .child(
-            text(label.to_owned())
-                .font(TextStyle::new(10.5, if active { 600.0 } else { 400.0 }))
-                .color(if active {
-                    tokens.terminal_fg
-                } else {
-                    tokens.fg_secondary
-                })
-                .single_line(),
-        )
-}
-
-fn fleet_config_input(
-    key: &'static str,
-    placeholder: &'static str,
-    edit: &rune::TextEdit,
-    field: fn(&mut DesktopApp) -> &mut rune::TextEdit,
-    tokens: &EnvironmentTokens,
-) -> El {
-    let input = TextInput::new(edit)
-        .placeholder(placeholder)
-        .plain()
-        .width(None)
-        .height(22.0)
-        .text_style(TextStyle::new(11.0, 400.0).mono().lh(15.0))
-        .on_edit(field)
-        .build(&tokens.kit);
-    row()
-        .key(key)
-        .w_full()
-        .h(26.0)
-        .px(7.0)
-        .items_center()
-        .radius(5.0)
-        .fill(tokens.chrome_bg)
-        .border(1.0, tokens.border_hairline)
-        .child(el().w(0.0).grow(1.0).min_w(0.0).child(input))
-}
-
-fn fleet_host_badge(environment: Environment) -> (&'static str, &'static str) {
-    match environment {
-        Environment::Dev => ("开发", "DEV"),
-        Environment::Staging => ("预发", "STAGING"),
-        Environment::Prod => ("生产", "PROD"),
-    }
-}
-
-fn build_fleet_results_panel(app: &DesktopApp, tokens: &EnvironmentTokens) -> El {
-    let all_hosts = app.host.host_summaries();
-    let groups = app.host.group_summaries();
-    let hosts = app
-        .app_state
-        .fleet_ui
-        .visible_hosts(&all_hosts)
-        .into_iter()
-        .cloned()
-        .collect::<Vec<_>>();
-    let visible_ids = hosts.iter().map(|host| host.host_id).collect::<Vec<_>>();
-    let selected_count = app.app_state.fleet_ui.selected_hosts.len();
-
-    let filter_input = TextInput::new(&app.app_state.fleet_ui.filter_edit)
-        .placeholder("按名称、地址或标签搜索主机")
-        .plain()
-        .width(None)
-        .height(24.0)
-        .text_style(TextStyle::new(11.5, 400.0).lh(18.0))
-        .on_edit(|app: &mut DesktopApp| &mut app.app_state.fleet_ui.filter_edit)
-        .on_change(|_app: &mut DesktopApp, tx: &mut Tx| tx.instant())
-        .build(&tokens.kit)
-        .key("vard-fleet-filter-input");
-    let filter_box = row()
-        .w_full()
-        .h(28.0)
-        .px(8.0)
-        .items_center()
-        .radius(6.0)
-        .fill(tokens.chrome_bg)
-        .border(1.0, tokens.border_hairline)
-        .child(el().w(0.0).grow(1.0).min_w(0.0).child(filter_input));
-
-    let mut env_row = row().w_full().gap(2.0).items_center().child(
-        text("环境")
-            .font(TextStyle::new(10.5, 500.0))
-            .color(tokens.fg_muted),
-    );
-    for (env, label, suffix) in [
-        (None, "全部", "all"),
-        (Some(Environment::Dev), "开发", "dev"),
-        (Some(Environment::Staging), "预发", "staging"),
-        (Some(Environment::Prod), "生产", "prod"),
-    ] {
-        let active = app.app_state.fleet_ui.environment_filter == env;
-        env_row = env_row.child(fleet_filter_chip(
-            format!("vard-fleet-env-filter-{suffix}"),
-            label,
-            active,
-            tokens,
-            move |app, tx| {
-                app.app_state.fleet_ui.environment_filter = env;
-                tx.instant();
-            },
-        ));
-    }
-
-    let mut group_row = row().w_full().gap(2.0).items_center().child(
-        text("分组")
-            .font(TextStyle::new(10.5, 500.0))
-            .color(tokens.fg_muted),
-    );
-    let all_groups_active = app.app_state.fleet_ui.group_filter.is_none();
-    group_row = group_row.child(fleet_filter_chip(
-        "vard-fleet-group-filter-all".to_owned(),
-        "全部",
-        all_groups_active,
-        tokens,
-        |app, tx| {
-            app.app_state.fleet_ui.group_filter = None;
-            tx.instant();
-        },
-    ));
-    for group in groups.iter().take(5) {
-        let group_id = group.id;
-        let active = app.app_state.fleet_ui.group_filter == Some(group_id);
-        group_row = group_row.child(fleet_filter_chip(
-            format!("vard-fleet-group-filter-{}", group_id.0),
-            &group.name,
-            active,
-            tokens,
-            move |app, tx| {
-                app.app_state.fleet_ui.group_filter = Some(group_id);
-                tx.instant();
-            },
-        ));
-    }
-
-    let mut host_list = col().w_full().gap(1.0).max_h(107.0).scroll(ScrollSpec {
-        stick_bottom: false,
-    });
-    for host in &hosts {
-        let host_id = host.host_id;
-        let selected = app.app_state.fleet_ui.selected(host_id);
-        let env_badge = EnvironmentTokens::badge_for(host.environment, tokens.dark);
-        let (env_label, _) = fleet_host_badge(host.environment);
-        host_list = host_list.child(
-            row()
-                .key(format!("vard-fleet-target-{}", host_id.0))
-                .role("checkbox")
-                .label(format!("选择主机 {}", host.label))
-                .w_full()
-                .h(26.0)
-                .px(6.0)
-                .gap(7.0)
-                .items_center()
-                .radius(5.0)
-                .fill(if selected {
-                    tokens.active_bg
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover_fill(tokens.hover_bg)
-                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
-                    app.dispatch_input(
-                        TickInput::Command(AppCommand::ToggleFleetHost(host_id)),
-                        tx,
-                    );
-                })
-                .child(
-                    el().size(16.0, 16.0)
-                        .radius(4.0)
-                        .fill(if selected {
-                            tokens.switch_on_bg
-                        } else {
-                            tokens.chrome_bg
-                        })
-                        .border(
-                            1.0,
-                            if selected {
-                                tokens.switch_on_bg
-                            } else {
-                                tokens.border_strong
-                            },
-                        )
-                        .items_center()
-                        .justify_center()
-                        .child(if selected {
-                            icon(&icons::CHECK, 9.0).color(Color::srgb(0xFFFFFF))
-                        } else {
-                            el().size(0.0, 0.0)
-                        }),
-                )
-                .child(
-                    text(host.label.clone())
-                        .key(format!("vard-fleet-target-label-{}", host_id.0))
-                        .font(TextStyle::new(11.5, if selected { 500.0 } else { 400.0 }))
-                        .color(tokens.terminal_fg)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate()
-                        .shrink(),
-                )
-                .child(
-                    el().px(5.0).py(1.5).radius(4.0).fill(env_badge.bg).child(
-                        text(env_label)
-                            .font(TextStyle::new(9.5, 500.0))
-                            .color(env_badge.fg)
-                            .single_line(),
-                    ),
-                ),
-        );
-    }
-
-    let select_all_ids = visible_ids.clone();
-    let selection_row = row()
-        .w_full()
-        .gap(4.0)
-        .items_center()
-        .child(
-            el().key("vard-fleet-select-all")
-                .role("button")
-                .label("全选当前筛选主机")
-                .h(22.0)
-                .px(8.0)
-                .radius(5.0)
-                .items_center()
-                .fill(tokens.chrome_bg)
-                .border(1.0, tokens.border_hairline)
-                .hover_fill(tokens.hover_bg)
-                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
-                    app.app_state.fleet_ui.select_all(&select_all_ids);
-                    tx.instant();
-                })
-                .child(
-                    text("全选")
-                        .font(TextStyle::new(10.5, 500.0))
-                        .color(tokens.fg_secondary),
-                ),
-        )
-        .child(
-            el().key("vard-fleet-clear-selection")
-                .role("button")
-                .label("清除主机选择")
-                .h(22.0)
-                .px(8.0)
-                .radius(5.0)
-                .items_center()
-                .fill(tokens.chrome_bg)
-                .border(1.0, tokens.border_hairline)
-                .hover_fill(tokens.hover_bg)
-                .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
-                    app.app_state.fleet_ui.clear_selection();
-                    tx.instant();
-                })
-                .child(
-                    text("清除")
-                        .font(TextStyle::new(10.5, 500.0))
-                        .color(tokens.fg_secondary),
-                ),
-        )
-        .child(spacer())
-        .child(
-            el().px(7.0)
-                .py(2.0)
-                .radius(4.0)
-                .fill(if selected_count > 0 {
-                    tokens.active_bg
-                } else {
-                    tokens.chrome_bg
-                })
-                .child(
-                    text(format!("已选 {selected_count} 台"))
-                        .font(TextStyle::new(
-                            10.0,
-                            if selected_count > 0 { 600.0 } else { 400.0 },
-                        ))
-                        .color(if selected_count > 0 {
-                            tokens.terminal_fg
-                        } else {
-                            tokens.fg_muted
-                        }),
-                ),
-        );
-
-    let mut host_section = col()
-        .w_full()
-        .gap(5.0)
-        .px(10.0)
-        .py(7.0)
-        .radius(8.0)
-        .fill(tokens.surface_bg)
-        .border(1.0, tokens.border_hairline)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(6.0)
-                .child(
-                    text("选择主机")
-                        .font(TextStyle::new(12.0, 600.0))
-                        .color(tokens.terminal_fg),
-                )
-                .child(spacer())
-                .child(
-                    text(format!("{} 台可选", hosts.len()))
-                        .font(TextStyle::new(10.0, 400.0))
-                        .color(tokens.fg_muted),
-                ),
-        )
-        .child(filter_box)
-        .child(env_row);
-    if !groups.is_empty() {
-        host_section = host_section.child(group_row);
-    }
-    host_section = host_section.child(host_list).child(selection_row);
-
-    let snippets = app.host.snippet_summaries();
-    let mut snippet_row = row().w_full().gap(4.0).items_center().child(
-        text("片段")
-            .font(TextStyle::new(10.5, 500.0))
-            .color(tokens.fg_muted),
-    );
-    for snippet in snippets.iter().take(4) {
-        let snippet_id = snippet.id;
-        let active = app.app_state.fleet_ui.selected_snippet == Some(snippet_id);
-        snippet_row = snippet_row.child(
-            el().key(format!("vard-fleet-snippet-{}", snippet_id.0))
-                .role("button")
-                .label(format!("使用片段 {}", snippet.name))
-                .h(24.0)
-                .px(7.0)
-                .radius(5.0)
-                .items_center()
-                .fill(if active {
-                    tokens.active_bg
-                } else {
-                    tokens.chrome_bg
-                })
-                .border(
-                    1.0,
-                    if active {
-                        tokens.border_strong
-                    } else {
-                        tokens.border_hairline
-                    },
-                )
-                .hover_fill(tokens.hover_bg)
-                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
-                    let snippets = app.host.snippet_summaries();
-                    if let Some(snippet) = snippets.iter().find(|s| s.id == snippet_id) {
-                        app.app_state.fleet_ui.select_snippet(snippet);
-                        tx.instant();
-                    }
-                })
-                .child(
-                    text(snippet.name.clone())
-                        .font(TextStyle::new(10.5, if active { 500.0 } else { 400.0 }))
-                        .color(if active {
-                            tokens.terminal_fg
-                        } else {
-                            tokens.fg_secondary
-                        })
-                        .single_line(),
-                ),
-        );
-    }
-
-    let variable_inputs = app
-        .app_state
-        .fleet_ui
-        .snippet_variables
-        .iter()
-        .map(|(name, edit)| {
-            let variable_name = name.clone();
-            let input = TextInput::new(edit)
-                .placeholder(format!("输入变量 {name} 的值"))
-                .plain()
-                .width(None)
-                .height(24.0)
-                .text_style(TextStyle::new(11.5, 400.0).lh(18.0))
-                .on_edit(move |app: &mut DesktopApp| {
-                    let index = app
-                        .app_state
-                        .fleet_ui
-                        .snippet_variables
-                        .iter()
-                        .position(|(key, _)| key == &variable_name)
-                        .expect("snippet variable");
-                    &mut app.app_state.fleet_ui.snippet_variables[index].1
-                })
-                .build(&tokens.kit);
-            row()
-                .w_full()
-                .h(28.0)
-                .px(8.0)
-                .items_center()
-                .radius(6.0)
-                .fill(tokens.chrome_bg)
-                .border(1.0, tokens.border_hairline)
-                .child(el().w(0.0).grow(1.0).min_w(0.0).child(input))
-        })
-        .collect::<Vec<_>>();
-
-    let command_input = TextInput::new(&app.app_state.fleet_ui.command_edit)
-        .placeholder("输入要在选中主机上执行的命令")
-        .plain()
-        .width(None)
-        .height(24.0)
-        .text_style(TextStyle::new(11.5, 400.0).mono().lh(18.0))
-        .on_edit(|app: &mut DesktopApp| &mut app.app_state.fleet_ui.command_edit)
-        .on_change(|app: &mut DesktopApp, tx: &mut Tx| {
-            app.app_state.fleet_ui.clear_snippet();
-            tx.instant();
-        })
-        .build(&tokens.kit);
-    let command_box = row()
-        .key("vard-fleet-command-input")
-        .w_full()
-        .h(30.0)
-        .px(8.0)
-        .items_center()
-        .radius(6.0)
-        .fill(tokens.chrome_bg)
-        .border(1.0, tokens.border_hairline)
-        .child(el().w(0.0).grow(1.0).min_w(0.0).child(command_input));
-
-    let concurrency_input = fleet_config_input(
-        "vard-fleet-concurrency-input",
-        "4",
-        &app.app_state.fleet_ui.concurrency_edit,
-        |app| &mut app.app_state.fleet_ui.concurrency_edit,
-        tokens,
-    );
-    let timeout_input = fleet_config_input(
-        "vard-fleet-timeout-input",
-        "30",
-        &app.app_state.fleet_ui.timeout_secs_edit,
-        |app| &mut app.app_state.fleet_ui.timeout_secs_edit,
-        tokens,
-    );
-    let output_limit_input = fleet_config_input(
-        "vard-fleet-output-limit-input",
-        "256",
-        &app.app_state.fleet_ui.output_kib_edit,
-        |app| &mut app.app_state.fleet_ui.output_kib_edit,
-        tokens,
-    );
-    let execution_settings_row = row()
-        .w_full()
-        .gap(6.0)
-        .items_end()
-        .child(
-            col()
-                .w(0.0)
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    text("并发")
-                        .font(TextStyle::new(10.0, 500.0))
-                        .color(tokens.fg_muted),
-                )
-                .child(concurrency_input),
-        )
-        .child(
-            col()
-                .w(0.0)
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    text("超时(秒)")
-                        .font(TextStyle::new(10.0, 500.0))
-                        .color(tokens.fg_muted),
-                )
-                .child(timeout_input),
-        )
-        .child(
-            col()
-                .w(0.0)
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(2.0)
-                .child(
-                    text("输出上限(KiB)")
-                        .font(TextStyle::new(10.0, 500.0))
-                        .color(tokens.fg_muted),
-                )
-                .child(output_limit_input),
-        );
-
-    let selected_ids = app
-        .app_state
-        .fleet_ui
-        .selected_hosts
-        .iter()
-        .copied()
-        .collect::<Vec<_>>();
-    let run_button = el()
-        .key("vard-fleet-run")
-        .role("button")
-        .label("启动批量执行")
-        .h(28.0)
-        .px(12.0)
-        .radius(6.0)
-        .items_center()
-        .justify_center()
-        .fill(tokens.btn_primary_bg)
-        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
-            let snippets = app.host.snippet_summaries();
-            let command = match app.app_state.fleet_ui.resolved_command(&snippets) {
-                Ok(command) => command,
-                Err(err) => {
-                    app.app_state.fleet_ui.notice = Some(err);
-                    tx.instant();
-                    return;
-                }
-            };
-            app.dispatch_input(
-                TickInput::Command(AppCommand::StartFleetBatch {
-                    command,
-                    host_ids: selected_ids.clone(),
-                }),
-                tx,
-            );
-        })
-        .child(
-            text("启动批量执行")
-                .font(TextStyle::new(11.5, 600.0))
-                .color(tokens.btn_primary_fg)
-                .single_line(),
-        );
-    let cancel_run_button = el()
-        .key("vard-fleet-cancel-run")
-        .role("button")
-        .label("取消全部批量任务")
-        .h(28.0)
-        .px(10.0)
-        .radius(6.0)
-        .items_center()
-        .justify_center()
-        .fill(tokens.chrome_bg)
-        .border(1.0, tokens.border_hairline)
-        .hover_fill(tokens.hover_bg)
-        .on_press(TxHandler::new(|app: &mut DesktopApp, tx: &mut Tx| {
-            app.dispatch_input(TickInput::Command(AppCommand::CancelFleetRun), tx);
-        }))
-        .child(
-            text("取消全部")
-                .font(TextStyle::new(11.0, 500.0))
-                .color(tokens.fg_secondary)
-                .single_line(),
-        );
-    let export_button = |label: &'static str, format: FleetReportFormat| {
-        el().key(format!("vard-fleet-export-{}", label))
-            .role("button")
-            .label(label)
-            .h(22.0)
-            .px(7.0)
-            .radius(5.0)
-            .items_center()
-            .justify_center()
-            .fill(tokens.chrome_bg)
-            .border(1.0, tokens.border_hairline)
-            .hover_fill(tokens.hover_bg)
-            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
-                open_fleet_export_save_dialog(app, format, tx);
-            })
-            .child(
-                text(label)
-                    .font(TextStyle::new(10.5, 500.0))
-                    .color(tokens.fg_secondary)
-                    .single_line(),
-            )
-    };
-
-    let mut command_section = col()
-        .w_full()
-        .gap(6.0)
-        .px(10.0)
-        .py(7.0)
-        .radius(8.0)
-        .fill(tokens.surface_bg)
-        .border(1.0, tokens.border_hairline)
-        .child(
-            row()
-                .w_full()
-                .items_center()
-                .gap(6.0)
-                .child(
-                    text("执行命令")
-                        .font(TextStyle::new(12.0, 600.0))
-                        .color(tokens.terminal_fg),
-                )
-                .child(spacer())
-                .child(
-                    text("命令防护已启用")
-                        .font(TextStyle::new(10.0, 400.0))
-                        .color(tokens.fg_muted),
-                ),
-        );
-    if !snippets.is_empty() {
-        command_section = command_section.child(snippet_row);
-    }
-    command_section = command_section.child(command_box);
-    for variable_input in variable_inputs {
-        command_section = command_section.child(variable_input);
-    }
-    command_section = command_section
-        .child(execution_settings_row)
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .items_center()
-                .child(el().w(0.0).grow(1.0).min_w(0.0).child(run_button))
-                .child(cancel_run_button),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(4.0)
-                .items_center()
-                .child(
-                    text("导出脱敏报告")
-                        .font(TextStyle::new(10.5, 500.0))
-                        .color(tokens.fg_muted),
-                )
-                .child(spacer())
-                .child(export_button("JSON", FleetReportFormat::Json))
-                .child(export_button("CSV", FleetReportFormat::Csv))
-                .child(export_button("Markdown", FleetReportFormat::Markdown)),
-        );
-    if let Some(notice) = &app.app_state.fleet_ui.notice {
-        command_section = command_section.child(
-            el().w_full()
-                .px(8.0)
-                .py(6.0)
-                .radius(5.0)
-                .fill(tokens.active_bg)
-                .child(
-                    text(notice.clone())
-                        .font(TextStyle::new(10.5, 400.0).lh(15.0))
-                        .color(tokens.fg_secondary)
-                        .w_full()
-                        .wrap(),
-                ),
-        );
-    }
-
-    let controls = col()
-        .w_full()
-        .gap(6.0)
-        .px(10.0)
-        .py(8.0)
-        .child(host_section)
-        .child(command_section);
-
-    let results_area = if app.app_state.fleet_results.rows().is_empty() {
-        col().w_full().grow(1.0).min_h(0.0).px(10.0).pb(8.0).child(
-            col()
-                .w_full()
-                .grow(1.0)
-                .min_h(120.0)
-                .gap(4.0)
-                .items_center()
-                .justify_center()
-                .radius(8.0)
-                .fill(tokens.surface_bg)
-                .border(1.0, tokens.border_hairline)
-                .child(
-                    text("暂无执行结果")
-                        .font(TextStyle::new(12.0, 500.0))
-                        .color(tokens.fg_secondary),
-                )
-                .child(
-                    text("选择主机并运行命令后，结果会显示在这里。")
-                        .font(TextStyle::new(10.5, 400.0))
-                        .color(tokens.fg_muted),
-                ),
-        )
-    } else {
-        let table_tokens = tokens.clone();
-        let cell_tokens = tokens.clone();
-        let results_table = Table::new(
-            |app: &DesktopApp| app.app_state.fleet_results.table(),
-            |app: &mut DesktopApp| app.app_state.fleet_results.table_mut(),
-            |app: &DesktopApp| app.app_state.fleet_results.rows().len(),
-            |app: &DesktopApp, index| {
-                Cow::Owned(
-                    app.app_state.fleet_results.rows()[index]
-                        .host_id
-                        .0
-                        .to_string(),
-                )
-            },
-        )
-        .key("vard-fleet-results-table")
-        .column(TableColumn::new("host", "主机").flex(1.0).min(130.0))
-        .column(TableColumn::new("status", "状态").width(52.0).min(48.0))
-        .column(TableColumn::new("exit", "退出").width(52.0).min(48.0))
-        .column(TableColumn::new("elapsed", "耗时").width(52.0).min(48.0))
-        .column(TableColumn::new("action", "操作").width(56.0).min(52.0))
-        .cell(move |app: &DesktopApp, index, col_id| {
-            let Some(result) = app.app_state.fleet_results.rows().get(index) else {
-                return Cell::text("");
-            };
-            match col_id {
-                "host" => {
-                    let env_badge =
-                        EnvironmentTokens::badge_for(result.environment, cell_tokens.dark);
-                    Cell::el(
-                        row()
-                            .w_full()
-                            .min_w(0.0)
-                            .gap(5.0)
-                            .items_center()
-                            .child(el().size(6.0, 6.0).radius(3.0).fill(env_badge.dot))
-                            .child(
-                                text(result.host_label.clone())
-                                    .key(format!("vard-fleet-result-host-{}", result.host_id.0))
-                                    .font(TextStyle::new(11.0, 500.0))
-                                    .color(cell_tokens.terminal_fg)
-                                    .truncate()
-                                    .shrink(),
-                            ),
-                    )
-                }
-                "status" => {
-                    let (label, color) = match result.status {
-                        app_kernel::FleetRunStatus::Queued => ("排队", cell_tokens.fg_muted),
-                        app_kernel::FleetRunStatus::Running => ("执行", cell_tokens.fg_secondary),
-                        app_kernel::FleetRunStatus::Succeeded => ("成功", cell_tokens.ok_fg),
-                        app_kernel::FleetRunStatus::Failed => ("失败", cell_tokens.err_fg),
-                        app_kernel::FleetRunStatus::TimedOut => ("超时", cell_tokens.warn_fg),
-                        app_kernel::FleetRunStatus::Cancelled => ("取消", cell_tokens.fg_muted),
-                    };
-                    Cell::text(label).color(color)
-                }
-                "exit" => {
-                    let (label, color) = match result.exit_code {
-                        Some(0) => ("0".to_owned(), cell_tokens.fg_secondary),
-                        Some(code) => (code.to_string(), cell_tokens.err_fg),
-                        None => ("—".to_owned(), cell_tokens.fg_muted),
-                    };
-                    Cell::text(label).mono().color(color)
-                }
-                "elapsed" => Cell::text(if result.elapsed_ms >= 1_000 {
-                    format!("{:.1}s", result.elapsed_ms as f64 / 1_000.0)
-                } else {
-                    format!("{}ms", result.elapsed_ms)
-                })
-                .mono()
-                .color(cell_tokens.fg_muted),
-                "action" if result.status == app_kernel::FleetRunStatus::Running => {
-                    let host_id = result.host_id;
-                    Cell::el(
-                        el().key(format!("vard-fleet-cancel-{}", host_id.0))
-                            .role("button")
-                            .label("取消该主机")
-                            .h(22.0)
-                            .px(6.0)
-                            .radius(4.0)
-                            .items_center()
-                            .justify_center()
-                            .fill(cell_tokens.chrome_bg)
-                            .border(1.0, cell_tokens.border_hairline)
-                            .hover_fill(cell_tokens.hover_bg)
-                            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
-                                app.dispatch_input(
-                                    TickInput::Command(AppCommand::CancelFleetHost { host_id }),
-                                    tx,
-                                );
-                            })
-                            .child(
-                                text("取消")
-                                    .font(TextStyle::new(10.5, 500.0))
-                                    .color(cell_tokens.fg_secondary),
-                            ),
-                    )
-                }
-                "action" => {
-                    let host_id = result.host_id;
-                    Cell::el(
-                        el().key(format!("vard-fleet-diff-select-{}", host_id.0))
-                            .role("button")
-                            .label("选择对比主机")
-                            .h(22.0)
-                            .px(6.0)
-                            .radius(4.0)
-                            .items_center()
-                            .justify_center()
-                            .fill(cell_tokens.chrome_bg)
-                            .border(1.0, cell_tokens.border_hairline)
-                            .hover_fill(cell_tokens.hover_bg)
-                            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
-                                app.app_state.fleet_results.choose_diff_host(host_id);
-                                tx.instant();
-                            })
-                            .child(
-                                text("对比")
-                                    .font(TextStyle::new(10.5, 600.0))
-                                    .color(cell_tokens.switch_on_bg),
-                            ),
-                    )
-                }
-                _ => Cell::text(""),
-            }
-        })
-        .on_select(|app: &mut DesktopApp, row_id, tx| {
-            if let Ok(id) = row_id.parse::<u64>() {
-                app.app_state.fleet_results.toggle_output(id);
-                tx.instant();
-            }
-        })
-        .build(app, &table_tokens.kit)
-        .grow(1.0)
-        .min_h(118.0);
-        let table_frame = col()
-            .w_full()
-            .grow(1.0)
-            .min_h(118.0)
-            .radius(8.0)
-            .fill(tokens.surface_bg)
-            .border(1.0, tokens.border_hairline)
-            .clip_soft(8.0)
-            .child(results_table);
-
-        let rows = app.app_state.fleet_results.rows();
-        let mut list = col()
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .gap(6.0)
-            .px(10.0)
-            .pb(8.0)
-            .child(
-                row()
-                    .w_full()
-                    .items_center()
-                    .gap(6.0)
-                    .child(
-                        text("执行结果")
-                            .font(TextStyle::new(12.0, 600.0))
-                            .color(tokens.terminal_fg),
-                    )
-                    .child(spacer())
-                    .child(
-                        text(format!("{} 台", rows.len()))
-                            .font(TextStyle::new(10.0, 400.0))
-                            .color(tokens.fg_muted),
-                    ),
-            )
-            .child(table_frame);
-
-        let mut extras: Vec<El> = Vec::new();
-        for result in rows {
-            if !app
-                .app_state
-                .fleet_results
-                .output_expanded(result.host_id.0)
-            {
-                continue;
-            }
-            let env_badge = EnvironmentTokens::badge_for(result.environment, tokens.dark);
-            let mut output_card = col()
-                .key(format!("vard-fleet-output-{}", result.host_id.0))
-                .w_full()
-                .gap(3.0)
-                .px(9.0)
-                .py(7.0)
-                .radius(6.0)
-                .fill(tokens.chrome_bg)
-                .border(1.0, tokens.border_hairline)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(5.0)
-                        .items_center()
-                        .child(el().size(6.0, 6.0).radius(3.0).fill(env_badge.dot))
-                        .child(
-                            text(result.host_label.clone())
-                                .font(TextStyle::new(11.0, 500.0))
-                                .color(tokens.terminal_fg),
-                        )
-                        .child(spacer())
-                        .child(
-                            text(if result.stdout_truncated {
-                                "标准输出 · 已截断"
-                            } else {
-                                "标准输出"
-                            })
-                            .font(TextStyle::new(9.5, 400.0))
-                            .color(tokens.fg_muted),
-                        ),
-                )
-                .child(
-                    text(if result.stdout.is_empty() {
-                        "（无输出）".to_owned()
-                    } else {
-                        result.stdout.clone()
-                    })
-                    .font(TextStyle::new(10.0, 400.0).mono().lh(15.0))
-                    .color(tokens.terminal_fg)
-                    .w_full()
-                    .wrap(),
-                );
-            if !result.stderr.is_empty() {
-                output_card = output_card.child(
-                    text(if result.stderr_truncated {
-                        "错误输出 · 已截断"
-                    } else {
-                        "错误输出"
-                    })
-                    .font(TextStyle::new(9.5, 500.0))
-                    .color(tokens.fg_muted),
-                );
-                output_card = output_card.child(
-                    text(result.stderr.clone())
-                        .font(TextStyle::new(10.0, 400.0).mono().lh(15.0))
-                        .color(tokens.err_fg)
-                        .w_full()
-                        .wrap(),
-                );
-            }
-            extras.push(output_card);
-        }
-        let mut has_diff = false;
-        if let Some((left, right)) = app.app_state.fleet_results.diff_pair() {
-            has_diff = true;
-            let left_label = rows
-                .iter()
-                .find(|row| row.host_id.0 == left)
-                .map(|row| row.host_label.clone())
-                .unwrap_or_else(|| format!("主机 #{left}"));
-            let right_label = rows
-                .iter()
-                .find(|row| row.host_id.0 == right)
-                .map(|row| row.host_label.clone())
-                .unwrap_or_else(|| format!("主机 #{right}"));
-            let diff_view = DiffView::new(
-                |app: &DesktopApp| app.app_state.fleet_results.diff_state(),
-                |app: &mut DesktopApp| app.app_state.fleet_results.diff_state_mut(),
-            )
-            .key("vard-fleet-diff-view")
-            .build(app, &tokens.kit);
-            let diff_mode = app.app_state.fleet_results.diff_mode();
-            extras.push(
-                col()
-                    .w_full()
-                    .h(220.0)
-                    .gap(6.0)
-                    .px(9.0)
-                    .py(8.0)
-                    .radius(6.0)
-                    .fill(tokens.chrome_bg)
-                    .border(1.0, tokens.border_hairline)
-                    .child(
-                        row()
-                            .w_full()
-                            .items_center()
-                            .gap(6.0)
-                            .child(
-                                text(format!("差异对比 · {left_label} 与 {right_label}"))
-                                    .font(TextStyle::new(11.0, 500.0))
-                                    .color(tokens.terminal_fg)
-                                    .grow(1.0)
-                                    .min_w(0.0)
-                                    .truncate(),
-                            )
-                            .child(
-                                el().key("vard-fleet-diff-mode")
-                                    .role("button")
-                                    .label("切换差异视图")
-                                    .h(24.0)
-                                    .px(7.0)
-                                    .radius(5.0)
-                                    .items_center()
-                                    .fill(tokens.active_bg)
-                                    .border(1.0, tokens.border_strong)
-                                    .hover_fill(tokens.hover_bg)
-                                    .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
-                                        app.app_state.fleet_results.toggle_diff_mode();
-                                        tx.instant();
-                                    })
-                                    .child(
-                                        text(match diff_mode {
-                                            rune_kit::diff::DiffMode::Split => "并排",
-                                            rune_kit::diff::DiffMode::Unified => "统一",
-                                        })
-                                        .font(TextStyle::new(10.5, 500.0))
-                                        .color(tokens.terminal_fg),
-                                    ),
-                            ),
-                    )
-                    .child(diff_view),
-            );
-        }
-        if !extras.is_empty() {
-            let mut extras_col = col()
-                .key("vard-fleet-results-details")
-                .w_full()
-                .max_h(if has_diff { 230.0 } else { 140.0 })
-                .gap(6.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                });
-            for extra in extras {
-                extras_col = extras_col.child(extra);
-            }
-            list = list.child(extras_col);
-        }
-        list
-    };
-
-    col()
-        .w_full()
-        .h_full()
-        .min_w(0.0)
-        .min_h(0.0)
-        .fill(tokens.chrome_bg)
-        .child(controls)
-        .child(results_area)
-}
-
-fn build_fleet_confirm_overlay(
-    app: &DesktopApp,
-    tokens: &EnvironmentTokens,
-    overlays: &mut Vec<El>,
-) {
-    let Some(request) = app.app_state.fleet_ui.pending_request.as_ref() else {
-        return;
-    };
-    let mut host_rows = col().w_full().gap(3.0);
-    for target in &request.targets {
-        let is_prod = target.environment == Environment::Prod;
-        let is_protected = target.protected && !is_prod;
-        let affected = request
-            .preflight
-            .affected_hosts
-            .iter()
-            .any(|label| label == &target.host_label);
-        let bg = if is_prod {
-            tokens.err_bg
-        } else if is_protected || affected {
-            tokens.warn_bg
-        } else {
-            tokens.surface_bg
-        };
-        let fg = if is_prod {
-            tokens.err_fg
-        } else if is_protected || affected {
-            tokens.warn_fg
-        } else {
-            tokens.fg_secondary
-        };
-        let env_label = match target.environment {
-            Environment::Dev => "开发环境",
-            Environment::Staging => "预发环境",
-            Environment::Prod => "生产环境 · 高危",
-        };
-        host_rows = host_rows.child(
-            row()
-                .key(format!("vard-fleet-confirm-host-{}", target.host_id.0))
-                .w_full()
-                .px(8.0)
-                .py(5.0)
-                .radius(4.0)
-                .gap(8.0)
-                .items_center()
-                .fill(bg)
-                .child(
-                    text(target.host_label.clone())
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .color(fg),
-                )
-                .child(text(env_label).color(fg)),
-        );
-    }
-    let card = col()
-        .key("vard-fleet-confirm-modal")
-        .w(520.0)
-        .max_w(520.0)
-        .max_h(620.0)
-        .radius(12.0)
-        .fill(tokens.elevated_bg)
-        .border(1.0, tokens.border_strong)
-        .clip_soft(12.0)
-        .child(
-            col()
-                .w_full()
-                .shrink()
-                .gap(6.0)
-                .px(16.0)
-                .py(14.0)
-                .child(
-                    text("批量执行需要二次确认")
-                        .font(TextStyle::new(14.0, 600.0))
-                        .color(tokens.terminal_fg),
-                )
-                .child(
-                    text(format!(
-                        "命令防护检测到风险：{}",
-                        request
-                            .preflight
-                            .reason
-                            .as_deref()
-                            .unwrap_or("批次包含生产或受保护主机")
-                    ))
-                    .color(tokens.fg_secondary)
-                    .w_full()
-                    .wrap(),
-                ),
-        )
-        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
-        .child(
-            col()
-                .key("vard-fleet-confirm-body")
-                .w_full()
-                .max_h(360.0)
-                .gap(8.0)
-                .px(16.0)
-                .py(10.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
-                .child(
-                    text(format!(
-                        "将向全部 {} 台主机发送同一命令，生产与受保护主机已高亮：",
-                        request.targets.len()
-                    ))
-                    .color(tokens.fg_secondary)
-                    .w_full()
-                    .wrap(),
-                )
-                .child(host_rows)
-                .child(
-                    text(format!("命令：{}", request.command))
-                        .font(TextStyle::new(11.0, 400.0).mono())
-                        .color(tokens.terminal_fg)
-                        .w_full()
-                        .wrap(),
-                ),
-        )
-        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
-        .child(
-            row()
-                .w_full()
-                .shrink()
-                .gap(8.0)
-                .justify_end()
-                .px(16.0)
-                .py(12.0)
-                .child(
-                    el().key("vard-fleet-confirm-cancel")
-                        .role("button")
-                        .label("取消批量执行")
-                        .px(10.0)
-                        .py(6.0)
-                        .radius(5.0)
-                        .fill(tokens.chrome_bg)
-                        .on_press(TxHandler::new(|app: &mut DesktopApp, tx: &mut Tx| {
-                            app.dispatch_input(
-                                TickInput::Command(AppCommand::CancelFleetBatch),
-                                tx,
-                            );
-                        }))
-                        .child(text("取消").color(tokens.fg_secondary)),
-                )
-                .child(
-                    el().key("vard-fleet-confirm-ok")
-                        .role("button")
-                        .label("确认并启动批量执行")
-                        .px(10.0)
-                        .py(6.0)
-                        .radius(5.0)
-                        .fill(tokens.err_bg)
-                        .on_press(TxHandler::new(|app: &mut DesktopApp, tx: &mut Tx| {
-                            app.dispatch_input(
-                                TickInput::Command(AppCommand::ConfirmFleetBatch),
-                                tx,
-                            );
-                        }))
-                        .child(text("确认并启动").color(tokens.err_fg)),
-                ),
-        );
-    ui_overlays::push_centered_modal_opts(
-        "vard-fleet-confirm",
-        card,
-        tokens,
-        false,
-        |app: &mut DesktopApp, tx: &mut Tx| {
-            app.dispatch_input(TickInput::Command(AppCommand::CancelFleetBatch), tx);
-        },
-        overlays,
-    );
-}
-
-fn open_fleet_export_save_dialog(app: &mut DesktopApp, format: FleetReportFormat, tx: &mut Tx) {
-    let (extension, title) = match format {
-        FleetReportFormat::Json => ("json", "导出批量执行 JSON 报告"),
-        FleetReportFormat::Csv => ("csv", "导出批量执行 CSV 报告"),
-        FleetReportFormat::Markdown => ("md", "导出批量执行 Markdown 报告"),
-    };
-    let options = rune::FileDialogOptions {
-        title: title.to_owned(),
-        file_name: Some(format!("vard-fleet-report.{extension}")),
-        ..Default::default()
-    }
-    .filter("批量执行报告", &[extension])
-    .add_to_recent(false);
-    let rows = app.app_state.fleet_results.rows().to_vec();
-    tx.save_file::<DesktopApp>(options, move |app, result, tx| match result {
-        Ok(Some(mut path)) => {
-            if path.extension().and_then(|ext| ext.to_str()) != Some(extension) {
-                path.set_extension(extension);
-            }
-            let wake = app.host.wake_callback();
-            app.app_state.fleet_ui.export =
-                Some(FleetReportExport::export(&rows, path, format, wake));
-            app.app_state.fleet_ui.notice = Some("正在后台导出批量执行报告…".to_owned());
-            tx.instant();
-        }
-        Ok(None) => {}
-        Err(err) => {
-            app.app_state.fleet_ui.notice = Some(format!("无法打开保存对话框：{err}"));
-            tx.instant();
-        }
-    });
-}
-
 fn build_unified_right_drawer(app: &DesktopApp, tokens: &EnvironmentTokens) -> El {
     let active_tab = app
         .app_state
@@ -4676,7 +3465,7 @@ fn build_unified_right_drawer(app: &DesktopApp, tokens: &EnvironmentTokens) -> E
                 a.dispatch_input(TickInput::Snippets(action), tx);
             },
         ),
-        RightDrawerTab::Fleet => build_fleet_results_panel(app, tokens),
+        RightDrawerTab::Fleet => fleet_view::build_fleet_results_panel(app, tokens),
         RightDrawerTab::AiAssistant => crate::ai_assistant::build_ai_assistant_panel(app, tokens),
     };
 
@@ -4958,37 +3747,38 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                 &hosts,
                 &app.app_state.shell_ui.launch_input_edit,
                 tokens,
-                |app: &mut DesktopApp, host_id, tx: &mut Tx| {
-                    app.app_state.shell_ui.launch_mode = false;
-                    app.dispatch_input(
-                        TickInput::HostExplorer(HostExplorerAction::ActivateHost {
-                            host_id,
-                            target: OpenHostTarget::NewTab,
-                        }),
-                        tx,
-                    );
-                },
-                |app: &mut DesktopApp, tx: &mut Tx| {
-                    app.dispatch_input(
-                        TickInput::HostExplorer(HostExplorerAction::OpenNewHostEditor {
-                            group_id: None,
-                        }),
-                        tx,
-                    );
-                },
-                |app: &mut DesktopApp, tx: &mut Tx| {
-                    app.dispatch_input(TickInput::Command(AppCommand::RequestQuickConnect), tx);
-                },
-                |app: &mut DesktopApp, tx: &mut Tx| {
-                    app.app_state.shell_ui.launch_mode = false;
-                    app.dispatch_input(TickInput::Command(AppCommand::OpenLocalShellTab), tx);
-                },
-                |app: &mut DesktopApp, tx: &mut Tx| {
-                    app.app_state.shell_ui.adjacent_session =
-                        Some(crate::adjacent_session::AdjacentSessionModalState::new(
-                            crate::adjacent_session::AdjacentSessionMode::Container,
-                        ));
-                    tx.instant();
+                ui_overlays::LaunchCanvasCallbacks {
+                    on_connect_host: |app: &mut DesktopApp, host_id, tx: &mut Tx| {
+                        app.app_state.shell_ui.launch_mode = false;
+                        app.dispatch_input(
+                            TickInput::HostExplorer(HostExplorerAction::ActivateHost {
+                                host_id,
+                                target: OpenHostTarget::NewTab,
+                            }),
+                            tx,
+                        );
+                    },
+                    on_new_host: |app: &mut DesktopApp, tx: &mut Tx| {
+                        app.dispatch_input(
+                            TickInput::HostExplorer(HostExplorerAction::OpenNewHostEditor {
+                                group_id: None,
+                            }),
+                            tx,
+                        );
+                    },
+                    on_open_palette: |app: &mut DesktopApp, tx: &mut Tx| {
+                        app.dispatch_input(TickInput::Command(AppCommand::RequestQuickConnect), tx);
+                    },
+                    on_open_local_shell: |app: &mut DesktopApp, tx: &mut Tx| {
+                        app.app_state.shell_ui.launch_mode = false;
+                        app.dispatch_input(TickInput::Command(AppCommand::OpenLocalShellTab), tx);
+                    },
+                    on_open_adjacent: |app: &mut DesktopApp, _tx: &mut Tx| {
+                        app.app_state.shell_ui.adjacent_session =
+                            Some(crate::adjacent_session::AdjacentSessionModalState::new(
+                                crate::adjacent_session::AdjacentSessionMode::Container,
+                            ));
+                    },
                 },
             )
         } else if let Some(stage) = app
@@ -5112,7 +3902,7 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                             action: ContextMenuAction::PromoteProviderHostToVault(host.host_id),
                         },
                         ContextMenuEntry::Action {
-                            label: "刷新主机源".to_owned(),
+                            label: "刷新主机清单".to_owned(),
                             kbd: None,
                             danger: false,
                             disabled: false,
@@ -5170,9 +3960,9 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                     } => vec![
                         ContextMenuEntry::Action {
                             label: if collapsed {
-                                "展开主机源".to_owned()
+                                "展开主机清单".to_owned()
                             } else {
-                                "折叠主机源".to_owned()
+                                "折叠主机清单".to_owned()
                             },
                             kbd: None,
                             danger: false,
@@ -5183,7 +3973,7 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                             },
                         },
                         ContextMenuEntry::Action {
-                            label: "刷新主机源".to_owned(),
+                            label: "刷新主机清单".to_owned(),
                             kbd: None,
                             danger: false,
                             disabled: false,
@@ -5826,7 +4616,32 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         );
     }
 
-    // Overlay layer 6c: Capability & SHA-256 Trust Approval Dialog (above Settings, blocking).
+    // Overlay layer 6b3: Container Exec / Serial Session creation modal (non-security, below all
+    // security overlays so background Auth/Danger/Fleet prompts always render on top).
+    if app.app_state.shell_ui.adjacent_session.is_some() {
+        crate::adjacent_session::build_adjacent_session_modal(app, tokens, &mut overlays);
+    }
+
+    // Overlay layer 6d: ~/.ssh/config Diagnostics modal.
+    if app.app_state.shell_ui.ssh_diag_open {
+        ui_overlays::build_ssh_diag_modal(
+            &app.app_state.vault_status.ssh_config_diagnostics,
+            app.app_state.vault_status.managed_export_enabled,
+            tokens,
+            |app: &mut DesktopApp, _tx: &mut Tx| {
+                app.app_state.shell_ui.ssh_diag_open = false;
+            },
+            &mut overlays,
+        );
+    }
+
+    // Overlay layer 6e: Audit Log & .cast Session Replay viewer.
+    if app.app_state.audit_view.open && app.app_state.vault_status.lock_state.is_unlocked() {
+        audit_view::build(app, tokens, &mut overlays);
+    }
+
+    // Overlay layer 7a: Capability & SHA-256 Trust Approval Dialog (security modal, above all
+    // non-security modals and below AuthDialog / Fleet / Danger Guard).
     if let Some(trust_dialog) = app.app_state.shell_ui.plugin_trust_dialog.as_ref() {
         ui_overlays::build_plugin_trust_dialog(
             trust_dialog,
@@ -5849,22 +4664,6 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
             },
             &mut overlays,
         );
-    }
-
-    if app.app_state.shell_ui.ssh_diag_open {
-        ui_overlays::build_ssh_diag_modal(
-            &app.app_state.vault_status.ssh_config_diagnostics,
-            app.app_state.vault_status.managed_export_enabled,
-            tokens,
-            |app: &mut DesktopApp, _tx: &mut Tx| {
-                app.app_state.shell_ui.ssh_diag_open = false;
-            },
-            &mut overlays,
-        );
-    }
-
-    if app.app_state.audit_view.open && app.app_state.vault_status.lock_state.is_unlocked() {
-        audit_view::build(app, tokens, &mut overlays);
     }
 
     // Overlay layer 7: Auth Dialog (TOFU / Host Key Mismatch / Password / Passphrase).
@@ -5914,12 +4713,7 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
 
     // Overlay layer 7c: Fleet Batch Run Danger Guard pre-flight confirmation.
     if app.app_state.fleet_ui.pending_request.is_some() {
-        build_fleet_confirm_overlay(app, tokens, &mut overlays);
-    }
-
-    // Overlay layer 7d: Container Exec / Serial Session creation modal.
-    if app.app_state.shell_ui.adjacent_session.is_some() {
-        crate::adjacent_session::build_adjacent_session_modal(app, tokens, &mut overlays);
+        fleet_view::build_fleet_confirm_overlay(app, tokens, &mut overlays);
     }
 
     // Overlay layer 8: Danger Guard Dialog (highest safety priority).
@@ -6203,7 +4997,7 @@ fn build_status_banner(
     }
 
     if let Some(err) = state.last_transport_error.as_deref() {
-        parts.push(err.to_owned());
+        parts.push(ssh_core::localize_ssh_error_message(err));
         if !is_reconnecting {
             is_error = true;
         }
@@ -6788,15 +5582,19 @@ fn open_local_plugin_archive_picker(app: &mut DesktopApp, tx: &mut Tx) {
     .add_to_recent(false);
     tx.open_file::<DesktopApp>(options, |app: &mut DesktopApp, result, tx| match result {
         Ok(Some(path)) => {
-            app.dispatch_input(
-                TickInput::Command(AppCommand::InstallLocalPlugin { source_path: path }),
-                tx,
-            );
+            if app.app_state.vault_status.lock_state.is_unlocked() {
+                app.dispatch_input(
+                    TickInput::Command(AppCommand::InstallLocalPlugin { source_path: path }),
+                    tx,
+                );
+            }
         }
         Ok(None) => {}
-        Err(err) => {
-            app.app_state.shell_ui.plugin_settings_ui.manager_error =
-                Some(format!("无法打开文件选择框：{err}"));
+        Err(_) => {
+            if app.app_state.vault_status.lock_state.is_unlocked() {
+                app.app_state.shell_ui.plugin_settings_ui.manager_error =
+                    Some("无法打开文件选择框，请稍后重试。".to_owned());
+            }
         }
     });
 }
@@ -6820,15 +5618,19 @@ fn open_local_plugin_folder_picker(app: &mut DesktopApp, tx: &mut Tx) {
     .add_to_recent(false);
     tx.open_folder::<DesktopApp>(options, |app: &mut DesktopApp, result, tx| match result {
         Ok(Some(path)) => {
-            app.dispatch_input(
-                TickInput::Command(AppCommand::InstallLocalPlugin { source_path: path }),
-                tx,
-            );
+            if app.app_state.vault_status.lock_state.is_unlocked() {
+                app.dispatch_input(
+                    TickInput::Command(AppCommand::InstallLocalPlugin { source_path: path }),
+                    tx,
+                );
+            }
         }
         Ok(None) => {}
-        Err(err) => {
-            app.app_state.shell_ui.plugin_settings_ui.manager_error =
-                Some(format!("无法打开目录选择框：{err}"));
+        Err(_) => {
+            if app.app_state.vault_status.lock_state.is_unlocked() {
+                app.app_state.shell_ui.plugin_settings_ui.manager_error =
+                    Some("无法打开目录选择框，请稍后重试。".to_owned());
+            }
         }
     });
 }
@@ -7076,11 +5878,13 @@ fn open_client_import_folder_picker(
                 );
             }
             Ok(None) => {}
-            Err(err) => {
-                app.app_state.shell_ui.client_import.error =
-                    Some(format!("无法打开目录选择器：{err}"));
-                app.app_state.shell_ui.client_import.open = true;
-                tx.instant();
+            Err(_) => {
+                if app.app_state.vault_status.lock_state.is_unlocked() {
+                    app.app_state.shell_ui.client_import.error =
+                        Some("无法打开目录选择器，请稍后重试。".to_owned());
+                    app.app_state.shell_ui.client_import.open = true;
+                    tx.instant();
+                }
             }
         },
     );
@@ -7111,15 +5915,19 @@ fn open_vault_backup_import_picker(app: &mut DesktopApp, tx: &mut Tx) {
             }
         }
         Ok(None) => {}
-        Err(err) => {
-            app.app_state.shell_ui.vault_security.backup_error =
-                Some(format!("无法打开文件选择框：{err}"));
+        Err(_) => {
+            if app.app_state.vault_status.lock_state.is_unlocked() {
+                app.app_state.shell_ui.vault_security.backup_error =
+                    Some("无法打开文件选择框，请稍后重试。".to_owned());
+            }
         }
     });
 }
 
 fn pick_vault_backup_path(app: &mut DesktopApp, tx: &mut Tx) {
-    if app.app_state.shell_ui.vault_backup.in_flight {
+    if app.app_state.shell_ui.vault_backup.in_flight
+        || !app.app_state.vault_status.lock_state.is_unlocked()
+    {
         return;
     }
     match app.app_state.shell_ui.vault_backup.open_kind {
@@ -7133,14 +5941,18 @@ fn pick_vault_backup_path(app: &mut DesktopApp, tx: &mut Tx) {
             .add_to_recent(false);
             tx.save_file::<DesktopApp>(options, |app: &mut DesktopApp, result, _tx| match result {
                 Ok(Some(path)) => {
-                    app.app_state.shell_ui.vault_backup.path =
-                        Some(path.to_string_lossy().into_owned());
-                    app.app_state.shell_ui.vault_backup.error = None;
+                    if app.app_state.vault_status.lock_state.is_unlocked() {
+                        app.app_state.shell_ui.vault_backup.path =
+                            Some(path.to_string_lossy().into_owned());
+                        app.app_state.shell_ui.vault_backup.error = None;
+                    }
                 }
                 Ok(None) => {}
-                Err(err) => {
-                    app.app_state.shell_ui.vault_backup.error =
-                        Some(format!("无法打开保存对话框：{err}"));
+                Err(_) => {
+                    if app.app_state.vault_status.lock_state.is_unlocked() {
+                        app.app_state.shell_ui.vault_backup.error =
+                            Some("无法打开保存对话框，请稍后重试。".to_owned());
+                    }
                 }
             });
         }
@@ -7153,14 +5965,18 @@ fn pick_vault_backup_path(app: &mut DesktopApp, tx: &mut Tx) {
             .add_to_recent(false);
             tx.open_file::<DesktopApp>(options, |app: &mut DesktopApp, result, _tx| match result {
                 Ok(Some(path)) => {
-                    app.app_state.shell_ui.vault_backup.path =
-                        Some(path.to_string_lossy().into_owned());
-                    app.app_state.shell_ui.vault_backup.error = None;
+                    if app.app_state.vault_status.lock_state.is_unlocked() {
+                        app.app_state.shell_ui.vault_backup.path =
+                            Some(path.to_string_lossy().into_owned());
+                        app.app_state.shell_ui.vault_backup.error = None;
+                    }
                 }
                 Ok(None) => {}
-                Err(err) => {
-                    app.app_state.shell_ui.vault_backup.error =
-                        Some(format!("无法打开文件选择框：{err}"));
+                Err(_) => {
+                    if app.app_state.vault_status.lock_state.is_unlocked() {
+                        app.app_state.shell_ui.vault_backup.error =
+                            Some("无法打开文件选择框，请稍后重试。".to_owned());
+                    }
                 }
             });
         }
@@ -7278,14 +6094,14 @@ pub(crate) fn build_vault_lock_screen(
     let (title, subtitle, submit_a11y_label, submit_text) = match &status.lock_state {
         VaultLockState::KeyringUnavailableFallbackRequired { reason } => (
             "系统钥匙串不可用",
-            format!("请设置主密码以初始化并解锁 Vault（{reason}）。"),
+            format!("请设置主密码以初始化并解锁凭据库（{reason}）。"),
             "设置主密码并解锁凭据库",
             "设置主密码并解锁",
         ),
         VaultLockState::Locked {
             mode: app_kernel::VaultUnlockMode::Keyring,
         } => (
-            "Vault 已锁定",
+            "凭据库已锁定",
             "使用系统钥匙串快速解锁主机与凭据。".to_owned(),
             "通过系统钥匙串解锁",
             "通过系统钥匙串解锁",
@@ -7294,10 +6110,10 @@ pub(crate) fn build_vault_lock_screen(
             mode: app_kernel::VaultUnlockMode::Argon2id,
         }
         | VaultLockState::Unlocked { .. } => (
-            "Vault 已锁定",
+            "凭据库已锁定",
             "输入主密码以解锁主机与凭据。".to_owned(),
             "解锁凭据库",
-            "解锁 Vault",
+            "解锁凭据库",
         ),
     };
 

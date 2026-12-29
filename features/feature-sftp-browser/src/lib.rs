@@ -6,15 +6,17 @@
 mod view;
 
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 use app_kernel::{
     AppCommand, AppEvent, HostId, PaneId, SFTP_SYNC_DIFF_MAX_BYTES, SftpConnectionStatus,
     SftpEditConflict, SftpEditId, SftpEditStatus, SftpEntry, SftpEntryKind, SftpEvent, SftpHost,
-    SftpSyncAction, SftpSyncPlan, SftpSyncReport, SftpTargetContext, SftpTransferId,
-    SftpTransferItem, TabId, join_remote_path, normalize_remote_path, parent_remote_path,
-    resolve_symlink_target_path, sanitize_local_filename,
+    SftpSyncAction, SftpSyncDirection, SftpSyncPlan, SftpSyncProgress, SftpSyncReport,
+    SftpTargetContext, SftpTransferId, SftpTransferItem, TabId, join_remote_path,
+    normalize_remote_path, parent_remote_path, resolve_symlink_target_path,
+    sanitize_local_filename,
 };
 use rune::TextEdit;
 use rune_kit::diff::{DiffMode, DiffState, FileDiff};
@@ -124,12 +126,13 @@ pub struct SftpPreviewUi {
     pub error: Option<String>,
 }
 
-/// Pre-flight local -> remote incremental sync preview state (with `prod` delete guard).
+/// Pre-flight bidirectional (`local <-> remote`) incremental sync preview state (with `prod` delete guard).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SftpSyncUi {
     pub host_id: HostId,
     pub host_label: String,
     pub is_prod: bool,
+    pub direction: SftpSyncDirection,
     pub local_root: PathBuf,
     pub remote_root: String,
     pub plan: Option<SftpSyncPlan>,
@@ -140,6 +143,7 @@ pub struct SftpSyncUi {
     pub show_delete_confirm: bool,
     pub executing: bool,
     pub last_dry_run: bool,
+    pub progress: Option<SftpSyncProgress>,
     pub report: Option<SftpSyncReport>,
     pub error: Option<String>,
     pub selected_relative_path: Option<String>,
@@ -158,6 +162,14 @@ pub struct SftpArchiveUi {
     pub used_fallback: bool,
     pub completed: bool,
     pub error: Option<String>,
+}
+
+/// Effects computed during Phase 2 (`Derive`) and only dispatched to the host during Phase 3
+/// (`React`), preserving `Ingest -> Derive -> React -> Persist` purity.
+#[derive(Clone, Debug)]
+enum PendingSftpEffect {
+    Command(AppCommand),
+    Event(AppEvent),
 }
 
 /// Private Tier-2 UI state for the virtualized SFTP browser and concurrent transfer queue.
@@ -210,6 +222,7 @@ pub struct SftpBrowserState {
     sync: Option<SftpSyncUi>,
     sync_diff_state: DiffState,
     archive: Option<SftpArchiveUi>,
+    pending_effects: VecDeque<PendingSftpEffect>,
 }
 
 impl fmt::Debug for SftpBrowserState {
@@ -300,7 +313,32 @@ impl SftpBrowserState {
             sync: None,
             sync_diff_state: DiffState::default(),
             archive: None,
+            pending_effects: VecDeque::new(),
         }
+    }
+
+    fn queue_pending_command(&mut self, cmd: AppCommand) {
+        self.pending_effects
+            .push_back(PendingSftpEffect::Command(cmd));
+    }
+
+    fn queue_pending_event(&mut self, event: AppEvent) {
+        self.pending_effects
+            .push_back(PendingSftpEffect::Event(event));
+    }
+
+    /// Phase 3 (`React`): drains effects queued by Phase 2 (`Derive`) to the narrow `SftpHost`
+    /// seam. This is the only place where derive-computed navigation commands/events are emitted.
+    pub fn react_pending(&mut self, host: &mut dyn SftpHost) -> bool {
+        let mut changed = false;
+        while let Some(effect) = self.pending_effects.pop_front() {
+            match effect {
+                PendingSftpEffect::Command(cmd) => host.push_sftp_command(cmd),
+                PendingSftpEffect::Event(event) => host.emit_sftp_event(event),
+            }
+            changed = true;
+        }
+        changed
     }
 
     pub fn dual_pane(&self) -> bool {
@@ -748,15 +786,17 @@ impl SftpBrowserState {
             host_id,
             host_label: host_label.to_owned(),
             is_prod,
+            direction: SftpSyncDirection::LocalToRemote,
             local_root: local_root.clone(),
             remote_root: normalized_remote.clone(),
             plan: None,
-            scanning: true,
+            scanning: false,
             include_delete: false,
             delete_confirmed: false,
             show_delete_confirm: false,
             executing: false,
             last_dry_run: false,
+            progress: None,
             report: None,
             error: None,
             selected_relative_path: None,
@@ -767,8 +807,79 @@ impl SftpBrowserState {
         self.sync_diff_state = DiffState::default();
         Some(AppCommand::SftpComputeSyncPlan {
             host_id,
+            direction: SftpSyncDirection::LocalToRemote,
             local_root,
             remote_root: normalized_remote,
+        })
+    }
+
+    /// Switches sync direction (`LocalToRemote` vs `RemoteToLocal`), revokes any prior delete
+    /// confirmation, and triggers a fresh off-UI plan scan.
+    pub fn react_sync_set_direction(&mut self, direction: SftpSyncDirection) -> Option<AppCommand> {
+        let (host_id, local_root, remote_root) = {
+            let sync = self.sync.as_mut()?;
+            if sync.executing || sync.direction == direction {
+                return None;
+            }
+            sync.direction = direction;
+            sync.plan = None;
+            sync.scanning = false;
+            sync.include_delete = false;
+            sync.delete_confirmed = false;
+            sync.show_delete_confirm = false;
+            sync.progress = None;
+            sync.report = None;
+            sync.error = None;
+            sync.selected_relative_path = None;
+            sync.diff_relative_path = None;
+            sync.diff_loading = false;
+            sync.diff_error = None;
+            (
+                sync.host_id,
+                sync.local_root.clone(),
+                sync.remote_root.clone(),
+            )
+        };
+        self.sync_diff_state = DiffState::default();
+        self.queue_pending_command(AppCommand::SftpRevokeSyncDelete { host_id });
+        Some(AppCommand::SftpComputeSyncPlan {
+            host_id,
+            direction,
+            local_root,
+            remote_root,
+        })
+    }
+
+    /// Updates the local directory root for incremental sync (from system folder picker) and
+    /// rescans the sync plan off the UI thread.
+    pub fn react_sync_set_local_root(&mut self, local_root: PathBuf) -> Option<AppCommand> {
+        let (host_id, direction, remote_root) = {
+            let sync = self.sync.as_mut()?;
+            if sync.executing {
+                return None;
+            }
+            sync.local_root = local_root.clone();
+            sync.plan = None;
+            sync.scanning = false;
+            sync.include_delete = false;
+            sync.delete_confirmed = false;
+            sync.show_delete_confirm = false;
+            sync.progress = None;
+            sync.report = None;
+            sync.error = None;
+            sync.selected_relative_path = None;
+            sync.diff_relative_path = None;
+            sync.diff_loading = false;
+            sync.diff_error = None;
+            (sync.host_id, sync.direction, sync.remote_root.clone())
+        };
+        self.sync_diff_state = DiffState::default();
+        self.queue_pending_command(AppCommand::SftpRevokeSyncDelete { host_id });
+        Some(AppCommand::SftpComputeSyncPlan {
+            host_id,
+            direction,
+            local_root,
+            remote_root,
         })
     }
 
@@ -779,47 +890,123 @@ impl SftpBrowserState {
             return false;
         };
         if sync.is_prod && !sync.delete_confirmed {
+            let Some(plan) = sync.plan.as_ref() else {
+                return false;
+            };
+            if plan.delete_paths().is_empty() {
+                sync.show_delete_confirm = false;
+                sync.include_delete = false;
+                sync.delete_confirmed = false;
+                sync.error = Some("当前预览计划无可删除的多余文件，无需启用删除。".to_owned());
+                return true;
+            }
+            sync.error = None;
             sync.show_delete_confirm = true;
             return true;
         }
         sync.include_delete = !sync.include_delete;
+        let revoked = sync.is_prod && !sync.include_delete && sync.delete_confirmed;
         if sync.is_prod && !sync.include_delete {
             sync.delete_confirmed = false;
+        }
+        let host_id = if revoked { Some(sync.host_id) } else { None };
+        if let Some(host_id) = host_id {
+            self.queue_pending_command(AppCommand::SftpRevokeSyncDelete { host_id });
         }
         true
     }
 
     /// Explicit second-step confirmation enabling remote deletion in `prod`.
+    ///
+    /// Also queues an explicit runtime authorization command carrying the exact previewed delete
+    /// paths; the desktop SFTP runtime independently re-validates prod environment, preview plan,
+    /// and confirmation state before allowing any production deletion.
     pub fn confirm_sync_delete(&mut self) -> bool {
-        let Some(sync) = self.sync.as_mut() else {
-            return false;
+        let authorization = {
+            let Some(sync) = self.sync.as_mut() else {
+                return false;
+            };
+            if !sync.show_delete_confirm {
+                return false;
+            }
+            let Some(delete_paths) = sync.plan.as_ref().map(SftpSyncPlan::delete_paths) else {
+                return false;
+            };
+            if delete_paths.is_empty() {
+                sync.show_delete_confirm = false;
+                sync.include_delete = false;
+                sync.delete_confirmed = false;
+                sync.error = Some("当前预览计划无可删除的多余文件，无需启用删除。".to_owned());
+                return false;
+            }
+            sync.delete_confirmed = true;
+            sync.include_delete = true;
+            sync.show_delete_confirm = false;
+            Some((
+                sync.host_id,
+                sync.local_root.clone(),
+                sync.remote_root.clone(),
+                delete_paths,
+            ))
         };
-        if !sync.show_delete_confirm {
-            return false;
+        if let Some((host_id, local_root, remote_root, delete_paths)) = authorization {
+            self.queue_pending_command(AppCommand::SftpConfirmSyncDelete {
+                host_id,
+                local_root,
+                remote_root,
+                delete_paths,
+            });
         }
-        sync.delete_confirmed = true;
-        sync.include_delete = true;
-        sync.show_delete_confirm = false;
         true
     }
 
     /// Cancels the second-step delete confirmation without enabling deletion.
     pub fn cancel_sync_delete(&mut self) -> bool {
-        let Some(sync) = self.sync.as_mut() else {
-            return false;
+        let (was_open, host_id, revoked) = {
+            let Some(sync) = self.sync.as_mut() else {
+                return false;
+            };
+            let was_open = sync.show_delete_confirm;
+            let revoked = sync.delete_confirmed;
+            sync.show_delete_confirm = false;
+            sync.include_delete = false;
+            sync.delete_confirmed = false;
+            (was_open, sync.host_id, revoked)
         };
-        let was_open = sync.show_delete_confirm;
-        sync.show_delete_confirm = false;
-        sync.include_delete = false;
-        sync.delete_confirmed = false;
+        if was_open || revoked {
+            self.queue_pending_command(AppCommand::SftpRevokeSyncDelete { host_id });
+        }
         was_open
     }
 
     /// Closes the sync preview dialog and clears transient diff state.
     pub fn close_sync_preview(&mut self) -> bool {
+        let cancel_host = self
+            .sync
+            .as_ref()
+            .filter(|sync| sync.scanning || sync.executing)
+            .map(|sync| sync.host_id);
+        let host_id = self.sync.as_ref().map(|sync| sync.host_id);
         let had = self.sync.take().is_some();
+        if let Some(host_id) = cancel_host {
+            self.queue_pending_command(AppCommand::SftpCancelSync { host_id });
+        }
+        if let Some(host_id) = host_id {
+            self.queue_pending_command(AppCommand::SftpRevokeSyncDelete { host_id });
+        }
         self.sync_diff_state = DiffState::default();
         had
+    }
+
+    /// Requests cancellation of an in-flight sync execution while keeping the dialog open.
+    pub fn react_sync_cancel(&mut self) -> Option<AppCommand> {
+        let sync = self.sync.as_ref()?;
+        if !sync.executing {
+            return None;
+        }
+        Some(AppCommand::SftpCancelSync {
+            host_id: sync.host_id,
+        })
     }
 
     /// Defense-in-depth effective delete authorization. For `prod`, remote deletion is only allowed
@@ -877,17 +1064,51 @@ impl SftpBrowserState {
             (include, confirmed)
         };
         let sync = self.sync.as_mut()?;
-        sync.executing = true;
         sync.last_dry_run = dry_run;
+        sync.progress = None;
         sync.error = None;
         Some(AppCommand::SftpExecuteSyncPlan {
             host_id: sync.host_id,
+            direction: sync.direction,
             local_root: sync.local_root.clone(),
             remote_root: sync.remote_root.clone(),
             include_delete,
             confirmed_delete_paths,
             dry_run,
         })
+    }
+
+    /// Marks the active sync preview as scanning only after the desktop host accepted
+    /// `AppCommand::SftpComputeSyncPlan` (avoids pre-tick stuck loading state when rejected).
+    pub fn note_sync_scanning(&mut self, host_id: HostId) {
+        if let Some(sync) = self.sync.as_mut()
+            && sync.host_id == host_id
+        {
+            sync.scanning = true;
+        }
+    }
+
+    /// Marks the active sync preview as executing only after the desktop host accepted
+    /// `AppCommand::SftpExecuteSyncPlan` (avoids pre-tick stuck executing state when rejected).
+    pub fn note_sync_executing(&mut self, host_id: HostId, dry_run: bool) {
+        if let Some(sync) = self.sync.as_mut()
+            && sync.host_id == host_id
+        {
+            sync.executing = true;
+            sync.last_dry_run = dry_run;
+        }
+    }
+
+    /// Marks the active sync diff panel as loading only after the desktop host accepted
+    /// `AppCommand::SftpSyncDiff` (avoids pre-tick stuck loading state when rejected).
+    pub fn note_sync_diff_loading(&mut self, host_id: HostId, relative_path: &str) {
+        if let Some(sync) = self.sync.as_mut()
+            && sync.host_id == host_id
+            && sync.selected_relative_path.as_deref() == Some(relative_path)
+        {
+            sync.diff_loading = true;
+            sync.diff_relative_path = Some(relative_path.to_owned());
+        }
     }
 
     /// Selects a sync plan entry and requests off-UI local/remote text diff when previewable.
@@ -923,8 +1144,6 @@ impl SftpBrowserState {
             sync.diff_error = Some("文件超过差异预览大小上限".to_owned());
             return None;
         }
-        sync.diff_loading = true;
-        sync.diff_relative_path = Some(entry.relative_path.clone());
         Some(AppCommand::SftpSyncDiff {
             host_id,
             local_root,
@@ -2041,11 +2260,14 @@ impl SftpBrowserState {
                 SftpEvent::SyncPlanReady { host_id, plan } => {
                     let matched = if let Some(sync) = self.sync.as_mut()
                         && sync.host_id == host_id
+                        && sync.direction == plan.direction
                         && sync.local_root == plan.local_root
                         && sync.remote_root == plan.remote_root
                     {
                         sync.plan = Some(plan);
                         sync.scanning = false;
+                        sync.delete_confirmed = false;
+                        sync.show_delete_confirm = false;
                         sync.error = None;
                         sync.selected_relative_path = None;
                         sync.diff_relative_path = None;
@@ -2070,12 +2292,27 @@ impl SftpBrowserState {
                         changed = true;
                     }
                 }
+                SftpEvent::SyncProgress { host_id, progress } => {
+                    if let Some(sync) = self.sync.as_mut()
+                        && sync.host_id == host_id
+                        && sync.executing
+                    {
+                        sync.progress = Some(progress);
+                        changed = true;
+                    }
+                }
                 SftpEvent::SyncExecuted { host_id, report } => {
                     if let Some(sync) = self.sync.as_mut()
                         && sync.host_id == host_id
                     {
                         sync.executing = false;
+                        sync.progress = None;
                         sync.last_dry_run = report.dry_run;
+                        if !report.dry_run {
+                            sync.delete_confirmed = false;
+                            sync.include_delete = false;
+                            sync.show_delete_confirm = false;
+                        }
                         sync.report = Some(report);
                         sync.error = None;
                         changed = true;
@@ -2086,6 +2323,10 @@ impl SftpBrowserState {
                         && sync.host_id == host_id
                     {
                         sync.executing = false;
+                        sync.progress = None;
+                        sync.delete_confirmed = false;
+                        sync.include_delete = false;
+                        sync.show_delete_confirm = false;
                         sync.error = Some(message);
                         changed = true;
                     }
@@ -2099,6 +2340,7 @@ impl SftpBrowserState {
                     let mut new_diff_state = None;
                     if let Some(sync) = self.sync.as_mut()
                         && sync.host_id == host_id
+                        && sync.selected_relative_path.as_deref() == Some(relative_path.as_str())
                     {
                         sync.diff_loading = false;
                         sync.diff_error = None;
@@ -2121,6 +2363,7 @@ impl SftpBrowserState {
                 } => {
                     if let Some(sync) = self.sync.as_mut()
                         && sync.host_id == host_id
+                        && sync.selected_relative_path.as_deref() == Some(relative_path.as_str())
                     {
                         sync.diff_loading = false;
                         sync.diff_relative_path = Some(relative_path);
@@ -2221,11 +2464,10 @@ impl SftpBrowserState {
 
     /// Phase 2 (`Derive`): synchronizes SFTP target **Host** and directory with the currently
     /// focused **Pane** and its OSC 7 `CwdChanged` state.
-    pub fn derive_focused_pane(
-        &mut self,
-        ctx: Option<&SftpTargetContext>,
-        host: &mut dyn SftpHost,
-    ) -> bool {
+    ///
+    /// Pure projection only: any navigation command or event is queued for Phase 3 (`React`)
+    /// and emitted through [`Self::react_pending`].
+    pub fn derive_focused_pane(&mut self, ctx: Option<&SftpTargetContext>) -> bool {
         let Some(ctx) = ctx else {
             return false;
         };
@@ -2257,8 +2499,7 @@ impl SftpBrowserState {
                 self.chmod_octal_focused = false;
                 self.last_error = None;
                 self.preview = None;
-                self.sync = None;
-                self.sync_diff_state = DiffState::default();
+                self.close_sync_preview();
                 self.archive = None;
                 self.status = if ctx.connected {
                     SftpConnectionStatus::Connecting
@@ -2268,11 +2509,11 @@ impl SftpBrowserState {
             }
             if ctx.connected {
                 self.loading = true;
-                host.push_sftp_command(AppCommand::SftpNavigate {
+                self.queue_pending_command(AppCommand::SftpNavigate {
                     host_id: ctx.host_id,
                     path: next_path.clone(),
                 });
-                host.emit_sftp_event(AppEvent::SftpTargetChanged {
+                self.queue_pending_event(AppEvent::SftpTargetChanged {
                     host_id: ctx.host_id,
                     path: next_path,
                     followed_cwd: false,
@@ -2305,11 +2546,11 @@ impl SftpBrowserState {
                 self.current_path = new_cwd.clone();
                 if ctx.connected {
                     self.loading = true;
-                    host.push_sftp_command(AppCommand::SftpNavigate {
+                    self.queue_pending_command(AppCommand::SftpNavigate {
                         host_id: ctx.host_id,
                         path: new_cwd.clone(),
                     });
-                    host.emit_sftp_event(AppEvent::SftpTargetChanged {
+                    self.queue_pending_event(AppEvent::SftpTargetChanged {
                         host_id: ctx.host_id,
                         path: new_cwd,
                         followed_cwd: true,
@@ -2320,10 +2561,11 @@ impl SftpBrowserState {
             }
         }
 
+        let mut pending_connected_nav = None;
         if just_connected && !navigated && self.panel_open {
             self.status = SftpConnectionStatus::Connecting;
             self.loading = true;
-            host.push_sftp_command(AppCommand::SftpNavigate {
+            pending_connected_nav = Some(AppCommand::SftpNavigate {
                 host_id: ctx.host_id,
                 path: self.current_path.clone(),
             });
@@ -2332,6 +2574,9 @@ impl SftpBrowserState {
             self.status = SftpConnectionStatus::Disconnected;
             self.loading = false;
             changed = true;
+        }
+        if let Some(cmd) = pending_connected_nav {
+            self.queue_pending_command(cmd);
         }
 
         changed
@@ -2675,6 +2920,63 @@ impl SftpBrowserState {
         }
         host.push_sftp_command(AppCommand::SftpReloadEditFromRemote { edit_id });
         true
+    }
+
+    /// Resets all sensitive SFTP modals, cached remote/local entries, in-memory file diffs,
+    /// host/path context, transfer queue, and active safe-edit plaintext buffers on **Vault** lock
+    /// (queueing active transfer/sync/archive cancellation).
+    pub fn reset_on_vault_lock(&mut self) {
+        self.pending_effects.clear();
+        self.close_preview();
+        self.cancel_sync_delete();
+        self.close_sync_preview();
+        self.close_chmod_modal();
+        self.react_cancel_diff_preview();
+        self.cancel_name_prompt();
+        self.cancel_path_edit();
+        self.path_edit.replace_text("");
+        self.diff_state = DiffState::default();
+        self.sync_diff_state = DiffState::default();
+        self.active_edits.clear();
+        self.active_pane_id = None;
+        self.active_host_id = None;
+        self.active_host_label.clear();
+        self.active_connected = false;
+        self.current_path = "/".to_owned();
+        self.observed_pane_cwd = None;
+        self.status = SftpConnectionStatus::Disconnected;
+        self.loading = false;
+        self.drop_hovered = false;
+        self.available_hosts.clear();
+        self.filter_query.clear();
+        self.filter_edit.replace_text("");
+        self.filter_focused = false;
+        for item in std::mem::take(&mut self.transfers) {
+            if item.status.is_active() {
+                self.queue_pending_command(AppCommand::SftpCancelTransfer {
+                    transfer_id: item.id,
+                });
+            }
+        }
+        self.entries.clear();
+        self.visible_entries.clear();
+        self.peer_target = SftpPeerTarget::Local {
+            path: self.default_download_dir.clone(),
+        };
+        self.peer_loading = false;
+        self.peer_entries.clear();
+        self.peer_selected_path = None;
+        self.file_table.clear_selection();
+        if let Some(archive) = self.archive.take()
+            && !archive.completed
+        {
+            self.queue_pending_command(AppCommand::SftpCancelArchiveDownload {
+                host_id: archive.host_id,
+                remote_path: archive.remote_path,
+            });
+        }
+        self.last_error = None;
+        self.peer_error = None;
     }
 
     /// Dismisses the `DiffView` preview modal without uploading or deleting the active session.

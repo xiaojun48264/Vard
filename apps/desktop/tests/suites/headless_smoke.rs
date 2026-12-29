@@ -349,7 +349,7 @@ fn headless_on_key_returns_accurate_handled_and_status_banner_and_overlay_paste_
     rt.frame(4.0 / 60.0);
     assert_eq!(
         reply_rx.try_recv().expect("pasted passphrase reply"),
-        AuthResponse::Secret("overlay-pasted-passphrase".to_owned())
+        AuthResponse::secret("overlay-pasted-passphrase")
     );
 }
 

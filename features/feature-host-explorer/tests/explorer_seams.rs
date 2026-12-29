@@ -1635,6 +1635,7 @@ fn plugin_provider_hosts_render_in_collapsible_readonly_section_and_route_refres
         source: HostSource::PluginProvider {
             provider_id: "tailscale".to_owned(),
             provider_name: "Tailscale".to_owned(),
+            group_name: Some("Edge".to_owned()),
         },
     });
 
@@ -1687,7 +1688,7 @@ fn plugin_provider_hosts_render_in_collapsible_readonly_section_and_route_refres
     assert!(
         explorer
             .last_feedback()
-            .is_some_and(|msg| msg.contains("只读主机源")),
+            .is_some_and(|msg| msg.contains("只读主机清单")),
         "expected read-only protection feedback, got {:?}",
         explorer.last_feedback()
     );

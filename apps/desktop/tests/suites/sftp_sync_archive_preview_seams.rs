@@ -261,6 +261,7 @@ impl TickHost for FakeSftpSyncHost {
 
 fn sample_sync_plan(local_root: PathBuf, remote_root: &str) -> SftpSyncPlan {
     SftpSyncPlan {
+        direction: app_kernel::SftpSyncDirection::LocalToRemote,
         local_root: local_root.clone(),
         remote_root: remote_root.to_owned(),
         entries: vec![
@@ -319,8 +320,9 @@ fn prod_sync_route_forces_delete_off_until_second_step_confirmation_and_traps_mo
     run_tick(&mut state, &mut host, &frame);
     host.handled_sftp_commands.clear();
 
-    // Focus prod pane 2 (Host 202, prod-api, /srv/prod-api).
+    // Focus prod pane 2 (Host 202, prod-api, /srv/prod-api); next Derive projects SFTP target.
     state.push_input(TickInput::Command(AppCommand::FocusPane(PaneId(2))));
+    run_tick(&mut state, &mut host, &frame);
     run_tick(&mut state, &mut host, &frame);
     host.handled_sftp_commands.clear();
     assert_eq!(state.sftp.active_host_id(), Some(HostId(202)));
@@ -334,6 +336,7 @@ fn prod_sync_route_forces_delete_off_until_second_step_confirmation_and_traps_mo
         host_id,
         local_root,
         remote_root,
+        ..
     } = open_cmd.clone()
     else {
         panic!("expected compute command");
@@ -356,6 +359,7 @@ fn prod_sync_route_forces_delete_off_until_second_step_confirmation_and_traps_mo
     // A stale/malicious command requesting delete on prod is rewritten to include_delete=false.
     state.push_input(TickInput::Command(AppCommand::SftpExecuteSyncPlan {
         host_id,
+        direction: app_kernel::SftpSyncDirection::LocalToRemote,
         local_root: local_root.clone(),
         remote_root: remote_root.clone(),
         include_delete: true,
@@ -393,13 +397,14 @@ fn prod_sync_route_forces_delete_off_until_second_step_confirmation_and_traps_mo
     });
     run_tick(&mut state, &mut host, &frame);
 
-    // First toggle opens second-step strong confirmation (now a security modal).
+    // First toggle opens second-step strong confirmation (now a security modal at Overlay 10b).
     assert!(state.sftp.react_sync_toggle_delete());
     assert!(state.sftp.is_sync_delete_confirm_open());
     assert!(state.has_security_modal());
     assert!(!state.sftp.sync_ui().unwrap().include_delete);
 
-    // Enter NEVER confirms; Escape cancels without enabling; paste/IME/keys are trapped.
+    // Overlay 10b must consume Escape BEFORE lower modals (such as Settings or adjacent_session).
+    state.shell_ui.settings_open = true;
     host.pty_outbound.clear();
     for key in [
         TerminalKey::Enter,
@@ -413,6 +418,11 @@ fn prod_sync_route_forces_delete_off_until_second_step_confirmation_and_traps_mo
         run_tick(&mut state, &mut host, &frame);
     }
     assert!(!state.sftp.is_sync_delete_confirm_open());
+    assert!(
+        state.shell_ui.settings_open,
+        "Escape must close Overlay 10b sync delete confirm before dismissing lower Settings modal"
+    );
+    state.shell_ui.settings_open = false;
     assert!(!state.sftp.sync_ui().unwrap().include_delete);
     assert!(!state.sftp.sync_ui().unwrap().delete_confirmed);
     assert!(host.pty_bytes().is_empty());
@@ -453,6 +463,7 @@ fn prod_sync_route_forces_delete_off_until_second_step_confirmation_and_traps_mo
     // Confirmed prod delete with a mismatched path list must still be forced off.
     state.push_input(TickInput::Command(AppCommand::SftpExecuteSyncPlan {
         host_id,
+        direction: app_kernel::SftpSyncDirection::LocalToRemote,
         local_root: local_root.clone(),
         remote_root: remote_root.clone(),
         include_delete: true,
@@ -475,6 +486,7 @@ fn prod_sync_route_forces_delete_off_until_second_step_confirmation_and_traps_mo
     // Exact previewed delete paths are forwarded after explicit confirmation.
     state.push_input(TickInput::Command(AppCommand::SftpExecuteSyncPlan {
         host_id,
+        direction: app_kernel::SftpSyncDirection::LocalToRemote,
         local_root: local_root.clone(),
         remote_root: remote_root.clone(),
         include_delete: true,

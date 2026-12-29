@@ -226,6 +226,7 @@ module.exports = {
         HostSource::PluginProvider {
             provider_id: "tailscale-sync".to_owned(),
             provider_name: "Tailscale Sync".to_owned(),
+            group_name: Some("Edge".to_owned()),
         }
     );
     assert_eq!(edge.port, 2222);

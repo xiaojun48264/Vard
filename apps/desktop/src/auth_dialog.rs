@@ -18,6 +18,7 @@ use rune_kit::{Button, ButtonVariant, Dialog, Spinner, TextInput};
 use ssh_core::{AuthChallenge, AuthChallengeKind, AuthResponse};
 use tokio::sync::oneshot;
 use vt_core::{TerminalKey, TerminalModifiers};
+use zeroize::{Zeroize, Zeroizing};
 
 pub const AUTH_DIALOG_KEY: &str = "auth-challenge";
 pub const AUTH_DIALOG_PANEL_KEY: &str = "auth-challenge-dialog";
@@ -58,6 +59,8 @@ struct ActiveChallenge {
     host_id: HostId,
     kind: AuthChallengeKind,
     reply: Option<oneshot::Sender<AuthResponse>>,
+    /// Keeps synthetic headless/UI-preview challenges open without leaking receivers.
+    _preview_rx: Option<oneshot::Receiver<AuthResponse>>,
 }
 
 impl ActiveChallenge {
@@ -66,13 +69,28 @@ impl ActiveChallenge {
             host_id: challenge.host_id,
             kind: challenge.kind,
             reply: Some(challenge.reply),
+            _preview_rx: None,
         }
     }
 
-    fn send_reply(&mut self, response: AuthResponse) {
-        if let Some(reply) = self.reply.take() {
-            let _ = reply.send(response);
+    fn preview(host_id: HostId, kind: AuthChallengeKind) -> Self {
+        let (tx, rx) = oneshot::channel();
+        Self {
+            host_id,
+            kind,
+            reply: Some(tx),
+            _preview_rx: Some(rx),
         }
+    }
+
+    fn is_closed(&self) -> bool {
+        self.reply.as_ref().is_none_or(oneshot::Sender::is_closed)
+    }
+
+    fn send_reply(&mut self, response: AuthResponse) -> bool {
+        self.reply
+            .take()
+            .is_some_and(|reply| reply.send(response).is_ok())
     }
 }
 
@@ -81,10 +99,16 @@ impl ActiveChallenge {
 pub struct AuthDialogState {
     active: Option<ActiveChallenge>,
     queued: VecDeque<AuthChallenge>,
-    secret_input: String,
+    secret_input: Zeroizing<String>,
     secret_edit: TextEdit,
     mismatch_override_armed: bool,
     pub(crate) approval: Option<(HostId, app_kernel::audit::AuditKind)>,
+}
+
+impl Drop for AuthDialogState {
+    fn drop(&mut self) {
+        self.clear_secret_buffers();
+    }
 }
 
 impl fmt::Debug for AuthDialogState {
@@ -133,7 +157,28 @@ impl AuthDialogState {
     }
 
     pub fn sync_secret_from_edit(&mut self) {
-        self.secret_input = self.secret_edit.text.clone();
+        self.secret_input.zeroize();
+        self.secret_input.push_str(&self.secret_edit.text);
+    }
+
+    fn clear_secret_buffers(&mut self) {
+        self.secret_input.zeroize();
+        self.secret_edit.text.zeroize();
+        self.secret_edit.replace_text("");
+    }
+
+    /// Rejects all active and queued authentication challenges and zeroizes secret input buffers
+    /// when the **Vault** locks so credentials never linger in memory or reappear after unlock.
+    pub fn clear_on_vault_lock(&mut self) {
+        if let Some(mut active) = self.active.take() {
+            let _ = active.send_reply(AuthResponse::Reject);
+        }
+        while let Some(queued) = self.queued.pop_front() {
+            let _ = queued.reply.send(AuthResponse::Reject);
+        }
+        self.clear_secret_buffers();
+        self.mismatch_override_armed = false;
+        self.approval = None;
     }
 
     pub fn mismatch_override_armed(&self) -> bool {
@@ -175,7 +220,7 @@ impl AuthDialogState {
                 self.finish_active(AuthResponse::Accept);
                 true
             }
-            AuthDialogAction::ApproveAgentSignOnce => {
+            AuthDialogAction::ApproveAgentSignOnce | AuthDialogAction::ApproveAgentSignSession => {
                 let is_agent_sign = matches!(
                     self.active.as_ref().map(|a| &a.kind),
                     Some(AuthChallengeKind::AgentSignRequest { .. })
@@ -183,18 +228,11 @@ impl AuthDialogState {
                 if !is_agent_sign {
                     return false;
                 }
-                self.finish_active(AuthResponse::Accept);
-                true
-            }
-            AuthDialogAction::ApproveAgentSignSession => {
-                let is_agent_sign = matches!(
-                    self.active.as_ref().map(|a| &a.kind),
-                    Some(AuthChallengeKind::AgentSignRequest { .. })
-                );
-                if !is_agent_sign {
-                    return false;
-                }
-                self.finish_active(AuthResponse::ApproveSession);
+                let response = match action {
+                    AuthDialogAction::ApproveAgentSignSession => AuthResponse::ApproveSession,
+                    _ => AuthResponse::Accept,
+                };
+                self.finish_active(response);
                 true
             }
             AuthDialogAction::ArmMismatchOverride => {
@@ -223,6 +261,9 @@ impl AuthDialogState {
                 if !self.accepts_secret_text() {
                     return false;
                 }
+                if self.secret_edit.text != self.secret_input.as_str() {
+                    self.sync_secret_from_edit();
+                }
                 let secret = std::mem::take(&mut self.secret_input);
                 self.finish_active(AuthResponse::Secret(secret));
                 true
@@ -243,8 +284,7 @@ impl AuthDialogState {
                     // Drop the active challenge without sending a reply so the oneshot closes
                     // immediately and aborts the handshake.
                     self.active = None;
-                    self.secret_input.clear();
-                    self.secret_edit.replace_text("");
+                    self.clear_secret_buffers();
                     self.mismatch_override_armed = false;
                     self.promote_next();
                     true
@@ -289,11 +329,12 @@ impl AuthDialogState {
                 if self.accepts_secret_text() {
                     let popped = self.secret_input.pop().is_some();
                     if popped {
-                        self.secret_edit.replace_text(&self.secret_input);
+                        self.secret_edit.text.zeroize();
+                        self.secret_edit.replace_text(self.secret_input.as_str());
                     }
                     popped
                 } else {
-                    false
+                    matches!(active.kind, AuthChallengeKind::AgentSignRequest { .. })
                 }
             }
             TerminalKey::Text(text_input)
@@ -301,7 +342,7 @@ impl AuthDialogState {
             {
                 self.append_secret_text(text_input)
             }
-            _ => false,
+            _ => matches!(active.kind, AuthChallengeKind::AgentSignRequest { .. }),
         }
     }
 
@@ -329,7 +370,8 @@ impl AuthDialogState {
             }
         }
         if pushed {
-            self.secret_edit.replace_text(&self.secret_input);
+            self.secret_edit.text.zeroize();
+            self.secret_edit.replace_text(self.secret_input.as_str());
         }
         pushed
     }
@@ -346,16 +388,59 @@ impl AuthDialogState {
         )
     }
 
+    /// Enqueues a synthetic UI-preview challenge whose receiver stays alive until dismissed
+    /// (used by deterministic headless snapshot scenes so `purge_closed` does not auto-close them).
+    pub fn enqueue_preview(&mut self, host_id: HostId, kind: AuthChallengeKind) -> bool {
+        self.clear_secret_buffers();
+        self.mismatch_override_armed = false;
+        self.active = Some(ActiveChallenge::preview(host_id, kind));
+        true
+    }
+
+    /// Purges expired or cancelled challenges whose `oneshot::Receiver` has already been dropped
+    /// (for example, a timed-out `ForwardAgent` signing request), returning audit entries to log.
+    pub fn purge_closed(&mut self) -> Vec<(HostId, app_kernel::audit::AuditKind)> {
+        let mut audits = Vec::new();
+        let mut retained = VecDeque::with_capacity(self.queued.len());
+        while let Some(challenge) = self.queued.pop_front() {
+            if challenge.reply.is_closed() {
+                if matches!(challenge.kind, AuthChallengeKind::AgentSignRequest { .. }) {
+                    audits.push((
+                        challenge.host_id,
+                        app_kernel::audit::AuditKind::AgentForwardRejected,
+                    ));
+                }
+            } else {
+                retained.push_back(challenge);
+            }
+        }
+        self.queued = retained;
+
+        while self.active.as_ref().is_some_and(ActiveChallenge::is_closed) {
+            if let Some(active) = self.active.take()
+                && matches!(active.kind, AuthChallengeKind::AgentSignRequest { .. })
+            {
+                audits.push((
+                    active.host_id,
+                    app_kernel::audit::AuditKind::AgentForwardRejected,
+                ));
+            }
+            self.clear_secret_buffers();
+            self.mismatch_override_armed = false;
+            self.promote_next();
+        }
+        audits
+    }
+
     fn activate(&mut self, challenge: AuthChallenge) {
-        self.secret_input.clear();
-        self.secret_edit.replace_text("");
+        self.clear_secret_buffers();
         self.mismatch_override_armed = false;
         self.active = Some(ActiveChallenge::from_challenge(challenge));
     }
 
     fn finish_active(&mut self, response: AuthResponse) {
         if let Some(mut active) = self.active.take() {
-            self.approval = match (&active.kind, &response) {
+            let planned_audit = match (&active.kind, &response) {
                 (AuthChallengeKind::HostKeyTofu { .. }, AuthResponse::Accept) => Some((
                     active.host_id,
                     app_kernel::audit::AuditKind::KnownHostApproved,
@@ -380,10 +465,19 @@ impl AuthDialogState {
                 )),
                 _ => None,
             };
-            active.send_reply(response);
+            let delivered = active.send_reply(response);
+            self.approval = if delivered {
+                planned_audit
+            } else if matches!(active.kind, AuthChallengeKind::AgentSignRequest { .. }) {
+                Some((
+                    active.host_id,
+                    app_kernel::audit::AuditKind::AgentForwardRejected,
+                ))
+            } else {
+                None
+            };
         }
-        self.secret_input.clear();
-        self.secret_edit.replace_text("");
+        self.clear_secret_buffers();
         self.mismatch_override_armed = false;
         self.promote_next();
     }

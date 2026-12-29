@@ -191,11 +191,21 @@ fn source_badge_style(
             tokens.chrome_bg,
             tokens.fg_secondary,
         ),
-        HostSource::PluginProvider { provider_name, .. } => (
-            Cow::Owned(format!("{provider_name}·只读")),
-            tokens.chrome_bg,
-            tokens.fg_secondary,
-        ),
+        HostSource::PluginProvider {
+            provider_name,
+            group_name,
+            ..
+        } => {
+            let badge = match group_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|g| !g.is_empty() && !g.eq_ignore_ascii_case(provider_name))
+            {
+                Some(group) => format!("{provider_name}·{group}·只读"),
+                None => format!("{provider_name}·只读"),
+            };
+            (Cow::Owned(badge), tokens.chrome_bg, tokens.fg_secondary)
+        }
     }
 }
 
@@ -785,7 +795,7 @@ fn build_tree_row_el<S: 'static>(
                 let refresh_btn = el()
                     .key(format!("host-tree-provider-refresh-{provider_id}"))
                     .role("button")
-                    .label("刷新主机源")
+                    .label("刷新主机清单")
                     .size(20.0, 20.0)
                     .radius(4.0)
                     .items_center()

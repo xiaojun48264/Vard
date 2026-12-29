@@ -196,17 +196,79 @@ pub fn parse_client_import_directory(
     }
 }
 
+const MAX_IMPORT_FILE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_IMPORT_FILES: usize = 2_000;
+
+fn zh_import_io_error(err: &std::io::Error) -> &'static str {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => "文件不存在",
+        std::io::ErrorKind::PermissionDenied => "没有读取权限",
+        std::io::ErrorKind::InvalidInput => "文件路径无效",
+        _ => "读取文件失败",
+    }
+}
+
+fn is_symlink_or_junction(meta: &fs::Metadata) -> bool {
+    app_kernel::fs_guard::is_symlink_or_junction(meta)
+}
+
+fn open_import_regular_file_no_follow(root: &Path, path: &Path) -> Result<fs::File, String> {
+    app_kernel::fs_guard::open_regular_file_no_follow_within(Some(root), path)
+        .map(|(file, _)| file)
+        .map_err(|err| match err {
+            app_kernel::fs_guard::FsGuardError::SymlinkOrSpecial => {
+                "跳过非常规或软链接文件".to_owned()
+            }
+            app_kernel::fs_guard::FsGuardError::EscapesRoot => {
+                "跳过经符号链接越出导入目录的文件".to_owned()
+            }
+            app_kernel::fs_guard::FsGuardError::Io(io_err) => {
+                zh_import_io_error(&io_err).to_owned()
+            }
+        })
+}
+
+fn read_import_file_bounded(root: &Path, path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
+    use std::io::Read as _;
+    let meta = fs::symlink_metadata(path).map_err(|err| zh_import_io_error(&err).to_owned())?;
+    if is_symlink_or_junction(&meta) || !meta.is_file() {
+        return Err("跳过非常规或软链接文件".to_owned());
+    }
+    if meta.len() > MAX_IMPORT_FILE_BYTES {
+        return Err(format!(
+            "文件体积超过上限（{} MiB），已跳过",
+            MAX_IMPORT_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+    let file = open_import_regular_file_no_follow(root, path)?;
+    let mut buf = Zeroizing::new(Vec::with_capacity((meta.len() as usize).min(64 * 1024)));
+    file.take(MAX_IMPORT_FILE_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| zh_import_io_error(&err).to_owned())?;
+    if (buf.len() as u64) > MAX_IMPORT_FILE_BYTES {
+        return Err(format!(
+            "文件体积超过上限（{} MiB），已跳过",
+            MAX_IMPORT_FILE_BYTES / (1024 * 1024)
+        ));
+    }
+    Ok(buf)
+}
+
 /// Parses an **Xshell** session directory tree containing `.xsh` INI files (UTF-8 / UTF-16LE).
 pub fn parse_xshell_directory(root: &Path) -> ClientImportReport {
     let mut report = ClientImportReport::default();
-    if !root.is_dir() {
+    let Ok(root_meta) = fs::symlink_metadata(root) else {
         report.push_warning(format!("目录不存在或无法读取：{}", root.display()));
+        return report;
+    };
+    if is_symlink_or_junction(&root_meta) || !root_meta.is_dir() {
+        report.push_warning(format!("不支持符号链接或无效目录：{}", root.display()));
         return report;
     }
     let mut files = Vec::new();
     collect_files_by_extension(root, root, "xsh", 0, &mut files, &mut report);
     for file in files {
-        let bytes = match fs::read(&file.path) {
+        let bytes = match read_import_file_bounded(root, &file.path) {
             Ok(bytes) => bytes,
             Err(err) => {
                 report.skipped_files += 1;
@@ -219,7 +281,6 @@ pub fn parse_xshell_directory(root: &Path) -> ClientImportReport {
             report.push_warning(format!("{} 编码无法识别，已跳过", file.relative));
             continue;
         };
-        let text = Zeroizing::new(text);
         let parsed = parse_xshell_ini(
             &text,
             &file.relative,
@@ -240,19 +301,30 @@ pub fn parse_xshell_directory(root: &Path) -> ClientImportReport {
 /// Parses a **FinalShell** `conn/*.json` directory or exported session bundle directory.
 pub fn parse_finalshell_directory(root: &Path) -> ClientImportReport {
     let mut report = ClientImportReport::default();
-    if !root.is_dir() {
+    let Ok(root_meta) = fs::symlink_metadata(root) else {
         report.push_warning(format!("目录不存在或无法读取：{}", root.display()));
         return report;
+    };
+    if is_symlink_or_junction(&root_meta) || !root_meta.is_dir() {
+        report.push_warning(format!("不支持符号链接或无效目录：{}", root.display()));
+        return report;
     }
-    let conn_root = if root.join("conn").is_dir() {
-        root.join("conn")
-    } else {
-        root.to_path_buf()
+    let conn_candidate = root.join("conn");
+    let conn_root = match fs::symlink_metadata(&conn_candidate) {
+        Ok(meta) if !is_symlink_or_junction(&meta) && meta.is_dir() => conn_candidate,
+        Ok(meta) if is_symlink_or_junction(&meta) => {
+            report.push_warning(format!(
+                "已跳过符号链接或目录联接子目录：{}",
+                conn_candidate.display()
+            ));
+            root.to_path_buf()
+        }
+        _ => root.to_path_buf(),
     };
     let mut files = Vec::new();
     collect_files_by_extension(&conn_root, &conn_root, "json", 0, &mut files, &mut report);
     for file in files {
-        let bytes = match fs::read(&file.path) {
+        let bytes = match read_import_file_bounded(&conn_root, &file.path) {
             Ok(bytes) => bytes,
             Err(err) => {
                 report.skipped_files += 1;
@@ -260,13 +332,12 @@ pub fn parse_finalshell_directory(root: &Path) -> ClientImportReport {
                 continue;
             }
         };
-        let bytes = Zeroizing::new(bytes.to_vec());
         let bytes_slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
         let mut value: Value = match serde_json::from_slice(bytes_slice) {
             Ok(value) => value,
-            Err(err) => {
+            Err(_) => {
                 report.skipped_files += 1;
-                report.push_warning(format!("{} JSON 无效，已跳过：{err}", file.relative));
+                report.push_warning(format!("{} JSON 格式无效，已跳过", file.relative));
                 continue;
             }
         };
@@ -278,7 +349,7 @@ pub fn parse_finalshell_directory(root: &Path) -> ClientImportReport {
             file.group_path.as_deref(),
             &mut report,
         );
-        zeroize_json_secrets(&mut value);
+        zeroize_json_strings(&mut value);
         if report.hosts.len() == before {
             report.skipped_files += 1;
         }
@@ -301,6 +372,9 @@ fn collect_files_by_extension(
     out: &mut Vec<CollectedFile>,
     report: &mut ClientImportReport,
 ) {
+    if out.len() >= MAX_IMPORT_FILES {
+        return;
+    }
     if depth > MAX_WALK_DEPTH {
         report.push_warning(format!("目录层级过深，已跳过：{}", dir.display()));
         return;
@@ -312,6 +386,12 @@ fn collect_files_by_extension(
     let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
     entries.sort_by_key(|entry| entry.file_name());
     for entry in entries {
+        if out.len() >= MAX_IMPORT_FILES {
+            report.push_warning(format!(
+                "待扫描文件数量超过上限（{MAX_IMPORT_FILES} 个），已停止继续扫描"
+            ));
+            return;
+        }
         let path = entry.path();
         let Ok(file_type) = entry.file_type() else {
             continue;
@@ -319,11 +399,17 @@ fn collect_files_by_extension(
         if file_type.is_symlink() {
             continue;
         }
-        if file_type.is_dir() {
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if is_symlink_or_junction(&meta) {
+            continue;
+        }
+        if meta.is_dir() {
             collect_files_by_extension(root, &path, extension, depth + 1, out, report);
             continue;
         }
-        if !file_type.is_file() {
+        if !meta.is_file() {
             continue;
         }
         let matches_ext = path
@@ -366,24 +452,32 @@ fn collect_files_by_extension(
     }
 }
 
-fn decode_text_bytes(bytes: &[u8]) -> Option<String> {
+fn decode_text_bytes(bytes: &[u8]) -> Option<Zeroizing<String>> {
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        let units: Vec<u16> = rest
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|[lo, hi]| u16::from_le_bytes([*lo, *hi]))
-            .collect();
-        return Some(String::from_utf16_lossy(&units));
+        if !rest.len().is_multiple_of(2) {
+            return None;
+        }
+        let units = Zeroizing::new(
+            rest.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|[lo, hi]| u16::from_le_bytes([*lo, *hi]))
+                .collect::<Vec<u16>>(),
+        );
+        return Some(Zeroizing::new(String::from_utf16_lossy(&units)));
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        let units: Vec<u16> = rest
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|[hi, lo]| u16::from_be_bytes([*hi, *lo]))
-            .collect();
-        return Some(String::from_utf16_lossy(&units));
+        if !rest.len().is_multiple_of(2) {
+            return None;
+        }
+        let units = Zeroizing::new(
+            rest.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|[hi, lo]| u16::from_be_bytes([*hi, *lo]))
+                .collect::<Vec<u16>>(),
+        );
+        return Some(Zeroizing::new(String::from_utf16_lossy(&units)));
     }
     if bytes.len() >= 4 {
         let sample_len = bytes.len().min(64);
@@ -398,17 +492,71 @@ fn decode_text_bytes(bytes: &[u8]) -> Option<String> {
             .filter(|&&b| b != 0)
             .count();
         if odd_zeroes >= sample_len / 6 && even_non_zero > 0 {
-            let units: Vec<u16> = bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|[lo, hi]| u16::from_le_bytes([*lo, *hi]))
-                .collect();
-            return Some(String::from_utf16_lossy(&units));
+            if !bytes.len().is_multiple_of(2) {
+                return None;
+            }
+            let units = Zeroizing::new(
+                bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|[lo, hi]| u16::from_le_bytes([*lo, *hi]))
+                    .collect::<Vec<u16>>(),
+            );
+            return Some(Zeroizing::new(String::from_utf16_lossy(&units)));
         }
     }
     let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    String::from_utf8(bytes.to_vec()).ok()
+    std::str::from_utf8(bytes)
+        .ok()
+        .map(|s| Zeroizing::new(s.to_owned()))
+}
+
+fn is_import_secret_key(lower_key: &str) -> bool {
+    lower_key.contains("password")
+        || lower_key.contains("passwd")
+        || lower_key == "pwd"
+        || lower_key.ends_with("_pwd")
+        || lower_key.contains("userpwd")
+        || lower_key.contains("passphrase")
+        || lower_key.contains("passcode")
+        || lower_key.contains("secret")
+        || lower_key.contains("private_key")
+        || lower_key.contains("privatekey")
+        || lower_key.contains("privkey")
+        || lower_key.contains("ssh_key")
+        || lower_key.contains("api_key")
+        || lower_key.contains("apikey")
+        || lower_key.contains("access_key")
+        || lower_key.contains("accesskey")
+        || lower_key.contains("auth_key")
+        || lower_key.contains("auth_data")
+        || lower_key.contains("proxy_auth")
+        || lower_key.contains("credential")
+        || lower_key.contains("authorization")
+        || lower_key.contains("cookie")
+        || lower_key.contains("totp")
+        || lower_key == "otp"
+        || lower_key.ends_with("_otp")
+        || lower_key.contains("token")
+}
+
+#[derive(Default)]
+struct XshellIndexedTunnel {
+    kind: Option<String>,
+    source_host: Option<String>,
+    source_port: Option<String>,
+    dest_host: Option<String>,
+    dest_port: Option<String>,
+}
+
+fn parse_xshell_indexed_tunnel_kind(raw: &str) -> Option<TunnelFlag> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "0" | "l" | "-l" | "local" | "outgoing" => Some(TunnelFlag::Local),
+        "1" | "r" | "-r" | "remote" | "incoming" => Some(TunnelFlag::Remote),
+        "2" | "d" | "-d" | "dynamic" | "socks" | "socks4" | "socks5" => Some(TunnelFlag::Dynamic),
+        _ => None,
+    }
 }
 
 fn parse_xshell_ini(
@@ -417,15 +565,18 @@ fn parse_xshell_ini(
     file_stem: &str,
     group_path: Option<&str>,
 ) -> Option<ImportedHost> {
-    let mut entries: Vec<(String, String)> = Vec::new();
+    let mut entries: Vec<(String, String, String)> = Vec::new();
+    let mut indexed_tunnels: std::collections::BTreeMap<usize, XshellIndexedTunnel> =
+        std::collections::BTreeMap::new();
+    let mut current_section = String::new();
     let mut credential_status = ImportCredentialStatus::None;
     for raw_line in text.lines() {
         let line = raw_line.trim();
-        if line.is_empty()
-            || line.starts_with(';')
-            || line.starts_with('#')
-            || line.starts_with('[')
-        {
+        if line.is_empty() || line.starts_with(';') || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            current_section = line[1..line.len() - 1].trim().to_ascii_lowercase();
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
@@ -436,7 +587,7 @@ fn parse_xshell_ini(
             continue;
         }
         let value = value.trim();
-        if key.contains("password") || key.contains("passphrase") {
+        if is_import_secret_key(&key) {
             if !value.is_empty() && looks_encrypted_secret(&key, value) {
                 credential_status = ImportCredentialStatus::UnsupportedEncryptedBlob;
             } else if credential_status == ImportCredentialStatus::None {
@@ -445,15 +596,56 @@ fn parse_xshell_ini(
             // Never keep imported credential plaintext in parser memory structures.
             continue;
         }
-        entries.push((key, value.to_owned()));
+        if current_section.contains("tunnel")
+            && let Some(rest) = key.strip_prefix("forwarding_")
+            && let Some((idx_str, field)) = rest.split_once('_')
+            && let Ok(index) = idx_str.parse::<usize>()
+        {
+            let rule = indexed_tunnels.entry(index).or_default();
+            if !value.is_empty() {
+                match field {
+                    "type" | "direction" | "mode" => rule.kind = Some(value.to_owned()),
+                    "sourcehost" | "listenaddress" | "listenhost" | "bindaddress" | "localhost" => {
+                        rule.source_host = Some(value.to_owned());
+                    }
+                    "sourceport" | "listenport" | "bindport" | "localport" => {
+                        rule.source_port = Some(value.to_owned());
+                    }
+                    "desthost" | "targethost" | "remotehost" => {
+                        rule.dest_host = Some(value.to_owned());
+                    }
+                    "destport" | "targetport" | "remoteport" => {
+                        rule.dest_port = Some(value.to_owned());
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        entries.push((current_section.clone(), key, value.to_owned()));
     }
+
+    let is_primary_conn_section = |sec: &str| {
+        matches!(
+            sec,
+            "" | "connection" | "connection:authentication" | "connection:ssh" | "sessioninfo"
+        )
+    };
+    let is_auxiliary_section =
+        |sec: &str| sec.contains("proxy") || sec.contains("tunnel") || sec.contains("forward");
 
     let get_first = |keys: &[&str]| -> Option<String> {
         for key in keys {
-            if let Some((_, value)) = entries
-                .iter()
-                .find(|(entry_key, value)| entry_key == key && !value.trim().is_empty())
-            {
+            if let Some((_, _, value)) = entries.iter().find(|(sec, entry_key, value)| {
+                is_primary_conn_section(sec) && entry_key == key && !value.trim().is_empty()
+            }) {
+                return Some(value.trim().to_owned());
+            }
+        }
+        for key in keys {
+            if let Some((_, _, value)) = entries.iter().find(|(sec, entry_key, value)| {
+                !is_auxiliary_section(sec) && entry_key == key && !value.trim().is_empty()
+            }) {
                 return Some(value.trim().to_owned());
             }
         }
@@ -471,7 +663,66 @@ fn parse_xshell_ini(
         .unwrap_or(22);
     let user = get_first(&["username", "user"]);
     let mut tunnels = Vec::new();
-    for (key, value) in &entries {
+    for rule in indexed_tunnels.into_values() {
+        let flag = rule
+            .kind
+            .as_deref()
+            .and_then(parse_xshell_indexed_tunnel_kind)
+            .unwrap_or(TunnelFlag::Local);
+        let bind_addr = rule
+            .source_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("127.0.0.1")
+            .to_owned();
+        let Some(bind_port) = rule.source_port.as_deref().and_then(parse_port) else {
+            continue;
+        };
+        let tunnel = match flag {
+            TunnelFlag::Dynamic => ImportedTunnel {
+                kind: TunnelKind::Dynamic {
+                    bind_addr,
+                    bind_port,
+                },
+            },
+            TunnelFlag::Local | TunnelFlag::Remote => {
+                let Some(target_host) = rule
+                    .dest_host
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                else {
+                    continue;
+                };
+                let Some(target_port) = rule.dest_port.as_deref().and_then(parse_port) else {
+                    continue;
+                };
+                ImportedTunnel {
+                    kind: if flag == TunnelFlag::Local {
+                        TunnelKind::Local {
+                            bind_addr,
+                            bind_port,
+                            target_host,
+                            target_port,
+                        }
+                    } else {
+                        TunnelKind::Remote {
+                            bind_addr,
+                            bind_port,
+                            target_host,
+                            target_port,
+                        }
+                    },
+                }
+            }
+        };
+        if !tunnels.contains(&tunnel) {
+            tunnels.push(tunnel);
+        }
+    }
+    for (_, key, value) in &entries {
         if !key.contains("forward") && !key.contains("tunnel") {
             continue;
         }
@@ -558,25 +809,17 @@ fn parse_finalshell_item(
         report.push_warning(format!("{relative} 包含非对象会话条目，已跳过"));
         return;
     };
-    let string_field = |keys: &[&str]| -> Option<String> {
-        for key in keys {
-            match map.get(*key) {
-                Some(Value::String(text)) if !text.trim().is_empty() => {
-                    return Some(text.trim().to_owned());
-                }
-                Some(Value::Number(number)) => return Some(number.to_string()),
-                _ => {}
-            }
-        }
-        None
-    };
-    let alias = string_field(&["name", "alias", "session_name", "host_name", "title"])
-        .unwrap_or_else(|| fallback_alias.trim().to_owned());
+    let alias = json_string_field(
+        map,
+        &["name", "alias", "session_name", "host_name", "title"],
+    )
+    .unwrap_or_else(|| fallback_alias.trim().to_owned());
     if alias.is_empty() {
         report.push_warning(format!("{relative} 缺少会话名称，已跳过"));
         return;
     }
-    let Some(hostname) = string_field(&["host", "hostname", "address", "ip", "host_ip"]) else {
+    let Some(hostname) = json_string_field(map, &["host", "hostname", "address", "ip", "host_ip"])
+    else {
         report.push_warning(format!("{relative} 会话 {alias} 缺少主机地址，已跳过"));
         return;
     };
@@ -585,15 +828,18 @@ fn parse_finalshell_item(
         .and_then(json_u16)
         .filter(|port| (1..=65535).contains(port))
         .unwrap_or(22);
-    let user = string_field(&["user_name", "username", "user"]);
-    let explicit_group = string_field(&[
-        "group",
-        "group_name",
-        "groupName",
-        "folder",
-        "path",
-        "parent",
-    ])
+    let user = json_string_field(map, &["user_name", "username", "user"]);
+    let explicit_group = json_string_field(
+        map,
+        &[
+            "group",
+            "group_name",
+            "groupName",
+            "folder",
+            "path",
+            "parent",
+        ],
+    )
     .map(|group| normalize_group_path(&group))
     .filter(|group| !group.is_empty());
     let group_path = explicit_group
@@ -617,8 +863,7 @@ fn parse_finalshell_item(
     }
     let credential_status = detect_credential_status(map.iter().filter_map(|(key, value)| {
         let lower = key.to_ascii_lowercase();
-        let is_secret = lower.contains("password") || lower.contains("passphrase");
-        if !is_secret {
+        if !is_import_secret_key(&lower) {
             return None;
         }
         let text = value.as_str().unwrap_or("");
@@ -647,27 +892,6 @@ fn zeroize_json_strings(value: &mut Value) {
         Value::Object(map) => {
             for child in map.values_mut() {
                 zeroize_json_strings(child);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn zeroize_json_secrets(value: &mut Value) {
-    match value {
-        Value::Array(items) => {
-            for item in items {
-                zeroize_json_secrets(item);
-            }
-        }
-        Value::Object(map) => {
-            for (key, child) in map.iter_mut() {
-                let lower = key.to_ascii_lowercase();
-                if lower.contains("password") || lower.contains("passphrase") {
-                    zeroize_json_strings(child);
-                } else {
-                    zeroize_json_secrets(child);
-                }
             }
         }
         _ => {}
@@ -752,19 +976,53 @@ fn parse_finalshell_tunnel_object(map: &serde_json::Map<String, Value>) -> Optio
     {
         return Some(tunnel);
     }
-    let kind_raw = json_string_field(map, &["type", "kind", "flag", "mode", "direction"])?;
+    let kind_raw = json_string_field(
+        map,
+        &[
+            "type",
+            "kind",
+            "flag",
+            "mode",
+            "direction",
+            "tunnelType",
+            "forwardType",
+            "tunnel_type",
+            "forward_type",
+        ],
+    )?;
     let flag = parse_tunnel_flag(&kind_raw)?;
     match flag {
         TunnelFlag::Dynamic => {
             let bind_addr = json_string_field(
                 map,
-                &["local_host", "bind_addr", "bind_host", "listen_host"],
+                &[
+                    "local_host",
+                    "localHost",
+                    "local_ip",
+                    "localIp",
+                    "bind_addr",
+                    "bindAddr",
+                    "bind_host",
+                    "bindHost",
+                    "listen_host",
+                    "listenHost",
+                    "local_address",
+                    "localAddress",
+                ],
             )
             .unwrap_or_else(|| "127.0.0.1".to_owned());
-            let bind_port = ["local_port", "bind_port", "listen_port", "port"]
-                .iter()
-                .find_map(|key| map.get(*key).and_then(json_u16))
-                .filter(|port| (1..=65535).contains(port))?;
+            let bind_port = [
+                "local_port",
+                "localPort",
+                "bind_port",
+                "bindPort",
+                "listen_port",
+                "listenPort",
+                "port",
+            ]
+            .iter()
+            .find_map(|key| map.get(*key).and_then(json_u16))
+            .filter(|port| (1..=65535).contains(port))?;
             Some(ImportedTunnel {
                 kind: TunnelKind::Dynamic {
                     bind_addr,
@@ -777,31 +1035,59 @@ fn parse_finalshell_tunnel_object(map: &serde_json::Map<String, Value>) -> Optio
                 map,
                 &[
                     "local_host",
+                    "localHost",
+                    "local_ip",
+                    "localIp",
                     "bind_addr",
+                    "bindAddr",
                     "bind_host",
+                    "bindHost",
                     "listen_host",
+                    "listenHost",
                     "local_address",
+                    "localAddress",
                 ],
             )
             .unwrap_or_else(|| "127.0.0.1".to_owned());
-            let bind_port = ["local_port", "bind_port", "listen_port"]
-                .iter()
-                .find_map(|key| map.get(*key).and_then(json_u16))
-                .filter(|port| (1..=65535).contains(port))?;
+            let bind_port = [
+                "local_port",
+                "localPort",
+                "bind_port",
+                "bindPort",
+                "listen_port",
+                "listenPort",
+            ]
+            .iter()
+            .find_map(|key| map.get(*key).and_then(json_u16))
+            .filter(|port| (1..=65535).contains(port))?;
             let target_host = json_string_field(
                 map,
                 &[
                     "remote_host",
+                    "remoteHost",
+                    "remote_ip",
+                    "remoteIp",
                     "target_host",
+                    "targetHost",
                     "dest_host",
+                    "destHost",
                     "remote_address",
+                    "remoteAddress",
                     "host",
                 ],
             )?;
-            let target_port = ["remote_port", "target_port", "dest_port", "port"]
-                .iter()
-                .find_map(|key| map.get(*key).and_then(json_u16))
-                .filter(|port| (1..=65535).contains(port))?;
+            let target_port = [
+                "remote_port",
+                "remotePort",
+                "target_port",
+                "targetPort",
+                "dest_port",
+                "destPort",
+                "port",
+            ]
+            .iter()
+            .find_map(|key| map.get(*key).and_then(json_u16))
+            .filter(|port| (1..=65535).contains(port))?;
             let kind = if flag == TunnelFlag::Local {
                 TunnelKind::Local {
                     bind_addr,
@@ -861,16 +1147,12 @@ fn parse_tunnel_rule(raw: &str, hint: Option<TunnelFlag>) -> Option<ImportedTunn
         (hint, trimmed)
     };
     let flag = flag?;
-    let parts: Vec<&str> = rest
-        .split(':')
-        .map(str::trim)
-        .filter(|part| !part.is_empty())
-        .collect();
+    let parts = split_tunnel_tokens(rest)?;
     match flag {
         TunnelFlag::Dynamic => {
             let (bind_addr, bind_port) = match parts.as_slice() {
                 [port] => ("127.0.0.1".to_owned(), parse_port(port)?),
-                [addr, port] => ((*addr).to_owned(), parse_port(port)?),
+                [addr, port] => (addr.clone(), parse_port(port)?),
                 _ => return None,
             };
             Some(ImportedTunnel {
@@ -885,13 +1167,13 @@ fn parse_tunnel_rule(raw: &str, hint: Option<TunnelFlag>) -> Option<ImportedTunn
                 [port, host, target_port] => (
                     "127.0.0.1".to_owned(),
                     parse_port(port)?,
-                    (*host).to_owned(),
+                    host.clone(),
                     parse_port(target_port)?,
                 ),
                 [addr, port, host, target_port] => (
-                    (*addr).to_owned(),
+                    addr.clone(),
                     parse_port(port)?,
-                    (*host).to_owned(),
+                    host.clone(),
                     parse_port(target_port)?,
                 ),
                 _ => return None,
@@ -914,6 +1196,38 @@ fn parse_tunnel_rule(raw: &str, hint: Option<TunnelFlag>) -> Option<ImportedTunn
             Some(ImportedTunnel { kind })
         }
     }
+}
+
+fn split_tunnel_tokens(raw: &str) -> Option<Vec<String>> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    let mut in_brackets = false;
+    for ch in raw.chars() {
+        match ch {
+            '[' if !in_brackets && current.trim().is_empty() => {
+                in_brackets = true;
+            }
+            ']' if in_brackets => {
+                in_brackets = false;
+            }
+            ':' if !in_brackets => {
+                let trimmed = current.trim();
+                if !trimmed.is_empty() {
+                    parts.push(trimmed.to_owned());
+                }
+                current.clear();
+            }
+            _ => current.push(ch),
+        }
+    }
+    if in_brackets {
+        return None;
+    }
+    let trimmed = current.trim();
+    if !trimmed.is_empty() {
+        parts.push(trimmed.to_owned());
+    }
+    Some(parts)
 }
 
 fn parse_port(raw: &str) -> Option<u16> {
@@ -946,10 +1260,21 @@ fn looks_encrypted_secret(key: &str, value: &str) -> bool {
     {
         return true;
     }
+    let is_base64_charset = value.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric()
+            || byte == b'='
+            || byte == b'/'
+            || byte == b'+'
+            || byte == b'-'
+            || byte == b'_'
+    });
+    if !is_base64_charset {
+        return false;
+    }
     value.len() >= 32
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() || byte == b'=' || byte == b'/' || byte == b'+')
+        || (value.len() >= 12
+            && value.len().is_multiple_of(4)
+            && (value.ends_with('=') || value.contains('+') || value.contains('/')))
 }
 
 fn detect_credential_status<'a>(
@@ -1081,25 +1406,12 @@ fn insert_imported_host(
     group_id: Option<GroupId>,
     now: u64,
 ) -> HostId {
-    let mut next_id = data
-        .hosts
-        .iter()
-        .map(|host| host.id.0)
-        .filter(|&id| id < VAULT_HOST_ID_LIMIT)
-        .max()
-        .unwrap_or(0)
-        .saturating_add(1);
-    let mut allocated = data.sync.allocate(next_id);
-    while allocated == 0
-        || allocated >= VAULT_HOST_ID_LIMIT
-        || data.hosts.iter().any(|host| host.id.0 == allocated)
-    {
-        next_id = next_id.saturating_add(1) % VAULT_HOST_ID_LIMIT;
-        if next_id == 0 {
-            next_id = 1;
-        }
-        allocated = data.sync.allocate(next_id);
-    }
+    let host_ids: Vec<u64> = data.hosts.iter().map(|host| host.id.0).collect();
+    let allocated = allocate_unique_id(
+        &mut data.sync,
+        host_ids.iter().copied(),
+        Some(VAULT_HOST_ID_LIMIT),
+    );
     let host_id = HostId(allocated);
     let auth_mode = imported
         .credential_status
@@ -1142,6 +1454,34 @@ fn insert_imported_host(
     host_id
 }
 
+fn allocate_unique_id(
+    sync: &mut crate::sync::SyncState,
+    existing_ids: impl Iterator<Item = u64> + Clone,
+    upper_bound: Option<u64>,
+) -> u64 {
+    let mut next_id = existing_ids
+        .clone()
+        .filter(|&id| upper_bound.is_none_or(|limit| id < limit))
+        .max()
+        .unwrap_or(0)
+        .saturating_add(1);
+    let mut allocated = sync.allocate(next_id);
+    while allocated == 0
+        || upper_bound.is_some_and(|limit| allocated >= limit)
+        || existing_ids.clone().any(|id| id == allocated)
+    {
+        next_id = match upper_bound {
+            Some(limit) => {
+                let wrapped = next_id.saturating_add(1) % limit;
+                if wrapped == 0 { 1 } else { wrapped }
+            }
+            None => next_id.saturating_add(1),
+        };
+        allocated = sync.allocate(next_id);
+    }
+    allocated
+}
+
 fn infer_environment(group_path: Option<&str>) -> Environment {
     let Some(path) = group_path else {
         return Environment::Dev;
@@ -1181,18 +1521,8 @@ fn ensure_group_path(
             parent = Some(id);
             continue;
         }
-        let mut next_id = data
-            .groups
-            .iter()
-            .map(|group| group.id.0)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
-        let mut allocated = data.sync.allocate(next_id);
-        while allocated == 0 || data.groups.iter().any(|group| group.id.0 == allocated) {
-            next_id = next_id.saturating_add(1);
-            allocated = data.sync.allocate(next_id);
-        }
+        let group_ids: Vec<u64> = data.groups.iter().map(|group| group.id.0).collect();
+        let allocated = allocate_unique_id(&mut data.sync, group_ids.iter().copied(), None);
         let id = GroupId(allocated);
         data.groups.push(HostGroup {
             id,
@@ -1220,18 +1550,8 @@ fn add_tunnels_for_host(
         }) {
             continue;
         }
-        let mut next_id = data
-            .tunnels
-            .iter()
-            .map(|tunnel| tunnel.id.0)
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1);
-        let mut allocated = data.sync.allocate(next_id);
-        while allocated == 0 || data.tunnels.iter().any(|tunnel| tunnel.id.0 == allocated) {
-            next_id = next_id.saturating_add(1);
-            allocated = data.sync.allocate(next_id);
-        }
+        let tunnel_ids: Vec<u64> = data.tunnels.iter().map(|tunnel| tunnel.id.0).collect();
+        let allocated = allocate_unique_id(&mut data.sync, tunnel_ids.iter().copied(), None);
         let id = TunnelId(allocated);
         data.tunnels.push(TunnelRecord {
             id,
@@ -1258,4 +1578,66 @@ pub fn existing_alias_set(data: &VaultData) -> HashSet<String> {
         .iter()
         .map(|host| host.alias.to_ascii_lowercase())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finalshell_tunnel_object_parses_camel_case_fields() {
+        let local_obj: serde_json::Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "tunnelType": "local",
+            "localHost": "127.0.0.1",
+            "localPort": 15432,
+            "remoteHost": "10.0.0.5",
+            "remotePort": 5432
+        }))
+        .unwrap();
+        let parsed_local = parse_finalshell_tunnel_object(&local_obj).expect("local camelCase");
+        assert_eq!(
+            parsed_local.kind,
+            TunnelKind::Local {
+                bind_addr: "127.0.0.1".to_owned(),
+                bind_port: 15432,
+                target_host: "10.0.0.5".to_owned(),
+                target_port: 5432,
+            }
+        );
+
+        let remote_obj: serde_json::Map<String, Value> =
+            serde_json::from_value(serde_json::json!({
+                "forwardType": "remote",
+                "bindAddr": "0.0.0.0",
+                "listenPort": 8443,
+                "destHost": "127.0.0.1",
+                "destPort": 8080
+            }))
+            .unwrap();
+        let parsed_remote = parse_finalshell_tunnel_object(&remote_obj).expect("remote camelCase");
+        assert_eq!(
+            parsed_remote.kind,
+            TunnelKind::Remote {
+                bind_addr: "0.0.0.0".to_owned(),
+                bind_port: 8443,
+                target_host: "127.0.0.1".to_owned(),
+                target_port: 8080,
+            }
+        );
+
+        let dyn_obj: serde_json::Map<String, Value> = serde_json::from_value(serde_json::json!({
+            "kind": "dynamic",
+            "localIp": "127.0.0.1",
+            "localPort": 1080
+        }))
+        .unwrap();
+        let parsed_dyn = parse_finalshell_tunnel_object(&dyn_obj).expect("dynamic camelCase");
+        assert_eq!(
+            parsed_dyn.kind,
+            TunnelKind::Dynamic {
+                bind_addr: "127.0.0.1".to_owned(),
+                bind_port: 1080,
+            }
+        );
+    }
 }

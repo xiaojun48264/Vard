@@ -381,6 +381,28 @@ fn phase_derive_is_pure_and_defers_metrics_poller_sync_to_phase_react() {
     // Phase 3 (`React`) executes the side-effecting metrics poller synchronization.
     assert!(phase_react(&mut state, &mut host, &frame));
     assert_eq!(host.sync_calls, vec![(true, Some(PaneId(1)))]);
+
+    // Changing focus after Derive must NOT be re-derived inside React: the projection waits for
+    // the next frame's Derive phase, and React only flushes effects queued by that Derive.
+    host.sync_calls.clear();
+    host.focused = Some(PaneId(2));
+    assert!(!phase_react(&mut state, &mut host, &frame));
+    assert_eq!(
+        state.metrics_bar.target().map(|t| t.pane_id),
+        Some(PaneId(1)),
+        "phase_react must never call feature derive"
+    );
+    assert!(
+        host.sync_calls.is_empty(),
+        "phase_react must not resync metrics without a new Derive projection"
+    );
+    assert!(phase_derive(&mut state, &mut host, &frame));
+    assert_eq!(
+        state.metrics_bar.target().map(|t| t.pane_id),
+        Some(PaneId(2))
+    );
+    assert!(phase_react(&mut state, &mut host, &frame));
+    assert_eq!(host.sync_calls, vec![(true, Some(PaneId(2)))]);
 }
 
 static COUNTER: AtomicU64 = AtomicU64::new(1);

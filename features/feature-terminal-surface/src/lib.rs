@@ -91,6 +91,7 @@ pub struct AiSelectionPopoverUiState {
     pub commands: Vec<String>,
     pub error: Option<String>,
     pub redacted: bool,
+    pub truncated: bool,
 }
 
 /// Pre-erased `TxHandler` callbacks wired by Tier 4 for the selection popover actions.
@@ -924,6 +925,15 @@ impl TerminalSurfaceState {
         }
     }
 
+    /// Clears inline AI popover content and hides it (for example, on **Vault** lock) so remote
+    /// command explanations never linger in memory across lock/unlock transitions.
+    pub fn reset_ai_popover(&mut self) {
+        self.ai_popover = AiSelectionPopoverUiState {
+            dismissed: true,
+            ..AiSelectionPopoverUiState::default()
+        };
+    }
+
     /// Phase 3 (`React`): handles a selection popover action, emitting an extraction command to
     /// obtain the selected text from the VT Worker (never sends PTY bytes).
     pub fn react_ai_selection_action(
@@ -986,25 +996,31 @@ impl TerminalSurfaceState {
         if text.is_empty() {
             return false;
         }
-        let remaining =
-            MAX_AI_SELECTION_RESPONSE_CHARS.saturating_sub(self.ai_popover.response.len());
+        let remaining = MAX_AI_SELECTION_RESPONSE_CHARS
+            .saturating_sub(self.ai_popover.response.chars().count());
         if remaining == 0 {
+            let changed = !self.ai_popover.truncated;
+            self.ai_popover.truncated = true;
+            return changed;
+        }
+        let end = text
+            .char_indices()
+            .nth(remaining)
+            .map_or(text.len(), |(idx, _)| idx);
+        let piece = &text[..end];
+        if piece.is_empty() {
             return false;
         }
-        if text.len() <= remaining {
-            self.ai_popover.response.push_str(text);
-        } else {
-            let mut end = remaining;
-            while !text.is_char_boundary(end) {
-                end -= 1;
-            }
-            self.ai_popover.response.push_str(&text[..end]);
+        self.ai_popover.response.push_str(piece);
+        if end < text.len() {
+            self.ai_popover.truncated = true;
         }
         true
     }
 
     /// Marks the inline popover response complete with optional fill-only command proposals.
-    pub fn ai_popover_finish(&mut self, redacted: bool, commands: Vec<String>) {
+    pub fn ai_popover_finish(&mut self, redacted: bool, commands: Vec<String>, truncated: bool) {
+        self.ai_popover.truncated |= truncated;
         self.ai_popover.loading = false;
         self.ai_popover.done = true;
         self.ai_popover.error = None;
@@ -1098,7 +1114,11 @@ impl TerminalSurfaceState {
     }
 
     pub fn record_backpressure_drop(&mut self) {
-        self.backpressure_drops = self.backpressure_drops.saturating_add(1);
+        self.record_backpressure_drops(1);
+    }
+
+    pub fn record_backpressure_drops(&mut self, count: u64) {
+        self.backpressure_drops = self.backpressure_drops.saturating_add(count);
     }
 
     fn viewport_top_screen_row(&self) -> usize {
@@ -1144,6 +1164,7 @@ impl TerminalSurfaceState {
 
         if self.visible
             && let Some(snap) = host.take_dirty_snapshot(self.pane_id)
+            && !(snap.grid.rows.is_empty() && !self.snapshot.grid.rows.is_empty())
         {
             self.scroll_offset = snap.viewport_offset;
             self.snapshot = snap;
@@ -3159,26 +3180,35 @@ impl TerminalSurfaceState {
             );
         }
         if !state.response.is_empty() {
-            body = body.child(
-                col()
-                    .key(AI_SELECTION_RESPONSE_KEY)
-                    .w_full()
-                    .min_w(0.0)
-                    .max_h(180.0)
-                    .px(10.0)
-                    .py(8.0)
-                    .radius(6.0)
-                    .fill(tokens.chrome_bg)
-                    .border(1.0, tokens.border_hairline)
-                    .scroll(ScrollSpec { stick_bottom: true })
-                    .child(
-                        text(state.response.clone())
-                            .font(TextStyle::new(11.5, 400.0).lh(17.5))
-                            .color(tokens.terminal_fg)
-                            .w_full()
-                            .wrap(),
-                    ),
-            );
+            let mut resp_box = col()
+                .key(AI_SELECTION_RESPONSE_KEY)
+                .w_full()
+                .min_w(0.0)
+                .max_h(180.0)
+                .px(10.0)
+                .py(8.0)
+                .gap(4.0)
+                .radius(6.0)
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_hairline)
+                .scroll(ScrollSpec { stick_bottom: true })
+                .child(
+                    text(state.response.clone())
+                        .font(TextStyle::new(11.5, 400.0).lh(17.5))
+                        .color(tokens.terminal_fg)
+                        .w_full()
+                        .wrap(),
+                );
+            if state.truncated {
+                resp_box = resp_box.child(
+                    text("（回复已达到显示长度上限，后续内容已截断）")
+                        .font(TextStyle::new(10.5, 500.0).lh(15.0))
+                        .color(tokens.warn_fg)
+                        .w_full()
+                        .wrap(),
+                );
+            }
+            body = body.child(resp_box);
         }
         if !state.commands.is_empty() {
             let mut commands_col = col()

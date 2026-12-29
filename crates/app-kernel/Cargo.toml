@@ -14,5 +14,11 @@ thiserror.workspace = true
 vt-core.workspace = true
 zeroize = "1"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [lints]
 workspace = true

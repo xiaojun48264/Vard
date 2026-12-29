@@ -35,7 +35,8 @@ fn build_seeded_runtime(
                 alias: "dev-box-01".to_owned(),
                 label: Some("Dev Box 01".to_owned()),
                 hostname: "127.0.0.1".to_owned(),
-                port: Some(22),
+                // Use an unbound port so a developer's local/WSL2 sshd on :22 never pops a real TOFU modal.
+                port: Some(1),
                 user: Some("dev".to_owned()),
                 environment: Environment::Dev,
                 group_id: None,

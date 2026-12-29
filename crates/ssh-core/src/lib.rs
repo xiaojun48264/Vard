@@ -20,6 +20,8 @@ pub mod session;
 pub mod totp;
 pub mod tunnel;
 
+use zeroize::Zeroizing;
+
 pub use cert::{
     CERT_EXPIRING_SOON_THRESHOLD_SECS, SshCertificateInfo, current_epoch_secs,
     discover_sibling_cert_path, ensure_certificate_currently_valid, evaluate_cert_validity,
@@ -27,10 +29,12 @@ pub use cert::{
     parse_openssh_user_certificate, resolve_certificate_path,
 };
 pub use container_serial::{
-    ContainerExecConfig, ContainerExecKind, ContainerExecPty, SerialConfig, SerialConsole,
-    SerialDataBits, SerialFlowControl, SerialParity, SerialStopBits, build_container_command,
+    ContainerExecConfig, ContainerExecKind, ContainerExecPty, DiscoveredContainerTarget,
+    SerialConfig, SerialConsole, SerialDataBits, SerialFlowControl, SerialParity, SerialStopBits,
+    build_container_command, discover_docker_containers, discover_kubernetes_pods,
+    discover_serial_ports,
 };
-pub use error::SshError;
+pub use error::{SshError, localize_ssh_error_message};
 pub use fido2::{
     Fido2Assertion, Fido2AuthConfig, Fido2Authenticator, Fido2Pin, Fido2SignRequest,
     SSH_SK_USER_PRESENCE_REQD, SSH_SK_USER_VERIFICATION_REQD, SoftwareSkEd25519Authenticator,
@@ -156,14 +160,21 @@ pub enum AuthResponse {
     Accept,
     /// Rejects the challenge and aborts the handshake safely (or rejects one agent signature).
     Reject,
-    /// Supplies a secret (`Passphrase`, `KeyboardInteractive`, or `Totp`).
-    Secret(String),
+    /// Supplies a secret (`Passphrase`, `KeyboardInteractive`, or `Totp`) in a zeroizing buffer.
+    Secret(Zeroizing<String>),
     /// Explicit second-step override for `HostKeyMismatch`, replacing the conflicting entry in
     /// `known_hosts`.
     ConfirmHostKeyOverride,
     /// Approves all future `AgentSignRequest` signatures for the same key within this
     /// **Transport Session**.
     ApproveSession,
+}
+
+impl AuthResponse {
+    /// Constructs a zeroizing [`AuthResponse::Secret`] from any string-like value.
+    pub fn secret(value: impl Into<String>) -> Self {
+        Self::Secret(Zeroizing::new(value.into()))
+    }
 }
 
 impl fmt::Debug for AuthResponse {

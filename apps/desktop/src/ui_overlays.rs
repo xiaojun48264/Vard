@@ -411,7 +411,9 @@ impl VaultSecurityFormState {
     /// Clears sensitive master-password text inputs without altering inline feedback or in-flight state.
     pub fn clear_sensitive_inputs(&mut self) {
         self.sync.clear_secrets();
+        self.new_password_edit.text.zeroize();
         self.new_password_edit.replace_text("");
+        self.confirm_password_edit.text.zeroize();
         self.confirm_password_edit.replace_text("");
     }
 
@@ -1010,6 +1012,7 @@ pub struct DesktopShellUi {
     pub update_restart_confirm: Option<UpdateRestartConfirmState>,
     pub workspace_preset_modal: Option<WorkspacePresetModalState>,
     pub adjacent_session: Option<crate::adjacent_session::AdjacentSessionModalState>,
+    pub stale_edit_sink: TextEdit,
     pub connection_stage: Option<ConnectionUiStage>,
     pub term_font_size: f32,
     pub terminal_font_family_edit: TextEdit,
@@ -1091,18 +1094,30 @@ impl DesktopShellUi {
     }
 }
 
+/// Bundled callbacks for the cold-start / New Tab Launch canvas.
+#[derive(Clone, Copy)]
+pub struct LaunchCanvasCallbacks {
+    pub on_connect_host: fn(&mut DesktopApp, HostId, &mut Tx),
+    pub on_new_host: fn(&mut DesktopApp, &mut Tx),
+    pub on_open_palette: fn(&mut DesktopApp, &mut Tx),
+    pub on_open_local_shell: fn(&mut DesktopApp, &mut Tx),
+    pub on_open_adjacent: fn(&mut DesktopApp, &mut Tx),
+}
+
 /// Builds the OpenCode-style centered cold-start / New Tab Launch canvas (`ref_01_launch_dark.png`).
-#[allow(clippy::too_many_arguments)]
 pub fn build_launch_canvas(
     hosts: &[HostSummary],
     launch_input_edit: &TextEdit,
     tokens: &EnvironmentTokens,
-    on_connect_host: impl Fn(&mut DesktopApp, HostId, &mut Tx) + Copy + 'static,
-    on_new_host: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
-    on_open_palette: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
-    on_open_local_shell: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
-    on_open_adjacent: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    callbacks: LaunchCanvasCallbacks,
 ) -> El {
+    let LaunchCanvasCallbacks {
+        on_connect_host,
+        on_new_host,
+        on_open_palette,
+        on_open_local_shell,
+        on_open_adjacent,
+    } = callbacks;
     let brand_header = row()
         .w_full()
         .gap(10.0)
@@ -2402,7 +2417,7 @@ pub struct SettingsModalProps<'a> {
     pub ai_provider: &'a app_kernel::AiProviderProjection,
 }
 
-/// Bundled action callbacks dispatched from the 5-tab Settings modal.
+/// Bundled action callbacks dispatched from the 6-tab Settings modal.
 #[derive(Clone, Copy)]
 pub struct SettingsModalCallbacks {
     pub on_select_tab: fn(&mut DesktopApp, SettingsTab, &mut Tx),
@@ -2875,8 +2890,8 @@ pub fn build_settings_modal(
                     tokens.ok_fg,
                 ),
                 app_kernel::VaultUnlockMode::Argon2id => (
-                    "主密码保护 (Argon2id)",
-                    "主密钥 (DEK) 由 Argon2id 派生的密钥加密保护，仅重写信封头，无需重加密记录。",
+                    "主密码保护",
+                    "主密钥由主密码派生的密钥加密保护，仅重写信封头，无需重加密记录。",
                     tokens.warn_bg,
                     tokens.warn_fg,
                 ),
@@ -6299,7 +6314,7 @@ fn build_external_plugins_section(
                         .child(
                             el().key(SETTINGS_PLUGIN_REFRESH_PROVIDERS_BTN_KEY)
                                 .role("button")
-                                .label("刷新主机源")
+                                .label("刷新主机清单")
                                 .disabled(!has_host_providers)
                                 .h(26.0)
                                 .px(9.0)
@@ -6318,7 +6333,7 @@ fn build_external_plugins_section(
                                     );
                                 })
                                 .child(
-                                    text("刷新主机源")
+                                    text("刷新主机清单")
                                         .font(TextStyle::new(10.5, 500.0))
                                         .color(tokens.terminal_fg)
                                         .single_line(),
@@ -6414,6 +6429,12 @@ fn build_external_plugins_section(
         );
     }
 
+    let provider_map: HashMap<&str, &HostProviderStatusSummary> = plugin_status
+        .host_providers
+        .iter()
+        .map(|hp| (hp.provider_id.as_str(), hp))
+        .collect();
+
     if external_plugins.is_empty() {
         section = section.child(
             col()
@@ -6440,11 +6461,6 @@ fn build_external_plugins_section(
                 ),
         );
     } else {
-        let provider_map: HashMap<&str, &HostProviderStatusSummary> = plugin_status
-            .host_providers
-            .iter()
-            .map(|hp| (hp.provider_id.as_str(), hp))
-            .collect();
         for plugin in external_plugins {
             let previous_sha = plugin_settings
                 .trusted_plugins
@@ -6511,8 +6527,13 @@ fn build_external_plugins_section(
             ),
         );
     for plugin in official_plugins {
-        official_section =
-            official_section.child(build_official_plugin_card(plugin, tokens, callbacks));
+        let provider_status = provider_map.get(plugin.id.as_str()).copied();
+        official_section = official_section.child(build_official_plugin_card(
+            plugin,
+            provider_status,
+            tokens,
+            callbacks,
+        ));
     }
 
     col()
@@ -6525,10 +6546,12 @@ fn build_external_plugins_section(
 
 fn build_official_plugin_card(
     plugin: &DiscoveredPluginSummary,
+    provider_status: Option<&HostProviderStatusSummary>,
     tokens: &EnvironmentTokens,
     callbacks: PluginTabCallbacks,
 ) -> El {
-    let has_runtime_error = plugin.runtime_error.is_some();
+    let has_runtime_error =
+        plugin.runtime_error.is_some() || provider_status.is_some_and(|hp| hp.last_error.is_some());
     let (status_label, status_bg, status_fg) = match plugin.trust_state {
         PluginTrustState::Trusted if plugin.enabled && has_runtime_error => {
             ("运行异常", tokens.err_bg, tokens.err_fg)
@@ -6669,6 +6692,22 @@ fn build_official_plugin_card(
         card = card.child(cap_row);
     }
 
+    if plugin
+        .capabilities
+        .contains(&PluginCapability::HostProvider)
+    {
+        card = card.child(
+            text(format!(
+                "清单路径：~/.vard/inventories/{}.json（支持原生 CLI JSON 导出或 .txt 管道格式）",
+                plugin.id
+            ))
+            .font(TextStyle::new(10.0, 400.0).mono().lh(14.0))
+            .color(tokens.fg_secondary)
+            .w_full()
+            .wrap(),
+        );
+    }
+
     card = card.child(
         text(short_sha)
             .font(TextStyle::new(10.0, 400.0).mono())
@@ -6694,23 +6733,79 @@ fn build_official_plugin_card(
                         .wrap(),
                 ),
         );
-    } else if let Some(rt_err) = plugin.runtime_error.as_deref() {
-        let localized = crate::plugin_installer::format_plugin_error_zh(rt_err);
-        card = card.child(
-            el().key(format!("settings-official-plugin-diag-{}", plugin.id))
-                .w_full()
-                .px(9.0)
-                .py(6.0)
-                .radius(6.0)
-                .fill(tokens.err_bg)
-                .child(
-                    text(format!("运行异常（已隔离，不影响其他插件）：{localized}"))
-                        .font(TextStyle::new(10.5, 500.0).lh(15.0))
-                        .color(tokens.err_fg)
+    } else {
+        let mut diag_key_used = false;
+        if let Some(rt_err) = plugin.runtime_error.as_deref() {
+            let localized = crate::plugin_installer::format_plugin_error_zh(rt_err);
+            diag_key_used = true;
+            card = card.child(
+                el().key(format!("settings-official-plugin-diag-{}", plugin.id))
+                    .w_full()
+                    .px(9.0)
+                    .py(6.0)
+                    .radius(6.0)
+                    .fill(tokens.err_bg)
+                    .child(
+                        text(format!("运行异常（已隔离，不影响其他插件）：{localized}"))
+                            .font(TextStyle::new(10.5, 500.0).lh(15.0))
+                            .color(tokens.err_fg)
+                            .w_full()
+                            .wrap(),
+                    ),
+            );
+        }
+        if let Some(hp) = provider_status {
+            let hp_key = if diag_key_used {
+                format!("settings-official-plugin-diag-{}-provider", plugin.id)
+            } else {
+                format!("settings-official-plugin-diag-{}", plugin.id)
+            };
+            if let Some(hp_err) = hp.last_error.as_deref() {
+                let localized = crate::plugin_installer::format_plugin_error_zh(hp_err);
+                card = card.child(
+                    el().key(hp_key)
                         .w_full()
-                        .wrap(),
-                ),
-        );
+                        .px(9.0)
+                        .py(6.0)
+                        .radius(6.0)
+                        .fill(tokens.err_bg)
+                        .child(
+                            text(format!("只读主机清单异常：{localized}"))
+                                .font(TextStyle::new(10.5, 500.0).lh(15.0))
+                                .color(tokens.err_fg)
+                                .w_full()
+                                .wrap(),
+                        ),
+                );
+            } else {
+                let hp_text = if hp.refreshing {
+                    "正在后台刷新主机清单...".to_owned()
+                } else if let Some(ts) = hp.last_refreshed_epoch_secs {
+                    format!(
+                        "只读主机清单：已同步 {} 台只读主机 · 最近刷新 {}",
+                        hp.host_count,
+                        format_utc_hms(ts)
+                    )
+                } else {
+                    format!("只读主机清单：已就绪（{} 台只读主机）", hp.host_count)
+                };
+                card = card.child(
+                    el().key(hp_key)
+                        .w_full()
+                        .px(9.0)
+                        .py(5.0)
+                        .radius(6.0)
+                        .fill(tokens.chrome_bg)
+                        .child(
+                            text(hp_text)
+                                .font(TextStyle::new(10.5, 400.0).mono())
+                                .color(tokens.fg_secondary)
+                                .w_full()
+                                .wrap(),
+                        ),
+                );
+            }
+        }
     }
 
     card
@@ -6964,7 +7059,7 @@ fn build_external_plugin_card(
                         .radius(6.0)
                         .fill(tokens.err_bg)
                         .child(
-                            text(format!("主机发现异常：{localized}"))
+                            text(format!("只读主机清单异常：{localized}"))
                                 .font(TextStyle::new(10.5, 500.0).lh(15.0))
                                 .color(tokens.err_fg)
                                 .w_full()
@@ -6973,15 +7068,15 @@ fn build_external_plugin_card(
                 );
             } else {
                 let hp_text = if hp.refreshing {
-                    "正在后台刷新主机源...".to_owned()
+                    "正在后台刷新主机清单...".to_owned()
                 } else if let Some(ts) = hp.last_refreshed_epoch_secs {
                     format!(
-                        "主机发现：已同步 {} 台只读主机 · 最近刷新 {}",
+                        "只读主机清单：已同步 {} 台只读主机 · 最近刷新 {}",
                         hp.host_count,
                         format_utc_hms(ts)
                     )
                 } else {
-                    format!("主机发现：已就绪（{} 台只读主机）", hp.host_count)
+                    format!("只读主机清单：已就绪（{} 台只读主机）", hp.host_count)
                 };
                 card = card.child(
                     el().key(hp_key)

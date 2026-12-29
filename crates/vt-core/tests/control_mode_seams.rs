@@ -54,16 +54,16 @@ fn parser_handles_window_pane_session_lifecycle_and_exit_notifications() {
         events,
         vec![
             TmuxControlEvent::Begin {
-                number: 1700000000,
-                flags: 1,
+                number: 1,
+                flags: 0,
             },
             TmuxControlEvent::BlockLine {
-                number: 1700000000,
+                number: 1,
                 line: "session_name".to_owned(),
             },
             TmuxControlEvent::End {
-                number: 1700000000,
-                flags: 1,
+                number: 1,
+                flags: 0,
             },
             TmuxControlEvent::SessionChanged {
                 session_id: 0,
@@ -207,5 +207,76 @@ fn encoder_preserves_arbitrary_bytes_losslessly_and_encodes_resize_and_signals()
     assert_eq!(
         unescape_tmux_output(b"\\000\\001\\377"),
         vec![0x00, 0x01, 0xff]
+    );
+}
+
+#[test]
+fn parses_standard_three_field_begin_end_across_seconds_dcs_prefix_and_layout_orientation() {
+    let mut parser = TmuxControlParser::new();
+    let events = parser.feed(b"\x1bP1000p%begin 1700000000 7 0\nhello\n%end 1700000002 7 0\n");
+    assert!(parser.saw_dcs_prefix());
+    assert!(
+        !parser.in_command_block(),
+        "3-field %end with advancing unix timestamp must close command block 7"
+    );
+    assert_eq!(
+        events,
+        vec![
+            TmuxControlEvent::Begin {
+                number: 7,
+                flags: 0,
+            },
+            TmuxControlEvent::BlockLine {
+                number: 7,
+                line: "hello".to_owned(),
+            },
+            TmuxControlEvent::End {
+                number: 7,
+                flags: 0,
+            },
+        ]
+    );
+
+    let horizontal = vt_core::parse_tmux_layout_splits("bb62,159x48,0,0{79x48,0,0,0,79x48,80,0,1}");
+    assert_eq!(
+        horizontal,
+        vec![
+            (0, Some(vt_core::TmuxSplitDirection::Horizontal)),
+            (1, Some(vt_core::TmuxSplitDirection::Horizontal)),
+        ]
+    );
+    let vertical = vt_core::parse_tmux_layout_splits("cc12,159x48,0,0[159x23,0,0,2,159x24,0,24,3]");
+    assert_eq!(
+        vertical,
+        vec![
+            (2, Some(vt_core::TmuxSplitDirection::Vertical)),
+            (3, Some(vt_core::TmuxSplitDirection::Vertical)),
+        ]
+    );
+
+    // `%`-prefixed payload lines inside a `%begin`..`%end` block (e.g., `list-panes -F "#{pane_id}"`)
+    // must be emitted as `BlockLine`, never swallowed as unknown control notifications.
+    let mut block_parser = TmuxControlParser::new();
+    let block_events = block_parser.feed(b"%begin 1700000000 9 0\n%0\n%1\n%end 1700000000 9 0\n");
+    assert_eq!(
+        block_events,
+        vec![
+            TmuxControlEvent::Begin {
+                number: 9,
+                flags: 0,
+            },
+            TmuxControlEvent::BlockLine {
+                number: 9,
+                line: "%0".to_owned(),
+            },
+            TmuxControlEvent::BlockLine {
+                number: 9,
+                line: "%1".to_owned(),
+            },
+            TmuxControlEvent::End {
+                number: 9,
+                flags: 0,
+            },
+        ]
     );
 }

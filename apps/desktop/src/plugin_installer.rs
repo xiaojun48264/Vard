@@ -641,10 +641,7 @@ pub fn format_plugin_error_zh(raw: &str) -> String {
     if trimmed.is_empty() {
         return "插件发生未知错误。".to_owned();
     }
-    if trimmed
-        .chars()
-        .any(|ch| ('\u{4E00}'..='\u{9FFF}').contains(&ch))
-    {
+    if ssh_core::error::is_clean_chinese_message_with_path_suffix(trimmed) {
         return trimmed.to_owned();
     }
 
@@ -740,7 +737,7 @@ pub fn format_plugin_error_zh(raw: &str) -> String {
         return "插件脚本语法编译失败，请检查脚本代码。".to_owned();
     }
     if trimmed.contains("discoverHosts") {
-        return "主机发现脚本执行失败或返回格式无效，请检查插件代码。".to_owned();
+        return "只读主机清单脚本执行失败或返回格式无效，请检查插件代码。".to_owned();
     }
     if trimmed.contains("listCommands") {
         return "命令面板插件返回数据格式无效，已自动忽略异常条目。".to_owned();
@@ -787,3 +784,31 @@ fn extract_last_backtick(text: &str) -> Option<&str> {
 /// Ensures no stray `io::Error` warnings when importing `io` helpers.
 #[allow(dead_code)]
 fn _assert_io_result_type(_: io::Result<()>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_plugin_error_zh_preserves_host_provider_chinese_diagnostics() {
+        for diag in [
+            "清单文件过大（超过上限 512 KiB）：C:\\Users\\demo\\providers\\aws.json",
+            "清单文件必须是清单目录内的普通文件（不支持符号链接或越界路径）：/tmp/my app/aws.json",
+            "解析 JSON 清单文件失败（/tmp/my app/aws.json）：JSON 格式无效",
+            "清单文件不是有效的 UTF-8 文本（/tmp/providers/k8s.txt）",
+        ] {
+            assert_eq!(
+                format_plugin_error_zh(diag),
+                diag,
+                "clean Chinese host-provider diagnostic must be preserved verbatim"
+            );
+        }
+
+        // Mixed raw English OS error must still fall back to generic Chinese copy.
+        let fallback = format_plugin_error_zh("读取失败：permission denied");
+        assert_eq!(
+            fallback,
+            "插件加载或运行发生异常，请检查插件清单与脚本内容。"
+        );
+    }
+}

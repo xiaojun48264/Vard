@@ -1403,7 +1403,7 @@ pub(crate) async fn authenticate_credentials(
             )
             .await?;
             let password = match answer {
-                AuthResponse::Secret(secret) => Zeroizing::new(secret),
+                AuthResponse::Secret(secret) => secret,
                 AuthResponse::Reject
                 | AuthResponse::Accept
                 | AuthResponse::ConfirmHostKeyOverride
@@ -1594,7 +1594,7 @@ async fn load_private_key_with_challenge(
             )
             .await?;
             match response {
-                AuthResponse::Secret(pass) => Ok(decode_secret_key(pem, Some(&pass))?),
+                AuthResponse::Secret(pass) => Ok(decode_secret_key(pem, Some(pass.as_str()))?),
                 AuthResponse::Reject
                 | AuthResponse::Accept
                 | AuthResponse::ConfirmHostKeyOverride
@@ -1659,10 +1659,10 @@ async fn authenticate_totp(
                 ));
             }
             KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
-                let mut responses = Vec::with_capacity(prompts.len());
+                let mut responses: Vec<Zeroizing<String>> = Vec::with_capacity(prompts.len());
                 for _prompt in prompts {
                     let code = match mode {
-                        TotpAuthMode::Auto(cfg) => cfg.generate_now()?,
+                        TotpAuthMode::Auto(cfg) => Zeroizing::new(cfg.generate_now()?),
                         TotpAuthMode::Interactive => {
                             let answer = request_challenge(
                                 host_id,
@@ -1684,8 +1684,12 @@ async fn authenticate_totp(
                     };
                     responses.push(code);
                 }
+                let wire_responses: Vec<String> = responses
+                    .into_iter()
+                    .map(|mut secret| std::mem::take(&mut *secret))
+                    .collect();
                 step = handle
-                    .authenticate_keyboard_interactive_respond(responses)
+                    .authenticate_keyboard_interactive_respond(wire_responses)
                     .await?;
             }
         }
@@ -1716,7 +1720,7 @@ async fn authenticate_keyboard_interactive(
                 instructions,
                 prompts,
             } => {
-                let mut responses = Vec::with_capacity(prompts.len());
+                let mut responses: Vec<Zeroizing<String>> = Vec::with_capacity(prompts.len());
                 for p in prompts {
                     let prompt_text = format_ki_prompt(&name, &instructions, &p.prompt);
                     let answer = request_challenge(
@@ -1738,8 +1742,12 @@ async fn authenticate_keyboard_interactive(
                         }
                     }
                 }
+                let wire_responses: Vec<String> = responses
+                    .into_iter()
+                    .map(|mut secret| std::mem::take(&mut *secret))
+                    .collect();
                 step = handle
-                    .authenticate_keyboard_interactive_respond(responses)
+                    .authenticate_keyboard_interactive_respond(wire_responses)
                     .await?;
             }
         }

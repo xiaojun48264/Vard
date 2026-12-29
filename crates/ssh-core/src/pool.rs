@@ -1074,10 +1074,15 @@ impl SessionPool {
             if sessions.contains_key(slot_key) {
                 drop(sessions);
                 tokio::spawn(async move {
-                    let _ = transport
-                        .handle
-                        .disconnect(Disconnect::ByApplication, "reconnect superseded", "en")
-                        .await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_secs(3),
+                        transport.handle.disconnect(
+                            Disconnect::ByApplication,
+                            "reconnect superseded",
+                            "en",
+                        ),
+                    )
+                    .await;
                 });
                 return false;
             }
@@ -1093,14 +1098,15 @@ impl SessionPool {
             );
         }
         tokio::spawn(async move {
-            let _ = transport
-                .handle
-                .disconnect(
+            let _ = tokio::time::timeout(
+                Duration::from_secs(3),
+                transport.handle.disconnect(
                     Disconnect::ByApplication,
                     "network recovery reconnect",
                     "en",
-                )
-                .await;
+                ),
+            )
+            .await;
         });
         let weak_inner = Arc::downgrade(&self.inner);
         tokio::spawn(run_reconnect_loop(

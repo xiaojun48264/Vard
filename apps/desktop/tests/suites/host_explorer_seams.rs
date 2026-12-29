@@ -1517,10 +1517,7 @@ fn headless_fido2_host_config_and_touch_pin_auth_dialogs() {
         mods: Mods::NONE,
     });
     rt.frame(0.2);
-    assert_eq!(
-        rx_pin.try_recv().ok(),
-        Some(AuthResponse::Secret("246810".to_owned()))
-    );
+    assert_eq!(rx_pin.try_recv().ok(), Some(AuthResponse::secret("246810")));
     assert!(!rt.state.app_state.auth_dialog.is_open());
     let _ = AuthDialogAction::AcceptFido2Touch;
 }

@@ -218,15 +218,16 @@ pub struct RedactedText {
 
 /// Validates and normalizes an OpenAI-compatible base URL.
 ///
-/// HTTPS is required for non-loopback hosts; plain HTTP is accepted only for local loopback
-/// endpoints (such as local Ollama). Credentials, query strings, and fragments are rejected.
+/// HTTPS is required for public hosts; plain HTTP is accepted only for local loopback and private
+/// LAN endpoints (such as local Ollama), excluding link-local and cloud metadata addresses.
+/// Credentials, query strings, and fragments are rejected.
 pub fn validate_ai_base_url(raw: &str) -> Result<String, String> {
     let trimmed = raw.trim().trim_end_matches('/');
     if trimmed.is_empty() {
         return Err("请输入 AI 服务地址。".to_owned());
     }
-    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err("服务地址不能包含空白或控制字符。".to_owned());
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) || trimmed.contains('\\') {
+        return Err("服务地址不能包含空白、反斜杠或控制字符。".to_owned());
     }
     let (scheme, rest) = if let Some(rest) = trimmed.strip_prefix("https://") {
         ("https", rest)
@@ -235,13 +236,13 @@ pub fn validate_ai_base_url(raw: &str) -> Result<String, String> {
     } else {
         return Err("服务地址需以 https:// 开头；本机 Ollama 可使用 http://127.0.0.1。".to_owned());
     };
-    if rest.contains('@') {
-        return Err("服务地址不能包含账号密码。".to_owned());
-    }
     if rest.contains('?') || rest.contains('#') {
         return Err("服务地址不能包含查询参数或片段。".to_owned());
     }
     let authority = rest.split('/').next().unwrap_or("");
+    if authority.contains('@') {
+        return Err("服务地址不能包含账号密码。".to_owned());
+    }
     if authority.is_empty() {
         return Err("请输入有效的 AI 服务地址。".to_owned());
     }
@@ -249,7 +250,11 @@ pub fn validate_ai_base_url(raw: &str) -> Result<String, String> {
         let Some(end) = stripped.find(']') else {
             return Err("请输入有效的 AI 服务地址。".to_owned());
         };
-        let host = format!("[{}]", &stripped[..end]);
+        let inner = &stripped[..end];
+        if inner.is_empty() || inner.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("请输入有效的 AI 服务地址。".to_owned());
+        }
+        let host = format!("[{inner}]");
         let tail = &stripped[end + 1..];
         let port = tail.strip_prefix(':');
         if tail.is_empty() {
@@ -261,7 +266,12 @@ pub fn validate_ai_base_url(raw: &str) -> Result<String, String> {
         }
     } else {
         match authority.rsplit_once(':') {
-            Some((host, port)) => (host.to_owned(), Some(port)),
+            Some((host, port)) => {
+                if host.contains(':') {
+                    return Err("请输入有效的 AI 服务地址。".to_owned());
+                }
+                (host.to_owned(), Some(port))
+            }
             None => (authority.to_owned(), None),
         }
     };
@@ -270,16 +280,48 @@ pub fn validate_ai_base_url(raw: &str) -> Result<String, String> {
     }
     if let Some(port) = port_part
         && (port.is_empty()
+            || !port.bytes().all(|b| b.is_ascii_digit())
             || port.parse::<u16>().is_err()
             || port.parse::<u16>().is_ok_and(|p| p == 0))
     {
         return Err("请输入有效的端口号。".to_owned());
     }
-    let is_loopback = matches!(host.as_str(), "127.0.0.1" | "localhost" | "[::1]" | "::1");
-    if scheme == "http" && !is_loopback {
-        return Err("非本机服务地址必须使用 HTTPS。".to_owned());
+    if scheme == "http" && !is_loopback_or_private_lan_host(&host) {
+        return Err("公网服务地址必须使用 HTTPS（仅本机与局域网私网地址允许 HTTP）。".to_owned());
     }
     Ok(trimmed.to_owned())
+}
+
+fn is_loopback_or_private_lan_host(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if bare.eq_ignore_ascii_case("localhost")
+        || bare.to_ascii_lowercase().ends_with(".local")
+        || bare.to_ascii_lowercase().ends_with(".lan")
+    {
+        return true;
+    }
+    match bare.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            let [a, b, c, d] = v4.octets();
+            let is_cgnat = a == 100 && (64..=127).contains(&b);
+            // Exclude IPv4 link-local (169.254.0.0/16) and Alibaba Cloud IMDS (100.100.100.200)
+            // so cloud metadata endpoints never receive plain HTTP.
+            let is_alibaba_imds = (a, b, c, d) == (100, 100, 100, 200);
+            v4.is_loopback() || v4.is_private() || (is_cgnat && !is_alibaba_imds)
+        }
+        Ok(std::net::IpAddr::V6(v6)) => {
+            let first = v6.segments()[0];
+            let is_ula = (first & 0xfe00) == 0xfc00;
+            // Exclude IPv6 link-local (fe80::/10) and AWS EC2 IPv6 IMDS (fd00:ec2::254).
+            let is_aws_imds_v6 =
+                v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+            v6.is_loopback() || (is_ula && !is_aws_imds_v6)
+        }
+        Err(_) => false,
+    }
 }
 
 /// Validates and normalizes persisted AI provider settings.
@@ -338,26 +380,30 @@ fn redaction_patterns() -> &'static RedactionPatterns {
             r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
         )
         .expect("valid private key block regex"),
-        private_key_begin: Regex::new(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+        private_key_begin: Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*")
             .expect("valid private key begin regex"),
-        url_credentials: Regex::new(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@")
+        url_credentials: Regex::new(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s:@]*:[^/\s@]+@")
             .expect("valid url credentials regex"),
-        bearer: Regex::new(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{6,}")
-            .expect("valid bearer regex"),
+        bearer: Regex::new(
+            r#"(?i)(\bauthorization["']?[ \t]*[:=][ \t]*)(?:"(?:bearer|basic)[ \t]+((?:\\.|[^"\\\r\n])+)"?|'(?:bearer|basic)[ \t]+((?:\\.|[^'\\\r\n])+)'?|(?:bearer|basic)[ \t]+(\[[^\]\r\n]+\][^\s"',;}\r\n]*|\[[^\]\r\n]+|[^\s"',;}\r\n]+))|\b(bearer[ \t]+)(\[[^\]\r\n]+\][^\s"',;}\r\n]*|\[[^\]\r\n]+|[A-Za-z0-9._~+/=-]{2,})|\b(basic[ \t]+)(\[[^\]\r\n]+\][^\s"',;}\r\n]*|\[[^\]\r\n]+|[A-Za-z0-9._~+/=-]{6,})"#,
+        )
+        .expect("valid bearer regex"),
         cli_secret_flag: Regex::new(
-            r"(?i)(--(?:password|passwd|passphrase|token|api-key|apikey|secret)\s+)(\S+)",
+            r#"(?i)(--[a-z0-9_-]*?(?:password|passwd|passphrase|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|secret)(?:[ \t]+|=))("(?:\\.|[^"\\\r\n])+"?|'(?:\\.|[^'\\\r\n])+'?|“[^”\r\n]+”?|\[[^\]\r\n]+\][^\s"',;}\r\n]*|\[[^\]\r\n]+|\S+)"#,
         )
         .expect("valid cli secret regex"),
         env_assignment: Regex::new(
-            r#"(?i)\b([A-Z0-9_]*(?:PASSWORD|PASSWD|PASSPHRASE|TOKEN|SECRET|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY)[A-Z0-9_]*)=([^\s"']{3,})"#,
+            r#"(?i)\b([A-Z0-9_]*(?:PASSWORD|PASSWD|PASSPHRASE|TOKEN|SECRET|API[_-]?KEY|ACCESS[_-]?KEY|PRIVATE[_-]?KEY)[A-Z0-9_]*)=("(?:\\.|[^"\\\r\n])+"?|'(?:\\.|[^'\\\r\n])+'?|“[^”\r\n]+”?|\[[^\]\r\n]+\][^\s"',;}\r\n]*|\[[^\]\r\n]+|[^\s"'“]+)"#,
         )
         .expect("valid env assignment regex"),
         key_assignment: Regex::new(
-            r#"(?i)\b(password|passwd|pwd|passphrase|secret|token|api[_-]?key|apikey|access[_-]?key|secret[_-]?key|authorization|credential)\b\s*[:=]\s*["']?([^\s"',;]{3,})"#,
+            r#"(?i)\b([a-z0-9_-]*(?:password|passwd|passphrase|secret|token|api[_-]?key|apikey|access[_-]?key|secret[_-]?key|private[_-]?key|authorization|credential)(?:[_-][a-z0-9_-]+)?|(?:[a-z0-9_-]+[_-])?pwd)\b["']?[ \t]*[:=][ \t]*((?:bearer|basic)[ \t]+)?("(?:\\.|[^"\\\r\n])+"?|'(?:\\.|[^'\\\r\n])+'?|“[^”\r\n]+”?|\[[^\]\r\n]+\][^\s"',;}\r\n]*|\[[^\]\r\n]+|[^\s"',;“}]+)"#,
         )
         .expect("valid key assignment regex"),
-        chinese_secret: Regex::new(r"((?:密码|口令|令牌|密钥)\s*[:：=]\s*)([^\s，。；,;]{2,})")
-            .expect("valid chinese secret regex"),
+        chinese_secret: Regex::new(
+            r#"((?:密码|口令|令牌|密钥)[ \t]*[:：=][ \t]*)("(?:\\.|[^"\\\r\n])+"?|'(?:\\.|[^'\\\r\n])+'?|“[^”\r\n]+”?|\[[^\]\r\n]+\][^\s，。；,;“}\r\n]*|\[[^\]\r\n]+|[^\s，。；,;“}]+)"#,
+        )
+        .expect("valid chinese secret regex"),
         token_prefixes: Regex::new(
             r"(?i)\b(?:sk-[a-z0-9_-]{8,}|(?:ghp|gho|ghu|ghs|ghr)_[a-z0-9]{10,}|akia[0-9a-z]{12,}|xox[baprs]-[a-z0-9-]{8,}|eyj[a-z0-9_-]{8,}\.[a-z0-9_-]{8,}\.[a-z0-9_-]{4,})\b",
         )
@@ -367,7 +413,7 @@ fn redaction_patterns() -> &'static RedactionPatterns {
         )
         .expect("valid ipv4 regex"),
         ipv6: Regex::new(
-            r"(?i)\b(?:(?:[0-9a-f]{1,4}:){3,7}[0-9a-f]{0,4}|(?:[0-9a-f]{1,4}:){1,7}:(?:[0-9a-f]{1,4}(?::[0-9a-f]{1,4}){0,6})?)\b",
+            r"(?i)(?:[0-9a-f]{0,4}:){2,7}(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)|(?i)(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}",
         )
         .expect("valid ipv6 regex"),
     })
@@ -378,6 +424,16 @@ fn redaction_patterns() -> &'static RedactionPatterns {
 /// Reusable across the AI assistant (`prod` outbound redaction) and UI diagnostics; returns a
 /// report with per-category counts so callers can show a clear redaction indicator.
 pub fn redact_sensitive_text(input: &str) -> RedactedText {
+    redact_sensitive_text_inner(input, true)
+}
+
+/// Redacts private keys, tokens, passwords, and URL credentials while preserving IP addresses
+/// (for local operational reports such as Fleet Batch exports).
+pub(crate) fn redact_secrets_preserving_ips(input: &str) -> RedactedText {
+    redact_sensitive_text_inner(input, false)
+}
+
+fn redact_sensitive_text_inner(input: &str, redact_ips: bool) -> RedactedText {
     let patterns = redaction_patterns();
     let mut text = input.to_owned();
     let mut report = AiRedactionReport::default();
@@ -407,44 +463,144 @@ pub fn redact_sensitive_text(input: &str) -> RedactedText {
             .into_owned();
     }
 
+    let is_redaction_placeholder = |val: &str| {
+        let stripped = val.trim_matches(|c| matches!(c, '"' | '\'' | '“' | '”'));
+        matches!(
+            stripped,
+            "[REDACTED]" | "[REDACTED_TOKEN]" | "[REDACTED_IP]" | "[REDACTED_PRIVATE_KEY]"
+        )
+    };
+    let looks_like_bearer_credential = |val: &str| {
+        if val.starts_with('[') {
+            return true;
+        }
+        let has_upper = val.bytes().any(|b| b.is_ascii_uppercase());
+        let has_non_alpha = val.bytes().any(|b| !b.is_ascii_alphabetic());
+        has_non_alpha || has_upper || val.len() >= 16
+    };
+    let looks_like_basic_credential = |val: &str| {
+        if val.starts_with('[') {
+            return true;
+        }
+        let bytes = val.as_bytes();
+        let has_non_alpha = bytes.iter().any(|b| !b.is_ascii_alphabetic());
+        // Reject TitleCase English words like `Authentication` or `Header` (only index 0 uppercase).
+        let has_internal_upper = bytes.iter().skip(1).any(|b| b.is_ascii_uppercase());
+        let has_lower = bytes.iter().any(|b| b.is_ascii_lowercase());
+        has_non_alpha || (has_internal_upper && has_lower)
+    };
+
     if patterns.bearer.is_match(&text) {
-        report.token_count += count_matches(&patterns.bearer, &text);
+        let mut hits = 0usize;
         text = patterns
             .bearer
-            .replace_all(&text, "${1} [REDACTED_TOKEN]")
+            .replace_all(&text, |caps: &regex::Captures<'_>| {
+                let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+                if let Some(prefix) = caps.get(1) {
+                    let val = caps
+                        .get(2)
+                        .or_else(|| caps.get(3))
+                        .or_else(|| caps.get(4))
+                        .map(|m| m.as_str())
+                        .unwrap_or("");
+                    if is_redaction_placeholder(val) {
+                        return full.to_owned();
+                    }
+                    hits += 1;
+                    return format!("{}[REDACTED_TOKEN]", prefix.as_str());
+                }
+                if let (Some(prefix), Some(val)) = (caps.get(5), caps.get(6)) {
+                    let v = val.as_str();
+                    if is_redaction_placeholder(v) || !looks_like_bearer_credential(v) {
+                        return full.to_owned();
+                    }
+                    hits += 1;
+                    return format!("{}[REDACTED_TOKEN]", prefix.as_str());
+                }
+                if let (Some(prefix), Some(val)) = (caps.get(7), caps.get(8)) {
+                    let v = val.as_str();
+                    if is_redaction_placeholder(v) || !looks_like_basic_credential(v) {
+                        return full.to_owned();
+                    }
+                    hits += 1;
+                    return format!("{}[REDACTED_TOKEN]", prefix.as_str());
+                }
+                full.to_owned()
+            })
             .into_owned();
+        report.token_count += hits;
     }
 
     if patterns.cli_secret_flag.is_match(&text) {
-        report.password_count += count_matches(&patterns.cli_secret_flag, &text);
+        let mut hits = 0usize;
         text = patterns
             .cli_secret_flag
-            .replace_all(&text, "${1}[REDACTED]")
+            .replace_all(&text, |caps: &regex::Captures<'_>| {
+                let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+                let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let val = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+                if is_redaction_placeholder(val) {
+                    return full.to_owned();
+                }
+                hits += 1;
+                format!("{prefix}[REDACTED]")
+            })
             .into_owned();
+        report.password_count += hits;
     }
 
     if patterns.env_assignment.is_match(&text) {
-        report.password_count += count_matches(&patterns.env_assignment, &text);
+        let mut hits = 0usize;
         text = patterns
             .env_assignment
-            .replace_all(&text, "${1}=[REDACTED]")
+            .replace_all(&text, |caps: &regex::Captures<'_>| {
+                let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+                let key = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let val = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+                if is_redaction_placeholder(val) {
+                    return full.to_owned();
+                }
+                hits += 1;
+                format!("{key}=[REDACTED]")
+            })
             .into_owned();
+        report.password_count += hits;
     }
 
     if patterns.key_assignment.is_match(&text) {
-        report.password_count += count_matches(&patterns.key_assignment, &text);
+        let mut hits = 0usize;
         text = patterns
             .key_assignment
-            .replace_all(&text, "${1}=[REDACTED]")
+            .replace_all(&text, |caps: &regex::Captures<'_>| {
+                let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+                let key = caps.get(1).map(|g| g.as_str()).unwrap_or("");
+                let val = caps.get(3).map(|g| g.as_str()).unwrap_or("");
+                if matches!(key, "PWD" | "OLDPWD" | "OLD_PWD") || is_redaction_placeholder(val) {
+                    return full.to_owned();
+                }
+                hits += 1;
+                format!("{key}=[REDACTED]")
+            })
             .into_owned();
+        report.password_count += hits;
     }
 
     if patterns.chinese_secret.is_match(&text) {
-        report.password_count += count_matches(&patterns.chinese_secret, &text);
+        let mut hits = 0usize;
         text = patterns
             .chinese_secret
-            .replace_all(&text, "${1}[REDACTED]")
+            .replace_all(&text, |caps: &regex::Captures<'_>| {
+                let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
+                let prefix = caps.get(1).map(|m| m.as_str()).unwrap_or("");
+                let val = caps.get(2).map(|m| m.as_str()).unwrap_or("");
+                if is_redaction_placeholder(val) {
+                    return full.to_owned();
+                }
+                hits += 1;
+                format!("{prefix}[REDACTED]")
+            })
             .into_owned();
+        report.password_count += hits;
     }
 
     if patterns.token_prefixes.is_match(&text) {
@@ -455,19 +611,49 @@ pub fn redact_sensitive_text(input: &str) -> RedactedText {
             .into_owned();
     }
 
-    if patterns.ipv4.is_match(&text) {
-        report.ip_count += count_matches(&patterns.ipv4, &text);
-        text = patterns
-            .ipv4
-            .replace_all(&text, "[REDACTED_IP]")
-            .into_owned();
-    }
-    if patterns.ipv6.is_match(&text) {
-        report.ip_count += count_matches(&patterns.ipv6, &text);
-        text = patterns
-            .ipv6
-            .replace_all(&text, "[REDACTED_IP]")
-            .into_owned();
+    if redact_ips {
+        // Redact IPv6 before IPv4 so IPv4-mapped IPv6 addresses (`::ffff:10.0.0.1`) become a
+        // single `[REDACTED_IP]` token, and validate candidates via `Ipv6Addr::parse` so
+        // colon-delimited timestamps (`12:34:56:789`) and Rust `::` paths never false-positive.
+        if patterns.ipv6.is_match(&text) {
+            let source = text.clone();
+            let bytes = source.as_bytes();
+            let mut hits = 0usize;
+            text = patterns
+                .ipv6
+                .replace_all(&source, |caps: &regex::Captures<'_>| {
+                    let Some(m) = caps.get(0) else {
+                        return String::new();
+                    };
+                    let candidate = m.as_str();
+                    let prev_word = m
+                        .start()
+                        .checked_sub(1)
+                        .and_then(|i| bytes.get(i))
+                        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+                    let next_word = bytes
+                        .get(m.end())
+                        .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+                    if prev_word
+                        || next_word
+                        || candidate == "::"
+                        || candidate.parse::<std::net::Ipv6Addr>().is_err()
+                    {
+                        return candidate.to_owned();
+                    }
+                    hits += 1;
+                    "[REDACTED_IP]".to_owned()
+                })
+                .into_owned();
+            report.ip_count += hits;
+        }
+        if patterns.ipv4.is_match(&text) {
+            report.ip_count += count_matches(&patterns.ipv4, &text);
+            text = patterns
+                .ipv4
+                .replace_all(&text, "[REDACTED_IP]")
+                .into_owned();
+        }
     }
 
     RedactedText { text, report }
@@ -546,5 +732,33 @@ impl fmt::Display for AiRedactionReport {
             "ip={} token={} password={} private_key={}",
             self.ip_count, self.token_count, self.password_count, self.private_key_count
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacts_quoted_secrets_containing_spaces() {
+        let input = r#"password="my secret pass" API_KEY='foo bar baz' {"password": "another secret value"}"#;
+        let redacted = redact_sensitive_text(input);
+        assert!(!redacted.text.contains("my secret pass"));
+        assert!(!redacted.text.contains("secret pass"));
+        assert!(!redacted.text.contains("foo bar baz"));
+        assert!(!redacted.text.contains("another secret value"));
+        assert!(redacted.report.password_count >= 3);
+    }
+
+    #[test]
+    fn allows_loopback_and_private_lan_http_while_rejecting_public_http() {
+        assert!(validate_ai_base_url("http://127.0.0.1:11434/v1").is_ok());
+        assert!(validate_ai_base_url("http://192.168.1.50:11434/v1").is_ok());
+        assert!(validate_ai_base_url("http://10.0.0.8:8000/v1").is_ok());
+        assert!(validate_ai_base_url("http://100.64.0.12:11434/v1").is_ok());
+        assert!(validate_ai_base_url("http://ollama.local:11434/v1").is_ok());
+        assert!(validate_ai_base_url("https://api.openai.com/v1").is_ok());
+        assert!(validate_ai_base_url("http://api.openai.com/v1").is_err());
+        assert!(validate_ai_base_url("http://8.8.8.8:8080/v1").is_err());
     }
 }

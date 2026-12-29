@@ -269,6 +269,29 @@ impl SftpTransferManager {
         true
     }
 
+    /// Signals cancellation for all queued, running, or resumable transfers without blocking
+    /// (called on **Vault** lock so neither active nor reconnect-resumable transfers continue
+    /// while locked).
+    pub fn cancel_all_nonblocking(&self) {
+        let mut aborted_tasks = Vec::new();
+        {
+            let mut map = self.inner.transfers.lock();
+            for entry in map.values_mut() {
+                entry.cancel.store(true, Ordering::Release);
+                entry.user_cancelled = true;
+                if entry.item.status.is_active() {
+                    entry.item.status = SftpTransferStatus::Cancelled;
+                    if let Some(task) = entry.task.take() {
+                        aborted_tasks.push(task);
+                    }
+                }
+            }
+        }
+        for task in aborted_tasks {
+            task.abort();
+        }
+    }
+
     /// Re-enqueues a paused, cancelled, or failed transfer with `resume = true` using the same
     /// [`SftpTransferId`] (also reusable by reconnect recovery).
     pub fn resume_transfer(
@@ -649,7 +672,7 @@ impl SftpTransferManager {
                     }
                     Err(err) => update_status_if_current(&inner, id, &cancel, |it| {
                         it.current_file = None;
-                        it.status = SftpTransferStatus::Failed(err.to_string());
+                        it.status = SftpTransferStatus::Failed(err.user_message());
                         true
                     }),
                 }
@@ -742,7 +765,7 @@ impl SftpTransferManager {
                         })
                     }
                     Err(err) => update_status_if_current(&inner, id, &cancel, |it| {
-                        it.status = SftpTransferStatus::Failed(err.to_string());
+                        it.status = SftpTransferStatus::Failed(err.user_message());
                         true
                     }),
                 }

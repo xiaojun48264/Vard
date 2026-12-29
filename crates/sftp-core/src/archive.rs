@@ -73,17 +73,26 @@ pub fn fallback_dir_for_archive(local_archive_path: &Path) -> PathBuf {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("archive");
-    let dir_name = name
+    let stripped = name
         .strip_suffix(".tar.gz")
         .or_else(|| name.strip_suffix(".tgz"))
-        .unwrap_or(name);
+        .unwrap_or(name)
+        .trim();
+    let dir_name = if stripped.is_empty()
+        || matches!(stripped, "." | "..")
+        || stripped.contains(['/', '\\'])
+        || stripped.chars().all(|c| c == '.')
+    {
+        "archive_files"
+    } else {
+        stripped
+    };
     parent.join(dir_name)
 }
 
 struct ExecOutcome {
     rejected: bool,
     exit_status: Option<u32>,
-    stderr: String,
     cancelled: bool,
 }
 
@@ -114,12 +123,24 @@ impl SftpClient {
         let root_meta = self.symlink_metadata(&normalized_remote).await?;
         if root_meta.kind != app_kernel::SftpEntryKind::Directory {
             return Err(SftpError::InvalidPath(format!(
-                "remote path is not a directory: `{normalized_remote}`"
+                "远端路径不是目录：{normalized_remote}"
+            )));
+        }
+        if crate::sync::local_root_is_symlink(local_archive_path).await? {
+            return Err(SftpError::InvalidPath(format!(
+                "拒绝将归档写入符号链接或目录联接：{}",
+                local_archive_path.display()
             )));
         }
         if let Some(parent) = local_archive_path.parent()
             && !parent.as_os_str().is_empty()
         {
+            if crate::sync::local_root_is_symlink(parent).await? {
+                return Err(SftpError::InvalidPath(format!(
+                    "拒绝将归档写入符号链接目录：{}",
+                    parent.display()
+                )));
+            }
             tokio::fs::create_dir_all(parent).await?;
         }
 
@@ -138,7 +159,10 @@ impl SftpClient {
             }
         };
 
-        let mut local_file = tokio::fs::File::create(local_archive_path).await?;
+        let parent_for_check = local_archive_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf);
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(ARCHIVE_BUFFER_CHUNKS);
         let in_flight = Arc::new(AtomicUsize::new(0));
         let peak_buffered = Arc::new(AtomicUsize::new(0));
@@ -149,21 +173,44 @@ impl SftpClient {
         let reader = async move {
             let mut rejected = false;
             let mut exit_status: Option<u32> = None;
-            let mut stderr: Vec<u8> = Vec::new();
             let mut cancelled = false;
+            let mut writer_closed = false;
             loop {
                 if cancel.load(Ordering::Acquire) {
                     cancelled = true;
                     break;
                 }
-                let Some(msg) = channel.wait().await else {
+                let maybe_msg = tokio::select! {
+                    biased;
+                    _ = wait_for_cancel_flag(cancel) => {
+                        cancelled = true;
+                        break;
+                    }
+                    _ = tx.closed() => {
+                        writer_closed = true;
+                        break;
+                    }
+                    msg = channel.wait() => msg,
+                };
+                let Some(msg) = maybe_msg else {
                     break;
                 };
                 match msg {
                     ChannelMsg::Data { data } => {
                         for piece in data.chunks(ARCHIVE_CHUNK_SIZE) {
-                            let Ok(permit) = tx.reserve().await else {
-                                break;
+                            let permit = tokio::select! {
+                                biased;
+                                _ = wait_for_cancel_flag(cancel) => {
+                                    cancelled = true;
+                                    break;
+                                }
+                                permit = tx.reserve() => match permit {
+                                    Ok(permit) => permit,
+                                    Err(_) => {
+                                        writer_closed = true;
+                                        break;
+                                    }
+                                },
                             };
                             if cancel.load(Ordering::Acquire) {
                                 drop(permit);
@@ -177,17 +224,11 @@ impl SftpClient {
                             reader_peak.fetch_max(now, Ordering::SeqCst);
                             permit.send(piece.to_vec());
                         }
-                        if cancelled {
+                        if cancelled || writer_closed {
                             break;
                         }
                     }
-                    ChannelMsg::ExtendedData { data, .. } => {
-                        let remaining = 4096usize.saturating_sub(stderr.len());
-                        if remaining > 0 {
-                            let take = data.len().min(remaining);
-                            stderr.extend_from_slice(&data[..take]);
-                        }
-                    }
+                    ChannelMsg::ExtendedData { .. } => {}
                     ChannelMsg::ExitStatus { exit_status: code } => {
                         exit_status = Some(code);
                     }
@@ -195,35 +236,69 @@ impl SftpClient {
                         rejected = true;
                         break;
                     }
-                    ChannelMsg::Eof | ChannelMsg::Close => break,
+                    // RFC 4254 §6.10 allows `Data -> Eof -> ExitStatus -> Close`; keep draining
+                    // after `Eof` so a trailing `ExitStatus(0)` is never dropped.
+                    ChannelMsg::Eof => {}
+                    ChannelMsg::Close => break,
                     _ => {}
                 }
             }
-            if cancelled {
-                let _ = channel.close().await;
+            if cancelled || writer_closed {
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(1), channel.close()).await;
             }
             ExecOutcome {
                 rejected,
                 exit_status,
-                stderr: String::from_utf8_lossy(&stderr).into_owned(),
                 cancelled: cancelled || cancel.load(Ordering::Acquire),
             }
         };
 
         let writer_in_flight = Arc::clone(&in_flight);
+        let writer_parent = parent_for_check.clone();
+        let writer_path = local_archive_path.to_path_buf();
         let writer = async {
+            // Open `local_archive_path` lazily on the first streamed chunk so a rejected remote
+            // `tar` command never truncates an existing local archive before falling back.
+            let mut local_file: Option<tokio::fs::File> = None;
             let mut bytes_written: u64 = 0;
             loop {
-                let Some(chunk) = rx.recv().await else {
+                let maybe_chunk = tokio::select! {
+                    biased;
+                    _ = wait_for_cancel_flag(cancel) => {
+                        if let Some(f) = local_file.as_mut() {
+                            let _ = f.flush().await;
+                        }
+                        return Err((SftpError::Cancelled, local_file.is_some()));
+                    }
+                    chunk = rx.recv() => chunk,
+                };
+                let Some(chunk) = maybe_chunk else {
                     break;
                 };
                 let n = chunk.len();
                 writer_in_flight.fetch_sub(n, Ordering::SeqCst);
                 if cancel.load(Ordering::Acquire) {
-                    let _ = local_file.flush().await;
-                    return Err(SftpError::Cancelled);
+                    if let Some(f) = local_file.as_mut() {
+                        let _ = f.flush().await;
+                    }
+                    return Err((SftpError::Cancelled, local_file.is_some()));
                 }
-                local_file.write_all(&chunk).await?;
+                if local_file.is_none() {
+                    let opened = crate::sync::open_local_file_write_no_follow(
+                        writer_parent.as_deref(),
+                        &writer_path,
+                        true,
+                    )
+                    .await
+                    .map_err(|err| (err, false))?;
+                    local_file = Some(opened);
+                }
+                if let Some(f) = local_file.as_mut() {
+                    f.write_all(&chunk)
+                        .await
+                        .map_err(|e| (SftpError::Io(e), true))?;
+                }
                 bytes_written = bytes_written.saturating_add(n as u64);
                 on_progress(ArchiveProgress {
                     bytes_transferred: bytes_written,
@@ -232,33 +307,61 @@ impl SftpClient {
                 });
             }
             if cancel.load(Ordering::Acquire) {
-                let _ = local_file.flush().await;
-                return Err(SftpError::Cancelled);
+                if let Some(f) = local_file.as_mut() {
+                    let _ = f.flush().await;
+                }
+                return Err((SftpError::Cancelled, local_file.is_some()));
             }
-            local_file.flush().await?;
-            Ok::<u64, SftpError>(bytes_written)
+            if let Some(f) = local_file.as_mut() {
+                f.flush().await.map_err(|e| (SftpError::Io(e), true))?;
+            }
+            Ok::<(u64, bool), (SftpError, bool)>((bytes_written, local_file.is_some()))
         };
 
         let (reader_out, writer_out) = tokio::join!(reader, writer);
         let peak = peak_buffered.load(Ordering::SeqCst);
 
-        if reader_out.cancelled || matches!(writer_out, Err(SftpError::Cancelled)) {
-            let _ = tokio::fs::remove_file(local_archive_path).await;
+        let remove_partial_archive = |path: PathBuf, parent: Option<PathBuf>| async move {
+            if let Some(root) = parent {
+                let _ = tokio::task::spawn_blocking(move || {
+                    app_kernel::fs_guard::remove_regular_file_within(&root, &path)
+                })
+                .await;
+            } else {
+                let _ = tokio::fs::remove_file(&path).await;
+            }
+        };
+
+        if reader_out.cancelled || matches!(writer_out, Err((SftpError::Cancelled, _))) {
+            let file_opened = match &writer_out {
+                Ok((_, opened)) | Err((_, opened)) => *opened,
+            };
+            if file_opened {
+                remove_partial_archive(local_archive_path.to_path_buf(), parent_for_check).await;
+            }
             return Err(SftpError::Cancelled);
         }
 
-        let bytes_written = match writer_out {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                let _ = tokio::fs::remove_file(local_archive_path).await;
+        let (bytes_written, file_opened) = match writer_out {
+            Ok(pair) => pair,
+            Err((err, opened)) => {
+                if opened {
+                    remove_partial_archive(local_archive_path.to_path_buf(), parent_for_check)
+                        .await;
+                }
                 return Err(err);
             }
         };
 
-        let tar_unavailable =
-            reader_out.rejected || (reader_out.exit_status.unwrap_or(0) != 0 && bytes_written == 0);
-        if tar_unavailable {
-            let _ = tokio::fs::remove_file(local_archive_path).await;
+        // Any remote tar failure — including a non-zero exit after already streaming partial
+        // bytes, a rejected exec, or a channel that closed without exit status 0 — must discard
+        // the partial archive and fall back to recursive SFTP. Returning a truncated `.tar.gz`
+        // would silently hand the user a corrupt archive.
+        let tar_failed = reader_out.rejected || reader_out.exit_status != Some(0);
+        if tar_failed {
+            if file_opened {
+                remove_partial_archive(local_archive_path.to_path_buf(), parent_for_check).await;
+            }
             return self
                 .fallback_recursive_download(
                     &normalized_remote,
@@ -268,13 +371,15 @@ impl SftpClient {
                 )
                 .await;
         }
-        if reader_out.exit_status.is_some_and(|code| code != 0) {
-            let _ = tokio::fs::remove_file(local_archive_path).await;
-            return Err(SftpError::ChannelClosed(format!(
-                "remote tar exited with status {}: {}",
-                reader_out.exit_status.unwrap_or(0),
-                reader_out.stderr.trim()
-            )));
+
+        // Empty-directory tar succeeded with 0 streamed bytes: create the empty archive file cleanly.
+        if !file_opened {
+            let _ = crate::sync::open_local_file_write_no_follow(
+                parent_for_check.as_deref(),
+                local_archive_path,
+                true,
+            )
+            .await?;
         }
 
         Ok(ArchiveDownloadResult {
@@ -297,7 +402,11 @@ impl SftpClient {
         F: FnMut(ArchiveProgress),
     {
         let fallback_dir = fallback_dir_for_archive(local_archive_path);
-        let progress = self
+        let newly_created = matches!(
+            tokio::fs::symlink_metadata(&fallback_dir).await,
+            Err(ref err) if err.kind() == std::io::ErrorKind::NotFound
+        );
+        let progress = match self
             .download_dir_recursive(
                 remote_dir,
                 &fallback_dir,
@@ -311,7 +420,41 @@ impl SftpClient {
                     });
                 },
             )
-            .await?;
+            .await
+        {
+            Ok(progress) => progress,
+            Err(err) => {
+                if matches!(err, SftpError::Cancelled)
+                    && newly_created
+                    && let Ok(meta) = tokio::fs::symlink_metadata(&fallback_dir).await
+                    && !crate::sync::is_symlink_or_junction(&meta)
+                    && meta.is_dir()
+                {
+                    let parent = local_archive_path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(Path::to_path_buf);
+                    let dir_to_clean = fallback_dir.clone();
+                    let safe_to_remove = if let Some(parent_dir) = parent {
+                        tokio::task::spawn_blocking(move || {
+                            app_kernel::fs_guard::verify_canonical_contained_strict(
+                                &parent_dir,
+                                &dir_to_clean,
+                            )
+                            .is_ok()
+                        })
+                        .await
+                        .unwrap_or(false)
+                    } else {
+                        false
+                    };
+                    if safe_to_remove {
+                        let _ = tokio::fs::remove_dir_all(&fallback_dir).await;
+                    }
+                }
+                return Err(err);
+            }
+        };
         Ok(ArchiveDownloadResult {
             local_path: fallback_dir,
             used_fallback: true,
@@ -319,5 +462,37 @@ impl SftpClient {
             files_completed: progress.files_completed,
             peak_buffered_bytes: 0,
         })
+    }
+}
+
+async fn wait_for_cancel_flag(cancel: &AtomicBool) {
+    while !cancel.load(Ordering::Acquire) {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fallback_dir_for_archive_guards_degenerate_dot_stems() {
+        let base = Path::new("/tmp/downloads");
+        assert_eq!(
+            fallback_dir_for_archive(&base.join("app.tar.gz")),
+            base.join("app")
+        );
+        assert_eq!(
+            fallback_dir_for_archive(&base.join("logs.tgz")),
+            base.join("logs")
+        );
+        for degenerate in [".tar.gz", "..tar.gz", "...tgz", ".tgz"] {
+            let derived = fallback_dir_for_archive(&base.join(degenerate));
+            assert_eq!(
+                derived,
+                base.join("archive_files"),
+                "degenerate archive name {degenerate:?} must not resolve to parent directory"
+            );
+        }
     }
 }

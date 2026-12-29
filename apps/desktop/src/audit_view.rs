@@ -1124,11 +1124,11 @@ fn build_replay_tab(app: &DesktopApp, tokens: &EnvironmentTokens) -> (El, El) {
         let canvas_wrapper = if state.replay_actual_size {
             el().key(REPLAY_CANVAS_KEY)
                 .w_full()
+                .h((effective_h - 24.0 - marker_reserve).max(160.0))
                 .min_w(0.0)
+                .min_h(0.0)
                 .clip_soft(8.0)
-                .scroll(ScrollSpec {
-                    stick_bottom: false,
-                })
+                .scroll_xy()
                 .child(terminal_el)
         } else {
             el().key(REPLAY_CANVAS_KEY)
@@ -1819,14 +1819,19 @@ fn open_cast_file_picker(app: &mut DesktopApp, tx: &mut Tx) {
     }
     tx.open_file::<DesktopApp>(options, |app: &mut DesktopApp, result, tx| match result {
         Ok(Some(path)) => {
-            let wake = app.host.audit.waker();
-            app.app_state.audit_view.open_replay_file(path, wake);
-            tx.instant();
+            if app.app_state.vault_status.lock_state.is_unlocked() {
+                let wake = app.host.audit.waker();
+                app.app_state.audit_view.open_replay_file(path, wake);
+                tx.instant();
+            }
         }
         Ok(None) => {}
-        Err(err) => {
-            app.app_state.audit_view.replay_error = Some(format!("无法打开文件选择框：{err}"));
-            tx.instant();
+        Err(_) => {
+            if app.app_state.vault_status.lock_state.is_unlocked() {
+                app.app_state.audit_view.replay_error =
+                    Some("无法打开文件选择框，请稍后重试。".to_owned());
+                tx.instant();
+            }
         }
     });
 }
@@ -1853,19 +1858,24 @@ fn open_export_save_dialog(_app: &mut DesktopApp, format: Format, tx: &mut Tx) {
         options,
         move |app: &mut DesktopApp, result, tx| match result {
             Ok(Some(mut path)) => {
-                if !has_extension(&path, ext) {
-                    path.set_extension(ext);
+                if app.app_state.vault_status.lock_state.is_unlocked() {
+                    if !has_extension(&path, ext) {
+                        path.set_extension(ext);
+                    }
+                    let audit = app.host.audit.clone();
+                    app.app_state
+                        .audit_view
+                        .request_export(&audit, path, format);
+                    tx.instant();
                 }
-                let audit = app.host.audit.clone();
-                app.app_state
-                    .audit_view
-                    .request_export(&audit, path, format);
-                tx.instant();
             }
             Ok(None) => {}
-            Err(err) => {
-                app.app_state.audit_view.error = Some(format!("无法打开保存对话框：{err}"));
-                tx.instant();
+            Err(_) => {
+                if app.app_state.vault_status.lock_state.is_unlocked() {
+                    app.app_state.audit_view.error =
+                        Some("无法打开保存对话框，请稍后重试。".to_owned());
+                    tx.instant();
+                }
             }
         },
     );

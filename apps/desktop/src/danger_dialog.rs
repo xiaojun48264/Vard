@@ -85,7 +85,13 @@ impl DangerGuardDialogState {
     }
 
     /// Opens the modal for a newly blocked outgoing command batch.
+    ///
+    /// Never silently overwrites an already-open **Danger Guard** dialog (`CODING_STANDARDS.md` §4):
+    /// returns `false` if a confirmation dialog is already active.
     pub fn open(&mut self, batch: BlockedCommandBatch) -> bool {
+        if self.active.is_some() {
+            return false;
+        }
         self.active = Some(batch);
         true
     }
@@ -162,7 +168,7 @@ pub fn build_danger_dialog<S: 'static>(
     } else if prod_count > 0 {
         "已在 PROD 生产主机发送前拦截，未发送任何字节。".to_owned()
     } else {
-        "已被 Danger Guard 发送前拦截，未发送任何字节。".to_owned()
+        "已被高危防护发送前拦截，未发送任何字节。".to_owned()
     };
 
     let top_accent = el().w_full().h(3.0).radius(2.0).fill(prod_b.dot);

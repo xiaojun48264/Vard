@@ -272,8 +272,15 @@ fn non_streaming_json_response_and_bounded_response_cap_work() {
         AiRequestKind::Drawer,
     );
     let request_id = runtime.submit(request).expect("submit");
-    let (text, _) = wait_for_terminal(&mut runtime, request_id, Duration::from_secs(2));
+    let (text, events) = wait_for_terminal(&mut runtime, request_id, Duration::from_secs(2));
     assert_eq!(text.len(), MAX_AI_RESPONSE_CHARS);
+    assert!(matches!(
+        events.last(),
+        Some(AiChatEvent::Done {
+            truncated: true,
+            ..
+        })
+    ));
 }
 
 #[test]
@@ -298,4 +305,26 @@ fn http_error_status_maps_to_chinese_failure_without_leaking_key() {
         }
         other => panic!("expected Failed event, got {other:?}"),
     }
+}
+
+#[test]
+fn dropping_ai_runtime_with_unconsumed_stream_never_deadlocks() {
+    // Emit more chunks than the 256-slot bounded event channel without draining, then drop.
+    let chunks: Vec<(u64, String)> = (0..320).map(|i| (0, format!("chunk-{i} "))).collect();
+    let server = MockAiServer::start(MockBehavior::Stream { chunks, done: true });
+    let mut runtime = DesktopAiRuntime::new(Arc::new(Mutex::new(None)));
+    let request = make_request(
+        server.base_url(),
+        Duration::from_secs(5),
+        "flood",
+        AiRequestKind::Drawer,
+    );
+    let _ = runtime.submit(request).expect("submit");
+    std::thread::sleep(Duration::from_millis(80));
+    let started = std::time::Instant::now();
+    drop(runtime);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "dropping AiWorker with a full bounded event queue must not deadlock"
+    );
 }

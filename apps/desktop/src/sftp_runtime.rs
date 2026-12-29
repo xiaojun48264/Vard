@@ -11,12 +11,13 @@
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use app_kernel::{
-    AppCommand, HostId, PaneId, SFTP_QUICK_PREVIEW_MAX_BYTES, SFTP_SYNC_DIFF_MAX_BYTES, SftpEditId,
-    SftpEvent, TabId, join_remote_path, normalize_remote_path, parent_remote_path,
+    AppCommand, Environment, HostId, PaneId, SFTP_QUICK_PREVIEW_MAX_BYTES,
+    SFTP_SYNC_DIFF_MAX_BYTES, SftpEditId, SftpEvent, TabId, join_remote_path,
+    normalize_remote_path, parent_remote_path,
 };
 use parking_lot::Mutex;
 use rune::Waker;
@@ -37,6 +38,31 @@ type HostClientSlot = Arc<tokio::sync::Mutex<Option<SftpClient>>>;
 /// In-flight streaming archive cancellations keyed by `(host_id, normalized_remote_path)`.
 type ArchiveCancelMap = Arc<Mutex<HashMap<(HostId, String), Arc<AtomicBool>>>>;
 
+struct SyncExecuteSpec {
+    host_id: HostId,
+    direction: app_kernel::SftpSyncDirection,
+    local_root: PathBuf,
+    remote_root: String,
+    include_delete: bool,
+    confirmed_delete_paths: Option<Vec<String>>,
+    dry_run: bool,
+}
+
+/// Runtime-owned snapshot of the active sync preview plan and its explicit `prod` deletion
+/// authorization. Used to re-validate deletion requests fail-closed without trusting the
+/// `SftpExecuteSyncPlan` payload alone.
+#[derive(Clone, Debug, Default)]
+struct RuntimeSyncPreview {
+    generation: u64,
+    direction: app_kernel::SftpSyncDirection,
+    local_root: PathBuf,
+    remote_root: String,
+    delete_paths: Option<Vec<String>>,
+    confirmed_delete_paths: Option<Vec<String>>,
+}
+
+type SyncPreviewMap = Arc<Mutex<HashMap<HostId, RuntimeSyncPreview>>>;
+
 /// Manages per-**Host** multiplexed `SftpClient`s and a bounded-concurrency `SftpTransferManager`
 /// off the Rune UI thread.
 pub struct DesktopSftpRuntime {
@@ -48,9 +74,13 @@ pub struct DesktopSftpRuntime {
     tokio_handle: Option<tokio::runtime::Handle>,
     pool: Option<SessionPool>,
     host_configs: Arc<Mutex<HashMap<HostId, SshConnectConfig>>>,
+    host_environments: Arc<Mutex<HashMap<HostId, Environment>>>,
     active_hosts: Arc<Mutex<HashSet<HostId>>>,
     clients: Arc<Mutex<HashMap<HostId, HostClientSlot>>>,
     archive_cancels: ArchiveCancelMap,
+    sync_cancels: Arc<Mutex<HashMap<HostId, Arc<AtomicBool>>>>,
+    sync_previews: SyncPreviewMap,
+    vault_lock_epoch: Arc<AtomicU64>,
 }
 
 impl DesktopSftpRuntime {
@@ -77,9 +107,13 @@ impl DesktopSftpRuntime {
             tokio_handle: None,
             pool: None,
             host_configs: Arc::new(Mutex::new(HashMap::new())),
+            host_environments: Arc::new(Mutex::new(HashMap::new())),
             active_hosts: Arc::new(Mutex::new(HashSet::new())),
             clients: Arc::new(Mutex::new(HashMap::new())),
             archive_cancels: Arc::new(Mutex::new(HashMap::new())),
+            sync_cancels: Arc::new(Mutex::new(HashMap::new())),
+            sync_previews: Arc::new(Mutex::new(HashMap::new())),
+            vault_lock_epoch: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -111,9 +145,13 @@ impl DesktopSftpRuntime {
             tokio_handle: Some(rt),
             pool: Some(pool),
             host_configs: Arc::new(Mutex::new(HashMap::new())),
+            host_environments: Arc::new(Mutex::new(HashMap::new())),
             active_hosts: Arc::new(Mutex::new(HashSet::new())),
             clients: Arc::new(Mutex::new(HashMap::new())),
             archive_cancels: Arc::new(Mutex::new(HashMap::new())),
+            sync_cancels: Arc::new(Mutex::new(HashMap::new())),
+            sync_previews: Arc::new(Mutex::new(HashMap::new())),
+            vault_lock_epoch: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -130,6 +168,20 @@ impl DesktopSftpRuntime {
     /// the pooled **Transport Session** on demand.
     pub fn register_host_config(&self, config: SshConnectConfig) {
         self.host_configs.lock().insert(config.host_id, config);
+    }
+
+    /// Registers the trusted **Environment** of `host_id` for runtime-side `prod` safety
+    /// re-validation. Unknown hosts fail closed as `prod` for deletion authorization.
+    pub fn register_host_environment(&self, host_id: HostId, environment: Environment) {
+        self.host_environments.lock().insert(host_id, environment);
+    }
+
+    fn host_environment(&self, host_id: HostId) -> Environment {
+        self.host_environments
+            .lock()
+            .get(&host_id)
+            .copied()
+            .unwrap_or(Environment::Prod)
     }
 
     /// Returns `true` when `host_id` already has a registered `SshConnectConfig` and attached pool.
@@ -179,6 +231,24 @@ impl DesktopSftpRuntime {
             .close_all_nonblocking(self.tokio_handle.as_ref());
     }
 
+    /// Non-blockingly cancels all in-flight sync runs, streaming archive downloads, queued or
+    /// pending transfers, pending `prod` delete confirmations, and active safe-edit sessions on
+    /// **Vault** lock.
+    pub fn cancel_all_on_vault_lock_nonblocking(&self) {
+        self.vault_lock_epoch.fetch_add(1, Ordering::AcqRel);
+        self.transfer_manager.cancel_all_nonblocking();
+        self.safe_edit
+            .close_all_nonblocking(self.tokio_handle.as_ref());
+        for flag in self.archive_cancels.lock().values() {
+            flag.store(true, Ordering::Release);
+        }
+        for flag in self.sync_cancels.lock().values() {
+            flag.store(true, Ordering::Release);
+        }
+        self.sync_previews.lock().clear();
+        self.active_hosts.lock().clear();
+    }
+
     /// Synchronously closes and cleans up all active safe-edit sessions for an off-UI caller.
     pub fn close_all_edit_sessions_blocking(&self) {
         self.safe_edit.close_all_blocking();
@@ -208,7 +278,12 @@ impl DesktopSftpRuntime {
         let wake = Arc::clone(&self.wake);
         let manager = self.transfer_manager.clone();
         let rt_inner = rt.clone();
+        let lock_epoch = self.vault_lock_epoch.load(Ordering::Acquire);
+        let vault_lock_epoch = Arc::clone(&self.vault_lock_epoch);
         rt.spawn(async move {
+            if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                return;
+            }
             let slot = {
                 let mut map = clients.lock();
                 Arc::clone(
@@ -217,12 +292,21 @@ impl DesktopSftpRuntime {
                 )
             };
             let mut guard = slot.lock().await;
+            if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                return;
+            }
             match SftpClient::open_from_transport(&transport).await {
                 Ok(client) => {
+                    if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                        return;
+                    }
                     let initial_path = client
                         .canonicalize(".")
                         .await
                         .unwrap_or_else(|_| "/".to_owned());
+                    if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                        return;
+                    }
                     *guard = Some(client.clone());
                     drop(guard);
                     emit_async(
@@ -234,16 +318,22 @@ impl DesktopSftpRuntime {
                         },
                     )
                     .await;
+                    if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                        return;
+                    }
                     let _ = manager.resume_interrupted_for_host(&rt_inner, host_id, client);
                 }
                 Err(err) => {
                     drop(guard);
+                    if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                        return;
+                    }
                     emit_async(
                         &tx,
                         &wake,
                         SftpEvent::Error {
                             host_id,
-                            message: err.to_string(),
+                            message: err.user_message(),
                         },
                     )
                     .await;
@@ -371,24 +461,47 @@ impl DesktopSftpRuntime {
                 .close_edit_session_nonblocking(self.tokio_handle.as_ref(), edit_id),
             AppCommand::SftpComputeSyncPlan {
                 host_id,
+                direction,
                 local_root,
                 remote_root,
-            } => self.spawn_compute_sync_plan(host_id, local_root, remote_root),
+            } => self.spawn_compute_sync_plan(host_id, direction, local_root, remote_root),
             AppCommand::SftpExecuteSyncPlan {
                 host_id,
+                direction,
                 local_root,
                 remote_root,
                 include_delete,
                 confirmed_delete_paths,
                 dry_run,
-            } => self.spawn_execute_sync_plan(
+            } => self.spawn_execute_sync_plan(SyncExecuteSpec {
+                host_id,
+                direction,
+                local_root,
+                remote_root,
+                include_delete,
+                confirmed_delete_paths,
+                dry_run,
+            }),
+            AppCommand::SftpConfirmSyncDelete {
                 host_id,
                 local_root,
                 remote_root,
-                include_delete,
-                confirmed_delete_paths,
-                dry_run,
+                delete_paths,
+            } => self.register_sync_delete_confirmation(
+                host_id,
+                &local_root,
+                &remote_root,
+                &delete_paths,
             ),
+            AppCommand::SftpRevokeSyncDelete { host_id } => {
+                self.revoke_sync_delete_confirmation(host_id)
+            }
+            AppCommand::SftpCancelSync { host_id } => {
+                if let Some(flag) = self.sync_cancels.lock().get(&host_id) {
+                    flag.store(true, Ordering::Release);
+                }
+                true
+            }
             AppCommand::SftpQuickPreview {
                 host_id,
                 remote_path,
@@ -438,15 +551,32 @@ impl DesktopSftpRuntime {
         let clients = Arc::clone(&self.clients);
         let tx = self.tx_events.clone();
         let wake = Arc::clone(&self.wake);
+        let lock_epoch = self.vault_lock_epoch.load(Ordering::Acquire);
+        let vault_lock_epoch = Arc::clone(&self.vault_lock_epoch);
         rt.spawn(async move {
             let normalized = normalize_remote_path(&path);
             let result = async {
-                let client = get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await?;
+                let client = get_or_open_client(
+                    &clients,
+                    &pool,
+                    &cfg,
+                    &tx,
+                    &wake,
+                    &vault_lock_epoch,
+                    lock_epoch,
+                )
+                .await?;
+                if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                    return Err(SftpError::Cancelled);
+                }
                 let entries = client.list_dir(&normalized).await?;
                 Ok::<_, SftpError>(entries)
             }
             .await;
 
+            if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                return;
+            }
             match result {
                 Ok(entries) => {
                     emit_async(
@@ -466,7 +596,7 @@ impl DesktopSftpRuntime {
                         &wake,
                         SftpEvent::Error {
                             host_id,
-                            message: err.to_string(),
+                            message: err.user_message(),
                         },
                     )
                     .await;
@@ -483,13 +613,30 @@ impl DesktopSftpRuntime {
         let clients = Arc::clone(&self.clients);
         let tx = self.tx_events.clone();
         let wake = Arc::clone(&self.wake);
+        let lock_epoch = self.vault_lock_epoch.load(Ordering::Acquire);
+        let vault_lock_epoch = Arc::clone(&self.vault_lock_epoch);
         rt.spawn(async move {
             let target = join_remote_path(&parent_path, &name);
             let res = async {
-                let client = get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await?;
+                let client = get_or_open_client(
+                    &clients,
+                    &pool,
+                    &cfg,
+                    &tx,
+                    &wake,
+                    &vault_lock_epoch,
+                    lock_epoch,
+                )
+                .await?;
+                if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                    return Err(SftpError::Cancelled);
+                }
                 client.create_dir(&target).await
             }
             .await;
+            if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                return;
+            }
             emit_mutation_result(
                 &tx,
                 &wake,
@@ -509,13 +656,30 @@ impl DesktopSftpRuntime {
         let clients = Arc::clone(&self.clients);
         let tx = self.tx_events.clone();
         let wake = Arc::clone(&self.wake);
+        let lock_epoch = self.vault_lock_epoch.load(Ordering::Acquire);
+        let vault_lock_epoch = Arc::clone(&self.vault_lock_epoch);
         rt.spawn(async move {
             let refresh_path = parent_remote_path(&new_path);
             let res = async {
-                let client = get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await?;
+                let client = get_or_open_client(
+                    &clients,
+                    &pool,
+                    &cfg,
+                    &tx,
+                    &wake,
+                    &vault_lock_epoch,
+                    lock_epoch,
+                )
+                .await?;
+                if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                    return Err(SftpError::Cancelled);
+                }
                 client.rename(&old_path, &new_path).await
             }
             .await;
+            if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                return;
+            }
             emit_mutation_result(&tx, &wake, host_id, refresh_path, res).await;
         });
         true
@@ -535,10 +699,24 @@ impl DesktopSftpRuntime {
         let clients = Arc::clone(&self.clients);
         let tx = self.tx_events.clone();
         let wake = Arc::clone(&self.wake);
+        let lock_epoch = self.vault_lock_epoch.load(Ordering::Acquire);
+        let vault_lock_epoch = Arc::clone(&self.vault_lock_epoch);
         rt.spawn(async move {
             let refresh_path = parent_remote_path(&path);
             let res = async {
-                let client = get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await?;
+                let client = get_or_open_client(
+                    &clients,
+                    &pool,
+                    &cfg,
+                    &tx,
+                    &wake,
+                    &vault_lock_epoch,
+                    lock_epoch,
+                )
+                .await?;
+                if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                    return Err(SftpError::Cancelled);
+                }
                 if is_dir && recursive {
                     client.remove_dir_recursive(&path).await.map(|_| ())
                 } else {
@@ -546,6 +724,9 @@ impl DesktopSftpRuntime {
                 }
             }
             .await;
+            if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                return;
+            }
             if res.is_ok() {
                 on_delete();
             }
@@ -561,10 +742,24 @@ impl DesktopSftpRuntime {
         let clients = Arc::clone(&self.clients);
         let tx = self.tx_events.clone();
         let wake = Arc::clone(&self.wake);
+        let lock_epoch = self.vault_lock_epoch.load(Ordering::Acquire);
+        let vault_lock_epoch = Arc::clone(&self.vault_lock_epoch);
         rt.spawn(async move {
             let refresh_path = parent_remote_path(&path);
             let res = async {
-                let client = get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await?;
+                let client = get_or_open_client(
+                    &clients,
+                    &pool,
+                    &cfg,
+                    &tx,
+                    &wake,
+                    &vault_lock_epoch,
+                    lock_epoch,
+                )
+                .await?;
+                if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                    return Err(SftpError::Cancelled);
+                }
                 if recursive {
                     client.chmod_recursive(&path, mode).await.map(|_| ())
                 } else {
@@ -572,6 +767,9 @@ impl DesktopSftpRuntime {
                 }
             }
             .await;
+            if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                return;
+            }
             emit_mutation_result(&tx, &wake, host_id, refresh_path, res).await;
         });
         true
@@ -591,10 +789,28 @@ impl DesktopSftpRuntime {
         let wake = Arc::clone(&self.wake);
         let manager = self.transfer_manager.clone();
         let rt_inner = rt.clone();
+        let lock_epoch = self.vault_lock_epoch.load(Ordering::Acquire);
+        let vault_lock_epoch = Arc::clone(&self.vault_lock_epoch);
         rt.spawn(async move {
-            match get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await {
+            match get_or_open_client(
+                &clients,
+                &pool,
+                &cfg,
+                &tx,
+                &wake,
+                &vault_lock_epoch,
+                lock_epoch,
+            )
+            .await
+            {
                 Ok(client) => {
+                    if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                        return;
+                    }
                     for local_path in local_paths {
+                        if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                            return;
+                        }
                         let Some(file_name) = local_path
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
@@ -604,8 +820,12 @@ impl DesktopSftpRuntime {
                         let remote_path = join_remote_path(&remote_dir, &file_name);
                         // Detect local files vs directories asynchronously on Tokio (Red Line #4)
                         // using `symlink_metadata` so symlinks are never followed into subtrees.
-                        match tokio::fs::symlink_metadata(&local_path).await {
-                            Ok(meta) if meta.file_type().is_symlink() => {
+                        let meta_res = tokio::fs::symlink_metadata(&local_path).await;
+                        if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                            return;
+                        }
+                        match meta_res {
+                            Ok(meta) if sftp_core::is_symlink_or_junction(&meta) => {
                                 emit_async(
                                     &tx,
                                     &wake,
@@ -653,7 +873,10 @@ impl DesktopSftpRuntime {
                                     &wake,
                                     SftpEvent::Error {
                                         host_id,
-                                        message: format!("无法读取本地路径 {file_name}：{err}"),
+                                        message: format!(
+                                            "无法读取本地路径 {file_name}：{}",
+                                            SftpError::Io(err).user_message()
+                                        ),
                                     },
                                 )
                                 .await;
@@ -662,12 +885,15 @@ impl DesktopSftpRuntime {
                     }
                 }
                 Err(err) => {
+                    if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                        return;
+                    }
                     emit_async(
                         &tx,
                         &wake,
                         SftpEvent::Error {
                             host_id,
-                            message: err.to_string(),
+                            message: err.user_message(),
                         },
                     )
                     .await;
@@ -686,9 +912,24 @@ impl DesktopSftpRuntime {
         let wake = Arc::clone(&self.wake);
         let manager = self.transfer_manager.clone();
         let rt_inner = rt.clone();
+        let lock_epoch = self.vault_lock_epoch.load(Ordering::Acquire);
+        let vault_lock_epoch = Arc::clone(&self.vault_lock_epoch);
         rt.spawn(async move {
-            match get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await {
+            match get_or_open_client(
+                &clients,
+                &pool,
+                &cfg,
+                &tx,
+                &wake,
+                &vault_lock_epoch,
+                lock_epoch,
+            )
+            .await
+            {
                 Ok(client) => {
+                    if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                        return;
+                    }
                     manager.enqueue_download(
                         &rt_inner,
                         client,
@@ -698,12 +939,15 @@ impl DesktopSftpRuntime {
                     );
                 }
                 Err(err) => {
+                    if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                        return;
+                    }
                     emit_async(
                         &tx,
                         &wake,
                         SftpEvent::Error {
                             host_id,
-                            message: err.to_string(),
+                            message: err.user_message(),
                         },
                     )
                     .await;
@@ -722,9 +966,24 @@ impl DesktopSftpRuntime {
         let wake = Arc::clone(&self.wake);
         let manager = self.transfer_manager.clone();
         let rt_inner = rt.clone();
+        let lock_epoch = self.vault_lock_epoch.load(Ordering::Acquire);
+        let vault_lock_epoch = Arc::clone(&self.vault_lock_epoch);
         rt.spawn(async move {
-            match get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await {
+            match get_or_open_client(
+                &clients,
+                &pool,
+                &cfg,
+                &tx,
+                &wake,
+                &vault_lock_epoch,
+                lock_epoch,
+            )
+            .await
+            {
                 Ok(client) => {
+                    if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                        return;
+                    }
                     manager.enqueue_download_dir(
                         &rt_inner,
                         client,
@@ -734,12 +993,15 @@ impl DesktopSftpRuntime {
                     );
                 }
                 Err(err) => {
+                    if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                        return;
+                    }
                     emit_async(
                         &tx,
                         &wake,
                         SftpEvent::Error {
                             host_id,
-                            message: err.to_string(),
+                            message: err.user_message(),
                         },
                     )
                     .await;
@@ -767,9 +1029,32 @@ impl DesktopSftpRuntime {
         let wake = Arc::clone(&self.wake);
         let manager = self.transfer_manager.clone();
         let rt_inner = rt.clone();
+        let lock_epoch = self.vault_lock_epoch.load(Ordering::Acquire);
+        let vault_lock_epoch = Arc::clone(&self.vault_lock_epoch);
         rt.spawn(async move {
-            let source_res = get_or_open_client(&clients, &pool, &source_cfg, &tx, &wake).await;
-            let dest_res = get_or_open_client(&clients, &pool, &dest_cfg, &tx, &wake).await;
+            let source_res = get_or_open_client(
+                &clients,
+                &pool,
+                &source_cfg,
+                &tx,
+                &wake,
+                &vault_lock_epoch,
+                lock_epoch,
+            )
+            .await;
+            let dest_res = get_or_open_client(
+                &clients,
+                &pool,
+                &dest_cfg,
+                &tx,
+                &wake,
+                &vault_lock_epoch,
+                lock_epoch,
+            )
+            .await;
+            if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                return;
+            }
             match (source_res, dest_res) {
                 (Ok(source_client), Ok(dest_client)) => {
                     manager.enqueue_remote_to_remote(
@@ -787,7 +1072,7 @@ impl DesktopSftpRuntime {
                         &wake,
                         SftpEvent::Error {
                             host_id: source_host_id,
-                            message: err.to_string(),
+                            message: err.user_message(),
                         },
                     )
                     .await;
@@ -798,7 +1083,7 @@ impl DesktopSftpRuntime {
                         &wake,
                         SftpEvent::Error {
                             host_id: dest_host_id,
-                            message: err.to_string(),
+                            message: err.user_message(),
                         },
                     )
                     .await;
@@ -825,12 +1110,35 @@ impl DesktopSftpRuntime {
         let wake = Arc::clone(&self.wake);
         let manager = self.transfer_manager.clone();
         let rt_inner = rt.clone();
+        let lock_epoch = self.vault_lock_epoch.load(Ordering::Acquire);
+        let vault_lock_epoch = Arc::clone(&self.vault_lock_epoch);
         rt.spawn(async move {
             match (
-                get_or_open_client(&clients, &pool, &source_cfg, &tx, &wake).await,
-                get_or_open_client(&clients, &pool, &dest_cfg, &tx, &wake).await,
+                get_or_open_client(
+                    &clients,
+                    &pool,
+                    &source_cfg,
+                    &tx,
+                    &wake,
+                    &vault_lock_epoch,
+                    lock_epoch,
+                )
+                .await,
+                get_or_open_client(
+                    &clients,
+                    &pool,
+                    &dest_cfg,
+                    &tx,
+                    &wake,
+                    &vault_lock_epoch,
+                    lock_epoch,
+                )
+                .await,
             ) {
                 (Ok(source_client), Ok(dest_client)) => {
+                    if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                        return;
+                    }
                     if let Err(err) = manager.resume_remote_to_remote_transfer(
                         &rt_inner,
                         transfer_id,
@@ -842,30 +1150,36 @@ impl DesktopSftpRuntime {
                             &wake,
                             SftpEvent::Error {
                                 host_id: source_host_id,
-                                message: err.to_string(),
+                                message: err.user_message(),
                             },
                         )
                         .await;
                     }
                 }
                 (Err(err), _) => {
+                    if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                        return;
+                    }
                     emit_async(
                         &tx,
                         &wake,
                         SftpEvent::Error {
                             host_id: source_host_id,
-                            message: err.to_string(),
+                            message: err.user_message(),
                         },
                     )
                     .await;
                 }
                 (_, Err(err)) => {
+                    if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                        return;
+                    }
                     emit_async(
                         &tx,
                         &wake,
                         SftpEvent::Error {
                             host_id: dest_host_id,
-                            message: err.to_string(),
+                            message: err.user_message(),
                         },
                     )
                     .await;
@@ -878,13 +1192,21 @@ impl DesktopSftpRuntime {
     fn spawn_list_local_dir(&self, path: PathBuf) -> bool {
         let tx = self.tx_events.clone();
         let wake = Arc::clone(&self.wake);
+        let lock_epoch = self.vault_lock_epoch.load(Ordering::Acquire);
+        let vault_lock_epoch = Arc::clone(&self.vault_lock_epoch);
         let run_blocking = move || {
+            if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                return;
+            }
             let result = read_local_dir_entries(&path);
+            if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                return;
+            }
             let event = match result {
                 Ok(entries) => SftpEvent::LocalDirectoryListed { path, entries },
                 Err(err) => SftpEvent::LocalError {
                     path,
-                    message: format!("无法读取本地目录：{err}"),
+                    message: format!("无法读取本地目录：{}", SftpError::Io(err).user_message()),
                 },
             };
             let _ = tx.try_send(event);
@@ -910,28 +1232,46 @@ impl DesktopSftpRuntime {
         let wake = Arc::clone(&self.wake);
         let manager = self.transfer_manager.clone();
         let rt_inner = rt.clone();
+        let lock_epoch = self.vault_lock_epoch.load(Ordering::Acquire);
+        let vault_lock_epoch = Arc::clone(&self.vault_lock_epoch);
         rt.spawn(async move {
-            match get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await {
+            match get_or_open_client(
+                &clients,
+                &pool,
+                &cfg,
+                &tx,
+                &wake,
+                &vault_lock_epoch,
+                lock_epoch,
+            )
+            .await
+            {
                 Ok(client) => {
+                    if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                        return;
+                    }
                     if let Err(err) = manager.resume_transfer(&rt_inner, transfer_id, client) {
                         emit_async(
                             &tx,
                             &wake,
                             SftpEvent::Error {
                                 host_id,
-                                message: err.to_string(),
+                                message: err.user_message(),
                             },
                         )
                         .await;
                     }
                 }
                 Err(err) => {
+                    if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                        return;
+                    }
                     emit_async(
                         &tx,
                         &wake,
                         SftpEvent::Error {
                             host_id,
-                            message: err.to_string(),
+                            message: err.user_message(),
                         },
                     )
                     .await;
@@ -956,14 +1296,40 @@ impl DesktopSftpRuntime {
         let wake = Arc::clone(&self.wake);
         let safe_edit = self.safe_edit.clone();
         let rt_inner = rt.clone();
+        let lock_epoch = self.vault_lock_epoch.load(Ordering::Acquire);
+        let vault_lock_epoch = Arc::clone(&self.vault_lock_epoch);
         rt.spawn(async move {
             let res = async {
-                let client = get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await?;
+                let client = get_or_open_client(
+                    &clients,
+                    &pool,
+                    &cfg,
+                    &tx,
+                    &wake,
+                    &vault_lock_epoch,
+                    lock_epoch,
+                )
+                .await?;
+                if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                    return Ok(());
+                }
+                let epoch_check = Arc::clone(&vault_lock_epoch);
                 safe_edit
-                    .open_edit_session(&rt_inner, client, remote_path.clone(), tab_id, pane_id)
+                    .open_edit_session_with_cancel(
+                        &rt_inner,
+                        client,
+                        remote_path.clone(),
+                        tab_id,
+                        pane_id,
+                        move || epoch_check.load(Ordering::Acquire) != lock_epoch,
+                    )
                     .await
+                    .map(|_| ())
             }
             .await;
+            if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                return;
+            }
             if let Err(err) = res {
                 emit_async(
                     &tx,
@@ -972,7 +1338,7 @@ impl DesktopSftpRuntime {
                         edit_id: None,
                         host_id,
                         remote_path,
-                        message: err.to_string(),
+                        message: err.user_message(),
                     },
                 )
                 .await;
@@ -993,9 +1359,24 @@ impl DesktopSftpRuntime {
         let wake = Arc::clone(&self.wake);
         let safe_edit = self.safe_edit.clone();
         let rt_inner = rt.clone();
+        let lock_epoch = self.vault_lock_epoch.load(Ordering::Acquire);
+        let vault_lock_epoch = Arc::clone(&self.vault_lock_epoch);
         rt.spawn(async move {
-            match get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await {
+            match get_or_open_client(
+                &clients,
+                &pool,
+                &cfg,
+                &tx,
+                &wake,
+                &vault_lock_epoch,
+                lock_epoch,
+            )
+            .await
+            {
                 Ok(client) => {
+                    if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                        return;
+                    }
                     if force {
                         safe_edit.force_upload(&rt_inner, edit_id, client);
                     } else {
@@ -1003,6 +1384,9 @@ impl DesktopSftpRuntime {
                     }
                 }
                 Err(err) => {
+                    if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                        return;
+                    }
                     emit_async(
                         &tx,
                         &wake,
@@ -1010,7 +1394,7 @@ impl DesktopSftpRuntime {
                             edit_id: Some(edit_id),
                             host_id,
                             remote_path: String::new(),
-                            message: err.to_string(),
+                            message: err.user_message(),
                         },
                     )
                     .await;
@@ -1032,12 +1416,30 @@ impl DesktopSftpRuntime {
         let wake = Arc::clone(&self.wake);
         let safe_edit = self.safe_edit.clone();
         let rt_inner = rt.clone();
+        let lock_epoch = self.vault_lock_epoch.load(Ordering::Acquire);
+        let vault_lock_epoch = Arc::clone(&self.vault_lock_epoch);
         rt.spawn(async move {
-            match get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await {
+            match get_or_open_client(
+                &clients,
+                &pool,
+                &cfg,
+                &tx,
+                &wake,
+                &vault_lock_epoch,
+                lock_epoch,
+            )
+            .await
+            {
                 Ok(client) => {
+                    if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                        return;
+                    }
                     safe_edit.reload_from_remote(&rt_inner, edit_id, client);
                 }
                 Err(err) => {
+                    if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                        return;
+                    }
                     emit_async(
                         &tx,
                         &wake,
@@ -1045,7 +1447,7 @@ impl DesktopSftpRuntime {
                             edit_id: Some(edit_id),
                             host_id,
                             remote_path: String::new(),
-                            message: err.to_string(),
+                            message: err.user_message(),
                         },
                     )
                     .await;
@@ -1058,99 +1460,354 @@ impl DesktopSftpRuntime {
     fn spawn_compute_sync_plan(
         &self,
         host_id: HostId,
+        direction: app_kernel::SftpSyncDirection,
         local_root: PathBuf,
         remote_root: String,
     ) -> bool {
         let Some((rt, pool, cfg)) = self.host_dispatch_context(host_id) else {
             return false;
         };
+        let generation = {
+            let mut previews = self.sync_previews.lock();
+            let generation = previews
+                .get(&host_id)
+                .map_or(1, |preview| preview.generation.saturating_add(1));
+            previews.insert(
+                host_id,
+                RuntimeSyncPreview {
+                    generation,
+                    direction,
+                    local_root: local_root.clone(),
+                    remote_root: remote_root.clone(),
+                    delete_paths: None,
+                    confirmed_delete_paths: None,
+                },
+            );
+            generation
+        };
         let clients = Arc::clone(&self.clients);
+        let sync_previews = Arc::clone(&self.sync_previews);
         let tx = self.tx_events.clone();
         let wake = Arc::clone(&self.wake);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let sync_cancels = Arc::clone(&self.sync_cancels);
+        if let Some(prev) = sync_cancels.lock().insert(host_id, Arc::clone(&cancel)) {
+            prev.store(true, Ordering::Release);
+        }
+        let lock_epoch = self.vault_lock_epoch.load(Ordering::Acquire);
+        let vault_lock_epoch = Arc::clone(&self.vault_lock_epoch);
         rt.spawn(async move {
-            let cancel = AtomicBool::new(false);
             let res = async {
-                let client = get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await?;
+                let client = get_or_open_client(
+                    &clients,
+                    &pool,
+                    &cfg,
+                    &tx,
+                    &wake,
+                    &vault_lock_epoch,
+                    lock_epoch,
+                )
+                .await?;
+                if cancel.load(Ordering::Acquire)
+                    || vault_lock_epoch.load(Ordering::Acquire) != lock_epoch
+                {
+                    return Err(SftpError::Cancelled);
+                }
                 compute_sync_plan(
                     &client,
                     &local_root,
                     &remote_root,
-                    SyncPlanOptions::default(),
+                    SyncPlanOptions {
+                        direction,
+                        ..SyncPlanOptions::default()
+                    },
                     &cancel,
                 )
                 .await
             }
             .await;
+            {
+                let mut cancels = sync_cancels.lock();
+                if cancels
+                    .get(&host_id)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &cancel))
+                {
+                    cancels.remove(&host_id);
+                }
+            }
+            if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                return;
+            }
             match res {
                 Ok(plan) => {
-                    emit_async(&tx, &wake, SftpEvent::SyncPlanReady { host_id, plan }).await;
+                    let current = {
+                        let mut previews = sync_previews.lock();
+                        match previews.get_mut(&host_id) {
+                            Some(preview)
+                                if preview.generation == generation
+                                    && preview.direction == direction
+                                    && preview.local_root == local_root
+                                    && preview.remote_root == remote_root =>
+                            {
+                                preview.delete_paths = Some(plan.delete_paths());
+                                preview.confirmed_delete_paths = None;
+                                true
+                            }
+                            _ => false,
+                        }
+                    };
+                    if current {
+                        emit_async(&tx, &wake, SftpEvent::SyncPlanReady { host_id, plan }).await;
+                    }
                 }
                 Err(err) => {
-                    emit_async(
-                        &tx,
-                        &wake,
-                        SftpEvent::SyncPlanFailed {
-                            host_id,
-                            message: format!("无法扫描同步目录：{err}"),
-                        },
-                    )
-                    .await;
+                    let current = sync_previews.lock().get(&host_id).is_some_and(|preview| {
+                        preview.generation == generation
+                            && preview.direction == direction
+                            && preview.local_root == local_root
+                            && preview.remote_root == remote_root
+                    });
+                    if current {
+                        emit_async(
+                            &tx,
+                            &wake,
+                            SftpEvent::SyncPlanFailed {
+                                host_id,
+                                message: format!("无法扫描同步目录：{}", err.user_message()),
+                            },
+                        )
+                        .await;
+                    }
                 }
             }
         });
         true
     }
 
-    fn spawn_execute_sync_plan(
+    /// Records an explicit second-step `prod --delete` confirmation only when it exactly matches
+    /// the runtime-owned active preview plan's roots and delete paths.
+    fn register_sync_delete_confirmation(
         &self,
         host_id: HostId,
-        local_root: PathBuf,
-        remote_root: String,
-        include_delete: bool,
-        confirmed_delete_paths: Option<Vec<String>>,
-        dry_run: bool,
+        local_root: &PathBuf,
+        remote_root: &str,
+        delete_paths: &[String],
     ) -> bool {
-        let Some((rt, pool, cfg)) = self.host_dispatch_context(host_id) else {
+        let mut previews = self.sync_previews.lock();
+        let Some(preview) = previews.get_mut(&host_id) else {
             return false;
         };
+        if preview.local_root != *local_root
+            || preview.remote_root != remote_root
+            || preview.delete_paths.as_deref() != Some(delete_paths)
+        {
+            return false;
+        }
+        preview.confirmed_delete_paths = Some(delete_paths.to_vec());
+        true
+    }
+
+    fn revoke_sync_delete_confirmation(&self, host_id: HostId) -> bool {
+        let mut previews = self.sync_previews.lock();
+        let Some(preview) = previews.get_mut(&host_id) else {
+            return false;
+        };
+        preview.confirmed_delete_paths.take().is_some()
+    }
+
+    /// Runtime-side fail-closed authorization for deletion. Even if a caller forges
+    /// `include_delete` / `confirmed_delete_paths` in the execute command, a `prod` (or unknown)
+    /// **Host** may only delete when an explicit second-step confirmation was registered for the
+    /// exact active preview plan paths, and the execute payload matches those paths exactly.
+    fn authorize_sync_delete(
+        &self,
+        spec: &SyncExecuteSpec,
+    ) -> Result<(bool, Option<Vec<String>>), String> {
+        if !spec.include_delete {
+            return Ok((false, None));
+        }
+        let host_environment = self.host_environment(spec.host_id);
+        if host_environment != Environment::Prod {
+            return Ok((true, spec.confirmed_delete_paths.clone()));
+        }
+        let mut previews = self.sync_previews.lock();
+        let Some(preview) = previews.get_mut(&spec.host_id) else {
+            return Err("生产环境删除缺少当前同步预览计划，已阻止执行".to_owned());
+        };
+        let Some(preview_paths) = preview.delete_paths.clone() else {
+            return Err("生产环境同步预览计划尚未就绪，已阻止删除".to_owned());
+        };
+        let roots_match = preview.direction == spec.direction
+            && preview.local_root == spec.local_root
+            && preview.remote_root == spec.remote_root;
+        if roots_match && preview_paths.is_empty() {
+            if !spec
+                .confirmed_delete_paths
+                .as_deref()
+                .is_none_or(|paths| paths.is_empty())
+            {
+                return Err("生产环境删除路径与当前预览计划不一致，已阻止执行".to_owned());
+            }
+            if !spec.dry_run {
+                preview.confirmed_delete_paths = None;
+            }
+            return Ok((false, None));
+        }
+        let confirmed = preview.confirmed_delete_paths.as_deref();
+        let payload_paths = spec.confirmed_delete_paths.as_deref();
+        let authorized = roots_match
+            && confirmed == Some(preview_paths.as_slice())
+            && payload_paths == Some(preview_paths.as_slice());
+        if !authorized {
+            return Err(
+                "生产环境删除未通过二次确认或路径与当前预览计划不一致，已阻止执行".to_owned(),
+            );
+        }
+        if !spec.dry_run {
+            preview.confirmed_delete_paths = None;
+        }
+        Ok((true, Some(preview_paths)))
+    }
+
+    fn spawn_execute_sync_plan(&self, spec: SyncExecuteSpec) -> bool {
+        let Some((rt, pool, cfg)) = self.host_dispatch_context(spec.host_id) else {
+            return false;
+        };
+        let (include_delete, confirmed_delete_paths) = match self.authorize_sync_delete(&spec) {
+            Ok(authorized) => authorized,
+            Err(message) => {
+                let _ = self.tx_events.try_send(SftpEvent::SyncFailed {
+                    host_id: spec.host_id,
+                    message,
+                });
+                (self.wake)();
+                return true;
+            }
+        };
+        let SyncExecuteSpec {
+            host_id,
+            direction,
+            local_root,
+            remote_root,
+            dry_run,
+            ..
+        } = spec;
         let clients = Arc::clone(&self.clients);
         let tx = self.tx_events.clone();
         let wake = Arc::clone(&self.wake);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let sync_cancels = Arc::clone(&self.sync_cancels);
+        if let Some(prev) = sync_cancels.lock().insert(host_id, Arc::clone(&cancel)) {
+            prev.store(true, Ordering::Release);
+        }
+        let lock_epoch = self.vault_lock_epoch.load(Ordering::Acquire);
+        let vault_lock_epoch = Arc::clone(&self.vault_lock_epoch);
         rt.spawn(async move {
-            let cancel = AtomicBool::new(false);
             let res = async {
-                let client = get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await?;
+                let client = get_or_open_client(
+                    &clients,
+                    &pool,
+                    &cfg,
+                    &tx,
+                    &wake,
+                    &vault_lock_epoch,
+                    lock_epoch,
+                )
+                .await?;
+                if cancel.load(Ordering::Acquire)
+                    || vault_lock_epoch.load(Ordering::Acquire) != lock_epoch
+                {
+                    return Err(SftpError::Cancelled);
+                }
                 let mut plan = compute_sync_plan(
                     &client,
                     &local_root,
                     &remote_root,
-                    SyncPlanOptions::default(),
+                    SyncPlanOptions {
+                        direction,
+                        ..SyncPlanOptions::default()
+                    },
                     &cancel,
                 )
                 .await?;
                 if include_delete && let Some(allowed) = confirmed_delete_paths.as_ref() {
                     // Only delete paths explicitly listed in the approved preview, even if the
-                    // remote tree changed between preview and execution.
+                    // target tree changed between preview and execution.
                     let allowed: HashSet<&str> = allowed.iter().map(String::as_str).collect();
                     plan.entries.retain(|entry| {
                         entry.action != app_kernel::SftpSyncAction::DeleteExtraneous
-                            || allowed.contains(entry.remote_path.as_str())
+                            || allowed.contains(match direction {
+                                app_kernel::SftpSyncDirection::LocalToRemote => {
+                                    entry.remote_path.as_str()
+                                }
+                                app_kernel::SftpSyncDirection::RemoteToLocal => {
+                                    entry.relative_path.as_str()
+                                }
+                            })
                     });
                 }
+                let mut last_emit = std::time::Instant::now()
+                    .checked_sub(std::time::Duration::from_millis(200))
+                    .unwrap_or_else(std::time::Instant::now);
+                let mut last_files_completed = u64::MAX;
+                let tx_progress = tx.clone();
+                let wake_progress = Arc::clone(&wake);
+                let epoch_progress = Arc::clone(&vault_lock_epoch);
                 execute_sync_plan(
                     &client,
                     &plan,
                     include_delete,
                     dry_run,
                     &cancel,
-                    |_progress| {},
+                    |progress| {
+                        if epoch_progress.load(Ordering::Acquire) != lock_epoch {
+                            return;
+                        }
+                        let now = std::time::Instant::now();
+                        let finished_file = progress.files_completed != last_files_completed;
+                        let is_done = progress.files_completed >= progress.total_files
+                            && progress.bytes_transferred >= progress.total_bytes;
+                        if finished_file
+                            || is_done
+                            || now.duration_since(last_emit)
+                                >= std::time::Duration::from_millis(100)
+                        {
+                            last_emit = now;
+                            last_files_completed = progress.files_completed;
+                            let _ = tx_progress.try_send(SftpEvent::SyncProgress {
+                                host_id,
+                                progress: app_kernel::SftpSyncProgress {
+                                    bytes_transferred: progress.bytes_transferred,
+                                    total_bytes: progress.total_bytes,
+                                    files_completed: progress.files_completed,
+                                    total_files: progress.total_files,
+                                    deleted: progress.deleted,
+                                    current_file: progress.current_file,
+                                },
+                            });
+                            (wake_progress)();
+                        }
+                    },
                 )
                 .await
             }
             .await;
+            {
+                let mut guard = sync_cancels.lock();
+                if guard
+                    .get(&host_id)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &cancel))
+                {
+                    guard.remove(&host_id);
+                }
+            }
+            if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                return;
+            }
             match res {
                 Ok(report) => {
-                    let executed_remote = !report.dry_run;
+                    let executed_remote = !report.dry_run
+                        && direction == app_kernel::SftpSyncDirection::LocalToRemote;
                     emit_async(&tx, &wake, SftpEvent::SyncExecuted { host_id, report }).await;
                     if executed_remote {
                         emit_async(
@@ -1164,13 +1821,24 @@ impl DesktopSftpRuntime {
                         .await;
                     }
                 }
+                Err(SftpError::Cancelled) => {
+                    emit_async(
+                        &tx,
+                        &wake,
+                        SftpEvent::SyncFailed {
+                            host_id,
+                            message: "已取消同步。".to_owned(),
+                        },
+                    )
+                    .await;
+                }
                 Err(err) => {
                     emit_async(
                         &tx,
                         &wake,
                         SftpEvent::SyncFailed {
                             host_id,
-                            message: format!("同步失败：{err}"),
+                            message: format!("同步失败：{}", err.user_message()),
                         },
                     )
                     .await;
@@ -1187,15 +1855,32 @@ impl DesktopSftpRuntime {
         let clients = Arc::clone(&self.clients);
         let tx = self.tx_events.clone();
         let wake = Arc::clone(&self.wake);
+        let lock_epoch = self.vault_lock_epoch.load(Ordering::Acquire);
+        let vault_lock_epoch = Arc::clone(&self.vault_lock_epoch);
         rt.spawn(async move {
             let normalized = normalize_remote_path(&remote_path);
             let res = async {
-                let client = get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await?;
+                let client = get_or_open_client(
+                    &clients,
+                    &pool,
+                    &cfg,
+                    &tx,
+                    &wake,
+                    &vault_lock_epoch,
+                    lock_epoch,
+                )
+                .await?;
+                if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                    return Err(SftpError::Cancelled);
+                }
                 client
                     .read_file_preview(&normalized, SFTP_QUICK_PREVIEW_MAX_BYTES)
                     .await
             }
             .await;
+            if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                return;
+            }
             match res {
                 Ok(preview) => {
                     emit_async(
@@ -1240,22 +1925,45 @@ impl DesktopSftpRuntime {
         let clients = Arc::clone(&self.clients);
         let tx = self.tx_events.clone();
         let wake = Arc::clone(&self.wake);
+        let lock_epoch = self.vault_lock_epoch.load(Ordering::Acquire);
+        let vault_lock_epoch = Arc::clone(&self.vault_lock_epoch);
         rt.spawn(async move {
             let res = async {
-                let client = get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await?;
-                let local_path = relative_path
-                    .split('/')
-                    .fold(local_root.clone(), |acc, seg| acc.join(seg));
-                let local_meta = tokio::fs::metadata(&local_path).await?;
-                if local_meta.len() > SFTP_SYNC_DIFF_MAX_BYTES as u64 {
-                    return Err(SftpError::PreviewTooLarge {
-                        size: local_meta.len(),
-                        max_bytes: SFTP_SYNC_DIFF_MAX_BYTES,
-                    });
+                if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                    return Err(SftpError::Cancelled);
                 }
-                let local_bytes = tokio::fs::read(&local_path).await?;
-                let local_content =
-                    String::from_utf8(local_bytes).map_err(|_| SftpError::NotText)?;
+                let local_path = sftp_core::safe_join_local_relative(&local_root, &relative_path)?;
+                if sftp_core::local_path_has_symlink_component(&local_root, &relative_path).await? {
+                    return Err(SftpError::InvalidPath(format!(
+                        "已跳过符号链接或目录联接：{relative_path}"
+                    )));
+                }
+                let client = get_or_open_client(
+                    &clients,
+                    &pool,
+                    &cfg,
+                    &tx,
+                    &wake,
+                    &vault_lock_epoch,
+                    lock_epoch,
+                )
+                .await?;
+                if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                    return Err(SftpError::Cancelled);
+                }
+                let local_content = {
+                    let root_for_read = local_root.clone();
+                    let path_for_read = local_path.clone();
+                    let rel_for_read = relative_path.clone();
+                    tokio::task::spawn_blocking(move || {
+                        read_local_sync_diff_bounded(&root_for_read, &path_for_read, &rel_for_read)
+                    })
+                    .await
+                    .map_err(|err| SftpError::Io(std::io::Error::other(err.to_string())))??
+                };
+                if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                    return Err(SftpError::Cancelled);
+                }
                 let remote_path = join_remote_path(&remote_root, &relative_path);
                 let remote_content = match client.symlink_metadata(&remote_path).await {
                     Ok(meta) if meta.kind == app_kernel::SftpEntryKind::File => {
@@ -1264,12 +1972,20 @@ impl DesktopSftpRuntime {
                             .await?
                             .content
                     }
-                    Ok(_) => String::new(),
-                    Err(_) => String::new(),
+                    Ok(_) => {
+                        return Err(SftpError::InvalidPath(format!(
+                            "已跳过远端符号链接或非常规文件：{relative_path}"
+                        )));
+                    }
+                    Err(err) if err.is_not_found() => String::new(),
+                    Err(err) => return Err(err),
                 };
                 Ok::<_, SftpError>((local_content, remote_content))
             }
             .await;
+            if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                return;
+            }
             match res {
                 Ok((local_content, remote_content)) => {
                     emit_async(
@@ -1291,7 +2007,7 @@ impl DesktopSftpRuntime {
                         SftpEvent::SyncDiffFailed {
                             host_id,
                             relative_path,
-                            message: format!("无法加载差异预览：{}", preview_error_message(&err)),
+                            message: format!("无法加载差异预览：{}", err.user_message()),
                         },
                     )
                     .await;
@@ -1313,18 +2029,41 @@ impl DesktopSftpRuntime {
         let clients = Arc::clone(&self.clients);
         let tx = self.tx_events.clone();
         let wake = Arc::clone(&self.wake);
+        let normalized = normalize_remote_path(&remote_path);
+        let cancel = Arc::new(AtomicBool::new(false));
+        if let Some(prev) = self
+            .archive_cancels
+            .lock()
+            .insert((host_id, normalized.clone()), Arc::clone(&cancel))
+        {
+            prev.store(true, Ordering::Release);
+        }
         let cancels = Arc::clone(&self.archive_cancels);
+        let lock_epoch = self.vault_lock_epoch.load(Ordering::Acquire);
+        let vault_lock_epoch = Arc::clone(&self.vault_lock_epoch);
         rt.spawn(async move {
-            let normalized = normalize_remote_path(&remote_path);
-            let cancel = Arc::new(AtomicBool::new(false));
-            cancels
-                .lock()
-                .insert((host_id, normalized.clone()), Arc::clone(&cancel));
             let res = async {
-                let client = get_or_open_client(&clients, &pool, &cfg, &tx, &wake).await?;
-                let mut last_emit = Instant::now() - Duration::from_secs(1);
+                let client = get_or_open_client(
+                    &clients,
+                    &pool,
+                    &cfg,
+                    &tx,
+                    &wake,
+                    &vault_lock_epoch,
+                    lock_epoch,
+                )
+                .await?;
+                if cancel.load(Ordering::Acquire)
+                    || vault_lock_epoch.load(Ordering::Acquire) != lock_epoch
+                {
+                    return Err(SftpError::Cancelled);
+                }
+                let mut last_emit = Instant::now()
+                    .checked_sub(Duration::from_secs(1))
+                    .unwrap_or_else(Instant::now);
                 let progress_tx = tx.clone();
                 let progress_wake = Arc::clone(&wake);
+                let progress_epoch = Arc::clone(&vault_lock_epoch);
                 let normalized_for_progress = normalized.clone();
                 let local_for_progress = local_archive_path.clone();
                 client
@@ -1333,6 +2072,9 @@ impl DesktopSftpRuntime {
                         &local_archive_path,
                         &cancel,
                         move |progress| {
+                            if progress_epoch.load(Ordering::Acquire) != lock_epoch {
+                                return;
+                            }
                             let now = Instant::now();
                             if now.duration_since(last_emit) < Duration::from_millis(50) {
                                 return;
@@ -1351,7 +2093,16 @@ impl DesktopSftpRuntime {
                     .await
             }
             .await;
-            cancels.lock().remove(&(host_id, normalized.clone()));
+            {
+                let mut map = cancels.lock();
+                let key = (host_id, normalized.clone());
+                if map.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, &cancel)) {
+                    map.remove(&key);
+                }
+            }
+            if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                return;
+            }
             match res {
                 Ok(result) => {
                     emit_async(
@@ -1387,7 +2138,7 @@ impl DesktopSftpRuntime {
                         SftpEvent::ArchiveFailed {
                             host_id,
                             remote_path: normalized,
-                            message: err.to_string(),
+                            message: err.user_message(),
                         },
                     )
                     .await;
@@ -1400,12 +2151,8 @@ impl DesktopSftpRuntime {
 
 fn preview_error_message(err: &SftpError) -> String {
     match err {
-        SftpError::PreviewTooLarge { size, max_bytes } => format!(
-            "文件过大（{size} 字节），超过预览上限 {} KiB",
-            max_bytes / 1024
-        ),
-        SftpError::NotText => "该文件不是可预览的文本文件".to_owned(),
-        other => format!("无法读取远端文件：{other}"),
+        SftpError::PreviewTooLarge { .. } | SftpError::NotText => err.user_message(),
+        other => format!("无法读取远端文件：{}", other.user_message()),
     }
 }
 
@@ -1415,7 +2162,12 @@ async fn get_or_open_client(
     cfg: &SshConnectConfig,
     tx: &mpsc::Sender<SftpEvent>,
     wake: &Arc<dyn Fn() + Send + Sync>,
+    vault_lock_epoch: &Arc<AtomicU64>,
+    lock_epoch: u64,
 ) -> Result<SftpClient, SftpError> {
+    if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+        return Err(SftpError::Cancelled);
+    }
     let slot = {
         let mut map = clients.lock();
         Arc::clone(
@@ -1425,6 +2177,9 @@ async fn get_or_open_client(
     };
 
     let mut guard = slot.lock().await;
+    if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+        return Err(SftpError::Cancelled);
+    }
     if let Some(existing) = guard.as_ref()
         && !existing.is_transport_closed()
     {
@@ -1432,11 +2187,20 @@ async fn get_or_open_client(
     }
 
     let transport = pool.acquire_session(cfg).await?;
+    if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+        return Err(SftpError::Cancelled);
+    }
     let client = SftpClient::open_from_transport(&transport).await?;
+    if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+        return Err(SftpError::Cancelled);
+    }
     let initial_path = client
         .canonicalize(".")
         .await
         .unwrap_or_else(|_| "/".to_owned());
+    if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+        return Err(SftpError::Cancelled);
+    }
     *guard = Some(client.clone());
     drop(guard);
 
@@ -1478,7 +2242,7 @@ async fn emit_mutation_result(
                 wake,
                 SftpEvent::Error {
                     host_id,
-                    message: err.to_string(),
+                    message: err.user_message(),
                 },
             )
             .await;
@@ -1539,6 +2303,57 @@ fn read_local_dir_entries(path: &std::path::Path) -> std::io::Result<Vec<app_ker
         })
     });
     Ok(entries)
+}
+
+fn read_local_sync_diff_bounded(
+    local_root: &std::path::Path,
+    local_path: &std::path::Path,
+    relative_path: &str,
+) -> Result<String, SftpError> {
+    use std::io::Read as _;
+
+    let (file, local_meta) = match app_kernel::fs_guard::open_regular_file_no_follow_within(
+        Some(local_root),
+        local_path,
+    ) {
+        Ok(pair) => pair,
+        Err(app_kernel::fs_guard::FsGuardError::Io(err))
+            if err.kind() == std::io::ErrorKind::NotFound =>
+        {
+            return Ok(String::new());
+        }
+        Err(app_kernel::fs_guard::FsGuardError::SymlinkOrSpecial) => {
+            return Err(SftpError::InvalidPath(format!(
+                "已跳过符号链接或非常规文件：{relative_path}"
+            )));
+        }
+        Err(app_kernel::fs_guard::FsGuardError::EscapesRoot) => {
+            return Err(SftpError::InvalidPath(format!(
+                "目标路径经符号链接越出允许目录：{relative_path}"
+            )));
+        }
+        Err(app_kernel::fs_guard::FsGuardError::Io(err)) => return Err(SftpError::Io(err)),
+    };
+    if local_meta.len() > SFTP_SYNC_DIFF_MAX_BYTES as u64 {
+        return Err(SftpError::PreviewTooLarge {
+            size: local_meta.len(),
+            max_bytes: SFTP_SYNC_DIFF_MAX_BYTES,
+        });
+    }
+    let mut local_bytes = Vec::with_capacity((local_meta.len() as usize).min(64 * 1024));
+    file.take(SFTP_SYNC_DIFF_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut local_bytes)
+        .map_err(SftpError::Io)?;
+    if local_bytes.len() > SFTP_SYNC_DIFF_MAX_BYTES {
+        return Err(SftpError::PreviewTooLarge {
+            size: local_bytes.len() as u64,
+            max_bytes: SFTP_SYNC_DIFF_MAX_BYTES,
+        });
+    }
+    if local_bytes.contains(&0) {
+        return Err(SftpError::NotText);
+    }
+    String::from_utf8(local_bytes).map_err(|_| SftpError::NotText)
 }
 
 fn make_wake(waker_slot: Arc<Mutex<Option<Waker>>>) -> Arc<dyn Fn() + Send + Sync> {

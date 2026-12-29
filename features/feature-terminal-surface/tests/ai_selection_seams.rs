@@ -85,7 +85,7 @@ fn selection_popover_actions_emit_extraction_and_track_inline_state() {
     assert!(surface.ai_popover_push_delta("请先检查配置"));
     assert_eq!(surface.ai_popover_state().response, "请先检查配置");
     surface.ai_popover_set_redacted(true);
-    surface.ai_popover_finish(true, vec!["sudo nginx -t".to_owned()]);
+    surface.ai_popover_finish(true, vec!["sudo nginx -t".to_owned()], false);
     let state = surface.ai_popover_state();
     assert!(!state.loading);
     assert!(state.done);
@@ -116,6 +116,7 @@ fn selection_popover_response_is_bounded_and_failure_sets_error() {
         surface.ai_popover_state().response.len(),
         MAX_AI_SELECTION_RESPONSE_CHARS
     );
+    assert!(surface.ai_popover_state().truncated);
     surface.ai_popover_fail("请求超时");
     let state = surface.ai_popover_state();
     assert!(!state.loading);

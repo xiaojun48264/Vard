@@ -11,7 +11,6 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use app_kernel::{
     HostId, PaneId, PaneSummary, PtySendResult, SessionId, TabId, TerminalAppearanceSettings,
@@ -269,11 +268,28 @@ impl DesktopSessionBridge {
                                         wake();
                                     }
                                     other => {
-                                        in_control = true;
-                                        if tx_events.send(other).await.is_err() {
-                                            return;
+                                        if !detached {
+                                            in_control = true;
+                                            if tx_events.send(other).await.is_err() {
+                                                return;
+                                            }
+                                            wake();
                                         }
-                                        wake();
+                                    }
+                                }
+                            }
+                            if !detached && parser.saw_dcs_prefix() {
+                                in_control = true;
+                            }
+                            if !in_control && !detached && parser.pending_len() > 0 {
+                                let pending = parser.pending_bytes();
+                                let maybe_control = pending.starts_with(b"%")
+                                    || b"\x1bP1000p".starts_with(pending)
+                                    || pending.starts_with(b"\x1bP1000p");
+                                if !maybe_control {
+                                    let raw = parser.take_partial();
+                                    if vt_tx_pty_output.send(Bytes::from(raw)).await.is_err() {
+                                        return;
                                     }
                                 }
                             }
@@ -424,9 +440,14 @@ impl DesktopSessionBridge {
                         (None, Some(build_tmux_attach_command(session_name.trim())))
                     }
                     _ => {
+                        let safe_label: String = entry
+                            .summary
+                            .host_label
+                            .chars()
+                            .filter(|ch| !ch.is_control())
+                            .collect();
                         let divider = format!(
-                            "\r\n\x1b[38;2;139;148;158m--- [Vard] Reconnected to {} (new shell session) ---\x1b[0m\r\n",
-                            entry.summary.host_label
+                            "\r\n\x1b[38;2;139;148;158m--- [Vard] 已重连至 {safe_label}（新 Shell 会话）---\x1b[0m\r\n"
                         );
                         (Some(Bytes::from(divider)), None)
                     }
@@ -604,11 +625,7 @@ impl DesktopSessionBridge {
     /// (O(1) swap under `FairMutex`, ADR-0001).
     pub fn take_dirty_snapshot(&self, pane_id: PaneId) -> Option<RenderSnapshot> {
         let worker = self.panes.get(&pane_id)?.worker.as_ref()?;
-        if !worker.bridge.dirty.swap(false, Ordering::Acquire) {
-            return None;
-        }
-        let mut guard = worker.bridge.snapshot.lock();
-        Some(std::mem::take(&mut *guard))
+        worker.bridge.take_dirty_snapshot()
     }
 
     /// Drains semantic VT events (`CwdChanged`, `TitleChanged`, `Bell`) without blocking.
@@ -632,10 +649,18 @@ impl DesktopSessionBridge {
         out
     }
 
-    /// Drains all queued `SshEvent`s from the pool without blocking.
+    /// Drains all queued `SshEvent`s from the pool without blocking, localizing transport error
+    /// strings to Simplified Chinese at the desktop boundary.
     pub fn drain_ssh_events(&mut self) -> Vec<SshEvent> {
         let mut out = Vec::new();
         while let Ok(ev) = self.feed.rx_events.try_recv() {
+            let ev = match ev {
+                SshEvent::Error { host_id, message } => SshEvent::Error {
+                    host_id,
+                    message: ssh_core::localize_ssh_error_message(&message),
+                },
+                other => other,
+            };
             out.push(ev);
         }
         out

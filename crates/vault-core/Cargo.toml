@@ -20,6 +20,9 @@ ssh2-config = "0.10"
 thiserror = "2"
 zeroize = { version = "1", features = ["derive"] }
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 tempfile = "3"
 

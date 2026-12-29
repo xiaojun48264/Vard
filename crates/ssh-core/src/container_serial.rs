@@ -15,7 +15,7 @@ use std::time::Duration;
 use app_kernel::Environment;
 use bytes::Bytes;
 use tokio::sync::mpsc;
-use tokio::sync::mpsc::error::TryRecvError;
+use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
 use vt_core::{PTY_OUTPUT_CHANNEL_CAPACITY, PtyOutbound};
 
 use crate::error::SshError;
@@ -71,8 +71,11 @@ impl ContainerExecConfig {
     }
 
     fn validate(&self) -> Result<(), SshError> {
-        if self.target.trim().is_empty() {
-            return Err(SshError::LocalPty("容器名称不能为空".to_owned()));
+        let target = self.target.trim();
+        if target.is_empty() || target.starts_with('-') || target.chars().any(char::is_control) {
+            return Err(SshError::LocalPty(
+                "容器或 Pod 名称无效（不能为空、不能以 '-' 开头或包含控制字符）".to_owned(),
+            ));
         }
         if self.command.is_empty() || self.command.iter().any(|arg| arg.contains('\0')) {
             return Err(SshError::LocalPty(
@@ -83,8 +86,14 @@ impl ContainerExecConfig {
             .into_iter()
             .flatten()
         {
-            if value.trim().is_empty() || value.contains('\0') {
-                return Err(SshError::LocalPty("容器参数无效".to_owned()));
+            let trimmed = value.trim();
+            if trimmed.is_empty()
+                || trimmed.starts_with('-')
+                || trimmed.chars().any(char::is_control)
+            {
+                return Err(SshError::LocalPty(
+                    "容器参数无效（不能为空、不能以 '-' 开头或包含控制字符）".to_owned(),
+                ));
             }
         }
         Ok(())
@@ -96,18 +105,19 @@ pub fn build_container_command(
     config: &ContainerExecConfig,
 ) -> Result<(String, Vec<String>), SshError> {
     config.validate()?;
+    let target = config.target.trim().to_owned();
     let mut args = vec!["exec".to_owned(), "-it".to_owned()];
     match config.kind {
         ContainerExecKind::Docker => {
-            args.push(config.target.clone());
+            args.push(target);
         }
         ContainerExecKind::Kubernetes => {
             if let Some(namespace) = &config.namespace {
-                args.extend(["--namespace".to_owned(), namespace.clone()]);
+                args.extend(["--namespace".to_owned(), namespace.trim().to_owned()]);
             }
-            args.push(config.target.clone());
+            args.push(target);
             if let Some(container) = &config.container {
-                args.extend(["--container".to_owned(), container.clone()]);
+                args.extend(["--container".to_owned(), container.trim().to_owned()]);
             }
             args.push("--".to_owned());
         }
@@ -300,10 +310,11 @@ impl SerialConsole {
                         Ok(0) if zero_read_is_eof => break,
                         Ok(0) => continue,
                         Ok(size) => {
-                            if tx_out
-                                .blocking_send(Bytes::copy_from_slice(&buffer[..size]))
-                                .is_err()
-                            {
+                            if !try_send_bounded_backpressure(
+                                &tx_out,
+                                Bytes::copy_from_slice(&buffer[..size]),
+                                &reader_stop,
+                            ) {
                                 break;
                             }
                         }
@@ -312,9 +323,11 @@ impl SerialConsole {
                     }
                 }
             })
-            .map_err(|err| SshError::LocalPty(format!("无法启动串口读取线程: {err}")))?;
+            .map_err(|err| {
+                SshError::LocalPty(format!("无法启动串口读取线程：{}", zh_io_error(&err)))
+            })?;
         let writer_stop = Arc::clone(&stop);
-        let writer_thread = thread::Builder::new()
+        let writer_thread = match thread::Builder::new()
             .name("vard-serial-write".to_owned())
             .spawn(move || {
                 loop {
@@ -334,8 +347,17 @@ impl SerialConsole {
                         Err(TryRecvError::Disconnected) => break,
                     }
                 }
-            })
-            .map_err(|err| SshError::LocalPty(format!("无法启动串口写入线程: {err}")))?;
+            }) {
+            Ok(thread) => thread,
+            Err(err) => {
+                stop.store(true, Ordering::Release);
+                let _ = reader_thread.join();
+                return Err(SshError::LocalPty(format!(
+                    "无法启动串口写入线程：{}",
+                    zh_io_error(&err)
+                )));
+            }
+        };
         Ok((
             Self {
                 threads: Some(SerialThreads {
@@ -370,10 +392,10 @@ impl SerialConsole {
 impl Drop for SerialConsole {
     fn drop(&mut self) {
         if let Some(threads) = self.threads.take() {
+            threads.stop.store(true, Ordering::Release);
             let _ = thread::Builder::new()
                 .name("vard-serial-reaper".to_owned())
                 .spawn(move || {
-                    threads.stop.store(true, Ordering::Release);
                     if let Some(thread) = threads.writer {
                         let _ = thread.join();
                     }
@@ -385,11 +407,40 @@ impl Drop for SerialConsole {
     }
 }
 
+/// Pushes async output into the bounded `64 x 16 KiB` channel without `blocking_send`.
+///
+/// The dedicated OS reader thread pauses while the bounded queue is full (applying backpressure
+/// to the serial port instead of growing memory or blocking the UI thread) and exits promptly
+/// when the console is stopping or the consumer drops the receiver.
+fn try_send_bounded_backpressure(
+    tx: &mpsc::Sender<Bytes>,
+    mut chunk: Bytes,
+    stop: &AtomicBool,
+) -> bool {
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        match tx.try_send(chunk) {
+            Ok(()) => return true,
+            Err(TrySendError::Full(returned)) => {
+                chunk = returned;
+                thread::sleep(Duration::from_millis(1));
+            }
+            Err(TrySendError::Closed(_)) => return false,
+        }
+    }
+}
+
 fn serial_port_open_path(port: &Path) -> PathBuf {
     #[cfg(windows)]
     {
         let raw = port.to_string_lossy();
-        if raw.to_ascii_uppercase().starts_with("COM") && !raw.starts_with(r"\\.\") {
+        let upper = raw.to_ascii_uppercase();
+        let is_bare_com = upper
+            .strip_prefix("COM")
+            .is_some_and(|rest| !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()));
+        if is_bare_com && !raw.starts_with(r"\\.\") {
             return PathBuf::from(format!(r"\\.\{raw}"));
         }
     }
@@ -435,11 +486,17 @@ mod serial_platform {
 
     pub(super) fn apply(file: &File, config: &SerialConfig) -> Result<(), SshError> {
         let handle = file.as_raw_handle() as windows_sys::Win32::Foundation::HANDLE;
+        // SAFETY: `DCB` is a plain Win32 C struct whose all-zero representation is valid, and
+        // `DCBlength` is initialized before calling `GetCommState` as required by Win32.
         let mut dcb = unsafe { std::mem::zeroed::<DCB>() };
+        dcb.DCBlength = std::mem::size_of::<DCB>() as u32;
+        // SAFETY: `handle` is borrowed from an open `File` for the duration of this call, and
+        // `&mut dcb` points to an initialized `DCB` with `DCBlength` set.
         if unsafe { GetCommState(handle, &mut dcb) } == 0 {
             return Err(std::io::Error::last_os_error().into());
         }
         fill_dcb(&mut dcb, config);
+        // SAFETY: `handle` is valid and `dcb` was populated by `GetCommState` + `fill_dcb`.
         if unsafe { SetCommState(handle, &dcb) } == 0 {
             return Err(std::io::Error::last_os_error().into());
         }
@@ -450,6 +507,7 @@ mod serial_platform {
             WriteTotalTimeoutMultiplier: 0,
             WriteTotalTimeoutConstant: 1000,
         };
+        // SAFETY: `handle` is valid and `&timeouts` points to an initialized `COMMTIMEOUTS`.
         if unsafe { SetCommTimeouts(handle, &timeouts) } == 0 {
             return Err(std::io::Error::last_os_error().into());
         }
@@ -516,6 +574,7 @@ mod serial_platform {
 
         #[test]
         fn dcb_mapping_applies_8n1_and_hardware_flow() {
+            // SAFETY: `DCB` is a plain Win32 C struct whose zeroed representation is valid.
             let mut dcb = unsafe { std::mem::zeroed::<DCB>() };
             fill_dcb(
                 &mut dcb,
@@ -539,6 +598,7 @@ mod serial_platform {
 
         #[test]
         fn dcb_mapping_applies_even_parity_two_stop_and_software_flow() {
+            // SAFETY: `DCB` is a plain Win32 C struct whose zeroed representation is valid.
             let mut dcb = unsafe { std::mem::zeroed::<DCB>() };
             fill_dcb(
                 &mut dcb,
@@ -588,9 +648,11 @@ mod serial_platform {
     pub(super) fn apply(file: &File, config: &SerialConfig) -> Result<(), SshError> {
         let fd = file.as_raw_fd();
         let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: `fd` is borrowed from an open `File` and `termios.as_mut_ptr()` is valid for write.
         if unsafe { libc::tcgetattr(fd, termios.as_mut_ptr()) } != 0 {
             return Err(std::io::Error::last_os_error().into());
         }
+        // SAFETY: `tcgetattr` succeeded above and initialized the entire `libc::termios` struct.
         let mut termios = unsafe { termios.assume_init() };
         termios.c_iflag &= !(libc::IGNBRK
             | libc::BRKINT
@@ -647,15 +709,340 @@ mod serial_platform {
         termios.c_cc[libc::VTIME] = 1;
         termios.c_cc[libc::VMIN] = 0;
         let speed = baud_constant(config.baud_rate)?;
+        // SAFETY: `termios` is initialized and `speed` is a valid `libc::B*` baud constant.
         if unsafe { libc::cfsetispeed(&mut termios, speed) } != 0
             || unsafe { libc::cfsetospeed(&mut termios, speed) } != 0
         {
             return Err(std::io::Error::last_os_error().into());
         }
+        // SAFETY: `fd` is an open file descriptor and `&termios` points to an initialized struct.
         if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &termios) } != 0 {
             return Err(std::io::Error::last_os_error().into());
         }
+        // SAFETY: `fd` is an open file descriptor; flushing serial queues has no memory preconditions.
         let _ = unsafe { libc::tcflush(fd, libc::TCIOFLUSH) };
         Ok(())
+    }
+}
+
+/// Discovered local Docker container or Kubernetes pod candidate for quick-fill selection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredContainerTarget {
+    pub kind: ContainerExecKind,
+    pub target: String,
+    pub namespace: Option<String>,
+    pub container: Option<String>,
+    pub detail: String,
+}
+
+const MAX_DISCOVERED_TARGETS: usize = 64;
+const MAX_DISCOVERY_STDOUT_BYTES: usize = 64 * 1024;
+const MAX_DISCOVERY_STDERR_BYTES: usize = 8 * 1024;
+const DISCOVERY_CLI_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn read_pipe_bounded<R: Read + Send + 'static>(
+    mut reader: R,
+    max_bytes: usize,
+) -> std::sync::mpsc::Receiver<Vec<u8>> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let _ = thread::Builder::new()
+        .name("vard-cli-pipe-reader".to_owned())
+        .spawn(move || {
+            let mut collected = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if collected.len() < max_bytes {
+                            let keep = n.min(max_bytes - collected.len());
+                            collected.extend_from_slice(&buf[..keep]);
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let _ = tx.send(collected);
+        });
+    rx
+}
+
+fn reap_child_bounded(mut child: std::process::Child) {
+    let _ = child.kill();
+    // Poll briefly so normal terminated child processes are reaped inline without spawning a thread;
+    // if the child is stuck in uninterruptible I/O, hand reaping off to a detached background thread
+    // so discovery callers never block indefinitely.
+    for _ in 0..5 {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    let _ = thread::Builder::new()
+        .name("vard-cli-reaper".to_owned())
+        .spawn(move || {
+            let _ = child.wait();
+        });
+}
+
+fn zh_io_error(err: &std::io::Error) -> &'static str {
+    match err.kind() {
+        std::io::ErrorKind::NotFound => "未找到对应命令或设备",
+        std::io::ErrorKind::PermissionDenied => "权限不足",
+        std::io::ErrorKind::TimedOut => "操作超时",
+        std::io::ErrorKind::InvalidInput => "参数无效",
+        std::io::ErrorKind::BrokenPipe => "管道已断开",
+        _ => "系统调用失败",
+    }
+}
+
+fn run_bounded_cli(program: &str, args: &[&str]) -> Result<String, String> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("无法执行 `{program}`：{}", zh_io_error(&err)))?;
+    let stdout_rx = child
+        .stdout
+        .take()
+        .map(|out| read_pipe_bounded(out, MAX_DISCOVERY_STDOUT_BYTES));
+    let stderr_rx = child
+        .stderr
+        .take()
+        .map(|err| read_pipe_bounded(err, MAX_DISCOVERY_STDERR_BYTES));
+
+    let deadline = std::time::Instant::now() + DISCOVERY_CLI_TIMEOUT;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    reap_child_bounded(child);
+                    return Err(format!("`{program}` 探测超时，请检查本机服务状态。"));
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            Err(err) => {
+                reap_child_bounded(child);
+                return Err(format!("等待 `{program}` 失败：{}", zh_io_error(&err)));
+            }
+        }
+    };
+
+    let pipe_grace = Duration::from_millis(500);
+    let stdout_bytes = stdout_rx
+        .and_then(|rx| rx.recv_timeout(pipe_grace).ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_rx
+        .and_then(|rx| rx.recv_timeout(pipe_grace).ok())
+        .unwrap_or_default();
+
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        return Err(localize_cli_stderr(program, status.code(), stderr.trim()));
+    }
+    Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
+}
+
+fn localize_cli_stderr(program: &str, code: Option<i32>, stderr: &str) -> String {
+    let lower = stderr.to_ascii_lowercase();
+    if lower.contains("permission denied") || lower.contains("forbidden") {
+        format!("`{program}` 权限不足，请检查当前用户权限或集群访问授权")
+    } else if lower.contains("unauthorized")
+        || lower.contains("credentials")
+        || lower.contains("logged in")
+    {
+        format!("`{program}` 认证失败或凭据已过期，请重新登录后重试")
+    } else if lower.contains("cannot connect to the docker daemon")
+        || lower.contains("is the docker daemon running")
+        || lower.contains("connection refused")
+        || lower.contains("dial tcp")
+        || lower.contains("unable to connect to the server")
+    {
+        format!("无法连接到 `{program}` 服务，请确认守护进程或集群服务已启动")
+    } else if lower.contains("no such container")
+        || lower.contains("not found")
+        || lower.contains("notfound")
+    {
+        format!("`{program}` 未找到目标容器、Pod 或命名空间")
+    } else if lower.contains("timeout") || lower.contains("timed out") {
+        format!("`{program}` 执行超时，请检查服务响应后重试")
+    } else if lower.contains("no context") || lower.contains("kubeconfig") {
+        format!("`{program}` 缺少可用的集群上下文配置，请检查 kubeconfig")
+    } else {
+        match code {
+            Some(code) => format!("`{program}` 执行失败（退出码 {code}）"),
+            None => format!("`{program}` 执行失败（进程被信号终止）"),
+        }
+    }
+}
+
+/// Discovers running local Docker containers off the UI thread (`docker ps`).
+pub fn discover_docker_containers() -> Result<Vec<DiscoveredContainerTarget>, String> {
+    let stdout = run_bounded_cli(
+        "docker",
+        &["ps", "--format", "{{.Names}}\t{{.Image}}\t{{.Status}}"],
+    )?;
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        if out.len() >= MAX_DISCOVERED_TARGETS {
+            break;
+        }
+        let mut parts = line.split('\t');
+        let name = parts.next().unwrap_or("").trim();
+        if name.is_empty() || name.starts_with('-') {
+            continue;
+        }
+        let image = parts.next().unwrap_or("").trim();
+        let status = parts.next().unwrap_or("").trim();
+        let detail = if !image.is_empty() && !status.is_empty() {
+            format!("{image} · {status}")
+        } else if !image.is_empty() {
+            image.to_owned()
+        } else {
+            status.to_owned()
+        };
+        out.push(DiscoveredContainerTarget {
+            kind: ContainerExecKind::Docker,
+            target: name.to_owned(),
+            namespace: None,
+            container: None,
+            detail,
+        });
+    }
+    Ok(out)
+}
+
+/// Discovers Kubernetes pods off the UI thread (`kubectl get pods`).
+pub fn discover_kubernetes_pods(
+    namespace: Option<&str>,
+) -> Result<Vec<DiscoveredContainerTarget>, String> {
+    let ns_trimmed = match namespace.map(str::trim).filter(|ns| !ns.is_empty()) {
+        Some(ns)
+            if ns.starts_with('-') || ns.chars().any(|c| c.is_whitespace() || c.is_control()) =>
+        {
+            return Err("命名空间名称包含非法字符或以 `-` 开头。".to_owned());
+        }
+        other => other,
+    };
+    let jsonpath = "jsonpath={range .items[*]}{.metadata.namespace}{\"\\t\"}{.metadata.name}{\"\\t\"}{.spec.containers[0].name}{\"\\t\"}{.status.phase}{\"\\n\"}{end}";
+    let stdout = if let Some(ns) = ns_trimmed {
+        run_bounded_cli(
+            "kubectl",
+            &["get", "pods", "--namespace", ns, "-o", jsonpath],
+        )?
+    } else {
+        run_bounded_cli(
+            "kubectl",
+            &["get", "pods", "--all-namespaces", "-o", jsonpath],
+        )?
+    };
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        if out.len() >= MAX_DISCOVERED_TARGETS {
+            break;
+        }
+        let mut parts = line.split('\t');
+        let ns = parts.next().unwrap_or("").trim();
+        let pod = parts.next().unwrap_or("").trim();
+        if pod.is_empty() || pod.starts_with('-') {
+            continue;
+        }
+        let container = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with('-'))
+            .map(str::to_owned);
+        let phase = parts.next().unwrap_or("").trim();
+        out.push(DiscoveredContainerTarget {
+            kind: ContainerExecKind::Kubernetes,
+            target: pod.to_owned(),
+            namespace: (!ns.is_empty()).then(|| ns.to_owned()),
+            container,
+            detail: if !ns.is_empty() && !phase.is_empty() {
+                format!("{ns} · {phase}")
+            } else {
+                ns.to_owned()
+            },
+        });
+    }
+    Ok(out)
+}
+
+/// Discovers locally attached OS serial ports off the UI thread (zero blocking on Rune thread).
+pub fn discover_serial_ports() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Devices::Communication::GetCommPorts;
+        const ERROR_MORE_DATA: u32 = 234;
+        const MAX_COM_PORT_SLOTS: usize = 4096;
+        let mut capacity = 64usize;
+        loop {
+            let mut ports = vec![0u32; capacity];
+            let mut found = 0u32;
+            // SAFETY: `ports.as_mut_ptr()` has capacity for `ports.len()` u32 elements and
+            // `&mut found` is a valid non-null output pointer for `GetCommPorts`.
+            let status =
+                unsafe { GetCommPorts(ports.as_mut_ptr(), ports.len() as u32, &mut found) };
+            if status == 0 {
+                let count = (found as usize).min(ports.len());
+                let mut numbers: Vec<u32> =
+                    ports[..count].iter().copied().filter(|&n| n > 0).collect();
+                numbers.sort_unstable();
+                numbers.dedup();
+                return numbers.into_iter().map(|n| format!("COM{n}")).collect();
+            }
+            if status == ERROR_MORE_DATA && capacity < MAX_COM_PORT_SLOTS {
+                capacity = (capacity * 2).min(MAX_COM_PORT_SLOTS);
+                continue;
+            }
+            return Vec::new();
+        }
+    }
+    #[cfg(unix)]
+    {
+        let Ok(entries) = std::fs::read_dir("/dev") else {
+            return Vec::new();
+        };
+        let mut names = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let matches = name.starts_with("ttyUSB")
+                || name.starts_with("ttyACM")
+                || name.starts_with("ttyS")
+                || name.starts_with("tty.usb")
+                || name.starts_with("cu.usb")
+                || name.starts_with("cu.SLAB");
+            if matches {
+                names.push(format!("/dev/{name}"));
+            }
+            if names.len() >= MAX_DISCOVERED_TARGETS {
+                break;
+            }
+        }
+        names.sort();
+        names
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::discover_kubernetes_pods;
+
+    #[test]
+    fn discover_kubernetes_pods_rejects_flag_or_control_namespaces() {
+        assert!(discover_kubernetes_pods(Some("--all-namespaces")).is_err());
+        assert!(discover_kubernetes_pods(Some("-n")).is_err());
+        assert!(discover_kubernetes_pods(Some("prod\nfoo")).is_err());
+        assert!(discover_kubernetes_pods(Some("prod foo")).is_err());
     }
 }

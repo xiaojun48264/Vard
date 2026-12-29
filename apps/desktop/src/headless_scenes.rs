@@ -8,24 +8,22 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 use app_kernel::{
-    AppCommand, ChallengeId, CommandBatchSource, DiskUsageSample, Environment,
-    FleetDangerPreflight, FleetHostResult, FleetRunStatus, GroupId, HostDraft, HostId,
-    MetricsSample, MetricsStatus, PaneId, PluginCapability, PluginManifest, ProcessSample,
-    SftpEditConflict, SftpEditId, SftpEditStatus, SftpEntry, SftpEntryKind, SftpEvent,
-    SftpSyncAction, SftpSyncEntry, SftpSyncPlan, SftpTransferDirection, SftpTransferId,
-    SftpTransferItem, SftpTransferStatus, SnippetDraft, SplitAxis, TabId, TunnelDraft, TunnelKind,
-    UpdateChannel, UpdateKind, UpdatePhase, UpdateSettings, VaultHost, VaultLockState,
-    VaultUnlockMode, WorkspaceHost,
+    AppCommand, CommandBatchSource, DiskUsageSample, Environment, FleetDangerPreflight,
+    FleetHostResult, FleetRunStatus, GroupId, HostDraft, HostId, MetricsSample, MetricsStatus,
+    PaneId, PluginCapability, PluginManifest, ProcessSample, SftpEditConflict, SftpEditId,
+    SftpEditStatus, SftpEntry, SftpEntryKind, SftpEvent, SftpSyncAction, SftpSyncEntry,
+    SftpSyncPlan, SftpTransferDirection, SftpTransferId, SftpTransferItem, SftpTransferStatus,
+    SnippetDraft, SplitAxis, TabId, TunnelDraft, TunnelKind, UpdateChannel, UpdateKind,
+    UpdatePhase, UpdateSettings, VaultHost, VaultLockState, VaultUnlockMode, WorkspaceHost,
 };
 use bytes::Bytes;
 use feature_host_explorer::HostExplorerAction;
 use feature_sftp_browser::SftpEditSessionUi;
 use plugin_runtime::DiscoveredPlugin;
 use ssh_core::{
-    AuthChallenge, AuthChallengeKind, FleetBatchRequest, FleetTarget, SshAuthMethod,
-    SshConnectConfig, TransportSessionState,
+    AuthChallengeKind, FleetBatchRequest, FleetTarget, SshAuthMethod, SshConnectConfig,
+    TransportSessionState,
 };
-use tokio::sync::oneshot;
 use vt_core::{Cell, CellStyle, CursorSnapshot, RenderSnapshot, Rgb, ViewportGrid, ViewportRow};
 
 use crate::DesktopApp;
@@ -508,15 +506,12 @@ pub fn scene_auth_host_key_tofu(app: &mut DesktopApp) {
     app.host
         .set_pane_host_profile_for_test(PaneId(1), "prod-bastion-01", Environment::Prod);
     let host_id = app.host.summary().host_id;
-    let (tx_reply, _rx_reply) = oneshot::channel();
-    app.app_state.auth_dialog.enqueue(AuthChallenge {
-        id: ChallengeId(41),
+    app.app_state.auth_dialog.enqueue_preview(
         host_id,
-        kind: AuthChallengeKind::HostKeyTofu {
+        AuthChallengeKind::HostKeyTofu {
             fingerprint: "SHA256:9xK2vTofuFingerprintProdBastion01".to_owned(),
         },
-        reply: tx_reply,
-    });
+    );
     app.step_tick_for_test(0.0);
 }
 
@@ -525,16 +520,13 @@ pub fn scene_auth_host_key_mismatch(app: &mut DesktopApp) {
     app.host
         .set_pane_host_profile_for_test(PaneId(1), "prod-db-01", Environment::Prod);
     let host_id = app.host.summary().host_id;
-    let (tx_reply, _rx_reply) = oneshot::channel();
-    app.app_state.auth_dialog.enqueue(AuthChallenge {
-        id: ChallengeId(42),
+    app.app_state.auth_dialog.enqueue_preview(
         host_id,
-        kind: AuthChallengeKind::HostKeyMismatch {
+        AuthChallengeKind::HostKeyMismatch {
             expected: "SHA256:ExpectedProdDbKey000011112222".to_owned(),
             actual: "SHA256:UNEXPECTED_MITM_KEY_999988887777".to_owned(),
         },
-        reply: tx_reply,
-    });
+    );
     app.step_tick_for_test(0.0);
 }
 
@@ -543,16 +535,13 @@ pub fn scene_auth_agent_sign_confirm(app: &mut DesktopApp) {
     app.host
         .set_pane_host_profile_for_test(PaneId(1), "prod-db-01", Environment::Prod);
     let host_id = app.host.summary().host_id;
-    let (tx_reply, _rx_reply) = oneshot::channel();
-    app.app_state.auth_dialog.enqueue(AuthChallenge {
-        id: ChallengeId(43),
+    app.app_state.auth_dialog.enqueue_preview(
         host_id,
-        kind: AuthChallengeKind::AgentSignRequest {
+        AuthChallengeKind::AgentSignRequest {
             key_fingerprint: "SHA256:9xK2vTAgentSignFingerprintProdBastion01".to_owned(),
             key_comment: Some("prod-deploy@ops-laptop".to_owned()),
         },
-        reply: tx_reply,
-    });
+    );
     app.step_tick_for_test(0.0);
 }
 
@@ -1511,7 +1500,7 @@ pub fn scene_fleet_danger_confirm(app: &mut DesktopApp) {
         reason: Some("命令命中高危规则：pipe-to-shell：直接通过管道执行远程脚本".to_owned()),
     };
     app.app_state.fleet_ui.pending_request = Some(request);
-    app.app_state.fleet_ui.notice = Some("命令防护需要确认后才能开始批量执行。".to_owned());
+    app.app_state.fleet_ui.notice = Some("高危防护需要确认后才能开始批量执行。".to_owned());
     app.app_state.shell_ui.right_drawer_tab = Some(crate::ui_overlays::RightDrawerTab::Fleet);
     app.step_tick_for_test(1.0 / 60.0);
 }
@@ -1783,13 +1772,13 @@ pub fn scene_design_settings_plugin_manager(app: &mut DesktopApp) {
             entry_path: Some(user_root.join("tailscale-hosts").join("index.js")),
             manifest: Some(PluginManifest {
                 id: "tailscale-hosts".to_owned(),
-                name: "Tailscale 主机发现".to_owned(),
+                name: "Tailscale 节点清单".to_owned(),
                 version: "0.9.2".to_owned(),
                 api_version: 1,
                 entry: "index.js".to_owned(),
                 capabilities: vec![PluginCapability::HostProvider],
                 priority: 80,
-                description: "自动同步组网内在线节点为侧边栏只读主机条目。".to_owned(),
+                description: "读取本地只读节点清单并投影为侧边栏只读主机条目。".to_owned(),
             }),
             sha256: Some(tailscale_sha),
             source: Some("module.exports = { discoverHosts() { return []; } };".to_owned()),
@@ -1878,8 +1867,9 @@ pub fn scene_design_plugin_trust_dialog(app: &mut DesktopApp) {
         plugin_id: "tailscale-ops".to_owned(),
         plugin_name: "Tailscale 集群运维扩展".to_owned(),
         version: "1.2.0".to_owned(),
-        description: "发现组网内在线节点，并在快速面板与终端悬停卡片中提供只读排障动作。"
-            .to_owned(),
+        description:
+            "读取本地只读节点清单并投影主机条目，在快速面板与终端悬停卡片中提供只读排障动作。"
+                .to_owned(),
         entry_display: "~/.vard/plugins/tailscale-ops/index.js".to_owned(),
         sha256: "9f8e7d6c5b4a392817160504030201ff9f8e7d6c5b4a392817160504030201ff".to_owned(),
         previous_approved_sha256: None,
@@ -2397,7 +2387,7 @@ fn setup_ai_selection_popover(app: &mut DesktopApp, dark: bool) {
         surface.ai_popover_push_delta(
             "该报错表示本机 8080 端口暂无服务监听：请确认 API 进程是否已启动，并检查端口占用与启动日志。",
         );
-        surface.ai_popover_finish(false, vec!["ss -ltnp | grep 8080".to_owned()]);
+        surface.ai_popover_finish(false, vec!["ss -ltnp | grep 8080".to_owned()], false);
     }
     app.step_tick_with_dark_for_test(2.0 / 60.0, dark);
     app.step_tick_with_dark_for_test(3.0 / 60.0, dark);
@@ -2435,6 +2425,7 @@ pub fn scene_design_settings_ai_light(app: &mut DesktopApp) {
 fn scene_sftp_sync_sample_plan(local_root: PathBuf) -> SftpSyncPlan {
     let remote_root = "/srv/app";
     SftpSyncPlan {
+        direction: app_kernel::SftpSyncDirection::LocalToRemote,
         local_root: local_root.clone(),
         remote_root: remote_root.to_owned(),
         entries: vec![

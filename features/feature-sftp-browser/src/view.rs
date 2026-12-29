@@ -352,7 +352,7 @@ pub fn build_sftp_panel_with_context<S: 'static>(
                 } else {
                     let on_cmd_crumb = Rc::clone(&on_command);
                     el().role("button")
-                        .label(format!("Navigate to {full_target}"))
+                        .label(format!("跳转到 {full_target}"))
                         .px(2.0)
                         .py(1.0)
                         .radius(3.0)
@@ -1002,7 +1002,7 @@ pub fn build_sftp_panel_with_context<S: 'static>(
         let ok_btn = el()
             .key(SFTP_NAME_PROMPT_CONFIRM_BTN_KEY)
             .role("button")
-            .label("Confirm Name")
+            .label("确认名称")
             .h(24.0)
             .px(8.0)
             .radius(5.0)
@@ -1025,7 +1025,7 @@ pub fn build_sftp_panel_with_context<S: 'static>(
         let cancel_btn = el()
             .key(SFTP_NAME_PROMPT_CANCEL_BTN_KEY)
             .role("button")
-            .label("Cancel Name")
+            .label("取消名称输入")
             .size(22.0, 22.0)
             .radius(4.0)
             .items_center()
@@ -1479,6 +1479,19 @@ fn build_peer_pane<S: 'static>(
                     ),
             );
         }
+        if sftp.peer_entries().len() > 200 {
+            list_col = list_col.child(
+                text(format!(
+                    "仅展示前 200 项（共 {} 项）",
+                    sftp.peer_entries().len()
+                ))
+                .key("vard-sftp-peer-truncated-notice")
+                .font(TextStyle::new(10.0, 400.0))
+                .color(tokens.fg_muted)
+                .px(6.0)
+                .py(3.0),
+            );
+        }
     }
 
     col()
@@ -1535,7 +1548,7 @@ pub fn build_sftp_diff_overlay<S: 'static>(
     let mode_btn = el()
         .key(SFTP_DIFF_MODE_BTN_KEY)
         .role("button")
-        .label("Toggle Diff Mode")
+        .label("切换差异视图模式")
         .px(8.0)
         .py(3.5)
         .radius(5.0)
@@ -2199,7 +2212,7 @@ fn build_active_edits_banner<S: 'static>(
         let review_btn = el()
             .key(format!("vard-sftp-edit-review-{}", edit_id.0))
             .role("button")
-            .label("Review Diff")
+            .label("查看文件差异")
             .px(7.0)
             .py(2.5)
             .radius(4.0)
@@ -2219,7 +2232,7 @@ fn build_active_edits_banner<S: 'static>(
         let close_btn = el()
             .key(format!("vard-sftp-edit-close-{}", edit_id.0))
             .role("button")
-            .label("Close Edit Session")
+            .label("关闭远程编辑会话")
             .size(20.0, 20.0)
             .radius(4.0)
             .items_center()
@@ -2693,10 +2706,14 @@ pub fn build_sftp_sync_overlay<S: 'static>(
     }
 
     // Delete toggle row (`app_kit::square_switch`; prod requires second-step confirmation).
+    let delete_target_label = match sync.direction {
+        app_kernel::SftpSyncDirection::LocalToRemote => "远端",
+        app_kernel::SftpSyncDirection::RemoteToLocal => "本地",
+    };
     let get_mut_toggle = Rc::clone(&get_mut);
     let delete_switch = app_kit::square_switch(effective_delete, tokens)
         .key(SFTP_SYNC_DELETE_SWITCH_KEY)
-        .label("删除远端多余文件")
+        .label(format!("删除{delete_target_label}多余文件"))
         .hide_label()
         .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
             tx.instant();
@@ -2704,9 +2721,11 @@ pub fn build_sftp_sync_overlay<S: 'static>(
         })
         .build(kit);
     let delete_note = if sync.is_prod {
-        "生产环境默认禁止删除远端文件（仅新增与覆盖）；开启需二次确认并列出全部待删除路径。"
+        format!(
+            "生产环境默认禁止删除{delete_target_label}文件（仅新增与覆盖）；开启需二次确认并列出全部待删除路径。"
+        )
     } else {
-        "仅删除远端存在但本地不存在的文件（默认关闭）。"
+        format!("仅删除目标端（{delete_target_label}）存在但源端不存在的文件（默认关闭）。")
     };
     let delete_row = row()
         .w_full()
@@ -2720,7 +2739,7 @@ pub fn build_sftp_sync_overlay<S: 'static>(
                 .min_w(0.0)
                 .gap(2.0)
                 .child(
-                    text("删除远端多余文件（--delete）")
+                    text(format!("删除{delete_target_label}多余文件（--delete）"))
                         .font(TextStyle::new(11.5, 500.0))
                         .color(tokens.terminal_fg),
                 )
@@ -2828,6 +2847,23 @@ pub fn build_sftp_sync_overlay<S: 'static>(
                     ),
             );
         }
+        if plan.entries.len() > 200 {
+            entry_list = entry_list.child(
+                el().key("vard-sftp-sync-preview-truncated")
+                    .w_full()
+                    .px(8.0)
+                    .py(6.0)
+                    .child(
+                        text(format!(
+                            "仅展示前 200 条差异（共 {} 条），执行同步时将处理全部条目。",
+                            plan.entries.len()
+                        ))
+                        .font(TextStyle::new(10.0, 400.0))
+                        .color(tokens.fg_muted)
+                        .wrap(),
+                    ),
+            );
+        }
     }
 
     let get_diff = Rc::clone(&get);
@@ -2886,21 +2922,101 @@ pub fn build_sftp_sync_overlay<S: 'static>(
         .child(entry_list)
         .child(diff_panel);
 
-    let mut body = col()
+    let is_upload = sync.direction == app_kernel::SftpSyncDirection::LocalToRemote;
+    let get_mut_up = Rc::clone(&get_mut);
+    let on_cmd_up = Rc::clone(&on_command);
+    let dir_upload_btn = Button::new("本地 → 远端")
+        .variant(if is_upload {
+            ButtonVariant::Contrast
+        } else {
+            ButtonVariant::Neutral
+        })
+        .disabled(sync.executing)
+        .build(kit)
+        .key("vard-sftp-sync-dir-upload")
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            tx.instant();
+            if let Some(cmd) =
+                get_mut_up(s).react_sync_set_direction(app_kernel::SftpSyncDirection::LocalToRemote)
+            {
+                on_cmd_up(s, cmd, tx);
+            }
+        });
+    let get_mut_down = Rc::clone(&get_mut);
+    let on_cmd_down = Rc::clone(&on_command);
+    let dir_download_btn = Button::new("远端 → 本地")
+        .variant(if !is_upload {
+            ButtonVariant::Contrast
+        } else {
+            ButtonVariant::Neutral
+        })
+        .disabled(sync.executing)
+        .build(kit)
+        .key("vard-sftp-sync-dir-download")
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            tx.instant();
+            if let Some(cmd) = get_mut_down(s)
+                .react_sync_set_direction(app_kernel::SftpSyncDirection::RemoteToLocal)
+            {
+                on_cmd_down(s, cmd, tx);
+            }
+        });
+    let get_mut_pick = Rc::clone(&get_mut);
+    let on_cmd_pick = Rc::clone(&on_command);
+    let current_local = sync.local_root.clone();
+    let pick_local_btn = Button::new("选择本地目录…")
+        .variant(ButtonVariant::Neutral)
+        .disabled(sync.executing)
+        .build(kit)
+        .key("vard-sftp-sync-pick-local")
+        .on_press(move |_s: &mut S, tx: &mut Tx| {
+            let options = rune::FileDialogOptions {
+                title: "选择增量同步本地目录".to_owned(),
+                directory: Some(current_local.clone()),
+                ..Default::default()
+            }
+            .add_to_recent(false);
+            let get_mut_cb = Rc::clone(&get_mut_pick);
+            let on_cmd_cb = Rc::clone(&on_cmd_pick);
+            tx.open_folder::<S>(options, move |s: &mut S, result, tx| {
+                if let Ok(Some(path)) = result {
+                    tx.instant();
+                    if let Some(cmd) = get_mut_cb(s).react_sync_set_local_root(path) {
+                        on_cmd_cb(s, cmd, tx);
+                    }
+                }
+            });
+        });
+
+    let direction_arrow = if is_upload { "→" } else { "←" };
+    let path_and_controls = row()
         .w_full()
         .gap(8.0)
-        .child(summary)
+        .items_center()
+        .child(dir_upload_btn)
+        .child(dir_download_btn)
+        .child(pick_local_btn)
         .child(
             text(format!(
-                "本地 {} → 远端 {}（{}）",
+                "本地 {} {} 远端 {}（{}）",
                 sync.local_root.display(),
+                direction_arrow,
                 sync.remote_root,
                 sync.host_label
             ))
             .font(TextStyle::new(10.5, 400.0).mono())
             .color(tokens.fg_secondary)
+            .w(0.0)
+            .grow(1.0)
+            .min_w(0.0)
             .wrap(),
-        )
+        );
+
+    let mut body = col()
+        .w_full()
+        .gap(8.0)
+        .child(summary)
+        .child(path_and_controls)
         .child(delete_row);
     if let Some(err) = sync.error.as_deref() {
         body = body.child(
@@ -2915,6 +3031,41 @@ pub fn build_sftp_sync_overlay<S: 'static>(
                     text(err.to_owned())
                         .font(TextStyle::new(11.0, 500.0))
                         .color(tokens.err_fg)
+                        .wrap(),
+                ),
+        );
+    }
+    if sync.executing {
+        let progress_text = if let Some(progress) = sync.progress.as_ref() {
+            let current = progress
+                .current_file
+                .as_deref()
+                .map(|path| format!(" · {path}"))
+                .unwrap_or_default();
+            format!(
+                "正在同步：{}/{} 文件 · 已传输 {}/{} 字节 · 已删除 {}{}",
+                progress.files_completed,
+                progress.total_files,
+                progress.bytes_transferred,
+                progress.total_bytes,
+                progress.deleted,
+                current
+            )
+        } else {
+            "正在准备同步任务…".to_owned()
+        };
+        body = body.child(
+            el().key("vard-sftp-sync-progress")
+                .w_full()
+                .px(10.0)
+                .py(6.0)
+                .radius(6.0)
+                .fill(tokens.elevated_bg)
+                .border(1.0, tokens.border_hairline)
+                .child(
+                    text(progress_text)
+                        .font(TextStyle::new(10.5, 500.0).mono())
+                        .color(tokens.terminal_fg)
                         .wrap(),
                 ),
         );
@@ -2953,14 +3104,26 @@ pub fn build_sftp_sync_overlay<S: 'static>(
     body = body.child(compare_row);
 
     let get_mut_cancel = Rc::clone(&get_mut);
-    let cancel_btn = Button::new("取消")
-        .variant(ButtonVariant::Neutral)
-        .build(kit)
-        .key(SFTP_SYNC_CANCEL_BTN_KEY)
-        .on_press(move |s: &mut S, tx: &mut Tx| {
-            tx.instant();
+    let on_cmd_cancel = Rc::clone(&on_command);
+    let executing_now = sync.executing;
+    let cancel_btn = Button::new(if executing_now {
+        "取消同步"
+    } else {
+        "取消"
+    })
+    .variant(ButtonVariant::Neutral)
+    .build(kit)
+    .key(SFTP_SYNC_CANCEL_BTN_KEY)
+    .on_press(move |s: &mut S, tx: &mut Tx| {
+        tx.instant();
+        if executing_now {
+            if let Some(cmd) = get_mut_cancel(s).react_sync_cancel() {
+                on_cmd_cancel(s, cmd, tx);
+            }
+        } else {
             get_mut_cancel(s).close_sync_preview();
-        });
+        }
+    });
 
     let can_run = !sync.scanning && !sync.executing && sync.plan.is_some();
     let get_mut_dry = Rc::clone(&get_mut);
@@ -2981,10 +3144,15 @@ pub fn build_sftp_sync_overlay<S: 'static>(
         }
     });
 
+    let is_remote_to_local = sync.direction == app_kernel::SftpSyncDirection::RemoteToLocal;
     let execute_label = if sync.executing && !sync.last_dry_run {
         "正在同步…"
     } else if effective_delete {
-        "开始同步并删除远端文件"
+        if is_remote_to_local {
+            "开始同步并删除本地文件"
+        } else {
+            "开始同步并删除远端文件"
+        }
     } else {
         "开始同步"
     };
@@ -3016,6 +3184,11 @@ pub fn build_sftp_sync_overlay<S: 'static>(
         .child(execute_btn);
 
     let get_mut_on_close = Rc::clone(&get_mut);
+    let dialog_desc = if is_remote_to_local {
+        "传输前预演；不会在确认前写入或删除任何本地文件。"
+    } else {
+        "传输前预演；不会在确认前写入或删除任何远端文件。"
+    };
     Dialog::new(SFTP_SYNC_DIALOG_KEY, "增量同步预览")
         .open(true)
         .click_outside(false)
@@ -3023,7 +3196,7 @@ pub fn build_sftp_sync_overlay<S: 'static>(
         .width(860.0)
         .body_padded(true)
         .body_scrollable(true)
-        .description("传输前预演；不会在确认前写入或删除任何远端文件。")
+        .description(dialog_desc)
         .child(body)
         .footer(footer)
         .on_close(move |s: &mut S| {
@@ -3058,6 +3231,39 @@ pub fn build_sftp_sync_delete_confirm_overlay<S: 'static>(
         .map(|plan| plan.delete_paths())
         .unwrap_or_default();
 
+    let is_remote_to_local = sync.direction == app_kernel::SftpSyncDirection::RemoteToLocal;
+    let empty_delete_msg = if is_remote_to_local {
+        "当前同步计划中没有需要删除的本地文件。"
+    } else {
+        "当前同步计划中没有需要删除的远端文件。"
+    };
+    let target_heading = if is_remote_to_local {
+        format!("本地目录：{}", sync.local_root.display())
+    } else {
+        format!("远端主机：{}（{}）", sync.host_label, sync.remote_root)
+    };
+    let warning_msg = if is_remote_to_local {
+        format!(
+            "开启后将永久删除以下 {} 个本地路径，此操作无法撤销。",
+            delete_paths.len()
+        )
+    } else {
+        format!(
+            "开启后将永久删除以下 {} 个远端路径，此操作无法撤销。",
+            delete_paths.len()
+        )
+    };
+    let ok_label = if is_remote_to_local {
+        "确认允许删除本地文件"
+    } else {
+        "确认允许删除远端文件"
+    };
+    let dialog_title = if is_remote_to_local {
+        "确认允许删除本地文件？"
+    } else {
+        "确认允许删除远端文件？"
+    };
+
     let mut path_list = col()
         .w_full()
         .max_h(180.0)
@@ -3070,7 +3276,7 @@ pub fn build_sftp_sync_delete_confirm_overlay<S: 'static>(
         .scroll(ScrollSpec::default());
     if delete_paths.is_empty() {
         path_list = path_list.child(
-            text("当前同步计划中没有需要删除的远端文件。")
+            text(empty_delete_msg)
                 .font(TextStyle::new(11.0, 400.0))
                 .color(tokens.fg_secondary),
         );
@@ -3099,22 +3305,16 @@ pub fn build_sftp_sync_delete_confirm_overlay<S: 'static>(
             ),
         )
         .child(
-            text(format!(
-                "远端主机：{}（{}）",
-                sync.host_label, sync.remote_root
-            ))
-            .font(TextStyle::new(11.5, 500.0))
-            .color(tokens.terminal_fg)
-            .wrap(),
+            text(target_heading)
+                .font(TextStyle::new(11.5, 500.0))
+                .color(tokens.terminal_fg)
+                .wrap(),
         )
         .child(
-            text(format!(
-                "开启后将永久删除以下 {} 个远端路径，此操作无法撤销。",
-                delete_paths.len()
-            ))
-            .font(TextStyle::new(11.5, 400.0).lh(17.0))
-            .color(tokens.fg_secondary)
-            .wrap(),
+            text(warning_msg)
+                .font(TextStyle::new(11.5, 400.0).lh(17.0))
+                .color(tokens.fg_secondary)
+                .wrap(),
         )
         .child(path_list);
 
@@ -3129,9 +3329,8 @@ pub fn build_sftp_sync_delete_confirm_overlay<S: 'static>(
         });
 
     let get_mut_ok = Rc::clone(&get_mut);
-    let ok_btn = Button::new("确认允许删除远端文件")
+    let ok_btn = Button::new(ok_label)
         .variant(ButtonVariant::Danger)
-        .disabled(delete_paths.is_empty())
         .build(kit)
         .key(SFTP_SYNC_DELETE_CONFIRM_OK_BTN_KEY)
         .on_press(move |s: &mut S, tx: &mut Tx| {
@@ -3148,7 +3347,7 @@ pub fn build_sftp_sync_delete_confirm_overlay<S: 'static>(
         .child(ok_btn);
 
     let get_mut_on_close = Rc::clone(&get_mut);
-    Dialog::alert(SFTP_SYNC_DELETE_CONFIRM_KEY, "确认允许删除远端文件？")
+    Dialog::alert(SFTP_SYNC_DELETE_CONFIRM_KEY, dialog_title)
         .open(true)
         .click_outside(false)
         .fit()

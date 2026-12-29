@@ -48,6 +48,7 @@ pub(crate) struct AgentProxyContext {
     pub approvals: Arc<Mutex<HashSet<Vec<u8>>>>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum AgentSignDecision {
     ApproveOnce,
     ApproveSession,
@@ -131,10 +132,18 @@ where
                     Err(_) => write_frame(remote, &[SSH_AGENT_FAILURE]).await?,
                 }
             }
-            SSH_AGENTC_EXTENSION => match forward_to_agent(agent, &frame).await {
-                Ok(response) => write_frame(remote, &response).await?,
-                Err(_) => write_frame(remote, &[SSH_AGENT_FAILURE]).await?,
-            },
+            SSH_AGENTC_EXTENSION => {
+                // Only allow the read-only RFC `query` extension; reject unknown/mutating
+                // extensions (e.g. `session-bind@openssh.com` or custom sign extensions).
+                if is_allowed_agent_extension(&frame) {
+                    match forward_to_agent(agent, &frame).await {
+                        Ok(response) => write_frame(remote, &response).await?,
+                        Err(_) => write_frame(remote, &[SSH_AGENT_FAILURE]).await?,
+                    }
+                } else {
+                    write_frame(remote, &[SSH_AGENT_FAILURE]).await?;
+                }
+            }
             // Mutating or unsupported requests (ADD_IDENTITY / REMOVE_IDENTITY / LOCK / ...)
             // are never forwarded to the local agent.
             _ => write_frame(remote, &[SSH_AGENT_FAILURE]).await?,
@@ -158,7 +167,7 @@ async fn request_sign_decision(
         &ctx.tx_challenges,
         &ctx.wake,
     );
-    tokio::select! {
+    let decision = tokio::select! {
         biased;
         _ = wait_for_agent_forward_cancel(cancel_rx) => AgentSignDecision::Reject,
         result = tokio::time::timeout(ctx.timeout, challenge) => match result {
@@ -166,7 +175,13 @@ async fn request_sign_decision(
             Ok(Ok(AuthResponse::ApproveSession)) => AgentSignDecision::ApproveSession,
             Ok(Ok(_)) | Ok(Err(_)) | Err(_) => AgentSignDecision::Reject,
         },
+    };
+    if decision == AgentSignDecision::Reject {
+        // Wake the UI after `challenge` (and its oneshot::Receiver) has been dropped so any
+        // expired confirmation modal can auto-dismiss immediately.
+        (ctx.wake)();
     }
+    decision
 }
 
 async fn forward_to_agent<A>(agent: &mut A, frame: &[u8]) -> io::Result<Vec<u8>>
@@ -216,6 +231,16 @@ where
     buf.extend_from_slice(payload);
     writer.write_all(&buf).await?;
     writer.flush().await
+}
+
+/// Returns `true` only for read-only, explicitly allowlisted `SSH_AGENTC_EXTENSION` requests
+/// with no trailing bytes.
+fn is_allowed_agent_extension(frame: &[u8]) -> bool {
+    if frame.first().copied() != Some(SSH_AGENTC_EXTENSION) {
+        return false;
+    }
+    let mut cursor = Cursor::new(&frame[1..]);
+    matches!(cursor.read_string(), Some(b"query")) && cursor.pos == frame.len() - 1
 }
 
 /// Parses `SSH_AGENTC_SIGN_REQUEST`: `type(1) | string key_blob | string data | u32 flags`.
@@ -285,5 +310,32 @@ impl<'a> Cursor<'a> {
         let bytes = self.buf.get(self.pos..end)?;
         self.pos = end;
         Some(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn extension_frame(name: &[u8]) -> Vec<u8> {
+        let mut frame = vec![SSH_AGENTC_EXTENSION];
+        frame.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        frame.extend_from_slice(name);
+        frame
+    }
+
+    #[test]
+    fn agent_extension_only_allows_readonly_query() {
+        assert!(is_allowed_agent_extension(&extension_frame(b"query")));
+        let mut with_trailing = extension_frame(b"query");
+        with_trailing.push(0x01);
+        assert!(
+            !is_allowed_agent_extension(&with_trailing),
+            "query extension with trailing bytes must be rejected"
+        );
+        assert!(!is_allowed_agent_extension(&extension_frame(
+            b"session-bind@openssh.com"
+        )));
+        assert!(!is_allowed_agent_extension(&[SSH_AGENTC_EXTENSION]));
     }
 }

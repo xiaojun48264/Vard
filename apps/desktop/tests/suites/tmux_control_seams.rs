@@ -658,3 +658,112 @@ fn host_editor_state_round_trips_tmux_control_mode_in_host_draft() {
     let draft = editor.to_draft().expect("valid draft");
     assert!(draft.tmux_control_mode);
 }
+
+#[test]
+fn tmux_control_per_pane_backpressure_isolates_siblings_and_records_drops_synchronously() {
+    use vard_desktop::tmux_control::TMUX_PENDING_OUTPUT_CAPACITY;
+
+    let mut host = DesktopHost::new(PaneId(1), "prod-tmux", Environment::Prod);
+    host.enable_tmux_control_scene_for_test(PaneId(1));
+    host.inject_tmux_control_event_for_test(
+        PaneId(1),
+        TmuxControlEvent::SessionChanged {
+            session_id: 0,
+            name: "bp".to_owned(),
+        },
+    );
+    host.inject_tmux_control_event_for_test(
+        PaneId(1),
+        TmuxControlEvent::WindowAdd { window_id: 0 },
+    );
+    host.inject_tmux_control_event_for_test(
+        PaneId(1),
+        TmuxControlEvent::LayoutChange {
+            window_id: 0,
+            layout: "bb62,159x48,0,0{79x48,0,0,0,79x48,80,0,1}".to_owned(),
+        },
+    );
+
+    let mut state = AppState::from_layout(&host.workspace_layout());
+    let mut now = 0.0;
+    pump_until(
+        &mut state,
+        &mut host,
+        &mut now,
+        Duration::from_secs(2),
+        |st, h, _ev| h.tmux_mapped_pane_count() == 2 && st.workspace_layout.tabs.len() == 2,
+    );
+    let mapped = mapped_panes(&state, &host, HostId(1));
+    assert_eq!(mapped.len(), 2);
+
+    // Flood `%0` well beyond both the VT channel (64) and per-pane bounded pending FIFO so `%0`
+    // overflows while `%1` still receives its clean marker.
+    let flood_chunks = TMUX_PENDING_OUTPUT_CAPACITY + 96;
+    for i in 0..flood_chunks {
+        host.inject_tmux_control_event_for_test(
+            PaneId(1),
+            TmuxControlEvent::Output {
+                pane_id: 0,
+                bytes: format!("flood-{i:04}-payload\r\n").into_bytes(),
+            },
+        );
+    }
+    host.inject_tmux_control_event_for_test(
+        PaneId(1),
+        TmuxControlEvent::Output {
+            pane_id: 1,
+            bytes: b"sibling-pane1-alive\r\n".to_vec(),
+        },
+    );
+
+    // Step one synchronous tick so Phase 1 ingests the flooded `%output` batch and accounts drops.
+    now += 0.05;
+    let _ = run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: now,
+            dark: true,
+        },
+    );
+    let events = host.drain_events();
+
+    let total_surface_drops: u64 = mapped
+        .iter()
+        .filter_map(|pid| state.terminal(*pid))
+        .map(|surface| surface.backpressure_drops())
+        .sum();
+    if total_surface_drops > 0 {
+        // When the VT worker doesn't drain fast enough on this machine, synchronous accounting
+        // must record the drop count AND show the `输出背压` warning notice immediately in `run_tick`.
+        assert!(
+            events
+                .iter()
+                .any(|ev| matches!(ev, app_kernel::AppEvent::PtyBackpressure { .. })),
+            "overflow must emit AppEvent::PtyBackpressure"
+        );
+        let notice = state
+            .terminal_notice
+            .as_ref()
+            .expect("输出背压 notice must be set synchronously in run_tick");
+        assert_eq!(notice.badge, "输出背压");
+    }
+
+    // Sibling `%1` must still render cleanly regardless of `%0` flood.
+    pump_until(
+        &mut state,
+        &mut host,
+        &mut now,
+        Duration::from_secs(3),
+        |st, _h, _ev| {
+            mapped.iter().any(|pid| {
+                st.terminal(*pid).is_some_and(|s| {
+                    s.snapshot()
+                        .grid
+                        .plain_text()
+                        .contains("sibling-pane1-alive")
+                })
+            })
+        },
+    );
+}

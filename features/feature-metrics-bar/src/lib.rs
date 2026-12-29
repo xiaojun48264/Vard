@@ -87,6 +87,8 @@ pub struct MetricsBarState {
     process_table: TableState,
     hovered_trend: Option<usize>,
     hovered_disk: Option<usize>,
+    /// Events computed during Phase 2 (`Derive`) and emitted only during Phase 3 (`React`).
+    pending_events: Vec<AppEvent>,
 }
 
 impl fmt::Debug for MetricsBarState {
@@ -136,6 +138,7 @@ impl MetricsBarState {
             process_table: TableState::new().key(METRICS_PROCESS_TABLE_KEY),
             hovered_trend: None,
             hovered_disk: None,
+            pending_events: Vec::new(),
         }
     }
 
@@ -201,11 +204,13 @@ impl MetricsBarState {
         self.hovered_disk = idx;
     }
 
-    /// Phase 2 (`Derive`): synchronizes the monitoring target with the focused **Pane**.
+    /// Phase 2 (`Derive`): pure projection synchronizing the monitoring target with the focused
+    /// **Pane**.
     ///
     /// Switching to a different **Host** clears the previous **Host**'s rolling series and tables
-    /// so cross-host telemetry never mixes on one chart.
-    pub fn sync_target(&mut self, host: &mut dyn MetricsHost) -> bool {
+    /// so cross-host telemetry never mixes on one chart. The observable `MetricsTargetChanged`
+    /// event is queued and emitted only in Phase 3 via [`Self::react_sync_target`].
+    pub fn sync_target(&mut self, host: &dyn MetricsHost) -> bool {
         let next = host.focused_metrics_target();
         if self.target == next {
             return false;
@@ -225,8 +230,20 @@ impl MetricsBarState {
             };
         }
 
-        host.emit_metrics_event(AppEvent::MetricsTargetChanged { pane_id, host_id });
+        self.pending_events
+            .push(AppEvent::MetricsTargetChanged { pane_id, host_id });
         true
+    }
+
+    /// Phase 3 (`React`): flushes events queued by Phase 2 (`Derive`) through the narrow
+    /// `MetricsHost` seam.
+    pub fn react_sync_target(&mut self, host: &mut dyn MetricsHost) -> bool {
+        let mut changed = false;
+        for event in self.pending_events.drain(..) {
+            host.emit_metrics_event(event);
+            changed = true;
+        }
+        changed
     }
 
     /// Phase 1 (`Ingest`): non-blockingly drains collected [`MetricsSample`]s from `host`.

@@ -752,7 +752,7 @@ async fn private_key_ed25519_encrypted_triggers_passphrase_challenge_and_authent
     );
     challenge
         .reply
-        .send(AuthResponse::Secret("my-passphrase".to_owned()))
+        .send(AuthResponse::secret("my-passphrase"))
         .expect("send passphrase");
 
     wait_connected(&mut session.rx_events).await;
@@ -887,7 +887,7 @@ async fn keyboard_interactive_auth_bridges_prompts_via_auth_challenge() {
     }
     challenge
         .reply
-        .send(AuthResponse::Secret("424242".to_owned()))
+        .send(AuthResponse::secret("424242"))
         .expect("send KI secret");
 
     wait_connected(&mut session.rx_events).await;
@@ -1130,7 +1130,7 @@ fn ssh_secret_types_redact_credentials_in_debug_output() {
         "SshConnectConfig leaked password in Debug: {dbg_cfg}"
     );
 
-    let resp = AuthResponse::Secret(resp_secret.to_owned());
+    let resp = AuthResponse::secret(resp_secret);
     let dbg_resp = format!("{resp:?}");
     assert!(
         !dbg_resp.contains(resp_secret),

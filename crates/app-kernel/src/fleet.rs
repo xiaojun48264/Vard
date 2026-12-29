@@ -45,7 +45,7 @@ impl FleetDangerPreflight {
             confirmed: false,
             affected_hosts,
             reason: requires_confirmation
-                .then(|| "批量执行需先完成命令防护检查并由人工确认".to_owned()),
+                .then(|| "批量执行需先完成高危防护检查并由人工确认".to_owned()),
         }
     }
 }
@@ -126,6 +126,25 @@ impl FleetCommand {
     }
 }
 
+/// Extracts unique `{{var}}` placeholder names from a **Snippet** body in first-appearance order.
+pub fn extract_snippet_variables(body: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    let mut cursor = 0;
+    while let Some(relative) = body[cursor..].find("{{") {
+        let start = cursor + relative;
+        let Some(end_relative) = body[start + 2..].find("}}") else {
+            break;
+        };
+        let end = start + 2 + end_relative;
+        let name = body[start + 2..end].trim();
+        if !name.is_empty() && !names.iter().any(|existing| existing == name) {
+            names.push(name.to_owned());
+        }
+        cursor = end + 2;
+    }
+    names
+}
+
 pub fn expand_snippet_variables(
     body: &str,
     variables: &[(String, String)],
@@ -136,12 +155,12 @@ pub fn expand_snippet_variables(
     while let Some(relative) = output[cursor..].find("{{") {
         let start = cursor + relative;
         let Some(end_relative) = output[start + 2..].find("}}") else {
-            return Err("Snippet 变量缺少结束标记".to_owned());
+            return Err("片段变量缺少结束标记".to_owned());
         };
         let end = start + 2 + end_relative;
         let key = output[start + 2..end].trim();
         if key.is_empty() || !known.contains(key) {
-            return Err(format!("缺少 Snippet 变量：{key}"));
+            return Err(format!("缺少片段变量：{key}"));
         }
         let value = variables
             .iter()
@@ -187,8 +206,12 @@ impl FleetHostResult {
 }
 
 pub fn redact_report_text(value: &str) -> String {
-    value
-        .lines()
+    let base = crate::ai::redact_secrets_preserving_ips(value)
+        .text
+        .replace("[REDACTED_PRIVATE_KEY]", "[已脱敏]")
+        .replace("[REDACTED_TOKEN]", "[已脱敏]")
+        .replace("[REDACTED]", "[已脱敏]");
+    base.lines()
         .map(|line| {
             let lower = line.to_ascii_lowercase();
             if [
@@ -225,10 +248,10 @@ pub fn fleet_results_csv(results: &[FleetHostResult]) -> String {
     let mut out = String::from("host,environment,status,exit_code,elapsed_ms,stdout,stderr\n");
     for result in results.iter().cloned().map(FleetHostResult::redacted) {
         out.push_str(&format!(
-            "{},{:?},{:?},{},{},\"{}\",\"{}\"\n",
+            "\"{}\",\"{}\",\"{}\",{},{},\"{}\",\"{}\"\n",
             csv_escape(&result.host_label),
-            result.environment,
-            result.status,
+            fleet_env_label_zh(result.environment),
+            fleet_status_label_zh(result.status),
             result
                 .exit_code
                 .map_or_else(String::new, |code| code.to_string()),
@@ -246,14 +269,13 @@ pub fn fleet_results_markdown(results: &[FleetHostResult]) -> String {
         .cloned()
         .map(FleetHostResult::redacted)
         .collect();
-    let mut out =
-        String::from("| Host | Environment | 状态 | 退出码 | 耗时 |\n|---|---|---|---:|---:|\n");
+    let mut out = String::from("| 主机 | 环境 | 状态 | 退出码 | 耗时 |\n|---|---|---|---:|---:|\n");
     for result in &redacted {
         out.push_str(&format!(
-            "| {} | {:?} | {:?} | {} | {} ms |\n",
-            result.host_label,
-            result.environment,
-            result.status,
+            "| {} | {} | {} | {} | {} ms |\n",
+            md_table_escape(&result.host_label),
+            fleet_env_label_zh(result.environment),
+            fleet_status_label_zh(result.status),
             result
                 .exit_code
                 .map_or_else(|| "—".to_owned(), |code| code.to_string()),
@@ -261,25 +283,72 @@ pub fn fleet_results_markdown(results: &[FleetHostResult]) -> String {
         ));
     }
     for result in &redacted {
-        out.push_str(&format!("\n### {}\n\n", result.host_label));
-        out.push_str("```text\n");
-        out.push_str(&result.stdout);
-        if !result.stdout.ends_with('\n') && !result.stdout.is_empty() {
-            out.push('\n');
-        }
-        out.push_str("```\n");
+        let heading = result.host_label.replace(['\r', '\n'], " ");
+        out.push_str(&format!("\n### {heading}\n\n"));
+        push_fenced_code_block(&mut out, &result.stdout);
         if !result.stderr.is_empty() {
-            out.push_str("\n**stderr**\n\n```text\n");
-            out.push_str(&result.stderr);
-            if !result.stderr.ends_with('\n') {
-                out.push('\n');
-            }
-            out.push_str("```\n");
+            out.push_str("\n**错误输出**\n\n");
+            push_fenced_code_block(&mut out, &result.stderr);
         }
     }
     out
 }
 
+fn fleet_env_label_zh(env: Environment) -> &'static str {
+    match env {
+        Environment::Dev => "开发",
+        Environment::Staging => "预发",
+        Environment::Prod => "生产",
+    }
+}
+
+fn fleet_status_label_zh(status: FleetRunStatus) -> &'static str {
+    match status {
+        FleetRunStatus::Queued => "排队中",
+        FleetRunStatus::Running => "执行中",
+        FleetRunStatus::Succeeded => "成功",
+        FleetRunStatus::Failed => "失败",
+        FleetRunStatus::TimedOut => "已超时",
+        FleetRunStatus::Cancelled => "已取消",
+    }
+}
+
 fn csv_escape(value: &str) -> String {
-    value.replace('"', "\"\"").replace(['\r', '\n'], " ")
+    let normalized = value.replace(['\r', '\n'], " ");
+    let trimmed = normalized.trim_start();
+    let neutralized = if matches!(
+        trimmed.as_bytes().first(),
+        Some(b'=' | b'+' | b'-' | b'@' | b'\t')
+    ) {
+        format!("'{normalized}")
+    } else {
+        normalized
+    };
+    neutralized.replace('"', "\"\"")
+}
+
+fn md_table_escape(value: &str) -> String {
+    value.replace(['\r', '\n'], " ").replace('|', "\\|")
+}
+
+fn push_fenced_code_block(out: &mut String, content: &str) {
+    let mut longest_run = 0usize;
+    let mut current_run = 0usize;
+    for ch in content.chars() {
+        if ch == '`' {
+            current_run += 1;
+            longest_run = longest_run.max(current_run);
+        } else {
+            current_run = 0;
+        }
+    }
+    let fence = "`".repeat(longest_run.max(2) + 1);
+    out.push_str(&fence);
+    out.push_str("text\n");
+    out.push_str(content);
+    if !content.ends_with('\n') && !content.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(&fence);
+    out.push('\n');
 }

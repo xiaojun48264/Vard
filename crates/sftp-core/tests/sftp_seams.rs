@@ -53,6 +53,12 @@ enum ExecBehavior {
         chunk_size: usize,
         delay_ms: u64,
     },
+    /// Stream partial bytes and then exit non-zero, simulating a failed/truncated remote tar.
+    StreamThenFail {
+        payload: Arc<Vec<u8>>,
+        chunk_size: usize,
+        exit_code: u32,
+    },
 }
 
 #[derive(Clone, Default)]
@@ -697,6 +703,20 @@ impl russh::server::Handler for SftpTestServer {
                     }
                 }
                 session.exit_status_request(channel_id, 0)?;
+                session.eof(channel_id)?;
+                session.close(channel_id)?;
+            }
+            ExecBehavior::StreamThenFail {
+                payload,
+                chunk_size,
+                exit_code,
+            } => {
+                session.channel_success(channel_id)?;
+                let chunk_size = chunk_size.max(1);
+                for piece in payload.chunks(chunk_size) {
+                    session.data(channel_id, piece.to_vec())?;
+                }
+                session.exit_status_request(channel_id, exit_code)?;
                 session.eof(channel_id)?;
                 session.close(channel_id)?;
             }
@@ -3383,6 +3403,71 @@ async fn archive_falls_back_to_recursive_sftp_when_tar_is_unavailable_or_rejecte
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn archive_partial_tar_failure_discards_archive_and_falls_back_to_recursive_sftp() {
+    let remote_root = TempDir::new().expect("remote tempdir");
+    fs::create_dir(remote_root.path().join("site")).expect("site dir");
+    fs::write(
+        remote_root.path().join("site").join("index.html"),
+        b"<h1>fallback</h1>",
+    )
+    .expect("index");
+    fs::create_dir(remote_root.path().join("site").join("assets")).expect("assets dir");
+    fs::write(
+        remote_root
+            .path()
+            .join("site")
+            .join("assets")
+            .join("app.js"),
+        b"console.log('fallback');",
+    )
+    .expect("app.js");
+
+    let partial_payload: Vec<u8> = vec![0x1f, 0x8b, 0x08, 0x00, 1, 2, 3, 4, 5, 6, 7, 8];
+    let opts = SftpTestServerOpts {
+        exec_behavior: ExecBehavior::StreamThenFail {
+            payload: Arc::new(partial_payload),
+            chunk_size: 4,
+            exit_code: 2,
+        },
+        ..Default::default()
+    };
+    let (pool, sftp, _metrics, server_task, _cfg) =
+        connect_test_sftp(remote_root.path(), opts).await;
+    let out_dir = TempDir::new().expect("out tempdir");
+    let archive_path = out_dir.path().join("site.tar.gz");
+    let cancel = AtomicBool::new(false);
+    let mut progress = Vec::new();
+    let result = sftp
+        .download_dir_archive_streaming("/site", &archive_path, &cancel, |p| progress.push(p))
+        .await
+        .expect("partial tar failure must fall back to recursive SFTP");
+
+    assert!(result.used_fallback, "failed partial tar must fall back");
+    assert_eq!(result.local_path, out_dir.path().join("site"));
+    assert!(
+        !archive_path.exists(),
+        "partial/corrupt archive must be deleted before fallback"
+    );
+    assert_eq!(
+        fs::read(out_dir.path().join("site").join("index.html")).unwrap(),
+        b"<h1>fallback</h1>"
+    );
+    assert_eq!(
+        fs::read(out_dir.path().join("site").join("assets").join("app.js")).unwrap(),
+        b"console.log('fallback');"
+    );
+    assert_eq!(result.files_completed, 2);
+    assert!(
+        progress.iter().any(|p| p.used_fallback),
+        "progress must report fallback after partial tar failure"
+    );
+
+    sftp.close().await.expect("close sftp");
+    pool.disconnect_all().await;
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn archive_cancellation_aborts_cleanly_and_removes_partial_archive() {
     let remote_root = TempDir::new().expect("remote tempdir");
     fs::create_dir(remote_root.path().join("big")).expect("big dir");
@@ -3473,4 +3558,254 @@ fn archive_command_quotes_spaces_and_single_quotes_robustly() {
         sftp_core::archive::archive_command_for_remote_dir("/srv/www"),
         "tar -czf - -C '/srv' 'www'"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_to_local_incremental_sync_downloads_overwrites_and_deletes_local_extraneous() {
+    let remote_root = TempDir::new().expect("remote tempdir");
+    fs::create_dir_all(remote_root.path().join("sync/sub")).expect("remote subdir");
+    fs::write(remote_root.path().join("sync/sub/new.txt"), b"from-remote").expect("remote new");
+    fs::write(
+        remote_root.path().join("sync/changed.txt"),
+        b"remote-v2-longer",
+    )
+    .expect("remote changed");
+    fs::write(remote_root.path().join("sync/same.txt"), b"same-bytes").expect("remote same");
+
+    let local_root = TempDir::new().expect("local tempdir");
+    fs::write(local_root.path().join("changed.txt"), b"local-v1").expect("local changed");
+    fs::write(local_root.path().join("same.txt"), b"same-bytes").expect("local same");
+    fs::write(local_root.path().join("local_only.tmp"), b"extraneous").expect("local extra");
+
+    let (pool, sftp, _metrics, server_task, _cfg) =
+        connect_test_sftp(remote_root.path(), SftpTestServerOpts::default()).await;
+
+    let cancel = AtomicBool::new(false);
+    let plan = sftp_core::compute_sync_plan(
+        &sftp,
+        local_root.path(),
+        "/sync",
+        sftp_core::SyncPlanOptions {
+            direction: app_kernel::SftpSyncDirection::RemoteToLocal,
+            ..Default::default()
+        },
+        &cancel,
+    )
+    .await
+    .expect("compute remote->local plan");
+    assert_eq!(plan.direction, app_kernel::SftpSyncDirection::RemoteToLocal);
+    assert_eq!(plan.add_count(), 1);
+    assert_eq!(plan.overwrite_count(), 1);
+    assert_eq!(plan.delete_extraneous_count(), 1);
+    assert_eq!(plan.unchanged_count(), 1);
+    assert_eq!(plan.delete_paths(), vec!["local_only.tmp".to_owned()]);
+
+    // Execute without delete first: downloads new & overwrites changed, keeps local_only.tmp.
+    let report = sftp_core::execute_sync_plan(&sftp, &plan, false, false, &cancel, |_| {})
+        .await
+        .expect("execute remote->local without delete");
+    assert_eq!(report.added, 1);
+    assert_eq!(report.overwritten, 1);
+    assert_eq!(report.deleted, 0);
+    assert_eq!(
+        fs::read(local_root.path().join("sub/new.txt")).unwrap(),
+        b"from-remote"
+    );
+    assert_eq!(
+        fs::read(local_root.path().join("changed.txt")).unwrap(),
+        b"remote-v2-longer"
+    );
+    assert!(local_root.path().join("local_only.tmp").exists());
+
+    // Recompute and execute with delete enabled: removes local_only.tmp cleanly.
+    let plan2 = sftp_core::compute_sync_plan(
+        &sftp,
+        local_root.path(),
+        "/sync",
+        sftp_core::SyncPlanOptions {
+            direction: app_kernel::SftpSyncDirection::RemoteToLocal,
+            ..Default::default()
+        },
+        &cancel,
+    )
+    .await
+    .expect("recompute plan");
+    let report2 = sftp_core::execute_sync_plan(&sftp, &plan2, true, false, &cancel, |_| {})
+        .await
+        .expect("execute remote->local with delete");
+    assert_eq!(report2.deleted, 1);
+    assert!(!local_root.path().join("local_only.tmp").exists());
+
+    sftp.close().await.expect("close sftp");
+    pool.disconnect_all().await;
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn archive_cancel_closes_file_handle_and_removes_partial_archive_on_windows() {
+    let remote_root = TempDir::new().expect("remote tempdir");
+    let local_dir = TempDir::new().expect("local tempdir");
+    let archive_path = local_dir.path().join("cancelled.tar.gz");
+
+    let (pool, sftp, _metrics, server_task, _cfg) = connect_test_sftp(
+        remote_root.path(),
+        SftpTestServerOpts {
+            exec_behavior: ExecBehavior::Stream {
+                payload: Arc::new(vec![0x42; 1024 * 1024]),
+                chunk_size: 16 * 1024,
+                delay_ms: 15,
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_trigger = Arc::clone(&cancel);
+    let res = sftp
+        .download_dir_archive_streaming("/", &archive_path, &cancel, move |p| {
+            if p.bytes_transferred > 0 {
+                cancel_trigger.store(true, Ordering::Release);
+            }
+        })
+        .await;
+    assert!(
+        matches!(res, Err(SftpError::Cancelled)),
+        "expected Cancelled, got: {res:?}"
+    );
+    assert!(
+        !archive_path.exists(),
+        "partial archive file must be closed before remove_file so cleanup succeeds on Windows"
+    );
+
+    sftp.close().await.expect("close sftp");
+    pool.disconnect_all().await;
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn remote_to_local_sync_skips_local_symlink_subdirectory_without_escaping_root() {
+    let remote_root = TempDir::new().expect("remote tempdir");
+    fs::create_dir_all(remote_root.path().join("sync/sub")).expect("remote sub");
+    fs::write(
+        remote_root.path().join("sync/sub/escape.txt"),
+        b"should-not-escape",
+    )
+    .expect("seed");
+    fs::write(remote_root.path().join("sync/safe.txt"), b"safe-ok").expect("seed safe");
+
+    let local_root = TempDir::new().expect("local tempdir");
+    let outside_dir = TempDir::new().expect("outside tempdir");
+    let symlink_sub = local_root.path().join("sub");
+
+    #[cfg(unix)]
+    let link_res = std::os::unix::fs::symlink(outside_dir.path(), &symlink_sub);
+    #[cfg(windows)]
+    let link_res = std::os::windows::fs::symlink_dir(outside_dir.path(), &symlink_sub);
+
+    if link_res.is_err() {
+        return;
+    }
+
+    let (pool, sftp, _metrics, server_task, _cfg) =
+        connect_test_sftp(remote_root.path(), SftpTestServerOpts::default()).await;
+    let cancel = AtomicBool::new(false);
+
+    // RemoteToLocal with a missing remote root MUST return an error instead of treating the
+    // remote directory as empty and planning to delete every local file.
+    let missing_remote_err = sftp_core::compute_sync_plan(
+        &sftp,
+        local_root.path(),
+        "/does-not-exist-remote",
+        sftp_core::SyncPlanOptions {
+            direction: app_kernel::SftpSyncDirection::RemoteToLocal,
+            ..Default::default()
+        },
+        &cancel,
+    )
+    .await
+    .expect_err("RemoteToLocal must error when remote_root does not exist");
+    assert!(
+        missing_remote_err.is_not_found(),
+        "expected NoSuchFile, got: {missing_remote_err:?}"
+    );
+
+    let plan = sftp_core::compute_sync_plan(
+        &sftp,
+        local_root.path(),
+        "/sync",
+        sftp_core::SyncPlanOptions {
+            direction: app_kernel::SftpSyncDirection::RemoteToLocal,
+            ..Default::default()
+        },
+        &cancel,
+    )
+    .await
+    .expect("compute plan");
+
+    let report = sftp_core::execute_sync_plan(&sftp, &plan, false, false, &cancel, |_| {})
+        .await
+        .expect("execute sync");
+    assert_eq!(report.added, 1, "only safe.txt should be written");
+    assert!(local_root.path().join("safe.txt").exists());
+    assert!(
+        !outside_dir.path().join("escape.txt").exists(),
+        "RemoteToLocal must never follow a local symlink directory outside local_root"
+    );
+
+    // A symlink local_root itself must be rejected before create_dir_all can traverse it.
+    let symlink_root = local_root.path().join("root-link");
+    #[cfg(unix)]
+    let root_link_res = std::os::unix::fs::symlink(outside_dir.path(), &symlink_root);
+    #[cfg(windows)]
+    let root_link_res = std::os::windows::fs::symlink_dir(outside_dir.path(), &symlink_root);
+    if root_link_res.is_ok() {
+        let mut root_plan = plan.clone();
+        root_plan.local_root = symlink_root.clone();
+        let err = sftp_core::execute_sync_plan(&sftp, &root_plan, false, false, &cancel, |_| {})
+            .await
+            .expect_err("symlink local_root must be rejected");
+        assert!(matches!(err, SftpError::InvalidPath(_)), "got: {err:?}");
+
+        // download_dir_recursive must also reject a symlink local_dir root and skip pre-existing
+        // symlink subdirectories without escaping local_dir.
+        let rec_root_err = sftp
+            .download_dir_recursive(
+                "/sync",
+                &symlink_root,
+                TransferOptions::fresh(),
+                &cancel,
+                |_| {},
+            )
+            .await
+            .expect_err("download_dir_recursive must reject symlink local_dir");
+        assert!(matches!(rec_root_err, SftpError::InvalidPath(_)));
+
+        let rec_dir = TempDir::new().expect("recursive tempdir");
+        let rec_sub_link = rec_dir.path().join("sub");
+        #[cfg(unix)]
+        let rec_link_res = std::os::unix::fs::symlink(outside_dir.path(), &rec_sub_link);
+        #[cfg(windows)]
+        let rec_link_res = std::os::windows::fs::symlink_dir(outside_dir.path(), &rec_sub_link);
+        if rec_link_res.is_ok() {
+            sftp.download_dir_recursive(
+                "/sync",
+                rec_dir.path(),
+                TransferOptions::fresh(),
+                &cancel,
+                |_| {},
+            )
+            .await
+            .expect("recursive download completes safely");
+            assert!(rec_dir.path().join("safe.txt").exists());
+            assert!(
+                !outside_dir.path().join("escape.txt").exists(),
+                "download_dir_recursive must never write through a local symlink subdirectory"
+            );
+        }
+    }
+
+    sftp.close().await.expect("close sftp");
+    pool.disconnect_all().await;
+    server_task.abort();
 }

@@ -282,7 +282,7 @@ fn reconnect_policy_backoff_doubles_caps_and_quotes_tmux_command() {
     );
     assert_eq!(
         build_tmux_attach_command("ops's box"),
-        "tmux attach -t 'ops'\"'\"'s box' || tmux new -s 'ops'\"'\"'s box'\n"
+        "tmux attach -t 'ops'\\''s box' || tmux new -s 'ops'\\''s box'\n"
     );
 }
 

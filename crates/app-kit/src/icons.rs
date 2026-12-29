@@ -155,6 +155,13 @@ pub static CLOSE: Icon = Icon {
     body: r#"<path d="M4.5 4.5L11.5 11.5M11.5 4.5L4.5 11.5" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,
 };
 
+/// Edit / pencil icon.
+pub static EDIT: Icon = Icon {
+    name: "vard-edit",
+    view: 16.0,
+    body: r#"<path d="M11.2 2.8a1.4 1.4 0 0 1 2 2L6 12l-3 .8.8-3 7.4-7Z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
 /// Upward chevron icon (previous search match).
 pub static CHEVRON_UP: Icon = Icon {
     name: "vard-chevron-up",

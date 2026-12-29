@@ -11,8 +11,8 @@ use app_kernel::{
     AiChatMessage, AiContextChip, AiContextChipKind, AiProviderProjection, AiProviderSettings,
     AiRedactionReport, AiSelectionMode, AppCommand, Environment, HostSummary,
     MAX_AI_CHIP_CONTENT_CHARS, MAX_AI_CONTEXT_CHARS, MAX_AI_CONTEXT_CHIPS,
-    MAX_AI_CONVERSATION_MESSAGES, MAX_AI_MESSAGE_CHARS, PaneId, PaneSummary, RedactedString,
-    redact_sensitive_text, validate_ai_provider_settings,
+    MAX_AI_CONVERSATION_MESSAGES, MAX_AI_MESSAGE_CHARS, MAX_AI_RESPONSE_CHARS, PaneId, PaneSummary,
+    RedactedString, redact_sensitive_text, validate_ai_provider_settings,
 };
 use app_kit::{EnvironmentTokens, icons};
 use feature_terminal_surface::TerminalSurfaceState;
@@ -151,6 +151,7 @@ pub struct AiPaneContext {
     pub is_alt_screen: bool,
     pub current_command_line: Option<String>,
     pub last_command: Option<AiLastCommandContext>,
+    pub target_os: String,
     pub client_os: String,
 }
 
@@ -203,18 +204,19 @@ impl AiAssistantState {
         &mut self.composer_edit
     }
 
-    /// Appends pasted/IME text to the composer (bounded) when the composer owns focus.
+    /// Appends pasted/IME text to the composer (bounded by char count) when the composer owns focus.
     pub fn append_composer_text(&mut self, text: &str) -> bool {
         if !self.composer_focused || text.is_empty() {
             return false;
         }
-        let remaining = MAX_AI_MESSAGE_CHARS.saturating_sub(self.composer_edit.text.len());
-        if remaining == 0 {
+        let current_chars = self.composer_edit.text.chars().count();
+        let remaining_chars = MAX_AI_MESSAGE_CHARS.saturating_sub(current_chars);
+        if remaining_chars == 0 {
             return false;
         }
-        let piece = truncate_to_byte_boundary(text, remaining);
+        let piece: String = text.chars().take(remaining_chars).collect();
         let mut next = self.composer_edit.text.clone();
-        next.push_str(piece);
+        next.push_str(&piece);
         self.composer_edit.replace_text(&next);
         true
     }
@@ -286,19 +288,33 @@ impl AiAssistantState {
         else {
             return false;
         };
-        let remaining = MAX_AI_MESSAGE_CHARS.saturating_sub(entry.content.len());
+        let current_chars = entry.content.chars().count();
+        let remaining = MAX_AI_RESPONSE_CHARS.saturating_sub(current_chars);
         if remaining == 0 {
+            const TRUNCATED_NOTICE: &str = "\n\n（回复已达到显示长度上限，后续内容已截断）";
+            if !entry.content.ends_with(TRUNCATED_NOTICE) {
+                entry.content.push_str(TRUNCATED_NOTICE);
+                return true;
+            }
             return false;
         }
-        let piece = truncate_to_byte_boundary(text, remaining);
+        let end = text
+            .char_indices()
+            .nth(remaining)
+            .map_or(text.len(), |(idx, _)| idx);
+        let piece = &text[..end];
         if piece.is_empty() {
             return false;
         }
         entry.content.push_str(piece);
+        if end < text.len() {
+            const TRUNCATED_NOTICE: &str = "\n\n（回复已达到显示长度上限，后续内容已截断）";
+            entry.content.push_str(TRUNCATED_NOTICE);
+        }
         true
     }
 
-    pub fn finish_drawer_streaming(&mut self, request_id: u64) -> bool {
+    pub fn finish_drawer_streaming(&mut self, request_id: u64, truncated: bool) -> bool {
         if self.streaming_request_id != Some(request_id) {
             return false;
         }
@@ -311,6 +327,12 @@ impl AiAssistantState {
         {
             entry.streaming = false;
             entry.commands = app_kernel::extract_proposed_commands(&entry.content);
+            if truncated {
+                const TRUNCATED_NOTICE: &str = "\n\n（回复已达到显示长度上限，后续内容已截断）";
+                if !entry.content.ends_with(TRUNCATED_NOTICE) {
+                    entry.content.push_str(TRUNCATED_NOTICE);
+                }
+            }
         }
         true
     }
@@ -394,24 +416,13 @@ impl AiAssistantState {
     }
 }
 
-fn truncate_chars(input: &str, max_chars: usize) -> String {
+pub(crate) fn truncate_chars(input: &str, max_chars: usize) -> String {
     if input.chars().count() <= max_chars {
         return input.to_owned();
     }
     let mut out: String = input.chars().take(max_chars).collect();
     out.push('…');
     out
-}
-
-fn truncate_to_byte_boundary(input: &str, max_bytes: usize) -> &str {
-    if input.len() <= max_bytes {
-        return input;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !input.is_char_boundary(end) {
-        end -= 1;
-    }
-    &input[..end]
 }
 
 /// Returns a concise Simplified Chinese label for an operational **Environment**.
@@ -438,19 +449,113 @@ pub fn format_redaction_summary(report: AiRedactionReport) -> String {
     )
 }
 
+/// Infers the target remote/local **Host** OS label from non-blocking metadata (transport type,
+/// live `/proc` metrics status, cwd path conventions, terminal title, and Host alias/tags).
+pub fn infer_target_os(
+    summary: &PaneSummary,
+    host_summary: Option<&HostSummary>,
+    metrics_status: Option<&app_kernel::MetricsStatus>,
+) -> String {
+    if summary.is_local_shell() {
+        return format!(
+            "本机终端 ({}/{})",
+            std::env::consts::OS,
+            std::env::consts::ARCH
+        );
+    }
+    if summary.host_id == app_kernel::CONTAINER_EXEC_HOST_ID {
+        return "容器环境（Linux）".to_owned();
+    }
+    if summary.host_id == app_kernel::SERIAL_CONSOLE_HOST_ID {
+        return "串口终端设备".to_owned();
+    }
+
+    let mut hint_haystack = summary.title.to_ascii_lowercase();
+    hint_haystack.push(' ');
+    hint_haystack.push_str(&summary.host_label.to_ascii_lowercase());
+    if let Some(host) = host_summary {
+        hint_haystack.push(' ');
+        hint_haystack.push_str(&host.alias.to_ascii_lowercase());
+        for tag in &host.tags {
+            hint_haystack.push(' ');
+            hint_haystack.push_str(&tag.to_ascii_lowercase());
+        }
+    }
+
+    const DISTRO_HINTS: &[(&str, &str)] = &[
+        ("ubuntu", "Linux (Ubuntu)"),
+        ("debian", "Linux (Debian)"),
+        ("alpine", "Linux (Alpine)"),
+        ("centos", "Linux (CentOS)"),
+        ("rocky", "Linux (Rocky Linux)"),
+        ("alma", "Linux (AlmaLinux)"),
+        ("fedora", "Linux (Fedora)"),
+        ("rhel", "Linux (RHEL)"),
+        ("redhat", "Linux (RHEL)"),
+        ("freebsd", "FreeBSD"),
+        ("openbsd", "OpenBSD"),
+        ("macos", "macOS"),
+        ("darwin", "macOS"),
+        ("windows", "Windows"),
+        ("powershell", "Windows"),
+        ("cmd.exe", "Windows"),
+        ("linux", "Linux"),
+    ];
+    for (needle, label) in DISTRO_HINTS {
+        if hint_haystack.contains(needle) {
+            return (*label).to_owned();
+        }
+    }
+
+    if matches!(metrics_status, Some(app_kernel::MetricsStatus::Active)) {
+        return "Linux".to_owned();
+    }
+
+    if let Some(cwd) = summary.cwd.as_deref().map(str::trim) {
+        let bytes = cwd.as_bytes();
+        if bytes.len() >= 3
+            && bytes[0].is_ascii_alphabetic()
+            && bytes[1] == b':'
+            && matches!(bytes[2], b'\\' | b'/')
+        {
+            return "Windows".to_owned();
+        }
+        if cwd.starts_with("/Users/") {
+            return "macOS".to_owned();
+        }
+        if cwd.starts_with('/') {
+            return "Linux / Unix".to_owned();
+        }
+    }
+
+    if matches!(
+        metrics_status,
+        Some(app_kernel::MetricsStatus::Unsupported { .. })
+    ) {
+        return "非 Linux 远端主机".to_owned();
+    }
+
+    "远端主机（未探测到系统类型）".to_owned()
+}
+
 /// Builds structured per-**Pane** / per-**Host** context from live projections.
 pub fn build_pane_context(
     summary: &PaneSummary,
     host_summary: Option<&HostSummary>,
     surface: Option<&TerminalSurfaceState>,
     last_output: Option<&str>,
+    metrics_status: Option<&app_kernel::MetricsStatus>,
 ) -> AiPaneContext {
     let snapshot = surface.map(|s| s.snapshot());
     let last_command = snapshot.and_then(|snap| {
         snap.last_command_block.as_ref().map(|block| {
-            let output = last_output
-                .filter(|text| !text.trim().is_empty())
-                .map(|text| truncate_chars(text.trim(), 8_000));
+            let output = if block.output_lines > 0 {
+                last_output
+                    .filter(|text| !text.trim().is_empty())
+                    .map(|text| truncate_chars(text.trim(), 8_000))
+            } else {
+                None
+            };
             AiLastCommandContext {
                 command_line: block.command_line.clone(),
                 exit_code: block.exit_code,
@@ -463,6 +568,7 @@ pub fn build_pane_context(
             }
         })
     });
+    let target_os = infer_target_os(summary, host_summary, metrics_status);
     AiPaneContext {
         host_label: summary.host_label.clone(),
         environment: summary.environment,
@@ -479,6 +585,7 @@ pub fn build_pane_context(
         is_alt_screen: snapshot.is_some_and(|s| s.is_alt_screen),
         current_command_line: snapshot.and_then(|s| s.current_command_line.clone()),
         last_command,
+        target_os,
         client_os: format!("{}/{}", std::env::consts::OS, std::env::consts::ARCH),
     }
 }
@@ -519,6 +626,7 @@ pub fn build_ai_context_text(
             ctx.rows,
             if ctx.is_alt_screen { "是" } else { "否" }
         ));
+        lines.push(format!("目标主机系统: {}", ctx.target_os));
         lines.push(format!("客户端系统: {}", ctx.client_os));
         if let Some(cmd) = ctx
             .current_command_line
@@ -578,54 +686,61 @@ pub fn build_ai_context_text(
     truncate_chars(combined.trim(), MAX_AI_CONTEXT_CHARS)
 }
 
-/// Builds the system prompt for drawer conversations.
-pub fn build_ai_system_prompt(context_text: &str) -> String {
-    let mut prompt = String::from(
+/// Builds the static system prompt for drawer conversations (never injects untrusted terminal
+/// output into the `system` role; terminal/chip context travels strictly in the `user` role).
+pub fn build_ai_system_prompt() -> String {
+    String::from(
         "你是 Vard 终端运维助手。请始终使用简体中文回答，给出准确、简洁的解释或修复建议。\n\
          安全规则：任何命令建议只会由用户点击“填入命令行”后填入终端命令行，绝不会自动执行；不要声称你会执行命令，也不要输出自动执行脚本。\n\
          当需要给出可执行命令时，请使用 ```sh 代码块，每个代码块只包含一条单行命令。",
-    );
-    if !context_text.is_empty() {
-        prompt.push_str("\n\n");
-        prompt.push_str(context_text);
-    }
-    prompt
+    )
 }
 
-/// Builds the system prompt for inline selection popover `解释` / `修复` requests.
-pub fn build_ai_inline_system_prompt(
+/// Builds the system + user message pair for inline selection popover `解释` / `修复` requests.
+///
+/// Keeps untrusted terminal output strictly inside the `user` role (never injected into `system`),
+/// ensuring compatibility with OpenAI, Claude-compatible gateways, DeepSeek, and Ollama templates.
+pub fn build_ai_inline_messages(
     mode: AiSelectionMode,
     context_text: &str,
     selection_text: &str,
-) -> String {
-    let instruction = match mode {
+) -> Vec<AiChatMessage> {
+    let system_prompt = match mode {
         AiSelectionMode::Explain => {
-            "请解释以下终端选中文本/命令或报错的含义、可能原因与排查要点，保持简洁。"
+            "你是 Vard 终端运维助手。请始终使用简体中文简洁解释用户选中的终端文本、命令或报错的含义、可能原因与排查要点。任何命令建议都只会填入命令行，绝不会自动执行。"
         }
         AiSelectionMode::Fix => {
-            "请分析以下终端选中文本/命令或报错并给出修复建议；如需命令，请使用 ```sh 代码块给出单行命令。"
+            "你是 Vard 终端运维助手。请始终使用简体中文分析用户选中的终端文本、命令或报错并给出修复建议；如需命令，请使用 ```sh 代码块给出单行命令。任何命令建议都只会填入命令行，绝不会自动执行。"
         }
     };
-    let mut prompt = format!(
-        "你是 Vard 终端运维助手。请始终使用简体中文回答。任何命令建议都只会填入命令行，绝不会自动执行。\n{instruction}"
-    );
+    let mut user_prompt = String::new();
     if !context_text.is_empty() {
-        prompt.push_str("\n\n");
-        prompt.push_str(context_text);
+        user_prompt.push_str(context_text);
+        user_prompt.push_str("\n\n");
     }
-    prompt.push_str("\n\n## 选中的终端文本\n```text\n");
-    prompt.push_str(&truncate_chars(selection_text, MAX_AI_MESSAGE_CHARS));
-    prompt.push_str("\n```");
-    prompt
+    let ask = match mode {
+        AiSelectionMode::Explain => "请解释以下终端选中文本：",
+        AiSelectionMode::Fix => "请分析以下终端选中文本并给出修复建议：",
+    };
+    user_prompt.push_str(ask);
+    user_prompt.push_str("\n```text\n");
+    user_prompt.push_str(&truncate_chars(selection_text, MAX_AI_MESSAGE_CHARS));
+    user_prompt.push_str("\n```");
+    vec![
+        AiChatMessage::system(system_prompt),
+        AiChatMessage::user(user_prompt),
+    ]
 }
 
 /// Builds the bounded drawer conversation messages sent to the OpenAI-compatible endpoint.
+///
+/// Untrusted terminal/chip context is attached strictly to the `user` message (never `system`).
 pub fn build_drawer_chat_messages(
     history: &[AiConversationEntry],
     prompt: &str,
     context_text: &str,
 ) -> Vec<AiChatMessage> {
-    let mut messages = vec![AiChatMessage::system(build_ai_system_prompt(context_text))];
+    let mut messages = vec![AiChatMessage::system(build_ai_system_prompt())];
     let mut history_msgs: Vec<AiChatMessage> = history
         .iter()
         .filter(|entry| !entry.streaming && !entry.content.trim().is_empty())
@@ -643,10 +758,13 @@ pub fn build_drawer_chat_messages(
         history_msgs = history_msgs.split_off(history_msgs.len() - max_history);
     }
     messages.extend(history_msgs);
-    messages.push(AiChatMessage::user(truncate_chars(
-        prompt,
-        MAX_AI_MESSAGE_CHARS,
-    )));
+    let mut user_content = String::new();
+    if !context_text.is_empty() {
+        user_content.push_str(context_text);
+        user_content.push_str("\n\n");
+    }
+    user_content.push_str(&truncate_chars(prompt, MAX_AI_MESSAGE_CHARS));
+    messages.push(AiChatMessage::user(user_content));
     messages
 }
 
@@ -957,7 +1075,7 @@ pub fn build_ai_settings_tab(
                         .min_w(0.0)
                         .gap(3.0)
                         .child(
-                            text("非本机服务地址必须使用 HTTPS；本机 Ollama 可使用 http://127.0.0.1。")
+                            text("公网服务地址必须使用 HTTPS；本机或局域网私网地址可使用 HTTP。")
                                 .font(hint_style)
                                 .color(tokens.fg_muted)
                                 .w_full()
@@ -1253,11 +1371,17 @@ pub fn build_ai_assistant_panel(app: &DesktopApp, tokens: &EnvironmentTokens) ->
                 }
             }
         }
-        meta_parts.push(format!(
-            "本机 {}/{}",
-            std::env::consts::OS,
-            std::env::consts::ARCH
-        ));
+        let host_summary = app_kernel::VaultHost::host_summaries(&app.host)
+            .into_iter()
+            .find(|h| h.host_id == s.host_id);
+        let metrics_status = app
+            .app_state
+            .metrics_bar
+            .target()
+            .filter(|target| target.host_id == s.host_id)
+            .map(|_| app.app_state.metrics_bar.status());
+        let target_os = infer_target_os(s, host_summary.as_ref(), metrics_status);
+        meta_parts.push(format!("目标系统 {target_os}"));
         context_card = context_card.child(
             text(meta_parts.join(" · "))
                 .font(TextStyle::new(10.0, 400.0).lh(14.0))
@@ -1539,7 +1663,7 @@ pub fn build_ai_assistant_panel(app: &DesktopApp, tokens: &EnvironmentTokens) ->
             }
             bubble = bubble.child(cmd_col).child(
                 text("仅填入命令行，不会自动执行")
-                    .key(AI_FILL_HINT_KEY)
+                    .key(format!("{AI_FILL_HINT_KEY}-{idx}"))
                     .font(TextStyle::new(9.5, 400.0))
                     .color(tokens.fg_muted),
             );

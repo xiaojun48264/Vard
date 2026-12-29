@@ -422,7 +422,7 @@ fn auth_challenge_secret_input_cancel_for_host_and_nonblocking_pty_full_or_disco
     assert!(host.sent_pty_outbounds.is_empty());
     assert_eq!(
         rx1.try_recv().expect("secret reply"),
-        AuthResponse::Secret("ab9".to_owned())
+        AuthResponse::secret("ab9")
     );
 
     // 2. CancelForHost drops the oneshot sender so handshake aborts cleanly.
@@ -522,7 +522,7 @@ fn auth_dialog_accepts_paste_and_ime_commit_for_secrets_without_leaking_or_debug
     run_tick(&mut state, &mut host, &frame(0.2));
     assert_eq!(
         rx1.try_recv().expect("submitted secret"),
-        AuthResponse::Secret("pasted-secret-汉字".to_owned())
+        AuthResponse::secret("pasted-secret-汉字")
     );
 
     // 2. HostKeyTofu does NOT accept secret text via Paste/ImeCommit, and still traps from PTY.

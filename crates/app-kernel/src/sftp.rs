@@ -179,14 +179,24 @@ pub const SFTP_QUICK_PREVIEW_MAX_BYTES: usize = 128 * 1024;
 /// Strict byte cap per side when rendering a pre-flight sync `DiffView` for a text file.
 pub const SFTP_SYNC_DIFF_MAX_BYTES: usize = 256 * 1024;
 
-/// Structured action for one relative path in a local -> remote incremental directory sync plan.
+/// Direction of an incremental directory sync operation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SftpSyncDirection {
+    /// Upload local changes to remote (`local -> remote`).
+    #[default]
+    LocalToRemote,
+    /// Download remote changes to local (`remote -> local`).
+    RemoteToLocal,
+}
+
+/// Structured action for one relative path in an incremental directory sync plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SftpSyncAction {
-    /// Local file does not exist on the remote side yet.
+    /// Source file does not exist on the destination side yet.
     Add,
     /// Both sides exist with differing content (size or mtime/hash mismatch).
     Overwrite,
-    /// Remote file does not exist locally (`--delete` candidate).
+    /// Destination file does not exist on the source side (`--delete` candidate).
     DeleteExtraneous,
     /// Both sides already match.
     Unchanged,
@@ -205,9 +215,10 @@ pub struct SftpSyncEntry {
     pub remote_mtime_epoch_secs: Option<u64>,
 }
 
-/// Deterministic local -> remote incremental directory sync plan (dry-run safe).
+/// Deterministic incremental directory sync plan (dry-run safe).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SftpSyncPlan {
+    pub direction: SftpSyncDirection,
     pub local_root: PathBuf,
     pub remote_root: String,
     pub entries: Vec<SftpSyncEntry>,
@@ -237,16 +248,19 @@ impl SftpSyncPlan {
         self.count_action(SftpSyncAction::Unchanged)
     }
 
-    /// Exact remote paths that would be deleted when `--delete` is explicitly enabled.
+    /// Exact destination paths that would be deleted when `--delete` is explicitly enabled.
     pub fn delete_paths(&self) -> Vec<String> {
         self.entries
             .iter()
             .filter(|entry| entry.action == SftpSyncAction::DeleteExtraneous)
-            .map(|entry| entry.remote_path.clone())
+            .map(|entry| match self.direction {
+                SftpSyncDirection::LocalToRemote => entry.remote_path.clone(),
+                SftpSyncDirection::RemoteToLocal => entry.relative_path.clone(),
+            })
             .collect()
     }
 
-    /// Total bytes that would be uploaded for `Add` / `Overwrite` entries.
+    /// Total bytes that would be transferred for `Add` / `Overwrite` entries.
     pub fn transfer_bytes(&self) -> u64 {
         self.entries
             .iter()
@@ -256,7 +270,10 @@ impl SftpSyncPlan {
                     SftpSyncAction::Add | SftpSyncAction::Overwrite
                 )
             })
-            .map(|entry| entry.local_size.unwrap_or(0))
+            .map(|entry| match self.direction {
+                SftpSyncDirection::LocalToRemote => entry.local_size.unwrap_or(0),
+                SftpSyncDirection::RemoteToLocal => entry.remote_size.unwrap_or(0),
+            })
             .sum()
     }
 
@@ -267,6 +284,17 @@ impl SftpSyncPlan {
             SftpSyncAction::Unchanged => false,
         })
     }
+}
+
+/// Live progress snapshot emitted while executing an incremental sync plan.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SftpSyncProgress {
+    pub bytes_transferred: u64,
+    pub total_bytes: u64,
+    pub files_completed: u64,
+    pub total_files: u64,
+    pub deleted: u64,
+    pub current_file: Option<String>,
 }
 
 /// Outcome report of a sync execution or dry-run preflight.
@@ -383,6 +411,11 @@ pub enum SftpEvent {
     SyncPlanFailed {
         host_id: HostId,
         message: String,
+    },
+    /// Incremental sync live progress snapshot emitted off the UI thread.
+    SyncProgress {
+        host_id: HostId,
+        progress: SftpSyncProgress,
     },
     /// Incremental sync execution (or dry-run) finished.
     SyncExecuted {
@@ -641,7 +674,11 @@ pub fn sanitize_filename_with_fallback(name: &str, fallback: &str) -> String {
         return fallback.to_owned();
     }
 
-    let stem = cleaned.split('.').next().unwrap_or(&cleaned);
+    let stem = cleaned
+        .split('.')
+        .next()
+        .unwrap_or(&cleaned)
+        .trim_end_matches(' ');
     if is_windows_reserved_device_name(stem) {
         cleaned.insert(0, '_');
     }

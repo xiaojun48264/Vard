@@ -36,7 +36,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use vt_core::{
     GridPos, PTY_OUTPUT_CHANNEL_CAPACITY, PtyOutbound, RenderSnapshot, TmuxControlEvent, VtControl,
     VtEffectEvent, VtWorkerConfig, VtWorkerHandle, encode_resize_pane, encode_send_keys_bytes,
-    encode_send_signal, parse_tmux_layout_pane_ids, spawn_vt_worker,
+    encode_send_signal, spawn_vt_worker,
 };
 
 use crate::host_provider_runtime::DesktopHostProviderRuntime;
@@ -55,8 +55,7 @@ use crate::tick::{
     TickHost,
 };
 use crate::tmux_control::{
-    TMUX_CONTROL_MAX_EVENTS_PER_TICK, TMUX_PENDING_OUTPUT_CAPACITY, TmuxControlState,
-    TmuxPaneBinding, TmuxWindowState,
+    TMUX_CONTROL_MAX_EVENTS_PER_TICK, TmuxControlState, TmuxPaneBinding, TmuxWindowState,
 };
 use crate::tunnel_runtime::DesktopTunnelRuntime;
 use crate::updater_runtime::{DesktopUpdaterRuntime, UpdaterConfig};
@@ -236,16 +235,23 @@ enum AdjacentBackend {
     ),
 }
 
+struct AdjacentOpenSpec {
+    kind: AdjacentTransportKind,
+    host_id: HostId,
+    label: &'static str,
+    title: String,
+    environment: Environment,
+    thread_name: &'static str,
+    thread_error_prefix: &'static str,
+}
+
 struct PendingAdjacentOpen {
     kind: AdjacentTransportKind,
-    tab_id: TabId,
-    pane_id: PaneId,
     host_id: HostId,
     label: String,
     title: String,
     environment: Environment,
     appearance: TerminalAppearanceSettings,
-    visibility: WorkspaceVisibilityDiff,
     rx: std_mpsc::Receiver<Result<AdjacentBackend, String>>,
 }
 
@@ -344,6 +350,7 @@ pub struct DesktopHost {
     network_recovery: Option<(NetworkRecoveryMonitor, NetworkRecoveryFeed)>,
     tmux_controls: HashMap<PaneId, TmuxControlState>,
     tmux_test_events: VecDeque<(PaneId, TmuxControlEvent)>,
+    pending_tmux_backpressure_drops: HashMap<PaneId, u64>,
     sftp: DesktopSftpRuntime,
     metrics: DesktopMetricsRuntime,
     tunnel: DesktopTunnelRuntime,
@@ -370,13 +377,20 @@ impl DesktopHost {
                     .strict_danger_guard_overrides
                     .get(&summary.host_id)
                     .copied()
-                    .unwrap_or(false),
+                    .unwrap_or_else(|| {
+                        self.vault
+                            .host_strict_danger_guard(summary.host_id)
+                            .unwrap_or(false)
+                    }),
             config: launch.connect,
         })
     }
     /// Queues a Fleet Batch Run on the shared SSH runtime. This method only creates bounded
     /// channels and background tasks, so it is safe to call from `React`.
     pub fn start_fleet_batch(&mut self, request: FleetBatchRequest) -> Result<(), String> {
+        if !self.vault.status().lock_state.is_unlocked() {
+            return Err("凭据库已锁定，无法启动批量执行。".to_owned());
+        }
         let _ = self.ensure_network_recovery_monitor();
         let bridge = self
             .session_bridge
@@ -385,6 +399,11 @@ impl DesktopHost {
             .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
         self.tunnel
             .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
+        // Cancel and drop any prior in-flight batch handles so stale rows from an older run can
+        // never bleed into the newly started batch's results table or audit log.
+        for prev in self.fleet_batches.drain(..) {
+            prev.cancel();
+        }
         let handle = bridge.start_fleet_batch(request);
         self.fleet_batches.push(handle);
         Ok(())
@@ -392,14 +411,23 @@ impl DesktopHost {
 
     /// Non-blocking `Ingest` drain of completed Fleet Batch Run rows.
     pub fn drain_fleet_results(&mut self) -> Vec<FleetHostResult> {
+        let unlocked = self.vault.status().lock_state.is_unlocked();
         let mut results = Vec::new();
         for batch in &mut self.fleet_batches {
             while let Ok(result) = batch.rx_results.try_recv() {
-                self.audit.record(
-                    &result.host_label,
-                    result.environment,
-                    AuditKind::FleetBatchRun,
-                );
+                if !unlocked {
+                    continue;
+                }
+                if !matches!(
+                    result.status,
+                    app_kernel::FleetRunStatus::Queued | app_kernel::FleetRunStatus::Running
+                ) {
+                    self.audit.record(
+                        &result.host_label,
+                        result.environment,
+                        AuditKind::FleetBatchRun,
+                    );
+                }
                 results.push(result);
             }
         }
@@ -463,6 +491,7 @@ impl DesktopHost {
             network_recovery: None,
             tmux_controls: HashMap::new(),
             tmux_test_events: VecDeque::new(),
+            pending_tmux_backpressure_drops: HashMap::new(),
             sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
             metrics,
             tunnel: DesktopTunnelRuntime::new_disconnected(waker_for_tunnel),
@@ -610,6 +639,7 @@ impl DesktopHost {
             network_recovery: None,
             tmux_controls: HashMap::new(),
             tmux_test_events: VecDeque::new(),
+            pending_tmux_backpressure_drops: HashMap::new(),
             sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
             metrics,
             tunnel: DesktopTunnelRuntime::new_disconnected(waker_for_tunnel),
@@ -697,7 +727,7 @@ impl DesktopHost {
             ..LocalShellConfig::default()
         };
         let (local_pty, rx_pty_out, tx_pty_in) =
-            LocalShellPty::spawn(cfg).map_err(|err| err.to_string())?;
+            LocalShellPty::spawn(cfg).map_err(|err| err.user_message())?;
         let shell_title = local_pty.shell_label().to_owned();
         let record_tap = new_pane_record_tap();
         let (rx_pty_out, tap_thread) =
@@ -745,19 +775,18 @@ impl DesktopHost {
 
     fn finish_adjacent_pane(
         &self,
+        tab_id: TabId,
+        pane_id: PaneId,
         pending: PendingAdjacentOpen,
         backend: AdjacentBackend,
     ) -> PaneRuntime {
         let PendingAdjacentOpen {
             kind: _,
-            tab_id,
-            pane_id,
             host_id,
             label,
             title,
             environment,
             appearance,
-            visibility: _,
             rx: _,
         } = pending;
         let (rx_pty_out, tx_pty_in, transport_backend) = match backend {
@@ -876,6 +905,7 @@ impl DesktopHost {
             network_recovery: None,
             tmux_controls: HashMap::new(),
             tmux_test_events: VecDeque::new(),
+            pending_tmux_backpressure_drops: HashMap::new(),
             sftp: DesktopSftpRuntime::new_disconnected(waker_for_sftp),
             metrics,
             tunnel: DesktopTunnelRuntime::new_disconnected(waker_for_tunnel),
@@ -930,6 +960,7 @@ impl DesktopHost {
             waker_for_sftp,
         );
         sftp.register_host_config(launch.connect.clone());
+        sftp.register_host_environment(launch.connect.host_id, launch.environment);
         let tunnel = DesktopTunnelRuntime::new_with_pool(
             bridge.runtime_handle(),
             bridge.pool().clone(),
@@ -1011,6 +1042,7 @@ impl DesktopHost {
             network_recovery: None,
             tmux_controls: HashMap::new(),
             tmux_test_events: VecDeque::new(),
+            pending_tmux_backpressure_drops: HashMap::new(),
             sftp,
             metrics,
             tunnel,
@@ -1119,7 +1151,9 @@ impl DesktopHost {
                 events.push(event);
             }
         }
-        if let Some(bridge) = self.session_bridge.as_ref() {
+        if self.vault.status().lock_state.is_unlocked()
+            && let Some(bridge) = self.session_bridge.as_ref()
+        {
             for event in &events {
                 let _ = bridge.handle_network_recovery_event(event);
             }
@@ -1341,7 +1375,7 @@ impl DesktopHost {
             let (_, _, entry) = self
                 .host_providers
                 .find_host(host_id)
-                .ok_or_else(|| format!("host {} not found in active host providers", host_id.0))?;
+                .ok_or_else(|| format!("未找到主机 #{}，请刷新只读主机清单后重试", host_id.0))?;
             return Ok(self.vault.resolve_provider_host_launch(host_id, entry));
         }
         self.vault.resolve_host_launch(host_id)
@@ -1512,6 +1546,8 @@ impl DesktopHost {
         self.sftp
             .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
         self.sftp.register_host_config(launch.connect.clone());
+        self.sftp
+            .register_host_environment(launch.connect.host_id, launch.environment);
         self.tunnel
             .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
         self.tunnel.register_host_config(launch.connect.clone());
@@ -1745,6 +1781,9 @@ impl DesktopHost {
                 }
                 self.tmux_test_events = remaining;
             }
+            // Flush older backpressured `%output` chunks FIRST so newly arriving `%output`
+            // chunks can never overtake previously queued bytes for the same Pane.
+            let _ = self.flush_pending_tmux_output(control_pane);
             for event in events {
                 if self.apply_tmux_event(control_pane, event) {
                     ui_changed = true;
@@ -1756,43 +1795,32 @@ impl DesktopHost {
     }
 
     fn flush_pending_tmux_output(&mut self, control_pane: PaneId) -> bool {
-        let pending: Vec<(PaneId, Bytes)> = match self.tmux_controls.get_mut(&control_pane) {
-            Some(state) if !state.pending_output.is_empty() => {
-                state.pending_output.drain(..).collect()
-            }
-            _ => return false,
-        };
-        let mut requeue = VecDeque::new();
         let mut progress = false;
-        for (vard_pane, bytes) in pending {
-            let tx = self.tmux_controls.get(&control_pane).and_then(|state| {
-                state
-                    .panes
-                    .values()
-                    .find(|binding| binding.pane_id == vard_pane)
-                    .map(|binding| binding.tx_output.clone())
-            });
-            let Some(tx) = tx else {
-                continue;
-            };
-            match tx.try_send(bytes) {
-                Ok(()) => progress = true,
-                Err(mpsc::error::TrySendError::Full(bytes)) => {
-                    if requeue.len() < TMUX_PENDING_OUTPUT_CAPACITY {
-                        requeue.push_back((vard_pane, bytes));
-                    }
+        let mut closed_tmux_panes: Vec<u32> = Vec::new();
+        if let Some(state) = self.tmux_controls.get_mut(&control_pane) {
+            for (&tmux_pane_id, binding) in state.panes.iter_mut() {
+                if binding.pending_output.is_empty() {
+                    continue;
                 }
-                Err(_) => {}
+                let out = binding.flush_pending();
+                progress |= out.progressed;
+                if out.channel_closed {
+                    closed_tmux_panes.push(tmux_pane_id);
+                }
             }
         }
-        if let Some(state) = self.tmux_controls.get_mut(&control_pane) {
-            for item in requeue {
-                if state.pending_output.len() < TMUX_PENDING_OUTPUT_CAPACITY {
-                    state.pending_output.push_back(item);
-                }
-            }
+        for tmux_pane_id in closed_tmux_panes {
+            progress |= self.remove_tmux_pane_binding(control_pane, tmux_pane_id);
         }
         progress
+    }
+
+    /// Non-blocking drain of per-**Pane** `tmux -CC` `%output` backpressure drop counts for
+    /// synchronous Phase 1 (`Ingest`) accounting on `TerminalSurfaceState`.
+    pub fn drain_tmux_backpressure_drops(&mut self) -> Vec<(PaneId, u64)> {
+        let mut drops: Vec<(PaneId, u64)> = self.pending_tmux_backpressure_drops.drain().collect();
+        drops.sort_by_key(|(pane_id, _)| pane_id.0);
+        drops
     }
 
     fn apply_tmux_event(&mut self, control_pane: PaneId, event: TmuxControlEvent) -> bool {
@@ -1801,25 +1829,40 @@ impl DesktopHost {
         }
         match event {
             TmuxControlEvent::Output { pane_id, bytes } => {
-                let changed = self.ensure_tmux_pane_for_output(control_pane, pane_id);
-                let target = self.tmux_controls.get(&control_pane).and_then(|state| {
-                    state
-                        .panes
-                        .get(&pane_id)
-                        .map(|binding| (binding.pane_id, binding.tx_output.clone()))
-                });
-                if let Some((vard_pane, tx)) = target {
-                    match tx.try_send(Bytes::from(bytes)) {
-                        Ok(()) => {}
-                        Err(mpsc::error::TrySendError::Full(bytes)) => {
-                            if let Some(state) = self.tmux_controls.get_mut(&control_pane)
-                                && state.pending_output.len() < TMUX_PENDING_OUTPUT_CAPACITY
-                            {
-                                state.pending_output.push_back((vard_pane, bytes));
-                            }
-                        }
-                        Err(_) => {}
+                let mut changed = self.ensure_tmux_pane_for_output(control_pane, pane_id);
+                let mut backpressured_pane = None;
+                let mut dropped_for_pane: Option<(PaneId, u64)> = None;
+                let mut closed_pane = false;
+                if let Some(state) = self.tmux_controls.get_mut(&control_pane)
+                    && let Some(binding) = state.panes.get_mut(&pane_id)
+                {
+                    let vard_pane = binding.pane_id;
+                    let out = binding.push_output(Bytes::from(bytes));
+                    if out.dropped_chunks > 0 {
+                        state.dropped_output_chunks = state
+                            .dropped_output_chunks
+                            .saturating_add(out.dropped_chunks);
+                        state.dropped_output_bytes =
+                            state.dropped_output_bytes.saturating_add(out.dropped_bytes);
+                        dropped_for_pane = Some((vard_pane, out.dropped_chunks));
                     }
+                    if out.backpressured {
+                        backpressured_pane = Some(vard_pane);
+                    }
+                    closed_pane = out.channel_closed;
+                }
+                if let Some((vard_pane, chunks)) = dropped_for_pane {
+                    *self
+                        .pending_tmux_backpressure_drops
+                        .entry(vard_pane)
+                        .or_insert(0) += chunks;
+                }
+                if closed_pane {
+                    changed |= self.remove_tmux_pane_binding(control_pane, pane_id);
+                }
+                if let Some(vard_pane) = backpressured_pane {
+                    self.events
+                        .push(AppEvent::PtyBackpressure { pane_id: vard_pane });
                 }
                 changed
             }
@@ -1881,13 +1924,41 @@ impl DesktopHost {
                 self.ensure_tmux_pane_in_window(control_pane, window_id, pane_id)
             }
             TmuxControlEvent::LayoutChange { window_id, layout } => {
-                let pane_ids = parse_tmux_layout_pane_ids(&layout);
-                if pane_ids.is_empty() {
+                let split_steps = vt_core::plan_tmux_layout_splits(&layout);
+                if split_steps.is_empty() {
                     return false;
                 }
+                let live_ids: std::collections::HashSet<u32> =
+                    split_steps.iter().map(|step| step.pane_id).collect();
                 let mut changed = false;
-                for pane_id in pane_ids {
-                    changed |= self.ensure_tmux_pane_in_window(control_pane, window_id, pane_id);
+                for step in split_steps {
+                    let axis = match step.direction {
+                        Some(vt_core::TmuxSplitDirection::Vertical) => SplitAxis::Vertical,
+                        _ => SplitAxis::Horizontal,
+                    };
+                    changed |= self.ensure_tmux_pane_in_window_with_parent(
+                        control_pane,
+                        window_id,
+                        step.pane_id,
+                        step.parent_pane_id,
+                        axis,
+                    );
+                }
+                let stale_panes: Vec<u32> = self
+                    .tmux_controls
+                    .get(&control_pane)
+                    .and_then(|state| state.windows.get(&window_id))
+                    .map(|window| {
+                        window
+                            .panes
+                            .iter()
+                            .copied()
+                            .filter(|pane_id| !live_ids.contains(pane_id))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for stale_pane_id in stale_panes {
+                    changed |= self.remove_tmux_pane_binding(control_pane, stale_pane_id);
                 }
                 changed
             }
@@ -2002,6 +2073,23 @@ impl DesktopHost {
         window_id: u32,
         tmux_pane_id: u32,
     ) -> bool {
+        self.ensure_tmux_pane_in_window_with_parent(
+            control_pane,
+            window_id,
+            tmux_pane_id,
+            None,
+            SplitAxis::Horizontal,
+        )
+    }
+
+    fn ensure_tmux_pane_in_window_with_parent(
+        &mut self,
+        control_pane: PaneId,
+        window_id: u32,
+        tmux_pane_id: u32,
+        parent_tmux_pane_id: Option<u32>,
+        axis: SplitAxis,
+    ) -> bool {
         if self
             .tmux_controls
             .get(&control_pane)
@@ -2019,7 +2107,10 @@ impl DesktopHost {
             };
             if let Some(first) = state.window_first_pane.get(&window_id).copied() {
                 Some((window.tab_id, Some(first), None))
-            } else if let Some(parent_tmux) = window.panes.first().copied() {
+            } else if let Some(parent_tmux) = parent_tmux_pane_id
+                .filter(|id| state.panes.contains_key(id))
+                .or_else(|| window.panes.first().copied())
+            {
                 let parent = state.panes.get(&parent_tmux).map(|binding| binding.pane_id);
                 parent.map(|parent| (window.tab_id, None, Some(parent)))
             } else {
@@ -2032,7 +2123,7 @@ impl DesktopHost {
         let (tab_id, vard_pane) = if let Some(first) = first_pane {
             (expected_tab, first)
         } else if let Some(parent) = split_parent {
-            let Some(out) = self.layout.split_pane(parent, SplitAxis::Horizontal) else {
+            let Some(out) = self.layout.split_pane(parent, axis) else {
                 return false;
             };
             (out.tab_id, out.new_pane_id)
@@ -2127,7 +2218,9 @@ impl DesktopHost {
                         .await
                         .is_err()
                     {
-                        break;
+                        // The control channel may be mid-reconnect before `rebind_host_panes`
+                        // swaps in the new sender; stay alive until `rx_in` closes.
+                        continue;
                     }
                 }
             })
@@ -2157,13 +2250,7 @@ impl DesktopHost {
         if let Some(state) = self.tmux_controls.get_mut(&control_pane) {
             state.panes.insert(
                 tmux_pane_id,
-                TmuxPaneBinding {
-                    tmux_pane_id,
-                    pane_id: vard_pane,
-                    window_id,
-                    tx_output: tx_out,
-                    input_task,
-                },
+                TmuxPaneBinding::new(tmux_pane_id, vard_pane, window_id, tx_out, input_task),
             );
             state.pane_to_tmux.insert(vard_pane, tmux_pane_id);
         }
@@ -2297,13 +2384,8 @@ impl TerminalHost for DesktopHost {
         }
         let pane = self.panes.get(&pane_id)?;
         if let Some(worker) = pane.worker.as_ref() {
-            // Microsecond O(1) swap: only lock `FairMutex` when dirty, moving the snapshot out
-            // without deep-cloning cells under the lock (ADR-0001).
-            if !worker.bridge.dirty.swap(false, Ordering::Acquire) {
-                return None;
-            }
-            let mut guard = worker.bridge.snapshot.lock();
-            return Some(std::mem::take(&mut *guard));
+            // Microsecond O(1) swap under `FairMutex` (ADR-0001).
+            return worker.bridge.take_dirty_snapshot();
         }
         if matches!(pane.backend, Some(TransportBackend::Pooled)) {
             return self
@@ -2634,6 +2716,9 @@ impl VaultHost for DesktopHost {
     }
 
     fn host_summaries(&self) -> Vec<HostSummary> {
+        if !self.vault.status().lock_state.is_unlocked() {
+            return Vec::new();
+        }
         let mut summaries = self.vault.host_summaries();
         let taken_aliases: HashSet<String> = summaries.iter().map(|h| h.alias.clone()).collect();
         summaries.extend(self.host_providers.host_summaries(&taken_aliases));
@@ -2721,6 +2806,21 @@ impl VaultHost for DesktopHost {
         preset_id: app_kernel::WorkspacePresetId,
     ) -> Result<bool, String> {
         self.vault.delete_workspace_preset(preset_id)
+    }
+
+    fn saved_adjacent_sessions(&self) -> Vec<app_kernel::SavedAdjacentSession> {
+        self.vault.saved_adjacent_sessions()
+    }
+
+    fn save_adjacent_session(
+        &mut self,
+        session: app_kernel::SavedAdjacentSession,
+    ) -> Result<(), String> {
+        self.vault.save_adjacent_session(session)
+    }
+
+    fn delete_adjacent_session(&mut self, id: &str) -> Result<bool, String> {
+        self.vault.delete_adjacent_session(id)
     }
 
     fn sync_target_settings(&self) -> Option<app_kernel::VaultSyncTargetSettings> {
@@ -2890,116 +2990,135 @@ impl SnippetsHost for DesktopHost {
 }
 
 impl DesktopHost {
-    /// Queues an interactive container Pane. Blocking PTY/process setup runs off the UI thread.
+    fn spawn_adjacent_open<F>(&mut self, spec: AdjacentOpenSpec, open_fn: F) -> Result<(), String>
+    where
+        F: FnOnce() -> Result<AdjacentBackend, String> + Send + 'static,
+    {
+        let appearance = self.vault.terminal_appearance();
+        let (tx, rx) = std_mpsc::sync_channel(1);
+        let waker_slot = Arc::clone(&self.waker_slot);
+        let spawned = std::thread::Builder::new()
+            .name(spec.thread_name.to_owned())
+            .spawn(move || {
+                let result = open_fn();
+                let _ = tx.send(result);
+                if let Some(waker) = waker_slot.lock().as_ref() {
+                    waker();
+                }
+            });
+        if spawned.is_err() {
+            return Err(format!("{}，请稍后重试。", spec.thread_error_prefix));
+        }
+        self.pending_adjacent_opens.push(PendingAdjacentOpen {
+            kind: spec.kind,
+            host_id: spec.host_id,
+            label: spec.label.to_owned(),
+            title: spec.title,
+            environment: spec.environment,
+            appearance,
+            rx,
+        });
+        Ok(())
+    }
+
+    /// Queues an interactive container Pane. Blocking PTY/process setup runs off the UI thread,
+    /// and the Tab is only created after the backend opens cleanly (preventing phantom Tabs or
+    /// leaked handles on cancel/error).
     pub fn open_container_exec_tab(&mut self, config: ContainerExecConfig) -> Result<(), String> {
-        let title = config.target.clone();
-        let environment = config.environment;
-        let out = self.layout.create_tab(Some("容器终端".to_owned()));
-        let appearance = self.vault.terminal_appearance();
-        let (tx, rx) = std_mpsc::sync_channel(1);
-        let waker_slot = Arc::clone(&self.waker_slot);
-        let spawned = std::thread::Builder::new()
-            .name("vard-container-open".to_owned())
-            .spawn(move || {
-                let result = ContainerExecPty::spawn(config)
-                    .map(|(pty, rx, tx)| AdjacentBackend::Container(pty, rx, tx))
-                    .map_err(|err| err.to_string());
-                let _ = tx.send(result);
-                if let Some(waker) = waker_slot.lock().as_ref() {
-                    waker();
-                }
-            });
-        if let Err(err) = spawned {
-            let _ = self.layout.close_tab(out.tab_id);
-            return Err(format!("无法启动容器终端线程：{err}"));
-        }
-        self.pending_adjacent_opens.push(PendingAdjacentOpen {
+        let spec = AdjacentOpenSpec {
             kind: AdjacentTransportKind::Container,
-            tab_id: out.tab_id,
-            pane_id: out.pane_id,
             host_id: app_kernel::CONTAINER_EXEC_HOST_ID,
-            label: "容器终端".to_owned(),
-            title,
-            environment,
-            appearance,
-            visibility: out.visibility,
-            rx,
-        });
-        Ok(())
+            label: "容器终端",
+            title: config.target.clone(),
+            environment: config.environment,
+            thread_name: "vard-container-open",
+            thread_error_prefix: "无法启动容器终端线程",
+        };
+        self.spawn_adjacent_open(spec, move || {
+            ContainerExecPty::spawn(config)
+                .map(|(pty, rx, tx)| AdjacentBackend::Container(pty, rx, tx))
+                .map_err(|err| adjacent_spawn_error_message(&err))
+        })
     }
 
-    /// Queues a local serial console. Blocking port open/config runs off the UI thread.
+    /// Queues a local serial console. Blocking port open/config runs off the UI thread, and the
+    /// Tab is only created after the port opens cleanly.
     pub fn open_serial_tab(&mut self, config: SerialConfig) -> Result<(), String> {
-        let title = config.port_name.display().to_string();
-        let environment = config.environment;
-        let out = self.layout.create_tab(Some("串口终端".to_owned()));
-        let appearance = self.vault.terminal_appearance();
-        let (tx, rx) = std_mpsc::sync_channel(1);
-        let waker_slot = Arc::clone(&self.waker_slot);
-        let spawned = std::thread::Builder::new()
-            .name("vard-serial-open".to_owned())
-            .spawn(move || {
-                let result = SerialConsole::spawn(config)
-                    .map(|(serial, rx, tx)| AdjacentBackend::Serial(serial, rx, tx))
-                    .map_err(|err| err.to_string());
-                let _ = tx.send(result);
-                if let Some(waker) = waker_slot.lock().as_ref() {
-                    waker();
-                }
-            });
-        if let Err(err) = spawned {
-            let _ = self.layout.close_tab(out.tab_id);
-            return Err(format!("无法启动串口连接线程：{err}"));
-        }
-        self.pending_adjacent_opens.push(PendingAdjacentOpen {
+        let spec = AdjacentOpenSpec {
             kind: AdjacentTransportKind::Serial,
-            tab_id: out.tab_id,
-            pane_id: out.pane_id,
             host_id: app_kernel::SERIAL_CONSOLE_HOST_ID,
-            label: "串口终端".to_owned(),
-            title,
-            environment,
-            appearance,
-            visibility: out.visibility,
-            rx,
-        });
-        Ok(())
+            label: "串口终端",
+            title: config.port_name.display().to_string(),
+            environment: config.environment,
+            thread_name: "vard-serial-open",
+            thread_error_prefix: "无法启动串口连接线程",
+        };
+        self.spawn_adjacent_open(spec, move || {
+            SerialConsole::spawn(config)
+                .map(|(serial, rx, tx)| AdjacentBackend::Serial(serial, rx, tx))
+                .map_err(|err| adjacent_spawn_error_message(&err))
+        })
     }
+}
 
+fn adjacent_spawn_error_message(err: &ssh_core::SshError) -> String {
+    match err {
+        ssh_core::SshError::LocalPty(msg) if ssh_core::error::is_clean_chinese_message(msg) => {
+            msg.trim().to_owned()
+        }
+        ssh_core::SshError::Io(io_err) => match io_err.kind() {
+            std::io::ErrorKind::NotFound => {
+                "未找到对应的命令或串口设备，请确认已安装或已连接。".to_owned()
+            }
+            std::io::ErrorKind::PermissionDenied => {
+                "权限不足，无法访问目标设备或容器服务。".to_owned()
+            }
+            std::io::ErrorKind::TimedOut => "打开终端连接超时，请检查目标状态后重试。".to_owned(),
+            std::io::ErrorKind::InvalidInput => "终端配置参数无效，请核对后重试。".to_owned(),
+            _ => "打开本地容器或串口终端失败，请检查设备与服务状态。".to_owned(),
+        },
+        _ => "打开本地容器或串口终端失败，请检查目标配置与服务状态。".to_owned(),
+    }
+}
+
+impl DesktopHost {
     /// Non-blocking `Ingest` drain of background container/serial open completions.
     pub fn drain_adjacent_open_results(&mut self) -> Vec<AdjacentOpenResult> {
         let mut results = Vec::new();
         let pending = std::mem::take(&mut self.pending_adjacent_opens);
+        if !self.vault.status().lock_state.is_unlocked() {
+            // Drop any pending/completed container or serial handles immediately on Vault lock
+            // without creating live Tabs, PaneRuntimes, or .cast recordings.
+            drop(pending);
+            return results;
+        }
         for item in pending {
             match item.rx.try_recv() {
                 Ok(Ok(backend)) => {
                     let kind = item.kind;
-                    let tab_id = item.tab_id;
-                    let pane_id = item.pane_id;
                     let host_id = item.host_id;
-                    let visibility = item.visibility.clone();
                     let environment = item.environment;
-                    let runtime = self.finish_adjacent_pane(item, backend);
-                    self.panes.insert(pane_id, runtime);
+                    let out = self.layout.create_tab(Some(item.label.clone()));
+                    let runtime = self.finish_adjacent_pane(out.tab_id, out.pane_id, item, backend);
+                    self.panes.insert(out.pane_id, runtime);
                     if environment == Environment::Prod && self.vault.prod_auto_record_sessions() {
-                        let _ = self.start_pane_recording(pane_id);
+                        let _ = self.start_pane_recording(out.pane_id);
                     }
                     results.push(AdjacentOpenResult {
                         kind,
                         outcome: Ok(OpenHostPaneOutcome {
                             host_id,
-                            tab_id,
-                            pane_id,
+                            tab_id: out.tab_id,
+                            pane_id: out.pane_id,
                             split_id: None,
                             parent_pane_id: None,
                             split_axis: None,
                             created_tab: true,
-                            visibility,
+                            visibility: out.visibility,
                         }),
                     });
                 }
                 Ok(Err(err)) => {
-                    let _ = self.layout.close_tab(item.tab_id);
                     results.push(AdjacentOpenResult {
                         kind: item.kind,
                         outcome: Err(err),
@@ -3009,7 +3128,6 @@ impl DesktopHost {
                     self.pending_adjacent_opens.push(item);
                 }
                 Err(std_mpsc::TryRecvError::Disconnected) => {
-                    let _ = self.layout.close_tab(item.tab_id);
                     results.push(AdjacentOpenResult {
                         kind: item.kind,
                         outcome: Err("终端连接线程意外退出。".to_owned()),
@@ -3049,14 +3167,24 @@ impl TickHost for DesktopHost {
         DesktopHost::start_fleet_batch(self, request)
     }
     fn cancel_fleet_host(&mut self, host_id: HostId) -> bool {
-        self.fleet_batches
-            .iter()
-            .any(|batch| batch.cancel_host(host_id))
+        let mut cancelled = false;
+        for batch in &self.fleet_batches {
+            if batch.cancel_host(host_id) {
+                cancelled = true;
+            }
+        }
+        cancelled
     }
     fn cancel_fleet_runs(&mut self) -> bool {
         let any = !self.fleet_batches.is_empty();
         self.cancel_fleet_batches();
         any
+    }
+    fn close_all_sftp_edit_sessions(&mut self) {
+        self.sftp.cancel_all_on_vault_lock_nonblocking();
+        self.tunnel.cancel_all_on_vault_lock_nonblocking();
+        self.fleet_batches.clear();
+        self.pending_adjacent_opens.clear();
     }
     fn start_client_import_parse(
         &mut self,
@@ -3336,6 +3464,10 @@ impl TickHost for DesktopHost {
         DesktopHost::ingest_tmux_control(self)
     }
 
+    fn drain_tmux_backpressure_drops(&mut self) -> Vec<(PaneId, u64)> {
+        DesktopHost::drain_tmux_backpressure_drops(self)
+    }
+
     fn set_pane_connected(&mut self, pane_id: PaneId, connected: bool) {
         if let Some(pane) = self.panes.get_mut(&pane_id) {
             pane.summary.connected = connected;
@@ -3540,10 +3672,10 @@ impl TickHost for DesktopHost {
                         self.vault
                             .schedule_layout_persist(path, bytes, &mut self.events);
                     }
-                    Err(err) => {
+                    Err(_) => {
                         self.events.push(AppEvent::PersistFailed {
                             target: PersistTarget::Layout,
-                            reason: err.to_string(),
+                            reason: "工作区布局序列化失败".to_owned(),
                         });
                     }
                 }
@@ -3682,7 +3814,7 @@ impl TickHost for DesktopHost {
         let canonical = match ssh_core::validate_openssh_public_key(&public_key_openssh) {
             Ok(key) => key,
             Err(err) => {
-                let reason = err.to_string();
+                let reason = err.user_message();
                 self.last_ssh_key_deploy_notice = None;
                 self.last_ssh_key_deploy_error = Some(reason.clone());
                 self.events.push(AppEvent::SshKeyManagerFailed { reason });
@@ -3715,8 +3847,8 @@ impl TickHost for DesktopHost {
             let outcome = match pool.acquire_session(&launch.connect).await {
                 Ok(transport) => ssh_core::deploy_public_key_over_transport(&transport, &canonical)
                     .await
-                    .map_err(|err| err.to_string()),
-                Err(err) => Err(format!("连接目标主机失败：{err}")),
+                    .map_err(|err| err.user_message()),
+                Err(err) => Err(format!("连接目标主机失败：{}", err.user_message())),
             };
             let _ = tx_done.try_send((host_id, outcome));
             if let Some(waker) = waker_slot.lock().as_ref() {
@@ -3743,6 +3875,8 @@ impl TickHost for DesktopHost {
             | AppCommand::SftpOpenRemoteEdit { host_id, .. }
             | AppCommand::SftpComputeSyncPlan { host_id, .. }
             | AppCommand::SftpExecuteSyncPlan { host_id, .. }
+            | AppCommand::SftpConfirmSyncDelete { host_id, .. }
+            | AppCommand::SftpRevokeSyncDelete { host_id }
             | AppCommand::SftpQuickPreview { host_id, .. }
             | AppCommand::SftpSyncDiff { host_id, .. }
             | AppCommand::SftpDownloadDirArchive { host_id, .. }
@@ -3768,6 +3902,8 @@ impl TickHost for DesktopHost {
                     self.sftp
                         .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
                     self.sftp.register_host_config(launch.connect.clone());
+                    self.sftp
+                        .register_host_environment(host_id, launch.environment);
                     self.tunnel
                         .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
                     self.tunnel.register_host_config(launch.connect);
@@ -3791,6 +3927,9 @@ impl TickHost for DesktopHost {
     fn handle_tunnel_command(&mut self, cmd: AppCommand) -> bool {
         match cmd {
             AppCommand::TunnelStart { tunnel_id } => {
+                if !self.vault.status().lock_state.is_unlocked() {
+                    return false;
+                }
                 let Some(spec) = self.vault.tunnel_spec(tunnel_id) else {
                     return false;
                 };
@@ -3804,6 +3943,8 @@ impl TickHost for DesktopHost {
                         self.sftp
                             .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
                         self.sftp.register_host_config(launch.connect.clone());
+                        self.sftp
+                            .register_host_environment(spec.host_id, launch.environment);
                         self.tunnel
                             .attach_pool(bridge.runtime_handle(), bridge.pool().clone());
                         self.tunnel.register_host_config(launch.connect.clone());
@@ -3958,7 +4099,7 @@ impl TickHost for DesktopHost {
         let (_, _, entry) = self
             .host_providers
             .find_host(host_id)
-            .ok_or_else(|| "未找到该只读主机源条目，请刷新主机源后重试".to_owned())?;
+            .ok_or_else(|| "未找到该只读主机清单条目，请刷新主机清单后重试".to_owned())?;
         let entry_cloned = entry.clone();
         self.vault.promote_provider_host_to_vault(&entry_cloned)
     }

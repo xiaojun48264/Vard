@@ -42,6 +42,27 @@ pub enum VaultError {
     EmptyPassword,
 }
 
+impl VaultError {
+    /// Returns a Simplified Chinese user-facing message free of raw English OS/JSON details.
+    pub fn user_message(&self) -> String {
+        match self {
+            Self::Locked => "凭据库当前已锁定".to_owned(),
+            Self::InvalidPassword => "主密码错误或密钥信封已损坏".to_owned(),
+            Self::EmptyPassword => "主密码不能为空".to_owned(),
+            Self::UnsupportedVersion(ver) => format!("不支持的凭据库版本（v{ver}）"),
+            Self::KeyringUnavailable(_) => "系统钥匙串不可用，请使用主密码降级解锁".to_owned(),
+            Self::SecretStore(_) => "系统安全存储访问失败，请检查系统钥匙串权限".to_owned(),
+            Self::Crypto(_) => "凭据库加解密处理失败".to_owned(),
+            Self::Serialization(_) => "凭据库数据格式无效或已损坏".to_owned(),
+            Self::Io(io_err) => match io_err.kind() {
+                std::io::ErrorKind::NotFound => "找不到凭据库文件或目标路径".to_owned(),
+                std::io::ErrorKind::PermissionDenied => "没有权限读写凭据库文件".to_owned(),
+                _ => "凭据库文件读写失败".to_owned(),
+            },
+        }
+    }
+}
+
 /// Active unlocked secret material held in memory only while the **Vault** is unlocked.
 struct UnlockedMaterial {
     dek: Zeroizing<[u8; DEK_LEN]>,
@@ -235,15 +256,32 @@ impl VaultSession {
             .ok_or(VaultError::Locked)
     }
 
-    /// Encrypts the current in-memory `VaultData` into `self.file` and returns the serialized JSON
-    /// bytes without performing any disk I/O (suitable for off-thread background persistence).
-    pub fn snapshot_encrypted_bytes(&mut self) -> Result<Vec<u8>, VaultError> {
+    /// Encrypts the current in-memory `VaultData` into `self.file` without performing disk I/O
+    /// or serialization.
+    ///
+    /// Safe to invoke immediately before [`Self::lock`] while an off-thread envelope switch is in
+    /// flight so pre-lock edits are preserved in ciphertext with zero plaintext or DEK retained
+    /// after locking.
+    pub fn snapshot_encrypted_payload_in_memory(&mut self) -> Result<(), VaultError> {
         let unlocked = self.unlocked.as_ref().ok_or(VaultError::Locked)?;
         let (nonce_b64, ciphertext_b64) = encrypt_vault_data(&unlocked.dek, &unlocked.data)?;
         self.file.payload_nonce_b64 = nonce_b64;
         self.file.payload_ciphertext_b64 = ciphertext_b64;
         self.payload_dirty = false;
+        Ok(())
+    }
+
+    /// Serializes the current `VaultFile` (committed envelope + already-encrypted payload bytes)
+    /// without requiring an active DEK.
+    pub fn serialize_current_file(&self) -> Result<Vec<u8>, VaultError> {
         serialize_vault_file(&self.file)
+    }
+
+    /// Encrypts the current in-memory `VaultData` into `self.file` and returns the serialized JSON
+    /// bytes without performing any disk I/O (suitable for off-thread background persistence).
+    pub fn snapshot_encrypted_bytes(&mut self) -> Result<Vec<u8>, VaultError> {
+        self.snapshot_encrypted_payload_in_memory()?;
+        self.serialize_current_file()
     }
 
     /// Encrypts current in-memory `VaultData` and atomically writes the Vault file (`0600`).

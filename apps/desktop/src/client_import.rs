@@ -207,6 +207,11 @@ impl ClientImportUiState {
         self.error = None;
     }
 
+    /// Clears all import modal state, cached Vault aliases, and notices on **Vault** lock.
+    pub fn reset_on_vault_lock(&mut self) {
+        *self = Self::default();
+    }
+
     pub fn set_policy(&mut self, policy: ClientImportConflictPolicy) -> bool {
         if self.policy == policy {
             return false;

@@ -342,12 +342,41 @@ impl SafeEditManager {
         tab_id: Option<TabId>,
         pane_id: Option<PaneId>,
     ) -> Result<SftpEditId, SftpError> {
+        self.open_edit_session_with_cancel(rt, client, remote_path, tab_id, pane_id, || false)
+            .await
+    }
+
+    /// Like [`Self::open_edit_session`], but aborts cleanly with [`SftpError::Cancelled`] before
+    /// every I/O, filesystem, registration, editor-launch, and event-emission boundary whenever
+    /// `is_cancelled()` returns `true` (e.g., Vault lock epoch advanced). Any private temp file
+    /// created just before cancellation is scrubbed and deleted immediately.
+    pub async fn open_edit_session_with_cancel<F>(
+        &self,
+        rt: &tokio::runtime::Handle,
+        client: SftpClient,
+        remote_path: String,
+        tab_id: Option<TabId>,
+        pane_id: Option<PaneId>,
+        is_cancelled: F,
+    ) -> Result<SftpEditId, SftpError>
+    where
+        F: Fn() -> bool,
+    {
+        if is_cancelled() {
+            return Err(SftpError::Cancelled);
+        }
         let normalized_remote = normalize_remote_path(&remote_path);
         let host_id = client.host_id();
         let edit_id = SftpEditId(self.inner.next_id.fetch_add(1, Ordering::Relaxed));
 
         let stat = client.stat(&normalized_remote).await?;
+        if is_cancelled() {
+            return Err(SftpError::Cancelled);
+        }
         let baseline_bytes = client.read_file_bytes(&normalized_remote).await?;
+        if is_cancelled() {
+            return Err(SftpError::Cancelled);
+        }
         let baseline_hash = sha256_hex(&baseline_bytes);
         let baseline_mtime = stat.modified_epoch_secs;
         let baseline_size = baseline_bytes.len() as u64;
@@ -372,6 +401,17 @@ impl SafeEditManager {
             .map_err(|err| {
                 SftpError::ChannelClosed(format!("safe edit setup task failed: {err}"))
             })??;
+
+        if is_cancelled() {
+            let dir_to_clean = session_dir;
+            let file_to_clean = local_path;
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = std::fs::remove_file(&file_to_clean);
+                let _ = std::fs::remove_dir_all(&dir_to_clean);
+            })
+            .await;
+            return Err(SftpError::Cancelled);
+        }
 
         register_live_dir(&session_dir, &canonical_session_dir);
 
@@ -539,7 +579,7 @@ impl SafeEditManager {
                             edit_id: Some(edit_id),
                             host_id,
                             remote_path,
-                            message: err.to_string(),
+                            message: err.user_message(),
                         })
                         .await;
                 }
@@ -729,7 +769,10 @@ impl SafeEditManager {
                             edit_id: Some(edit_id),
                             host_id,
                             remote_path,
-                            message: format!("failed to read local temp file: {err}"),
+                            message: format!(
+                                "读取本地临时编辑文件失败：{}",
+                                SftpError::Io(err).user_message()
+                            ),
                         })
                         .await;
                     return;
@@ -776,7 +819,7 @@ impl SafeEditManager {
                                 edit_id: Some(edit_id),
                                 host_id,
                                 remote_path,
-                                message: err.to_string(),
+                                message: err.user_message(),
                             })
                             .await;
                         return;
@@ -790,7 +833,7 @@ impl SafeEditManager {
                         edit_id: Some(edit_id),
                         host_id,
                         remote_path,
-                        message: err.to_string(),
+                        message: err.user_message(),
                     })
                     .await;
                 return;

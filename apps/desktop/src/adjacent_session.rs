@@ -3,13 +3,17 @@
 
 use std::path::PathBuf;
 
-use app_kernel::Environment;
-use app_kit::EnvironmentTokens;
-use rune::{Color, El, ScrollSpec, TextStyle, Tx, col, el, row, spacer, text};
+use app_kernel::{
+    AppCommand, Environment, SavedAdjacentSession, SavedAdjacentTransport, VaultHost,
+};
+use app_kit::{EnvironmentTokens, icons};
+use crossbeam_channel::{Receiver, bounded};
+use rune::{Color, El, ScrollSpec, TextStyle, Tx, col, el, icon, row, spacer, text};
 use rune_kit::TextInput;
 use ssh_core::{
-    ContainerExecConfig, ContainerExecKind, SerialConfig, SerialDataBits, SerialFlowControl,
-    SerialParity, SerialStopBits,
+    ContainerExecConfig, ContainerExecKind, DiscoveredContainerTarget, SerialConfig,
+    SerialDataBits, SerialFlowControl, SerialParity, SerialStopBits, discover_docker_containers,
+    discover_kubernetes_pods, discover_serial_ports,
 };
 
 use crate::DesktopApp;
@@ -35,6 +39,17 @@ pub const ADJACENT_CANCEL_BTN_KEY: &str = "adjacent-cancel-btn";
 pub const ADJACENT_ENV_DEV_BTN_KEY: &str = "adjacent-env-dev";
 pub const ADJACENT_ENV_STAGING_BTN_KEY: &str = "adjacent-env-staging";
 pub const ADJACENT_ENV_PROD_BTN_KEY: &str = "adjacent-env-prod";
+pub const ADJACENT_DISCOVER_BTN_KEY: &str = "adjacent-discover-btn";
+pub const ADJACENT_SAVE_BTN_KEY: &str = "adjacent-save-btn";
+
+#[derive(Debug)]
+enum AdjacentDiscoveryOutcome {
+    Containers {
+        kind: ContainerExecKind,
+        result: Result<Vec<DiscoveredContainerTarget>, String>,
+    },
+    SerialPorts(Vec<String>),
+}
 
 pub fn adjacent_serial_data_bits_btn_key(bits: SerialDataBits) -> String {
     format!("adjacent-serial-bits-{}", bits as u8)
@@ -84,6 +99,12 @@ pub struct AdjacentSessionModalState {
     pub parity: SerialParity,
     pub stop_bits: SerialStopBits,
     pub flow_control: SerialFlowControl,
+    pub discovered_containers: Vec<DiscoveredContainerTarget>,
+    pub discovered_serial_ports: Vec<String>,
+    pub discover_in_flight: bool,
+    discover_rx: Option<Receiver<AdjacentDiscoveryOutcome>>,
+    pub pending_delete_id: Option<String>,
+    pub notice: Option<String>,
     pub error: Option<String>,
 }
 
@@ -108,7 +129,255 @@ impl AdjacentSessionModalState {
             parity: SerialParity::None,
             stop_bits: SerialStopBits::One,
             flow_control: SerialFlowControl::None,
+            discovered_containers: Vec::new(),
+            discovered_serial_ports: Vec::new(),
+            discover_in_flight: false,
+            discover_rx: None,
+            pending_delete_id: None,
+            notice: None,
             error: None,
+        }
+    }
+
+    /// Spawns a non-blocking background thread to enumerate Docker containers, Kubernetes pods,
+    /// or OS serial ports (zero UI-thread I/O).
+    pub fn start_discovery(&mut self, wake: impl Fn() + Send + 'static) {
+        if self.discover_in_flight {
+            return;
+        }
+        let mode = self.mode;
+        let kind = self.container_kind;
+        let namespace = trimmed_option(&self.namespace_edit.text);
+        let (tx, rx) = bounded(1);
+        self.discover_in_flight = true;
+        self.discover_rx = Some(rx);
+        self.error = None;
+        self.notice = Some("正在后台探测本机可用目标…".to_owned());
+        let spawned = std::thread::Builder::new()
+            .name("vard-adjacent-discover".to_owned())
+            .spawn(move || {
+                let outcome = match mode {
+                    AdjacentSessionMode::Container => {
+                        let res = match kind {
+                            ContainerExecKind::Docker => discover_docker_containers(),
+                            ContainerExecKind::Kubernetes => {
+                                discover_kubernetes_pods(namespace.as_deref())
+                            }
+                        };
+                        AdjacentDiscoveryOutcome::Containers { kind, result: res }
+                    }
+                    AdjacentSessionMode::Serial => {
+                        AdjacentDiscoveryOutcome::SerialPorts(discover_serial_ports())
+                    }
+                };
+                let _ = tx.send(outcome);
+                wake();
+            });
+        if spawned.is_err() {
+            self.discover_in_flight = false;
+            self.discover_rx = None;
+            self.error = Some("无法启动后台探测线程，请稍后重试。".to_owned());
+        }
+    }
+
+    /// Non-blocking `Ingest` poll for background discovery completions.
+    pub fn poll_discovery(&mut self) -> bool {
+        let Some(rx) = self.discover_rx.as_ref() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(outcome) => {
+                self.discover_in_flight = false;
+                self.discover_rx = None;
+                match outcome {
+                    AdjacentDiscoveryOutcome::Containers { kind, result } => {
+                        if self.mode != AdjacentSessionMode::Container
+                            || self.container_kind != kind
+                        {
+                            self.notice = None;
+                            return true;
+                        }
+                        match result {
+                            Ok(list) => {
+                                let count = list.len();
+                                self.discovered_containers = list;
+                                self.error = None;
+                                self.notice = Some(if count == 0 {
+                                    "未探测到运行中的容器或 Pod。".to_owned()
+                                } else {
+                                    format!("已探测到 {count} 个容器目标，点击即可填充。")
+                                });
+                            }
+                            Err(err) => {
+                                self.notice = None;
+                                self.error = Some(err);
+                            }
+                        }
+                    }
+                    AdjacentDiscoveryOutcome::SerialPorts(ports) => {
+                        if self.mode != AdjacentSessionMode::Serial {
+                            self.notice = None;
+                            return true;
+                        }
+                        let count = ports.len();
+                        self.discovered_serial_ports = ports;
+                        self.error = None;
+                        self.notice = Some(if count == 0 {
+                            "未探测到本机串口设备。".to_owned()
+                        } else {
+                            format!("已探测到 {count} 个本机串口，点击即可填充。")
+                        });
+                    }
+                }
+                true
+            }
+            Err(crossbeam_channel::TryRecvError::Empty) => false,
+            Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                self.discover_in_flight = false;
+                self.discover_rx = None;
+                self.notice = None;
+                true
+            }
+        }
+    }
+
+    pub fn apply_discovered_container(&mut self, item: &DiscoveredContainerTarget) {
+        self.container_kind = item.kind;
+        self.container_target_edit = rune::TextEdit::new(&item.target);
+        if let Some(ns) = item.namespace.as_deref() {
+            self.namespace_edit = rune::TextEdit::new(ns);
+        }
+        if let Some(container) = item.container.as_deref() {
+            self.container_name_edit = rune::TextEdit::new(container);
+        }
+        self.error = None;
+    }
+
+    pub fn build_saved_session(&self) -> Result<SavedAdjacentSession, String> {
+        match self.mode {
+            AdjacentSessionMode::Container => {
+                let config = self.build_container_config()?;
+                let is_kubernetes = config.kind == ContainerExecKind::Kubernetes;
+                let prefix = if is_kubernetes { "k8s" } else { "docker" };
+                let id = match (&config.namespace, &config.container) {
+                    (Some(ns), Some(c)) => format!("{prefix}:{ns}/{}/{c}", config.target),
+                    (Some(ns), None) => format!("{prefix}:{ns}/{}", config.target),
+                    _ => format!("{prefix}:{}", config.target),
+                };
+                let label = match &config.namespace {
+                    Some(ns) => format!("{prefix} {ns}/{}", config.target),
+                    None => format!("{prefix} {}", config.target),
+                };
+                let command_text = self.command_edit.text.trim();
+                Ok(SavedAdjacentSession {
+                    id,
+                    label,
+                    environment: config.environment,
+                    transport: SavedAdjacentTransport::Container {
+                        is_kubernetes,
+                        target: config.target,
+                        namespace: config.namespace,
+                        container: config.container,
+                        command: if command_text.is_empty() {
+                            "/bin/sh".to_owned()
+                        } else {
+                            command_text.to_owned()
+                        },
+                    },
+                })
+            }
+            AdjacentSessionMode::Serial => {
+                let config = self.build_serial_config()?;
+                let port_str = config.port_name.display().to_string();
+                let parity = match config.parity {
+                    SerialParity::None => "none",
+                    SerialParity::Odd => "odd",
+                    SerialParity::Even => "even",
+                }
+                .to_owned();
+                let flow_control = match config.flow_control {
+                    SerialFlowControl::None => "none",
+                    SerialFlowControl::Software => "software",
+                    SerialFlowControl::Hardware => "hardware",
+                }
+                .to_owned();
+                Ok(SavedAdjacentSession {
+                    id: format!("serial:{port_str}@{}", config.baud_rate),
+                    label: format!("{port_str} ({} bps)", config.baud_rate),
+                    environment: config.environment,
+                    transport: SavedAdjacentTransport::Serial {
+                        port_name: port_str,
+                        baud_rate: config.baud_rate,
+                        data_bits: config.data_bits as u8,
+                        parity,
+                        stop_bits: match config.stop_bits {
+                            SerialStopBits::One => 1,
+                            SerialStopBits::Two => 2,
+                        },
+                        flow_control,
+                    },
+                })
+            }
+        }
+    }
+
+    pub fn apply_saved_session(&mut self, saved: &SavedAdjacentSession) {
+        self.environment = saved.environment;
+        self.pending_delete_id = None;
+        self.error = None;
+        self.notice = Some(format!("已载入配置：{}", saved.label));
+        match &saved.transport {
+            SavedAdjacentTransport::Container {
+                is_kubernetes,
+                target,
+                namespace,
+                container,
+                command,
+            } => {
+                self.mode = AdjacentSessionMode::Container;
+                self.container_kind = if *is_kubernetes {
+                    ContainerExecKind::Kubernetes
+                } else {
+                    ContainerExecKind::Docker
+                };
+                self.container_target_edit = rune::TextEdit::new(target);
+                self.namespace_edit = rune::TextEdit::new(namespace.as_deref().unwrap_or(""));
+                self.container_name_edit = rune::TextEdit::new(container.as_deref().unwrap_or(""));
+                self.command_edit = rune::TextEdit::new(command);
+            }
+            SavedAdjacentTransport::Serial {
+                port_name,
+                baud_rate,
+                data_bits,
+                parity,
+                stop_bits,
+                flow_control,
+            } => {
+                self.mode = AdjacentSessionMode::Serial;
+                self.serial_port_edit = rune::TextEdit::new(port_name);
+                self.serial_baud_edit = rune::TextEdit::new(baud_rate.to_string());
+                self.data_bits = match data_bits {
+                    5 => SerialDataBits::Five,
+                    6 => SerialDataBits::Six,
+                    7 => SerialDataBits::Seven,
+                    _ => SerialDataBits::Eight,
+                };
+                self.parity = match parity.as_str() {
+                    "odd" => SerialParity::Odd,
+                    "even" => SerialParity::Even,
+                    _ => SerialParity::None,
+                };
+                self.stop_bits = if *stop_bits == 2 {
+                    SerialStopBits::Two
+                } else {
+                    SerialStopBits::One
+                };
+                self.flow_control = match flow_control.as_str() {
+                    "software" => SerialFlowControl::Software,
+                    "hardware" => SerialFlowControl::Hardware,
+                    _ => SerialFlowControl::None,
+                };
+            }
         }
     }
 
@@ -317,23 +586,23 @@ pub fn build_adjacent_session_modal(
             (
                 ADJACENT_MODE_CONTAINER_BTN_KEY.to_owned(),
                 "容器执行".to_owned(),
-                Box::new(|app, tx| {
+                Box::new(|app, _tx| {
                     if let Some(modal) = app.app_state.shell_ui.adjacent_session.as_mut() {
                         modal.mode = AdjacentSessionMode::Container;
+                        modal.pending_delete_id = None;
                         modal.error = None;
                     }
-                    tx.instant();
                 }),
             ),
             (
                 ADJACENT_MODE_SERIAL_BTN_KEY.to_owned(),
                 "串口控制台".to_owned(),
-                Box::new(|app, tx| {
+                Box::new(|app, _tx| {
                     if let Some(modal) = app.app_state.shell_ui.adjacent_session.as_mut() {
                         modal.mode = AdjacentSessionMode::Serial;
+                        modal.pending_delete_id = None;
                         modal.error = None;
                     }
-                    tx.instant();
                 }),
             ),
         ],
@@ -352,34 +621,31 @@ pub fn build_adjacent_session_modal(
             (
                 ADJACENT_ENV_DEV_BTN_KEY.to_owned(),
                 "开发".to_owned(),
-                Box::new(|app, tx| {
+                Box::new(|app, _tx| {
                     if let Some(modal) = app.app_state.shell_ui.adjacent_session.as_mut() {
                         modal.environment = Environment::Dev;
                         modal.error = None;
                     }
-                    tx.instant();
                 }),
             ),
             (
                 ADJACENT_ENV_STAGING_BTN_KEY.to_owned(),
                 "预发".to_owned(),
-                Box::new(|app, tx| {
+                Box::new(|app, _tx| {
                     if let Some(modal) = app.app_state.shell_ui.adjacent_session.as_mut() {
                         modal.environment = Environment::Staging;
                         modal.error = None;
                     }
-                    tx.instant();
                 }),
             ),
             (
                 ADJACENT_ENV_PROD_BTN_KEY.to_owned(),
                 "生产".to_owned(),
-                Box::new(|app, tx| {
+                Box::new(|app, _tx| {
                     if let Some(modal) = app.app_state.shell_ui.adjacent_session.as_mut() {
                         modal.environment = Environment::Prod;
                         modal.error = None;
                     }
-                    tx.instant();
                 }),
             ),
         ],
@@ -406,23 +672,23 @@ pub fn build_adjacent_session_modal(
                 (
                     ADJACENT_KIND_DOCKER_BTN_KEY.to_owned(),
                     "Docker".to_owned(),
-                    Box::new(|app, tx| {
+                    Box::new(|app, _tx| {
                         if let Some(modal) = app.app_state.shell_ui.adjacent_session.as_mut() {
                             modal.container_kind = ContainerExecKind::Docker;
+                            modal.pending_delete_id = None;
                             modal.error = None;
                         }
-                        tx.instant();
                     }),
                 ),
                 (
                     ADJACENT_KIND_K8S_BTN_KEY.to_owned(),
                     "Kubernetes".to_owned(),
-                    Box::new(|app, tx| {
+                    Box::new(|app, _tx| {
                         if let Some(modal) = app.app_state.shell_ui.adjacent_session.as_mut() {
                             modal.container_kind = ContainerExecKind::Kubernetes;
+                            modal.pending_delete_id = None;
                             modal.error = None;
                         }
-                        tx.instant();
                     }),
                 ),
             ],
@@ -439,13 +705,10 @@ pub fn build_adjacent_session_modal(
             .height(26.0)
             .text_style(TextStyle::new(12.0, 400.0).lh(18.0))
             .on_edit(|app: &mut DesktopApp| {
-                &mut app
-                    .app_state
-                    .shell_ui
-                    .adjacent_session
-                    .as_mut()
-                    .expect("adjacent session modal open")
-                    .container_target_edit
+                match app.app_state.shell_ui.adjacent_session.as_mut() {
+                    Some(modal) => &mut modal.container_target_edit,
+                    None => &mut app.app_state.shell_ui.stale_edit_sink,
+                }
             })
             .build(&tokens.kit)
             .key(ADJACENT_CONTAINER_TARGET_INPUT_KEY);
@@ -454,16 +717,198 @@ pub fn build_adjacent_session_modal(
             .key("adjacent-container-form")
             .w_full()
             .gap(10.0)
-            .child(field("容器运行时", kind_row, tokens))
-            .child(field(
-                if container_kind == ContainerExecKind::Kubernetes {
-                    "Pod 名称"
+            .child(field("容器运行时", kind_row, tokens));
+
+        let saved_containers: Vec<SavedAdjacentSession> = app
+            .host
+            .saved_adjacent_sessions()
+            .into_iter()
+            .filter(|s| matches!(s.transport, SavedAdjacentTransport::Container { .. }))
+            .collect();
+        if !saved_containers.is_empty() {
+            let mut saved_list = col().key("adjacent-saved-containers").w_full().gap(4.0);
+            for (idx, item) in saved_containers.into_iter().take(6).enumerate() {
+                let item_for_apply = item.clone();
+                let id_for_del = item.id.clone();
+                saved_list = saved_list.child(
+                    row()
+                        .key(format!("adjacent-saved-container-{idx}"))
+                        .w_full()
+                        .gap(6.0)
+                        .items_center()
+                        .px(8.0)
+                        .py(4.0)
+                        .radius(5.0)
+                        .fill(tokens.chrome_bg)
+                        .border(1.0, tokens.border_hairline)
+                        .child(
+                            el().w(0.0)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .role("button")
+                                .label(format!("载入 {}", item.label))
+                                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                    if let Some(modal) =
+                                        app.app_state.shell_ui.adjacent_session.as_mut()
+                                    {
+                                        modal.apply_saved_session(&item_for_apply);
+                                    }
+                                    tx.instant();
+                                })
+                                .child(
+                                    text(item.label.clone())
+                                        .font(TextStyle::new(11.0, 500.0).mono())
+                                        .color(tokens.terminal_fg)
+                                        .truncate(),
+                                ),
+                        )
+                        .child({
+                            let confirming =
+                                state.pending_delete_id.as_deref() == Some(item.id.as_str());
+                            let id_for_btn = id_for_del.clone();
+                            if confirming {
+                                el().key(format!("adjacent-saved-container-del-confirm-{idx}"))
+                                    .role("button")
+                                    .label(format!("确认删除 {}", item.label))
+                                    .px(6.0)
+                                    .py(2.0)
+                                    .radius(4.0)
+                                    .fill(tokens.err_bg)
+                                    .border(1.0, tokens.err_fg.alpha(0.35))
+                                    .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                        if let Some(modal) =
+                                            app.app_state.shell_ui.adjacent_session.as_mut()
+                                        {
+                                            modal.pending_delete_id = None;
+                                        }
+                                        app.dispatch_input(
+                                            TickInput::Command(AppCommand::DeleteAdjacentSession {
+                                                id: id_for_btn.clone(),
+                                            }),
+                                            tx,
+                                        );
+                                        tx.instant();
+                                    })
+                                    .child(
+                                        text("确认删除")
+                                            .font(TextStyle::new(10.0, 600.0))
+                                            .color(tokens.err_fg)
+                                            .single_line(),
+                                    )
+                            } else {
+                                el().key(format!("adjacent-saved-container-del-{idx}"))
+                                    .role("button")
+                                    .label(format!("删除 {}", item.label))
+                                    .size(20.0, 20.0)
+                                    .items_center()
+                                    .justify_center()
+                                    .radius(4.0)
+                                    .hover_fill(tokens.hover_bg)
+                                    .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                        if let Some(modal) =
+                                            app.app_state.shell_ui.adjacent_session.as_mut()
+                                        {
+                                            modal.pending_delete_id = Some(id_for_btn.clone());
+                                        }
+                                        tx.instant();
+                                    })
+                                    .child(icon(&icons::CLOSE, 10.0).color(tokens.fg_muted))
+                            }
+                        }),
+                );
+            }
+            form = form.child(field("已保存配置", saved_list, tokens));
+        }
+
+        let discover_btn = el()
+            .key(ADJACENT_DISCOVER_BTN_KEY)
+            .role("button")
+            .label("探测本机目标")
+            .disabled(state.discover_in_flight)
+            .px(8.0)
+            .py(4.0)
+            .radius(5.0)
+            .fill(tokens.chrome_bg)
+            .border(1.0, tokens.border_hairline)
+            .hover_fill(tokens.hover_bg)
+            .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+                let wake = app.host.wake_callback();
+                if let Some(modal) = app.app_state.shell_ui.adjacent_session.as_mut() {
+                    modal.start_discovery(wake);
+                }
+                tx.instant();
+            })
+            .child(
+                text(if state.discover_in_flight {
+                    "正在探测…"
                 } else {
-                    "容器名称或 ID"
-                },
-                target_input,
-                tokens,
-            ));
+                    "探测本机目标"
+                })
+                .font(TextStyle::new(10.5, 500.0))
+                .color(tokens.fg_secondary),
+            );
+        let target_header = row()
+            .w_full()
+            .items_center()
+            .gap(6.0)
+            .child(el().w(0.0).grow(1.0).min_w(0.0).child(target_input))
+            .child(discover_btn);
+        let matching_discovered: Vec<DiscoveredContainerTarget> = state
+            .discovered_containers
+            .iter()
+            .filter(|c| c.kind == container_kind)
+            .take(8)
+            .cloned()
+            .collect();
+        let mut target_col = col().w_full().gap(5.0).child(target_header);
+        if !matching_discovered.is_empty() {
+            let mut list = col()
+                .key("adjacent-discovered-containers")
+                .w_full()
+                .gap(3.0);
+            for (idx, item) in matching_discovered.into_iter().enumerate() {
+                let display = if item.detail.is_empty() {
+                    item.target.clone()
+                } else {
+                    format!("{}  ({})", item.target, item.detail)
+                };
+                let picked = item.clone();
+                list = list.child(
+                    el().key(format!("adjacent-discovered-container-{idx}"))
+                        .role("button")
+                        .label(format!("填充 {}", item.target))
+                        .w_full()
+                        .px(8.0)
+                        .py(4.0)
+                        .radius(4.0)
+                        .fill(tokens.surface_bg)
+                        .border(1.0, tokens.border_hairline)
+                        .hover_fill(tokens.hover_bg)
+                        .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                            if let Some(modal) = app.app_state.shell_ui.adjacent_session.as_mut() {
+                                modal.apply_discovered_container(&picked);
+                            }
+                            tx.instant();
+                        })
+                        .child(
+                            text(display)
+                                .font(TextStyle::new(10.5, 400.0).mono())
+                                .color(tokens.terminal_fg)
+                                .truncate(),
+                        ),
+                );
+            }
+            target_col = target_col.child(list);
+        }
+        form = form.child(field(
+            if container_kind == ContainerExecKind::Kubernetes {
+                "Pod 名称"
+            } else {
+                "容器名称或 ID"
+            },
+            target_col,
+            tokens,
+        ));
 
         if container_kind == ContainerExecKind::Kubernetes {
             let namespace_input = TextInput::new(&state.namespace_edit)
@@ -473,13 +918,10 @@ pub fn build_adjacent_session_modal(
                 .height(26.0)
                 .text_style(TextStyle::new(12.0, 400.0).lh(18.0))
                 .on_edit(|app: &mut DesktopApp| {
-                    &mut app
-                        .app_state
-                        .shell_ui
-                        .adjacent_session
-                        .as_mut()
-                        .expect("adjacent session modal open")
-                        .namespace_edit
+                    match app.app_state.shell_ui.adjacent_session.as_mut() {
+                        Some(modal) => &mut modal.namespace_edit,
+                        None => &mut app.app_state.shell_ui.stale_edit_sink,
+                    }
                 })
                 .build(&tokens.kit)
                 .key(ADJACENT_NAMESPACE_INPUT_KEY);
@@ -490,13 +932,10 @@ pub fn build_adjacent_session_modal(
                 .height(26.0)
                 .text_style(TextStyle::new(12.0, 400.0).lh(18.0))
                 .on_edit(|app: &mut DesktopApp| {
-                    &mut app
-                        .app_state
-                        .shell_ui
-                        .adjacent_session
-                        .as_mut()
-                        .expect("adjacent session modal open")
-                        .container_name_edit
+                    match app.app_state.shell_ui.adjacent_session.as_mut() {
+                        Some(modal) => &mut modal.container_name_edit,
+                        None => &mut app.app_state.shell_ui.stale_edit_sink,
+                    }
                 })
                 .build(&tokens.kit)
                 .key(ADJACENT_CONTAINER_NAME_INPUT_KEY);
@@ -512,76 +951,35 @@ pub fn build_adjacent_session_modal(
             .height(26.0)
             .text_style(TextStyle::new(12.0, 400.0).mono().lh(18.0))
             .on_edit(|app: &mut DesktopApp| {
-                &mut app
-                    .app_state
-                    .shell_ui
-                    .adjacent_session
-                    .as_mut()
-                    .expect("adjacent session modal open")
-                    .command_edit
+                match app.app_state.shell_ui.adjacent_session.as_mut() {
+                    Some(modal) => &mut modal.command_edit,
+                    None => &mut app.app_state.shell_ui.stale_edit_sink,
+                }
             })
             .build(&tokens.kit)
             .key(ADJACENT_COMMAND_INPUT_KEY);
         form = form.child(field("容器内命令", command_input, tokens));
 
+        if let Some(notice) = state.notice.as_ref() {
+            form = form.child(
+                text(notice.clone())
+                    .w_full()
+                    .font(TextStyle::new(11.0, 400.0))
+                    .color(tokens.fg_secondary)
+                    .wrap(),
+            );
+        }
         if let Some(error) = state.error.as_ref() {
             form = form.child(
                 text(error.clone())
                     .key(ADJACENT_CONTAINER_ERROR_KEY)
-                    .color(tokens.err_fg),
+                    .w_full()
+                    .color(tokens.err_fg)
+                    .wrap(),
             );
         }
 
-        form.child(
-            row()
-                .key("adjacent-container-actions")
-                .w_full()
-                .gap(8.0)
-                .justify_end()
-                .child(
-                    el().key(ADJACENT_CANCEL_BTN_KEY)
-                        .role("button")
-                        .label("取消")
-                        .px(10.0)
-                        .py(6.0)
-                        .radius(5.0)
-                        .fill(tokens.chrome_bg)
-                        .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
-                            app.app_state.shell_ui.adjacent_session = None;
-                            tx.instant();
-                        })
-                        .child(text("取消").color(tokens.fg_secondary)),
-                )
-                .child(
-                    el().key(ADJACENT_OPEN_CONTAINER_BTN_KEY)
-                        .role("button")
-                        .label("打开容器终端")
-                        .px(10.0)
-                        .py(6.0)
-                        .radius(5.0)
-                        .fill(tokens.btn_primary_bg)
-                        .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
-                            let result = match app.app_state.shell_ui.adjacent_session.as_ref() {
-                                Some(modal) => modal.build_container_config(),
-                                None => return,
-                            };
-                            match result {
-                                Ok(config) => {
-                                    app.dispatch_input(TickInput::OpenContainerExec(config), tx);
-                                }
-                                Err(err) => {
-                                    if let Some(modal) =
-                                        app.app_state.shell_ui.adjacent_session.as_mut()
-                                    {
-                                        modal.error = Some(err);
-                                    }
-                                    tx.instant();
-                                }
-                            }
-                        })
-                        .child(text("打开容器终端").color(tokens.btn_primary_fg)),
-                ),
-        )
+        form
     } else {
         let port_input = TextInput::new(&state.serial_port_edit)
             .placeholder(if cfg!(windows) {
@@ -594,13 +992,10 @@ pub fn build_adjacent_session_modal(
             .height(26.0)
             .text_style(TextStyle::new(12.0, 400.0).mono().lh(18.0))
             .on_edit(|app: &mut DesktopApp| {
-                &mut app
-                    .app_state
-                    .shell_ui
-                    .adjacent_session
-                    .as_mut()
-                    .expect("adjacent session modal open")
-                    .serial_port_edit
+                match app.app_state.shell_ui.adjacent_session.as_mut() {
+                    Some(modal) => &mut modal.serial_port_edit,
+                    None => &mut app.app_state.shell_ui.stale_edit_sink,
+                }
             })
             .build(&tokens.kit)
             .key(ADJACENT_SERIAL_PORT_INPUT_KEY);
@@ -611,13 +1006,10 @@ pub fn build_adjacent_session_modal(
             .height(26.0)
             .text_style(TextStyle::new(12.0, 400.0).mono().lh(18.0))
             .on_edit(|app: &mut DesktopApp| {
-                &mut app
-                    .app_state
-                    .shell_ui
-                    .adjacent_session
-                    .as_mut()
-                    .expect("adjacent session modal open")
-                    .serial_baud_edit
+                match app.app_state.shell_ui.adjacent_session.as_mut() {
+                    Some(modal) => &mut modal.serial_baud_edit,
+                    None => &mut app.app_state.shell_ui.stale_edit_sink,
+                }
             })
             .build(&tokens.kit)
             .key(ADJACENT_SERIAL_BAUD_INPUT_KEY);
@@ -632,12 +1024,11 @@ pub fn build_adjacent_session_modal(
             bits_options.push((
                 adjacent_serial_data_bits_btn_key(bits),
                 format!("{} 位", bits as u8),
-                Box::new(move |app: &mut DesktopApp, tx: &mut Tx| {
+                Box::new(move |app: &mut DesktopApp, _tx: &mut Tx| {
                     if let Some(modal) = app.app_state.shell_ui.adjacent_session.as_mut() {
                         modal.data_bits = bits;
                         modal.error = None;
                     }
-                    tx.instant();
                 }) as Box<dyn Fn(&mut DesktopApp, &mut Tx)>,
             ));
         }
@@ -653,12 +1044,11 @@ pub fn build_adjacent_session_modal(
             parity_options.push((
                 adjacent_serial_parity_btn_key(parity).to_owned(),
                 label.to_owned(),
-                Box::new(move |app: &mut DesktopApp, tx: &mut Tx| {
+                Box::new(move |app: &mut DesktopApp, _tx: &mut Tx| {
                     if let Some(modal) = app.app_state.shell_ui.adjacent_session.as_mut() {
                         modal.parity = parity;
                         modal.error = None;
                     }
-                    tx.instant();
                 }) as Box<dyn Fn(&mut DesktopApp, &mut Tx)>,
             ));
         }
@@ -679,12 +1069,11 @@ pub fn build_adjacent_session_modal(
             stop_options.push((
                 adjacent_serial_stop_bits_btn_key(stop).to_owned(),
                 label.to_owned(),
-                Box::new(move |app: &mut DesktopApp, tx: &mut Tx| {
+                Box::new(move |app: &mut DesktopApp, _tx: &mut Tx| {
                     if let Some(modal) = app.app_state.shell_ui.adjacent_session.as_mut() {
                         modal.stop_bits = stop;
                         modal.error = None;
                     }
-                    tx.instant();
                 }) as Box<dyn Fn(&mut DesktopApp, &mut Tx)>,
             ));
         }
@@ -703,12 +1092,11 @@ pub fn build_adjacent_session_modal(
             flow_options.push((
                 adjacent_serial_flow_btn_key(flow).to_owned(),
                 label.to_owned(),
-                Box::new(move |app: &mut DesktopApp, tx: &mut Tx| {
+                Box::new(move |app: &mut DesktopApp, _tx: &mut Tx| {
                     if let Some(modal) = app.app_state.shell_ui.adjacent_session.as_mut() {
                         modal.flow_control = flow;
                         modal.error = None;
                     }
-                    tx.instant();
                 }) as Box<dyn Fn(&mut DesktopApp, &mut Tx)>,
             ));
         }
@@ -719,11 +1107,192 @@ pub fn build_adjacent_session_modal(
         };
         let flow_row = segmented_row(tokens, "adjacent-serial-flow", flow_index, flow_options);
 
-        let mut form = col()
-            .key("adjacent-serial-form")
-            .w_full()
-            .gap(10.0)
-            .child(field("串口名称", port_input, tokens))
+        let mut form = col().key("adjacent-serial-form").w_full().gap(10.0);
+
+        let saved_serials: Vec<SavedAdjacentSession> = app
+            .host
+            .saved_adjacent_sessions()
+            .into_iter()
+            .filter(|s| matches!(s.transport, SavedAdjacentTransport::Serial { .. }))
+            .collect();
+        if !saved_serials.is_empty() {
+            let mut saved_list = col().key("adjacent-saved-serials").w_full().gap(4.0);
+            for (idx, item) in saved_serials.into_iter().take(6).enumerate() {
+                let item_for_apply = item.clone();
+                let id_for_del = item.id.clone();
+                saved_list = saved_list.child(
+                    row()
+                        .key(format!("adjacent-saved-serial-{idx}"))
+                        .w_full()
+                        .gap(6.0)
+                        .items_center()
+                        .px(8.0)
+                        .py(4.0)
+                        .radius(5.0)
+                        .fill(tokens.chrome_bg)
+                        .border(1.0, tokens.border_hairline)
+                        .child(
+                            el().w(0.0)
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .role("button")
+                                .label(format!("载入 {}", item.label))
+                                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                    if let Some(modal) =
+                                        app.app_state.shell_ui.adjacent_session.as_mut()
+                                    {
+                                        modal.apply_saved_session(&item_for_apply);
+                                    }
+                                    tx.instant();
+                                })
+                                .child(
+                                    text(item.label.clone())
+                                        .font(TextStyle::new(11.0, 500.0).mono())
+                                        .color(tokens.terminal_fg)
+                                        .truncate(),
+                                ),
+                        )
+                        .child({
+                            let confirming =
+                                state.pending_delete_id.as_deref() == Some(item.id.as_str());
+                            let id_for_btn = id_for_del.clone();
+                            if confirming {
+                                el().key(format!("adjacent-saved-serial-del-confirm-{idx}"))
+                                    .role("button")
+                                    .label(format!("确认删除 {}", item.label))
+                                    .px(6.0)
+                                    .py(2.0)
+                                    .radius(4.0)
+                                    .fill(tokens.err_bg)
+                                    .border(1.0, tokens.err_fg.alpha(0.35))
+                                    .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                        if let Some(modal) =
+                                            app.app_state.shell_ui.adjacent_session.as_mut()
+                                        {
+                                            modal.pending_delete_id = None;
+                                        }
+                                        app.dispatch_input(
+                                            TickInput::Command(AppCommand::DeleteAdjacentSession {
+                                                id: id_for_btn.clone(),
+                                            }),
+                                            tx,
+                                        );
+                                        tx.instant();
+                                    })
+                                    .child(
+                                        text("确认删除")
+                                            .font(TextStyle::new(10.0, 600.0))
+                                            .color(tokens.err_fg)
+                                            .single_line(),
+                                    )
+                            } else {
+                                el().key(format!("adjacent-saved-serial-del-{idx}"))
+                                    .role("button")
+                                    .label(format!("删除 {}", item.label))
+                                    .size(20.0, 20.0)
+                                    .items_center()
+                                    .justify_center()
+                                    .radius(4.0)
+                                    .hover_fill(tokens.hover_bg)
+                                    .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                        if let Some(modal) =
+                                            app.app_state.shell_ui.adjacent_session.as_mut()
+                                        {
+                                            modal.pending_delete_id = Some(id_for_btn.clone());
+                                        }
+                                        tx.instant();
+                                    })
+                                    .child(icon(&icons::CLOSE, 10.0).color(tokens.fg_muted))
+                            }
+                        }),
+                );
+            }
+            form = form.child(field("已保存配置", saved_list, tokens));
+        }
+
+        let discover_serial_btn = el()
+            .key(ADJACENT_DISCOVER_BTN_KEY)
+            .role("button")
+            .label("探测本机串口")
+            .disabled(state.discover_in_flight)
+            .px(8.0)
+            .py(4.0)
+            .radius(5.0)
+            .fill(tokens.chrome_bg)
+            .border(1.0, tokens.border_hairline)
+            .hover_fill(tokens.hover_bg)
+            .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+                let wake = app.host.wake_callback();
+                if let Some(modal) = app.app_state.shell_ui.adjacent_session.as_mut() {
+                    modal.start_discovery(wake);
+                }
+                tx.instant();
+            })
+            .child(
+                text(if state.discover_in_flight {
+                    "正在探测…"
+                } else {
+                    "探测本机串口"
+                })
+                .font(TextStyle::new(10.5, 500.0))
+                .color(tokens.fg_secondary),
+            );
+        let mut port_col = col().w_full().gap(5.0).child(
+            row()
+                .w_full()
+                .items_center()
+                .gap(6.0)
+                .child(el().w(0.0).grow(1.0).min_w(0.0).child(port_input))
+                .child(discover_serial_btn),
+        );
+        if !state.discovered_serial_ports.is_empty() {
+            let mut ports_col = col().key("adjacent-discovered-serials").w_full().gap(4.0);
+            let ports: Vec<&String> = state.discovered_serial_ports.iter().take(6).collect();
+            for (row_idx, chunk) in ports.chunks(3).enumerate() {
+                let mut ports_row = row()
+                    .key(format!("adjacent-discovered-serials-row-{row_idx}"))
+                    .w_full()
+                    .gap(6.0);
+                for (col_idx, port_name) in chunk.iter().enumerate() {
+                    let idx = row_idx * 3 + col_idx;
+                    let picked = (*port_name).clone();
+                    ports_row = ports_row.child(
+                        el().key(format!("adjacent-discovered-serial-{idx}"))
+                            .role("button")
+                            .label(format!("选择串口 {port_name}"))
+                            .shrink()
+                            .min_w(0.0)
+                            .px(8.0)
+                            .py(3.0)
+                            .radius(4.0)
+                            .fill(tokens.surface_bg)
+                            .border(1.0, tokens.border_hairline)
+                            .hover_fill(tokens.hover_bg)
+                            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                if let Some(modal) =
+                                    app.app_state.shell_ui.adjacent_session.as_mut()
+                                {
+                                    modal.serial_port_edit = rune::TextEdit::new(&picked);
+                                    modal.error = None;
+                                }
+                                tx.instant();
+                            })
+                            .child(
+                                text((*port_name).clone())
+                                    .font(TextStyle::new(10.5, 500.0).mono())
+                                    .color(tokens.terminal_fg)
+                                    .truncate()
+                                    .single_line(),
+                            ),
+                    );
+                }
+                ports_col = ports_col.child(ports_row);
+            }
+            port_col = port_col.child(ports_col);
+        }
+
+        form = form
+            .child(field("串口名称", port_col, tokens))
             .child(field("波特率", baud_input, tokens))
             .child(field("数据位", bits_row, tokens))
             .child(field("校验位", parity_row, tokens))
@@ -735,71 +1304,172 @@ pub fn build_adjacent_session_modal(
                     .color(tokens.fg_muted),
             );
 
+        if let Some(notice) = state.notice.as_ref() {
+            form = form.child(
+                text(notice.clone())
+                    .w_full()
+                    .font(TextStyle::new(11.0, 400.0))
+                    .color(tokens.fg_secondary)
+                    .wrap(),
+            );
+        }
         if let Some(error) = state.error.as_ref() {
             form = form.child(
                 text(error.clone())
                     .key(ADJACENT_SERIAL_ERROR_KEY)
-                    .color(tokens.err_fg),
+                    .w_full()
+                    .color(tokens.err_fg)
+                    .wrap(),
             );
         }
 
-        form.child(
-            row()
-                .key("adjacent-serial-actions")
-                .w_full()
-                .gap(8.0)
-                .justify_end()
-                .child(
-                    el().key(ADJACENT_CANCEL_BTN_KEY)
-                        .role("button")
-                        .label("取消")
-                        .px(10.0)
-                        .py(6.0)
-                        .radius(5.0)
-                        .fill(tokens.chrome_bg)
-                        .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
-                            app.app_state.shell_ui.adjacent_session = None;
-                            tx.instant();
-                        })
-                        .child(text("取消").color(tokens.fg_secondary)),
-                )
-                .child(
-                    el().key(ADJACENT_SERIAL_OPEN_BTN_KEY)
-                        .role("button")
-                        .label("打开串口终端")
-                        .px(10.0)
-                        .py(6.0)
-                        .radius(5.0)
-                        .fill(tokens.btn_primary_bg)
-                        .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
-                            let result = match app.app_state.shell_ui.adjacent_session.as_ref() {
-                                Some(modal) => modal.build_serial_config(),
-                                None => return,
-                            };
-                            match result {
-                                Ok(config) => {
-                                    app.dispatch_input(TickInput::OpenSerial(config), tx);
-                                }
-                                Err(err) => {
-                                    if let Some(modal) =
-                                        app.app_state.shell_ui.adjacent_session.as_mut()
-                                    {
-                                        modal.error = Some(err);
-                                    }
-                                    tx.instant();
-                                }
+        form
+    };
+
+    let save_btn = el()
+        .key(ADJACENT_SAVE_BTN_KEY)
+        .role("button")
+        .label("保存配置")
+        .px(10.0)
+        .py(6.0)
+        .radius(5.0)
+        .fill(tokens.chrome_bg)
+        .border(1.0, tokens.border_hairline)
+        .hover_fill(tokens.hover_bg)
+        .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+            let built = match app.app_state.shell_ui.adjacent_session.as_ref() {
+                Some(modal) => modal.build_saved_session(),
+                None => return,
+            };
+            match built {
+                Ok(session) => {
+                    app.dispatch_input(
+                        TickInput::Command(AppCommand::SaveAdjacentSession { session }),
+                        tx,
+                    );
+                }
+                Err(err) => {
+                    if let Some(modal) = app.app_state.shell_ui.adjacent_session.as_mut() {
+                        modal.error = Some(err);
+                    }
+                    tx.instant();
+                }
+            }
+        })
+        .child(text("保存配置").color(tokens.terminal_fg));
+
+    let footer = if state.mode == AdjacentSessionMode::Container {
+        row()
+            .key("adjacent-container-actions")
+            .w_full()
+            .px(16.0)
+            .py(12.0)
+            .gap(8.0)
+            .items_center()
+            .child(save_btn)
+            .child(spacer())
+            .child(
+                el().key(ADJACENT_CANCEL_BTN_KEY)
+                    .role("button")
+                    .label("取消")
+                    .px(10.0)
+                    .py(6.0)
+                    .radius(5.0)
+                    .fill(tokens.chrome_bg)
+                    .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+                        app.app_state.shell_ui.adjacent_session = None;
+                        tx.instant();
+                    })
+                    .child(text("取消").color(tokens.fg_secondary)),
+            )
+            .child(
+                el().key(ADJACENT_OPEN_CONTAINER_BTN_KEY)
+                    .role("button")
+                    .label("打开容器终端")
+                    .px(10.0)
+                    .py(6.0)
+                    .radius(5.0)
+                    .fill(tokens.btn_primary_bg)
+                    .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+                        let result = match app.app_state.shell_ui.adjacent_session.as_ref() {
+                            Some(modal) => modal.build_container_config(),
+                            None => return,
+                        };
+                        match result {
+                            Ok(config) => {
+                                app.dispatch_input(TickInput::OpenContainerExec(config), tx);
                             }
-                        })
-                        .child(text("打开串口终端").color(tokens.btn_primary_fg)),
-                ),
-        )
+                            Err(err) => {
+                                if let Some(modal) =
+                                    app.app_state.shell_ui.adjacent_session.as_mut()
+                                {
+                                    modal.error = Some(err);
+                                }
+                                tx.instant();
+                            }
+                        }
+                    })
+                    .child(text("打开容器终端").color(tokens.btn_primary_fg)),
+            )
+    } else {
+        row()
+            .key("adjacent-serial-actions")
+            .w_full()
+            .px(16.0)
+            .py(12.0)
+            .gap(8.0)
+            .items_center()
+            .child(save_btn)
+            .child(spacer())
+            .child(
+                el().key(ADJACENT_CANCEL_BTN_KEY)
+                    .role("button")
+                    .label("取消")
+                    .px(10.0)
+                    .py(6.0)
+                    .radius(5.0)
+                    .fill(tokens.chrome_bg)
+                    .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+                        app.app_state.shell_ui.adjacent_session = None;
+                        tx.instant();
+                    })
+                    .child(text("取消").color(tokens.fg_secondary)),
+            )
+            .child(
+                el().key(ADJACENT_SERIAL_OPEN_BTN_KEY)
+                    .role("button")
+                    .label("打开串口终端")
+                    .px(10.0)
+                    .py(6.0)
+                    .radius(5.0)
+                    .fill(tokens.btn_primary_bg)
+                    .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+                        let result = match app.app_state.shell_ui.adjacent_session.as_ref() {
+                            Some(modal) => modal.build_serial_config(),
+                            None => return,
+                        };
+                        match result {
+                            Ok(config) => {
+                                app.dispatch_input(TickInput::OpenSerial(config), tx);
+                            }
+                            Err(err) => {
+                                if let Some(modal) =
+                                    app.app_state.shell_ui.adjacent_session.as_mut()
+                                {
+                                    modal.error = Some(err);
+                                }
+                                tx.instant();
+                            }
+                        }
+                    })
+                    .child(text("打开串口终端").color(tokens.btn_primary_fg)),
+            )
     };
 
     let body = body.key("adjacent-session-body");
     let header = col()
         .key("adjacent-header")
         .w_full()
-        .shrink()
         .gap(8.0)
         .px(16.0)
         .py(14.0)
@@ -826,7 +1496,9 @@ pub fn build_adjacent_session_modal(
     let scroll_body = col()
         .key("adjacent-session-scroll")
         .w_full()
-        .max_h(440.0)
+        .shrink()
+        .min_h(0.0)
+        .max_h(380.0)
         .px(16.0)
         .py(10.0)
         .scroll(ScrollSpec {
@@ -837,6 +1509,8 @@ pub fn build_adjacent_session_modal(
         .key(ADJACENT_MODAL_KEY)
         .w(520.0)
         .max_w(520.0)
+        .shrink()
+        .min_h(0.0)
         .max_h(620.0)
         .radius(12.0)
         .fill(tokens.elevated_bg)
@@ -844,7 +1518,9 @@ pub fn build_adjacent_session_modal(
         .clip_soft(12.0)
         .child(header)
         .child(el().w_full().h(1.0).fill(tokens.border_hairline))
-        .child(scroll_body);
+        .child(scroll_body)
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(footer);
 
     push_centered_modal_opts(
         "vard-adjacent-session",

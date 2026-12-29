@@ -1,11 +1,20 @@
 //! Cross-platform OS sleep/wake and network route-change monitor (`ssh-core`).
 //!
 //! Runs on a dedicated background thread with a bounded channel and waker callback so the Rune
-//! GPU UI thread never performs blocking OS/network queries (Red Line #4). The platform adapter
-//! is a bounded polling detector that combines wall-clock vs monotonic skew (and timer overshoot)
-//! to detect sleep/resume with a default-route local-address probe (UDP `connect` without sending
-//! packets) to detect Wi-Fi / VPN route changes. Tests inject synthetic events through
-//! [`NetworkRecoveryFeed::inject`] for deterministic behavior.
+//! GPU UI thread never performs blocking OS/network queries (Red Line #4).
+//!
+//! Cross-platform mechanism:
+//! - Windows: native `NotifyIpInterfaceChange` and `PowerRegisterSuspendResumeNotification`
+//!   callbacks push immediate route/power-resume events from OS notifications.
+//! - Linux/Android: a native `NETLINK_ROUTE` socket subscription pushes route/interface changes.
+//! - macOS/BSD: a native `PF_ROUTE` routing socket pushes route/interface changes.
+//! - All platforms additionally run a bounded `500ms` wall-clock-vs-monotonic detector (timer
+//!   overshoot catches sleep/wake) and a packet-free UDP default-route probe as a fail-safe if
+//!   native registration is unavailable. This keeps Unix/macOS recovery immediate for network
+//!   changes and bounded to one tick after wake without adding synchronous work to the UI thread.
+//!
+//! Tests inject synthetic events through [`NetworkRecoveryFeed::inject`] for deterministic
+//! behavior.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -169,10 +178,9 @@ pub struct NetworkRecoveryMonitor {
 
 #[cfg(windows)]
 struct NativeOsNotifications {
-    _context: Box<NativeNotificationContext>,
+    context_ptr: *mut NativeNotificationContext,
     interface_handle: HANDLE,
     power_handle: isize,
-    _power_parameters: DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS,
 }
 
 #[cfg(windows)]
@@ -187,14 +195,16 @@ impl NativeOsNotifications {
         tx: SyncSender<NetworkRecoveryEvent>,
         wake: Arc<dyn Fn() + Send + Sync>,
     ) -> Option<Self> {
-        let mut context = Box::new(NativeNotificationContext { tx, wake });
-        let context_ptr = (&mut *context as *mut NativeNotificationContext).cast::<c_void>();
+        let context_ptr = Box::into_raw(Box::new(NativeNotificationContext { tx, wake }));
+        let context_void = context_ptr.cast::<c_void>();
         let mut interface_handle: HANDLE = null_mut();
+        // SAFETY: `context_ptr` is heap-allocated and kept alive until after
+        // `CancelMibChangeNotify2` synchronously unregisters `interface_handle` in `Drop`.
         let interface_status = unsafe {
             NotifyIpInterfaceChange(
                 AF_UNSPEC,
                 Some(native_interface_changed),
-                context_ptr.cast_const(),
+                context_void.cast_const(),
                 false,
                 &mut interface_handle,
             )
@@ -202,9 +212,11 @@ impl NativeOsNotifications {
 
         let mut power_parameters = DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS {
             Callback: Some(native_power_changed),
-            Context: context_ptr,
+            Context: context_void,
         };
         let mut power_handle: *mut c_void = null_mut();
+        // SAFETY: Win32 copies `power_parameters` during registration; `context_ptr` remains
+        // valid until after `PowerUnregisterSuspendResumeNotification` completes in `Drop`.
         let power_status = unsafe {
             PowerRegisterSuspendResumeNotification(
                 DEVICE_NOTIFY_CALLBACK,
@@ -214,10 +226,14 @@ impl NativeOsNotifications {
         };
 
         if interface_status != NO_ERROR && power_status != NO_ERROR {
+            // SAFETY: Neither Win32 callback registered, so `context_ptr` is uniquely owned here.
+            unsafe {
+                drop(Box::from_raw(context_ptr));
+            }
             return None;
         }
         Some(Self {
-            _context: context,
+            context_ptr,
             interface_handle: if interface_status == NO_ERROR {
                 interface_handle
             } else {
@@ -228,7 +244,6 @@ impl NativeOsNotifications {
             } else {
                 0
             },
-            _power_parameters: power_parameters,
         })
     }
 }
@@ -237,14 +252,26 @@ impl NativeOsNotifications {
 impl Drop for NativeOsNotifications {
     fn drop(&mut self) {
         if !self.interface_handle.is_null() {
+            // SAFETY: `interface_handle` was returned by `NotifyIpInterfaceChange`; Win32 blocks
+            // until any in-flight `native_interface_changed` callback finishes before returning.
             unsafe {
                 let _ = CancelMibChangeNotify2(self.interface_handle);
             }
         }
         if self.power_handle != 0 {
+            // SAFETY: `power_handle` was returned by `PowerRegisterSuspendResumeNotification`;
+            // Win32 blocks until any in-flight `native_power_changed` callback finishes.
             unsafe {
                 let _ = PowerUnregisterSuspendResumeNotification(self.power_handle);
             }
+        }
+        if !self.context_ptr.is_null() {
+            // SAFETY: Both Win32 notifications have been unregistered above, so no callback can
+            // dereference `context_ptr` again and reclaiming the `Box` is sound.
+            unsafe {
+                drop(Box::from_raw(self.context_ptr));
+            }
+            self.context_ptr = null_mut();
         }
     }
 }
@@ -255,6 +282,8 @@ unsafe extern "system" fn native_interface_changed(
     _row: *const MIB_IPINTERFACE_ROW,
     _notification_type: MIB_NOTIFICATION_TYPE,
 ) {
+    // SAFETY: Registered with `Box::into_raw(NativeNotificationContext)` which stays alive and
+    // immutable (`Sync`) until after `CancelMibChangeNotify2` returns in `Drop`.
     if let Some(context) = unsafe { context.cast::<NativeNotificationContext>().as_ref() }
         && context
             .tx
@@ -273,8 +302,14 @@ unsafe extern "system" fn native_power_changed(
     notification_type: u32,
     _setting: *const c_void,
 ) -> u32 {
-    if matches!(notification_type, 0x12 | 0x07)
-        && let Some(context) = unsafe { context.cast::<NativeNotificationContext>().as_ref() }
+    const PBT_APMRESUMESUSPEND: u32 = 0x07;
+    const PBT_APMRESUMEAUTOMATIC: u32 = 0x12;
+    // SAFETY: Registered with `Box::into_raw(NativeNotificationContext)` which stays alive and
+    // immutable (`Sync`) until after `PowerUnregisterSuspendResumeNotification` returns in `Drop`.
+    if matches!(
+        notification_type,
+        PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND
+    ) && let Some(context) = unsafe { context.cast::<NativeNotificationContext>().as_ref() }
         && context
             .tx
             .try_send(NetworkRecoveryEvent::power_resume())
@@ -283,6 +318,171 @@ unsafe extern "system" fn native_power_changed(
         (context.wake)();
     }
     0
+}
+
+#[cfg(unix)]
+struct UnixRouteNotifications {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+#[cfg(unix)]
+impl Drop for UnixRouteNotifications {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn register_unix_route_notifications(
+    tx: SyncSender<NetworkRecoveryEvent>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+) -> Option<UnixRouteNotifications> {
+    let (fd, detail) = open_unix_route_socket()?;
+    let timeout = libc::timeval {
+        tv_sec: 0,
+        tv_usec: 100_000,
+    };
+    // SAFETY: `fd` is a valid owned socket descriptor and `&timeout` points to an initialized
+    // `libc::timeval` with matching size.
+    let timeout_ok = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&timeout as *const libc::timeval).cast(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        )
+    } == 0;
+    if !timeout_ok {
+        // SAFETY: `fd` is owned exclusively here and closed exactly once on error.
+        unsafe {
+            libc::close(fd);
+        }
+        return None;
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_for_thread = Arc::clone(&stop);
+    let thread = std::thread::Builder::new()
+        .name("vard-net-route-notify".to_owned())
+        .spawn(move || {
+            let mut buffer = [0u8; 4096];
+            while !stop_for_thread.load(Ordering::Acquire) {
+                // SAFETY: `fd` is an open owned socket and `buffer` is valid for `buffer.len()` bytes.
+                let read = unsafe { libc::recv(fd, buffer.as_mut_ptr().cast(), buffer.len(), 0) };
+                if stop_for_thread.load(Ordering::Acquire) {
+                    break;
+                }
+                if read > 0 {
+                    if tx
+                        .try_send(NetworkRecoveryEvent::network_changed(detail))
+                        .is_ok()
+                    {
+                        wake();
+                    }
+                    continue;
+                }
+                if read == 0 {
+                    break;
+                }
+                match std::io::Error::last_os_error().raw_os_error() {
+                    Some(code)
+                        if code == libc::EINTR
+                            || code == libc::EAGAIN
+                            || code == libc::EWOULDBLOCK =>
+                    {
+                        continue;
+                    }
+                    _ => break,
+                }
+            }
+            // SAFETY: `fd` was moved exclusively into this thread and is closed once on exit.
+            unsafe {
+                libc::close(fd);
+            }
+        })
+        .ok()?;
+    Some(UnixRouteNotifications {
+        stop,
+        thread: Some(thread),
+    })
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn open_unix_route_socket() -> Option<(std::os::raw::c_int, &'static str)> {
+    // SAFETY: Standard POSIX `socket` syscall with valid Netlink constants.
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_RAW | libc::SOCK_CLOEXEC,
+            libc::NETLINK_ROUTE,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    // SAFETY: `libc::sockaddr_nl` is a plain C struct whose zeroed representation is valid.
+    let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+    const RTMGRP_IPV4_ROUTE: u32 = 0x40;
+    const RTMGRP_IPV6_ROUTE: u32 = 0x400;
+    addr.nl_groups = (libc::RTMGRP_LINK | libc::RTMGRP_IPV4_IFADDR | libc::RTMGRP_IPV6_IFADDR)
+        as u32
+        | RTMGRP_IPV4_ROUTE
+        | RTMGRP_IPV6_ROUTE;
+    // SAFETY: `fd` is a valid socket and `&addr` points to an initialized `sockaddr_nl`.
+    let bind_result = unsafe {
+        libc::bind(
+            fd,
+            (&addr as *const libc::sockaddr_nl).cast(),
+            std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        )
+    };
+    if bind_result != 0 {
+        // SAFETY: `fd` is owned exclusively here and closed once on bind failure.
+        unsafe {
+            libc::close(fd);
+        }
+        return None;
+    }
+    Some((fd, "Linux netlink route notification"))
+}
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+fn open_unix_route_socket() -> Option<(std::os::raw::c_int, &'static str)> {
+    // SAFETY: Standard POSIX `socket` syscall with valid `PF_ROUTE` constants.
+    let fd = unsafe { libc::socket(libc::PF_ROUTE, libc::SOCK_RAW, libc::AF_UNSPEC) };
+    if fd < 0 {
+        return None;
+    }
+    Some((fd, "Unix routing socket notification"))
+}
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+fn open_unix_route_socket() -> Option<(std::os::raw::c_int, &'static str)> {
+    None
 }
 
 impl NetworkRecoveryMonitor {
@@ -312,6 +512,11 @@ impl NetworkRecoveryMonitor {
             .spawn(move || {
                 #[cfg(windows)]
                 let _native_notifications = NativeOsNotifications::register(
+                    tx_for_thread.clone(),
+                    Arc::clone(&wake_for_thread),
+                );
+                #[cfg(unix)]
+                let _native_notifications = register_unix_route_notifications(
                     tx_for_thread.clone(),
                     Arc::clone(&wake_for_thread),
                 );
@@ -414,6 +619,23 @@ fn current_route_signature() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    #[test]
+    fn linux_netlink_route_notification_watcher_registers_and_drops_promptly() {
+        let (tx, _rx) = sync_channel(4);
+        let started = Instant::now();
+        let native = register_unix_route_notifications(tx, Arc::new(|| {}));
+        assert!(
+            native.is_some(),
+            "Linux netlink route socket watcher should initialize without root"
+        );
+        drop(native);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "dropping route notification watcher must join promptly"
+        );
+    }
 
     #[test]
     fn detector_emits_power_resume_on_wall_clock_skew_and_route_changes_only_on_change() {

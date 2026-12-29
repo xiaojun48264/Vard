@@ -102,11 +102,13 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "regex",
+ "rustix",
  "semver",
  "serde",
  "serde_json",
  "thiserror",
  "vt-core",
+ "windows-sys 0.61.2",
  "zeroize",
 ]
 
@@ -4894,6 +4896,7 @@ dependencies = [
  "feature-terminal-surface",
  "futures-util",
  "hex",
+ "libc",
  "parking_lot",
  "plugin-runtime",
  "rand 0.10.5",
@@ -4930,6 +4933,7 @@ dependencies = [
  "base64 0.22.1",
  "glob",
  "keyring",
+ "libc",
  "parking_lot",
  "rand 0.8.8",
  "serde",

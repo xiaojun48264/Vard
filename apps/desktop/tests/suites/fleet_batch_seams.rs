@@ -520,19 +520,30 @@ fn fleet_results_track_expansion_cancel_and_diff() {
             stderr_truncated: false,
         });
     }
-    model.toggle_output(1);
-    assert!(model.output_expanded(1));
-    model.toggle_output(1);
-    assert!(!model.output_expanded(1));
+    model.toggle_output(HostId(1));
+    assert!(model.output_expanded(HostId(1)));
+    model.toggle_output(HostId(1));
+    assert!(!model.output_expanded(HostId(1)));
     model.choose_diff_host(HostId(1));
+    assert_eq!(model.diff_anchor(), Some(HostId(1)));
+    assert_eq!(
+        model.diff_pair(),
+        None,
+        "first diff click must select anchor without rendering degenerate A vs A diff"
+    );
     model.choose_diff_host(HostId(2));
-    assert_eq!(model.diff_pair(), Some((1, 2)));
+    assert_eq!(model.diff_anchor(), None);
+    assert_eq!(model.diff_pair(), Some((HostId(1), HostId(2))));
     assert_eq!(model.diff_mode(), rune_kit::diff::DiffMode::Split);
     model.toggle_diff_mode();
     assert_eq!(model.diff_mode(), rune_kit::diff::DiffMode::Unified);
     let (left, right) = model.diff_text().expect("diff pair resolves");
     assert!(left.contains("connections=42"));
     assert!(right.contains("connections=41"));
+    model.clear();
+    assert!(model.rows().is_empty());
+    assert_eq!(model.diff_pair(), None);
+    assert_eq!(model.diff_anchor(), None);
 }
 
 type SceneCase = (fn(&mut DesktopApp), bool);
@@ -745,4 +756,40 @@ fn fleet_panel_layout_renders_hosts_results_and_light_theme_contrast() {
             );
         }
     }
+}
+
+#[test]
+fn fleet_confirm_modal_is_security_modal_and_traps_paste_ime_and_escape() {
+    let mut app = DesktopApp::new_loopback();
+    app.step_tick_for_test(0.0);
+    app.app_state.fleet_ui.pending_request = Some(ssh_core::FleetBatchRequest::new(
+        "rm -rf /tmp/test",
+        Vec::new(),
+        2,
+        std::time::Duration::from_secs(10),
+        64 * 1024,
+    ));
+    assert!(app.app_state.has_security_modal());
+    assert!(app.app_state.has_blocking_modal());
+    assert!(app.app_state.has_escape_capturing_modal());
+
+    app.app_state
+        .push_input(TickInput::Paste("echo leaked-paste\n".to_owned()));
+    app.app_state
+        .push_input(TickInput::ImeCommit("echo leaked-ime\n".to_owned()));
+    app.step_tick_for_test(0.1);
+    assert!(
+        app.app_state.fleet_ui.pending_request.is_some(),
+        "paste and IME must not confirm or close Fleet confirm modal"
+    );
+
+    app.app_state.push_input(TickInput::Key {
+        key: vt_core::TerminalKey::Escape,
+        mods: vt_core::TerminalModifiers::default(),
+    });
+    app.step_tick_for_test(0.2);
+    assert!(
+        app.app_state.fleet_ui.pending_request.is_none(),
+        "Escape must dismiss Fleet confirm modal cleanly"
+    );
 }

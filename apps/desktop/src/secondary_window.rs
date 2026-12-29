@@ -15,7 +15,7 @@ use crate::tick::TickInput;
 use crate::ui_overlays::{ContextMenuAction, ContextMenuEntry, ContextMenuState};
 use crate::{
     DesktopApp, ENV_STATUS_CUE_KEY, build_broadcast_banner, build_environment_warning_bar_for_pane,
-    build_environment_warning_stripe, build_split_tree, build_vault_lock_screen, on_ime, on_key,
+    build_environment_warning_stripe, build_split_tree, build_vault_lock_screen, on_ime,
 };
 
 pub const DETACHED_WINDOW_SIZE: (f32, f32) = (960.0, 640.0);
@@ -135,11 +135,19 @@ fn detached_on_key(app: &mut DesktopApp, event: &KeyEvent, tx: &mut Tx) -> bool 
     if let Some(window_id) = tx.window_key().and_then(parse_detached_window_key) {
         ensure_detached_window_pane_focused(app, window_id, tx);
     }
-    on_key(app, event, tx)
+    crate::on_key_with_scope(app, event, tx, true)
 }
 
 fn detached_on_key_capture(app: &mut DesktopApp, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if tx.text_focused() {
+    let agent_sign_modal = app.app_state.auth_dialog.is_agent_sign_request_open();
+    // Only bypass focused text inputs on Escape for modals actually rendered inside a detached
+    // window (`danger_dialog`, `auth_dialog`, `context_menu`) so Escape never silently dismisses
+    // an invisible main-window modal.
+    let escape_on_detached_modal = event.key == rune::Key::Escape
+        && (app.app_state.danger_dialog.is_open()
+            || app.app_state.auth_dialog.is_open()
+            || app.app_state.shell_ui.context_menu.is_some());
+    if tx.text_focused() && !escape_on_detached_modal && !agent_sign_modal {
         return false;
     }
     detached_on_key(app, event, tx)
@@ -437,31 +445,33 @@ pub fn build_detached_window_view(
     });
 
     if window_owns_focus {
-        let auth_host_label = app
-            .app_state
-            .auth_dialog
-            .active_host_id()
-            .map(|hid| app.host.resolve_host_label(hid))
-            .or_else(|| focused_summary.map(|s| s.host_label.clone()))
-            .unwrap_or_else(|| "SSH 主机".to_owned());
-        let auth_env = app
-            .app_state
-            .auth_dialog
-            .active_host_id()
-            .map(|hid| app.host.resolve_host_environment(hid))
-            .or_else(|| focused_summary.map(|s| s.environment))
-            .unwrap_or(app_kernel::Environment::Dev);
-        crate::auth_dialog::build_auth_dialog(
-            &app.app_state.auth_dialog,
-            &auth_host_label,
-            auth_env,
-            &tokens,
-            |app: &mut DesktopApp| &mut app.app_state.auth_dialog,
-            |app: &mut DesktopApp, action| {
-                app.dispatch_input_no_tx(TickInput::AuthDialog(action));
-            },
-            &mut overlays,
-        );
+        if !app.app_state.danger_dialog.is_open() {
+            let auth_host_label = app
+                .app_state
+                .auth_dialog
+                .active_host_id()
+                .map(|hid| app.host.resolve_host_label(hid))
+                .or_else(|| focused_summary.map(|s| s.host_label.clone()))
+                .unwrap_or_else(|| "SSH 主机".to_owned());
+            let auth_env = app
+                .app_state
+                .auth_dialog
+                .active_host_id()
+                .map(|hid| app.host.resolve_host_environment(hid))
+                .or_else(|| focused_summary.map(|s| s.environment))
+                .unwrap_or(app_kernel::Environment::Dev);
+            crate::auth_dialog::build_auth_dialog(
+                &app.app_state.auth_dialog,
+                &auth_host_label,
+                auth_env,
+                &tokens,
+                |app: &mut DesktopApp| &mut app.app_state.auth_dialog,
+                |app: &mut DesktopApp, action| {
+                    app.dispatch_input_no_tx(TickInput::AuthDialog(action));
+                },
+                &mut overlays,
+            );
+        }
         crate::danger_dialog::build_danger_dialog(
             &app.app_state.danger_dialog,
             &tokens,
@@ -510,7 +520,7 @@ fn build_detached_footer(
         row()
             .key(ENV_STATUS_CUE_KEY)
             .role("status")
-            .label(format!("Focused environment: {}", tokens.status_prompt))
+            .label(format!("当前环境：{}", tokens.status_prompt))
             .gap(6.0)
             .items_center()
             .child(el().size(6.0, 6.0).radius(3.0).fill(env_badge.dot))

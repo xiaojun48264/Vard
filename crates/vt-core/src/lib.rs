@@ -17,8 +17,10 @@ mod worker;
 
 pub use control_mode::{
     TMUX_CONTROL_MAX_LINE_BYTES, TMUX_CONTROL_SEND_KEYS_CHUNK_BYTES, TmuxControlEvent,
-    TmuxControlParser, encode_resize_pane, encode_send_keys_bytes, encode_send_signal,
-    parse_tmux_layout_pane_ids, unescape_tmux_output,
+    TmuxControlParser, TmuxLayoutNode, TmuxLayoutSplitStep, TmuxSplitDirection, encode_resize_pane,
+    encode_send_keys_bytes, encode_send_signal, parse_tmux_layout_pane_ids,
+    parse_tmux_layout_splits, parse_tmux_layout_tree, plan_tmux_layout_splits,
+    unescape_tmux_output,
 };
 pub use ffi::{encode_paste, is_paste_safe};
 pub use keys::{KeyEncoder, TerminalKey, TerminalModifiers};
@@ -28,7 +30,7 @@ pub use mouse::{
 };
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
 use bytes::Bytes;
@@ -430,6 +432,29 @@ pub struct TerminalBridge {
     pub tx_pty_input: mpsc::Sender<PtyOutbound>,
     /// VT Worker -> UI semantic event channel.
     pub rx_vt_events: Receiver<VtEffectEvent>,
+}
+
+impl TerminalBridge {
+    /// Atomically takes the latest dirty `RenderSnapshot` without deep-cloning under the lock
+    /// (ADR-0001).
+    ///
+    /// Performs a lock-free fast path when clean, then clears `dirty` while holding `snapshot`
+    /// so a concurrent worker publish can never leave `dirty == true` over an emptied
+    /// `RenderSnapshot::default()` slot.
+    pub fn take_dirty_snapshot(&self) -> Option<RenderSnapshot> {
+        if !self.dirty.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut guard = self.snapshot.lock();
+        if !self.dirty.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        let snap = std::mem::take(&mut *guard);
+        if snap.cols == 0 || snap.rows == 0 || snap.grid.rows.is_empty() {
+            return None;
+        }
+        Some(snap)
+    }
 }
 
 /// Initial geometry and palette configuration for a VT Worker.

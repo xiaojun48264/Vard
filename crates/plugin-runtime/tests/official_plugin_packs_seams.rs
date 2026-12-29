@@ -118,7 +118,40 @@ fn bundled_official_packs_have_valid_manifests_minimal_capabilities_and_pending_
         );
         assert!(pack.source.as_deref().is_some_and(|src| !src.is_empty()));
         match manifest.capabilities[0] {
-            PluginCapability::HostProvider => host_providers += 1,
+            PluginCapability::HostProvider => {
+                host_providers += 1;
+                assert!(
+                    manifest.name.contains("清单"),
+                    "official cloud inventory pack `{}` must be named as an inventory importer, got `{}`",
+                    manifest.id,
+                    manifest.name
+                );
+                assert!(
+                    !manifest.name.contains("发现"),
+                    "official cloud inventory pack `{}` must not claim live cloud discovery: `{}`",
+                    manifest.id,
+                    manifest.name
+                );
+                assert!(
+                    manifest.description.contains("本地只读")
+                        && manifest.description.contains("不调用"),
+                    "official cloud inventory pack `{}` description must state local read-only inventory semantics: `{}`",
+                    manifest.id,
+                    manifest.description
+                );
+                let source = pack.source.as_deref().expect("official source");
+                assert!(
+                    source.contains(&format!("name: \"{}\"", manifest.name)),
+                    "official cloud inventory pack `{}` JS metadata must match manifest name `{}`",
+                    manifest.id,
+                    manifest.name
+                );
+                assert!(
+                    !source.contains("发现"),
+                    "official cloud inventory pack `{}` must not claim live discovery in metadata",
+                    manifest.id
+                );
+            }
             PluginCapability::LogHighlighter => log_highlighters += 1,
             PluginCapability::AutoExpect => auto_expects += 1,
             other => panic!("unexpected capability {other:?} on official pack"),
@@ -202,6 +235,12 @@ fn official_host_providers_project_read_only_hosts_from_credential_free_inventor
         assert_eq!(staging.environment, Environment::Staging);
         assert_eq!(staging.port, 22, "blank port must default to 22");
         assert_eq!(staging.group_name.as_deref(), Some("预发集群"));
+
+        // Without injected local inventory the pack is a passive offline projection (zero hosts).
+        let empty_ctx = HostProviderContext::new(input.provider_id.clone(), 1_700_000_000);
+        let empty = evaluate_host_provider(input, &empty_ctx, VmLimits::default());
+        assert!(empty.error.is_none());
+        assert!(empty.hosts.is_empty());
     }
 
     // Disabling a pack removes it from trusted provider inputs deterministically.
@@ -548,4 +587,86 @@ fn official_host_providers_receive_runtime_supplied_inventory_configs() {
     assert_eq!(results[0].hosts.len(), 1);
     assert_eq!(results[0].hosts[0].alias, "cloud-web-01");
     assert!(results[0].hosts[0].tags.contains(&"ap-east-1".to_owned()));
+}
+
+#[test]
+fn official_cloud_packs_parse_native_cli_json_exports_offline() {
+    let mut runtime = PluginRuntime::new(PluginRuntimeConfig::default()).expect("boot runtime");
+    for id in [
+        "official-aws-ec2-hosts",
+        "official-alibaba-ecs-hosts",
+        "official-tailscale-hosts",
+        "official-k8s-nodes-hosts",
+    ] {
+        enable_official_pack(&mut runtime, id);
+    }
+    let inputs = runtime.trusted_host_provider_inputs();
+    let results = evaluate_host_providers_with_configs(
+        &inputs,
+        1_700_000_000,
+        VmLimits::default(),
+        |input| {
+            let mut config = std::collections::BTreeMap::new();
+            let payload = match input.provider_id.as_str() {
+                "official-aws-ec2-hosts" => {
+                    r#"{"Reservations":[{"Instances":[{"InstanceId":"i-123","PrivateIpAddress":"10.1.0.10","Placement":{"AvailabilityZone":"ap-east-1a"},"Tags":[{"Key":"Name","Value":"aws-prod-api"},{"Key":"Environment","Value":"prod"}]}]}]}"#
+                }
+                "official-alibaba-ecs-hosts" => {
+                    r#"{"Instances":{"Instance":[{"InstanceId":"i-bp1","InstanceName":"ecs-stg-01","RegionId":"cn-hangzhou","VpcAttributes":{"PrivateIpAddress":{"IpAddress":["172.16.0.9"]}},"Tags":{"Tag":[{"TagKey":"env","TagValue":"staging"}]}}]}}"#
+                }
+                "official-tailscale-hosts" => {
+                    r#"{"Peer":{"nodekey:1":{"HostName":"ts-prod-db","TailscaleIPs":["100.64.0.8"],"Tags":["tag:prod","tag:db"]}}}"#
+                }
+                "official-k8s-nodes-hosts" => {
+                    r#"{"items":[{"metadata":{"name":"k8s-worker-01","labels":{"environment":"prod","topology.kubernetes.io/zone":"az-1"}},"status":{"addresses":[{"type":"InternalIP","address":"10.244.1.5"}]}}]}"#
+                }
+                _ => "",
+            };
+            config.insert("inventory".to_owned(), payload.to_owned());
+            config
+        },
+    );
+    assert_eq!(results.len(), 4);
+    for res in &results {
+        assert!(
+            res.error.is_none(),
+            "provider `{}` failed: {:?}",
+            res.provider_id,
+            res.error
+        );
+        assert_eq!(
+            res.hosts.len(),
+            1,
+            "provider `{}` expected 1 parsed host",
+            res.provider_id
+        );
+    }
+    let by_id = |id: &str| {
+        results
+            .iter()
+            .find(|r| r.provider_id == id)
+            .expect("provider")
+            .hosts[0]
+            .clone()
+    };
+    assert_eq!(by_id("official-aws-ec2-hosts").alias, "aws-prod-api");
+    assert_eq!(
+        by_id("official-aws-ec2-hosts").environment,
+        Environment::Prod
+    );
+    assert_eq!(by_id("official-alibaba-ecs-hosts").alias, "ecs-stg-01");
+    assert_eq!(
+        by_id("official-alibaba-ecs-hosts").environment,
+        Environment::Staging
+    );
+    assert_eq!(by_id("official-tailscale-hosts").hostname, "100.64.0.8");
+    assert_eq!(
+        by_id("official-tailscale-hosts").environment,
+        Environment::Prod
+    );
+    assert_eq!(by_id("official-k8s-nodes-hosts").hostname, "10.244.1.5");
+    assert_eq!(
+        by_id("official-k8s-nodes-hosts").environment,
+        Environment::Prod
+    );
 }

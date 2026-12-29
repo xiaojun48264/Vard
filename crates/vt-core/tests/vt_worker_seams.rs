@@ -1825,7 +1825,7 @@ fn vt_worker_hidden_background_tab_emits_osc133_command_finished_and_wakes_ui() 
 }
 
 #[test]
-fn vt_worker_clear_buffer_clears_scrollback_and_active_viewport() {
+fn vt_worker_clear_buffer_clears_scrollback_and_preserves_active_prompt_line() {
     let (tx_pty_out, rx_pty_out) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
     let (tx_pty_in, _rx_pty_in) = mpsc::channel(32);
     let wakes = Arc::new(AtomicUsize::new(0));
@@ -1845,13 +1845,15 @@ fn vt_worker_clear_buffer_clears_scrollback_and_active_viewport() {
         },
     );
 
-    let lines = (0..18)
+    // 1. Primary screen with scrollback + active shell prompt (`root@xiaojun:~# `).
+    let mut lines = (0..18)
         .map(|i| format!("line-{i:02}"))
         .collect::<Vec<_>>()
         .join("\r\n");
+    lines.push_str("\r\nroot@xiaojun:~# ");
     tx_pty_out
         .try_send(Bytes::from(lines))
-        .expect("send scrollback lines");
+        .expect("send scrollback lines and prompt");
     assert!(wait_until_dirty(
         &worker.bridge.dirty,
         Duration::from_secs(2)
@@ -1859,6 +1861,7 @@ fn vt_worker_clear_buffer_clears_scrollback_and_active_viewport() {
     let before = worker.bridge.snapshot.lock().clone();
     assert!(before.scrollback_len >= 10);
     assert!(before.grid.plain_text().contains("line-17"));
+    assert!(before.grid.plain_text().contains("root@xiaojun:~#"));
 
     worker
         .bridge
@@ -1871,10 +1874,88 @@ fn vt_worker_clear_buffer_clears_scrollback_and_active_viewport() {
     ));
     let after = worker.bridge.snapshot.lock().clone();
     assert_eq!(after.scrollback_len, 0, "ClearBuffer must clear scrollback");
-    assert!(
-        after.grid.plain_text().trim().is_empty(),
-        "ClearBuffer must clear active viewport, got: {:?}",
+    assert_eq!(
+        after.grid.row_text(0).as_deref(),
+        Some("root@xiaojun:~#"),
+        "ClearBuffer must preserve active prompt at row 0, got: {:?}",
         after.grid.plain_text()
+    );
+    assert!(
+        !after.grid.plain_text().contains("line-17"),
+        "ClearBuffer must clear prior viewport lines, got: {:?}",
+        after.grid.plain_text()
+    );
+    assert_eq!(after.grid.cursor.row, 0, "cursor must move to row 0");
+    assert_eq!(
+        after.grid.cursor.col, 16,
+        "cursor column must remain right after `root@xiaojun:~# `"
+    );
+
+    // 2. Soft-wrapped active prompt + command line must preserve all wrapped rows intact.
+    tx_pty_out
+        .try_send(Bytes::from_static(
+            b"\r\nold-output\r\nroot@xiaojun:~# echo 0123456789abcdefghijklmnopqrstuvwxyz",
+        ))
+        .expect("send wrapped command");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::ClearBuffer)
+        .expect("send ClearBuffer on wrapped line");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let wrapped_after = worker.bridge.snapshot.lock().clone();
+    assert_eq!(wrapped_after.scrollback_len, 0);
+    assert!(
+        !wrapped_after.grid.plain_text().contains("old-output"),
+        "prior output above wrapped command must be cleared"
+    );
+    assert_eq!(
+        wrapped_after.grid.row_text(0).as_deref(),
+        Some("root@xiaojun:~# echo 0123456789abcdefghi"),
+        "first row of soft-wrapped prompt/command must stay at row 0"
+    );
+    assert_eq!(
+        wrapped_after.grid.row_text(1).as_deref(),
+        Some("jklmnopqrstuvwxyz"),
+        "continuation row of soft-wrapped prompt/command must stay at row 1"
+    );
+    assert_eq!(wrapped_after.grid.cursor.row, 1);
+    assert_eq!(wrapped_after.grid.cursor.col, 17);
+
+    // 3. When cursor is on an empty line (after `\r\n` with no prompt), viewport becomes blank.
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\r\n"))
+        .expect("advance to blank line");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    worker
+        .bridge
+        .tx_vt_ctrl
+        .send(VtControl::ClearBuffer)
+        .expect("send ClearBuffer on empty cursor line");
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let empty_after = worker.bridge.snapshot.lock().clone();
+    assert_eq!(empty_after.scrollback_len, 0);
+    assert!(
+        empty_after.grid.plain_text().trim().is_empty(),
+        "empty cursor line should yield a blank viewport, got: {:?}",
+        empty_after.grid.plain_text()
+    );
+    assert_eq!(
+        (empty_after.grid.cursor.row, empty_after.grid.cursor.col),
+        (0, 0)
     );
 
     drop(tx_pty_out);
@@ -2272,6 +2353,158 @@ fn vt_worker_osc133_captures_last_command_output_supports_copy_fold_and_prompt_j
         offset_back < offset_prev,
         "ScrollByPrompt(+2) must move forward toward newer prompt (prev={offset_prev}, back={offset_back})"
     );
+
+    drop(tx_pty_out);
+    worker.join();
+}
+
+#[test]
+fn vt_worker_rapid_publish_and_take_never_returns_empty_default_snapshot() {
+    let (tx_pty_out, rx_pty_out) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+    let (tx_pty_in, _rx_pty_in) = mpsc::channel(32);
+
+    let worker = spawn_vt_worker(
+        VtWorkerConfig {
+            cols: 120,
+            rows: 40,
+            visible: true,
+            ..VtWorkerConfig::default()
+        },
+        rx_pty_out,
+        tx_pty_in,
+        || {},
+    );
+
+    let producer = std::thread::spawn(move || {
+        for i in 0..400u32 {
+            let chunk = format!(
+                "root@xiaojun:~# step-{i:04} 0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\r\n"
+            );
+            while tx_pty_out.try_send(Bytes::from(chunk.clone())).is_err() {
+                std::thread::yield_now();
+            }
+            // Pace slightly so worker publishes one snapshot per chunk instead of batching all 32.
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_micros(250) {
+                std::hint::spin_loop();
+            }
+        }
+    });
+
+    let mut taken = 0usize;
+    let mut empty_count = 0usize;
+    let mut saw_final = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !producer.is_finished() || worker.bridge.dirty.load(Ordering::Acquire) || !saw_final {
+        if Instant::now() >= deadline {
+            break;
+        }
+        if let Some(snap) = worker.bridge.take_dirty_snapshot() {
+            taken += 1;
+            if snap.cols == 0 || snap.rows == 0 || snap.grid.rows.is_empty() {
+                empty_count += 1;
+            }
+            if snap.grid.plain_text().contains("step-0399") {
+                saw_final = true;
+            }
+        } else {
+            std::hint::spin_loop();
+        }
+    }
+    producer.join().expect("producer join");
+    worker.join();
+
+    assert!(taken > 0, "expected at least one snapshot consumed");
+    assert_eq!(
+        empty_count, 0,
+        "take_dirty_snapshot must never return an empty RenderSnapshot::default() (got {empty_count} / {taken})"
+    );
+    assert!(
+        saw_final,
+        "take_dirty_snapshot must not lose the final snapshot wakeup"
+    );
+}
+
+#[test]
+fn vt_worker_preserves_colors_across_inverse_ris_and_sync_output() {
+    let (tx_pty_out, rx_pty_out) = mpsc::channel(PTY_OUTPUT_CHANNEL_CAPACITY);
+    let (tx_pty_in, _rx_pty_in) = mpsc::channel(32);
+    let default_fg = Rgb::new(0xED, 0xED, 0xEF);
+    let default_bg = Rgb::new(0x09, 0x09, 0x0B);
+
+    let worker = spawn_vt_worker(
+        VtWorkerConfig {
+            cols: 40,
+            rows: 6,
+            visible: true,
+            default_fg,
+            default_bg,
+            ..VtWorkerConfig::default()
+        },
+        rx_pty_out,
+        tx_pty_in,
+        || {},
+    );
+
+    // 1. SGR 7 inverse cell swaps fg/bg once (not double-swapped).
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1b[7mINV\x1b[0mNORM"))
+        .unwrap();
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let s1 = worker.bridge.snapshot.lock().clone();
+    assert_eq!(s1.grid.default_bg, default_bg);
+    assert_eq!(s1.grid.default_fg, default_fg);
+    assert_eq!(
+        (
+            s1.grid.rows[0].cells[0].style.fg,
+            s1.grid.rows[0].cells[0].style.bg
+        ),
+        (default_bg, default_fg),
+        "SGR 7 inverse cell must swap fg/bg once"
+    );
+    assert_eq!(
+        (
+            s1.grid.rows[0].cells[3].style.fg,
+            s1.grid.rows[0].cells[3].style.bg
+        ),
+        (default_fg, default_bg),
+        "Normal cell after SGR 0 must keep default fg/bg"
+    );
+
+    // 2. RIS (`ESC c`) full reset must keep configured default_bg/default_fg.
+    tx_pty_out
+        .try_send(Bytes::from_static(b"\x1bcAFTER_RIS"))
+        .unwrap();
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let s2 = worker.bridge.snapshot.lock().clone();
+    assert_eq!(
+        s2.grid.default_bg, default_bg,
+        "RIS must preserve configured default_bg"
+    );
+    assert_eq!(
+        s2.grid.default_fg, default_fg,
+        "RIS must preserve configured default_fg"
+    );
+
+    // 3. Synchronized output (`CSI ? 2026 h`) mid-frame must not corrupt colors/grid.
+    tx_pty_out
+        .try_send(Bytes::from_static(
+            b"\x1b[?2026h\x1b[2J\x1b[HSYNCING\x1b[?2026l",
+        ))
+        .unwrap();
+    assert!(wait_until_dirty(
+        &worker.bridge.dirty,
+        Duration::from_secs(2)
+    ));
+    let s3 = worker.bridge.snapshot.lock().clone();
+    assert_eq!(s3.grid.default_bg, default_bg, "sync output default_bg");
+    assert!(!s3.grid.rows.is_empty(), "sync output rows non-empty");
 
     drop(tx_pty_out);
     worker.join();

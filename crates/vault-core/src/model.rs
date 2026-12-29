@@ -373,6 +373,8 @@ pub struct VaultData {
     #[serde(default)]
     pub workspace_presets: Vec<app_kernel::WorkspacePresetRecord>,
     #[serde(default)]
+    pub adjacent_sessions: Vec<app_kernel::SavedAdjacentSession>,
+    #[serde(default)]
     pub settings: VaultSettings,
     #[serde(default)]
     pub sync: crate::sync::SyncState,
@@ -387,6 +389,7 @@ impl Default for VaultData {
             snippets: Vec::new(),
             tunnels: Vec::new(),
             workspace_presets: Vec::new(),
+            adjacent_sessions: Vec::new(),
             settings: VaultSettings::default(),
             sync: crate::sync::SyncState::default(),
         }
@@ -413,6 +416,7 @@ impl VaultData {
         let incoming_snippets = std::mem::take(&mut incoming.snippets);
         let incoming_tunnels = std::mem::take(&mut incoming.tunnels);
         let incoming_presets = std::mem::take(&mut incoming.workspace_presets);
+        let incoming_adjacent = std::mem::take(&mut incoming.adjacent_sessions);
 
         // 1. Merge groups in parent-first waves so nested hierarchies remap deterministically.
         let mut used_group_ids: HashSet<u64> = self.groups.iter().map(|g| g.id.0).collect();
@@ -677,6 +681,17 @@ impl VaultData {
             preset.id = new_id;
             self.workspace_presets.push(preset);
         }
+
+        // 6. Merge saved adjacent (Container / Serial) sessions, deduplicating by ID.
+        for session in incoming_adjacent {
+            if !self
+                .adjacent_sessions
+                .iter()
+                .any(|existing| existing.id == session.id)
+            {
+                self.adjacent_sessions.push(session);
+            }
+        }
     }
 }
 
@@ -694,6 +709,7 @@ impl Zeroize for VaultData {
         self.snippets.clear();
         self.tunnels.clear();
         self.workspace_presets.clear();
+        self.adjacent_sessions.clear();
         self.settings.ai.zeroize();
     }
 }

@@ -89,6 +89,7 @@ pub enum AiChatEvent {
     Done {
         request_id: u64,
         redaction: AiRedactionReport,
+        truncated: bool,
     },
     Failed {
         request_id: u64,
@@ -126,11 +127,23 @@ impl CancelToken {
 
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
-        self.notify.notify_one();
+        self.notify.notify_waiters();
     }
 
     fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Acquire)
+    }
+
+    async fn cancelled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
     }
 }
 
@@ -140,6 +153,7 @@ struct AiWorkerJob {
     cancel: Arc<CancelToken>,
 }
 
+#[derive(Debug)]
 enum AiRunError {
     Cancelled,
     Timeout,
@@ -148,7 +162,7 @@ enum AiRunError {
 
 struct AiWorker {
     tx_jobs: Option<Sender<AiWorkerJob>>,
-    rx_events: Receiver<AiChatEvent>,
+    rx_events: Option<Receiver<AiChatEvent>>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -176,7 +190,7 @@ impl AiWorker {
             .expect("failed to spawn vard-ai-assistant thread");
         Self {
             tx_jobs: Some(tx_jobs),
-            rx_events,
+            rx_events: Some(rx_events),
             handle: Some(handle),
         }
     }
@@ -186,6 +200,11 @@ impl Drop for AiWorker {
     fn drop(&mut self) {
         if let Some(tx) = self.tx_jobs.take() {
             drop(tx);
+        }
+        // Drop the event receiver before joining so a full bounded queue immediately returns
+        // `Disconnected` to in-flight tasks instead of deadlocking shutdown.
+        if let Some(rx) = self.rx_events.take() {
+            drop(rx);
         }
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
@@ -249,8 +268,11 @@ impl DesktopAiRuntime {
 
     /// Non-blocking drain of worker events for Phase 1 (`Ingest`).
     pub fn drain_events(&mut self) -> Vec<AiChatEvent> {
+        let Some(rx_events) = self.worker.rx_events.as_ref() else {
+            return Vec::new();
+        };
         let mut events = Vec::new();
-        while let Ok(event) = self.worker.rx_events.try_recv() {
+        while let Ok(event) = rx_events.try_recv() {
             if matches!(
                 event,
                 AiChatEvent::Done { .. }
@@ -287,13 +309,15 @@ async fn run_job(
         &waker_slot,
         AiChatEvent::Started { request_id },
         &cancel,
-    );
+    )
+    .await;
     if cancel.is_cancelled() {
         emit_terminal_event(
             &tx_events,
             &waker_slot,
             AiChatEvent::Cancelled { request_id },
-        );
+        )
+        .await;
         return;
     }
 
@@ -302,7 +326,7 @@ async fn run_job(
     let outcome = {
         let chat_future = run_chat(&request, request_id, &tx_events, &waker_slot, &cancel);
         tokio::pin!(chat_future);
-        let cancel_future = cancel.notify.notified();
+        let cancel_future = cancel.cancelled();
         tokio::pin!(cancel_future);
         tokio::select! {
             biased;
@@ -317,35 +341,48 @@ async fn run_job(
     };
 
     match outcome {
-        Ok(()) => emit_terminal_event(
-            &tx_events,
-            &waker_slot,
-            AiChatEvent::Done {
-                request_id,
-                redaction,
-            },
-        ),
-        Err(AiRunError::Cancelled) => emit_terminal_event(
-            &tx_events,
-            &waker_slot,
-            AiChatEvent::Cancelled { request_id },
-        ),
-        Err(AiRunError::Timeout) => emit_terminal_event(
-            &tx_events,
-            &waker_slot,
-            AiChatEvent::Failed {
-                request_id,
-                message: "AI 请求超时，请检查网络或增大超时时间。".to_owned(),
-            },
-        ),
-        Err(AiRunError::Message(message)) => emit_terminal_event(
-            &tx_events,
-            &waker_slot,
-            AiChatEvent::Failed {
-                request_id,
-                message,
-            },
-        ),
+        Ok(truncated) => {
+            emit_terminal_event(
+                &tx_events,
+                &waker_slot,
+                AiChatEvent::Done {
+                    request_id,
+                    redaction,
+                    truncated,
+                },
+            )
+            .await
+        }
+        Err(AiRunError::Cancelled) => {
+            emit_terminal_event(
+                &tx_events,
+                &waker_slot,
+                AiChatEvent::Cancelled { request_id },
+            )
+            .await
+        }
+        Err(AiRunError::Timeout) => {
+            emit_terminal_event(
+                &tx_events,
+                &waker_slot,
+                AiChatEvent::Failed {
+                    request_id,
+                    message: "AI 请求超时，请检查网络或增大超时时间。".to_owned(),
+                },
+            )
+            .await
+        }
+        Err(AiRunError::Message(message)) => {
+            emit_terminal_event(
+                &tx_events,
+                &waker_slot,
+                AiChatEvent::Failed {
+                    request_id,
+                    message,
+                },
+            )
+            .await
+        }
     }
 }
 
@@ -355,7 +392,7 @@ async fn run_chat(
     tx_events: &Sender<AiChatEvent>,
     waker_slot: &Arc<Mutex<Option<Waker>>>,
     cancel: &CancelToken,
-) -> Result<(), AiRunError> {
+) -> Result<bool, AiRunError> {
     let url = app_kernel::ai_chat_completions_url(&request.base_url);
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -386,9 +423,9 @@ async fn run_chat(
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body_bytes);
     if !request.api_key.is_empty() {
-        let mut value =
-            reqwest::header::HeaderValue::from_str(&format!("Bearer {}", request.api_key.expose()))
-                .map_err(|_| AiRunError::Message("访问密钥包含无效字符。".to_owned()))?;
+        let bearer = zeroize::Zeroizing::new(format!("Bearer {}", request.api_key.expose()));
+        let mut value = reqwest::header::HeaderValue::from_str(&bearer)
+            .map_err(|_| AiRunError::Message("访问密钥包含无效字符。".to_owned()))?;
         value.set_sensitive(true);
         builder = builder.header(reqwest::header::AUTHORIZATION, value);
     }
@@ -412,6 +449,7 @@ async fn run_chat(
     let mut stream = response.bytes_stream();
     let mut total_chars = 0usize;
     let mut emitted_any = false;
+    let mut truncated = false;
 
     if is_sse {
         let mut pending: Vec<u8> = Vec::new();
@@ -423,6 +461,15 @@ async fn run_chat(
             let chunk = chunk.map_err(map_reqwest_error)?;
             if cancel.is_cancelled() {
                 return Err(AiRunError::Cancelled);
+            }
+            let first_line_len = pending.len().saturating_add(
+                chunk
+                    .iter()
+                    .position(|b| *b == b'\n')
+                    .unwrap_or(chunk.len()),
+            );
+            if first_line_len > MAX_SSE_LINE_BYTES || chunk.len() > MAX_SSE_LINE_BYTES * 4 {
+                return Err(AiRunError::Message("AI 服务响应格式异常。".to_owned()));
             }
             pending.extend_from_slice(&chunk);
             while let Some(pos) = pending.iter().position(|b| *b == b'\n') {
@@ -443,7 +490,10 @@ async fn run_chat(
                             &text,
                             &mut total_chars,
                             cancel,
-                        )? {
+                        )
+                        .await?
+                        {
+                            truncated = true;
                             done_marker = true;
                             break;
                         }
@@ -460,14 +510,18 @@ async fn run_chat(
                 && !text.is_empty()
             {
                 emitted_any = true;
-                let _ = emit_delta(
+                if emit_delta(
                     tx_events,
                     waker_slot,
                     request_id,
                     &text,
                     &mut total_chars,
                     cancel,
-                )?;
+                )
+                .await?
+                {
+                    truncated = true;
+                }
             }
         }
     } else {
@@ -489,23 +543,28 @@ async fn run_chat(
                 .and_then(|e| e.get("message"))
                 .and_then(|m| m.as_str())
             {
+                let redacted = app_kernel::redact_sensitive_text(err.trim()).text;
                 return Err(AiRunError::Message(format!(
                     "AI 服务返回错误：{}",
-                    truncate_chars(err.trim(), 200)
+                    crate::ai_assistant::truncate_chars(&redacted, 200)
                 )));
             }
             if let Some(text) = extract_openai_content(&value)
                 && !text.is_empty()
             {
                 emitted_any = true;
-                let _ = emit_delta(
+                if emit_delta(
                     tx_events,
                     waker_slot,
                     request_id,
                     &text,
                     &mut total_chars,
                     cancel,
-                )?;
+                )
+                .await?
+                {
+                    truncated = true;
+                }
             }
         } else {
             // Fallback: some gateways stream SSE without the `text/event-stream` header.
@@ -523,7 +582,10 @@ async fn run_chat(
                             &text,
                             &mut total_chars,
                             cancel,
-                        )? {
+                        )
+                        .await?
+                        {
+                            truncated = true;
                             break;
                         }
                     }
@@ -535,7 +597,7 @@ async fn run_chat(
     if !emitted_any && total_chars == 0 {
         return Err(AiRunError::Message("AI 服务未返回任何内容。".to_owned()));
     }
-    Ok(())
+    Ok(truncated)
 }
 
 fn parse_sse_line(line: &str) -> Result<Option<(String, bool)>, AiRunError> {
@@ -560,9 +622,10 @@ fn parse_sse_line(line: &str) -> Result<Option<(String, bool)>, AiRunError> {
         .and_then(|e| e.get("message"))
         .and_then(|m| m.as_str())
     {
+        let redacted = app_kernel::redact_sensitive_text(err.trim()).text;
         return Err(AiRunError::Message(format!(
             "AI 服务返回错误：{}",
-            truncate_chars(err.trim(), 200)
+            crate::ai_assistant::truncate_chars(&redacted, 200)
         )));
     }
     Ok(Some((
@@ -601,7 +664,7 @@ fn extract_openai_content(value: &serde_json::Value) -> Option<String> {
     }
 }
 
-fn emit_delta(
+async fn emit_delta(
     tx_events: &Sender<AiChatEvent>,
     waker_slot: &Arc<Mutex<Option<Waker>>>,
     request_id: u64,
@@ -612,23 +675,28 @@ fn emit_delta(
     if cancel.is_cancelled() {
         return Err(AiRunError::Cancelled);
     }
+    if text.is_empty() {
+        return Ok(false);
+    }
     let remaining = MAX_AI_RESPONSE_CHARS.saturating_sub(*total_chars);
     if remaining == 0 {
         return Ok(true);
     }
-    let piece = if text.len() <= remaining {
-        text
+    let piece_chars = text.chars().count();
+    let clipped = piece_chars > remaining;
+    let (piece, emitted_chars) = if !clipped {
+        (text, piece_chars)
     } else {
-        let mut end = remaining;
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        &text[..end]
+        let end = text
+            .char_indices()
+            .nth(remaining)
+            .map_or(text.len(), |(idx, _)| idx);
+        (&text[..end], remaining)
     };
     if piece.is_empty() {
-        return Ok(true);
+        return Ok(clipped);
     }
-    *total_chars += piece.len();
+    *total_chars += emitted_chars;
     emit_event(
         tx_events,
         waker_slot,
@@ -637,11 +705,15 @@ fn emit_delta(
             text: piece.to_owned(),
         },
         cancel,
-    );
-    Ok(*total_chars >= MAX_AI_RESPONSE_CHARS)
+    )
+    .await;
+    if cancel.is_cancelled() {
+        return Err(AiRunError::Cancelled);
+    }
+    Ok(clipped)
 }
 
-fn emit_event(
+async fn emit_event(
     tx_events: &Sender<AiChatEvent>,
     waker_slot: &Arc<Mutex<Option<Waker>>>,
     mut event: AiChatEvent,
@@ -655,7 +727,11 @@ fn emit_event(
             Ok(()) => break,
             Err(TrySendError::Full(returned)) => {
                 event = returned;
-                thread::sleep(Duration::from_millis(10));
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
             }
             Err(TrySendError::Disconnected(_)) => return,
         }
@@ -665,17 +741,21 @@ fn emit_event(
     }
 }
 
-fn emit_terminal_event(
+async fn emit_terminal_event(
     tx_events: &Sender<AiChatEvent>,
     waker_slot: &Arc<Mutex<Option<Waker>>>,
     mut event: AiChatEvent,
 ) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
     loop {
         match tx_events.try_send(event) {
             Ok(()) => break,
             Err(TrySendError::Full(returned)) => {
+                if tokio::time::Instant::now() >= deadline {
+                    return;
+                }
                 event = returned;
-                thread::sleep(Duration::from_millis(10));
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
             Err(TrySendError::Disconnected(_)) => return,
         }
@@ -697,11 +777,44 @@ fn map_reqwest_error(err: reqwest::Error) -> AiRunError {
     }
 }
 
-fn truncate_chars(input: &str, max_chars: usize) -> String {
-    if input.chars().count() <= max_chars {
-        return input.to_owned();
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emit_delta_exact_cap_is_not_truncated_and_overflow_is_truncated() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("rt");
+        rt.block_on(async {
+            let (tx, rx) = crossbeam_channel::bounded::<AiChatEvent>(16);
+            let waker = Arc::new(Mutex::new(None));
+            let cancel = CancelToken::new();
+            let mut total = 0usize;
+
+            let exact = "a".repeat(MAX_AI_RESPONSE_CHARS);
+            let hit_exact = emit_delta(&tx, &waker, 1, &exact, &mut total, &cancel)
+                .await
+                .expect("exact cap delta");
+            assert!(!hit_exact, "exact MAX_AI_RESPONSE_CHARS must NOT report truncated");
+            assert_eq!(total, MAX_AI_RESPONSE_CHARS);
+
+            // Empty trailing chunk at cap must still not report truncated.
+            let hit_empty = emit_delta(&tx, &waker, 1, "", &mut total, &cancel)
+                .await
+                .expect("empty delta");
+            assert!(!hit_empty);
+
+            // One extra character past the cap triggers truncation.
+            let hit_over = emit_delta(&tx, &waker, 1, "b", &mut total, &cancel)
+                .await
+                .expect("overflow delta");
+            assert!(hit_over, "extra char beyond MAX_AI_RESPONSE_CHARS must report truncated");
+            assert_eq!(total, MAX_AI_RESPONSE_CHARS);
+
+            let first = rx.try_recv().expect("delta event");
+            assert!(matches!(first, AiChatEvent::Delta { ref text, .. } if text.len() == MAX_AI_RESPONSE_CHARS));
+        });
     }
-    let mut out: String = input.chars().take(max_chars).collect();
-    out.push('…');
-    out
 }

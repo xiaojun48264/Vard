@@ -329,7 +329,7 @@ async fn totp_interactive_mode_bridges_auth_challenge_totp_oneshot() {
     assert_eq!(challenge.kind, AuthChallengeKind::Totp);
     challenge
         .reply
-        .send(AuthResponse::Secret("654321".to_owned()))
+        .send(AuthResponse::secret("654321"))
         .expect("send TOTP response");
 
     wait_connected(&mut session.rx_events).await;
@@ -560,7 +560,7 @@ async fn fido2_pin_and_touch_challenges_bridge_oneshot_and_redact_pin_debug() {
     ));
     pin_challenge
         .reply
-        .send(AuthResponse::Secret("987654".to_owned()))
+        .send(AuthResponse::secret("987654"))
         .expect("reply PIN");
 
     let touch_challenge =

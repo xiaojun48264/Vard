@@ -4,6 +4,7 @@
 pub mod ai;
 pub mod audit;
 mod binds;
+pub mod fs_guard;
 pub mod layout;
 
 pub use ai::{
@@ -40,11 +41,11 @@ pub mod sftp;
 pub use sftp::{
     SFTP_QUICK_PREVIEW_MAX_BYTES, SFTP_SYNC_DIFF_MAX_BYTES, SftpConnectionStatus, SftpEditConflict,
     SftpEditId, SftpEditStatus, SftpEntry, SftpEntryKind, SftpEvent, SftpFilePreview, SftpHost,
-    SftpSyncAction, SftpSyncEntry, SftpSyncPlan, SftpSyncReport, SftpTargetContext,
-    SftpTransferDirection, SftpTransferId, SftpTransferItem, SftpTransferStatus,
-    build_tail_follow_command, join_remote_path, normalize_remote_path, parent_remote_path,
-    resolve_symlink_target_path, sanitize_filename_with_fallback, sanitize_local_filename,
-    shell_single_quote,
+    SftpSyncAction, SftpSyncDirection, SftpSyncEntry, SftpSyncPlan, SftpSyncProgress,
+    SftpSyncReport, SftpTargetContext, SftpTransferDirection, SftpTransferId, SftpTransferItem,
+    SftpTransferStatus, build_tail_follow_command, join_remote_path, normalize_remote_path,
+    parent_remote_path, resolve_symlink_target_path, sanitize_filename_with_fallback,
+    sanitize_local_filename, shell_single_quote,
 };
 
 pub mod totp;
@@ -58,8 +59,8 @@ pub use vault::{
     BackupImportMode, DEFAULT_COMMAND_ALERT_THRESHOLD_SECS, HostAuthMode, HostDraft,
     HostExplorerHost, HostGroupSummary, HostProxyMode, HostProxySummary, HostSource, HostSummary,
     KnownHostEntrySummary, Osc52ClipboardPolicy, Osc52ReadMode, PersistTarget, RedactedString,
-    SshCertSummary, SshCertValidity, SshKeySummary, VaultHost, VaultLockState,
-    VaultStatusProjection, VaultSyncTargetSettings, VaultUnlockMode,
+    SavedAdjacentSession, SavedAdjacentTransport, SshCertSummary, SshCertValidity, SshKeySummary,
+    VaultHost, VaultLockState, VaultStatusProjection, VaultSyncTargetSettings, VaultUnlockMode,
 };
 
 pub mod metrics;
@@ -80,8 +81,9 @@ pub mod fleet;
 pub use fleet::{
     DEFAULT_FLEET_MAX_CONCURRENCY, DEFAULT_FLEET_OUTPUT_LIMIT, DEFAULT_FLEET_TIMEOUT, FleetCommand,
     FleetDangerPreflight, FleetHostResult, FleetHostSelector, FleetRunStatus,
-    MAX_FLEET_MAX_CONCURRENCY, expand_snippet_variables, fleet_results_csv, fleet_results_json,
-    fleet_results_markdown, redact_report_text, select_fleet_hosts,
+    MAX_FLEET_MAX_CONCURRENCY, expand_snippet_variables, extract_snippet_variables,
+    fleet_results_csv, fleet_results_json, fleet_results_markdown, redact_report_text,
+    select_fleet_hosts,
 };
 
 pub mod plugins;
@@ -556,21 +558,42 @@ pub enum AppCommand {
     SftpCloseEditSession {
         edit_id: SftpEditId,
     },
-    /// Computes a local -> remote incremental sync plan off the UI thread (zero mutations).
+    /// Computes an incremental directory sync plan (`LocalToRemote` or `RemoteToLocal`) off the UI
+    /// thread (zero mutations).
     SftpComputeSyncPlan {
         host_id: HostId,
+        direction: SftpSyncDirection,
         local_root: PathBuf,
         remote_root: String,
     },
-    /// Executes (or dry-runs) a local -> remote incremental sync off the UI thread.
+    /// Executes (or dry-runs) an incremental directory sync off the UI thread.
     SftpExecuteSyncPlan {
         host_id: HostId,
+        direction: SftpSyncDirection,
         local_root: PathBuf,
         remote_root: String,
         include_delete: bool,
-        /// Exact remote delete paths listed in the approved preview (required for `prod --delete`).
+        /// Exact delete paths listed in the approved preview (required for `prod --delete`).
         confirmed_delete_paths: Option<Vec<String>>,
         dry_run: bool,
+    },
+    /// Explicit second-step UI confirmation authorizing `prod --delete` for the exact active
+    /// preview plan. The desktop SFTP runtime independently validates this against its stored
+    /// preview plan, exact delete paths, and the trusted **Host** **Environment**.
+    SftpConfirmSyncDelete {
+        host_id: HostId,
+        local_root: PathBuf,
+        remote_root: String,
+        delete_paths: Vec<String>,
+    },
+    /// Revokes any pending `prod --delete` authorization when the preview is closed/cancelled or
+    /// deletion is toggled back off.
+    SftpRevokeSyncDelete {
+        host_id: HostId,
+    },
+    /// Cancels an in-flight incremental sync execution for `host_id`.
+    SftpCancelSync {
+        host_id: HostId,
     },
     /// Loads a bounded read-only preview of a small remote text/JSON/log/config file off-UI.
     SftpQuickPreview {
@@ -615,6 +638,14 @@ pub enum AppCommand {
     },
     TunnelDelete {
         tunnel_id: TunnelId,
+    },
+    /// Saves a reusable Container Exec or local Serial session entry into the encrypted **Vault**.
+    SaveAdjacentSession {
+        session: SavedAdjacentSession,
+    },
+    /// Deletes a previously saved Container Exec or local Serial session entry from the **Vault**.
+    DeleteAdjacentSession {
+        id: String,
     },
     /// Unified outgoing command batch routed centrally through Phase 3 (`React`) so downstream
     /// **Danger Guard** (`ADR-0004`) gates single-Pane commands, pastes, and multi-Pane broadcasts
@@ -663,9 +694,6 @@ pub enum AppCommand {
     CancelFleetRun,
     CancelFleetHost {
         host_id: HostId,
-    },
-    ExportFleetReport {
-        format: String,
     },
     SetFleetDiffPair {
         left: HostId,

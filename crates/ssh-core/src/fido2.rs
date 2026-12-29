@@ -460,7 +460,9 @@ impl RusshSigner for Fido2RusshSigner<'_> {
                 .await
                 .map_err(Fido2SignerError::Ssh)?;
                 match answer {
-                    AuthResponse::Secret(secret) => Some(Fido2Pin::new(secret)),
+                    AuthResponse::Secret(mut secret) => {
+                        Some(Fido2Pin::new(std::mem::take(&mut *secret)))
+                    }
                     AuthResponse::Reject
                     | AuthResponse::Accept
                     | AuthResponse::ConfirmHostKeyOverride

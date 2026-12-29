@@ -556,13 +556,45 @@ fn selection_popover_attach_and_inline_explain_flow_through_tick_state() {
             mode: AiSelectionMode::Explain
         }
     );
-    assert!(spec.messages[0].content.contains("echo hello"));
+    assert_eq!(spec.messages.len(), 2);
+    assert_eq!(spec.messages[0].role, app_kernel::AiChatRole::System);
+    assert!(!spec.messages[0].content.contains("echo hello"));
+    assert_eq!(spec.messages[1].role, app_kernel::AiChatRole::User);
+    assert!(spec.messages[1].content.contains("echo hello"));
+
+    // Triggering a second inline action on the same Pane cancels/replaces the prior request so
+    // stale deltas from the old request never corrupt the active popover.
+    let stale_id = request_id;
+    FakeAiHost::push_input(
+        &mut state,
+        &mut host,
+        TickInput::AiSelectionAction {
+            pane_id: PaneId(1),
+            action: AiSelectionPopoverAction::Fix,
+        },
+        0.42,
+    );
+    FakeAiHost::tick(&mut state, &mut host, 0.44);
+    assert_eq!(state.ai_assistant.inline_requests.len(), 1);
+    let request_id = *state.ai_assistant.inline_requests.keys().next().unwrap();
+    assert_ne!(request_id, stale_id);
+    host.ai_events.push_back(AiChatEvent::Delta {
+        request_id: stale_id,
+        text: "STALE_DELTA_MUST_BE_IGNORED".to_owned(),
+    });
+    FakeAiHost::tick(&mut state, &mut host, 0.45);
     let surface = state.terminal(PaneId(1)).unwrap();
     assert_eq!(
         surface.ai_popover_state().active_mode,
-        Some(AiSelectionMode::Explain)
+        Some(AiSelectionMode::Fix)
     );
     assert!(surface.ai_popover_state().loading);
+    assert!(
+        !surface
+            .ai_popover_state()
+            .response
+            .contains("STALE_DELTA_MUST_BE_IGNORED")
+    );
 
     host.ai_events.push_back(AiChatEvent::Delta {
         request_id,
@@ -571,6 +603,7 @@ fn selection_popover_attach_and_inline_explain_flow_through_tick_state() {
     host.ai_events.push_back(AiChatEvent::Done {
         request_id,
         redaction: app_kernel::AiRedactionReport::default(),
+        truncated: false,
     });
     FakeAiHost::tick(&mut state, &mut host, 0.5);
     let surface = state.terminal(PaneId(1)).unwrap();
@@ -613,6 +646,19 @@ fn drawer_send_redacts_prod_context_and_streams_commands_without_auto_execution(
     );
     let spec = host.submitted.last().expect("drawer request submitted");
     assert_eq!(spec.kind, AiRequestKind::Drawer);
+    assert_eq!(spec.messages[0].role, app_kernel::AiChatRole::System);
+    assert!(
+        !spec.messages[0].content.contains("prod-db-01")
+            && !spec.messages[0].content.contains("psql"),
+        "untrusted terminal/chip context must never be injected into system role: {}",
+        spec.messages[0].content
+    );
+    assert!(
+        spec.messages.last().is_some_and(
+            |m| m.role == app_kernel::AiChatRole::User && m.content.contains("prod-db-01")
+        ),
+        "terminal/chip context must travel inside the user message"
+    );
     assert!(spec.redaction.is_redacted());
     assert!(spec.redaction.ip_count >= 1);
     assert!(spec.redaction.password_count >= 1);
@@ -658,6 +704,7 @@ fn drawer_send_redacts_prod_context_and_streams_commands_without_auto_execution(
     host.ai_events.push_back(AiChatEvent::Done {
         request_id,
         redaction: spec.redaction,
+        truncated: false,
     });
     FakeAiHost::tick(&mut state, &mut host, 0.2);
     assert!(!state.ai_assistant.is_streaming());
@@ -1345,6 +1392,7 @@ fn prod_conversation_taint_redacts_later_dev_followup_history() {
     host.ai_events.push_back(AiChatEvent::Done {
         request_id: first_id,
         redaction: app_kernel::AiRedactionReport::default(),
+        truncated: false,
     });
     FakeAiHost::tick(&mut state, &mut host, 0.15);
     assert!(state.ai_assistant.prod_context_tainted);
@@ -1371,5 +1419,189 @@ fn prod_conversation_taint_redacts_later_dev_followup_history() {
     assert!(
         !payload.contains("TopSecret123"),
         "prod history leaked on dev follow-up: {payload}"
+    );
+}
+
+#[test]
+fn ai_fill_never_overwrites_active_danger_dialog_and_counts_chinese_chars_accurately() {
+    let mut state = vard_desktop::AppState::new(PaneId(1));
+    let mut host = FakeAiHost::new(Environment::Dev);
+    FakeAiHost::tick(&mut state, &mut host, 0.0);
+
+    // 1. Trigger an active Danger Guard dialog first.
+    FakeAiHost::push_input(
+        &mut state,
+        &mut host,
+        TickInput::Command(AppCommand::AiFillCommand {
+            pane_id: None,
+            command: "rm -rf /".to_owned(),
+        }),
+        0.1,
+    );
+    assert!(state.danger_dialog.is_open());
+    let first_cmd = state
+        .danger_dialog
+        .active()
+        .expect("active danger dialog")
+        .command_preview
+        .clone();
+    assert!(first_cmd.contains("rm -rf /"));
+
+    // 2. Attempting a second AI fill while Danger Guard is already open must NOT overwrite the
+    //    existing dialog and must NOT display a false "已填入命令行" success notice.
+    FakeAiHost::push_input(
+        &mut state,
+        &mut host,
+        TickInput::Command(AppCommand::AiFillCommand {
+            pane_id: None,
+            command: "dd if=/dev/zero of=/dev/sda".to_owned(),
+        }),
+        0.2,
+    );
+    assert_eq!(
+        state
+            .danger_dialog
+            .active()
+            .expect("original danger dialog preserved")
+            .command_preview,
+        first_cmd,
+        "existing Danger Guard dialog must never be silently overwritten"
+    );
+    assert!(
+        state.ai_assistant.error.is_some(),
+        "AI fill while danger dialog is open must set an explicit error"
+    );
+    assert!(
+        state.ai_assistant.notice.is_none(),
+        "AI fill while danger dialog is open must never claim command was filled"
+    );
+
+    // 3. Drawer delta streaming counts UTF-8 characters (not bytes) so Chinese text is not cut
+    //    short at 1/3 capacity.
+    let req_id = 777;
+    state.ai_assistant.push_user_message("测试中文");
+    state.ai_assistant.begin_assistant_streaming(req_id);
+    let chinese = "中".repeat(12_000);
+    assert!(state.ai_assistant.append_drawer_delta(req_id, &chinese));
+    let assistant_msg = state
+        .ai_assistant
+        .messages
+        .last()
+        .expect("assistant streaming message");
+    assert_eq!(
+        assistant_msg.content.chars().count(),
+        12_000,
+        "Chinese streaming delta must count characters rather than UTF-8 bytes"
+    );
+
+    // 4. `Done { truncated: true }` surfaces explicit truncation notice in drawer AND inline popover.
+    host.ai_events.push_back(AiChatEvent::Done {
+        request_id: req_id,
+        redaction: app_kernel::AiRedactionReport::default(),
+        truncated: true,
+    });
+    let _ = run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: 0.3,
+            dark: true,
+        },
+    );
+    let done_msg = state.ai_assistant.messages.last().expect("done message");
+    assert!(!done_msg.streaming);
+    assert!(
+        done_msg.content.contains("已截断"),
+        "drawer Done {{ truncated: true }} must surface explicit Chinese truncation notice"
+    );
+
+    let inline_req = 778;
+    state.ai_assistant.inline_requests.insert(
+        inline_req,
+        vard_desktop::ai_assistant::InlineRequestTarget {
+            pane_id: PaneId(1),
+            mode: AiSelectionMode::Explain,
+        },
+    );
+    state
+        .terminal_mut(PaneId(1))
+        .expect("pane 1")
+        .ai_popover_begin_request(AiSelectionMode::Explain);
+    host.ai_events.push_back(AiChatEvent::Delta {
+        request_id: inline_req,
+        text: "partial explanation".to_owned(),
+    });
+    host.ai_events.push_back(AiChatEvent::Done {
+        request_id: inline_req,
+        redaction: app_kernel::AiRedactionReport::default(),
+        truncated: true,
+    });
+    let _ = run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: 0.4,
+            dark: true,
+        },
+    );
+    let popover = state
+        .terminal(PaneId(1))
+        .expect("pane 1")
+        .ai_popover_state();
+    assert!(!popover.loading);
+    assert!(popover.done);
+    assert!(
+        popover.truncated,
+        "inline popover Done {{ truncated: true }} must mark popover.truncated = true"
+    );
+
+    // 5. Remote Host OS inference + OSC 133 `last_command_outputs` cleared on 0-line command.
+    let remote_summary = PaneSummary {
+        pane_id: PaneId(1),
+        tab_id: TabId(1),
+        host_id: HostId(10),
+        host_label: "ubuntu-api-01".to_owned(),
+        environment: Environment::Prod,
+        title: "ubuntu@api-01: /srv/app".to_owned(),
+        cwd: Some("/srv/app".to_owned()),
+        connected: true,
+    };
+    let pane_ctx = vard_desktop::ai_assistant::build_pane_context(
+        &remote_summary,
+        None,
+        None,
+        Some("stale output"),
+        Some(&app_kernel::MetricsStatus::Active),
+    );
+    assert_eq!(pane_ctx.target_os, "Linux (Ubuntu)");
+    let ctx_text = vard_desktop::ai_assistant::build_ai_context_text(Some(&pane_ctx), &[], true);
+    assert!(ctx_text.contains("目标主机系统: Linux (Ubuntu)"));
+
+    state
+        .ai_assistant
+        .last_command_outputs
+        .insert(PaneId(1), "previous-command-A-output".to_owned());
+    // When Pane 1 has no output_lines > 0 (e.g. a 0-line command B finished), `reconcile_ai_context`
+    // must clear stale `last_command_outputs` so command B never inherits command A's output.
+    FakeAiHost::push_input(
+        &mut state,
+        &mut host,
+        TickInput::Command(AppCommand::ToggleAiAssistantPanel),
+        0.5,
+    );
+    let _ = run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: 0.6,
+            dark: true,
+        },
+    );
+    assert!(
+        !state
+            .ai_assistant
+            .last_command_outputs
+            .contains_key(&PaneId(1)),
+        "stale last_command_outputs must be evicted when current command has 0 output lines"
     );
 }

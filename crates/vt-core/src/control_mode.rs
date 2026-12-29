@@ -54,12 +54,23 @@ pub enum TmuxControlEvent {
     PlainLine(String),
 }
 
+/// DCS prefix emitted by `tmux -CC` when entering control mode.
+const TMUX_CONTROL_DCS_PREFIX: &[u8] = b"\x1bP1000p";
+
+/// Split orientation decoded from a tmux layout string (`{...}` horizontal, `[...]` vertical).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TmuxSplitDirection {
+    Horizontal,
+    Vertical,
+}
+
 /// Bounded streaming `tmux -CC` control-mode parser.
 #[derive(Clone, Debug, Default)]
 pub struct TmuxControlParser {
     partial: Vec<u8>,
     overflow: bool,
     active_block: Option<u32>,
+    saw_dcs_prefix: bool,
 }
 
 impl TmuxControlParser {
@@ -72,6 +83,12 @@ impl TmuxControlParser {
         self.partial.clear();
         self.overflow = false;
         self.active_block = None;
+        self.saw_dcs_prefix = false;
+    }
+
+    /// Returns `true` if a `tmux -CC` DCS control prefix (`\x1bP1000p`) has been observed.
+    pub fn saw_dcs_prefix(&self) -> bool {
+        self.saw_dcs_prefix
     }
 
     /// Returns `true` while inside a `%begin`..`%end`/`%error` command response block.
@@ -82,6 +99,17 @@ impl TmuxControlParser {
     /// Returns the retained partial-line byte length (always `<= TMUX_CONTROL_MAX_LINE_BYTES`).
     pub fn pending_len(&self) -> usize {
         self.partial.len()
+    }
+
+    /// Returns the current unterminated partial bytes without consuming them.
+    pub fn pending_bytes(&self) -> &[u8] {
+        &self.partial
+    }
+
+    /// Consumes and returns any retained unterminated partial bytes (used for immediate PTY
+    /// pass-through of interactive prompts before control mode begins).
+    pub fn take_partial(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.partial)
     }
 
     /// Feeds a raw byte chunk and returns all complete events parsed from it.
@@ -143,8 +171,32 @@ impl TmuxControlParser {
     }
 
     fn parse_line(&mut self, raw: &[u8]) -> Option<TmuxControlEvent> {
+        let mut raw = raw;
+        if let Some(rest) = raw.strip_prefix(TMUX_CONTROL_DCS_PREFIX) {
+            self.saw_dcs_prefix = true;
+            raw = rest;
+            if raw.is_empty() {
+                return None;
+            }
+        }
+        // Strip trailing ST (`\x1b\\`) emitted right after `%exit` on some tmux builds.
+        if let Some(rest) = raw.strip_suffix(b"\x1b\\") {
+            raw = rest;
+            if raw.is_empty() {
+                return None;
+            }
+        }
         if raw.first() == Some(&b'%') {
             let text = String::from_utf8_lossy(raw);
+            if let Some(number) = self.active_block {
+                let name = text.split_once(' ').map_or(text.as_ref(), |(n, _)| n);
+                if !matches!(name, "%begin" | "%end" | "%error" | "%exit") {
+                    return Some(TmuxControlEvent::BlockLine {
+                        number,
+                        line: text.into_owned(),
+                    });
+                }
+            }
             return self.parse_notification(&text);
         }
         let line = String::from_utf8_lossy(raw).into_owned();
@@ -161,19 +213,19 @@ impl TmuxControlParser {
         };
         match name {
             "%begin" => {
-                let (number, flags) = parse_two_u32(rest)?;
+                let (number, flags) = parse_block_header(rest)?;
                 self.active_block = Some(number);
                 Some(TmuxControlEvent::Begin { number, flags })
             }
             "%end" => {
-                let (number, flags) = parse_two_u32(rest)?;
+                let (number, flags) = parse_block_header(rest)?;
                 if self.active_block == Some(number) {
                     self.active_block = None;
                 }
                 Some(TmuxControlEvent::End { number, flags })
             }
             "%error" => {
-                let (number, flags) = parse_two_u32(rest)?;
+                let (number, flags) = parse_block_header(rest)?;
                 if self.active_block == Some(number) {
                     self.active_block = None;
                 }
@@ -299,10 +351,21 @@ pub fn unescape_tmux_output(raw: &[u8]) -> Vec<u8> {
     out
 }
 
-fn parse_two_u32(rest: &str) -> Option<(u32, u32)> {
+/// Parses `%begin`/`%end`/`%error` arguments.
+///
+/// Real `tmux -CC` emits 3 numeric fields (`<unix_time> <command_number> <flags>`), where
+/// `<unix_time>` may advance across seconds between `%begin` and `%end`; we therefore return
+/// `(command_number, flags)` when 3+ numeric fields are present, while preserving 2-field
+/// `(number, flags)` fallback compatibility.
+fn parse_block_header(rest: &str) -> Option<(u32, u32)> {
     let mut parts = rest.split_whitespace();
     let first = parts.next()?.parse::<u32>().ok()?;
     let second = parts.next()?.parse::<u32>().ok()?;
+    if let Some(third_raw) = parts.next()
+        && let Ok(third) = third_raw.parse::<u32>()
+    {
+        return Some((second, third));
+    }
     Some((first, second))
 }
 
@@ -314,17 +377,125 @@ fn parse_prefixed_u32(token: &str, prefix: char) -> Option<u32> {
     digits.parse::<u32>().ok()
 }
 
+/// Parsed tmux layout AST (`checksum,WxH,X,Y,id` / nested `{...}` horizontal / `[...]` vertical).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TmuxLayoutNode {
+    Pane(u32),
+    Split {
+        direction: TmuxSplitDirection,
+        children: Vec<TmuxLayoutNode>,
+    },
+}
+
+/// One sequential split operation reconstructing a nested tmux layout tree inside Vard's binary
+/// `PaneTree`. Emitted container-first so arbitrary nested layouts (`{[0,1],[2,3]}`, `{0,[1,2]}`)
+/// reproduce the exact parent and axis hierarchy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TmuxLayoutSplitStep {
+    pub pane_id: u32,
+    pub parent_pane_id: Option<u32>,
+    pub direction: Option<TmuxSplitDirection>,
+}
+
 /// Parses the tmux layout cell grammar (`checksum,WxH,X,Y,id` / nested `{...}`/`[...]`) and
 /// returns all leaf pane ids in layout order.
 pub fn parse_tmux_layout_pane_ids(layout: &str) -> Vec<u32> {
-    let bytes = layout.as_bytes();
+    parse_tmux_layout_splits(layout)
+        .into_iter()
+        .map(|(pane_id, _)| pane_id)
+        .collect()
+}
+
+/// Parses the tmux layout cell grammar and returns each leaf pane id along with its enclosing
+/// container split orientation (`{...}` -> `Horizontal`, `[...]` -> `Vertical`).
+pub fn parse_tmux_layout_splits(layout: &str) -> Vec<(u32, Option<TmuxSplitDirection>)> {
+    let Some(root) = parse_tmux_layout_tree(layout) else {
+        return Vec::new();
+    };
     let mut out = Vec::new();
-    let mut i = 0usize;
-    parse_layout_node(bytes, &mut i, true, &mut out);
+    collect_layout_leaves(&root, None, &mut out);
     out
 }
 
-fn parse_layout_node(bytes: &[u8], i: &mut usize, top: bool, out: &mut Vec<u32>) {
+/// Parses the tmux layout cell grammar into a nested [`TmuxLayoutNode`] AST.
+pub fn parse_tmux_layout_tree(layout: &str) -> Option<TmuxLayoutNode> {
+    let bytes = layout.as_bytes();
+    let mut i = 0usize;
+    parse_layout_ast_node(bytes, &mut i, true)
+}
+
+/// Plans container-first split operations that reconstruct an arbitrary nested tmux layout tree
+/// using sequential binary `split_pane(parent, axis)` calls.
+pub fn plan_tmux_layout_splits(layout: &str) -> Vec<TmuxLayoutSplitStep> {
+    let Some(root) = parse_tmux_layout_tree(layout) else {
+        return Vec::new();
+    };
+    let Some(root_leaf) = layout_first_leaf(&root) else {
+        return Vec::new();
+    };
+    let mut steps = vec![TmuxLayoutSplitStep {
+        pane_id: root_leaf,
+        parent_pane_id: None,
+        direction: None,
+    }];
+    emit_layout_split_steps(&root, &mut steps);
+    steps
+}
+
+fn layout_first_leaf(node: &TmuxLayoutNode) -> Option<u32> {
+    match node {
+        TmuxLayoutNode::Pane(id) => Some(*id),
+        TmuxLayoutNode::Split { children, .. } => children.iter().find_map(layout_first_leaf),
+    }
+}
+
+fn collect_layout_leaves(
+    node: &TmuxLayoutNode,
+    direction: Option<TmuxSplitDirection>,
+    out: &mut Vec<(u32, Option<TmuxSplitDirection>)>,
+) {
+    match node {
+        TmuxLayoutNode::Pane(id) => out.push((*id, direction)),
+        TmuxLayoutNode::Split {
+            direction,
+            children,
+        } => {
+            for child in children {
+                collect_layout_leaves(child, Some(*direction), out);
+            }
+        }
+    }
+}
+
+fn emit_layout_split_steps(node: &TmuxLayoutNode, out: &mut Vec<TmuxLayoutSplitStep>) {
+    let TmuxLayoutNode::Split {
+        direction,
+        children,
+    } = node
+    else {
+        return;
+    };
+    // Emit sibling splits at this container level FIRST so outer containers split before inner
+    // sub-containers subdivide their own representative leaves (e.g. `{[0,1],[2,3]}`).
+    let mut prev_rep = children.first().and_then(layout_first_leaf);
+    for child in children.iter().skip(1) {
+        if let Some(child_rep) = layout_first_leaf(child) {
+            if let Some(parent) = prev_rep {
+                out.push(TmuxLayoutSplitStep {
+                    pane_id: child_rep,
+                    parent_pane_id: Some(parent),
+                    direction: Some(*direction),
+                });
+            }
+            prev_rep = Some(child_rep);
+        }
+    }
+    for child in children {
+        emit_layout_split_steps(child, out);
+    }
+}
+
+fn parse_layout_ast_node(bytes: &[u8], i: &mut usize, top: bool) -> Option<TmuxLayoutNode> {
     let fields = if top { 4 } else { 3 };
     for field in 0..fields {
         let start = *i;
@@ -332,13 +503,13 @@ fn parse_layout_node(bytes: &[u8], i: &mut usize, top: bool, out: &mut Vec<u32>)
             *i += 1;
         }
         if *i == start {
-            return;
+            return None;
         }
         if field + 1 < fields {
             if bytes.get(*i) == Some(&b',') {
                 *i += 1;
             } else {
-                return;
+                return None;
             }
         }
     }
@@ -354,14 +525,22 @@ fn parse_layout_node(bytes: &[u8], i: &mut usize, top: bool, out: &mut Vec<u32>)
                     .map_err(|_| ())
                     .and_then(|s| s.parse::<u32>().map_err(|_| ()))
             {
-                out.push(id);
+                return Some(TmuxLayoutNode::Pane(id));
             }
+            None
         }
         Some(&open) if open == b'{' || open == b'[' => {
-            let close = if open == b'{' { b'}' } else { b']' };
+            let (close, child_dir) = if open == b'{' {
+                (b'}', TmuxSplitDirection::Horizontal)
+            } else {
+                (b']', TmuxSplitDirection::Vertical)
+            };
             *i += 1;
+            let mut children = Vec::new();
             loop {
-                parse_layout_node(bytes, i, false, out);
+                if let Some(child) = parse_layout_ast_node(bytes, i, false) {
+                    children.push(child);
+                }
                 match bytes.get(*i) {
                     Some(b',') => {
                         *i += 1;
@@ -373,8 +552,16 @@ fn parse_layout_node(bytes: &[u8], i: &mut usize, top: bool, out: &mut Vec<u32>)
                     _ => break,
                 }
             }
+            if children.is_empty() {
+                None
+            } else {
+                Some(TmuxLayoutNode::Split {
+                    direction: child_dir,
+                    children,
+                })
+            }
         }
-        _ => {}
+        _ => None,
     }
 }
 
@@ -439,6 +626,64 @@ mod tests {
         assert_eq!(
             parse_tmux_layout_pane_ids("bb62,159x48,0,0{79x48,0,0,0,79x48,80,0,1}"),
             vec![0, 1]
+        );
+    }
+
+    #[test]
+    fn plans_nested_three_and_four_pane_layout_splits_preserving_parents() {
+        // Right side vertically split: {0, [1, 2]}
+        let three = plan_tmux_layout_splits(
+            "abcd,160x48,0,0{80x48,0,0,0,79x48,81,0[79x24,81,0,1,79x23,81,25,2]}",
+        );
+        assert_eq!(
+            three,
+            vec![
+                TmuxLayoutSplitStep {
+                    pane_id: 0,
+                    parent_pane_id: None,
+                    direction: None,
+                },
+                TmuxLayoutSplitStep {
+                    pane_id: 1,
+                    parent_pane_id: Some(0),
+                    direction: Some(TmuxSplitDirection::Horizontal),
+                },
+                TmuxLayoutSplitStep {
+                    pane_id: 2,
+                    parent_pane_id: Some(1),
+                    direction: Some(TmuxSplitDirection::Vertical),
+                },
+            ]
+        );
+
+        // 2x2 grid: {[0, 1], [2, 3]} -> outer H(0, 2), then V(0, 1) and V(2, 3)
+        let grid = plan_tmux_layout_splits(
+            "1234,160x48,0,0{80x48,0,0[80x24,0,0,0,80x23,0,25,1],79x48,81,0[79x24,81,0,2,79x23,81,25,3]}",
+        );
+        assert_eq!(
+            grid,
+            vec![
+                TmuxLayoutSplitStep {
+                    pane_id: 0,
+                    parent_pane_id: None,
+                    direction: None,
+                },
+                TmuxLayoutSplitStep {
+                    pane_id: 2,
+                    parent_pane_id: Some(0),
+                    direction: Some(TmuxSplitDirection::Horizontal),
+                },
+                TmuxLayoutSplitStep {
+                    pane_id: 1,
+                    parent_pane_id: Some(0),
+                    direction: Some(TmuxSplitDirection::Vertical),
+                },
+                TmuxLayoutSplitStep {
+                    pane_id: 3,
+                    parent_pane_id: Some(2),
+                    direction: Some(TmuxSplitDirection::Vertical),
+                },
+            ]
         );
     }
 }

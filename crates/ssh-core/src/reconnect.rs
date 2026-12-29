@@ -93,7 +93,7 @@ impl ReconnectPolicy {
 /// Builds a POSIX-safe `tmux attach || tmux new` command terminated with `\n` for a **Host** that
 /// explicitly opted into `auto_tmux_session`.
 pub fn build_tmux_attach_command(session_name: &str) -> String {
-    let quoted = posix_single_quote(session_name);
+    let quoted = app_kernel::shell_single_quote(session_name);
     format!("tmux attach -t {quoted} || tmux new -s {quoted}\n")
 }
 
@@ -102,7 +102,7 @@ pub fn build_tmux_attach_command(session_name: &str) -> String {
 /// Used when a **Host** opts into native `tmux` Tab/Pane mapping; re-attaches the same session on
 /// reconnect without disturbing the remote `tmux` server.
 pub fn build_tmux_control_attach_command(session_name: &str) -> String {
-    let quoted = posix_single_quote(session_name);
+    let quoted = app_kernel::shell_single_quote(session_name);
     format!("tmux -CC attach -t {quoted} || tmux -CC new -s {quoted}\n")
 }
 
@@ -122,10 +122,10 @@ pub fn build_initial_shell_command_with_tmux_control(
         .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_control()));
     if tmux_control_mode {
         let session = clean_tmux.unwrap_or(DEFAULT_TMUX_CONTROL_SESSION);
-        let qsession = posix_single_quote(session);
+        let qsession = app_kernel::shell_single_quote(session);
         return Some(match clean_dir {
             Some(dir) => {
-                let qdir = posix_single_quote(dir);
+                let qdir = app_kernel::shell_single_quote(dir);
                 format!(
                     "cd -- {qdir} && (tmux -CC attach -t {qsession} || tmux -CC new -s {qsession} -c {qdir})\n"
                 )
@@ -135,14 +135,14 @@ pub fn build_initial_shell_command_with_tmux_control(
     }
     match (clean_dir, clean_tmux) {
         (Some(dir), Some(tmux)) => {
-            let qdir = posix_single_quote(dir);
-            let qtmux = posix_single_quote(tmux);
+            let qdir = app_kernel::shell_single_quote(dir);
+            let qtmux = app_kernel::shell_single_quote(tmux);
             Some(format!(
                 "cd -- {qdir} && (tmux attach -t {qtmux} || tmux new -s {qtmux} -c {qdir})\n"
             ))
         }
         (Some(dir), None) => {
-            let qdir = posix_single_quote(dir);
+            let qdir = app_kernel::shell_single_quote(dir);
             Some(format!("cd -- {qdir}\n"))
         }
         (None, Some(tmux)) => Some(build_tmux_attach_command(tmux)),
@@ -158,20 +158,6 @@ pub fn build_initial_shell_command(
     auto_tmux_session: Option<&str>,
 ) -> Option<String> {
     build_initial_shell_command_with_tmux_control(initial_dir, auto_tmux_session, false)
-}
-
-fn posix_single_quote(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 2);
-    out.push('\'');
-    for ch in raw.chars() {
-        if ch == '\'' {
-            out.push_str("'\"'\"'");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('\'');
-    out
 }
 
 /// Internal notification sent by `VardClientHandler` when `russh` terminates a **Transport

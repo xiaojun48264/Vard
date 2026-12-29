@@ -39,6 +39,7 @@ fn target_ctx(host: u64, label: &str, cwd: &str) -> SftpTargetContext {
 
 fn sample_plan(local_root: PathBuf, remote_root: &str) -> SftpSyncPlan {
     SftpSyncPlan {
+        direction: app_kernel::SftpSyncDirection::LocalToRemote,
         local_root: local_root.clone(),
         remote_root: remote_root.to_owned(),
         entries: vec![
@@ -90,7 +91,8 @@ fn sample_plan(local_root: PathBuf, remote_root: &str) -> SftpSyncPlan {
 fn prod_sync_delete_is_disabled_by_default_and_requires_second_step_confirmation() {
     let mut state = SftpBrowserState::new();
     let mut host = FakeSftpHost::default();
-    state.derive_focused_pane(Some(&target_ctx(7, "prod-api", "/srv/app")), &mut host);
+    state.derive_focused_pane(Some(&target_ctx(7, "prod-api", "/srv/app")));
+    state.react_pending(&mut host);
     host.commands.clear();
 
     let cmd = state
@@ -100,6 +102,7 @@ fn prod_sync_delete_is_disabled_by_default_and_requires_second_step_confirmation
         host_id,
         local_root,
         remote_root,
+        ..
     } = cmd
     else {
         panic!("expected SftpComputeSyncPlan, got {cmd:?}");
@@ -215,7 +218,8 @@ fn prod_sync_delete_is_disabled_by_default_and_requires_second_step_confirmation
 fn non_prod_sync_delete_defaults_off_and_toggles_without_prod_confirmation() {
     let mut state = SftpBrowserState::new();
     let mut host = FakeSftpHost::default();
-    state.derive_focused_pane(Some(&target_ctx(3, "dev-api", "/srv/dev")), &mut host);
+    state.derive_focused_pane(Some(&target_ctx(3, "dev-api", "/srv/dev")));
+    state.react_pending(&mut host);
     let cmd = state
         .react_open_sync_preview("/srv/dev", "dev-api", false)
         .expect("sync command");
@@ -249,7 +253,8 @@ fn non_prod_sync_delete_defaults_off_and_toggles_without_prod_confirmation() {
 fn quick_preview_tracks_loading_content_error_and_close() {
     let mut state = SftpBrowserState::new();
     let mut host = FakeSftpHost::default();
-    state.derive_focused_pane(Some(&target_ctx(9, "staging", "/var/log")), &mut host);
+    state.derive_focused_pane(Some(&target_ctx(9, "staging", "/var/log")));
+    state.react_pending(&mut host);
 
     let cmd = state
         .react_quick_preview("/var/log/app.log")
@@ -305,7 +310,8 @@ fn quick_preview_tracks_loading_content_error_and_close() {
 fn sync_entry_selection_requests_text_diff_and_skips_delete_or_oversized_entries() {
     let mut state = SftpBrowserState::new();
     let mut host = FakeSftpHost::default();
-    state.derive_focused_pane(Some(&target_ctx(5, "staging", "/srv/web")), &mut host);
+    state.derive_focused_pane(Some(&target_ctx(5, "staging", "/srv/web")));
+    state.react_pending(&mut host);
     let cmd = state
         .react_open_sync_preview("/srv/web", "staging", false)
         .expect("sync command");
@@ -342,6 +348,11 @@ fn sync_entry_selection_requests_text_diff_and_skips_delete_or_oversized_entries
             ..
         } if rel == "app.conf"
     ));
+    assert!(
+        !state.sync_ui().unwrap().diff_loading,
+        "diff_loading must not be mutated before the desktop host accepts SftpSyncDiff"
+    );
+    state.note_sync_diff_loading(HostId(5), "app.conf");
     assert!(state.sync_ui().unwrap().diff_loading);
     host.incoming.push(SftpEvent::SyncDiffReady {
         host_id: HostId(5),
@@ -371,7 +382,8 @@ fn sync_entry_selection_requests_text_diff_and_skips_delete_or_oversized_entries
 fn archive_download_tracks_progress_fallback_completion_and_cancellation() {
     let mut state = SftpBrowserState::new();
     let mut host = FakeSftpHost::default();
-    state.derive_focused_pane(Some(&target_ctx(11, "prod", "/var/log")), &mut host);
+    state.derive_focused_pane(Some(&target_ctx(11, "prod", "/var/log")));
+    state.react_pending(&mut host);
 
     let cmd = state
         .react_download_dir_archive("/var/log/nginx")
@@ -441,4 +453,77 @@ fn archive_download_tracks_progress_fallback_completion_and_cancellation() {
     let archive = state.archive().unwrap();
     assert!(archive.completed);
     assert_eq!(archive.error.as_deref(), Some("连接已断开"));
+}
+
+#[test]
+fn prod_sync_zero_delete_skips_confirm_and_sync_failed_resets_delete_confirmation() {
+    let mut state = SftpBrowserState::new();
+    let mut host = FakeSftpHost::default();
+    state.derive_focused_pane(Some(&target_ctx(21, "prod-web", "/srv/web")));
+    state.react_pending(&mut host);
+
+    let cmd = state
+        .react_open_sync_preview("/srv/web", "prod-web", true)
+        .expect("compute plan command");
+    assert!(
+        !state.sync_ui().unwrap().scanning,
+        "scanning must not be set before host accepts SftpComputeSyncPlan"
+    );
+    let AppCommand::SftpComputeSyncPlan {
+        host_id,
+        local_root,
+        ..
+    } = cmd
+    else {
+        panic!("expected SftpComputeSyncPlan");
+    };
+    state.note_sync_scanning(host_id);
+    assert!(state.sync_ui().unwrap().scanning);
+
+    // 1. Plan with 0 extraneous delete paths: toggling --delete in prod must NOT open red confirm
+    //    or enable include_delete.
+    let mut zero_delete_plan = sample_plan(local_root.clone(), "/srv/web");
+    zero_delete_plan
+        .entries
+        .retain(|e| e.action != SftpSyncAction::DeleteExtraneous);
+    host.incoming.push(SftpEvent::SyncPlanReady {
+        host_id,
+        plan: zero_delete_plan,
+    });
+    assert!(state.ingest(&mut host));
+    assert!(state.react_sync_toggle_delete());
+    assert!(!state.is_sync_delete_confirm_open());
+    assert!(!state.sync_ui().unwrap().include_delete);
+    assert!(!state.sync_ui().unwrap().delete_confirmed);
+
+    // 2. Plan with delete candidate -> confirm -> execute -> SyncFailed must reset delete flags
+    //    and executing must not be set before note_sync_executing.
+    host.incoming.push(SftpEvent::SyncPlanReady {
+        host_id,
+        plan: sample_plan(local_root, "/srv/web"),
+    });
+    state.ingest(&mut host);
+    assert!(state.react_sync_toggle_delete());
+    assert!(state.confirm_sync_delete());
+    assert!(state.sync_ui().unwrap().include_delete);
+    assert!(state.sync_ui().unwrap().delete_confirmed);
+
+    let _exec = state.react_sync_execute(false).expect("execute cmd");
+    assert!(
+        !state.sync_ui().unwrap().executing,
+        "executing must not be set before host accepts SftpExecuteSyncPlan"
+    );
+    state.note_sync_executing(host_id, false);
+    assert!(state.sync_ui().unwrap().executing);
+
+    host.incoming.push(SftpEvent::SyncFailed {
+        host_id,
+        message: "已取消同步。".to_owned(),
+    });
+    assert!(state.ingest(&mut host));
+    let sync = state.sync_ui().unwrap();
+    assert!(!sync.executing);
+    assert!(!sync.include_delete);
+    assert!(!sync.delete_confirmed);
+    assert!(!sync.show_delete_confirm);
 }

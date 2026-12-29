@@ -40,6 +40,7 @@ use vt_core::{
     GridPos, KeyEncoder, MouseButton, PtyOutbound, TerminalKey, TerminalModifiers,
     VtAppearanceConfig, VtControl, encode_paste,
 };
+use zeroize::Zeroize;
 
 use crate::auth_dialog::{AuthDialogAction, AuthDialogState};
 use crate::client_import::{ClientImportInput, ClientImportParseOutcome};
@@ -120,6 +121,12 @@ pub enum TickInput {
         key: TerminalKey,
         mods: TerminalModifiers,
     },
+    /// Key event originating in a detached secondary OS window (which renders only Vault lock,
+    /// `context_menu`, `danger_dialog`, and `auth_dialog`, never invisible main-window modals).
+    DetachedKey {
+        key: TerminalKey,
+        mods: TerminalModifiers,
+    },
     ScrollLines(i32),
     ViewportOrigin {
         x_pt: f32,
@@ -141,6 +148,13 @@ pub enum TickInput {
     },
     SetVisible(bool),
     Paste(String),
+    /// Explicit terminal-targeted clipboard paste (e.g. from the terminal context menu "粘贴").
+    /// Always respects Vault lock, blocking modals, read-only lock, and **Danger Guard**, without
+    /// being silently diverted by an open right-drawer input.
+    TerminalPanePaste {
+        pane_id: PaneId,
+        text: String,
+    },
     Osc52Result {
         request_id: u64,
         text: Option<RedactedString>,
@@ -400,6 +414,9 @@ pub trait TickHost:
     fn cancel_fleet_runs(&mut self) -> bool {
         false
     }
+    /// Closes all active host-side SFTP safe-edit sessions and deletes their private temp dirs
+    /// without blocking the UI thread (called on **Vault** lock).
+    fn close_all_sftp_edit_sessions(&mut self) {}
     /// Dispatches a non-blocking OS desktop notification for a completed background command.
     fn send_desktop_notification(&mut self, _pane_id: PaneId, _title: String, _body: String) {}
     fn pop_command(&mut self) -> Option<AppCommand>;
@@ -423,6 +440,10 @@ pub trait TickHost:
     fn ingest_tmux_control(&mut self) -> bool {
         false
     }
+    /// Non-blocking drain of per-**Pane** `tmux -CC` `%output` backpressure drop counts.
+    fn drain_tmux_backpressure_drops(&mut self) -> Vec<(PaneId, u64)> {
+        Vec::new()
+    }
     /// Updates the Pane's connected indicator in workspace metadata.
     fn set_pane_connected(&mut self, _pane_id: PaneId, _connected: bool) {}
 
@@ -438,22 +459,22 @@ pub trait TickHost:
         _host_id: HostId,
         _target: OpenHostTarget,
     ) -> Result<OpenHostPaneOutcome, String> {
-        Err("opening host pane is not supported by this host".to_owned())
+        Err("当前宿主不支持打开主机终端窗格".to_owned())
     }
 
     /// Opens a native OS local shell **Tab** (`ConPTY` / `openpty`) tagged `本地终端`.
     fn open_local_shell_tab(&mut self) -> Result<OpenHostPaneOutcome, String> {
-        Err("opening local shell tab is not supported by this host".to_owned())
+        Err("当前宿主不支持打开本地终端标签页".to_owned())
     }
 
     /// Queues an interactive container exec **Tab** (`docker exec -it` / `kubectl exec -it`).
     fn open_container_exec_tab(&mut self, _config: ContainerExecConfig) -> Result<(), String> {
-        Err("opening container exec tab is not supported by this host".to_owned())
+        Err("当前宿主不支持打开容器终端".to_owned())
     }
 
     /// Queues a local serial console **Tab** over background reader/writer threads.
     fn open_serial_tab(&mut self, _config: SerialConfig) -> Result<(), String> {
-        Err("opening serial tab is not supported by this host".to_owned())
+        Err("当前宿主不支持打开串口终端".to_owned())
     }
 
     /// Non-blocking drain of background Container Exec / Serial Pane open completions.
@@ -467,7 +488,7 @@ pub trait TickHost:
         &mut self,
         _preset: &app_kernel::WorkspacePresetRecord,
     ) -> Result<LaunchWorkspacePresetOutcome, String> {
-        Err("launching workspace presets is not supported by this host".to_owned())
+        Err("当前宿主不支持启动工作区预设".to_owned())
     }
 
     /// Manually starts or stops asciinema v2 (`.cast`) session recording for `pane_id`.
@@ -695,7 +716,7 @@ pub trait TickHost:
         &mut self,
         _host_id: HostId,
     ) -> Result<(HostId, String), String> {
-        Err("host provider promotion is not supported by this host".to_owned())
+        Err("当前宿主不支持将只读主机导入凭据库".to_owned())
     }
 
     /// Submits an off-UI-thread local plugin folder / `.zip` install job.
@@ -734,7 +755,7 @@ pub trait TickHost:
         _source: vault_core::ClientImportSource,
         _root_dir: PathBuf,
     ) -> Result<(), String> {
-        Err("local client import is not supported by this host".to_owned())
+        Err("当前宿主不支持本地客户端导入".to_owned())
     }
 
     /// Non-blocking drain of completed background local client import parse outcomes.
@@ -749,7 +770,7 @@ pub trait TickHost:
         _policy: vault_core::ClientImportConflictPolicy,
         _now_secs: f64,
     ) -> Result<vault_core::ClientImportApplySummary, String> {
-        Err("local client import is not supported by this host".to_owned())
+        Err("当前宿主不支持本地客户端导入".to_owned())
     }
 
     /// Appends a redacted local audit event for `id` off the UI thread.
@@ -967,6 +988,9 @@ pub struct AppState {
     pending_inputs: VecDeque<TickInput>,
     pending_pty_outbound: VecDeque<(PaneId, PtyOutbound)>,
     pending_pane_plugin_cleanup: Vec<PaneId>,
+    pending_auth_audits: Vec<(HostId, app_kernel::audit::AuditKind)>,
+    pending_adjacent_opens: Vec<AdjacentOpenResult>,
+    pending_vault_lock_cleanup: bool,
     tmux_sync_pending: bool,
     last_key_handled: bool,
     last_synced_metrics_collection: Option<(bool, Option<PaneId>)>,
@@ -1080,6 +1104,9 @@ impl AppState {
             pending_inputs: VecDeque::new(),
             pending_pty_outbound: VecDeque::new(),
             pending_pane_plugin_cleanup: Vec::new(),
+            pending_auth_audits: Vec::new(),
+            pending_adjacent_opens: Vec::new(),
+            pending_vault_lock_cleanup: false,
             tmux_sync_pending: false,
             last_key_handled: false,
             last_synced_metrics_collection: None,
@@ -1230,8 +1257,8 @@ impl AppState {
     }
 
     /// Whether any high-priority security or destructive-confirmation modal is currently open
-    /// (`DangerGuardDialog`, `AuthDialog`, `PluginTrustDialog`, `DeleteConfirm`, or
-    /// `UpdateRestartConfirm`).
+    /// (`DangerGuardDialog`, `AuthDialog`, `PluginTrustDialog`, `DeleteConfirm`,
+    /// `UpdateRestartConfirm`, SFTP `prod` sync delete confirm, or Fleet confirmation).
     pub fn has_security_modal(&self) -> bool {
         self.danger_dialog.is_open()
             || self.auth_dialog.is_open()
@@ -1239,6 +1266,19 @@ impl AppState {
             || self.shell_ui.delete_confirm.is_some()
             || self.shell_ui.update_restart_confirm.is_some()
             || self.sftp.is_sync_delete_confirm_open()
+            || self.fleet_ui.pending_request.is_some()
+    }
+
+    /// Whether a security modal or top overlay visually stacked above `auth_dialog` (Overlay 7b)
+    /// is open (`update_restart_confirm` 11, `sftp.is_sync_delete_confirm_open` 10b,
+    /// `delete_confirm` 10, `context_menu` 9, `danger_dialog` 8, `fleet_ui.pending_request` 7c).
+    fn has_modal_above_auth_dialog(&self) -> bool {
+        self.shell_ui.update_restart_confirm.is_some()
+            || self.sftp.is_sync_delete_confirm_open()
+            || self.shell_ui.delete_confirm.is_some()
+            || self.shell_ui.context_menu.is_some()
+            || self.danger_dialog.is_open()
+            || self.fleet_ui.pending_request.is_some()
     }
 
     /// Whether any shell-level modal (Settings, Vault backup, SSH diagnostics, delete
@@ -1269,10 +1309,22 @@ impl AppState {
     /// Whether any full-screen/top-level modal currently blocks terminal viewport interactions.
     pub fn has_blocking_modal(&self) -> bool {
         self.has_security_modal()
-            || self.fleet_ui.pending_request.is_some()
             || self.has_sftp_blocking_modal()
             || self.host_explorer.is_modal_open()
             || self.has_shell_blocking_modal()
+    }
+
+    /// Whether `Escape` must bypass native `TextInput` focus in `on_key_capture` so active
+    /// confirmation, audit, SFTP, or data-entry modals can always be dismissed cleanly.
+    pub fn has_escape_capturing_modal(&self) -> bool {
+        self.audit_view.open
+            || self.has_security_modal()
+            || self.shell_ui.context_menu.is_some()
+            || self.has_sftp_blocking_modal()
+            || self.shell_ui.workspace_preset_modal.is_some()
+            || self.shell_ui.vault_backup.is_open()
+            || self.shell_ui.client_import.is_open()
+            || self.shell_ui.adjacent_session.is_some()
     }
 
     /// Whether Phase 2 (`Derive`) has pending UI projection updates invalidated by Phase 3 (`React`).
@@ -1322,9 +1374,12 @@ impl AppState {
         prev != Some(next) || countdown_changed
     }
 
-    /// Toggles `pane_id`'s read-only lock (clearing any timed write unlock).
-    pub fn toggle_pane_read_only_lock(&mut self, pane_id: PaneId) -> bool {
-        let next_locked = !self.is_pane_read_only_locked(pane_id);
+    /// Toggles `pane_id`'s effective write lock at `now_secs` (clearing any timed write unlock).
+    ///
+    /// Clicking the countdown badge while a timed write unlock is active (`is_pane_write_locked ==
+    /// false`) re-engages the read-only lock immediately instead of disabling it.
+    pub fn toggle_pane_read_only_lock(&mut self, pane_id: PaneId, now_secs: f64) -> bool {
+        let next_locked = !self.is_pane_write_locked(pane_id, now_secs);
         self.set_pane_read_only_lock(pane_id, next_locked)
     }
 
@@ -1512,6 +1567,30 @@ pub fn run_tick(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameCtx)
 pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameCtx) -> bool {
     let mut changed = false;
 
+    // Reconcile Vault lock state FIRST so same-tick auto-locks and locked ticks immediately
+    // gate every subsequent cross-thread drain (SFTP, extracts, AI outputs, auth challenges,
+    // tmux control, Fleet results, and adjacent opens) against post-lock state resurrection.
+    changed |= host.ingest_vault(frame.now_secs);
+    let latest_vault = host.vault_status();
+    if state.vault_status != latest_vault {
+        let locked_transition =
+            state.vault_status.lock_state.is_unlocked() && !latest_vault.lock_state.is_unlocked();
+        let unlocked_transition =
+            !state.vault_status.lock_state.is_unlocked() && latest_vault.lock_state.is_unlocked();
+        if locked_transition {
+            state.pending_vault_lock_cleanup = true;
+            reset_ui_on_vault_lock(state);
+        } else if !latest_vault.lock_state.is_unlocked() {
+            state.vault_dirty_since = None;
+        }
+        if unlocked_transition {
+            state.tmux_sync_pending = true;
+        }
+        state.vault_status = latest_vault;
+        changed = true;
+    }
+    let vault_unlocked = state.vault_status.lock_state.is_unlocked();
+
     for surface in state.terminals.values_mut() {
         changed |= surface.ingest(host);
     }
@@ -1521,13 +1600,18 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
     changed |= flush_ingested_cwd_updates(host);
 
     // Non-blocking drain of SFTP directory listings, transfer progress, and error events.
-    changed |= state.sftp.ingest(host);
+    // While locked, drain and discard late backend events so SFTP UI state is never repopulated.
+    if vault_unlocked {
+        changed |= state.sftp.ingest(host);
+    } else {
+        let _ = host.drain_sftp_events();
+    }
 
     // Non-blocking drain of local audit log queries, exports, recording lists, and .cast frames.
     changed |= state.audit_view.poll();
 
     for outcome in host.drain_client_import_outcomes() {
-        if state.shell_ui.client_import.complete_outcome(outcome) {
+        if vault_unlocked && state.shell_ui.client_import.complete_outcome(outcome) {
             let aliases: HashSet<String> = host
                 .host_summaries()
                 .into_iter()
@@ -1539,7 +1623,7 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
     }
 
     for (pane_id, purpose, text) in host.drain_completed_extracts() {
-        if text.is_empty() {
+        if !vault_unlocked || text.is_empty() {
             continue;
         }
         match purpose {
@@ -1577,6 +1661,9 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
 
     // Non-blocking drain of AI-context last-command-output replies (never touches clipboard).
     for (pane_id, output) in host.drain_ai_last_command_outputs() {
+        if !vault_unlocked {
+            continue;
+        }
         match output {
             Some(text) if !text.trim().is_empty() => {
                 let bounded = text
@@ -1597,37 +1684,13 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
 
     // Non-blocking drain of streaming AI worker events (drawer + inline selection popover).
     for event in host.drain_ai_events() {
-        changed |= apply_ai_chat_event(state, event);
+        if vault_unlocked {
+            changed |= apply_ai_chat_event(state, event);
+        }
     }
 
-    for result in host.drain_fleet_results() {
-        state.fleet_results.apply_result(result.clone());
-        TerminalHost::emit_event(host, AppEvent::FleetResultReady { result });
-        changed = true;
-    }
-    for opened in host.drain_adjacent_open_results() {
-        match opened.outcome {
-            Ok(out) => changed |= apply_adjacent_terminal_tab_opened(state, host, out),
-            Err(err) => {
-                let mode = match opened.kind {
-                    AdjacentTransportKind::Container => {
-                        crate::adjacent_session::AdjacentSessionMode::Container
-                    }
-                    AdjacentTransportKind::Serial => {
-                        crate::adjacent_session::AdjacentSessionMode::Serial
-                    }
-                };
-                if state.shell_ui.adjacent_session.is_none() {
-                    state.shell_ui.adjacent_session = Some(
-                        crate::adjacent_session::AdjacentSessionModalState::new(mode),
-                    );
-                }
-                if let Some(modal) = state.shell_ui.adjacent_session.as_mut() {
-                    modal.error = Some(err);
-                }
-                changed = true;
-            }
-        }
+    if let Some(modal) = state.shell_ui.adjacent_session.as_mut() {
+        changed |= modal.poll_discovery();
     }
     if let Some(export) = state.fleet_ui.export.as_ref()
         && let Ok(result) = export.rx.try_recv()
@@ -1641,6 +1704,9 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
     }
 
     for (pane_id, output) in host.drain_completed_last_command_outputs() {
+        if !vault_unlocked {
+            continue;
+        }
         match output {
             Some(text) if !text.is_empty() => {
                 let bytes = text.len();
@@ -1672,7 +1738,16 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
     }
 
     for challenge in host.drain_auth_challenges() {
-        changed |= state.auth_dialog.enqueue(challenge);
+        if state.vault_status.lock_state.is_unlocked() {
+            changed |= state.auth_dialog.enqueue(challenge);
+        } else {
+            let _ = challenge.reply.send(ssh_core::AuthResponse::Reject);
+        }
+    }
+    let expired_auth_audits = state.auth_dialog.purge_closed();
+    if !expired_auth_audits.is_empty() {
+        state.pending_auth_audits.extend(expired_auth_audits);
+        changed = true;
     }
 
     let ssh_target_pane = state
@@ -1723,13 +1798,15 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
                 );
                 if next_state == TransportSessionState::Connected {
                     state.host_transport_errors.remove(&host_id);
-                    if prev_state != Some(TransportSessionState::Connected) {
+                    if vault_unlocked && prev_state != Some(TransportSessionState::Connected) {
                         arm_post_connect_bastion_for_host(state, host, host_id, ssh_target_pane);
                     }
                 }
             }
             SshEvent::Error { host_id, message } => {
-                state.host_transport_errors.insert(host_id, message);
+                if vault_unlocked {
+                    state.host_transport_errors.insert(host_id, message);
+                }
             }
             SshEvent::ChannelOpened { host_id, pane_id } => {
                 state
@@ -1738,10 +1815,14 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
                 state.host_transport_errors.remove(&host_id);
                 if let Some(pid) = pane_id {
                     host.set_pane_connected(pid, true);
-                    state.post_connect_bastion_panes.insert(pid);
+                    if vault_unlocked {
+                        state.post_connect_bastion_panes.insert(pid);
+                    }
                 } else {
                     host.set_host_connected(host_id, ssh_target_pane, true);
-                    arm_post_connect_bastion_for_host(state, host, host_id, ssh_target_pane);
+                    if vault_unlocked {
+                        arm_post_connect_bastion_for_host(state, host, host_id, ssh_target_pane);
+                    }
                 }
             }
             SshEvent::ChannelClosed {
@@ -1766,34 +1847,57 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
                     .insert(host_id, TransportSessionState::Connected);
                 state.host_transport_errors.remove(&host_id);
                 host.set_host_connected(host_id, ssh_target_pane, true);
-                arm_post_connect_bastion_for_host(state, host, host_id, ssh_target_pane);
-                host.on_transport_reconnected(host_id, &transport_key);
-                TerminalHost::emit_event(host, AppEvent::HostReconnected { host_id, attempts });
+                if vault_unlocked {
+                    arm_post_connect_bastion_for_host(state, host, host_id, ssh_target_pane);
+                    host.on_transport_reconnected(host_id, &transport_key);
+                    TerminalHost::emit_event(host, AppEvent::HostReconnected { host_id, attempts });
+                }
             }
         }
     }
-    // OS sleep/wake and network/VPN route changes: host probes active pooled Transport Sessions
-    // immediately so reconnect recovery starts without waiting for KeepAlive timeout.
-    if !host.drain_network_recovery_events().is_empty() {
+    // OS sleep/wake and network/VPN route changes: only probe/reconnect active pooled Transport
+    // Sessions while the Vault is unlocked (prevents locked-state reconnect probes from auto-denying
+    // auth challenges and exhausting retry budgets).
+    if vault_unlocked && !host.drain_network_recovery_events().is_empty() {
         changed = true;
     }
 
-    // Native Tab/Pane sync from remote `tmux -CC` control-mode notifications: drain host events
-    // here, then apply UI/visibility side effects in `React` to preserve phase purity.
-    if host.ingest_tmux_control() {
+    // Native Tab/Pane sync from remote `tmux -CC` control-mode notifications: only mutate host
+    // layout/panes while the Vault is unlocked; unlock transition sets `tmux_sync_pending = true`
+    // so `React` reconciles workspace state cleanly.
+    if vault_unlocked && host.ingest_tmux_control() {
         state.tmux_sync_pending = true;
+        changed = true;
+    }
+    for (pane_id, dropped_chunks) in host.drain_tmux_backpressure_drops() {
+        if !vault_unlocked || dropped_chunks == 0 {
+            continue;
+        }
+        if let Some(surface) = state.terminals.get_mut(&pane_id) {
+            surface.record_backpressure_drops(dropped_chunks);
+        }
+        state.terminal_notice = Some(TerminalErgonomicsNotice {
+            pane_id,
+            tone: TerminalNoticeTone::Warning,
+            badge: "输出背压".to_owned(),
+            message: "该窗格输出速率超过渲染上限，已省略部分积压输出以保持界面流畅".to_owned(),
+            created_at_secs: frame.now_secs,
+        });
         changed = true;
     }
 
     changed |= sync_focused_transport_status(state, host);
 
-    changed |= host.ingest_vault(frame.now_secs);
-    if let Some(reply) = host.poll_vault_sync() {
+    if let Some(reply) = host.poll_vault_sync()
+        && vault_unlocked
+    {
         state.shell_ui.vault_security.sync.complete(reply);
         changed = true;
     }
-    state.shell_ui.vault_security.sync.last = host.last_vault_sync();
-    if state.vault_status.lock_state.is_unlocked()
+    if vault_unlocked {
+        state.shell_ui.vault_security.sync.last = host.last_vault_sync();
+    }
+    if vault_unlocked
         && !state.shell_ui.vault_security.sync.target_hydrated
         && let Some(saved_target) = host.sync_target_settings()
     {
@@ -1822,17 +1926,19 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         editor.certificate_preview = preview;
         changed = true;
     }
-    let latest_vault = host.vault_status();
-    if state.vault_status != latest_vault {
-        let locked_transition =
-            state.vault_status.lock_state.is_unlocked() && !latest_vault.lock_state.is_unlocked();
-        if locked_transition {
-            host.cancel_all_ai_chat();
-            reset_ui_on_vault_lock(state);
-        } else if !latest_vault.lock_state.is_unlocked() {
-            state.vault_dirty_since = None;
+    // Drain Fleet and background container/serial open results gated on Vault lock state so an
+    // auto-lock immediately discards pending backend handles without creating orphaned Tabs,
+    // PaneRuntimes, or `.cast` recordings.
+    for result in host.drain_fleet_results() {
+        if vault_unlocked {
+            state.fleet_results.apply_result(result.clone());
+            TerminalHost::emit_event(host, AppEvent::FleetResultReady { result });
+            changed = true;
         }
-        state.vault_status = latest_vault;
+    }
+    let adjacent_opens = host.drain_adjacent_open_results();
+    if !adjacent_opens.is_empty() && vault_unlocked {
+        state.pending_adjacent_opens.extend(adjacent_opens);
         changed = true;
     }
     let unlock_in_flight = host.vault_unlock_in_flight();
@@ -1894,60 +2000,68 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         changed = true;
     }
 
-    // Sync non-blocking SSH Key Manager and known_hosts projections from the background worker.
-    let host_keys = host.ssh_keys();
-    if state.shell_ui.ssh_key_manager.keys != host_keys {
-        state.shell_ui.ssh_key_manager.keys = host_keys;
-        changed = true;
-    }
-    let host_known_hosts = host.known_hosts();
-    if state.shell_ui.ssh_key_manager.known_hosts != host_known_hosts {
-        state.shell_ui.ssh_key_manager.known_hosts = host_known_hosts;
-        changed = true;
-    }
-    let keygen_in_flight = host.ssh_keygen_in_flight();
-    if state.shell_ui.ssh_key_manager.keygen_in_flight != keygen_in_flight {
-        state.shell_ui.ssh_key_manager.keygen_in_flight = keygen_in_flight;
-        if !keygen_in_flight {
-            state.shell_ui.ssh_key_manager.clear_sensitive_inputs();
+    // Sync non-blocking SSH Key Manager, known_hosts, metrics, and port-forward projections only
+    // while the Vault is unlocked; while locked, drain and discard backend queues so locked UI
+    // state is never repopulated.
+    if vault_unlocked {
+        let host_keys = host.ssh_keys();
+        if state.shell_ui.ssh_key_manager.keys != host_keys {
+            state.shell_ui.ssh_key_manager.keys = host_keys;
+            changed = true;
         }
-        changed = true;
-    }
-    let deploy_in_flight = host.ssh_key_deploy_in_flight();
-    if state.shell_ui.ssh_key_manager.deploy_in_flight != deploy_in_flight {
-        state.shell_ui.ssh_key_manager.deploy_in_flight = deploy_in_flight;
-        changed = true;
-    }
-    let known_hosts_in_flight = host.ssh_known_hosts_in_flight();
-    if state.shell_ui.ssh_key_manager.known_hosts_in_flight != known_hosts_in_flight {
-        state.shell_ui.ssh_key_manager.known_hosts_in_flight = known_hosts_in_flight;
-        changed = true;
-    }
-    let host_key_notice = host.last_ssh_key_notice();
-    if host_key_notice.is_some() && state.shell_ui.ssh_key_manager.key_notice != host_key_notice {
-        state.shell_ui.ssh_key_manager.key_notice = host_key_notice;
-        changed = true;
-    }
-    let host_key_error = host.last_ssh_key_error();
-    if state.shell_ui.ssh_key_manager.key_error != host_key_error {
-        state.shell_ui.ssh_key_manager.key_error = host_key_error;
-        changed = true;
-    }
-    let host_kh_notice = host.last_known_hosts_notice();
-    if host_kh_notice.is_some()
-        && state.shell_ui.ssh_key_manager.known_hosts_notice != host_kh_notice
-    {
-        state.shell_ui.ssh_key_manager.known_hosts_notice = host_kh_notice;
-        changed = true;
-    }
-    let host_kh_error = host.last_known_hosts_error();
-    if state.shell_ui.ssh_key_manager.known_hosts_error != host_kh_error {
-        state.shell_ui.ssh_key_manager.known_hosts_error = host_kh_error;
-        changed = true;
-    }
+        let host_known_hosts = host.known_hosts();
+        if state.shell_ui.ssh_key_manager.known_hosts != host_known_hosts {
+            state.shell_ui.ssh_key_manager.known_hosts = host_known_hosts;
+            changed = true;
+        }
+        let keygen_in_flight = host.ssh_keygen_in_flight();
+        if state.shell_ui.ssh_key_manager.keygen_in_flight != keygen_in_flight {
+            state.shell_ui.ssh_key_manager.keygen_in_flight = keygen_in_flight;
+            if !keygen_in_flight {
+                state.shell_ui.ssh_key_manager.clear_sensitive_inputs();
+            }
+            changed = true;
+        }
+        let deploy_in_flight = host.ssh_key_deploy_in_flight();
+        if state.shell_ui.ssh_key_manager.deploy_in_flight != deploy_in_flight {
+            state.shell_ui.ssh_key_manager.deploy_in_flight = deploy_in_flight;
+            changed = true;
+        }
+        let known_hosts_in_flight = host.ssh_known_hosts_in_flight();
+        if state.shell_ui.ssh_key_manager.known_hosts_in_flight != known_hosts_in_flight {
+            state.shell_ui.ssh_key_manager.known_hosts_in_flight = known_hosts_in_flight;
+            changed = true;
+        }
+        let host_key_notice = host.last_ssh_key_notice();
+        if host_key_notice.is_some() && state.shell_ui.ssh_key_manager.key_notice != host_key_notice
+        {
+            state.shell_ui.ssh_key_manager.key_notice = host_key_notice;
+            changed = true;
+        }
+        let host_key_error = host.last_ssh_key_error();
+        if state.shell_ui.ssh_key_manager.key_error != host_key_error {
+            state.shell_ui.ssh_key_manager.key_error = host_key_error;
+            changed = true;
+        }
+        let host_kh_notice = host.last_known_hosts_notice();
+        if host_kh_notice.is_some()
+            && state.shell_ui.ssh_key_manager.known_hosts_notice != host_kh_notice
+        {
+            state.shell_ui.ssh_key_manager.known_hosts_notice = host_kh_notice;
+            changed = true;
+        }
+        let host_kh_error = host.last_known_hosts_error();
+        if state.shell_ui.ssh_key_manager.known_hosts_error != host_kh_error {
+            state.shell_ui.ssh_key_manager.known_hosts_error = host_kh_error;
+            changed = true;
+        }
 
-    changed |= state.metrics_bar.ingest(host);
-    changed |= state.port_forward.ingest(host);
+        changed |= state.metrics_bar.ingest(host);
+        changed |= state.port_forward.ingest(host);
+    } else {
+        let _ = host.drain_metrics_samples();
+        let _ = host.drain_tunnel_events();
+    }
     // Sync persisted Vault plugin & terminal appearance settings whenever the unlocked host
     // snapshot changes (initial bootstrap, Vault unlock, or backup restore) without clobbering
     // FakeHost local mutations or performing side effects during Ingest.
@@ -2037,6 +2151,9 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
     }
     // Non-blocking drain of off-UI-thread plugin install/uninstall worker outcomes.
     for outcome in host.drain_plugin_installer_outcomes() {
+        if !vault_unlocked {
+            continue;
+        }
         match outcome {
             PluginInstallerOutcome::Installed(info) => {
                 state.shell_ui.plugin_settings_ui.install_in_flight = false;
@@ -2108,8 +2225,9 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         changed = true;
     }
 
-    // Non-blocking drain of background `--plugin-hot` / manual reloaded JS sources (zero UI disk I/O).
-    if state.plugin_runtime.ingest_hot_reloads() {
+    // Non-blocking drain of background `--plugin-hot` / manual reloaded JS sources (zero UI disk I/O),
+    // gated on Vault unlocked so locked state never mutates plugin runtime or surfaces trust dialogs.
+    if vault_unlocked && state.plugin_runtime.ingest_hot_reloads() {
         state.host_providers_sync_needed = true;
         state.shell_ui.plugin_settings_ui.reload_notice = None;
         if let Some(reason) = state.plugin_runtime.last_reload_error() {
@@ -2132,12 +2250,13 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
 
     // Automatically open the Capability & SHA-256 Trust Approval Dialog once a newly installed or
     // upgraded plugin matching the exact installed SHA-256 has been scanned into `PendingTrust`
-    // or `ModifiedNeedsReapproval`.
-    if let Some((target_id, expected_sha256)) = state
-        .shell_ui
-        .plugin_settings_ui
-        .pending_trust_dialog_target
-        .clone()
+    // or `ModifiedNeedsReapproval` (only while Vault is unlocked).
+    if vault_unlocked
+        && let Some((target_id, expected_sha256)) = state
+            .shell_ui
+            .plugin_settings_ui
+            .pending_trust_dialog_target
+            .clone()
     {
         let status = state.plugin_runtime.status_projection();
         if let Some(summary) = status.discovered_plugins.iter().find(|p| {
@@ -2172,13 +2291,15 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
             }
         }
     }
-    if state.host_providers_sync_needed {
-        state.host_providers_sync_needed = false;
-        let providers = state.plugin_runtime.trusted_host_provider_inputs();
-        let limits = state.plugin_runtime.vm_limits();
-        changed |= host.sync_host_providers(providers, limits);
+    if vault_unlocked {
+        if state.host_providers_sync_needed {
+            state.host_providers_sync_needed = false;
+            let providers = state.plugin_runtime.trusted_host_provider_inputs();
+            let limits = state.plugin_runtime.vm_limits();
+            changed |= host.sync_host_providers(providers, limits);
+        }
+        changed |= host.ingest_host_providers();
     }
-    changed |= host.ingest_host_providers();
     changed
 }
 
@@ -2235,30 +2356,24 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
     }
     changed |= sync_pane_read_only_locks(state, host, frame.now_secs);
 
-    let focused_summary = host_focused.and_then(|id| host.pane_summary(id));
     let effective_dark = state.shell_ui.theme_mode.resolve(frame.dark);
     changed |= derive_active_environment_tokens(state, host, effective_dark);
 
     changed |= sync_focused_transport_status(state, host);
-    changed |= sync_plugin_commands(state, host);
-    changed |= state.host_explorer.derive(host);
 
-    let sftp_ctx = focused_summary
-        .filter(|s| !s.is_local_transport())
-        .map(|s| SftpTargetContext {
-            pane_id: s.pane_id,
-            host_id: s.host_id,
-            host_label: s.host_label,
-            cwd: s.cwd,
-            connected: s.connected,
-        });
-    let available_sftp_hosts: Vec<(HostId, String)> = host
-        .host_summaries()
-        .into_iter()
-        .map(|h| (h.host_id, h.alias))
-        .collect();
-    changed |= state.sftp.set_available_hosts(available_sftp_hosts);
-    changed |= state.sftp.derive_focused_pane(sftp_ctx.as_ref(), host);
+    if state.vault_status.lock_state.is_unlocked() {
+        changed |= sync_plugin_commands(state, host);
+        changed |= state.host_explorer.derive(host);
+        let available_sftp_hosts: Vec<(HostId, String)> = host
+            .host_summaries()
+            .into_iter()
+            .map(|h| (h.host_id, h.alias))
+            .collect();
+        changed |= state.sftp.set_available_hosts(available_sftp_hosts);
+        changed |= derive_focused_sftp_target(state, &*host);
+    } else {
+        changed |= state.sftp.set_available_hosts(Vec::new());
+    }
 
     let any_drawer_open = state.shell_ui.right_drawer_tab.is_some()
         || state.sftp.panel_open()
@@ -2287,11 +2402,13 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         changed = true;
     }
 
-    changed |= state.metrics_bar.sync_target(host);
-    changed |= state.port_forward.derive(host);
-    changed |= state.snippets.derive(host);
-    changed |= derive_pane_log_highlights(state);
-    changed |= sync_visible_plugin_hover_cards(state, host);
+    if state.vault_status.lock_state.is_unlocked() {
+        changed |= derive_metrics_target(state, host);
+        changed |= state.port_forward.derive(host);
+        changed |= state.snippets.derive(host);
+        changed |= derive_pane_log_highlights(state);
+        changed |= sync_visible_plugin_hover_cards(state, host);
+    }
     if let Some(notice) = state.terminal_notice.as_ref()
         && frame.now_secs - notice.created_at_secs >= TERMINAL_NOTICE_LIFETIME_SECS
     {
@@ -2306,19 +2423,65 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
 /// Phase 3 (`React`): process inputs, emit `VtControl` / non-blocking `try_send` PTY traffic,
 /// and route queued `AppCommand`s deterministically.
 pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameCtx) -> bool {
-    let mut changed = flush_pending_pty_outbound(state, host, frame.now_secs);
+    let mut changed = if state.vault_status.lock_state.is_unlocked() {
+        flush_pending_pty_outbound(state, host, frame.now_secs)
+    } else {
+        let had_pending = !state.pending_pty_outbound.is_empty();
+        state.pending_pty_outbound.clear();
+        had_pending
+    };
     changed |= state.expire_pane_write_unlocks(frame.now_secs);
     for pane_id in std::mem::take(&mut state.pending_pane_plugin_cleanup) {
         state.plugin_runtime.clear_auto_expect_pane(pane_id);
         changed = true;
     }
+    if state.pending_vault_lock_cleanup {
+        state.pending_vault_lock_cleanup = false;
+        host.cancel_all_ai_chat();
+        host.cancel_fleet_runs();
+        host.close_all_sftp_edit_sessions();
+        changed = true;
+    }
+    for (host_id, kind) in std::mem::take(&mut state.pending_auth_audits) {
+        host.audit_event(host_id, kind);
+        changed = true;
+    }
+    let pending_adjacent = std::mem::take(&mut state.pending_adjacent_opens);
+    if state.vault_status.lock_state.is_unlocked() {
+        for opened in pending_adjacent {
+            match opened.outcome {
+                Ok(out) => changed |= apply_adjacent_terminal_tab_opened(state, host, out),
+                Err(err) => {
+                    let mode = match opened.kind {
+                        AdjacentTransportKind::Container => {
+                            crate::adjacent_session::AdjacentSessionMode::Container
+                        }
+                        AdjacentTransportKind::Serial => {
+                            crate::adjacent_session::AdjacentSessionMode::Serial
+                        }
+                    };
+                    if state.shell_ui.adjacent_session.is_none() {
+                        state.shell_ui.adjacent_session = Some(
+                            crate::adjacent_session::AdjacentSessionModalState::new(mode),
+                        );
+                    }
+                    if let Some(modal) = state.shell_ui.adjacent_session.as_mut() {
+                        modal.error = Some(err);
+                    }
+                    changed = true;
+                }
+            }
+        }
+    }
     if state.tmux_sync_pending {
         state.tmux_sync_pending = false;
-        changed |= sync_tmux_workspace_state(state, host);
+        if state.vault_status.lock_state.is_unlocked() {
+            changed |= sync_tmux_workspace_state(state, host);
+        }
     }
 
-    // Apply any metrics target derived purely in Phase 2 (`Derive`) via side-effecting React sync.
-    changed |= reconcile_metrics_collection(state, host);
+    // Phase 3 (`React`): dispatch effects queued by pure Phase 2 (`Derive`) projections.
+    changed |= react_feature_syncs(state, host);
     changed |= reconcile_auto_expect_output_streaming(state, host);
     changed |= reconcile_ai_context(state, host);
     changed |= reconcile_osc52_read_gates(state, host);
@@ -2375,68 +2538,129 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 }
             }
             TickInput::Key { key, mods } => {
+                // Keep modal key routing strictly aligned with the reverse visual z-order in
+                // `apps/desktop/src/lib.rs` (11 -> 10b -> 10 -> 9 -> 8 -> 7c -> 7b -> 7a -> 6e
+                // -> 6d -> 6b3 -> 6b2 -> 6b1 -> 6 -> 5) so an obscured modal can never intercept
+                // Escape, Enter, or text keys from the top-most visible overlay.
                 let handled = if !vault_unlocked {
                     react_vault_lock_key(state, host, &key, mods)
                 } else if state.shell_ui.update_restart_confirm.is_some() {
-                    // Safe Restart Confirmation: Esc cancels; Enter NEVER auto-confirms.
+                    // Overlay 11: Safe Restart Confirmation: Esc cancels; Enter NEVER auto-confirms.
                     if key == TerminalKey::Escape {
                         state.shell_ui.update_restart_confirm = None;
                     }
                     true
+                } else if state.sftp.is_sync_delete_confirm_open() {
+                    // Overlay 10b: Strong prod sync delete confirmation: Esc cancels, Enter NEVER
+                    // confirms, and every key is consumed so nothing leaks to lower modals or PTY.
+                    host.record_vault_activity(frame.now_secs);
+                    if key == TerminalKey::Escape {
+                        state.sftp.cancel_sync_delete();
+                    }
+                    true
                 } else if state.shell_ui.delete_confirm.is_some() {
-                    // Universal Secondary Delete Confirmation: Esc cancels; Enter NEVER confirms.
+                    // Overlay 10: Universal Secondary Delete Confirmation: Esc cancels; Enter NEVER confirms.
                     if key == TerminalKey::Escape {
                         state.shell_ui.delete_confirm = None;
                     }
                     true
-                } else if state.shell_ui.plugin_trust_dialog.is_some() {
-                    // Capability & SHA-256 Trust Approval: Esc cancels; Enter NEVER auto-trusts.
+                } else if state.shell_ui.context_menu.is_some() {
+                    // Overlay 9: Pointer-anchored context menu traps all keys while open;
+                    // Escape dismisses safely without leaking keys to lower modals or PTY.
                     if key == TerminalKey::Escape {
-                        state.shell_ui.plugin_trust_dialog = None;
+                        state.shell_ui.context_menu = None;
+                        state.shell_ui.context_menu_tab = None;
                     }
                     true
-                } else if state.shell_ui.workspace_preset_modal.is_some() {
-                    // Workspace Preset Save Modal: trap all keys so background Panes never receive
-                    // stray input; Esc closes safely.
-                    if key == TerminalKey::Escape {
-                        state.shell_ui.workspace_preset_modal = None;
-                    }
-                    true
-                } else if state.shell_ui.context_menu.is_some() && key == TerminalKey::Escape {
-                    state.shell_ui.context_menu = None;
-                    state.shell_ui.context_menu_tab = None;
-                    true
-                } else if state.shell_ui.vault_backup.is_open() {
-                    if key == TerminalKey::Escape && !state.shell_ui.vault_backup.in_flight {
-                        state.shell_ui.vault_backup.close();
-                    }
-                    true
-                } else if state.shell_ui.client_import.is_open() {
-                    // Client import preview modal traps all keys; Escape closes safely, Enter never
-                    // auto-confirms import.
-                    if key == TerminalKey::Escape {
-                        state.shell_ui.client_import.close();
-                    }
-                    true
-                } else if state.shell_ui.adjacent_session.is_some() {
-                    // Adjacent transport creation modal traps all keys; Escape closes safely.
+                } else if state.danger_dialog.is_open() {
+                    // Overlay 8: Danger Guard Dialog.
                     host.record_vault_activity(frame.now_secs);
-                    if key == TerminalKey::Escape {
-                        state.shell_ui.adjacent_session = None;
+                    if let Some(action) = state.danger_dialog.handle_key(&key, mods) {
+                        apply_danger_dialog_action(state, host, action, frame.now_secs);
                     }
+                    // Always consume keys while Danger Guard modal is open so nothing leaks to PTY.
                     true
                 } else if state.fleet_ui.pending_request.is_some() {
-                    // Fleet Danger Guard pre-flight confirmation traps all keys; Escape cancels,
-                    // Enter never auto-confirms.
+                    // Overlay 7c: Fleet Danger Guard pre-flight confirmation traps all keys;
+                    // Escape cancels, Enter never auto-confirms.
                     host.record_vault_activity(frame.now_secs);
                     if key == TerminalKey::Escape {
                         state.fleet_ui.pending_request = None;
                         state.fleet_ui.notice = Some("已取消批量执行。".to_owned());
                     }
                     true
-                } else if state.shell_ui.settings_open || state.shell_ui.ssh_diag_open {
-                    if state.shell_ui.settings_open
-                        && state.shell_ui.settings_tab == crate::ui_overlays::SettingsTab::Binds
+                } else if state.auth_dialog.is_open() {
+                    // Overlay 7b: Auth Dialog (TOFU / Mismatch / Passphrase / ForwardAgent).
+                    host.record_vault_activity(frame.now_secs);
+                    let handled = state.auth_dialog.handle_key(&key, mods);
+                    if let Some((host_id, kind)) = state.auth_dialog.approval.take() {
+                        host.audit_event(host_id, kind);
+                    }
+                    handled
+                } else if state.shell_ui.plugin_trust_dialog.is_some() {
+                    // Overlay 7a: Capability & SHA-256 Trust Approval: Esc cancels; Enter NEVER auto-trusts.
+                    if key == TerminalKey::Escape {
+                        state.shell_ui.plugin_trust_dialog = None;
+                    }
+                    true
+                } else if state.audit_view.open {
+                    // Overlay 6e: Audit Log & .cast Session Replay viewer.
+                    host.record_vault_activity(frame.now_secs);
+                    match key {
+                        TerminalKey::Escape => {
+                            state.audit_view.close();
+                        }
+                        TerminalKey::Text(ref s)
+                            if s == " "
+                                && !mods.ctrl
+                                && !mods.alt
+                                && !mods.super_key
+                                && state.audit_view.tab
+                                    == crate::audit_view::AuditViewTab::Replay =>
+                        {
+                            state.audit_view.replay_toggle();
+                        }
+                        TerminalKey::Left
+                            if state.audit_view.tab == crate::audit_view::AuditViewTab::Replay =>
+                        {
+                            state.audit_view.replay_jump_prev_marker();
+                        }
+                        TerminalKey::Right
+                            if state.audit_view.tab == crate::audit_view::AuditViewTab::Replay =>
+                        {
+                            state.audit_view.replay_jump_next_marker();
+                        }
+                        _ => {}
+                    }
+                    true
+                } else if state.shell_ui.ssh_diag_open {
+                    // Overlay 6d: ~/.ssh/config Diagnostics modal.
+                    if key == TerminalKey::Escape {
+                        state.shell_ui.ssh_diag_open = false;
+                    }
+                    true
+                } else if state.shell_ui.adjacent_session.is_some() {
+                    // Overlay 6b3: Adjacent transport creation modal traps all keys; Escape closes safely.
+                    host.record_vault_activity(frame.now_secs);
+                    if key == TerminalKey::Escape {
+                        state.shell_ui.adjacent_session = None;
+                    }
+                    true
+                } else if state.shell_ui.vault_backup.is_open() {
+                    // Overlay 6b2: Encrypted Vault Backup modal.
+                    if key == TerminalKey::Escape && !state.shell_ui.vault_backup.in_flight {
+                        state.shell_ui.vault_backup.close();
+                    }
+                    true
+                } else if state.shell_ui.client_import.is_open() {
+                    // Overlay 6b1: Client import preview modal traps all keys; Escape closes safely.
+                    if key == TerminalKey::Escape {
+                        state.shell_ui.client_import.close();
+                    }
+                    true
+                } else if state.shell_ui.settings_open {
+                    // Overlay 6: Settings modal (including keybind override recorder).
+                    if state.shell_ui.settings_tab == crate::ui_overlays::SettingsTab::Binds
                         && let Some(action) = state.shell_ui.keybinds_ui.recording_action
                     {
                         host.record_vault_activity(frame.now_secs);
@@ -2477,89 +2701,47 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                         }
                     } else if key == TerminalKey::Escape {
                         state.shell_ui.close_settings();
-                        state.shell_ui.ssh_diag_open = false;
                     }
                     true
-                } else if state.danger_dialog.is_open() {
-                    host.record_vault_activity(frame.now_secs);
-                    if let Some(action) = state.danger_dialog.handle_key(&key, mods) {
-                        apply_danger_dialog_action(state, host, action, frame.now_secs);
-                    }
-                    // Always consume keys while Danger Guard modal is open so nothing leaks to PTY.
-                    true
-                } else if state.auth_dialog.is_open() {
-                    host.record_vault_activity(frame.now_secs);
-                    let handled = state.auth_dialog.handle_key(&key, mods);
-                    if let Some((host_id, kind)) = state.auth_dialog.approval.take() {
-                        host.audit_event(host_id, kind);
-                    }
-                    handled
-                } else if state.audit_view.open {
-                    host.record_vault_activity(frame.now_secs);
-                    match key {
-                        TerminalKey::Escape => {
-                            state.audit_view.close();
-                        }
-                        TerminalKey::Text(ref s)
-                            if s == " "
-                                && !mods.ctrl
-                                && !mods.alt
-                                && !mods.super_key
-                                && state.audit_view.tab
-                                    == crate::audit_view::AuditViewTab::Replay =>
-                        {
-                            state.audit_view.replay_toggle();
-                        }
-                        TerminalKey::Left
-                            if state.audit_view.tab == crate::audit_view::AuditViewTab::Replay =>
-                        {
-                            state.audit_view.replay_jump_prev_marker();
-                        }
-                        TerminalKey::Right
-                            if state.audit_view.tab == crate::audit_view::AuditViewTab::Replay =>
-                        {
-                            state.audit_view.replay_jump_next_marker();
-                        }
-                        _ => {}
-                    }
-                    true
-                } else if state.sftp.is_sync_delete_confirm_open() {
-                    // Strong prod delete confirmation: Esc cancels, Enter NEVER confirms, and
-                    // every key is consumed so nothing leaks to a background PTY.
-                    host.record_vault_activity(frame.now_secs);
+                } else if state.shell_ui.workspace_preset_modal.is_some() {
+                    // Overlay 5g: Workspace Preset Save Modal.
                     if key == TerminalKey::Escape {
-                        state.sftp.cancel_sync_delete();
+                        state.shell_ui.workspace_preset_modal = None;
                     }
                     true
                 } else if state.sftp.is_sync_preview_open() {
+                    // Overlay 5f: SFTP Sync Preview modal.
                     host.record_vault_activity(frame.now_secs);
                     if key == TerminalKey::Escape {
                         state.sftp.close_sync_preview();
                     }
                     true
                 } else if state.sftp.is_preview_modal_open() {
+                    // Overlay 5e: SFTP Quick File Preview modal.
                     host.record_vault_activity(frame.now_secs);
                     if key == TerminalKey::Escape {
                         state.sftp.close_preview();
                     }
                     true
+                } else if state.sftp.is_chmod_modal_open() {
+                    // Overlay 5d: SFTP Chmod modal.
+                    host.record_vault_activity(frame.now_secs);
+                    state.sftp.react_key(&key, mods, host)
                 } else if state.sftp.is_diff_modal_open() {
+                    // Overlay 5c: SFTP Diff modal.
                     host.record_vault_activity(frame.now_secs);
                     if key == TerminalKey::Escape {
                         state.sftp.react_cancel_diff_preview()
                     } else {
                         true
                     }
-                } else if state.sftp.is_chmod_modal_open() {
-                    host.record_vault_activity(frame.now_secs);
-                    state.sftp.react_key(&key, mods, host)
                 } else if state.host_explorer.is_modal_open() {
                     host.record_vault_activity(frame.now_secs);
                     state.host_explorer.react_key(&key, mods, host)
                 } else if state.sftp.is_inline_input_capturing() {
                     host.record_vault_activity(frame.now_secs);
                     state.sftp.react_key(&key, mods, host)
-                } else if state.port_forward.is_form_open() {
+                } else if state.port_forward.captures_input() {
                     host.record_vault_activity(frame.now_secs);
                     state.port_forward.react_key(&key, mods, host)
                 } else if state.snippets.captures_input() {
@@ -2569,43 +2751,50 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     // AI drawer composer owns text focus: consume keys here so they never leak to PTY.
                     host.record_vault_activity(frame.now_secs);
                     true
+                } else if state.fleet_ui.captures_input() {
+                    // Fleet drawer input owns text focus: consume keys here so they never leak to PTY.
+                    host.record_vault_activity(frame.now_secs);
+                    true
                 } else if key == TerminalKey::Escape && state.shell_ui.close_topmost_overlay() {
                     true
-                } else if (mods.ctrl && mods.shift || mods.super_key)
-                    && matches!(&key, TerminalKey::Text(s) if s.eq_ignore_ascii_case("f"))
-                {
-                    host.record_vault_activity(frame.now_secs);
-                    if let Some(surface) = state.focused_terminal_mut() {
-                        surface.react_open_find(host);
-                        true
-                    } else {
-                        false
-                    }
-                } else if state
-                    .focused_terminal()
-                    .is_some_and(TerminalSurfaceState::is_find_capturing)
-                {
-                    host.record_vault_activity(frame.now_secs);
-                    if let Some(surface) = state.focused_terminal_mut() {
-                        match &key {
-                            TerminalKey::Escape => surface.react_close_find(host),
-                            TerminalKey::Enter => {
-                                surface.react_find_step(if mods.shift { -1 } else { 1 }, host);
-                                true
-                            }
-                            TerminalKey::Backspace => surface.react_pop_find_char(host),
-                            TerminalKey::Text(s) if !mods.ctrl && !mods.alt && !mods.super_key => {
-                                surface.react_push_find_char(s, host);
-                                true
-                            }
-                            _ => true,
-                        }
-                    } else {
-                        false
-                    }
                 } else {
+                    react_terminal_or_find_key(state, host, &key, mods, frame.now_secs)
+                };
+                state.last_key_handled = handled;
+                changed |= handled;
+            }
+            TickInput::DetachedKey { key, mods } => {
+                // Detached secondary windows render ONLY Vault lock, `context_menu`,
+                // `danger_dialog`, and `auth_dialog`. Keys from a detached window must NEVER
+                // silently dismiss or mutate invisible main-window modals, nor leak to PTY
+                // while any blocking modal is active.
+                let handled = if !vault_unlocked {
+                    react_vault_lock_key(state, host, &key, mods)
+                } else if state.shell_ui.context_menu.is_some() {
+                    if key == TerminalKey::Escape {
+                        state.shell_ui.context_menu = None;
+                        state.shell_ui.context_menu_tab = None;
+                    }
+                    true
+                } else if state.danger_dialog.is_open() {
                     host.record_vault_activity(frame.now_secs);
-                    react_focused_terminal_key(state, host, &key, mods, frame.now_secs)
+                    if let Some(action) = state.danger_dialog.handle_key(&key, mods) {
+                        apply_danger_dialog_action(state, host, action, frame.now_secs);
+                    }
+                    true
+                } else if state.auth_dialog.is_open() {
+                    host.record_vault_activity(frame.now_secs);
+                    let _ = state.auth_dialog.handle_key(&key, mods);
+                    if let Some((host_id, kind)) = state.auth_dialog.approval.take() {
+                        host.audit_event(host_id, kind);
+                    }
+                    true
+                } else if state.has_blocking_modal() {
+                    // An invisible main-window modal is open: trap keys safely without
+                    // dismissing it or leaking input to any background PTY.
+                    true
+                } else {
+                    react_terminal_or_find_key(state, host, &key, mods, frame.now_secs)
                 };
                 state.last_key_handled = handled;
                 changed |= handled;
@@ -2685,15 +2874,18 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     ) {
                         changed |= append_vault_password_text(state, &text);
                     }
-                } else if state.has_shell_blocking_modal() {
-                    // Trap paste while shell/backup modals are open so sensitive text never leaks to PTY.
+                } else if state.shell_ui.context_menu.is_some() {
+                    // Overlay 9: Trap paste while context menu is open so text never leaks to
+                    // obscured modals, drawer inputs, or background PTYs.
                     host.record_vault_activity(frame.now_secs);
-                } else if state.danger_dialog.is_open() {
-                    // Trap paste while Danger Guard modal is open so nothing leaks to PTY.
-                    host.record_vault_activity(frame.now_secs);
-                } else if state.auth_dialog.is_open() {
+                } else if state.auth_dialog.is_open() && !state.has_modal_above_auth_dialog() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.auth_dialog.handle_paste(&text);
+                } else if state.has_security_modal() || state.has_shell_blocking_modal() {
+                    // Trap paste while security or shell modals (Danger Guard, Fleet confirm,
+                    // plugin trust, SFTP prod delete confirm, backup/import/adjacent modals) are
+                    // open so text never leaks to a background PTY.
+                    host.record_vault_activity(frame.now_secs);
                 } else if state.has_sftp_blocking_modal() {
                     host.record_vault_activity(frame.now_secs);
                     if state.sftp.is_chmod_modal_open() {
@@ -2705,7 +2897,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.sftp.is_inline_input_capturing() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.sftp.react_paste(&text);
-                } else if state.port_forward.is_form_open() {
+                } else if state.port_forward.captures_input() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.port_forward.react_paste(&text);
                 } else if state.snippets.captures_input() {
@@ -2714,6 +2906,10 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.ai_assistant.composer_focused {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.ai_assistant.append_composer_text(&text);
+                } else if state.fleet_ui.captures_input() {
+                    // Fleet drawer native TextInput handles clipboard paste itself; trap here so
+                    // text never leaks to a background PTY.
+                    host.record_vault_activity(frame.now_secs);
                 } else if state
                     .focused_terminal()
                     .is_some_and(TerminalSurfaceState::is_find_capturing)
@@ -2725,13 +2921,25 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     changed |= react_focused_terminal_paste(state, host, &text, frame.now_secs);
                 }
             }
+            TickInput::TerminalPanePaste { pane_id, text } => {
+                if vault_unlocked
+                    && !state.has_blocking_modal()
+                    && state.shell_ui.context_menu.is_none()
+                    && state.focused_pane_id == Some(pane_id)
+                {
+                    host.record_vault_activity(frame.now_secs);
+                    changed |= react_focused_terminal_paste(state, host, &text, frame.now_secs);
+                }
+            }
             TickInput::ImePreedit { text, cursor_range } => {
                 if vault_unlocked
                     && !state.has_blocking_modal()
+                    && state.shell_ui.context_menu.is_none()
                     && !state.sftp.captures_input()
-                    && !state.port_forward.is_form_open()
+                    && !state.port_forward.captures_input()
                     && !state.snippets.captures_input()
                     && !state.ai_assistant.composer_focused
+                    && !state.fleet_ui.captures_input()
                     && !state
                         .focused_terminal()
                         .is_some_and(TerminalSurfaceState::is_find_capturing)
@@ -2750,15 +2958,18 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                     ) {
                         changed |= append_vault_password_text(state, &text);
                     }
-                } else if state.has_shell_blocking_modal() {
-                    // Trap IME commits while shell/backup modals are open so sensitive text never leaks to PTY.
+                } else if state.shell_ui.context_menu.is_some() {
+                    // Overlay 9: Trap IME commits while context menu is open so text never leaks
+                    // to obscured modals, drawer inputs, or background PTYs.
                     host.record_vault_activity(frame.now_secs);
-                } else if state.danger_dialog.is_open() {
-                    // Trap IME commits while Danger Guard modal is open so nothing leaks to PTY.
-                    host.record_vault_activity(frame.now_secs);
-                } else if state.auth_dialog.is_open() {
+                } else if state.auth_dialog.is_open() && !state.has_modal_above_auth_dialog() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.auth_dialog.handle_ime_commit(&text);
+                } else if state.has_security_modal() || state.has_shell_blocking_modal() {
+                    // Trap IME commits while security or shell modals (Danger Guard, Fleet
+                    // confirm, plugin trust, SFTP prod delete confirm, backup/import/adjacent
+                    // modals) are open so text never leaks to a background PTY.
+                    host.record_vault_activity(frame.now_secs);
                 } else if state.has_sftp_blocking_modal() {
                     host.record_vault_activity(frame.now_secs);
                     if state.sftp.is_chmod_modal_open() {
@@ -2770,7 +2981,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.sftp.is_inline_input_capturing() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.sftp.react_ime_commit(&text);
-                } else if state.port_forward.is_form_open() {
+                } else if state.port_forward.captures_input() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.port_forward.react_ime_commit(&text);
                 } else if state.snippets.captures_input() {
@@ -2779,6 +2990,10 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 } else if state.ai_assistant.composer_focused {
                     host.record_vault_activity(frame.now_secs);
                     changed |= state.ai_assistant.append_composer_text(&text);
+                } else if state.fleet_ui.captures_input() {
+                    // Fleet drawer native TextInput owns IME input; trap here so text never leaks
+                    // to a background PTY.
+                    host.record_vault_activity(frame.now_secs);
                 } else if state
                     .focused_terminal()
                     .is_some_and(TerminalSurfaceState::is_find_capturing)
@@ -2802,10 +3017,10 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 mods,
             } => {
                 if vault_unlocked && !state.has_blocking_modal() {
-                    if !state.snippets.is_editor_open() && state.snippets.captures_input() {
-                        state.snippets.set_input_focused(false);
-                    }
+                    state.snippets.set_input_focused(false);
+                    state.port_forward.blur_form();
                     state.ai_assistant.composer_focused = false;
+                    state.fleet_ui.focused_input = None;
                     state.sftp.blur_inline_inputs();
                     if let Some(surface) = state.focused_terminal_mut() {
                         host.record_vault_activity(frame.now_secs);
@@ -2873,10 +3088,10 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 clicks,
             } => {
                 if vault_unlocked && !state.has_blocking_modal() {
-                    if !state.snippets.is_editor_open() && state.snippets.captures_input() {
-                        state.snippets.set_input_focused(false);
-                    }
+                    state.snippets.set_input_focused(false);
+                    state.port_forward.blur_form();
                     state.ai_assistant.composer_focused = false;
+                    state.fleet_ui.focused_input = None;
                     state.sftp.blur_inline_inputs();
                     host.record_vault_activity(frame.now_secs);
                     if state.focused_pane_id != Some(pane_id) {
@@ -3062,7 +3277,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 }
             }
             TickInput::ClientImport(input) => {
-                if vault_unlocked {
+                if vault_unlocked && !state.has_security_modal() {
                     host.record_vault_activity(frame.now_secs);
                     match input {
                         ClientImportInput::StartParse { source, root_dir } => {
@@ -3171,7 +3386,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 purpose,
                 text,
             } => {
-                if vault_unlocked {
+                if vault_unlocked && !state.has_blocking_modal() {
                     host.record_vault_activity(frame.now_secs);
                     changed |= handle_ai_selection_extracted(state, host, pane_id, purpose, text);
                 }
@@ -3322,15 +3537,46 @@ fn drain_commands(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameCt
     changed
 }
 
+/// Phase 3 (`React`): applies app-level command side effects that must settle within the same
+/// frame. Feature projections (`SFTP`, `Metrics`) are intentionally NOT derived here; the next
+/// frame's `phase_derive` computes them exactly once (`CODING_STANDARDS.md` §1).
 fn sync_post_command_dependents(state: &mut AppState, host: &mut dyn TickHost, dark: bool) -> bool {
     let mut changed = false;
     let effective_dark = state.shell_ui.theme_mode.resolve(dark);
     changed |= derive_active_environment_tokens(state, host, effective_dark);
     changed |= sync_focused_transport_status(state, host);
-    changed |= sync_sftp_target_from_focused_pane(state, host);
-    changed |= state.metrics_bar.sync_target(host);
-    changed |= reconcile_metrics_collection(state, host);
     changed |= reconcile_auto_expect_output_streaming(state, host);
+    changed
+}
+
+/// Phase 2 (`Derive`) entry point: projects the focused **Pane**'s **Host**/CWD into the SFTP
+/// feature. Pure; navigation commands/events are emitted later by `react_feature_syncs`.
+fn derive_focused_sftp_target(state: &mut AppState, host: &dyn TickHost) -> bool {
+    let sftp_ctx = host.focused_pane().and_then(|id| {
+        host.pane_summary(id)
+            .filter(|s| !s.is_local_transport())
+            .map(|s| SftpTargetContext {
+                pane_id: s.pane_id,
+                host_id: s.host_id,
+                host_label: s.host_label,
+                cwd: s.cwd,
+                connected: s.connected,
+            })
+    });
+    state.sftp.derive_focused_pane(sftp_ctx.as_ref())
+}
+
+/// Phase 2 (`Derive`) entry point for the Metrics feature projection.
+fn derive_metrics_target(state: &mut AppState, host: &dyn MetricsHost) -> bool {
+    state.metrics_bar.sync_target(host)
+}
+
+/// Phase 3 (`React`) entry point: drains SFTP/Metrics effects queued by Phase 2 and synchronizes
+/// the metrics poller target. Never runs feature `derive()`.
+fn react_feature_syncs(state: &mut AppState, host: &mut dyn TickHost) -> bool {
+    let mut changed = state.sftp.react_pending(host);
+    changed |= state.metrics_bar.react_sync_target(host);
+    changed |= reconcile_metrics_collection(state, host);
     changed
 }
 
@@ -3638,6 +3884,8 @@ fn cleanup_closed_pane_ui_state(state: &mut AppState, pane_id: PaneId) {
     state.synced_osc52_read_allowed.remove(&pane_id);
     state.pane_locks.remove(&pane_id);
     state.pane_unlock_countdowns.remove(&pane_id);
+    state.ai_assistant.last_command_outputs.remove(&pane_id);
+    state.ai_assistant.last_output_request.remove(&pane_id);
 }
 
 fn cleanup_closed_pane_plugin_state(state: &mut AppState, pane_id: PaneId) {
@@ -3686,6 +3934,10 @@ fn sync_pane_read_only_locks(state: &mut AppState, host: &dyn TickHost, now_secs
 }
 
 /// Inserts the default read-only lock state for `pane_id` if it has not been initialized yet.
+///
+/// Only the plain local workstation shell (`LOCAL_SHELL_HOST_ID`) is exempt; `prod` SSH,
+/// `prod` Container Exec (`kubectl`/`docker`), and `prod` Serial sessions all receive the
+/// default read-only lock when `prod_read_only_default` is enabled.
 fn ensure_pane_read_only_lock(state: &mut AppState, host: &dyn TickHost, pane_id: PaneId) -> bool {
     if state.pane_locks.contains_key(&pane_id) {
         return false;
@@ -3695,7 +3947,7 @@ fn ensure_pane_read_only_lock(state: &mut AppState, host: &dyn TickHost, pane_id
     };
     let locked = state.prod_read_only_default
         && summary.environment == Environment::Prod
-        && !summary.is_local_shell();
+        && summary.host_id != app_kernel::LOCAL_SHELL_HOST_ID;
     state.pane_locks.insert(
         pane_id,
         PaneReadOnlyLock {
@@ -3704,6 +3956,16 @@ fn ensure_pane_read_only_lock(state: &mut AppState, host: &dyn TickHost, pane_id
         },
     );
     true
+}
+
+/// Initializes default read-only lock entries for all panes already present in `workspace_layout`
+/// during desktop startup so the very first rendered frame displays the lock icon and cue before
+/// any user input arrives.
+pub fn sync_initial_pane_locks(state: &mut AppState, host: &dyn TickHost) {
+    state.prod_read_only_default = host.prod_read_only_default();
+    for pane_id in state.workspace_layout.all_pane_ids() {
+        let _ = ensure_pane_read_only_lock(state, host, pane_id);
+    }
 }
 
 fn sync_focus_flags(state: &mut AppState, focused: Option<PaneId>) {
@@ -3730,21 +3992,6 @@ fn flush_ingested_cwd_updates(host: &mut dyn TickHost) -> bool {
         TerminalHost::push_command(host, cmd);
     }
     updated
-}
-
-fn sync_sftp_target_from_focused_pane(state: &mut AppState, host: &mut dyn TickHost) -> bool {
-    let sftp_ctx = host.focused_pane().and_then(|id| {
-        host.pane_summary(id)
-            .filter(|s| !s.is_local_transport())
-            .map(|s| SftpTargetContext {
-                pane_id: s.pane_id,
-                host_id: s.host_id,
-                host_label: s.host_label,
-                cwd: s.cwd,
-                connected: s.connected,
-            })
-    });
-    state.sftp.derive_focused_pane(sftp_ctx.as_ref(), host)
 }
 
 fn reconcile_metrics_collection(state: &mut AppState, host: &mut dyn TickHost) -> bool {
@@ -3800,6 +4047,7 @@ fn sync_tmux_workspace_state(state: &mut AppState, host: &mut dyn TickHost) -> b
                 pane_id,
                 VtControl::ApplyAppearance(Box::new(vt_appearance_config_from(&appearance))),
             );
+            let _ = ensure_pane_read_only_lock(state, host, pane_id);
             added = true;
         }
     }
@@ -3863,10 +4111,10 @@ fn flush_pending_pty_outbound(
     let mut disconnected_panes: HashSet<PaneId> = HashSet::new();
 
     while let Some((pane_id, outbound)) = state.pending_pty_outbound.pop_front() {
-        if matches!(&outbound, PtyOutbound::Bytes(_))
+        if matches!(&outbound, PtyOutbound::Bytes(_) | PtyOutbound::Signal(_))
             && state.is_pane_write_locked(pane_id, now_secs)
         {
-            // A Pane locked while bytes were queued behind backpressure must never leak them.
+            // A Pane locked while bytes or signals were queued behind backpressure must never leak them.
             changed = true;
             continue;
         }
@@ -3897,6 +4145,12 @@ fn flush_pending_pty_outbound(
     changed
 }
 
+fn clear_vault_password_inputs(state: &mut AppState) {
+    state.vault_password_input.clear();
+    state.vault_password_edit.text.zeroize();
+    state.vault_password_edit.replace_text("");
+}
+
 fn append_vault_password_text(state: &mut AppState, text_input: &str) -> bool {
     let mut pushed = false;
     for ch in text_input.chars() {
@@ -3909,6 +4163,7 @@ fn append_vault_password_text(state: &mut AppState, text_input: &str) -> bool {
         }
     }
     if pushed {
+        state.vault_password_edit.text.zeroize();
         state
             .vault_password_edit
             .replace_text(state.vault_password_input.expose());
@@ -3918,8 +4173,7 @@ fn append_vault_password_text(state: &mut AppState, text_input: &str) -> bool {
 
 fn reset_ui_on_vault_lock(state: &mut AppState) {
     state.vault_unlock_in_flight = false;
-    state.vault_password_input.clear();
-    state.vault_password_edit.replace_text("");
+    clear_vault_password_inputs(state);
     state.vault_dirty_since = None;
     state.last_host_plugin_settings = None;
     state.last_host_terminal_appearance = None;
@@ -3930,9 +4184,29 @@ fn reset_ui_on_vault_lock(state: &mut AppState) {
     state.pending_terminal_appearance_sync = false;
     state.audit_view.reset_on_lock();
     state.shell_ui.close_all_popovers();
+    state.shell_ui.close_settings();
+    state.shell_ui.ssh_diag_open = false;
     state.shell_ui.plugin_trust_dialog = None;
     state.shell_ui.delete_confirm = None;
     state.shell_ui.workspace_preset_modal = None;
+    state.shell_ui.adjacent_session = None;
+    state.pending_adjacent_opens.clear();
+    state.pending_pty_outbound.clear();
+    state.host_transport_errors.clear();
+    state.last_transport_error = None;
+    state.tmux_sync_pending = false;
+    state.shell_ui.client_import.reset_on_vault_lock();
+    state.auth_dialog.clear_on_vault_lock();
+    let _ = state.danger_dialog.take_active();
+    state.sftp.reset_on_vault_lock();
+    state.host_explorer.close_quick_connect();
+    state.host_explorer.editor_mut().close();
+    state.host_explorer.group_editor_mut().close();
+    for surface in state.terminals.values_mut() {
+        surface.reset_ai_popover();
+    }
+    state.fleet_results.clear();
+    state.fleet_ui.reset_on_vault_lock();
     state.shell_ui.vault_security.reset_all();
     state.shell_ui.vault_backup.reset_all();
     state.shell_ui.ssh_key_manager.clear_transient();
@@ -3961,16 +4235,14 @@ pub fn take_vault_unlock_command(state: &mut AppState) -> Option<AppCommand> {
             state.vault_password_input.expose().to_owned()
         };
         let password = RedactedString::new(raw);
-        state.vault_password_input.clear();
-        state.vault_password_edit.replace_text("");
+        clear_vault_password_inputs(state);
         password
     };
     match state.vault_status.lock_state {
         VaultLockState::Locked {
             mode: VaultUnlockMode::Keyring,
         } => {
-            state.vault_password_input.clear();
-            state.vault_password_edit.replace_text("");
+            clear_vault_password_inputs(state);
             Some(AppCommand::UnlockVaultWithKeyring)
         }
         VaultLockState::Locked {
@@ -4018,6 +4290,7 @@ fn react_vault_lock_key(
         TerminalKey::Backspace => {
             let popped = state.vault_password_input.pop().is_some();
             if popped {
+                state.vault_password_edit.text.zeroize();
                 state
                     .vault_password_edit
                     .replace_text(state.vault_password_input.expose());
@@ -4027,8 +4300,7 @@ fn react_vault_lock_key(
         TerminalKey::Escape => {
             let had_input = !state.vault_password_input.is_empty()
                 || !state.vault_password_edit.text.is_empty();
-            state.vault_password_input.clear();
-            state.vault_password_edit.replace_text("");
+            clear_vault_password_inputs(state);
             had_input
         }
         TerminalKey::Enter => {
@@ -4173,6 +4445,7 @@ fn apply_adjacent_terminal_tab_opened(
     apply_visibility_diff(state, host, &out.visibility);
     sync_layout_projection(state, host);
     sync_focus_flags(state, Some(out.pane_id));
+    let _ = ensure_pane_read_only_lock(state, host, out.pane_id);
     host.mark_layout_dirty();
     state.shell_ui.launch_mode = false;
     state.shell_ui.connection_stage = None;
@@ -4219,6 +4492,7 @@ fn apply_opened_host_pane(
     apply_visibility_diff(state, host, &out.visibility);
     sync_layout_projection(state, host);
     sync_focus_flags(state, Some(out.pane_id));
+    let _ = ensure_pane_read_only_lock(state, host, out.pane_id);
     host.mark_layout_dirty();
     state.shell_ui.launch_mode = false;
     state.shell_ui.connection_stage = None;
@@ -4323,6 +4597,34 @@ fn handle_sftp_tail_follow(
     // prod Pane cannot bypass the lock during its first React tick.
     let _ = ensure_pane_read_only_lock(state, host, pane_id);
 
+    if state.is_pane_write_locked(pane_id, now_secs) {
+        state.terminal_notice = Some(TerminalErgonomicsNotice {
+            pane_id,
+            tone: TerminalNoticeTone::Warning,
+            badge: "只读锁定".to_owned(),
+            message: "当前窗格已只读锁定，未自动执行 tail -f；请先临时解锁写入后再重试。"
+                .to_owned(),
+            created_at_secs: now_secs,
+        });
+        return true;
+    }
+
+    if state
+        .terminal(pane_id)
+        .is_some_and(|surface| surface.snapshot().is_alt_screen)
+    {
+        state.terminal_notice = Some(TerminalErgonomicsNotice {
+            pane_id,
+            tone: TerminalNoticeTone::Warning,
+            badge: "全屏程序".to_owned(),
+            message:
+                "当前窗格正在运行全屏程序，未自动执行 tail -f；请先退出全屏程序或新建终端后再试。"
+                    .to_owned(),
+            created_at_secs: now_secs,
+        });
+        return true;
+    }
+
     let command = format!("{}\n", app_kernel::build_tail_follow_command(remote_path));
     dispatch_command_batch(
         state,
@@ -4357,7 +4659,10 @@ fn evaluate_fleet_danger_preflight(
             Ok(DangerGuardVerdict::Block {
                 rule_id, reason, ..
             }) => Some(format!("{rule_id}：{reason}")),
-            Err(err) => Some(format!("规则检查失败：{err}")),
+            Err(err) => Some(format!(
+                "规则检查失败：{}",
+                crate::plugin_installer::format_plugin_error_zh(&err.to_string())
+            )),
         };
         if let Some(reason) = blocked
             && !danger_reasons.contains(&reason)
@@ -4378,7 +4683,7 @@ fn evaluate_fleet_danger_preflight(
     let reason = if dangerous {
         Some(format!("命令命中高危规则：{}", danger_reasons.join("；")))
     } else if requires_confirmation {
-        Some("批次包含生产或受保护 Host".to_owned())
+        Some("批次包含生产或受保护主机".to_owned())
     } else {
         None
     };
@@ -4390,12 +4695,59 @@ fn evaluate_fleet_danger_preflight(
     }
 }
 
+#[inline(never)]
+fn command_allowed_while_locked(cmd: &AppCommand) -> bool {
+    matches!(
+        cmd,
+        AppCommand::UnlockVaultWithPassword { .. }
+            | AppCommand::UnlockVaultWithKeyring
+            | AppCommand::InitializeVaultArgon2 { .. }
+            | AppCommand::LockVault
+            | AppCommand::SetPaneVisibility { .. }
+            | AppCommand::ResizePane { .. }
+            | AppCommand::UpdatePaneTitle { .. }
+            | AppCommand::UpdatePaneCwd { .. }
+            | AppCommand::RingBell { .. }
+            | AppCommand::SftpCancelTransfer { .. }
+            | AppCommand::SftpCloseEditSession { .. }
+            | AppCommand::SftpCancelSync { .. }
+            | AppCommand::SftpRevokeSyncDelete { .. }
+            | AppCommand::SftpCancelArchiveDownload { .. }
+            | AppCommand::TunnelStop { .. }
+            | AppCommand::CancelFleetBatch
+            | AppCommand::CancelFleetRun
+            | AppCommand::CancelFleetHost { .. }
+            | AppCommand::CloseRightDrawer
+            | AppCommand::DismissTerminalErgonomicsNotice
+            | AppCommand::DismissAutoExpectNotice
+    )
+}
+
 fn route_command(
     state: &mut AppState,
     host: &mut dyn TickHost,
     cmd: AppCommand,
     now_secs: f64,
 ) -> bool {
+    if !state.vault_status.lock_state.is_unlocked() && !command_allowed_while_locked(&cmd) {
+        if let AppCommand::ApprovePluginTrust { plugin_id, .. }
+        | AppCommand::RevokePluginTrust { plugin_id }
+        | AppCommand::SetExternalPluginEnabled { plugin_id, .. } = cmd
+        {
+            let reason = "凭据库已锁定，请先解锁后再修改插件信任设置。".to_owned();
+            state.shell_ui.plugin_settings_ui.manager_notice = None;
+            state.shell_ui.plugin_settings_ui.manager_error = Some(reason.clone());
+            TerminalHost::emit_event(
+                host,
+                AppEvent::PluginOperationFailed {
+                    plugin_id: Some(plugin_id),
+                    reason,
+                },
+            );
+            return true;
+        }
+        return false;
+    }
     match cmd {
         AppCommand::FocusPane(pane_id) => {
             focus_pane_and_sync_visibility(state, host, pane_id);
@@ -4422,6 +4774,7 @@ fn route_command(
             apply_visibility_diff(state, host, &out.visibility);
             sync_layout_projection(state, host);
             sync_focus_flags(state, Some(out.pane_id));
+            let _ = ensure_pane_read_only_lock(state, host, out.pane_id);
             init_new_tab_right_drawer(state, host, out.tab_id);
             host.mark_layout_dirty();
             TerminalHost::emit_event(
@@ -4558,6 +4911,7 @@ fn route_command(
             );
             sync_layout_projection(state, host);
             sync_focus_flags(state, host.focused_pane());
+            let _ = ensure_pane_read_only_lock(state, host, out.new_pane_id);
             state.shell_ui.zoomed_pane = None;
             host.mark_layout_dirty();
             TerminalHost::emit_event(
@@ -4690,12 +5044,17 @@ fn route_command(
             send_pty_bytes_nonblocking(state, host, pane_id, bytes, now_secs);
             true
         }
-        AppCommand::TogglePaneReadOnlyLock { pane_id } => state.toggle_pane_read_only_lock(pane_id),
+        AppCommand::TogglePaneReadOnlyLock { pane_id } => {
+            state.toggle_pane_read_only_lock(pane_id, now_secs)
+        }
         AppCommand::TimedUnlockPaneWrites {
             pane_id,
             duration_secs,
         } => state.timed_unlock_pane_writes(pane_id, now_secs, duration_secs),
         AppCommand::SendPtySignal { pane_id, signal } => {
+            if state.is_pane_write_locked(pane_id, now_secs) {
+                return false;
+            }
             send_pty_nonblocking(state, host, pane_id, PtyOutbound::Signal(signal));
             true
         }
@@ -4878,6 +5237,15 @@ fn route_command(
             duration_ms,
             command_line,
         } => {
+            if state
+                .terminals
+                .get(&pane_id)
+                .and_then(|surface| surface.snapshot().last_command_block.as_ref())
+                .is_some_and(|block| block.output_lines == 0)
+            {
+                state.ai_assistant.last_command_outputs.remove(&pane_id);
+                state.ai_assistant.last_output_request.remove(&pane_id);
+            }
             let owning_tab = state.workspace_layout.tab_for_pane(pane_id);
             let threshold_ms = host.command_alert_threshold_secs().saturating_mul(1_000);
             let failed = exit_code.is_some_and(|code| code != 0);
@@ -5027,7 +5395,12 @@ fn route_command(
         AppCommand::SftpTailFollow {
             host_id,
             remote_path,
-        } => handle_sftp_tail_follow(state, host, host_id, &remote_path, now_secs),
+        } => {
+            if !state.vault_status.lock_state.is_unlocked() {
+                return false;
+            }
+            handle_sftp_tail_follow(state, host, host_id, &remote_path, now_secs)
+        }
         AppCommand::OpenLocalShellTab => match host.open_local_shell_tab() {
             Ok(out) => {
                 let appearance = state.terminal_appearance.clone();
@@ -5188,7 +5561,10 @@ fn route_command(
             };
             if matches!(cmd, AppCommand::LockVault) {
                 host.cancel_all_ai_chat();
+                host.cancel_fleet_runs();
+                host.close_all_sftp_edit_sessions();
                 reset_ui_on_vault_lock(state);
+                let _ = state.sftp.react_pending(host);
             }
             let is_ai_settings = matches!(cmd, AppCommand::SetAiProviderSettings { .. });
             let handled = host.handle_vault_command(cmd, now_secs);
@@ -5277,6 +5653,9 @@ fn route_command(
             handled
         }
         AppCommand::SftpTogglePanel => {
+            if !state.vault_status.lock_state.is_unlocked() {
+                return false;
+            }
             let next = if state.shell_ui.right_drawer_tab == Some(RightDrawerTab::Sftp) {
                 None
             } else {
@@ -5285,12 +5664,20 @@ fn route_command(
             set_active_right_drawer_tab(state, host, next);
             true
         }
-        AppCommand::SftpSetFollowCwd(enabled) => state.sftp.react_set_follow_cwd(enabled, host),
+        AppCommand::SftpSetFollowCwd(enabled) => {
+            if !state.vault_status.lock_state.is_unlocked() {
+                return false;
+            }
+            state.sftp.react_set_follow_cwd(enabled, host)
+        }
         AppCommand::SftpRequestDelete {
             host_id,
             path,
             is_dir,
         } => {
+            if !state.vault_status.lock_state.is_unlocked() {
+                return false;
+            }
             let summary = host.focused_pane().and_then(|pid| host.pane_summary(pid));
             let host_label = summary
                 .as_ref()
@@ -5308,6 +5695,11 @@ fn route_command(
             ));
             true
         }
+        cmd @ (AppCommand::SftpCancelTransfer { .. }
+        | AppCommand::SftpCloseEditSession { .. }
+        | AppCommand::SftpCancelSync { .. }
+        | AppCommand::SftpRevokeSyncDelete { .. }
+        | AppCommand::SftpCancelArchiveDownload { .. }) => host.handle_sftp_command(cmd),
         cmd @ (AppCommand::SftpNavigate { .. }
         | AppCommand::SftpRefresh { .. }
         | AppCommand::SftpCreateDir { .. }
@@ -5320,18 +5712,20 @@ fn route_command(
         | AppCommand::SftpTransferHostToHost { .. }
         | AppCommand::SftpListLocalDir { .. }
         | AppCommand::SftpResumeTransfer { .. }
-        | AppCommand::SftpCancelTransfer { .. }
         | AppCommand::SftpOpenRemoteEdit { .. }
         | AppCommand::SftpConfirmEditUpload { .. }
         | AppCommand::SftpForceEditUpload { .. }
         | AppCommand::SftpReloadEditFromRemote { .. }
-        | AppCommand::SftpCloseEditSession { .. }
         | AppCommand::SftpComputeSyncPlan { .. }
         | AppCommand::SftpExecuteSyncPlan { .. }
+        | AppCommand::SftpConfirmSyncDelete { .. }
         | AppCommand::SftpQuickPreview { .. }
         | AppCommand::SftpSyncDiff { .. }
-        | AppCommand::SftpDownloadDirArchive { .. }
-        | AppCommand::SftpCancelArchiveDownload { .. }) => {
+        | AppCommand::SftpDownloadDirArchive { .. }) => {
+            if !state.vault_status.lock_state.is_unlocked() {
+                return false;
+            }
+            let mut post_dispatch_sync_note: Option<(HostId, Option<bool>, Option<String>)> = None;
             let cmd = match cmd {
                 AppCommand::SftpNavigate { host_id, path } => {
                     state.sftp.note_navigated_path(host_id, &path);
@@ -5364,8 +5758,23 @@ fn route_command(
                     state.sftp.note_edit_uploading(edit_id);
                     AppCommand::SftpForceEditUpload { edit_id }
                 }
+                AppCommand::SftpComputeSyncPlan {
+                    host_id,
+                    direction,
+                    local_root,
+                    remote_root,
+                } => {
+                    post_dispatch_sync_note = Some((host_id, None, None));
+                    AppCommand::SftpComputeSyncPlan {
+                        host_id,
+                        direction,
+                        local_root,
+                        remote_root,
+                    }
+                }
                 AppCommand::SftpExecuteSyncPlan {
                     host_id,
+                    direction,
                     local_root,
                     remote_root,
                     include_delete,
@@ -5379,8 +5788,10 @@ fn route_command(
                             include_delete,
                             confirmed_delete_paths.as_deref(),
                         );
+                    post_dispatch_sync_note = Some((host_id, Some(dry_run), None));
                     AppCommand::SftpExecuteSyncPlan {
                         host_id,
+                        direction,
                         local_root,
                         remote_root,
                         include_delete,
@@ -5388,9 +5799,69 @@ fn route_command(
                         dry_run,
                     }
                 }
+                AppCommand::SftpSyncDiff {
+                    host_id,
+                    local_root,
+                    remote_root,
+                    relative_path,
+                } => {
+                    post_dispatch_sync_note = Some((host_id, None, Some(relative_path.clone())));
+                    AppCommand::SftpSyncDiff {
+                        host_id,
+                        local_root,
+                        remote_root,
+                        relative_path,
+                    }
+                }
                 other => other,
             };
-            host.handle_sftp_command(cmd)
+            let accepted = host.handle_sftp_command(cmd);
+            if accepted && let Some((host_id, exec_dry_run, diff_rel)) = post_dispatch_sync_note {
+                if let Some(dry_run) = exec_dry_run {
+                    state.sftp.note_sync_executing(host_id, dry_run);
+                } else if let Some(rel) = diff_rel {
+                    state.sftp.note_sync_diff_loading(host_id, &rel);
+                } else {
+                    state.sftp.note_sync_scanning(host_id);
+                }
+            }
+            accepted
+        }
+        AppCommand::SaveAdjacentSession { session } => {
+            match host.save_adjacent_session(session) {
+                Ok(()) => {
+                    host.mark_vault_dirty();
+                    state.vault_dirty_since = Some(now_secs);
+                    if let Some(modal) = state.shell_ui.adjacent_session.as_mut() {
+                        modal.error = None;
+                        modal.notice = Some("已保存至凭据库，下次可直接一键填充。".to_owned());
+                    }
+                }
+                Err(err) => {
+                    if let Some(modal) = state.shell_ui.adjacent_session.as_mut() {
+                        modal.error = Some(err);
+                    }
+                }
+            }
+            true
+        }
+        AppCommand::DeleteAdjacentSession { id } => {
+            match host.delete_adjacent_session(&id) {
+                Ok(true) => {
+                    host.mark_vault_dirty();
+                    state.vault_dirty_since = Some(now_secs);
+                    if let Some(modal) = state.shell_ui.adjacent_session.as_mut() {
+                        modal.notice = Some("已删除保存的会话配置。".to_owned());
+                    }
+                }
+                Ok(false) => {}
+                Err(err) => {
+                    if let Some(modal) = state.shell_ui.adjacent_session.as_mut() {
+                        modal.error = Some(err);
+                    }
+                }
+            }
+            true
         }
         AppCommand::SaveCurrentTabAsWorkspacePreset { name, tunnel_ids } => {
             let notice_pane = state.focused_pane_id.unwrap_or(PaneId(0));
@@ -5513,6 +5984,7 @@ fn route_command(
                                 .entry(host_id)
                                 .or_insert(TransportSessionState::Connecting);
                         }
+                        let _ = ensure_pane_read_only_lock(state, host, pane_id);
                     }
                     apply_visibility_diff(state, host, &out.visibility);
                     sync_layout_projection(state, host);
@@ -5666,6 +6138,9 @@ fn route_command(
             true
         }
         AppCommand::StartFleetBatch { command, host_ids } => {
+            if !state.vault_status.lock_state.is_unlocked() {
+                return false;
+            }
             if command.trim().is_empty() {
                 state.fleet_ui.notice = Some("请输入要执行的命令。".to_owned());
                 return true;
@@ -5673,7 +6148,7 @@ fn route_command(
             let targets = match host.fleet_targets_for_ids(&host_ids) {
                 Ok(targets) if !targets.is_empty() => targets,
                 Ok(_) => {
-                    state.fleet_ui.notice = Some("请先选择至少一个 Host。".to_owned());
+                    state.fleet_ui.notice = Some("请先选择至少一台主机。".to_owned());
                     return true;
                 }
                 Err(err) => {
@@ -5700,23 +6175,33 @@ fn route_command(
             request.preflight =
                 evaluate_fleet_danger_preflight(state, &request.command, &request.targets);
             if request.preflight.requires_confirmation {
-                state.fleet_ui.notice = Some("命令防护需要确认后才能开始批量执行。".to_owned());
+                state.fleet_ui.notice = Some("高危防护需要确认后才能开始批量执行。".to_owned());
                 state.fleet_ui.pending_request = Some(request);
                 return true;
             }
             match host.start_fleet_batch(request) {
-                Ok(()) => state.fleet_ui.notice = Some("批量执行已启动。".to_owned()),
+                Ok(()) => {
+                    state.fleet_results.clear();
+                    state.fleet_ui.notice = Some("批量执行已启动。".to_owned());
+                }
                 Err(err) => state.fleet_ui.notice = Some(err),
             }
             true
         }
         AppCommand::ConfirmFleetBatch => {
+            if !state.vault_status.lock_state.is_unlocked() {
+                state.fleet_ui.pending_request = None;
+                return false;
+            }
             let Some(mut request) = state.fleet_ui.pending_request.take() else {
                 return false;
             };
             request.preflight.confirmed = true;
             match host.start_fleet_batch(request) {
-                Ok(()) => state.fleet_ui.notice = Some("批量执行已启动。".to_owned()),
+                Ok(()) => {
+                    state.fleet_results.clear();
+                    state.fleet_ui.notice = Some("批量执行已启动。".to_owned());
+                }
                 Err(err) => state.fleet_ui.notice = Some(err),
             }
             true
@@ -5741,13 +6226,12 @@ fn route_command(
         AppCommand::CancelFleetHost { host_id } => {
             let cancelled = host.cancel_fleet_host(host_id);
             if cancelled {
-                state.fleet_ui.notice = Some("已请求取消该 Host。".to_owned());
+                state.fleet_ui.notice = Some("已请求取消该主机。".to_owned());
             }
             cancelled
         }
-        AppCommand::ExportFleetReport { .. } => true,
         AppCommand::SetFleetDiffPair { left, right } => {
-            state.fleet_results.set_diff_pair(left.0, right.0);
+            state.fleet_results.set_diff_pair(left, right);
             true
         }
         AppCommand::CloseRightDrawer => {
@@ -5779,13 +6263,7 @@ fn route_command(
             }
         }
         AppCommand::AiRemoveContextChip { id } => state.ai_assistant.remove_context_chip(id),
-        AppCommand::AiClearConversation => {
-            if let Some(request_id) = state.ai_assistant.streaming_request_id {
-                let _ = host.cancel_ai_chat(request_id);
-            }
-            state.ai_assistant.clear_conversation();
-            true
-        }
+        AppCommand::AiClearConversation => clear_ai_conversation_and_cancel_inflight(state, host),
         AppCommand::ReconnectHost { host_id } => {
             state.manual_reconnect_count = state.manual_reconnect_count.saturating_add(1);
             let _ = host.trigger_manual_reconnect(host_id);
@@ -6532,6 +7010,9 @@ fn apply_right_drawer_tab(
     if target != Some(RightDrawerTab::AiAssistant) {
         state.ai_assistant.composer_focused = false;
     }
+    if target != Some(RightDrawerTab::Fleet) {
+        state.fleet_ui.focused_input = None;
+    }
     state.sftp_inspector.set_open(target.is_some());
 }
 
@@ -6593,9 +7074,12 @@ fn apply_ai_chat_event(state: &mut AppState, event: crate::ai_runtime::AiChatEve
         AiChatEvent::Done {
             request_id,
             redaction,
+            truncated,
         } => {
             if state.ai_assistant.streaming_request_id == Some(request_id) {
-                let changed = state.ai_assistant.finish_drawer_streaming(request_id);
+                let changed = state
+                    .ai_assistant
+                    .finish_drawer_streaming(request_id, truncated);
                 if redaction.is_redacted() {
                     state.ai_assistant.last_redaction = Some(redaction);
                 }
@@ -6607,8 +7091,11 @@ fn apply_ai_chat_event(state: &mut AppState, event: crate::ai_runtime::AiChatEve
                     let commands =
                         app_kernel::extract_proposed_commands(&surface.ai_popover_state().response);
                     let already_redacted = surface.ai_popover_state().redacted;
-                    surface
-                        .ai_popover_finish(already_redacted || redaction.is_redacted(), commands);
+                    surface.ai_popover_finish(
+                        already_redacted || redaction.is_redacted(),
+                        commands,
+                        truncated,
+                    );
                     changed = true;
                 }
                 if redaction.is_redacted() {
@@ -6687,6 +7174,14 @@ fn reconcile_ai_context(state: &mut AppState, host: &mut dyn TickHost) -> bool {
             .as_ref()
             .is_some_and(|block| block.output_lines > 0);
         if !has_output {
+            if state
+                .ai_assistant
+                .last_command_outputs
+                .remove(&pane_id)
+                .is_some()
+            {
+                changed = true;
+            }
             continue;
         }
         let revision = surface.snapshot_revision();
@@ -6721,16 +7216,29 @@ fn ai_context_for_pane(
         .into_iter()
         .find(|h| h.host_id == summary.host_id);
     let surface = state.terminals.get(&pane_id);
-    let last_output = state
-        .ai_assistant
-        .last_command_outputs
-        .get(&pane_id)
-        .map(String::as_str);
+    let has_last_output = surface
+        .and_then(|s| s.snapshot().last_command_block.as_ref())
+        .is_some_and(|block| block.output_lines > 0);
+    let last_output = if has_last_output {
+        state
+            .ai_assistant
+            .last_command_outputs
+            .get(&pane_id)
+            .map(String::as_str)
+    } else {
+        None
+    };
+    let metrics_status = state
+        .metrics_bar
+        .target()
+        .filter(|target| target.host_id == summary.host_id)
+        .map(|_| state.metrics_bar.status());
     let ctx = crate::ai_assistant::build_pane_context(
         &summary,
         host_summary.as_ref(),
         surface,
         last_output,
+        metrics_status,
     );
     Some((summary, ctx))
 }
@@ -6794,6 +7302,7 @@ fn send_ai_drawer_prompt(state: &mut AppState, host: &mut dyn TickHost, _now_sec
         }
     }
     state.ai_assistant.push_user_message(prompt);
+    state.ai_assistant.composer_edit.text.zeroize();
     state.ai_assistant.composer_edit.replace_text("");
     state.ai_assistant.error = None;
     state.ai_assistant.notice = None;
@@ -6849,9 +7358,7 @@ fn start_ai_inline_request(
     } else {
         String::new()
     };
-    let mut messages = vec![app_kernel::AiChatMessage::system(
-        crate::ai_assistant::build_ai_inline_system_prompt(mode, &context_text, trimmed),
-    )];
+    let mut messages = crate::ai_assistant::build_ai_inline_messages(mode, &context_text, trimmed);
     let prod_context = env == Environment::Prod
         || state
             .ai_assistant
@@ -6863,6 +7370,16 @@ fn start_ai_inline_request(
     } else {
         app_kernel::AiRedactionReport::default()
     };
+    let stale_inline_ids: Vec<u64> = state
+        .ai_assistant
+        .inline_requests
+        .iter()
+        .filter_map(|(&req_id, target)| (target.pane_id == pane_id).then_some(req_id))
+        .collect();
+    for old_id in stale_inline_ids {
+        state.ai_assistant.inline_requests.remove(&old_id);
+        let _ = host.cancel_ai_chat(old_id);
+    }
     if let Some(surface) = state.terminals.get_mut(&pane_id) {
         surface.ai_popover_begin_request(mode);
         surface.ai_popover_set_redacted(prod_context);
@@ -6978,11 +7495,7 @@ fn handle_ai_assistant_action(
         }
         AiAssistantAction::RemoveContextChip(id) => state.ai_assistant.remove_context_chip(id),
         AiAssistantAction::ClearConversation => {
-            if let Some(request_id) = state.ai_assistant.streaming_request_id {
-                let _ = host.cancel_ai_chat(request_id);
-            }
-            state.ai_assistant.clear_conversation();
-            true
+            clear_ai_conversation_and_cancel_inflight(state, host)
         }
         AiAssistantAction::OpenSettings => {
             state.shell_ui.settings_open = true;
@@ -6993,6 +7506,29 @@ fn handle_ai_assistant_action(
             true
         }
     }
+}
+
+fn clear_ai_conversation_and_cancel_inflight(
+    state: &mut AppState,
+    host: &mut dyn TickHost,
+) -> bool {
+    if let Some(request_id) = state.ai_assistant.streaming_request_id {
+        let _ = host.cancel_ai_chat(request_id);
+    }
+    let inline_ids: Vec<(u64, PaneId)> = state
+        .ai_assistant
+        .inline_requests
+        .iter()
+        .map(|(&req_id, target)| (req_id, target.pane_id))
+        .collect();
+    for (req_id, pane_id) in inline_ids {
+        let _ = host.cancel_ai_chat(req_id);
+        if let Some(surface) = state.terminals.get_mut(&pane_id) {
+            surface.ai_popover_fail("已清空对话，请求已取消。".to_owned());
+        }
+    }
+    state.ai_assistant.clear_conversation();
+    true
 }
 
 /// Fill-only insertion of an AI-proposed command into a terminal **Pane** command line.
@@ -7037,8 +7573,13 @@ fn handle_ai_fill_command(
         state.ai_assistant.notice = None;
         return true;
     }
+    if state.danger_dialog.is_open() {
+        state.ai_assistant.error =
+            Some("已有待确认的高危防护弹窗，请先处理当前确认框后再填入命令。".to_owned());
+        state.ai_assistant.notice = None;
+        return true;
+    }
     state.ai_assistant.error = None;
-    let was_dialog_open = state.danger_dialog.is_open();
     let result = dispatch_command_batch(
         state,
         host,
@@ -7047,11 +7588,14 @@ fn handle_ai_fill_command(
         CommandBatchSource::AiFill,
         now_secs,
     );
-    if state.danger_dialog.is_open() && !was_dialog_open {
+    if state.danger_dialog.is_open() {
         state.ai_assistant.notice = Some("高危命令需在确认框中确认后才会填入命令行。".to_owned());
-    } else {
+    } else if result {
         state.ai_assistant.notice =
             Some("已填入命令行（未自动执行），请确认后再按回车。".to_owned());
+    } else {
+        state.ai_assistant.error = Some("当前窗格不可写入，未能填入命令行。".to_owned());
+        state.ai_assistant.notice = None;
     }
     result
 }
@@ -7154,6 +7698,49 @@ fn is_terminal_enter_key(key: &TerminalKey, mods: TerminalModifiers) -> bool {
         }
         _ => false,
     }
+}
+
+fn react_terminal_or_find_key(
+    state: &mut AppState,
+    host: &mut dyn TickHost,
+    key: &TerminalKey,
+    mods: TerminalModifiers,
+    now_secs: f64,
+) -> bool {
+    if (mods.ctrl && mods.shift || mods.super_key)
+        && matches!(key, TerminalKey::Text(s) if s.eq_ignore_ascii_case("f"))
+    {
+        host.record_vault_activity(now_secs);
+        if let Some(surface) = state.focused_terminal_mut() {
+            surface.react_open_find(host);
+            return true;
+        }
+        return false;
+    }
+    if state
+        .focused_terminal()
+        .is_some_and(TerminalSurfaceState::is_find_capturing)
+    {
+        host.record_vault_activity(now_secs);
+        if let Some(surface) = state.focused_terminal_mut() {
+            return match key {
+                TerminalKey::Escape => surface.react_close_find(host),
+                TerminalKey::Enter => {
+                    surface.react_find_step(if mods.shift { -1 } else { 1 }, host);
+                    true
+                }
+                TerminalKey::Backspace => surface.react_pop_find_char(host),
+                TerminalKey::Text(s) if !mods.ctrl && !mods.alt && !mods.super_key => {
+                    surface.react_push_find_char(s, host);
+                    true
+                }
+                _ => true,
+            };
+        }
+        return false;
+    }
+    host.record_vault_activity(now_secs);
+    react_focused_terminal_key(state, host, key, mods, now_secs)
 }
 
 fn react_focused_terminal_key(
@@ -7535,7 +8122,10 @@ fn dispatch_command_batch(
                 DangerGuardVerdict::Block {
                     rule_id: "plugin-runtime-error".to_owned(),
                     severity: DangerSeverity::High,
-                    reason: format!("Danger Guard plugin error (fail-safe block): {err}"),
+                    reason: format!(
+                        "高危防护插件异常（已安全阻断）：{}",
+                        crate::plugin_installer::format_plugin_error_zh(&err.to_string())
+                    ),
                     matched_text: command_line.clone(),
                 }
             }
@@ -7582,7 +8172,7 @@ fn dispatch_command_batch(
 
     if let Some(m) = blocking_match {
         let live_pane_ids: Vec<PaneId> = live_targets.iter().map(|s| s.pane_id).collect();
-        state.danger_dialog.open(BlockedCommandBatch {
+        let opened = state.danger_dialog.open(BlockedCommandBatch {
             targets: live_pane_ids.clone(),
             skipped_targets,
             payload,
@@ -7594,6 +8184,9 @@ fn dispatch_command_batch(
             matched_text: m.matched_text,
             affected_panes,
         });
+        if !opened {
+            return false;
+        }
         TerminalHost::emit_event(
             host,
             AppEvent::DangerGuardBlocked {
