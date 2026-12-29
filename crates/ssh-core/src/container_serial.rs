@@ -692,6 +692,7 @@ mod serial_platform {
                 #[cfg(any(
                     target_os = "linux",
                     target_os = "android",
+                    target_os = "macos",
                     target_os = "freebsd",
                     target_os = "netbsd",
                     target_os = "openbsd",
@@ -699,10 +700,6 @@ mod serial_platform {
                 ))]
                 {
                     termios.c_cflag |= libc::CRTSCTS;
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    termios.c_cflag |= libc::CCTS_OFLOW | libc::CRTS_IFLOW;
                 }
             }
         }

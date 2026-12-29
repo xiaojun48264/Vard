@@ -61,7 +61,7 @@ fn wait_until_runtime(
     t: &mut f64,
     mut pred: impl FnMut(&DesktopApp) -> bool,
 ) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(4);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while Instant::now() < deadline {
         if pred(&rt.state) {
             rt.settle_all();

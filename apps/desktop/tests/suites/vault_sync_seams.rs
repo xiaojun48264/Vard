@@ -62,24 +62,34 @@ fn webdav_and_s3_use_conditional_put_and_never_forward_credentials_on_redirect()
                     _ => unreachable!(),
                 }
                 let response = match step {
-                    0 => "200 OK\r\nETag: \"v1\"\r\nContent-Length: 3\r\n\r\nold",
+                    0 => {
+                        "200 OK\r\nConnection: close\r\nETag: \"v1\"\r\nContent-Length: 3\r\n\r\nold"
+                    }
                     1 => {
-                        assert!(request.contains("if-match: \"v1\""));
+                        assert!(request.contains("if-match: \"v1\""), "request:\n{request}");
                         let mut buf = [0; 3];
                         reader.read_exact(&mut buf).unwrap();
                         assert_eq!(&buf, b"new");
-                        "412 Precondition Failed\r\nContent-Length: 0\r\n\r\n"
+                        "412 Precondition Failed\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
                     }
-                    2 => "302 Found\r\nLocation: /leak\r\nContent-Length: 0\r\n\r\n",
-                    _ => "401 Unauthorized\r\nContent-Length: 0\r\n\r\n",
+                    2 => {
+                        "302 Found\r\nConnection: close\r\nLocation: /leak\r\nContent-Length: 0\r\n\r\n"
+                    }
+                    _ => "401 Unauthorized\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",
                 };
                 write!(stream, "HTTP/1.1 {response}").unwrap();
+                stream.flush().unwrap();
+                let _ = stream.shutdown(std::net::Shutdown::Write);
             }
         });
         let mut transport = target.open().unwrap();
         let old = transport.pull().unwrap().unwrap();
         assert_eq!(&old.bytes, b"old");
-        assert!(transport.push(Some(&old.revision), b"new").is_err());
+        let push_err = transport.push(Some(&old.revision), b"new").unwrap_err();
+        assert!(
+            push_err.contains("另一台设备已更新数据"),
+            "expected HTTP 412 conflict error, got: {push_err}"
+        );
         for _ in 0..2 {
             let error = transport.pull().err().unwrap();
             assert!(!error.contains("secret") && !error.contains("?read"));
