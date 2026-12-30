@@ -2639,7 +2639,27 @@ impl WorkspaceHost for DesktopHost {
     }
 
     fn close_pane(&mut self, pane_id: PaneId) -> Option<ClosePaneOutcome> {
-        let out = self.layout.close_pane(pane_id)?;
+        let out = if let Some(out) = self.layout.close_pane(pane_id) {
+            out
+        } else if !self.allow_loopback_tabs
+            && self.layout.tabs.len() == 1
+            && let Some(tab_id) = self
+                .layout
+                .tabs
+                .first()
+                .filter(|t| t.pane_ids() == [pane_id])
+                .map(|t| t.id)
+            && self.layout.close_last_tab_to_empty(tab_id).is_some()
+        {
+            ClosePaneOutcome {
+                closed_pane_id: pane_id,
+                closed_tab_id: Some(tab_id),
+                new_focused_pane_id: None,
+                visibility: WorkspaceVisibilityDiff::default(),
+            }
+        } else {
+            return None;
+        };
         self.sftp.close_edit_sessions_for_pane(pane_id);
         if let Some(closed_tab_id) = out.closed_tab_id {
             self.sftp.close_edit_sessions_for_tab(closed_tab_id);

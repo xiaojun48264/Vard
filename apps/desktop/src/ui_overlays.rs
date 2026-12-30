@@ -332,6 +332,7 @@ pub const SSH_DIAG_MODAL_KEY: &str = "vard-ssh-diag-modal";
 pub const CONTEXT_MENU_KEY: &str = "vard-context-menu";
 pub const CONFIRM_DELETE_MODAL_KEY: &str = "vard-confirm-delete-modal";
 pub const CONN_LIFECYCLE_CARD_KEY: &str = "vard-conn-lifecycle-card";
+pub const CONN_LIFECYCLE_CANCEL_BTN_KEY: &str = "vard-conn-lifecycle-cancel-btn";
 
 /// Which feature tab is currently active inside the unified 372px right tool drawer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1448,7 +1449,7 @@ pub fn build_launch_canvas(
 }
 
 /// Live per-**Pane** connection progress properties rendered in place of the terminal viewport
-/// (Termius-style) until the SSH channel succeeds.
+/// until the SSH channel succeeds.
 pub struct LiveConnectViewProps<'a> {
     pub host_name: &'a str,
     pub env: Environment,
@@ -1456,12 +1457,257 @@ pub struct LiveConnectViewProps<'a> {
     pub jump_label: Option<&'a str>,
     pub auth_hint: &'a str,
     pub step: crate::tick::LiveConnectStep,
+    pub failed_step: Option<crate::tick::LiveConnectStep>,
     pub elapsed_secs: f64,
     pub log_lines: &'a [String],
     pub error_summary: Option<&'a str>,
 }
 
-/// Builds the Termius-style in-pane SSH connection progress / failure canvas displayed inside the
+fn infer_failed_step_idx(
+    failed_step: Option<crate::tick::LiveConnectStep>,
+    error_summary: Option<&str>,
+) -> u8 {
+    match failed_step {
+        Some(crate::tick::LiveConnectStep::Dialing) => 0,
+        Some(crate::tick::LiveConnectStep::Authenticating) => 1,
+        Some(crate::tick::LiveConnectStep::OpeningPty) => 2,
+        None
+        | Some(crate::tick::LiveConnectStep::Completed | crate::tick::LiveConnectStep::Failed) => {
+            let lower = error_summary.unwrap_or_default().to_ascii_lowercase();
+            if lower.contains("pty") || lower.contains("shell") || lower.contains("终端通道") {
+                2
+            } else if lower.contains("permission")
+                || lower.contains("publickey")
+                || lower.contains("auth")
+                || lower.contains("host key")
+                || lower.contains("fingerprint")
+                || lower.contains("认证")
+                || lower.contains("指纹")
+                || lower.contains("密码")
+                || lower.contains("私钥")
+            {
+                1
+            } else {
+                0
+            }
+        }
+    }
+}
+
+fn split_trace_prefix(line: &str) -> (Option<&str>, &str) {
+    if line.starts_with('[')
+        && let Some(end) = line.find("] ")
+    {
+        return (Some(&line[..=end]), line[end + 2..].trim_start());
+    }
+    if let Some(rest) = line.strip_prefix("debug1:") {
+        return (Some("debug1"), rest.trim_start());
+    }
+    if let Some(rest) = line.strip_prefix("error:") {
+        return (Some("error"), rest.trim_start());
+    }
+    (None, line)
+}
+
+fn build_conn_route_bar(
+    host_name: &str,
+    jump_label: Option<&str>,
+    auth_hint: &str,
+    tokens: &EnvironmentTokens,
+) -> El {
+    let auth_icon = if auth_hint.contains("私钥")
+        || auth_hint.contains("Agent")
+        || auth_hint.contains("id_")
+        || auth_hint.contains("密钥")
+    {
+        &icons::FILE_KEY
+    } else {
+        &icons::LOCK
+    };
+
+    let mut route_row = row()
+        .w(0.0)
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(5.0)
+        .items_center()
+        .child(el().size(5.0, 5.0).radius(2.5).fill(tokens.ok_fg))
+        .child(
+            text("本机")
+                .font(TextStyle::new(11.0, 500.0))
+                .color(tokens.fg_secondary)
+                .single_line(),
+        )
+        .child(icon(&icons::CHEVRON_RIGHT, 10.0).color(tokens.fg_muted));
+
+    if let Some(jump) = jump_label.map(str::trim).filter(|j| !j.is_empty()) {
+        route_row = route_row
+            .child(
+                el().key("conn-route-jump")
+                    .px(6.0)
+                    .py(1.5)
+                    .radius(4.0)
+                    .fill(tokens.elevated_bg)
+                    .border(1.0, tokens.border_hairline)
+                    .shrink()
+                    .child(
+                        text(jump.to_owned())
+                            .font(TextStyle::new(10.5, 400.0).mono())
+                            .color(tokens.fg_secondary)
+                            .truncate()
+                            .max_w(124.0),
+                    ),
+            )
+            .child(icon(&icons::CHEVRON_RIGHT, 10.0).color(tokens.fg_muted));
+    }
+
+    route_row = route_row.child(
+        text(host_name.to_owned())
+            .font(TextStyle::new(11.0, 500.0).mono())
+            .color(tokens.terminal_fg)
+            .truncate()
+            .shrink(),
+    );
+
+    row()
+        .w_full()
+        .px(20.0)
+        .py(9.0)
+        .gap(10.0)
+        .items_center()
+        .fill(tokens.chrome_bg)
+        .child(route_row)
+        .child(
+            row()
+                .gap(4.5)
+                .items_center()
+                .shrink()
+                .child(icon(auth_icon, 11.5).color(tokens.fg_muted))
+                .child(
+                    text(auth_hint.to_owned())
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(tokens.fg_secondary)
+                        .truncate()
+                        .max_w(132.0),
+                ),
+        )
+}
+
+fn build_conn_trace_band(
+    title: &str,
+    meta_label: String,
+    lines: &[String],
+    fallback_line: String,
+    is_failed: bool,
+    tokens: &EnvironmentTokens,
+) -> El {
+    let trace_bg = if tokens.dark {
+        tokens.surface_bg
+    } else {
+        tokens.chrome_bg
+    };
+
+    let mut body = col().w_full().gap(4.0);
+    if lines.is_empty() {
+        let (prefix, msg) = split_trace_prefix(&fallback_line);
+        body = body.child(build_trace_line_row(
+            "conn-trace-fallback",
+            prefix,
+            msg,
+            tokens.fg_secondary,
+            tokens.fg_muted,
+        ));
+    } else {
+        let max_lines = if is_failed { 6 } else { 5 };
+        let start = lines.len().saturating_sub(max_lines);
+        let visible = &lines[start..];
+        let last_idx = visible.len().saturating_sub(1);
+        for (i, line) in visible.iter().enumerate() {
+            let (prefix, msg) = split_trace_prefix(line);
+            let is_err_line = is_failed
+                && (i == last_idx
+                    || prefix == Some("error")
+                    || line.starts_with("错误：")
+                    || msg.starts_with("错误："));
+            let msg_color = if is_err_line {
+                tokens.err_fg
+            } else if !is_failed && i == last_idx {
+                tokens.terminal_fg
+            } else {
+                tokens.fg_muted
+            };
+            let prefix_color = if is_err_line {
+                tokens.err_fg.alpha(0.85)
+            } else {
+                tokens.fg_muted
+            };
+            body = body.child(build_trace_line_row(
+                &format!("conn-trace-line-{}", start + i),
+                prefix,
+                msg,
+                msg_color,
+                prefix_color,
+            ));
+        }
+    }
+
+    col()
+        .w_full()
+        .px(20.0)
+        .py(12.0)
+        .gap(7.0)
+        .fill(trace_bg)
+        .child(
+            row()
+                .w_full()
+                .gap(6.0)
+                .items_center()
+                .child(icon(&icons::TERMINAL, 11.0).color(tokens.fg_muted))
+                .child(
+                    text(title.to_owned())
+                        .font(TextStyle::new(10.5, 500.0))
+                        .color(tokens.fg_muted)
+                        .single_line(),
+                )
+                .child(spacer())
+                .child(
+                    text(meta_label)
+                        .font(TextStyle::new(10.0, 400.0).mono())
+                        .color(tokens.fg_muted)
+                        .single_line(),
+                ),
+        )
+        .child(body)
+}
+
+fn build_trace_line_row(
+    key: &str,
+    prefix: Option<&str>,
+    msg: &str,
+    msg_color: Color,
+    prefix_color: Color,
+) -> El {
+    let mut r = row().key(key.to_owned()).w_full().gap(8.0);
+    if let Some(p) = prefix {
+        r = r.child(
+            text(p.to_owned())
+                .font(TextStyle::new(10.5, 400.0).mono().lh(16.0))
+                .color(prefix_color)
+                .single_line(),
+        );
+    }
+    r.child(
+        col().w(0.0).grow(1.0).min_w(0.0).child(
+            text(msg.to_owned())
+                .font(TextStyle::new(10.5, 400.0).mono().lh(16.0))
+                .color(msg_color)
+                .w_full()
+                .wrap(),
+        ),
+    )
+}
+
+/// Builds the redesigned in-pane SSH connection status / failure canvas displayed inside the
 /// terminal area before the remote terminal connects.
 #[allow(clippy::too_many_arguments)]
 pub fn build_live_connection_canvas(
@@ -1473,53 +1719,289 @@ pub fn build_live_connection_canvas(
     on_cancel: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
 ) -> El {
     let env_b = EnvironmentTokens::badge_for(props.env, tokens.dark);
-    let stg_b = EnvironmentTokens::badge_for(Environment::Staging, tokens.dark);
-    let prod_b = EnvironmentTokens::badge_for(Environment::Prod, tokens.dark);
-    let dev_b = EnvironmentTokens::badge_for(Environment::Dev, tokens.dark);
-
-    let subtitle = match props.jump_label {
-        Some(jump) if !jump.is_empty() => format!("{} · 经由 {jump}", props.endpoint),
-        _ => props.endpoint.to_owned(),
-    };
+    let elapsed_secs = props.elapsed_secs.max(0.0);
+    let elapsed_label = format!("{elapsed_secs:.1}s");
+    let route_bar =
+        build_conn_route_bar(props.host_name, props.jump_label, props.auth_hint, tokens);
 
     if props.step == crate::tick::LiveConnectStep::Failed {
         let summary_text = props
             .error_summary
             .map(ssh_core::localize_ssh_error_message)
             .unwrap_or_else(|| "SSH 连接未能建立，请检查网络、主机地址或认证凭据。".to_owned());
+        let failed_idx = infer_failed_step_idx(props.failed_step, props.error_summary);
 
-        let mut trace_box = col()
+        let stage_node = |idx: u8, label: &str| {
+            let (node_el, label_color, label_weight) = if idx < failed_idx {
+                (
+                    el().size(16.0, 16.0)
+                        .radius(8.0)
+                        .fill(tokens.ok_bg)
+                        .border(1.0, tokens.ok_fg.alpha(0.35))
+                        .items_center()
+                        .justify_center()
+                        .child(icon(&icons::CHECK, 9.5).color(tokens.ok_fg)),
+                    tokens.fg_secondary,
+                    400.0,
+                )
+            } else if idx == failed_idx {
+                (
+                    el().size(16.0, 16.0)
+                        .radius(8.0)
+                        .fill(tokens.err_bg)
+                        .border(1.0, tokens.err_fg.alpha(0.45))
+                        .items_center()
+                        .justify_center()
+                        .child(icon(&icons::CLOSE, 9.0).color(tokens.err_fg)),
+                    tokens.err_fg,
+                    500.0,
+                )
+            } else {
+                (
+                    el().size(16.0, 16.0)
+                        .radius(8.0)
+                        .fill(tokens.chrome_bg)
+                        .border(1.0, tokens.border_strong)
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            text(format!("{}", idx + 1))
+                                .font(TextStyle::new(8.5, 600.0).mono())
+                                .color(tokens.fg_muted),
+                        ),
+                    tokens.fg_muted,
+                    400.0,
+                )
+            };
+            row()
+                .key(format!("conn-failed-stage-{idx}"))
+                .gap(6.0)
+                .items_center()
+                .child(node_el)
+                .child(
+                    text(label.to_owned())
+                        .font(TextStyle::new(11.5, label_weight))
+                        .color(label_color)
+                        .single_line(),
+                )
+        };
+
+        let stage_connector = |after_idx: u8| {
+            let color = if after_idx < failed_idx {
+                tokens.ok_fg.alpha(0.45)
+            } else {
+                tokens.border_hairline
+            };
+            el().w(0.0)
+                .grow(1.0)
+                .min_w(12.0)
+                .h(1.5)
+                .radius(1.0)
+                .fill(color)
+        };
+
+        let failed_pipeline = row()
+            .w_full()
+            .gap(8.0)
+            .items_center()
+            .child(stage_node(0, "传输通道"))
+            .child(stage_connector(0))
+            .child(stage_node(1, "身份认证"))
+            .child(stage_connector(1))
+            .child(stage_node(2, "远程终端"));
+
+        let error_callout = row()
             .w_full()
             .px(12.0)
             .py(10.0)
-            .gap(4.0)
+            .gap(9.0)
             .radius(8.0)
-            .fill(tokens.surface_bg)
-            .border(1.0, tokens.border_hairline);
-        if props.log_lines.is_empty() {
-            trace_box = trace_box.child(
-                text(format!("目标主机：{subtitle}"))
-                    .font(TextStyle::new(11.0, 400.0).mono().lh(16.0))
-                    .color(tokens.fg_muted)
-                    .w_full()
-                    .wrap(),
-            );
-        } else {
-            for (idx, line) in props.log_lines.iter().enumerate() {
-                let is_last = idx + 1 == props.log_lines.len();
-                trace_box = trace_box.child(
-                    text(line.clone())
-                        .font(TextStyle::new(11.0, 400.0).mono().lh(16.0))
-                        .color(if is_last {
-                            tokens.err_fg
-                        } else {
-                            tokens.fg_muted
-                        })
+            .fill(tokens.err_bg)
+            .border(1.0, tokens.err_fg.alpha(0.24))
+            .child(
+                el().pt(2.0)
+                    .child(icon(&icons::ALERT_TRIANGLE, 14.0).color(tokens.err_fg)),
+            )
+            .child(
+                col().w(0.0).grow(1.0).min_w(0.0).child(
+                    text(summary_text)
+                        .font(TextStyle::new(12.0, 500.0).lh(18.0))
+                        .color(tokens.terminal_fg)
                         .w_full()
                         .wrap(),
-                );
-            }
+                ),
+            );
+
+        let mut status_pill = row()
+            .px(8.0)
+            .py(4.0)
+            .gap(5.0)
+            .radius(6.0)
+            .items_center()
+            .fill(tokens.err_bg)
+            .border(1.0, tokens.err_fg.alpha(0.22))
+            .child(
+                text("连接失败")
+                    .font(TextStyle::new(10.5, 600.0))
+                    .color(tokens.err_fg)
+                    .single_line(),
+            );
+        if elapsed_secs >= 0.05 {
+            status_pill = status_pill.child(
+                text(format!("· {elapsed_label}"))
+                    .font(TextStyle::new(10.5, 400.0).mono())
+                    .color(tokens.err_fg.alpha(0.8))
+                    .single_line(),
+            );
         }
+
+        let mut header_title_col = col().w(0.0).grow(1.0).min_w(0.0).gap(3.0).child(
+            row()
+                .gap(7.0)
+                .items_center()
+                .child(
+                    text(props.host_name.to_owned())
+                        .font(TextStyle::new(14.0, 600.0))
+                        .color(tokens.terminal_fg)
+                        .truncate()
+                        .shrink(),
+                )
+                .child(
+                    el().px(5.5)
+                        .py(1.5)
+                        .radius(4.0)
+                        .fill(env_b.bg)
+                        .border(1.0, env_b.border)
+                        .child(
+                            text(env_b.label)
+                                .font(TextStyle::new(9.5, 600.0).mono())
+                                .color(env_b.fg),
+                        ),
+                ),
+        );
+        if props.endpoint != props.host_name {
+            header_title_col = header_title_col.child(
+                text(props.endpoint.to_owned())
+                    .font(TextStyle::new(11.5, 400.0).mono())
+                    .color(tokens.fg_secondary)
+                    .truncate(),
+            );
+        }
+
+        let header = row()
+            .w_full()
+            .px(20.0)
+            .py(16.0)
+            .gap(12.0)
+            .items_center()
+            .child(
+                el().size(36.0, 36.0)
+                    .radius(9.0)
+                    .fill(tokens.err_bg)
+                    .border(1.0, tokens.err_fg.alpha(0.28))
+                    .items_center()
+                    .justify_center()
+                    .child(icon(&icons::ERROR_CIRCLE, 18.0).color(tokens.err_fg)),
+            )
+            .child(header_title_col)
+            .child(status_pill);
+
+        let trace_meta = if props.log_lines.is_empty() {
+            "无详细日志".to_owned()
+        } else {
+            format!("{} 条记录", props.log_lines.len())
+        };
+        let trace_band = build_conn_trace_band(
+            "诊断追踪",
+            trace_meta,
+            props.log_lines,
+            format!("目标主机：{}", props.endpoint),
+            true,
+            tokens,
+        );
+
+        let footer = row()
+            .w_full()
+            .px(20.0)
+            .py(12.0)
+            .gap(8.0)
+            .items_center()
+            .fill(tokens.elevated_bg)
+            .child(
+                el().role("button")
+                    .label("查看 SSH 配置诊断")
+                    .px(6.0)
+                    .py(5.5)
+                    .radius(6.0)
+                    .hover_fill(tokens.hover_bg)
+                    .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                        on_open_diag(app, tx);
+                    })
+                    .child(
+                        text("SSH 诊断")
+                            .font(TextStyle::new(11.5, 400.0))
+                            .color(tokens.fg_muted),
+                    ),
+            )
+            .child(spacer())
+            .child(
+                el().key(CONN_LIFECYCLE_CANCEL_BTN_KEY)
+                    .role("button")
+                    .label("关闭标签")
+                    .px(10.0)
+                    .py(5.5)
+                    .radius(6.0)
+                    .hover_fill(tokens.hover_bg)
+                    .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                        on_cancel(app, tx);
+                    })
+                    .child(
+                        text("关闭")
+                            .font(TextStyle::new(11.5, 500.0))
+                            .color(tokens.fg_secondary),
+                    ),
+            )
+            .child(
+                el().role("button")
+                    .label("编辑连接配置")
+                    .px(11.0)
+                    .py(5.5)
+                    .radius(6.0)
+                    .fill(tokens.chrome_bg)
+                    .hover_fill(tokens.hover_bg)
+                    .border(1.0, tokens.border_strong)
+                    .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                        on_edit_host(app, tx);
+                    })
+                    .child(
+                        text("编辑主机")
+                            .font(TextStyle::new(11.5, 500.0))
+                            .color(tokens.terminal_fg),
+                    ),
+            )
+            .child(
+                el().key(crate::RECONNECT_NOW_BUTTON_KEY)
+                    .role("button")
+                    .label("重试连接")
+                    .px(12.0)
+                    .py(5.5)
+                    .radius(6.0)
+                    .fill(tokens.btn_primary_bg)
+                    .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                        on_retry(app, tx);
+                    })
+                    .child(
+                        row()
+                            .gap(5.5)
+                            .items_center()
+                            .child(icon(&icons::REFRESH, 12.0).color(tokens.btn_primary_fg))
+                            .child(
+                                text("重试连接")
+                                    .font(TextStyle::new(11.5, 600.0))
+                                    .color(tokens.btn_primary_fg),
+                            ),
+                    ),
+            );
 
         let card = col()
             .key(CONN_LIFECYCLE_CARD_KEY)
@@ -1528,9 +2010,14 @@ pub fn build_live_connection_canvas(
             .shrink()
             .min_h(0.0)
             .radius(12.0)
-            .fill(tokens.chrome_bg)
-            .border(1.0, prod_b.dot.alpha(0.35))
+            .fill(tokens.elevated_bg)
+            .border(
+                1.0,
+                tokens.err_fg.alpha(if tokens.dark { 0.30 } else { 0.28 }),
+            )
             .clip_soft(12.0)
+            .child(header)
+            .child(el().w_full().h(1.0).fill(tokens.border_hairline))
             .child(
                 col()
                     .w_full()
@@ -1542,136 +2029,23 @@ pub fn build_live_connection_canvas(
                     .child(
                         col()
                             .w_full()
-                            .px(20.0)
-                            .py(18.0)
-                            .gap(14.0)
+                            .child(route_bar)
+                            .child(el().w_full().h(1.0).fill(tokens.border_hairline))
                             .child(
                                 col()
                                     .w_full()
-                                    .gap(6.0)
-                                    .child(
-                                        row()
-                                            .gap(8.0)
-                                            .items_center()
-                                            .child(
-                                                el().px(6.0)
-                                                    .py(2.0)
-                                                    .radius(4.0)
-                                                    .fill(prod_b.bg)
-                                                    .child(
-                                                        text("连接失败")
-                                                            .font(TextStyle::new(9.5, 600.0).mono())
-                                                            .color(prod_b.fg),
-                                                    ),
-                                            )
-                                            .child(
-                                                el().px(5.0)
-                                                    .py(1.5)
-                                                    .radius(3.0)
-                                                    .fill(env_b.bg)
-                                                    .child(
-                                                        text(env_b.label)
-                                                            .font(TextStyle::new(9.5, 600.0).mono())
-                                                            .color(env_b.fg),
-                                                    ),
-                                            )
-                                            .child(
-                                                text(subtitle)
-                                                    .font(TextStyle::new(10.5, 400.0).mono())
-                                                    .color(tokens.fg_muted)
-                                                    .truncate()
-                                                    .shrink(),
-                                            ),
-                                    )
-                                    .child(
-                                        text(format!("无法连接到 {}", props.host_name))
-                                            .font(TextStyle::new(14.0, 600.0))
-                                            .color(tokens.terminal_fg),
-                                    )
-                                    .child(
-                                        text(summary_text)
-                                            .font(TextStyle::new(12.0, 400.0).lh(18.0))
-                                            .color(tokens.fg_secondary)
-                                            .w_full()
-                                            .wrap(),
-                                    ),
+                                    .px(20.0)
+                                    .py(14.0)
+                                    .gap(12.0)
+                                    .child(failed_pipeline)
+                                    .child(error_callout),
                             )
-                            .child(trace_box)
-                            .child(
-                                row()
-                                    .w_full()
-                                    .gap(8.0)
-                                    .items_center()
-                                    .child(
-                                        el().role("button")
-                                            .label("查看 SSH 配置诊断")
-                                            .px(4.0)
-                                            .py(2.0)
-                                            .radius(4.0)
-                                            .hover_fill(tokens.hover_bg)
-                                            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
-                                                on_open_diag(app, tx);
-                                            })
-                                            .child(
-                                                text("SSH 诊断")
-                                                    .font(TextStyle::new(11.0, 400.0))
-                                                    .color(tokens.fg_muted),
-                                            ),
-                                    )
-                                    .child(spacer())
-                                    .child(
-                                        el().role("button")
-                                            .label("关闭标签")
-                                            .px(10.0)
-                                            .py(6.0)
-                                            .radius(6.0)
-                                            .hover_fill(tokens.hover_bg)
-                                            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
-                                                on_cancel(app, tx);
-                                            })
-                                            .child(
-                                                text("关闭")
-                                                    .font(TextStyle::new(11.5, 500.0))
-                                                    .color(tokens.fg_secondary),
-                                            ),
-                                    )
-                                    .child(
-                                        el().role("button")
-                                            .label("编辑连接配置")
-                                            .px(11.0)
-                                            .py(6.0)
-                                            .radius(6.0)
-                                            .fill(tokens.hover_bg)
-                                            .border(1.0, tokens.border_hairline)
-                                            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
-                                                on_edit_host(app, tx);
-                                            })
-                                            .child(
-                                                text("编辑主机")
-                                                    .font(TextStyle::new(11.5, 500.0))
-                                                    .color(tokens.terminal_fg),
-                                            ),
-                                    )
-                                    .child(
-                                        el().key(crate::RECONNECT_NOW_BUTTON_KEY)
-                                            .role("button")
-                                            .label("重试连接")
-                                            .px(13.0)
-                                            .py(6.0)
-                                            .radius(6.0)
-                                            .fill(tokens.btn_primary_bg)
-                                            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
-                                                on_retry(app, tx);
-                                            })
-                                            .child(
-                                                text("重试连接")
-                                                    .font(TextStyle::new(11.5, 600.0))
-                                                    .color(tokens.btn_primary_fg),
-                                            ),
-                                    ),
-                            ),
+                            .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+                            .child(trace_band),
                     ),
-            );
+            )
+            .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+            .child(footer);
 
         return col()
             .key("vard-conn-lifecycle-canvas-failed")
@@ -1686,74 +2060,362 @@ pub fn build_live_connection_canvas(
             .child(card);
     }
 
+    let is_completed = props.step == crate::tick::LiveConnectStep::Completed;
     let step_idx: u8 = match props.step {
         crate::tick::LiveConnectStep::Dialing => 0,
         crate::tick::LiveConnectStep::Authenticating => 1,
         crate::tick::LiveConnectStep::OpeningPty => 2,
+        crate::tick::LiveConnectStep::Completed => 3,
         crate::tick::LiveConnectStep::Failed => 2,
     };
-    let step1_text = match props.jump_label {
-        Some(jump) if !jump.is_empty() => format!("建立网络与跳板链路 ({jump})"),
-        _ => "建立网络与加密传输通道".to_owned(),
+    let (step1_title, step1_detail) = match props.jump_label {
+        Some(jump) if !jump.is_empty() => (
+            "建立跳板与加密传输通道".to_owned(),
+            format!("正在经由 {jump} 协商加密通道"),
+        ),
+        _ => (
+            "建立加密传输通道".to_owned(),
+            "TCP 握手与 SSH 密钥交换".to_owned(),
+        ),
     };
-    let step2_text = format!("主机指纹校验与{}", props.auth_hint);
-    let step3_text = "分配远程 PTY 终端通道".to_owned();
+    let step2_title = "主机指纹校验与身份认证".to_owned();
+    let step2_detail = format!("正在核验远端指纹 · {}", props.auth_hint);
+    let step3_title = "分配远程终端通道".to_owned();
+    let step3_detail = "请求交互式终端并同步窗口尺寸".to_owned();
 
-    let render_step = |idx: u8, label: &str| {
-        let (glyph, status, l_color, r_color) = if step_idx > idx {
-            ("✓", "完成", tokens.ok_fg, tokens.fg_muted)
-        } else if step_idx == idx {
-            ("●", "进行中", tokens.terminal_fg, dev_b.dot)
+    let render_step = |idx: u8, title: &str, active_detail: &str| {
+        let is_done = step_idx > idx;
+        let is_active = step_idx == idx;
+
+        let indicator = if is_done {
+            el().size(20.0, 20.0)
+                .radius(10.0)
+                .fill(tokens.ok_bg)
+                .border(1.0, tokens.ok_fg.alpha(0.35))
+                .items_center()
+                .justify_center()
+                .child(icon(&icons::CHECK, 10.5).color(tokens.ok_fg))
+        } else if is_active {
+            el().size(20.0, 20.0)
+                .radius(10.0)
+                .fill(env_b.bg)
+                .border(1.0, env_b.border)
+                .items_center()
+                .justify_center()
+                .child(
+                    Loader::new()
+                        .size(11.0)
+                        .color(env_b.fg)
+                        .essential(true)
+                        .build(&tokens.kit),
+                )
         } else {
-            ("○", "等待", tokens.fg_muted, tokens.fg_muted)
+            el().size(20.0, 20.0)
+                .radius(10.0)
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_strong)
+                .items_center()
+                .justify_center()
+                .child(
+                    text(format!("{}", idx + 1))
+                        .font(TextStyle::new(9.5, 600.0).mono())
+                        .color(tokens.fg_muted),
+                )
         };
-        step_row(
-            &format!("{glyph} {}. {label}", idx + 1),
-            status,
-            l_color,
-            r_color,
-        )
-    };
 
-    let mut log_col = col()
-        .w_full()
-        .px(12.0)
-        .py(8.0)
-        .gap(3.0)
-        .radius(8.0)
-        .fill(tokens.surface_bg)
-        .border(1.0, tokens.border_hairline);
-    if props.log_lines.is_empty() {
-        log_col = log_col.child(
-            text(format!("[0.0s] 正在连接 {} ...", props.endpoint))
-                .font(TextStyle::new(10.5, 400.0).mono().lh(15.0))
-                .color(tokens.fg_muted)
-                .w_full()
-                .wrap(),
+        let mut text_col = col().w(0.0).grow(1.0).min_w(0.0).gap(2.0).child(
+            text(title.to_owned())
+                .font(TextStyle::new(12.5, if is_active { 500.0 } else { 400.0 }))
+                .color(if is_active {
+                    tokens.terminal_fg
+                } else if is_done {
+                    tokens.fg_secondary
+                } else {
+                    tokens.fg_muted
+                })
+                .truncate(),
         );
-    } else {
-        for line in props.log_lines.iter().rev().take(6).rev() {
-            log_col = log_col.child(
-                text(line.clone())
-                    .font(TextStyle::new(10.5, 400.0).mono().lh(15.0))
+        if is_active {
+            text_col = text_col.child(
+                text(active_detail.to_owned())
+                    .font(TextStyle::new(10.5, 400.0))
                     .color(tokens.fg_muted)
-                    .w_full()
-                    .wrap(),
+                    .truncate(),
             );
         }
+
+        let status_el = if is_done {
+            text("已完成")
+                .font(TextStyle::new(10.5, 500.0))
+                .color(tokens.ok_fg)
+                .single_line()
+        } else if is_active {
+            el().px(7.0).py(2.0).radius(4.0).fill(env_b.bg).child(
+                text("进行中")
+                    .font(TextStyle::new(10.5, 500.0))
+                    .color(env_b.fg)
+                    .single_line(),
+            )
+        } else {
+            text("等待")
+                .font(TextStyle::new(10.5, 400.0))
+                .color(tokens.fg_muted)
+                .single_line()
+        };
+
+        row()
+            .key(format!("conn-step-row-{idx}"))
+            .w_full()
+            .gap(12.0)
+            .items_start()
+            .child(
+                el().w(20.0)
+                    .pt(1.0)
+                    .items_center()
+                    .justify_center()
+                    .child(indicator),
+            )
+            .child(text_col)
+            .child(el().pt(1.0).child(status_el))
+    };
+
+    let render_rail = |after_idx: u8| {
+        let rail_color = if step_idx > after_idx {
+            tokens.ok_fg.alpha(0.45)
+        } else {
+            tokens
+                .border_strong
+                .alpha(if tokens.dark { 0.55 } else { 0.65 })
+        };
+        row()
+            .key(format!("conn-step-rail-{after_idx}"))
+            .w_full()
+            .child(
+                el().w(20.0)
+                    .h(14.0)
+                    .items_center()
+                    .justify_center()
+                    .child(el().w(1.5).h(14.0).radius(1.0).fill(rail_color)),
+            )
+    };
+
+    let mut header_title_col = col().w(0.0).grow(1.0).min_w(0.0).gap(3.0).child(
+        row()
+            .gap(7.0)
+            .items_center()
+            .child(
+                text(props.host_name.to_owned())
+                    .font(TextStyle::new(14.0, 600.0))
+                    .color(tokens.terminal_fg)
+                    .truncate()
+                    .shrink(),
+            )
+            .child(
+                el().px(5.5)
+                    .py(1.5)
+                    .radius(4.0)
+                    .fill(env_b.bg)
+                    .border(1.0, env_b.border)
+                    .child(
+                        text(env_b.label)
+                            .font(TextStyle::new(9.5, 600.0).mono())
+                            .color(env_b.fg),
+                    ),
+            ),
+    );
+    if props.endpoint != props.host_name {
+        header_title_col = header_title_col.child(
+            text(props.endpoint.to_owned())
+                .font(TextStyle::new(11.5, 400.0).mono())
+                .color(tokens.fg_secondary)
+                .truncate(),
+        );
     }
 
-    let elapsed_label = format!("{:.1}s", props.elapsed_secs.max(0.0));
+    let header_emblem = if is_completed {
+        el().size(36.0, 36.0)
+            .radius(9.0)
+            .fill(tokens.ok_bg)
+            .border(1.0, tokens.ok_fg.alpha(0.35))
+            .items_center()
+            .justify_center()
+            .child(icon(&icons::CHECK_CIRCLE, 18.0).color(tokens.ok_fg))
+    } else {
+        el().size(36.0, 36.0)
+            .radius(9.0)
+            .fill(env_b.bg)
+            .border(1.0, env_b.border)
+            .items_center()
+            .justify_center()
+            .child(icon(&icons::TERMINAL, 17.0).color(env_b.fg))
+    };
+
+    let status_capsule = if is_completed {
+        row()
+            .px(8.0)
+            .py(4.0)
+            .gap(5.5)
+            .radius(6.0)
+            .items_center()
+            .fill(tokens.ok_bg)
+            .border(1.0, tokens.ok_fg.alpha(0.28))
+            .child(icon(&icons::CHECK, 10.5).color(tokens.ok_fg))
+            .child(
+                text("已连接")
+                    .font(TextStyle::new(10.5, 600.0))
+                    .color(tokens.ok_fg)
+                    .single_line(),
+            )
+            .child(
+                text(elapsed_label)
+                    .font(TextStyle::new(10.5, 500.0).mono())
+                    .color(tokens.ok_fg.alpha(0.88))
+                    .single_line(),
+            )
+    } else {
+        row()
+            .px(8.0)
+            .py(4.0)
+            .gap(6.0)
+            .radius(6.0)
+            .items_center()
+            .fill(tokens.chrome_bg)
+            .border(1.0, tokens.border_hairline)
+            .child(el().size(6.0, 6.0).radius(3.0).fill(env_b.dot))
+            .child(
+                text("连接中")
+                    .font(TextStyle::new(10.5, 500.0))
+                    .color(tokens.fg_secondary)
+                    .single_line(),
+            )
+            .child(
+                text(elapsed_label)
+                    .font(TextStyle::new(10.5, 500.0).mono())
+                    .color(tokens.terminal_fg)
+                    .single_line(),
+            )
+    };
+
+    let header = row()
+        .w_full()
+        .px(20.0)
+        .py(16.0)
+        .gap(12.0)
+        .items_center()
+        .child(header_emblem)
+        .child(header_title_col)
+        .child(status_capsule);
+
+    let pipeline = col()
+        .w_full()
+        .px(20.0)
+        .py(16.0)
+        .gap(2.0)
+        .child(render_step(0, &step1_title, &step1_detail))
+        .child(render_rail(0))
+        .child(render_step(1, &step2_title, &step2_detail))
+        .child(render_rail(1))
+        .child(render_step(2, &step3_title, &step3_detail));
+
+    let trace_band = build_conn_trace_band(
+        "连接日志",
+        format!(
+            "{}/3",
+            if is_completed {
+                3
+            } else {
+                (step_idx + 1).min(3)
+            }
+        ),
+        props.log_lines,
+        format!("[0.0s] 正在建立到 {} 的 SSH 连接...", props.endpoint),
+        false,
+        tokens,
+    );
+
+    let footer_right = if is_completed {
+        row()
+            .px(10.0)
+            .py(5.5)
+            .gap(6.0)
+            .items_center()
+            .child(icon(&icons::CHECK, 11.5).color(tokens.ok_fg))
+            .child(
+                text("正在进入终端…")
+                    .font(TextStyle::new(11.5, 500.0))
+                    .color(tokens.ok_fg)
+                    .single_line(),
+            )
+    } else {
+        el().key(CONN_LIFECYCLE_CANCEL_BTN_KEY)
+            .role("button")
+            .label("取消连接")
+            .px(12.0)
+            .py(5.5)
+            .radius(6.0)
+            .fill(tokens.chrome_bg)
+            .hover_fill(tokens.hover_bg)
+            .border(1.0, tokens.border_strong)
+            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                on_cancel(app, tx);
+            })
+            .child(
+                text("取消连接")
+                    .font(TextStyle::new(11.5, 500.0))
+                    .color(tokens.terminal_fg),
+            )
+    };
+
+    let footer = row()
+        .w_full()
+        .px(20.0)
+        .py(12.0)
+        .gap(8.0)
+        .items_center()
+        .fill(tokens.elevated_bg)
+        .child(
+            el().role("button")
+                .label("编辑主机配置")
+                .px(8.0)
+                .py(5.5)
+                .radius(6.0)
+                .hover_fill(tokens.hover_bg)
+                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    on_edit_host(app, tx);
+                })
+                .child(
+                    row()
+                        .gap(5.0)
+                        .items_center()
+                        .child(icon(&icons::EDIT, 12.0).color(tokens.fg_muted))
+                        .child(
+                            text("编辑主机")
+                                .font(TextStyle::new(11.5, 500.0))
+                                .color(tokens.fg_secondary),
+                        ),
+                ),
+        )
+        .child(spacer())
+        .child(footer_right);
+
+    let card_border = if is_completed {
+        tokens.ok_fg.alpha(if tokens.dark { 0.36 } else { 0.32 })
+    } else {
+        tokens.border_strong
+    };
+
     let card = col()
         .key(CONN_LIFECYCLE_CARD_KEY)
         .w_full()
-        .max_w(460.0)
+        .max_w(480.0)
         .shrink()
         .min_h(0.0)
         .radius(12.0)
-        .fill(tokens.chrome_bg)
-        .border(1.0, tokens.border_strong)
+        .fill(tokens.elevated_bg)
+        .border(1.0, card_border)
         .clip_soft(12.0)
+        .child(header)
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
         .child(
             col()
                 .w_full()
@@ -1765,109 +2427,15 @@ pub fn build_live_connection_canvas(
                 .child(
                     col()
                         .w_full()
-                        .px(20.0)
-                        .py(18.0)
-                        .gap(12.0)
-                        .child(
-                            row()
-                                .w_full()
-                                .gap(12.0)
-                                .items_center()
-                                .child(
-                                    el().size(32.0, 32.0)
-                                        .radius(8.0)
-                                        .fill(stg_b.bg)
-                                        .items_center()
-                                        .justify_center()
-                                        .child(
-                                            Loader::new()
-                                                .size(16.0)
-                                                .color(stg_b.fg)
-                                                .essential(true)
-                                                .build(&tokens.kit),
-                                        ),
-                                )
-                                .child(
-                                    col()
-                                        .w(0.0)
-                                        .grow(1.0)
-                                        .min_w(0.0)
-                                        .gap(2.0)
-                                        .child(
-                                            row()
-                                                .gap(7.0)
-                                                .items_center()
-                                                .child(
-                                                    text(format!("正在连接 {}", props.host_name))
-                                                        .font(TextStyle::new(13.0, 600.0))
-                                                        .color(tokens.terminal_fg)
-                                                        .truncate()
-                                                        .shrink(),
-                                                )
-                                                .child(
-                                                    el().px(5.0)
-                                                        .py(1.5)
-                                                        .radius(3.0)
-                                                        .fill(env_b.bg)
-                                                        .child(
-                                                            text(env_b.label)
-                                                                .font(
-                                                                    TextStyle::new(9.5, 600.0)
-                                                                        .mono(),
-                                                                )
-                                                                .color(env_b.fg),
-                                                        ),
-                                                ),
-                                        )
-                                        .child(
-                                            text(subtitle)
-                                                .font(TextStyle::new(11.0, 400.0).mono())
-                                                .color(tokens.fg_muted)
-                                                .truncate(),
-                                        ),
-                                )
-                                .child(
-                                    text(elapsed_label)
-                                        .font(TextStyle::new(11.0, 400.0).mono())
-                                        .color(tokens.fg_muted)
-                                        .single_line(),
-                                ),
-                        )
-                        .child(
-                            col()
-                                .w_full()
-                                .px(12.0)
-                                .py(10.0)
-                                .gap(7.0)
-                                .radius(8.0)
-                                .fill(tokens.surface_bg)
-                                .border(1.0, tokens.border_hairline)
-                                .child(render_step(0, &step1_text))
-                                .child(render_step(1, &step2_text))
-                                .child(render_step(2, &step3_text)),
-                        )
-                        .child(log_col)
-                        .child(
-                            row().w_full().items_center().child(spacer()).child(
-                                el().role("button")
-                                    .label("取消连接")
-                                    .px(12.0)
-                                    .py(6.0)
-                                    .radius(6.0)
-                                    .fill(tokens.hover_bg)
-                                    .hover_fill(tokens.active_bg)
-                                    .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
-                                        on_cancel(app, tx);
-                                    })
-                                    .child(
-                                        text("取消连接")
-                                            .font(TextStyle::new(11.5, 500.0))
-                                            .color(tokens.fg_secondary),
-                                    ),
-                            ),
-                        ),
+                        .child(route_bar)
+                        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+                        .child(pipeline)
+                        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+                        .child(trace_band),
                 ),
-        );
+        )
+        .child(el().w_full().h(1.0).fill(tokens.border_hairline))
+        .child(footer);
 
     col()
         .key("vard-conn-lifecycle-canvas-connecting")
@@ -1910,6 +2478,7 @@ pub fn build_connection_lifecycle_canvas(
                 jump_label: jump_label.as_deref(),
                 auth_hint: identity_hint,
                 step: crate::tick::LiveConnectStep::Authenticating,
+                failed_step: None,
                 elapsed_secs: 0.4,
                 log_lines: &demo_logs,
                 error_summary: None,
@@ -1935,7 +2504,8 @@ pub fn build_connection_lifecycle_canvas(
                 jump_label: None,
                 auth_hint: "SSH 认证",
                 step: crate::tick::LiveConnectStep::Failed,
-                elapsed_secs: 0.0,
+                failed_step: None,
+                elapsed_secs: 1.2,
                 log_lines: trace_lines,
                 error_summary: Some(summary),
             };
@@ -1950,26 +2520,6 @@ pub fn build_connection_lifecycle_canvas(
         }
         ConnectionUiStage::ConnectedFresh { .. } => None,
     }
-}
-
-fn step_row(left: &str, right: &str, left_color: Color, right_color: Color) -> El {
-    row()
-        .w_full()
-        .gap(8.0)
-        .items_center()
-        .child(
-            text(left.to_owned())
-                .font(TextStyle::new(11.0, 400.0).mono())
-                .color(left_color)
-                .truncate()
-                .grow(1.0)
-                .shrink(),
-        )
-        .child(
-            text(right.to_owned())
-                .font(TextStyle::new(10.5, 400.0).mono())
-                .color(right_color),
-        )
 }
 
 /// Builds the floating Vault Popover (anchored top-right beneath the Vault lock icon).

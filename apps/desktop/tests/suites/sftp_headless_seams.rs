@@ -2277,97 +2277,350 @@ fn live_ssh_connection_renders_in_terminal_pane_until_connected() {
     use vard_desktop::tick::{LiveConnectStep, TickHost};
     use vard_desktop::ui_overlays::CONN_LIFECYCLE_CARD_KEY;
 
-    let (win_w, win_h) = (1140.0, 740.0);
-    let mut rt = Runtime::new(
-        DesktopApp::new_loopback(),
-        view,
-        (win_w, win_h),
-        Env::new(true, 1.0),
-    );
+    for ((win_w, win_h), dark) in [((1140.0, 740.0), true), ((1140.0, 420.0), false)] {
+        let mut rt = Runtime::new(
+            DesktopApp::new_loopback(),
+            view,
+            (win_w, win_h),
+            Env::new(dark, 1.0),
+        );
+        let mut t = 0.0;
+        rt.state.step_tick_for_test(t);
+        rt.frame(t);
+
+        // Simulate an initial remote SSH pane that is still connecting (`connected = false`).
+        let mut summary = PaneSummary {
+            pane_id: PaneId(1),
+            tab_id: app_kernel::TabId(1),
+            host_id: HostId(1),
+            host_label: "prod-web-01".to_owned(),
+            environment: Environment::Prod,
+            title: "prod-web-01".to_owned(),
+            cwd: None,
+            connected: false,
+        };
+        rt.state.host.set_pane_connected(PaneId(1), false);
+        rt.state
+            .app_state
+            .host_transport_states
+            .insert(HostId(1), TransportSessionState::Connecting);
+        rt.state.app_state.begin_host_connection_progress(
+            HostId(1),
+            "root@10.0.1.5:22".to_owned(),
+            None,
+            "密码认证".to_owned(),
+            0.0,
+        );
+        assert!(
+            rt.state
+                .app_state
+                .pane_shows_connection_canvas(PaneId(1), &summary)
+        );
+        t += 1.0 / 60.0;
+        rt.frame(t);
+
+        let vp_key = pane_viewport_key(PaneId(1));
+        // Redesigned connection card replaces the terminal viewport inside the pane.
+        assert_within_window(&rt, CONN_LIFECYCLE_CARD_KEY, win_w, win_h);
+        assert!(
+            rt.find(&vp_key).is_none(),
+            "terminal viewport must not be rendered before SSH connection succeeds"
+        );
+
+        // Connection error switches the in-pane card to Connection Failed with retry button pinned
+        // inside bounds even on short 1140x420 viewports.
+        rt.state
+            .app_state
+            .host_transport_states
+            .insert(HostId(1), TransportSessionState::Disconnected);
+        rt.state
+            .app_state
+            .host_transport_errors
+            .insert(HostId(1), "Connection refused".to_owned());
+        if let Some(p) = rt
+            .state
+            .app_state
+            .host_connection_progress
+            .get_mut(&HostId(1))
+        {
+            p.step = LiveConnectStep::Authenticating;
+            p.mark_failed(0.4);
+            assert_eq!(p.failed_step, Some(LiveConnectStep::Authenticating));
+            assert!((p.elapsed_secs(2.0) - 0.4).abs() < 1e-6);
+            p.push_log(0.4, "错误：目标主机拒绝连接");
+        }
+        t += 1.0 / 60.0;
+        rt.frame(t);
+        assert_within_window(&rt, CONN_LIFECYCLE_CARD_KEY, win_w, win_h);
+        assert_within_window(&rt, RECONNECT_NOW_BUTTON_KEY, win_w, win_h);
+
+        // Once connection succeeds via mark_backend_connected on a fast connection, the choreographed
+        // animation paces cleanly through Dialing -> Authenticating -> OpeningPty -> Completed before
+        // revealing the terminal viewport (~0.78s total).
+        summary.connected = true;
+        rt.update(|app, _tx| {
+            app.host.set_pane_connected(PaneId(1), true);
+            app.app_state
+                .host_transport_states
+                .insert(HostId(1), TransportSessionState::Connected);
+            if let Some(p) = app.app_state.host_connection_progress.get_mut(&HostId(1)) {
+                p.restart_for_reconnect(1.0);
+                p.mark_backend_connected(1.02);
+            }
+        });
+        assert!(
+            rt.state
+                .app_state
+                .pane_shows_connection_canvas(PaneId(1), &summary),
+            "fast connect / reconnect must play complete choreographed animation before revealing terminal"
+        );
+        rt.state.step_tick_for_test(1.10);
+        assert_eq!(
+            rt.state.app_state.host_connection_progress[&HostId(1)].display_step,
+            LiveConnectStep::Dialing
+        );
+        rt.state.step_tick_for_test(1.20);
+        assert_eq!(
+            rt.state.app_state.host_connection_progress[&HostId(1)].display_step,
+            LiveConnectStep::Authenticating
+        );
+        rt.state.step_tick_for_test(1.40);
+        assert_eq!(
+            rt.state.app_state.host_connection_progress[&HostId(1)].display_step,
+            LiveConnectStep::OpeningPty
+        );
+        rt.state.step_tick_for_test(1.60);
+        assert_eq!(
+            rt.state.app_state.host_connection_progress[&HostId(1)].display_step,
+            LiveConnectStep::Completed
+        );
+        assert!(
+            rt.state
+                .app_state
+                .pane_shows_connection_canvas(PaneId(1), &summary),
+            "Completed confirmation frame must hold briefly before terminal reveal"
+        );
+        rt.state.step_tick_for_test(1.80);
+        assert!(
+            !rt.state
+                .app_state
+                .pane_shows_connection_canvas(PaneId(1), &summary),
+            "terminal viewport must replace connection card once Completed hold finishes"
+        );
+        t = 1.82;
+        rt.frame(t);
+        assert!(rt.find(CONN_LIFECYCLE_CARD_KEY).is_none());
+        assert_within_window(&rt, &vp_key, win_w, win_h);
+
+        // Opening another tab reusing an already-connected host does NOT replay the animation.
+        rt.state.app_state.begin_host_connection_progress(
+            HostId(1),
+            "root@10.0.1.5:22".to_owned(),
+            None,
+            "密码认证".to_owned(),
+            2.0,
+        );
+        assert!(
+            !rt.state.app_state.host_connection_progress[&HostId(1)].reveal_animation_active,
+            "multiplexed tab reuse on an already-connected host must skip connection animation"
+        );
+        assert!(
+            !rt.state
+                .app_state
+                .pane_shows_connection_canvas(PaneId(1), &summary)
+        );
+    }
+}
+
+#[test]
+fn slow_ssh_step_never_races_ahead_and_reconnect_replays_full_animation() {
+    use vard_desktop::tick::{HostConnectionProgress, LiveConnectStep};
+
+    let mut progress = HostConnectionProgress {
+        started_at_secs: 0.0,
+        finished_at_secs: None,
+        step: LiveConnectStep::Dialing,
+        display_step: LiveConnectStep::Dialing,
+        display_step_entered_at_secs: 0.0,
+        reveal_animation_active: true,
+        showing_failed_card: false,
+        failed_step: None,
+        endpoint: "root@10.0.1.5:22".to_owned(),
+        jump_label: None,
+        auth_hint: "私钥认证".to_owned(),
+        log_lines: vec!["[0.0s] 正在建立到 root@10.0.1.5:22 的 SSH 连接...".to_owned()],
+        has_ever_connected: false,
+    };
+
+    // Backend is still Dialing at 1.5s -> visual step must stay honestly on Dialing.
+    assert!(!progress.advance_animation(1.5));
+    assert_eq!(progress.display_step, LiveConnectStep::Dialing);
+
+    // Backend suddenly finishes at 1.52s -> each remaining step still gets its full crisp beat.
+    progress.mark_backend_connected(1.52);
+    assert!(progress.advance_animation(1.52));
+    assert_eq!(progress.display_step, LiveConnectStep::Authenticating);
+    assert!(!progress.advance_animation(1.65));
+    assert!(progress.advance_animation(1.72));
+    assert_eq!(progress.display_step, LiveConnectStep::OpeningPty);
+    assert!(progress.advance_animation(1.92));
+    assert_eq!(progress.display_step, LiveConnectStep::Completed);
+    assert!(progress.reveal_animation_active);
+    assert!(progress.advance_animation(2.10));
+    assert!(!progress.reveal_animation_active);
+
+    // Explicit reconnect restarts the full animation even after `has_ever_connected == true`.
+    progress.restart_for_reconnect(5.0);
+    assert!(progress.reveal_animation_active);
+    assert!(progress.has_ever_connected);
+    assert_eq!(progress.display_step, LiveConnectStep::Dialing);
+}
+
+#[test]
+fn connection_cancel_and_failed_close_buttons_close_sole_tab_to_launch_canvas() {
+    use std::sync::Arc;
+
+    use app_kernel::{Environment, HostAuthMode, OpenHostTarget};
+    use ssh_core::TransportSessionState;
+    use tempfile::TempDir;
+    use vard_desktop::ui_overlays::{
+        CONN_LIFECYCLE_CANCEL_BTN_KEY, CONN_LIFECYCLE_CARD_KEY, LAUNCH_CANVAS_KEY,
+    };
+    use vard_desktop::vault_runtime::VaultBootstrapConfig;
+    use vault_core::{
+        Argon2Params, InMemorySecretStore, SecretString, VaultHostEntry, VaultSession,
+    };
+
+    let tmp = TempDir::new().expect("tempdir");
+    let home_dir = tmp.path().join("home");
+    std::fs::create_dir_all(home_dir.join(".ssh")).expect("create .ssh");
+    let vault_path = tmp.path().join("vault.vard");
+    let secret_store = Arc::new(InMemorySecretStore::new());
+    {
+        let mut session =
+            VaultSession::init_default(&vault_path, secret_store.clone(), 0.0).expect("init vault");
+        session
+            .data_mut()
+            .expect("unlocked")
+            .hosts
+            .push(VaultHostEntry {
+                id: HostId(1),
+                alias: "demo-cancel".to_owned(),
+                label: Some("Demo Cancel".to_owned()),
+                hostname: "127.0.0.1".to_owned(),
+                port: Some(1),
+                user: Some("root".to_owned()),
+                environment: Environment::Dev,
+                group_id: None,
+                tags: Vec::new(),
+                jump_chain: None,
+                auth_mode: Some(HostAuthMode::Password),
+                identity_file: None,
+                certificate_file: None,
+                fido2_application: None,
+                fido2_require_pin: false,
+                password: Some(SecretString::new("secret")),
+                passphrase: None,
+                totp_secret: None,
+                forward_agent: None,
+                export_to_ssh_config: false,
+                strict_danger_guard: false,
+                auto_expect: false,
+                auto_tmux_session: None,
+                tmux_control_mode: false,
+                proxy: None,
+                auto_record_session: None,
+            });
+        session.save().expect("save vault");
+    }
+
+    let app = DesktopApp::new_workspace_with_vault(VaultBootstrapConfig {
+        vault_path,
+        home_dir,
+        secret_store,
+        argon2_params: Argon2Params::fast_for_tests(),
+    });
+    let mut rt = Runtime::new(app, view, (1140.0, 740.0), Env::new(false, 1.0));
     let mut t = 0.0;
     rt.state.step_tick_for_test(t);
     rt.frame(t);
+    assert!(rt.find(LAUNCH_CANVAS_KEY).is_some());
 
-    // Simulate an initial remote SSH pane that is still connecting (`connected = false`).
-    let mut summary = PaneSummary {
-        pane_id: PaneId(1),
-        tab_id: app_kernel::TabId(1),
-        host_id: HostId(1),
-        host_label: "prod-web-01".to_owned(),
-        environment: Environment::Prod,
-        title: "prod-web-01".to_owned(),
-        cwd: None,
-        connected: false,
-    };
-    rt.state.host.set_pane_connected(PaneId(1), false);
+    let host_id = HostId(1);
+
+    // 1) Open sole tab -> Connecting state -> click "取消连接" closes the tab back to launch canvas.
     rt.state
         .app_state
-        .host_transport_states
-        .insert(HostId(1), TransportSessionState::Connecting);
-    rt.state.app_state.begin_host_connection_progress(
-        HostId(1),
-        "root@10.0.1.5:22".to_owned(),
-        None,
-        "密码认证".to_owned(),
-        0.0,
+        .push_input(TickInput::Command(AppCommand::OpenHostPane {
+            host_id,
+            target: OpenHostTarget::NewTab,
+        }));
+    t += 1.0 / 60.0;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+    assert_eq!(rt.state.app_state.workspace_layout.tabs.len(), 1);
+    assert!(
+        rt.find(CONN_LIFECYCLE_CARD_KEY).is_some(),
+        "connecting card must render on newly opened SSH tab"
     );
     assert!(
-        rt.state
-            .app_state
-            .pane_shows_connection_canvas(PaneId(1), &summary)
+        rt.find(CONN_LIFECYCLE_CANCEL_BTN_KEY).is_some(),
+        "取消连接 button must render on connecting card"
     );
+
+    rt.click(CONN_LIFECYCLE_CANCEL_BTN_KEY);
     t += 1.0 / 60.0;
     rt.frame(t);
-
-    let vp_key = pane_viewport_key(PaneId(1));
-    // Termius-style connection card replaces the terminal viewport inside the pane.
-    assert_within_window(&rt, CONN_LIFECYCLE_CARD_KEY, win_w, win_h);
     assert!(
-        rt.find(&vp_key).is_none(),
-        "terminal viewport must not be rendered before SSH connection succeeds"
+        rt.state.app_state.workspace_layout.tabs.is_empty(),
+        "clicking 取消连接 on sole connecting tab must close the tab"
     );
+    assert!(
+        rt.state.app_state.shell_ui.launch_mode,
+        "closing sole connecting tab must return to launch canvas"
+    );
+    assert!(rt.find(CONN_LIFECYCLE_CARD_KEY).is_none());
+    assert!(rt.find(LAUNCH_CANVAS_KEY).is_some());
 
-    // Connection error switches the in-pane card to Connection Failed with retry button.
-    rt.state
-        .app_state
-        .host_transport_states
-        .insert(HostId(1), TransportSessionState::Disconnected);
-    rt.state
-        .app_state
-        .host_transport_errors
-        .insert(HostId(1), "Connection refused".to_owned());
-    if let Some(p) = rt
-        .state
-        .app_state
-        .host_connection_progress
-        .get_mut(&HostId(1))
-    {
-        p.step = LiveConnectStep::Failed;
-        p.push_log(0.4, "错误：目标主机拒绝连接");
-    }
+    // 2) Open sole tab again -> Failed state -> click "关闭" closes the tab back to launch canvas.
     t += 1.0 / 60.0;
-    rt.frame(t);
-    assert_within_window(&rt, CONN_LIFECYCLE_CARD_KEY, win_w, win_h);
-    assert_within_window(&rt, RECONNECT_NOW_BUTTON_KEY, win_w, win_h);
-
-    // Once connection succeeds, the terminal viewport immediately replaces the connection view.
-    summary.connected = true;
+    let t_open = t;
     rt.update(|app, _tx| {
-        app.host.set_pane_connected(PaneId(1), true);
+        app.app_state
+            .push_input(TickInput::Command(AppCommand::OpenHostPane {
+                host_id,
+                target: OpenHostTarget::NewTab,
+            }));
+        app.step_tick_for_test(t_open);
         app.app_state
             .host_transport_states
-            .insert(HostId(1), TransportSessionState::Connected);
-        if let Some(p) = app.app_state.host_connection_progress.get_mut(&HostId(1)) {
-            p.has_ever_connected = true;
+            .insert(host_id, TransportSessionState::Disconnected);
+        app.app_state
+            .host_transport_errors
+            .insert(host_id, "Connection refused".to_owned());
+        if let Some(p) = app.app_state.host_connection_progress.get_mut(&host_id) {
+            p.mark_failed(t_open);
         }
     });
-    assert!(
-        !rt.state
-            .app_state
-            .pane_shows_connection_canvas(PaneId(1), &summary)
-    );
     t += 1.0 / 60.0;
     rt.frame(t);
+    assert_eq!(rt.state.app_state.workspace_layout.tabs.len(), 1);
+    assert!(
+        rt.find(CONN_LIFECYCLE_CANCEL_BTN_KEY).is_some(),
+        "关闭 button must render on failed connection card"
+    );
+
+    rt.click(CONN_LIFECYCLE_CANCEL_BTN_KEY);
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    assert!(
+        rt.state.app_state.workspace_layout.tabs.is_empty(),
+        "clicking 关闭 on sole failed tab must close the tab"
+    );
+    assert!(
+        rt.state.app_state.shell_ui.launch_mode,
+        "closing sole failed tab must return to launch canvas"
+    );
     assert!(rt.find(CONN_LIFECYCLE_CARD_KEY).is_none());
-    assert_within_window(&rt, &vp_key, win_w, win_h);
+    assert!(rt.find(LAUNCH_CANVAS_KEY).is_some());
 }

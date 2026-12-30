@@ -28,7 +28,7 @@ use vt_core::{Cell, CellStyle, CursorSnapshot, RenderSnapshot, Rgb, ViewportGrid
 
 use crate::DesktopApp;
 use crate::adjacent_session::{AdjacentSessionModalState, AdjacentSessionMode};
-use crate::tick::TickInput;
+use crate::tick::{TickHost, TickInput};
 use crate::ui_overlays::{
     ConnectionUiStage, DeleteConfirmState, PendingDeleteTarget, PluginTrustDialogState,
     SettingsTab, ThemeMode, UpdateRestartConfirmState,
@@ -72,7 +72,16 @@ pub static HEADLESS_SCENES: &[HeadlessSceneEntry] = &[
     ),
     ("adjacent-serial-session", scene_adjacent_serial_session),
     ("design-conn-connecting", scene_design_conn_connecting),
+    (
+        "design-conn-connecting-light",
+        scene_design_conn_connecting_light,
+    ),
+    (
+        "design-conn-completed-light",
+        scene_design_conn_completed_light,
+    ),
     ("design-conn-failed", scene_design_conn_failed),
+    ("design-conn-failed-light", scene_design_conn_failed_light),
     ("design-palette", scene_design_palette),
     ("design-host-editor", scene_design_host_editor),
     (
@@ -1517,8 +1526,68 @@ pub fn scene_design_conn_connecting(app: &mut DesktopApp) {
     app.step_tick_for_test(1.0 / 60.0);
 }
 
-pub fn scene_design_conn_failed(app: &mut DesktopApp) {
+pub fn scene_design_conn_connecting_light(app: &mut DesktopApp) {
     seed_design_fleet(app);
+    app.app_state.shell_ui.theme_mode = ThemeMode::Light;
+    app.host
+        .set_pane_host_profile_for_test(PaneId(1), "dev-app-01", Environment::Dev);
+    app.host.set_pane_connected(PaneId(1), false);
+    let hid = app.host.summary().host_id;
+    app.app_state
+        .host_transport_states
+        .insert(hid, TransportSessionState::Connecting);
+    app.app_state.begin_host_connection_progress(
+        hid,
+        "root@10.30.0.11:22".to_owned(),
+        None,
+        "私钥认证".to_owned(),
+        0.0,
+    );
+    app.step_tick_with_dark_for_test(0.0, false);
+    app.step_tick_with_dark_for_test(0.4, false);
+}
+
+pub fn scene_design_conn_completed_light(app: &mut DesktopApp) {
+    seed_design_fleet(app);
+    app.app_state.shell_ui.theme_mode = ThemeMode::Light;
+    app.host
+        .set_pane_host_profile_for_test(PaneId(1), "dev-app-01", Environment::Dev);
+    app.host.set_pane_connected(PaneId(1), true);
+    let hid = app.host.summary().host_id;
+    app.app_state
+        .host_transport_states
+        .insert(hid, TransportSessionState::Connected);
+    app.app_state.begin_host_connection_progress(
+        hid,
+        "root@10.30.0.11:22".to_owned(),
+        None,
+        "私钥认证".to_owned(),
+        0.0,
+    );
+    if let Some(p) = app.app_state.host_connection_progress.get_mut(&hid) {
+        p.mark_backend_connected(0.04);
+        p.advance_animation(0.20);
+        p.advance_animation(0.40);
+        p.advance_animation(0.60);
+    }
+    app.step_tick_with_dark_for_test(0.62, false);
+}
+
+pub fn scene_design_conn_failed(app: &mut DesktopApp) {
+    setup_design_conn_failed(app, true);
+}
+
+pub fn scene_design_conn_failed_light(app: &mut DesktopApp) {
+    setup_design_conn_failed(app, false);
+}
+
+fn setup_design_conn_failed(app: &mut DesktopApp, dark: bool) {
+    seed_design_fleet(app);
+    app.app_state.shell_ui.theme_mode = if dark {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
     app.host
         .set_pane_host_profile_for_test(PaneId(1), "prod-db-01", Environment::Prod);
     app.app_state.shell_ui.connection_stage = Some(ConnectionUiStage::Failed {
@@ -1533,8 +1602,8 @@ pub fn scene_design_conn_failed(app: &mut DesktopApp) {
             "error:  No more authentication methods to try.".to_owned(),
         ],
     });
-    app.step_tick_for_test(0.0);
-    app.step_tick_for_test(1.0 / 60.0);
+    app.step_tick_with_dark_for_test(0.0, dark);
+    app.step_tick_with_dark_for_test(1.0 / 60.0, dark);
 }
 
 pub fn scene_design_palette(app: &mut DesktopApp) {

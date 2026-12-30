@@ -1516,6 +1516,15 @@ pub fn poll(app: &mut DesktopApp, now: f64, tx: &mut Tx) -> bool {
         .focused_terminal()
         .is_some_and(feature_terminal_surface::TerminalSurfaceState::is_find_capturing);
     let was_snippet_editor_open = app.app_state.snippets.is_editor_open();
+    let was_showing_conn_canvas = app
+        .app_state
+        .focused_pane_id()
+        .and_then(|pid| {
+            app.host
+                .summary_for_pane(pid)
+                .map(|summary| app.app_state.pane_shows_connection_canvas(pid, summary))
+        })
+        .unwrap_or(false);
     let mut changed = app.step_tick(now, app.last_dark);
     if let Some(remaining) = app.app_state.next_timed_unlock_wake_secs(now) {
         let step = remaining.clamp(0.05, 1.0);
@@ -1529,8 +1538,24 @@ pub fn poll(app: &mut DesktopApp, now: f64, tx: &mut Tx) -> bool {
         let step = remaining.clamp(0.05, 5.0);
         tx.wake_after(std::time::Duration::from_secs_f64(step));
     }
-    if let Some(step) = app.app_state.next_connecting_elapsed_wake_secs() {
+    if let Some(step) = app.app_state.next_connecting_elapsed_wake_secs(now) {
         tx.wake_after(std::time::Duration::from_secs_f64(step));
+    }
+    let now_showing_conn_canvas = app
+        .app_state
+        .focused_pane_id()
+        .and_then(|pid| {
+            app.host
+                .summary_for_pane(pid)
+                .map(|summary| app.app_state.pane_shows_connection_canvas(pid, summary))
+        })
+        .unwrap_or(false);
+    if was_showing_conn_canvas
+        && !now_showing_conn_canvas
+        && !app.app_state.has_blocking_modal()
+        && let Some(pid) = app.app_state.focused_pane_id()
+    {
+        tx.focus(feature_terminal_surface::pane_viewport_key(pid), false);
     }
     if app.maybe_schedule_auto_update_check(now) {
         changed = true;
@@ -3160,7 +3185,7 @@ pub(crate) fn build_pane_element(
                 .get(&conn_host_id)
                 .map(String::as_str);
             let step = match progress {
-                Some(p) => p.step,
+                Some(p) => p.display_step,
                 None if transport_state == TransportSessionState::Disconnected
                     || err_summary.is_some() =>
                 {
@@ -3174,8 +3199,9 @@ pub(crate) fn build_pane_element(
             let jump_label = progress.and_then(|p| p.jump_label.as_deref());
             let auth_hint = progress.map(|p| p.auth_hint.as_str()).unwrap_or("SSH 认证");
             let elapsed_secs = progress
-                .map(|p| (app.last_now - p.started_at_secs).max(0.0))
+                .map(|p| p.elapsed_secs(app.last_now))
                 .unwrap_or(0.0);
+            let failed_step = progress.and_then(|p| p.failed_step);
             let log_lines: &[String] = progress.map(|p| p.log_lines.as_slice()).unwrap_or(&[]);
             let props = ui_overlays::LiveConnectViewProps {
                 host_name: &summary.host_label,
@@ -3184,6 +3210,7 @@ pub(crate) fn build_pane_element(
                 jump_label,
                 auth_hint,
                 step,
+                failed_step,
                 elapsed_secs,
                 log_lines,
                 error_summary: err_summary,
@@ -3213,6 +3240,7 @@ pub(crate) fn build_pane_element(
                     tx.instant();
                 },
                 move |app: &mut DesktopApp, tx: &mut Tx| {
+                    tx.instant();
                     app.dispatch_input(TickInput::Command(AppCommand::ClosePane(conn_pane_id)), tx);
                 },
             )

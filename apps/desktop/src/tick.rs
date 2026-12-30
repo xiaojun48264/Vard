@@ -897,21 +897,57 @@ pub struct StatusToastResolved {
     pub created_at_secs: f64,
 }
 
-/// Live connection stage tracked per remote SSH **Host** for the Termius-style in-pane
-/// connection view rendered before the terminal becomes active.
+/// Minimum display duration per active SSH connection step (`Dialing` → `Authenticating` →
+/// `OpeningPty`) so fast connections still present a crisp, complete visual progression instead
+/// of flashing past in a single frame.
+pub const CONNECT_ANIM_MIN_STEP_SECS: f64 = 0.20;
+
+/// Brief confirmation hold showing all three pipeline steps completed (`Completed`) before
+/// smoothly revealing the live terminal viewport (~0.78s total on instant connections).
+pub const CONNECT_ANIM_COMPLETE_HOLD_SECS: f64 = 0.18;
+
+/// Live connection stage tracked per remote SSH **Host** for the in-pane connection status view
+/// rendered before the terminal becomes active.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LiveConnectStep {
     Dialing,
     Authenticating,
     OpeningPty,
+    Completed,
     Failed,
+}
+
+impl LiveConnectStep {
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::Dialing => 0,
+            Self::Authenticating => 1,
+            Self::OpeningPty => 2,
+            Self::Completed => 3,
+            Self::Failed => 4,
+        }
+    }
 }
 
 /// Observable per-**Host** SSH connection progress and timestamped trace log.
 #[derive(Clone, Debug, PartialEq)]
 pub struct HostConnectionProgress {
     pub started_at_secs: f64,
+    pub finished_at_secs: Option<f64>,
+    /// True backend SSH connection step (never artificially delayed).
     pub step: LiveConnectStep,
+    /// Choreographed UI step displayed in the connection card. Never advances ahead of `step`, and
+    /// holds each step for at least `CONNECT_ANIM_MIN_STEP_SECS` during initial connect / reconnect.
+    pub display_step: LiveConnectStep,
+    /// Timestamp when `display_step` was entered.
+    pub display_step_entered_at_secs: f64,
+    /// `true` while an initial SSH connection or explicit reconnect is playing the complete
+    /// in-pane connection animation. Cleared once `Completed` hold finishes or on failure.
+    pub reveal_animation_active: bool,
+    /// `true` when an explicit initial connect / reconnect failed and should present the in-pane
+    /// failure card until retried or dismissed.
+    pub showing_failed_card: bool,
+    pub failed_step: Option<LiveConnectStep>,
     pub endpoint: String,
     pub jump_label: Option<String>,
     pub auth_hint: String,
@@ -920,6 +956,160 @@ pub struct HostConnectionProgress {
 }
 
 impl HostConnectionProgress {
+    pub fn advance_backend_step(&mut self, next: LiveConnectStep) {
+        if self.step == LiveConnectStep::Failed || next == LiveConnectStep::Failed {
+            return;
+        }
+        if next.rank() > self.step.rank() {
+            self.step = next;
+        }
+    }
+
+    pub fn mark_backend_connected(&mut self, now_secs: f64) {
+        self.has_ever_connected = true;
+        self.showing_failed_card = false;
+        self.failed_step = None;
+        self.step = LiveConnectStep::Completed;
+        if !self.reveal_animation_active {
+            self.display_step = LiveConnectStep::Completed;
+            self.display_step_entered_at_secs = now_secs;
+            if self.finished_at_secs.is_none() {
+                self.finished_at_secs = Some(now_secs);
+            }
+        }
+    }
+
+    pub fn restart_for_reconnect(&mut self, now_secs: f64) {
+        self.started_at_secs = now_secs;
+        self.finished_at_secs = None;
+        self.step = LiveConnectStep::Dialing;
+        self.display_step = LiveConnectStep::Dialing;
+        self.display_step_entered_at_secs = now_secs;
+        self.reveal_animation_active = true;
+        self.showing_failed_card = false;
+        self.failed_step = None;
+        self.log_lines.clear();
+        if let Some(jump) = self.jump_label.as_deref() {
+            self.push_log(
+                now_secs,
+                format!("正在通过 {jump} 重新连接 {} ...", self.endpoint),
+            );
+        } else {
+            self.push_log(now_secs, format!("正在重新连接到 {} ...", self.endpoint));
+        }
+    }
+
+    pub fn mark_failed(&mut self, now_secs: f64) {
+        if self.step != LiveConnectStep::Failed {
+            self.failed_step = Some(self.step);
+            self.finished_at_secs = Some(now_secs);
+            self.step = LiveConnectStep::Failed;
+            self.display_step = LiveConnectStep::Failed;
+            self.display_step_entered_at_secs = now_secs;
+            self.reveal_animation_active = false;
+            self.showing_failed_card = true;
+        }
+    }
+
+    /// Advances the choreographed visual step (`display_step`) at most one stage per wakeup when
+    /// the real backend `step` is already ahead and the minimum step display duration has elapsed.
+    pub fn advance_animation(&mut self, now_secs: f64) -> bool {
+        if !self.reveal_animation_active {
+            return false;
+        }
+        match self.display_step {
+            LiveConnectStep::Failed => {
+                self.reveal_animation_active = false;
+                true
+            }
+            LiveConnectStep::Completed => {
+                if now_secs - self.display_step_entered_at_secs + 1e-6
+                    >= CONNECT_ANIM_COMPLETE_HOLD_SECS
+                {
+                    self.reveal_animation_active = false;
+                    true
+                } else {
+                    false
+                }
+            }
+            LiveConnectStep::Dialing
+            | LiveConnectStep::Authenticating
+            | LiveConnectStep::OpeningPty => {
+                if self.step.rank() <= self.display_step.rank() {
+                    return false;
+                }
+                if now_secs - self.display_step_entered_at_secs + 1e-6 < CONNECT_ANIM_MIN_STEP_SECS
+                {
+                    return false;
+                }
+                let next_display = match self.display_step {
+                    LiveConnectStep::Dialing => LiveConnectStep::Authenticating,
+                    LiveConnectStep::Authenticating => LiveConnectStep::OpeningPty,
+                    LiveConnectStep::OpeningPty => LiveConnectStep::Completed,
+                    other => other,
+                };
+                self.display_step = next_display;
+                self.display_step_entered_at_secs = now_secs;
+                match next_display {
+                    LiveConnectStep::Authenticating => {
+                        let already_logged = self.log_lines.iter().any(|l| {
+                            l.contains("指纹") || l.contains("验证") || l.contains("认证")
+                        });
+                        if !already_logged {
+                            self.push_log(
+                                now_secs,
+                                format!("加密传输通道已建立，正在进行{}", self.auth_hint),
+                            );
+                        }
+                    }
+                    LiveConnectStep::OpeningPty => {
+                        let already_logged =
+                            self.log_lines.iter().any(|l| l.contains("分配远程终端"));
+                        if !already_logged {
+                            self.push_log(now_secs, "身份认证通过，正在分配远程终端通道...");
+                        }
+                    }
+                    LiveConnectStep::Completed => {
+                        self.finished_at_secs = Some(now_secs);
+                        self.push_log(now_secs, "远程终端已就绪");
+                    }
+                    LiveConnectStep::Dialing | LiveConnectStep::Failed => {}
+                }
+                true
+            }
+        }
+    }
+
+    pub fn next_wake_secs(&self, now_secs: f64) -> Option<f64> {
+        if !self.reveal_animation_active {
+            return None;
+        }
+        match self.display_step {
+            LiveConnectStep::Failed => None,
+            LiveConnectStep::Completed => {
+                let rem = CONNECT_ANIM_COMPLETE_HOLD_SECS
+                    - (now_secs - self.display_step_entered_at_secs).max(0.0);
+                Some(rem.max(0.01))
+            }
+            LiveConnectStep::Dialing
+            | LiveConnectStep::Authenticating
+            | LiveConnectStep::OpeningPty => {
+                if self.step.rank() > self.display_step.rank() {
+                    let rem = CONNECT_ANIM_MIN_STEP_SECS
+                        - (now_secs - self.display_step_entered_at_secs).max(0.0);
+                    Some(rem.clamp(0.01, 0.1))
+                } else {
+                    Some(0.1)
+                }
+            }
+        }
+    }
+
+    pub fn elapsed_secs(&self, now_secs: f64) -> f64 {
+        let end = self.finished_at_secs.unwrap_or(now_secs);
+        (end - self.started_at_secs).max(0.0)
+    }
+
     pub fn push_log(&mut self, now_secs: f64, message: impl Into<String>) {
         let elapsed = (now_secs - self.started_at_secs).max(0.0);
         let line = format!("[{elapsed:.1}s] {}", message.into());
@@ -1648,23 +1838,22 @@ impl AppState {
         min_rem
     }
 
-    /// Bounded wakeup cadence (`0.2s`) while any **Host** is actively establishing its initial SSH
-    /// connection so the in-pane elapsed timer updates smoothly without busy-spinning.
-    pub fn next_connecting_elapsed_wake_secs(&self) -> Option<f64> {
-        let active_connecting = self.host_connection_progress.values().any(|progress| {
-            !progress.has_ever_connected
-                && matches!(
-                    progress.step,
-                    LiveConnectStep::Dialing
-                        | LiveConnectStep::Authenticating
-                        | LiveConnectStep::OpeningPty
-                )
-        });
-        active_connecting.then_some(0.2)
+    /// Bounded wakeup cadence while any **Host** is playing its initial SSH connection or
+    /// reconnect progress animation so elapsed timers and choreographed step transitions stay
+    /// crisp without busy-spinning.
+    pub fn next_connecting_elapsed_wake_secs(&self, now_secs: f64) -> Option<f64> {
+        let mut min_wake: Option<f64> = None;
+        for progress in self.host_connection_progress.values() {
+            if let Some(w) = progress.next_wake_secs(now_secs) {
+                min_wake = Some(min_wake.map_or(w, |cur| cur.min(w)));
+            }
+        }
+        min_wake
     }
 
-    /// Initializes or resets live connection progress for `host_id` so the Termius-style in-pane
-    /// connection view renders immediately before the terminal is shown.
+    /// Initializes or resets live connection progress for `host_id` so the in-pane connection
+    /// status animation renders during initial SSH connection (skipping animation on subsequent
+    /// multiplexed tab opens for an already-connected host).
     pub fn begin_host_connection_progress(
         &mut self,
         host_id: HostId,
@@ -1679,7 +1868,13 @@ impl AppState {
             .is_some_and(|p| p.has_ever_connected);
         let mut progress = HostConnectionProgress {
             started_at_secs: now_secs,
+            finished_at_secs: None,
             step: LiveConnectStep::Dialing,
+            display_step: LiveConnectStep::Dialing,
+            display_step_entered_at_secs: now_secs,
+            reveal_animation_active: !has_ever_connected,
+            showing_failed_card: false,
+            failed_step: None,
             endpoint: endpoint.clone(),
             jump_label: jump_label.clone(),
             auth_hint: auth_hint.clone(),
@@ -1694,9 +1889,9 @@ impl AppState {
         self.host_connection_progress.insert(host_id, progress);
     }
 
-    /// Returns `true` when `pane_id` should display the Termius-style connection progress/error
-    /// view in place of its terminal viewport (before the first successful SSH connection, or
-    /// during explicit headless design scenes).
+    /// Returns `true` when `pane_id` should display the in-pane SSH connection progress/failure
+    /// view in place of its terminal viewport (during initial connect, explicit reconnect, failure
+    /// recovery, or explicit headless design scenes).
     pub fn pane_shows_connection_canvas(
         &self,
         pane_id: PaneId,
@@ -1713,7 +1908,15 @@ impl AppState {
         {
             return true;
         }
-        if summary.is_local_transport() || summary.connected {
+        if summary.is_local_transport() {
+            return false;
+        }
+        if let Some(progress) = self.host_connection_progress.get(&summary.host_id)
+            && (progress.reveal_animation_active || progress.showing_failed_card)
+        {
+            return true;
+        }
+        if summary.connected {
             return false;
         }
         let has_ever_connected = self
@@ -2077,9 +2280,9 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
                 _ => "等待身份验证确认...",
             };
             if let Some(progress) = state.host_connection_progress.get_mut(&challenge_host_id)
-                && !progress.has_ever_connected
+                && (progress.reveal_animation_active || !progress.has_ever_connected)
             {
-                progress.step = LiveConnectStep::Authenticating;
+                progress.advance_backend_step(LiveConnectStep::Authenticating);
                 progress.push_log(frame.now_secs, challenge_msg);
             }
             changed |= state.auth_dialog.enqueue(challenge);
@@ -2142,7 +2345,8 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
                 match next_state {
                     TransportSessionState::Connecting => {
                         if let Some(progress) = state.host_connection_progress.get_mut(&host_id)
-                            && !progress.has_ever_connected
+                            && (progress.reveal_animation_active || !progress.has_ever_connected)
+                            && progress.step == LiveConnectStep::Failed
                         {
                             progress.step = LiveConnectStep::Dialing;
                         }
@@ -2150,12 +2354,16 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
                     TransportSessionState::Connected => {
                         state.host_transport_errors.remove(&host_id);
                         if let Some(progress) = state.host_connection_progress.get_mut(&host_id) {
-                            if !progress.has_ever_connected {
-                                progress.step = LiveConnectStep::OpeningPty;
-                                progress.push_log(
-                                    frame.now_secs,
-                                    "传输通道已建立，正在分配远程终端...",
-                                );
+                            if progress.reveal_animation_active || !progress.has_ever_connected {
+                                progress.advance_backend_step(LiveConnectStep::OpeningPty);
+                                if progress.display_step.rank()
+                                    >= LiveConnectStep::OpeningPty.rank()
+                                {
+                                    progress.push_log(
+                                        frame.now_secs,
+                                        "传输通道已建立，正在分配远程终端...",
+                                    );
+                                }
                             }
                             progress.has_ever_connected = true;
                         }
@@ -2170,9 +2378,9 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
                     }
                     TransportSessionState::Disconnected => {
                         if let Some(progress) = state.host_connection_progress.get_mut(&host_id)
-                            && !progress.has_ever_connected
+                            && (progress.reveal_animation_active || !progress.has_ever_connected)
                         {
-                            progress.step = LiveConnectStep::Failed;
+                            progress.mark_failed(frame.now_secs);
                             progress.push_log(frame.now_secs, "连接已中断");
                         }
                     }
@@ -2183,9 +2391,9 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
                 if vault_unlocked {
                     let localized = ssh_core::localize_ssh_error_message(&message);
                     if let Some(progress) = state.host_connection_progress.get_mut(&host_id)
-                        && !progress.has_ever_connected
+                        && (progress.reveal_animation_active || !progress.has_ever_connected)
                     {
-                        progress.step = LiveConnectStep::Failed;
+                        progress.mark_failed(frame.now_secs);
                         progress.push_log(frame.now_secs, format!("错误：{localized}"));
                     }
                     state.host_transport_errors.insert(host_id, message);
@@ -2197,7 +2405,7 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
                     .insert(host_id, TransportSessionState::Connected);
                 state.host_transport_errors.remove(&host_id);
                 if let Some(progress) = state.host_connection_progress.get_mut(&host_id) {
-                    progress.has_ever_connected = true;
+                    progress.mark_backend_connected(frame.now_secs);
                 }
                 if let Some(pid) = pane_id {
                     host.set_pane_connected(pid, true);
@@ -2232,6 +2440,9 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
                     .host_transport_states
                     .insert(host_id, TransportSessionState::Connected);
                 state.host_transport_errors.remove(&host_id);
+                if let Some(progress) = state.host_connection_progress.get_mut(&host_id) {
+                    progress.mark_backend_connected(frame.now_secs);
+                }
                 host.set_host_connected(host_id, ssh_target_pane, true);
                 if vault_unlocked {
                     arm_post_connect_bastion_for_host(state, host, host_id, ssh_target_pane);
@@ -2270,6 +2481,12 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
             created_at_secs: frame.now_secs,
         });
         changed = true;
+    }
+
+    for progress in state.host_connection_progress.values_mut() {
+        if progress.advance_animation(frame.now_secs) {
+            changed = true;
+        }
     }
 
     changed |= sync_focused_transport_status(state, host, frame.now_secs);
@@ -3101,6 +3318,12 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
 
     let effective_dark = state.shell_ui.theme_mode.resolve(frame.dark);
     changed |= derive_active_environment_tokens(state, host, effective_dark);
+
+    for progress in state.host_connection_progress.values_mut() {
+        if progress.advance_animation(frame.now_secs) {
+            changed = true;
+        }
+    }
 
     changed |= sync_focused_transport_status(state, host, frame.now_secs);
 
@@ -4421,6 +4644,12 @@ fn sync_post_command_dependents(
     let mut changed = false;
     let effective_dark = state.shell_ui.theme_mode.resolve(frame.dark);
     changed |= derive_active_environment_tokens(state, host, effective_dark);
+    for progress in state.host_connection_progress.values_mut() {
+        if progress.advance_animation(frame.now_secs) {
+            changed = true;
+        }
+    }
+
     changed |= sync_focused_transport_status(state, host, frame.now_secs);
     changed |= reconcile_auto_expect_output_streaming(state, host);
     changed
@@ -4786,6 +5015,22 @@ fn remove_closed_pane_state(state: &mut AppState, pane_id: PaneId) {
     state
         .pending_pty_outbound
         .retain(|(queued_pane, _)| *queued_pane != pane_id);
+}
+
+fn clear_orphaned_host_connection_progress(
+    state: &mut AppState,
+    host: &dyn TickHost,
+    host_id: HostId,
+) {
+    let still_open = state
+        .workspace_layout
+        .all_pane_ids()
+        .into_iter()
+        .any(|pid| host.pane_summary(pid).is_some_and(|s| s.host_id == host_id));
+    if !still_open && let Some(progress) = state.host_connection_progress.get_mut(&host_id) {
+        progress.reveal_animation_active = false;
+        progress.showing_failed_card = false;
+    }
 }
 
 /// Initializes default read-only locks for newly observed **Panes** (default-on for `prod`
@@ -5984,6 +6229,18 @@ fn route_command(
             true
         }
         AppCommand::CloseTab(tab_id) => {
+            let closed_hosts: Vec<HostId> = state
+                .workspace_layout
+                .tabs
+                .iter()
+                .find(|t| t.id == tab_id)
+                .map(|t| {
+                    t.pane_ids()
+                        .into_iter()
+                        .filter_map(|pid| host.pane_summary(pid).map(|s| s.host_id))
+                        .collect()
+                })
+                .unwrap_or_default();
             let Some(out) = host.close_tab(tab_id) else {
                 return false;
             };
@@ -5991,6 +6248,9 @@ fn route_command(
             state.tab_command_alerts.remove(&tab_id);
             for closed_pid in &out.closed_pane_ids {
                 remove_closed_pane_state(state, *closed_pid);
+            }
+            for hid in closed_hosts {
+                clear_orphaned_host_connection_progress(state, host, hid);
             }
             apply_visibility_diff(state, host, &out.visibility);
             sync_layout_projection(state, host);
@@ -6107,13 +6367,22 @@ fn route_command(
                 .workspace_layout
                 .tab_for_pane(pane_id)
                 .unwrap_or(state.active_tab_id);
+            let closed_host_id = host.pane_summary(pane_id).map(|s| s.host_id);
             let Some(out) = host.close_pane(pane_id) else {
                 return false;
             };
             remove_closed_pane_state(state, pane_id);
+            if let Some(hid) = closed_host_id {
+                clear_orphaned_host_connection_progress(state, host, hid);
+            }
             apply_visibility_diff(state, host, &out.visibility);
             sync_layout_projection(state, host);
             sync_focus_flags(state, out.new_focused_pane_id);
+            if state.workspace_layout.tabs.is_empty() {
+                state.shell_ui.launch_mode = true;
+                state.transport_state = TransportSessionState::Disconnected;
+                state.last_transport_error = None;
+            }
             host.mark_layout_dirty();
             TerminalHost::emit_event(
                 host,
@@ -7556,12 +7825,19 @@ fn route_command(
         AppCommand::ReconnectHost { host_id } => {
             state.manual_reconnect_count = state.manual_reconnect_count.saturating_add(1);
             state.host_transport_errors.remove(&host_id);
-            if let Some(progress) = state.host_connection_progress.get_mut(&host_id)
-                && !progress.has_ever_connected
-            {
-                progress.started_at_secs = now_secs;
-                progress.step = LiveConnectStep::Dialing;
-                progress.push_log(now_secs, "正在重试 SSH 连接...");
+            let in_auto_reconnecting = matches!(
+                state.host_transport_states.get(&host_id),
+                Some(TransportSessionState::Reconnecting { .. })
+            );
+            if !in_auto_reconnecting {
+                if let Some(progress) = state.host_connection_progress.get_mut(&host_id) {
+                    progress.restart_for_reconnect(now_secs);
+                } else {
+                    begin_host_progress_from_host(state, host, host_id, now_secs);
+                    if let Some(progress) = state.host_connection_progress.get_mut(&host_id) {
+                        progress.restart_for_reconnect(now_secs);
+                    }
+                }
                 state
                     .host_transport_states
                     .insert(host_id, TransportSessionState::Connecting);
