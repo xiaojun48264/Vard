@@ -336,3 +336,38 @@ pub static TERMINAL: Icon = Icon {
     view: 16.0,
     body: r#"<rect x="2" y="2.5" width="12" height="11" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="M4.8 6.2L7.3 8.2L4.8 10.2M8.4 10.4h2.8" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
+
+/// Bidirectional file transfer icon (up/down arrows for bottom SFTP transfer popover).
+pub static TRANSFER: Icon = Icon {
+    name: "vard-transfer",
+    view: 16.0,
+    body: r#"<path d="M5.2 13V3.2M5.2 3.2L2.8 5.6M5.2 3.2L7.6 5.6M10.8 3v9.8M10.8 12.8L8.4 10.4M10.8 12.8l2.4-2.4" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Success status icon (circle with checkmark for Toast notifications).
+pub static CHECK_CIRCLE: Icon = Icon {
+    name: "vard-check-circle",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M5.3 8.1L7.2 10L10.9 6.2" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Error / failure status icon (circle with cross for Toast notifications).
+pub static ERROR_CIRCLE: Icon = Icon {
+    name: "vard-error-circle",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M5.7 5.7L10.3 10.3M10.3 5.7L5.7 10.3" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,
+};
+
+/// Warning status icon (triangle with exclamation mark for Toast notifications).
+pub static ALERT_TRIANGLE: Icon = Icon {
+    name: "vard-alert-triangle",
+    view: 16.0,
+    body: r#"<path d="M7.15 2.7a1 1 0 0 1 1.7 0l5.1 8.8a1 1 0 0 1-.85 1.5H2.9a1 1 0 0 1-.85-1.5l5.1-8.8Z" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/><path d="M8 6.2v3.1" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/><circle cx="8" cy="11.1" r="0.8" fill="currentColor"/>"#,
+};
+
+/// Info status icon (circle with `i` for Toast notifications).
+pub static INFO_CIRCLE: Icon = Icon {
+    name: "vard-info-circle",
+    view: 16.0,
+    body: r#"<circle cx="8" cy="8" r="6" fill="none" stroke="currentColor" stroke-width="1.4"/><path d="M8 7.3v3.5" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/><circle cx="8" cy="5.1" r="0.8" fill="currentColor"/>"#,
+};

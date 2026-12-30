@@ -1276,6 +1276,16 @@ impl DesktopHost {
         self.scene_snapshots.insert(pane_id, snapshot);
     }
 
+    /// Returns `true` when `pane_id` is displaying an injected deterministic headless scene
+    /// snapshot rather than a live remote SSH connection.
+    pub fn has_scene_snapshot(&self, pane_id: PaneId) -> bool {
+        self.scene_snapshots.contains_key(&pane_id)
+            || self
+                .panes
+                .get(&pane_id)
+                .is_some_and(|p| p.worker.is_none() && p.backend.is_none())
+    }
+
     /// Enables or disables per-**Host** strict screen-scraping mode on Alternate Screen (`ADR-0004`),
     /// persisting the update to the encrypted **Vault** when `host_id` is stored there.
     pub fn set_host_strict_danger_guard(&mut self, host_id: HostId, enabled: bool) {

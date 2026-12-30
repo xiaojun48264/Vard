@@ -75,7 +75,7 @@ use rune_kit::shell::{
     SplitView, TabItem, TabItemStatus, TabOrientation, TabReorder, TabStrip, TabTearOut,
     TearOutSpec,
 };
-use rune_kit::{Spinner, SplitAxis as KitSplitAxis, SplitPane, TextInput};
+use rune_kit::{Loader, Spinner, SplitAxis as KitSplitAxis, SplitPane, TextInput};
 use ssh_core::TransportSessionState;
 use vt_core::{MouseButton, TerminalKey, TerminalModifiers};
 
@@ -91,6 +91,8 @@ pub const DEFAULT_WINDOW_SIZE: (f32, f32) = (1140.0, 740.0);
 const WINDOW_SIZE: (f32, f32) = DEFAULT_WINDOW_SIZE;
 const VARD_APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/brand/icon-256.png");
 pub const STATUS_BANNER_KEY: &str = "pane-status-banner";
+pub const TOAST_REGION_KEY: &str = "vard-toast-region";
+pub const ASYNC_LOADING_TOAST_KEY: &str = "vard-async-loading-toast";
 pub const AUTO_EXPECT_NOTICE_KEY: &str = "vard-auto-expect-notice";
 pub const AUTO_EXPECT_DISMISS_BTN_KEY: &str = "vard-auto-expect-dismiss-btn";
 pub const ENV_WARNING_BAR_KEY: &str = "vard-env-warning-bar";
@@ -336,10 +338,49 @@ impl DesktopApp {
     /// Creates a real `russh` SSH2 PTY Pane backed by `DesktopHost::connect_ssh` with an ephemeral
     /// in-memory Vault (safe for tests without touching OS Keyring or `~/.ssh/config`).
     pub fn new_ssh(launch: SshLaunchConfig) -> Self {
+        let endpoint = format!(
+            "{}@{}:{}",
+            launch.connect.user, launch.connect.host, launch.connect.port
+        );
+        let jump_label = if !launch.connect.jump_chain.is_empty() {
+            Some(
+                launch
+                    .connect
+                    .jump_chain
+                    .iter()
+                    .map(|hop| format!("{}:{}", hop.host, hop.port))
+                    .collect::<Vec<_>>()
+                    .join(" → "),
+            )
+        } else {
+            None
+        };
+        let auth_hint = match &launch.connect.auth {
+            ssh_core::SshAuthMethod::Password(_) => "密码认证",
+            ssh_core::SshAuthMethod::PasswordPrompt => "询问密码",
+            ssh_core::SshAuthMethod::PrivateKeyPem { .. }
+            | ssh_core::SshAuthMethod::PrivateKeyFile { .. } => "私钥认证",
+            ssh_core::SshAuthMethod::Agent(_) => "SSH Agent",
+            ssh_core::SshAuthMethod::KeyboardInteractive => "交互认证",
+            ssh_core::SshAuthMethod::Totp(_) => "动态验证码认证",
+            _ => "SSH 认证",
+        }
+        .to_owned();
         let host = DesktopHost::connect_ssh(INITIAL_PANE_ID, launch);
         let mut app_state = AppState::from_layout(&host.workspace_layout());
         app_state.transport_state = TransportSessionState::Connecting;
-        let env = host.summary().environment;
+        let summary = host.summary();
+        let env = summary.environment;
+        app_state
+            .host_transport_states
+            .insert(summary.host_id, TransportSessionState::Connecting);
+        app_state.begin_host_connection_progress(
+            summary.host_id,
+            endpoint,
+            jump_label,
+            auth_hint,
+            0.0,
+        );
         app_state.active_tokens = app_kit::EnvironmentTokens::for_environment(env, true);
         tick::sync_initial_pane_locks(&mut app_state, &host);
         Self {
@@ -1482,6 +1523,13 @@ pub fn poll(app: &mut DesktopApp, now: f64, tx: &mut Tx) -> bool {
     }
     if let Some(remaining) = app.app_state.next_pending_cwd_probe_wake_secs(now) {
         let step = remaining.clamp(0.01, 0.5);
+        tx.wake_after(std::time::Duration::from_secs_f64(step));
+    }
+    if let Some(remaining) = app.app_state.next_terminal_notice_wake_secs(now) {
+        let step = remaining.clamp(0.05, 5.0);
+        tx.wake_after(std::time::Duration::from_secs_f64(step));
+    }
+    if let Some(step) = app.app_state.next_connecting_elapsed_wake_secs() {
         tx.wake_after(std::time::Duration::from_secs_f64(step));
     }
     if app.maybe_schedule_auto_update_check(now) {
@@ -3061,9 +3109,13 @@ pub(crate) fn build_pane_element(
             }
         });
 
-    let inline_banner = if surface.focused() {
-        if let Some(stage) = app.app_state.shell_ui.connection_stage.as_ref() {
-            ui_overlays::build_connection_lifecycle_canvas(
+    let show_connection_canvas = (!app.host.has_scene_snapshot(pane_id)
+        || (surface.focused() && app.app_state.shell_ui.connection_stage.is_some()))
+        && app.app_state.pane_shows_connection_canvas(pane_id, summary);
+    let pane_body = if show_connection_canvas {
+        if surface.focused()
+            && let Some(stage) = app.app_state.shell_ui.connection_stage.as_ref()
+            && let Some(demo_canvas) = ui_overlays::build_connection_lifecycle_canvas(
                 &summary.host_label,
                 summary.environment,
                 stage,
@@ -3090,14 +3142,86 @@ pub(crate) fn build_pane_element(
                     tx.instant();
                 },
             )
+        {
+            demo_canvas
         } else {
-            None
+            let conn_host_id = summary.host_id;
+            let conn_pane_id = pane_id;
+            let progress = app.app_state.host_connection_progress.get(&conn_host_id);
+            let transport_state = app
+                .app_state
+                .host_transport_states
+                .get(&conn_host_id)
+                .copied()
+                .unwrap_or(TransportSessionState::Connecting);
+            let err_summary = app
+                .app_state
+                .host_transport_errors
+                .get(&conn_host_id)
+                .map(String::as_str);
+            let step = match progress {
+                Some(p) => p.step,
+                None if transport_state == TransportSessionState::Disconnected
+                    || err_summary.is_some() =>
+                {
+                    crate::tick::LiveConnectStep::Failed
+                }
+                None => crate::tick::LiveConnectStep::Dialing,
+            };
+            let endpoint = progress
+                .map(|p| p.endpoint.as_str())
+                .unwrap_or(summary.host_label.as_str());
+            let jump_label = progress.and_then(|p| p.jump_label.as_deref());
+            let auth_hint = progress.map(|p| p.auth_hint.as_str()).unwrap_or("SSH 认证");
+            let elapsed_secs = progress
+                .map(|p| (app.last_now - p.started_at_secs).max(0.0))
+                .unwrap_or(0.0);
+            let log_lines: &[String] = progress.map(|p| p.log_lines.as_slice()).unwrap_or(&[]);
+            let props = ui_overlays::LiveConnectViewProps {
+                host_name: &summary.host_label,
+                env: summary.environment,
+                endpoint,
+                jump_label,
+                auth_hint,
+                step,
+                elapsed_secs,
+                log_lines,
+                error_summary: err_summary,
+            };
+            ui_overlays::build_live_connection_canvas(
+                &props,
+                tokens,
+                move |app: &mut DesktopApp, tx: &mut Tx| {
+                    tx.instant();
+                    app.dispatch_input(
+                        TickInput::Command(AppCommand::ReconnectHost {
+                            host_id: conn_host_id,
+                        }),
+                        tx,
+                    );
+                },
+                move |app: &mut DesktopApp, tx: &mut Tx| {
+                    app.dispatch_input(
+                        TickInput::HostExplorer(HostExplorerAction::OpenEditHostEditor(
+                            conn_host_id,
+                        )),
+                        tx,
+                    );
+                },
+                |app: &mut DesktopApp, tx: &mut Tx| {
+                    app.app_state.shell_ui.ssh_diag_open = true;
+                    tx.instant();
+                },
+                move |app: &mut DesktopApp, tx: &mut Tx| {
+                    app.dispatch_input(TickInput::Command(AppCommand::ClosePane(conn_pane_id)), tx);
+                },
+            )
         }
     } else {
-        None
+        viewport
     };
 
-    surface.build_pane_frame_with_chrome(summary, tokens, viewport, actions, inline_banner)
+    surface.build_pane_frame_with_chrome(summary, tokens, pane_body, actions, None)
 }
 
 pub(crate) fn build_split_tree(
@@ -3690,6 +3814,17 @@ fn build_bottom_status_footer(app: &DesktopApp, tokens: &EnvironmentTokens) -> E
         }),
     );
 
+    let transfer_summary = feature_sftp_browser::build_transfer_footer_trigger(
+        &app.app_state.sftp,
+        app.app_state.shell_ui.transfer_popover_open,
+        tokens,
+        |app: &mut DesktopApp, _tx: &mut Tx| {
+            let next = !app.app_state.shell_ui.transfer_popover_open;
+            app.app_state.shell_ui.close_all_popovers();
+            app.app_state.shell_ui.transfer_popover_open = next;
+        },
+    );
+
     let readonly_cue = main_pane_id.and_then(|pid| {
         if !app.app_state.is_pane_read_only_locked(pid) {
             return None;
@@ -3763,6 +3898,8 @@ fn build_bottom_status_footer(app: &DesktopApp, tokens: &EnvironmentTokens) -> E
         .child(v_divider(tokens, 12.0))
         .child(cwd_text)
         .child(spacer())
+        .child(transfer_summary)
+        .child(v_divider(tokens, 12.0))
         .child(metrics_summary);
     if let Some(cue) = readonly_cue {
         footer_row = footer_row.child(v_divider(tokens, 12.0)).child(cue);
@@ -3865,52 +4002,6 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                     },
                 },
             )
-        } else if let Some(stage) = app
-            .app_state
-            .shell_ui
-            .connection_stage
-            .as_ref()
-            .filter(|s| {
-                matches!(
-                    s,
-                    ui_overlays::ConnectionUiStage::Connecting { .. }
-                        | ui_overlays::ConnectionUiStage::Failed { .. }
-                )
-            })
-        {
-            let stage_host_label = focused_summary
-                .map(|s| s.host_label.as_str())
-                .unwrap_or("SSH 主机");
-            let stage_env = focused_summary
-                .map(|s| s.environment)
-                .unwrap_or(Environment::Dev);
-            ui_overlays::build_connection_lifecycle_canvas(
-                stage_host_label,
-                stage_env,
-                stage,
-                tokens,
-                |app: &mut DesktopApp, tx: &mut Tx| {
-                    app.app_state.shell_ui.connection_stage = None;
-                    tx.instant();
-                },
-                |app: &mut DesktopApp, tx: &mut Tx| {
-                    app.app_state.shell_ui.connection_stage = None;
-                    if let Some(hid) = app.host.active_summary().map(|s| s.host_id) {
-                        app.dispatch_input(
-                            TickInput::HostExplorer(HostExplorerAction::OpenEditHostEditor(hid)),
-                            tx,
-                        );
-                    }
-                },
-                |app: &mut DesktopApp, _tx: &mut Tx| {
-                    app.app_state.shell_ui.ssh_diag_open = true;
-                },
-                |app: &mut DesktopApp, tx: &mut Tx| {
-                    app.app_state.shell_ui.connection_stage = None;
-                    tx.instant();
-                },
-            )
-            .unwrap_or_else(|| el().w_full().h_full())
         } else {
             match app.app_state.workspace_layout.active_tab() {
                 Some(tab) => {
@@ -4229,19 +4320,17 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         .and_then(|pid| app.host.summary_for_pane(pid))
         .map(|s| s.host_id)
         .or_else(|| app.host.active_summary().map(|s| s.host_id));
-    if let Some(banner) = build_status_banner(&app.app_state, focused_host_id, tokens) {
-        base = base.child(banner);
-    }
-    if let Some(ae_banner) = build_auto_expect_notice_banner(&app.app_state, tokens) {
-        base = base.child(ae_banner);
-    }
-    if let Some(rec_banner) = build_recording_notice_banner(&app.app_state, tokens) {
-        base = base.child(rec_banner);
-    }
-    if let Some(ergonomics_banner) = build_terminal_ergonomics_notice_banner(&app.app_state, tokens)
-    {
-        base = base.child(ergonomics_banner);
-    }
+    let focused_pane_showing_conn_canvas = app
+        .app_state
+        .focused_pane_id()
+        .and_then(|pid| {
+            app.host.summary_for_pane(pid).map(|summary| {
+                (!app.host.has_scene_snapshot(pid)
+                    || app.app_state.shell_ui.connection_stage.is_some())
+                    && app.app_state.pane_shows_connection_canvas(pid, summary)
+            })
+        })
+        .unwrap_or(false);
 
     let workspace_body = el()
         .key("vard-workspace-body")
@@ -4287,6 +4376,27 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
                 .child(spacer())
                 .child(row().w_full().child(spacer()).child(metrics_card)),
         );
+    }
+
+    // Overlay layer 1b: Floating SFTP Transfer Queue Popover (non-blocking, pinned bottom-right
+    // above 26px footer; opens by default when transfers start and never blocks SFTP/terminal use).
+    if app.app_state.shell_ui.transfer_popover_open {
+        let overlay_motion = tokens.kit.motion.overlay;
+        let transfer_card = feature_sftp_browser::build_transfer_popover(
+            &app.app_state.sftp,
+            tokens,
+            |app: &mut DesktopApp, cmd, tx: &mut Tx| {
+                app.dispatch_input(TickInput::Command(cmd), tx);
+            },
+            |app: &mut DesktopApp, _tx: &mut Tx| {
+                app.app_state.shell_ui.transfer_popover_open = false;
+            },
+        )
+        .pin(None, None, Some(12.0), Some(34.0))
+        .transition(Transition::scale_anchor(0.96, Vec2::new(0.85, 1.0)))
+        .motion(overlay_motion);
+
+        overlays.push(transfer_card);
     }
 
     // Overlay layer 2: Transport Session Diagnostics Popover (anchored bottom-left).
@@ -4866,6 +4976,18 @@ fn view_inner(app: &DesktopApp, cx: &mut Cx<DesktopApp>) -> El {
         );
     }
 
+    // Overlay layer 12: Floating Bottom-Right Toast Stack (non-blocking; auto-dismissing except
+    // Loading toasts which stay resident with a rotating Loader ring and transition in-place to
+    // Success/Error on completion).
+    build_toast_overlay(
+        cx,
+        &app.app_state,
+        focused_host_id,
+        focused_pane_showing_conn_canvas,
+        tokens,
+        &mut overlays,
+    );
+
     let root = rune_kit::root(base, overlays);
     root.on_paste_handler(paste_handler)
 }
@@ -5046,32 +5168,300 @@ pub(crate) fn build_environment_warning_bar_for_pane(
     )
 }
 
-fn build_status_banner(
+#[allow(clippy::too_many_arguments)]
+fn build_toast_card(
+    key: &'static str,
+    role: &'static str,
+    a11y_label: String,
+    badge_label: &str,
+    message: String,
+    accent: Color,
+    border: Color,
+    tone: crate::tick::ToastTone,
+    extra_actions: Vec<El>,
+    dismiss_btn: Option<El>,
+    tokens: &EnvironmentTokens,
+) -> El {
+    let lead = match tone {
+        crate::tick::ToastTone::Loading => Loader::new()
+            .size(14.0)
+            .color(accent)
+            .essential(true)
+            .build(&tokens.kit),
+        crate::tick::ToastTone::Success => icon(&icons::CHECK_CIRCLE, 14.0).color(accent),
+        crate::tick::ToastTone::Error => icon(&icons::ERROR_CIRCLE, 14.0).color(accent),
+        crate::tick::ToastTone::Warning => icon(&icons::ALERT_TRIANGLE, 14.0).color(accent),
+        crate::tick::ToastTone::Info => icon(&icons::INFO_CIRCLE, 14.0).color(accent),
+    };
+
+    let mut header = row()
+        .w_full()
+        .gap(7.0)
+        .items_center()
+        .child(lead)
+        .child(
+            el().px(5.5)
+                .py(1.5)
+                .radius(4.0)
+                .fill(accent.alpha(0.16))
+                .child(
+                    text(badge_label.to_owned())
+                        .font(TextStyle::new(9.5, 700.0).mono())
+                        .color(accent)
+                        .single_line(),
+                ),
+        )
+        .child(spacer());
+
+    for action in extra_actions {
+        header = header.child(action);
+    }
+    if let Some(close) = dismiss_btn {
+        header = header.child(close);
+    }
+
+    col()
+        .key(key)
+        .role(role)
+        .label(a11y_label)
+        .w_full()
+        .px(12.0)
+        .py(9.0)
+        .gap(5.0)
+        .radius(10.0)
+        .fill(tokens.elevated_bg)
+        .border(1.0, border)
+        .clip_soft(10.0)
+        .transition(Transition::opacity())
+        .motion(tokens.kit.motion.overlay)
+        .child(header)
+        .child(
+            text(message)
+                .font(TextStyle::new(11.5, 400.0).lh(16.0))
+                .color(tokens.terminal_fg)
+                .w_full()
+                .wrap(),
+        )
+}
+
+fn toast_tone_colors(tone: crate::tick::ToastTone, tokens: &EnvironmentTokens) -> (Color, Color) {
+    let dev = EnvironmentTokens::badge_for(Environment::Dev, tokens.dark);
+    match tone {
+        crate::tick::ToastTone::Loading => (dev.dot, dev.dot.alpha(0.42)),
+        crate::tick::ToastTone::Success => (tokens.ok_fg, tokens.ok_fg.alpha(0.38)),
+        crate::tick::ToastTone::Error => (tokens.err_fg, tokens.err_fg.alpha(0.42)),
+        crate::tick::ToastTone::Warning => (tokens.warn_fg, tokens.warn_fg.alpha(0.38)),
+        crate::tick::ToastTone::Info => (dev.dot, tokens.border_strong),
+    }
+}
+
+fn build_toast_overlay(
+    cx: &Cx<DesktopApp>,
     state: &AppState,
     focused_host_id: Option<app_kernel::HostId>,
+    focused_pane_showing_conn_canvas: bool,
+    tokens: &EnvironmentTokens,
+    overlays: &mut Vec<El>,
+) {
+    let mut toasts: Vec<El> = Vec::new();
+
+    if let Some(status_toast) = build_status_toast(
+        state,
+        focused_host_id,
+        focused_pane_showing_conn_canvas,
+        tokens,
+    ) {
+        toasts.push(status_toast);
+    }
+    build_async_toasts(state, tokens, &mut toasts);
+    if let Some(ergonomics_toast) = build_terminal_ergonomics_toast(state, tokens) {
+        toasts.push(ergonomics_toast);
+    }
+    if let Some(rec_toast) = build_recording_toast(state, tokens) {
+        toasts.push(rec_toast);
+    }
+    if let Some(ae_toast) = build_auto_expect_toast(state, tokens) {
+        toasts.push(ae_toast);
+    }
+
+    if toasts.is_empty() {
+        return;
+    }
+
+    let transfer_offset = if state.shell_ui.transfer_popover_open {
+        cx.layout_size(feature_sftp_browser::SFTP_TRANSFER_POPOVER_KEY)
+            .map(|sz| sz[1] + 10.0)
+            .unwrap_or(168.0)
+    } else {
+        0.0
+    };
+    let bottom_pin = 34.0 + transfer_offset;
+
+    let mut stack = col()
+        .key(TOAST_REGION_KEY)
+        .pin(None, None, Some(12.0), Some(bottom_pin))
+        .w(340.0)
+        .gap(8.0);
+    for toast in toasts {
+        stack = stack.child(toast);
+    }
+    overlays.push(stack);
+}
+
+fn build_async_toasts(state: &AppState, tokens: &EnvironmentTokens, out: &mut Vec<El>) {
+    let mut has_updater_slot = false;
+    let mut has_keygen_slot = false;
+    let mut has_deploy_slot = false;
+
+    for entry in &state.async_toasts {
+        match entry.slot {
+            crate::tick::ASYNC_TOAST_UPDATER_SLOT => has_updater_slot = true,
+            crate::tick::ASYNC_TOAST_SSH_KEYGEN_SLOT => has_keygen_slot = true,
+            crate::tick::ASYNC_TOAST_SSH_DEPLOY_SLOT => has_deploy_slot = true,
+            _ => {}
+        }
+        let (accent, border) = toast_tone_colors(entry.tone, tokens);
+        let dismiss_btn = if entry.tone == crate::tick::ToastTone::Loading {
+            None
+        } else {
+            let slot = entry.slot;
+            Some(
+                el().key(format!("{}-dismiss", entry.key))
+                    .role("button")
+                    .label("关闭提示")
+                    .size(20.0, 20.0)
+                    .radius(4.0)
+                    .items_center()
+                    .justify_center()
+                    .hover_fill(tokens.hover_bg)
+                    .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                        app.app_state.dismiss_async_toast(slot);
+                        tx.instant();
+                    })
+                    .child(icon(&icons::CLOSE, 11.0).color(tokens.fg_muted)),
+            )
+        };
+        out.push(build_toast_card(
+            entry.key,
+            "status",
+            format!("{} {}", entry.badge, entry.message),
+            &entry.badge,
+            entry.message.clone(),
+            accent,
+            border,
+            entry.tone,
+            Vec::new(),
+            dismiss_btn,
+            tokens,
+        ));
+    }
+
+    // Fallback projection when in-flight flags are mutated directly (e.g. headless tests).
+    if !has_updater_slot {
+        let fallback_updater = if state.update_status.phase == app_kernel::UpdatePhase::Checking {
+            Some(("检查更新", "正在检查最新版本...".to_owned()))
+        } else if state.update_status.phase == app_kernel::UpdatePhase::Downloading {
+            let msg = match state.update_status.total_bytes {
+                Some(total) if total > 0 => {
+                    let pct = ((state.update_status.downloaded_bytes as f64 / total as f64) * 100.0)
+                        .clamp(0.0, 100.0)
+                        .round() as u32;
+                    format!("正在下载更新包（{pct}%）...")
+                }
+                _ => "正在下载更新包...".to_owned(),
+            };
+            Some(("下载更新", msg))
+        } else if state.update_status.phase == app_kernel::UpdatePhase::Verifying {
+            Some(("校验更新", "正在校验更新包完整性...".to_owned()))
+        } else {
+            None
+        };
+        if let Some((badge, message)) = fallback_updater {
+            let (accent, border) = toast_tone_colors(crate::tick::ToastTone::Loading, tokens);
+            out.push(build_toast_card(
+                ASYNC_LOADING_TOAST_KEY,
+                "status",
+                format!("{badge} {message}"),
+                badge,
+                message,
+                accent,
+                border,
+                crate::tick::ToastTone::Loading,
+                Vec::new(),
+                None,
+                tokens,
+            ));
+        }
+    }
+    if !has_deploy_slot && state.shell_ui.ssh_key_manager.deploy_in_flight {
+        let (accent, border) = toast_tone_colors(crate::tick::ToastTone::Loading, tokens);
+        out.push(build_toast_card(
+            crate::tick::ASYNC_TOAST_SSH_DEPLOY_KEY,
+            "status",
+            "部署公钥 正在向远端主机部署 SSH 公钥...".to_owned(),
+            "部署公钥",
+            "正在向远端主机部署 SSH 公钥...".to_owned(),
+            accent,
+            border,
+            crate::tick::ToastTone::Loading,
+            Vec::new(),
+            None,
+            tokens,
+        ));
+    }
+    if !has_keygen_slot && state.shell_ui.ssh_key_manager.keygen_in_flight {
+        let (accent, border) = toast_tone_colors(crate::tick::ToastTone::Loading, tokens);
+        out.push(build_toast_card(
+            crate::tick::ASYNC_TOAST_SSH_KEYGEN_KEY,
+            "status",
+            "生成密钥 正在生成 Ed25519 SSH 密钥对...".to_owned(),
+            "生成密钥",
+            "正在生成 Ed25519 SSH 密钥对...".to_owned(),
+            accent,
+            border,
+            crate::tick::ToastTone::Loading,
+            Vec::new(),
+            None,
+            tokens,
+        ));
+    }
+}
+
+fn build_status_toast(
+    state: &AppState,
+    focused_host_id: Option<app_kernel::HostId>,
+    focused_pane_showing_conn_canvas: bool,
     tokens: &EnvironmentTokens,
 ) -> Option<El> {
     let mut parts: Vec<String> = Vec::new();
     let mut is_error = false;
     let mut is_reconnecting = false;
+    let mut is_connecting = false;
     let mut show_manual_retry = false;
 
     if state.workspace_layout.tabs.is_empty()
         && state.last_transport_error.is_none()
         && state.total_backpressure_drops() == 0
+        && state.status_toast_resolved.is_none()
     {
         return None;
     }
 
+    let drops = state.total_backpressure_drops();
     match state.transport_state {
         TransportSessionState::Connected => {}
         TransportSessionState::Connecting => {
-            parts.push("正在连接 SSH 主机...".to_owned());
+            if !focused_pane_showing_conn_canvas {
+                parts.push("正在连接 SSH 主机...".to_owned());
+                is_connecting = true;
+            }
         }
         TransportSessionState::Disconnected => {
-            parts.push("连接已断开".to_owned());
-            is_error = true;
-            show_manual_retry = true;
+            if !focused_pane_showing_conn_canvas && !state.status_toast_dismissed {
+                parts.push("连接已断开".to_owned());
+                is_error = true;
+                show_manual_retry = true;
+            }
         }
         TransportSessionState::Reconnecting { attempt } => {
             parts.push(format!("正在自动重连（第 {attempt} 次尝试）..."));
@@ -5080,69 +5470,86 @@ fn build_status_banner(
         }
     }
 
-    if let Some(err) = state.last_transport_error.as_deref() {
+    if !focused_pane_showing_conn_canvas
+        && (!state.status_toast_dismissed || is_reconnecting || is_connecting)
+        && let Some(err) = state.last_transport_error.as_deref()
+    {
         parts.push(ssh_core::localize_ssh_error_message(err));
         if !is_reconnecting {
             is_error = true;
         }
     }
 
-    let drops = state.total_backpressure_drops();
-    if drops > 0 {
+    if drops > 0 && !state.status_toast_dismissed {
         parts.push(format!("PTY 背压限流：已丢弃 {drops} 条"));
     }
 
     if parts.is_empty() {
+        if let Some(resolved) = state.status_toast_resolved.as_ref() {
+            let (accent, border) = toast_tone_colors(resolved.tone, tokens);
+            let dismiss_btn = el()
+                .key("vard-status-toast-dismiss-btn")
+                .role("button")
+                .label("关闭状态提示")
+                .size(20.0, 20.0)
+                .radius(4.0)
+                .items_center()
+                .justify_center()
+                .hover_fill(tokens.hover_bg)
+                .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+                    app.app_state.status_toast_resolved = None;
+                    tx.instant();
+                })
+                .child(icon(&icons::CLOSE, 11.0).color(tokens.fg_muted));
+            return Some(build_toast_card(
+                STATUS_BANNER_KEY,
+                "status",
+                format!("{} {}", resolved.badge, resolved.message),
+                &resolved.badge,
+                resolved.message.clone(),
+                accent,
+                border,
+                resolved.tone,
+                Vec::new(),
+                Some(dismiss_btn),
+                tokens,
+            ));
+        }
         return None;
     }
 
-    let (bg, border, fg, badge_lbl) = if is_reconnecting {
+    let dev = EnvironmentTokens::badge_for(Environment::Dev, tokens.dark);
+    let (accent, border, badge_lbl, tone) = if is_reconnecting {
         (
-            tokens.warn_bg,
-            tokens.warn_fg.alpha(0.35),
             tokens.warn_fg,
+            tokens.warn_fg.alpha(0.38),
             "断线重连",
+            crate::tick::ToastTone::Loading,
         )
     } else if is_error {
         (
-            tokens.err_bg,
-            tokens.err_fg.alpha(0.35),
             tokens.err_fg,
+            tokens.err_fg.alpha(0.42),
             "已断开",
+            crate::tick::ToastTone::Error,
+        )
+    } else if is_connecting {
+        (
+            dev.dot,
+            dev.dot.alpha(0.42),
+            "连接中",
+            crate::tick::ToastTone::Loading,
         )
     } else {
         (
-            tokens.chrome_bg,
-            tokens.border_strong,
-            tokens.terminal_fg,
-            "连接中",
+            tokens.warn_fg,
+            tokens.warn_fg.alpha(0.35),
+            "流控提示",
+            crate::tick::ToastTone::Warning,
         )
     };
 
-    let mut banner = row()
-        .key(STATUS_BANNER_KEY)
-        .w_full()
-        .h(28.0)
-        .px(12.0)
-        .gap(8.0)
-        .fill(bg)
-        .items_center()
-        .child(
-            el().px(5.5).py(1.5).radius(3.0).fill(fg.alpha(0.18)).child(
-                text(badge_lbl)
-                    .font(TextStyle::new(9.5, 700.0).mono())
-                    .color(fg),
-            ),
-        )
-        .child(
-            el().grow(1.0).min_w(0.0).child(
-                text(parts.join(" · "))
-                    .font(TextStyle::new(11.0, 500.0).mono())
-                    .color(fg)
-                    .truncate(),
-            ),
-        );
-
+    let mut actions = Vec::new();
     if show_manual_retry && let Some(host_id) = focused_host_id {
         let retry_btn = el()
             .key(RECONNECT_NOW_BUTTON_KEY)
@@ -5153,8 +5560,9 @@ fn build_status_banner(
             .radius(4.0)
             .items_center()
             .justify_center()
-            .fill(fg.alpha(0.16))
-            .border(1.0, fg.alpha(0.45))
+            .fill(accent.alpha(0.16))
+            .border(1.0, accent.alpha(0.45))
+            .hover_fill(accent.alpha(0.24))
             .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
                 tx.instant();
                 app.dispatch_input(
@@ -5162,33 +5570,67 @@ fn build_status_banner(
                     tx,
                 );
             })
-            .child(text("立即重连").font(TextStyle::new(10.5, 600.0)).color(fg));
-        banner = banner.child(retry_btn);
+            .child(
+                text("立即重连")
+                    .font(TextStyle::new(10.0, 600.0))
+                    .color(accent)
+                    .single_line(),
+            );
+        actions.push(retry_btn);
     }
 
-    Some(
-        col()
-            .w_full()
-            .child(banner)
-            .child(el().w_full().h(1.0).fill(border)),
-    )
+    let dismiss_btn = if tone == crate::tick::ToastTone::Loading {
+        None
+    } else {
+        Some(
+            el().key("vard-status-toast-dismiss-btn")
+                .role("button")
+                .label("关闭状态提示")
+                .size(20.0, 20.0)
+                .radius(4.0)
+                .items_center()
+                .justify_center()
+                .hover_fill(tokens.hover_bg)
+                .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+                    app.app_state.status_toast_dismissed = true;
+                    app.app_state.status_toast_non_loading_since = None;
+                    tx.instant();
+                })
+                .child(icon(&icons::CLOSE, 11.0).color(tokens.fg_muted)),
+        )
+    };
+
+    let msg = parts.join(" · ");
+    Some(build_toast_card(
+        STATUS_BANNER_KEY,
+        "status",
+        format!("{badge_lbl} {msg}"),
+        badge_lbl,
+        msg,
+        accent,
+        border,
+        tone,
+        actions,
+        dismiss_btn,
+        tokens,
+    ))
 }
 
-fn build_auto_expect_notice_banner(state: &AppState, tokens: &EnvironmentTokens) -> Option<El> {
+fn build_auto_expect_toast(state: &AppState, tokens: &EnvironmentTokens) -> Option<El> {
     let notice = state.auto_expect_notice.as_ref()?;
-    let (badge_label, bg, border, fg) = if notice.rate_limited {
+    let (badge_label, tone, accent, border) = if notice.rate_limited {
         (
             "自动应答限流",
-            tokens.warn_bg,
-            tokens.warn_fg.alpha(0.35),
+            crate::tick::ToastTone::Warning,
             tokens.warn_fg,
+            tokens.warn_fg.alpha(0.38),
         )
     } else {
         (
             "自动应答",
-            tokens.chrome_bg,
-            tokens.border_hairline,
-            tokens.terminal_fg,
+            crate::tick::ToastTone::Success,
+            tokens.ok_fg,
+            tokens.ok_fg.alpha(0.35),
         )
     };
 
@@ -5205,72 +5647,47 @@ fn build_auto_expect_notice_banner(state: &AppState, tokens: &EnvironmentTokens)
             tx.instant();
             app.dispatch_input(TickInput::Command(AppCommand::DismissAutoExpectNotice), tx);
         })
-        .child(icon(&icons::CLOSE, 11.0).color(fg));
+        .child(icon(&icons::CLOSE, 11.0).color(tokens.fg_muted));
 
-    Some(
-        col()
-            .w_full()
-            .child(
-                row()
-                    .key(AUTO_EXPECT_NOTICE_KEY)
-                    .role("status")
-                    .label(format!("Auto-Expect notice: {}", notice.summary))
-                    .w_full()
-                    .h(26.0)
-                    .px(12.0)
-                    .gap(8.0)
-                    .fill(bg)
-                    .items_center()
-                    .child(
-                        el().key("vard-auto-expect-badge")
-                            .px(5.5)
-                            .py(1.5)
-                            .radius(3.0)
-                            .fill(fg.alpha(0.16))
-                            .child(
-                                text(badge_label)
-                                    .font(TextStyle::new(9.5, 700.0).mono())
-                                    .color(fg),
-                            ),
-                    )
-                    .child(
-                        text(format!(
-                            "窗格 #{} [{}]: {}",
-                            notice.pane_id.0, notice.rule_id, notice.summary
-                        ))
-                        .key("vard-auto-expect-text")
-                        .font(TextStyle::new(11.0, 500.0).mono())
-                        .color(fg)
-                        .truncate()
-                        .shrink(),
-                    )
-                    .child(spacer())
-                    .child(dismiss_btn),
-            )
-            .child(el().w_full().h(1.0).fill(border)),
-    )
+    let msg = format!(
+        "窗格 #{} [{}]: {}",
+        notice.pane_id.0, notice.rule_id, notice.summary
+    );
+    Some(build_toast_card(
+        AUTO_EXPECT_NOTICE_KEY,
+        "status",
+        format!("Auto-Expect notice: {}", notice.summary),
+        badge_label,
+        msg,
+        accent,
+        border,
+        tone,
+        Vec::new(),
+        Some(dismiss_btn),
+        tokens,
+    ))
 }
 
-fn build_recording_notice_banner(state: &AppState, tokens: &EnvironmentTokens) -> Option<El> {
+fn build_recording_toast(state: &AppState, tokens: &EnvironmentTokens) -> Option<El> {
     let toast = state.shell_ui.recording_toast.as_ref()?;
-    let (badge_label, summary_prefix, path, copied, bg, border, fg) = match toast {
+    let (badge_label, summary_prefix, path, copied, tone, accent, border) = match toast {
         ui_overlays::RecordingToastState::Started { path, copied, .. } => (
             "正在录制",
             "会话录像写入中：",
             path.clone(),
             *copied,
-            tokens.err_bg,
-            Color::srgb(0xEF4444).alpha(0.38),
+            crate::tick::ToastTone::Info,
             tokens.err_fg,
+            Color::srgb(0xEF4444).alpha(0.38),
         ),
         ui_overlays::RecordingToastState::Stopped { path, copied, .. } => (
             "录制已保存",
             "会话录像已保存至：",
             path.clone(),
             *copied,
-            tokens.ok_bg,
-            tokens.ok_fg.alpha(0.35),
+            crate::tick::ToastTone::Success,
             tokens.ok_fg,
+            tokens.ok_fg.alpha(0.35),
         ),
     };
 
@@ -5280,7 +5697,7 @@ fn build_recording_notice_banner(state: &AppState, tokens: &EnvironmentTokens) -
         .role("button")
         .label("复制录像文件路径")
         .h(20.0)
-        .px(8.0)
+        .px(7.0)
         .radius(4.0)
         .items_center()
         .justify_center()
@@ -5322,138 +5739,102 @@ fn build_recording_notice_banner(state: &AppState, tokens: &EnvironmentTokens) -
             app.app_state.shell_ui.recording_toast = None;
             tx.instant();
         })
-        .child(icon(&icons::CLOSE, 11.0).color(fg));
+        .child(icon(&icons::CLOSE, 11.0).color(tokens.fg_muted));
 
-    Some(
-        col()
-            .w_full()
-            .child(
-                row()
-                    .key(ui_overlays::RECORDING_NOTICE_BANNER_KEY)
-                    .role("status")
-                    .label(format!("{badge_label} {path}"))
-                    .w_full()
-                    .h(28.0)
-                    .px(12.0)
-                    .gap(8.0)
-                    .fill(bg)
-                    .items_center()
-                    .child(
-                        el().key("vard-recording-notice-badge")
-                            .px(5.5)
-                            .py(1.5)
-                            .radius(3.0)
-                            .fill(fg.alpha(0.16))
-                            .child(
-                                text(badge_label)
-                                    .font(TextStyle::new(9.5, 700.0).mono())
-                                    .color(fg),
-                            ),
-                    )
-                    .child(
-                        text(format!("{summary_prefix}{path}"))
-                            .key("vard-recording-notice-path")
-                            .font(TextStyle::new(11.0, 500.0).mono())
-                            .color(fg)
-                            .truncate()
-                            .shrink(),
-                    )
-                    .child(spacer())
-                    .child(copy_btn)
-                    .child(dismiss_btn),
-            )
-            .child(el().w_full().h(1.0).fill(border)),
-    )
+    Some(build_toast_card(
+        ui_overlays::RECORDING_NOTICE_BANNER_KEY,
+        "status",
+        format!("{badge_label} {path}"),
+        badge_label,
+        format!("{summary_prefix}{path}"),
+        accent,
+        border,
+        tone,
+        vec![copy_btn],
+        Some(dismiss_btn),
+        tokens,
+    ))
 }
 
-fn build_terminal_ergonomics_notice_banner(
-    state: &AppState,
-    tokens: &EnvironmentTokens,
-) -> Option<El> {
+fn build_terminal_ergonomics_toast(state: &AppState, tokens: &EnvironmentTokens) -> Option<El> {
     let notice = state.terminal_notice.as_ref()?;
-    let (bg, border, fg) = match notice.tone {
-        crate::tick::TerminalNoticeTone::Info => {
-            (tokens.ok_bg, tokens.ok_fg.alpha(0.32), tokens.ok_fg)
-        }
+    let tone = match notice.tone {
+        crate::tick::TerminalNoticeTone::Info => crate::tick::ToastTone::Info,
+        crate::tick::TerminalNoticeTone::Success => crate::tick::ToastTone::Success,
+        crate::tick::TerminalNoticeTone::Error => crate::tick::ToastTone::Error,
+        crate::tick::TerminalNoticeTone::Loading => crate::tick::ToastTone::Loading,
         crate::tick::TerminalNoticeTone::Consent | crate::tick::TerminalNoticeTone::Warning => {
-            (tokens.warn_bg, tokens.warn_fg.alpha(0.35), tokens.warn_fg)
+            crate::tick::ToastTone::Warning
         }
     };
+    let (accent, border) = toast_tone_colors(tone, tokens);
 
-    let dismiss_btn = el()
-        .key(ui_overlays::TERMINAL_ERGONOMICS_NOTICE_DISMISS_BTN_KEY)
-        .role("button")
-        .label("关闭终端提示")
-        .size(20.0, 20.0)
-        .radius(4.0)
-        .items_center()
-        .justify_center()
-        .hover_fill(tokens.hover_bg)
-        .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
-            app.dispatch_input(
-                TickInput::Command(AppCommand::DismissTerminalErgonomicsNotice),
-                tx,
-            );
-            tx.instant();
-        })
-        .child(icon(&icons::CLOSE, 11.0).color(fg));
+    let dismiss_btn = if tone == crate::tick::ToastTone::Loading {
+        None
+    } else {
+        Some(
+            el().key(ui_overlays::TERMINAL_ERGONOMICS_NOTICE_DISMISS_BTN_KEY)
+                .role("button")
+                .label("关闭终端提示")
+                .size(20.0, 20.0)
+                .radius(4.0)
+                .items_center()
+                .justify_center()
+                .hover_fill(tokens.hover_bg)
+                .on_press(|app: &mut DesktopApp, tx: &mut Tx| {
+                    app.dispatch_input(
+                        TickInput::Command(AppCommand::DismissTerminalErgonomicsNotice),
+                        tx,
+                    );
+                    tx.instant();
+                })
+                .child(icon(&icons::CLOSE, 11.0).color(tokens.fg_muted)),
+        )
+    };
 
-    let approve_read_btn = state.osc52_consent_id().map(|request_id| {
-        el().key("vard-osc52-read-approve-btn")
-            .role("button")
-            .label("允许一次性读取剪贴板")
-            .h(20.0)
-            .px(8.0)
-            .radius(4.0)
-            .fill(tokens.chrome_bg)
-            .border(1.0, tokens.border_strong)
-            .hover_fill(tokens.hover_bg)
-            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
-                app.dispatch_input(
-                    TickInput::Command(AppCommand::ApproveOsc52ClipboardRead { request_id }),
-                    tx,
-                );
-                tx.instant();
-            })
-            .child(text("允许一次").font(TextStyle::new(10.0, 600.0)).color(fg))
-    });
+    let mut actions = Vec::new();
+    if let Some(request_id) = state.osc52_consent_id() {
+        actions.push(
+            el().key("vard-osc52-read-approve-btn")
+                .role("button")
+                .label("允许一次性读取剪贴板")
+                .h(20.0)
+                .px(8.0)
+                .radius(4.0)
+                .items_center()
+                .justify_center()
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_strong)
+                .hover_fill(tokens.hover_bg)
+                .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                    app.dispatch_input(
+                        TickInput::Command(AppCommand::ApproveOsc52ClipboardRead { request_id }),
+                        tx,
+                    );
+                    tx.instant();
+                })
+                .child(
+                    text("允许一次")
+                        .font(TextStyle::new(10.0, 600.0))
+                        .color(accent)
+                        .single_line(),
+                ),
+        );
+    }
 
-    let approve_read_btn = approve_read_btn.unwrap_or_else(el);
-
-    Some(
-        col()
-            .w_full()
-            .child(
-                row()
-                    .key(ui_overlays::TERMINAL_ERGONOMICS_NOTICE_BANNER_KEY)
-                    .role("status")
-                    .label(format!("{} {}", notice.badge, notice.message))
-                    .w_full()
-                    .h(28.0)
-                    .px(12.0)
-                    .gap(8.0)
-                    .fill(bg)
-                    .items_center()
-                    .child(
-                        el().px(5.5).py(1.5).radius(3.0).fill(fg.alpha(0.16)).child(
-                            text(notice.badge.clone())
-                                .font(TextStyle::new(9.5, 700.0).mono())
-                                .color(fg),
-                        ),
-                    )
-                    .child(
-                        text(notice.message.clone())
-                            .font(TextStyle::new(11.0, 500.0))
-                            .color(fg)
-                            .truncate()
-                            .shrink(),
-                    )
-                    .child(spacer())
-                    .child(approve_read_btn)
-                    .child(dismiss_btn),
-            )
-            .child(el().w_full().h(1.0).fill(border)),
-    )
+    Some(build_toast_card(
+        ui_overlays::TERMINAL_ERGONOMICS_NOTICE_BANNER_KEY,
+        "status",
+        format!("{} {}", notice.badge, notice.message),
+        &notice.badge,
+        notice.message.clone(),
+        accent,
+        border,
+        tone,
+        actions,
+        dismiss_btn,
+        tokens,
+    ))
 }
 
 fn translate_rune_mods(mods: Mods) -> TerminalModifiers {

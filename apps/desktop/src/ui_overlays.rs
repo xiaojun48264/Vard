@@ -20,7 +20,7 @@ use rune::{
     Color, ColorScheme, El, Key, KeyEvent, ScrollSpec, TextEdit, TextStyle, Transition, Tx, Vec2,
     col, el, icon, row, spacer, text,
 };
-use rune_kit::{Spinner, TextInput};
+use rune_kit::{Loader, Spinner, TextInput};
 use zeroize::Zeroize;
 
 use crate::DesktopApp;
@@ -954,19 +954,34 @@ impl PluginSettingsFormState {
     }
 }
 
-/// Transient status banner shown when a **Pane** starts or stops `.cast` session recording.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Transient floating Toast shown when a **Pane** starts or stops `.cast` session recording.
+#[derive(Clone, Debug, PartialEq)]
 pub enum RecordingToastState {
     Started {
         pane_id: PaneId,
         path: String,
         copied: bool,
+        created_at_secs: f64,
     },
     Stopped {
         pane_id: PaneId,
         path: String,
         copied: bool,
+        created_at_secs: f64,
     },
+}
+
+impl RecordingToastState {
+    pub fn created_at_secs(&self) -> f64 {
+        match self {
+            Self::Started {
+                created_at_secs, ..
+            }
+            | Self::Stopped {
+                created_at_secs, ..
+            } => *created_at_secs,
+        }
+    }
 }
 
 /// Transient interactive chord-recorder UI state for `Settings → 快捷键`.
@@ -994,6 +1009,7 @@ pub struct DesktopShellUi {
     /// Per-**Tab** remembered right tool drawer sub-panel (`None` / absent = collapsed).
     pub per_tab_right_drawer: HashMap<TabId, Option<RightDrawerTab>>,
     pub metrics_popover_open: bool,
+    pub transfer_popover_open: bool,
     pub transport_popover_open: bool,
     pub vault_popover_open: bool,
     pub settings_open: bool,
@@ -1035,6 +1051,7 @@ impl DesktopShellUi {
 
     pub fn close_all_popovers(&mut self) {
         self.metrics_popover_open = false;
+        self.transfer_popover_open = false;
         self.transport_popover_open = false;
         self.vault_popover_open = false;
         self.context_menu = None;
@@ -1092,7 +1109,11 @@ impl DesktopShellUi {
             self.ssh_diag_open = false;
             return true;
         }
-        if self.vault_popover_open || self.metrics_popover_open || self.transport_popover_open {
+        if self.vault_popover_open
+            || self.metrics_popover_open
+            || self.transfer_popover_open
+            || self.transport_popover_open
+        {
             self.close_all_popovers();
             return true;
         }
@@ -1426,8 +1447,442 @@ pub fn build_launch_canvas(
         )
 }
 
-/// Builds the Connecting / Connection Failed lifecycle cards (`ref_05a_conn_connecting_dark.png`,
-/// `ref_05b_conn_failed_dark.png`).
+/// Live per-**Pane** connection progress properties rendered in place of the terminal viewport
+/// (Termius-style) until the SSH channel succeeds.
+pub struct LiveConnectViewProps<'a> {
+    pub host_name: &'a str,
+    pub env: Environment,
+    pub endpoint: &'a str,
+    pub jump_label: Option<&'a str>,
+    pub auth_hint: &'a str,
+    pub step: crate::tick::LiveConnectStep,
+    pub elapsed_secs: f64,
+    pub log_lines: &'a [String],
+    pub error_summary: Option<&'a str>,
+}
+
+/// Builds the Termius-style in-pane SSH connection progress / failure canvas displayed inside the
+/// terminal area before the remote terminal connects.
+#[allow(clippy::too_many_arguments)]
+pub fn build_live_connection_canvas(
+    props: &LiveConnectViewProps<'_>,
+    tokens: &EnvironmentTokens,
+    on_retry: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    on_edit_host: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    on_open_diag: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+    on_cancel: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
+) -> El {
+    let env_b = EnvironmentTokens::badge_for(props.env, tokens.dark);
+    let stg_b = EnvironmentTokens::badge_for(Environment::Staging, tokens.dark);
+    let prod_b = EnvironmentTokens::badge_for(Environment::Prod, tokens.dark);
+    let dev_b = EnvironmentTokens::badge_for(Environment::Dev, tokens.dark);
+
+    let subtitle = match props.jump_label {
+        Some(jump) if !jump.is_empty() => format!("{} · 经由 {jump}", props.endpoint),
+        _ => props.endpoint.to_owned(),
+    };
+
+    if props.step == crate::tick::LiveConnectStep::Failed {
+        let summary_text = props
+            .error_summary
+            .map(ssh_core::localize_ssh_error_message)
+            .unwrap_or_else(|| "SSH 连接未能建立，请检查网络、主机地址或认证凭据。".to_owned());
+
+        let mut trace_box = col()
+            .w_full()
+            .px(12.0)
+            .py(10.0)
+            .gap(4.0)
+            .radius(8.0)
+            .fill(tokens.surface_bg)
+            .border(1.0, tokens.border_hairline);
+        if props.log_lines.is_empty() {
+            trace_box = trace_box.child(
+                text(format!("目标主机：{subtitle}"))
+                    .font(TextStyle::new(11.0, 400.0).mono().lh(16.0))
+                    .color(tokens.fg_muted)
+                    .w_full()
+                    .wrap(),
+            );
+        } else {
+            for (idx, line) in props.log_lines.iter().enumerate() {
+                let is_last = idx + 1 == props.log_lines.len();
+                trace_box = trace_box.child(
+                    text(line.clone())
+                        .font(TextStyle::new(11.0, 400.0).mono().lh(16.0))
+                        .color(if is_last {
+                            tokens.err_fg
+                        } else {
+                            tokens.fg_muted
+                        })
+                        .w_full()
+                        .wrap(),
+                );
+            }
+        }
+
+        let card = col()
+            .key(CONN_LIFECYCLE_CARD_KEY)
+            .w_full()
+            .max_w(480.0)
+            .shrink()
+            .min_h(0.0)
+            .radius(12.0)
+            .fill(tokens.chrome_bg)
+            .border(1.0, prod_b.dot.alpha(0.35))
+            .clip_soft(12.0)
+            .child(
+                col()
+                    .w_full()
+                    .shrink()
+                    .min_h(0.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(
+                        col()
+                            .w_full()
+                            .px(20.0)
+                            .py(18.0)
+                            .gap(14.0)
+                            .child(
+                                col()
+                                    .w_full()
+                                    .gap(6.0)
+                                    .child(
+                                        row()
+                                            .gap(8.0)
+                                            .items_center()
+                                            .child(
+                                                el().px(6.0)
+                                                    .py(2.0)
+                                                    .radius(4.0)
+                                                    .fill(prod_b.bg)
+                                                    .child(
+                                                        text("连接失败")
+                                                            .font(TextStyle::new(9.5, 600.0).mono())
+                                                            .color(prod_b.fg),
+                                                    ),
+                                            )
+                                            .child(
+                                                el().px(5.0)
+                                                    .py(1.5)
+                                                    .radius(3.0)
+                                                    .fill(env_b.bg)
+                                                    .child(
+                                                        text(env_b.label)
+                                                            .font(TextStyle::new(9.5, 600.0).mono())
+                                                            .color(env_b.fg),
+                                                    ),
+                                            )
+                                            .child(
+                                                text(subtitle)
+                                                    .font(TextStyle::new(10.5, 400.0).mono())
+                                                    .color(tokens.fg_muted)
+                                                    .truncate()
+                                                    .shrink(),
+                                            ),
+                                    )
+                                    .child(
+                                        text(format!("无法连接到 {}", props.host_name))
+                                            .font(TextStyle::new(14.0, 600.0))
+                                            .color(tokens.terminal_fg),
+                                    )
+                                    .child(
+                                        text(summary_text)
+                                            .font(TextStyle::new(12.0, 400.0).lh(18.0))
+                                            .color(tokens.fg_secondary)
+                                            .w_full()
+                                            .wrap(),
+                                    ),
+                            )
+                            .child(trace_box)
+                            .child(
+                                row()
+                                    .w_full()
+                                    .gap(8.0)
+                                    .items_center()
+                                    .child(
+                                        el().role("button")
+                                            .label("查看 SSH 配置诊断")
+                                            .px(4.0)
+                                            .py(2.0)
+                                            .radius(4.0)
+                                            .hover_fill(tokens.hover_bg)
+                                            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                                on_open_diag(app, tx);
+                                            })
+                                            .child(
+                                                text("SSH 诊断")
+                                                    .font(TextStyle::new(11.0, 400.0))
+                                                    .color(tokens.fg_muted),
+                                            ),
+                                    )
+                                    .child(spacer())
+                                    .child(
+                                        el().role("button")
+                                            .label("关闭标签")
+                                            .px(10.0)
+                                            .py(6.0)
+                                            .radius(6.0)
+                                            .hover_fill(tokens.hover_bg)
+                                            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                                on_cancel(app, tx);
+                                            })
+                                            .child(
+                                                text("关闭")
+                                                    .font(TextStyle::new(11.5, 500.0))
+                                                    .color(tokens.fg_secondary),
+                                            ),
+                                    )
+                                    .child(
+                                        el().role("button")
+                                            .label("编辑连接配置")
+                                            .px(11.0)
+                                            .py(6.0)
+                                            .radius(6.0)
+                                            .fill(tokens.hover_bg)
+                                            .border(1.0, tokens.border_hairline)
+                                            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                                on_edit_host(app, tx);
+                                            })
+                                            .child(
+                                                text("编辑主机")
+                                                    .font(TextStyle::new(11.5, 500.0))
+                                                    .color(tokens.terminal_fg),
+                                            ),
+                                    )
+                                    .child(
+                                        el().key(crate::RECONNECT_NOW_BUTTON_KEY)
+                                            .role("button")
+                                            .label("重试连接")
+                                            .px(13.0)
+                                            .py(6.0)
+                                            .radius(6.0)
+                                            .fill(tokens.btn_primary_bg)
+                                            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                                on_retry(app, tx);
+                                            })
+                                            .child(
+                                                text("重试连接")
+                                                    .font(TextStyle::new(11.5, 600.0))
+                                                    .color(tokens.btn_primary_fg),
+                                            ),
+                                    ),
+                            ),
+                    ),
+            );
+
+        return col()
+            .key("vard-conn-lifecycle-canvas-failed")
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .items_center()
+            .justify_center()
+            .py(16.0)
+            .px(16.0)
+            .fill(tokens.terminal_bg)
+            .child(card);
+    }
+
+    let step_idx: u8 = match props.step {
+        crate::tick::LiveConnectStep::Dialing => 0,
+        crate::tick::LiveConnectStep::Authenticating => 1,
+        crate::tick::LiveConnectStep::OpeningPty => 2,
+        crate::tick::LiveConnectStep::Failed => 2,
+    };
+    let step1_text = match props.jump_label {
+        Some(jump) if !jump.is_empty() => format!("建立网络与跳板链路 ({jump})"),
+        _ => "建立网络与加密传输通道".to_owned(),
+    };
+    let step2_text = format!("主机指纹校验与{}", props.auth_hint);
+    let step3_text = "分配远程 PTY 终端通道".to_owned();
+
+    let render_step = |idx: u8, label: &str| {
+        let (glyph, status, l_color, r_color) = if step_idx > idx {
+            ("✓", "完成", tokens.ok_fg, tokens.fg_muted)
+        } else if step_idx == idx {
+            ("●", "进行中", tokens.terminal_fg, dev_b.dot)
+        } else {
+            ("○", "等待", tokens.fg_muted, tokens.fg_muted)
+        };
+        step_row(
+            &format!("{glyph} {}. {label}", idx + 1),
+            status,
+            l_color,
+            r_color,
+        )
+    };
+
+    let mut log_col = col()
+        .w_full()
+        .px(12.0)
+        .py(8.0)
+        .gap(3.0)
+        .radius(8.0)
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline);
+    if props.log_lines.is_empty() {
+        log_col = log_col.child(
+            text(format!("[0.0s] 正在连接 {} ...", props.endpoint))
+                .font(TextStyle::new(10.5, 400.0).mono().lh(15.0))
+                .color(tokens.fg_muted)
+                .w_full()
+                .wrap(),
+        );
+    } else {
+        for line in props.log_lines.iter().rev().take(6).rev() {
+            log_col = log_col.child(
+                text(line.clone())
+                    .font(TextStyle::new(10.5, 400.0).mono().lh(15.0))
+                    .color(tokens.fg_muted)
+                    .w_full()
+                    .wrap(),
+            );
+        }
+    }
+
+    let elapsed_label = format!("{:.1}s", props.elapsed_secs.max(0.0));
+    let card = col()
+        .key(CONN_LIFECYCLE_CARD_KEY)
+        .w_full()
+        .max_w(460.0)
+        .shrink()
+        .min_h(0.0)
+        .radius(12.0)
+        .fill(tokens.chrome_bg)
+        .border(1.0, tokens.border_strong)
+        .clip_soft(12.0)
+        .child(
+            col()
+                .w_full()
+                .shrink()
+                .min_h(0.0)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .child(
+                    col()
+                        .w_full()
+                        .px(20.0)
+                        .py(18.0)
+                        .gap(12.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(12.0)
+                                .items_center()
+                                .child(
+                                    el().size(32.0, 32.0)
+                                        .radius(8.0)
+                                        .fill(stg_b.bg)
+                                        .items_center()
+                                        .justify_center()
+                                        .child(
+                                            Loader::new()
+                                                .size(16.0)
+                                                .color(stg_b.fg)
+                                                .essential(true)
+                                                .build(&tokens.kit),
+                                        ),
+                                )
+                                .child(
+                                    col()
+                                        .w(0.0)
+                                        .grow(1.0)
+                                        .min_w(0.0)
+                                        .gap(2.0)
+                                        .child(
+                                            row()
+                                                .gap(7.0)
+                                                .items_center()
+                                                .child(
+                                                    text(format!("正在连接 {}", props.host_name))
+                                                        .font(TextStyle::new(13.0, 600.0))
+                                                        .color(tokens.terminal_fg)
+                                                        .truncate()
+                                                        .shrink(),
+                                                )
+                                                .child(
+                                                    el().px(5.0)
+                                                        .py(1.5)
+                                                        .radius(3.0)
+                                                        .fill(env_b.bg)
+                                                        .child(
+                                                            text(env_b.label)
+                                                                .font(
+                                                                    TextStyle::new(9.5, 600.0)
+                                                                        .mono(),
+                                                                )
+                                                                .color(env_b.fg),
+                                                        ),
+                                                ),
+                                        )
+                                        .child(
+                                            text(subtitle)
+                                                .font(TextStyle::new(11.0, 400.0).mono())
+                                                .color(tokens.fg_muted)
+                                                .truncate(),
+                                        ),
+                                )
+                                .child(
+                                    text(elapsed_label)
+                                        .font(TextStyle::new(11.0, 400.0).mono())
+                                        .color(tokens.fg_muted)
+                                        .single_line(),
+                                ),
+                        )
+                        .child(
+                            col()
+                                .w_full()
+                                .px(12.0)
+                                .py(10.0)
+                                .gap(7.0)
+                                .radius(8.0)
+                                .fill(tokens.surface_bg)
+                                .border(1.0, tokens.border_hairline)
+                                .child(render_step(0, &step1_text))
+                                .child(render_step(1, &step2_text))
+                                .child(render_step(2, &step3_text)),
+                        )
+                        .child(log_col)
+                        .child(
+                            row().w_full().items_center().child(spacer()).child(
+                                el().role("button")
+                                    .label("取消连接")
+                                    .px(12.0)
+                                    .py(6.0)
+                                    .radius(6.0)
+                                    .fill(tokens.hover_bg)
+                                    .hover_fill(tokens.active_bg)
+                                    .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
+                                        on_cancel(app, tx);
+                                    })
+                                    .child(
+                                        text("取消连接")
+                                            .font(TextStyle::new(11.5, 500.0))
+                                            .color(tokens.fg_secondary),
+                                    ),
+                            ),
+                        ),
+                ),
+        );
+
+    col()
+        .key("vard-conn-lifecycle-canvas-connecting")
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .items_center()
+        .justify_center()
+        .py(16.0)
+        .px(16.0)
+        .fill(tokens.terminal_bg)
+        .child(card)
+}
+
+/// Builds the Connecting / Connection Failed lifecycle cards for explicit headless design scenes.
 #[allow(clippy::too_many_arguments)]
 pub fn build_connection_lifecycle_canvas(
     host_name: &str,
@@ -1439,337 +1894,59 @@ pub fn build_connection_lifecycle_canvas(
     on_open_diag: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
     on_cancel: impl Fn(&mut DesktopApp, &mut Tx) + Copy + 'static,
 ) -> Option<El> {
-    let env_b = EnvironmentTokens::badge_for(env, tokens.dark);
-    let stg_b = EnvironmentTokens::badge_for(Environment::Staging, tokens.dark);
-    let prod_b = EnvironmentTokens::badge_for(Environment::Prod, tokens.dark);
-
     match stage {
         ConnectionUiStage::Connecting {
             jump_label,
             identity_hint,
         } => {
-            let jump_str = jump_label.as_deref().unwrap_or("direct");
-            let card = col()
-                .key(CONN_LIFECYCLE_CARD_KEY)
-                .w_full()
-                .max_w(460.0)
-                .shrink()
-                .min_h(0.0)
-                .radius(12.0)
-                .fill(tokens.chrome_bg)
-                .border(1.0, tokens.border_strong)
-                .clip_soft(12.0)
-                .child(
-                    col()
-                        .w_full()
-                        .shrink()
-                        .min_h(0.0)
-                        .scroll(ScrollSpec {
-                            stick_bottom: false,
-                        })
-                        .child(
-                            col()
-                                .w_full()
-                                .px(20.0)
-                                .py(18.0)
-                                .gap(14.0)
-                                .child(
-                                    row()
-                                        .w_full()
-                                        .gap(12.0)
-                                        .items_center()
-                                        .child(
-                                            el().size(32.0, 32.0)
-                                                .radius(8.0)
-                                                .fill(stg_b.bg)
-                                                .items_center()
-                                                .justify_center()
-                                                .child(
-                                                    icon(&icons::SPINNER, 16.0).color(stg_b.dot),
-                                                ),
-                                        )
-                                        .child(
-                                            col()
-                                                .grow(1.0)
-                                                .min_w(0.0)
-                                                .gap(2.0)
-                                                .child(
-                                                    row()
-                                                        .gap(7.0)
-                                                        .items_center()
-                                                        .child(
-                                                            text("正在建立 SSH2 连接...")
-                                                                .font(TextStyle::new(13.0, 600.0))
-                                                                .color(tokens.terminal_fg),
-                                                        )
-                                                        .child(
-                                                            el().px(5.0)
-                                                                .py(1.5)
-                                                                .radius(3.0)
-                                                                .fill(env_b.bg)
-                                                                .child(
-                                                                    text(env_b.label)
-                                                                        .font(
-                                                                            TextStyle::new(
-                                                                                9.5, 600.0,
-                                                                            )
-                                                                            .mono(),
-                                                                        )
-                                                                        .color(env_b.fg),
-                                                                ),
-                                                        ),
-                                                )
-                                                .child(
-                                                    text(format!("{host_name} · via {jump_str}"))
-                                                        .font(TextStyle::new(11.0, 400.0).mono())
-                                                        .color(tokens.fg_muted)
-                                                        .truncate(),
-                                                ),
-                                        )
-                                        .child(
-                                            text("0.4s")
-                                                .font(TextStyle::new(11.0, 400.0).mono())
-                                                .color(tokens.fg_muted),
-                                        ),
-                                )
-                                .child(
-                                    col()
-                                        .w_full()
-                                        .px(12.0)
-                                        .py(10.0)
-                                        .gap(7.0)
-                                        .radius(8.0)
-                                        .fill(tokens.surface_bg)
-                                        .border(1.0, tokens.border_hairline)
-                                        .child(step_row(
-                                            &format!("✓ 1. 跳板链路 direct-tcpip ({jump_str})"),
-                                            "18ms",
-                                            tokens.ok_fg,
-                                            tokens.fg_muted,
-                                        ))
-                                        .child(step_row(
-                                            "✓ 2. SSH2 KEX (curve25519) 与 known_hosts 校验",
-                                            "11ms",
-                                            tokens.ok_fg,
-                                            tokens.fg_muted,
-                                        ))
-                                        .child(step_row(
-                                            &format!("● 3. 公钥认证 ({identity_hint})..."),
-                                            "进行中",
-                                            tokens.terminal_fg,
-                                            stg_b.dot,
-                                        ))
-                                        .child(step_row(
-                                            "○ 4. 分配 PTY Channel · 挂载 SFTP / Tunnels",
-                                            "等待",
-                                            tokens.fg_muted,
-                                            tokens.fg_muted,
-                                        )),
-                                )
-                                .child(
-                                    row().w_full().items_center().child(spacer()).child(
-                                        el().role("button")
-                                            .label("取消连接")
-                                            .px(12.0)
-                                            .py(6.0)
-                                            .radius(6.0)
-                                            .fill(tokens.hover_bg)
-                                            .on_press(move |app: &mut DesktopApp, tx: &mut Tx| {
-                                                on_cancel(app, tx);
-                                            })
-                                            .child(
-                                                text("取消连接")
-                                                    .font(TextStyle::new(11.5, 500.0))
-                                                    .color(tokens.fg_secondary),
-                                            ),
-                                    ),
-                                ),
-                        ),
-                );
-
-            Some(
-                col()
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .items_center()
-                    .justify_center()
-                    .py(16.0)
-                    .px(16.0)
-                    .fill(tokens.surface_bg)
-                    .child(card),
-            )
+            let demo_logs = vec![
+                format!("[0.0s] 正在建立到 {host_name} 的 SSH 连接..."),
+                format!("[0.2s] 正在校验主机指纹并进行认证 ({identity_hint})..."),
+            ];
+            let props = LiveConnectViewProps {
+                host_name,
+                env,
+                endpoint: host_name,
+                jump_label: jump_label.as_deref(),
+                auth_hint: identity_hint,
+                step: crate::tick::LiveConnectStep::Authenticating,
+                elapsed_secs: 0.4,
+                log_lines: &demo_logs,
+                error_summary: None,
+            };
+            Some(build_live_connection_canvas(
+                &props,
+                tokens,
+                on_retry,
+                on_edit_host,
+                on_open_diag,
+                on_cancel,
+            ))
         }
         ConnectionUiStage::Failed {
-            error_code,
+            error_code: _,
             summary,
             trace_lines,
         } => {
-            let mut trace_box = col()
-                .w_full()
-                .px(12.0)
-                .py(10.0)
-                .gap(4.0)
-                .radius(8.0)
-                .fill(tokens.surface_bg)
-                .border(1.0, tokens.border_hairline);
-            for (idx, line) in trace_lines.iter().enumerate() {
-                let is_last = idx + 1 == trace_lines.len();
-                trace_box = trace_box.child(
-                    text(line.clone())
-                        .font(TextStyle::new(11.0, 400.0).mono().lh(16.0))
-                        .color(if is_last {
-                            tokens.err_fg
-                        } else {
-                            tokens.fg_muted
-                        })
-                        .wrap(),
-                );
-            }
-
-            let card = col()
-                .key(CONN_LIFECYCLE_CARD_KEY)
-                .w_full()
-                .max_w(490.0)
-                .shrink()
-                .min_h(0.0)
-                .radius(12.0)
-                .fill(tokens.chrome_bg)
-                .border(1.0, prod_b.dot.alpha(0.35))
-                .clip_soft(12.0)
-                .child(el().w_full().h(3.0).fill(prod_b.dot))
-                .child(
-                    col()
-                        .w_full()
-                        .shrink()
-                        .min_h(0.0)
-                        .scroll(ScrollSpec {
-                            stick_bottom: false,
-                        })
-                        .child(
-                            col()
-                                .w_full()
-                                .px(20.0)
-                                .py(18.0)
-                                .gap(14.0)
-                                .child(
-                                    col()
-                                        .w_full()
-                                        .gap(5.0)
-                                        .child(
-                                            row()
-                                                .gap(8.0)
-                                                .items_center()
-                                                .child(
-                                                    el().px(6.0)
-                                                        .py(2.0)
-                                                        .radius(4.0)
-                                                        .fill(prod_b.bg)
-                                                        .child(
-                                                            text("连接失败")
-                                                                .font(
-                                                                    TextStyle::new(9.5, 600.0)
-                                                                        .mono(),
-                                                                )
-                                                                .color(prod_b.fg),
-                                                        ),
-                                                )
-                                                .child(
-                                                    text(error_code.clone())
-                                                        .font(TextStyle::new(10.5, 400.0).mono())
-                                                        .color(tokens.fg_muted),
-                                                ),
-                                        )
-                                        .child(
-                                            text(format!("无法连接到 {host_name}"))
-                                                .font(TextStyle::new(14.0, 600.0))
-                                                .color(tokens.terminal_fg),
-                                        )
-                                        .child(
-                                            text(summary.clone())
-                                                .font(TextStyle::new(12.0, 400.0).lh(18.0))
-                                                .color(tokens.fg_secondary)
-                                                .wrap(),
-                                        ),
-                                )
-                                .child(trace_box)
-                                .child(
-                                    row()
-                                        .w_full()
-                                        .gap(8.0)
-                                        .items_center()
-                                        .child(
-                                            el().role("button")
-                                                .label("查看 SSH Config 诊断")
-                                                .px(4.0)
-                                                .py(2.0)
-                                                .radius(4.0)
-                                                .hover_fill(tokens.hover_bg)
-                                                .on_press(
-                                                    move |app: &mut DesktopApp, tx: &mut Tx| {
-                                                        on_open_diag(app, tx);
-                                                    },
-                                                )
-                                                .child(
-                                                    text("查看 ~/.ssh/config 诊断")
-                                                        .font(TextStyle::new(11.0, 400.0).mono())
-                                                        .color(tokens.fg_muted),
-                                                ),
-                                        )
-                                        .child(spacer())
-                                        .child(
-                                            el().role("button")
-                                                .label("编辑连接配置")
-                                                .px(12.0)
-                                                .py(6.0)
-                                                .radius(6.0)
-                                                .fill(tokens.hover_bg)
-                                                .border(1.0, tokens.border_hairline)
-                                                .on_press(
-                                                    move |app: &mut DesktopApp, tx: &mut Tx| {
-                                                        on_edit_host(app, tx);
-                                                    },
-                                                )
-                                                .child(
-                                                    text("编辑连接配置")
-                                                        .font(TextStyle::new(11.5, 500.0))
-                                                        .color(tokens.terminal_fg),
-                                                ),
-                                        )
-                                        .child(
-                                            el().role("button")
-                                                .label("重试连接")
-                                                .px(14.0)
-                                                .py(6.0)
-                                                .radius(6.0)
-                                                .fill(tokens.btn_primary_bg)
-                                                .on_press(
-                                                    move |app: &mut DesktopApp, tx: &mut Tx| {
-                                                        on_retry(app, tx);
-                                                    },
-                                                )
-                                                .child(
-                                                    text("重试连接")
-                                                        .font(TextStyle::new(11.5, 600.0))
-                                                        .color(tokens.btn_primary_fg),
-                                                ),
-                                        ),
-                                ),
-                        ),
-                );
-
-            Some(
-                col()
-                    .w_full()
-                    .grow(1.0)
-                    .min_h(0.0)
-                    .items_center()
-                    .justify_center()
-                    .py(16.0)
-                    .px(16.0)
-                    .fill(tokens.surface_bg)
-                    .child(card),
-            )
+            let props = LiveConnectViewProps {
+                host_name,
+                env,
+                endpoint: host_name,
+                jump_label: None,
+                auth_hint: "SSH 认证",
+                step: crate::tick::LiveConnectStep::Failed,
+                elapsed_secs: 0.0,
+                log_lines: trace_lines,
+                error_summary: Some(summary),
+            };
+            Some(build_live_connection_canvas(
+                &props,
+                tokens,
+                on_retry,
+                on_edit_host,
+                on_open_diag,
+                on_cancel,
+            ))
         }
         ConnectionUiStage::ConnectedFresh { .. } => None,
     }

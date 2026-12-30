@@ -18,7 +18,8 @@ use feature_sftp_browser::{
     SFTP_FILTER_INPUT_KEY, SFTP_FOLLOW_CWD_BTN_KEY, SFTP_MKDIR_BTN_KEY,
     SFTP_NAME_PROMPT_CANCEL_BTN_KEY, SFTP_NAME_PROMPT_KEY, SFTP_PANEL_KEY, SFTP_PATH_BAR_KEY,
     SFTP_PATH_CANCEL_BTN_KEY, SFTP_PATH_INPUT_KEY, SFTP_RENAME_BTN_KEY, SFTP_SHOW_HIDDEN_BTN_KEY,
-    SFTP_TRANSFER_QUEUE_KEY, sftp_chmod_bit_key,
+    SFTP_TRANSFER_FOOTER_BTN_KEY, SFTP_TRANSFER_POPOVER_KEY, SFTP_TRANSFER_QUEUE_KEY,
+    sftp_chmod_bit_key,
 };
 use feature_terminal_surface::pane_viewport_key;
 use rune::{Env, Runtime};
@@ -161,7 +162,31 @@ fn headless_virtualized_sftp_browser_renders_large_directory_and_transfers_withi
     assert_within_window(&rt, SFTP_FOLLOW_CWD_BTN_KEY, win_w, win_h);
     assert_within_window(&rt, SFTP_SHOW_HIDDEN_BTN_KEY, win_w, win_h);
     assert_within_window(&rt, SFTP_RENAME_BTN_KEY, win_w, win_h);
+    assert_within_window(&rt, SFTP_TRANSFER_FOOTER_BTN_KEY, win_w, win_h);
+    // Active transfer automatically displays the bottom-right floating transfer popover by default.
+    assert_within_window(&rt, SFTP_TRANSFER_POPOVER_KEY, win_w, win_h);
     assert_within_window(&rt, SFTP_TRANSFER_QUEUE_KEY, win_w, win_h);
+
+    // Clicking bottom transfer footer button toggles the floating transfer popover closed and open.
+    click_key(&mut rt, SFTP_TRANSFER_FOOTER_BTN_KEY, &mut t);
+    rt.settle_all();
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    assert!(
+        rt.presented(SFTP_TRANSFER_POPOVER_KEY).is_none(),
+        "clicking footer transfer button must collapse the floating transfer popover"
+    );
+    click_key(&mut rt, SFTP_TRANSFER_FOOTER_BTN_KEY, &mut t);
+    rt.settle_all();
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    assert_within_window(&rt, SFTP_TRANSFER_POPOVER_KEY, win_w, win_h);
+    assert_within_window(&rt, SFTP_TRANSFER_QUEUE_KEY, win_w, win_h);
+    // Close popover before testing inline SFTP drawer controls.
+    click_key(&mut rt, SFTP_TRANSFER_FOOTER_BTN_KEY, &mut t);
+    rt.settle_all();
+    t += 1.0 / 60.0;
+    rt.frame(t);
 
     // Hidden files/folders are hidden by default; clicking `.*` toggles them visible immediately.
     assert!(!rt.state.app_state.sftp.show_hidden());
@@ -897,9 +922,15 @@ fn headless_sftp_toolbar_delete_opens_confirm_modal_and_renders_recursive_transf
     t += 1.0 / 60.0;
     rt.frame(t);
 
-    // Verify recursive transfer item & cancel button render within bounds.
+    // Active recursive transfer auto-opens the bottom floating transfer popover by default.
+    assert_within_window(&rt, SFTP_TRANSFER_POPOVER_KEY, win_w, win_h);
     assert_within_window(&rt, "vard-sftp-transfer-item-2", win_w, win_h);
     assert_within_window(&rt, "vard-sftp-cancel-2", win_w, win_h);
+    // Dismiss transfer popover before interacting with SFTP drawer toolbar.
+    click_key(&mut rt, SFTP_TRANSFER_FOOTER_BTN_KEY, &mut t);
+    rt.settle_all();
+    t += 1.0 / 60.0;
+    rt.frame(t);
     assert_within_window(&rt, SFTP_DOWNLOAD_BTN_KEY, win_w, win_h);
     assert_within_window(&rt, SFTP_DELETE_BTN_KEY, win_w, win_h);
 
@@ -1986,4 +2017,357 @@ fn headless_sftp_table_has_uniform_text_size_no_white_name_bg_and_full_row_hover
         expected_hover,
         row_fill
     );
+}
+
+#[test]
+fn closing_sftp_panel_keeps_transfers_running_in_bottom_floating_popover() {
+    use app_kernel::SftpEvent;
+
+    let (win_w, win_h) = (1140.0, 740.0);
+    let mut rt = Runtime::new(
+        DesktopApp::new_loopback(),
+        view,
+        (win_w, win_h),
+        Env::new(true, 1.0),
+    );
+    let mut t = 0.0;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+
+    // Open SFTP panel and inject an active upload transfer for HostId(1).
+    click_key(&mut rt, SFTP_TOGGLE_BUTTON_KEY, &mut t);
+    rt.settle_all();
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    assert!(rt.state.app_state.sftp.panel_open());
+
+    rt.state
+        .host
+        .inject_sftp_event_for_test(SftpEvent::TransferUpdated(SftpTransferItem {
+            id: SftpTransferId(42),
+            host_id: HostId(1),
+            direction: SftpTransferDirection::Upload,
+            local_path: PathBuf::from("/local/archive.tar.gz"),
+            remote_path: "/workspace/archive.tar.gz".to_owned(),
+            peer_host_id: None,
+            peer_remote_path: None,
+            bytes_transferred: 256 * 1024,
+            total_bytes: Some(1024 * 1024),
+            resumed_from_offset: 0,
+            status: SftpTransferStatus::Running,
+            is_recursive: false,
+            files_completed: 0,
+            total_files: None,
+            current_file: None,
+        }));
+    t += 1.0 / 60.0;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+    rt.settle_all();
+    t += 1.0 / 60.0;
+    rt.frame(t);
+
+    // Starting a transfer auto-opens the floating transfer popover by default (non-blocking).
+    assert_within_window(&rt, SFTP_TRANSFER_POPOVER_KEY, win_w, win_h);
+    assert_within_window(&rt, "vard-sftp-transfer-item-42", win_w, win_h);
+
+    // Close SFTP panel while floating transfer popover is open -> non-blocking click succeeds and
+    // transfer is NOT cancelled or removed.
+    click_key(&mut rt, SFTP_TOGGLE_BUTTON_KEY, &mut t);
+    rt.settle_all();
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    assert!(!rt.state.app_state.sftp.panel_open());
+    assert_eq!(rt.state.app_state.sftp.active_transfers().len(), 1);
+    assert_eq!(
+        rt.state.app_state.sftp.active_transfers()[0].status,
+        SftpTransferStatus::Running
+    );
+
+    // Manually closing the popover stays closed across subsequent progress updates for the same transfer.
+    assert_within_window(&rt, SFTP_TRANSFER_FOOTER_BTN_KEY, win_w, win_h);
+    click_key(&mut rt, SFTP_TRANSFER_FOOTER_BTN_KEY, &mut t);
+    rt.settle_all();
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    assert!(rt.presented(SFTP_TRANSFER_POPOVER_KEY).is_none());
+
+    // Transfer continues receiving progress updates while SFTP panel stays closed.
+    rt.state
+        .host
+        .inject_sftp_event_for_test(SftpEvent::TransferUpdated(SftpTransferItem {
+            id: SftpTransferId(42),
+            host_id: HostId(1),
+            direction: SftpTransferDirection::Upload,
+            local_path: PathBuf::from("/local/archive.tar.gz"),
+            remote_path: "/workspace/archive.tar.gz".to_owned(),
+            peer_host_id: None,
+            peer_remote_path: None,
+            bytes_transferred: 768 * 1024,
+            total_bytes: Some(1024 * 1024),
+            resumed_from_offset: 0,
+            status: SftpTransferStatus::Running,
+            is_recursive: false,
+            files_completed: 0,
+            total_files: None,
+            current_file: None,
+        }));
+    t += 1.0 / 60.0;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+    assert_eq!(
+        rt.state.app_state.sftp.active_transfers()[0].bytes_transferred,
+        768 * 1024
+    );
+    assert!(
+        rt.presented(SFTP_TRANSFER_POPOVER_KEY).is_none(),
+        "progress ticks for an already-seen transfer must respect manual popover close"
+    );
+
+    // Clicking the bottom footer transfer trigger re-opens the floating transfer popover while SFTP is closed.
+    click_key(&mut rt, SFTP_TRANSFER_FOOTER_BTN_KEY, &mut t);
+    rt.settle_all();
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    assert_within_window(&rt, SFTP_TRANSFER_POPOVER_KEY, win_w, win_h);
+    assert_within_window(&rt, "vard-sftp-transfer-item-42", win_w, win_h);
+}
+
+#[test]
+fn headless_notices_render_as_floating_toasts_with_loading_state_without_pushing_workspace_down() {
+    use vard_desktop::tick::{
+        ASYNC_TOAST_UPDATER_SLOT, TerminalErgonomicsNotice, TerminalNoticeTone, ToastTone,
+    };
+    use vard_desktop::ui_overlays::{
+        RECORDING_NOTICE_BANNER_KEY, RecordingToastState, TERMINAL_ERGONOMICS_NOTICE_BANNER_KEY,
+    };
+    use vard_desktop::{ASYNC_LOADING_TOAST_KEY, TOAST_REGION_KEY};
+
+    let (win_w, win_h) = (1140.0, 740.0);
+    let mut rt = Runtime::new(
+        DesktopApp::new_loopback(),
+        view,
+        (win_w, win_h),
+        Env::new(true, 1.0),
+    );
+    let mut t = 0.0;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+
+    let baseline_workspace_y = rt
+        .presented("vard-workspace-body")
+        .expect("workspace body must be presented")
+        .0[1];
+
+    // Activate a Loading async toast, a transient Info toast, and a transient Recording toast.
+    rt.update(|app, _tx| {
+        app.app_state.upsert_async_toast(
+            ASYNC_TOAST_UPDATER_SLOT,
+            ASYNC_LOADING_TOAST_KEY,
+            ToastTone::Loading,
+            "检查更新",
+            "正在检查最新版本...",
+            0.0,
+        );
+        app.app_state.terminal_notice = Some(TerminalErgonomicsNotice {
+            pane_id: PaneId(1),
+            tone: TerminalNoticeTone::Info,
+            badge: "SFTP".to_owned(),
+            message: "已复制路径：/etc/nginx".to_owned(),
+            created_at_secs: 0.0,
+        });
+        app.app_state.shell_ui.recording_toast = Some(RecordingToastState::Started {
+            pane_id: PaneId(1),
+            path: "/tmp/session.cast".to_owned(),
+            copied: false,
+            created_at_secs: 0.0,
+        });
+    });
+    t += 1.0 / 60.0;
+    rt.frame(t);
+
+    let with_toasts_workspace_y = rt
+        .presented("vard-workspace-body")
+        .expect("workspace body must stay presented")
+        .0[1];
+    assert!(
+        (with_toasts_workspace_y - baseline_workspace_y).abs() < 0.5,
+        "floating Toasts must never push workspace down below titlebar (before={baseline_workspace_y}, after={with_toasts_workspace_y})"
+    );
+    assert_within_window(&rt, TOAST_REGION_KEY, win_w, win_h);
+    assert_within_window(&rt, TERMINAL_ERGONOMICS_NOTICE_BANNER_KEY, win_w, win_h);
+    assert_within_window(&rt, ASYNC_LOADING_TOAST_KEY, win_w, win_h);
+    assert_within_window(&rt, RECORDING_NOTICE_BANNER_KEY, win_w, win_h);
+
+    // Toast stack must be anchored in the bottom-right quadrant above the bottom footer.
+    let [tx, ty, tw, th] = rt.presented(TOAST_REGION_KEY).expect("toast stack rect").0;
+    assert!(
+        tx > win_w * 0.5 && ty + th > win_h * 0.5 && ty + th < win_h - 20.0,
+        "Toasts must anchor at bottom-right above footer, got [{tx}, {ty}, {tw}, {th}]"
+    );
+
+    // Loading toast must render an animated Loader progressbar icon.
+    let has_loader = rt.elements().iter().any(|node| node.role == "progressbar");
+    assert!(
+        has_loader,
+        "Loading toast must include an animated Loader icon"
+    );
+
+    // After 6s: transient Info & Recording toasts auto-dismiss, while Loading toast stays resident.
+    rt.update(|app, _tx| {
+        app.step_tick_for_test(6.0);
+    });
+    rt.frame(6.0);
+    assert!(
+        rt.state.app_state.terminal_notice.is_none(),
+        "non-Loading terminal notice toast must auto-dismiss after timeout"
+    );
+    assert!(
+        rt.state.app_state.shell_ui.recording_toast.is_none(),
+        "recording toast must auto-dismiss after timeout"
+    );
+    assert_eq!(
+        rt.state.app_state.async_toasts.len(),
+        1,
+        "Loading toast must stay resident past 5s until async work completes"
+    );
+    assert!(rt.find(ASYNC_LOADING_TOAST_KEY).is_some());
+
+    // Completion transitions the EXACT SAME Toast instance (same key) from Loading -> Success.
+    rt.update(|app, _tx| {
+        app.app_state.upsert_async_toast(
+            ASYNC_TOAST_UPDATER_SLOT,
+            ASYNC_LOADING_TOAST_KEY,
+            ToastTone::Success,
+            "检查更新",
+            "当前已是最新版本",
+            6.5,
+        );
+    });
+    rt.frame(6.5);
+    assert_eq!(
+        rt.state.app_state.async_toasts.len(),
+        1,
+        "completing async op must mutate the same Toast instance rather than spawning a second Toast"
+    );
+    assert!(rt.find(ASYNC_LOADING_TOAST_KEY).is_some());
+    assert!(rt.elements().iter().any(|el| {
+        el.text
+            .as_deref()
+            .is_some_and(|s| s.contains("当前已是最新版本"))
+    }));
+
+    // Settled Success toast then auto-dismisses after 5s.
+    rt.update(|app, _tx| {
+        app.step_tick_for_test(12.0);
+    });
+    rt.frame(12.0);
+    assert!(
+        rt.state.app_state.async_toasts.is_empty(),
+        "settled Success/Error toast must auto-dismiss after timeout"
+    );
+    assert!(rt.find(ASYNC_LOADING_TOAST_KEY).is_none());
+}
+
+#[test]
+fn live_ssh_connection_renders_in_terminal_pane_until_connected() {
+    use app_kernel::PaneSummary;
+    use ssh_core::TransportSessionState;
+    use vard_desktop::RECONNECT_NOW_BUTTON_KEY;
+    use vard_desktop::tick::{LiveConnectStep, TickHost};
+    use vard_desktop::ui_overlays::CONN_LIFECYCLE_CARD_KEY;
+
+    let (win_w, win_h) = (1140.0, 740.0);
+    let mut rt = Runtime::new(
+        DesktopApp::new_loopback(),
+        view,
+        (win_w, win_h),
+        Env::new(true, 1.0),
+    );
+    let mut t = 0.0;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+
+    // Simulate an initial remote SSH pane that is still connecting (`connected = false`).
+    let mut summary = PaneSummary {
+        pane_id: PaneId(1),
+        tab_id: app_kernel::TabId(1),
+        host_id: HostId(1),
+        host_label: "prod-web-01".to_owned(),
+        environment: Environment::Prod,
+        title: "prod-web-01".to_owned(),
+        cwd: None,
+        connected: false,
+    };
+    rt.state.host.set_pane_connected(PaneId(1), false);
+    rt.state
+        .app_state
+        .host_transport_states
+        .insert(HostId(1), TransportSessionState::Connecting);
+    rt.state.app_state.begin_host_connection_progress(
+        HostId(1),
+        "root@10.0.1.5:22".to_owned(),
+        None,
+        "密码认证".to_owned(),
+        0.0,
+    );
+    assert!(
+        rt.state
+            .app_state
+            .pane_shows_connection_canvas(PaneId(1), &summary)
+    );
+    t += 1.0 / 60.0;
+    rt.frame(t);
+
+    let vp_key = pane_viewport_key(PaneId(1));
+    // Termius-style connection card replaces the terminal viewport inside the pane.
+    assert_within_window(&rt, CONN_LIFECYCLE_CARD_KEY, win_w, win_h);
+    assert!(
+        rt.find(&vp_key).is_none(),
+        "terminal viewport must not be rendered before SSH connection succeeds"
+    );
+
+    // Connection error switches the in-pane card to Connection Failed with retry button.
+    rt.state
+        .app_state
+        .host_transport_states
+        .insert(HostId(1), TransportSessionState::Disconnected);
+    rt.state
+        .app_state
+        .host_transport_errors
+        .insert(HostId(1), "Connection refused".to_owned());
+    if let Some(p) = rt
+        .state
+        .app_state
+        .host_connection_progress
+        .get_mut(&HostId(1))
+    {
+        p.step = LiveConnectStep::Failed;
+        p.push_log(0.4, "错误：目标主机拒绝连接");
+    }
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    assert_within_window(&rt, CONN_LIFECYCLE_CARD_KEY, win_w, win_h);
+    assert_within_window(&rt, RECONNECT_NOW_BUTTON_KEY, win_w, win_h);
+
+    // Once connection succeeds, the terminal viewport immediately replaces the connection view.
+    summary.connected = true;
+    rt.update(|app, _tx| {
+        app.host.set_pane_connected(PaneId(1), true);
+        app.app_state
+            .host_transport_states
+            .insert(HostId(1), TransportSessionState::Connected);
+        if let Some(p) = app.app_state.host_connection_progress.get_mut(&HostId(1)) {
+            p.has_ever_connected = true;
+        }
+    });
+    assert!(
+        !rt.state
+            .app_state
+            .pane_shows_connection_canvas(PaneId(1), &summary)
+    );
+    t += 1.0 / 60.0;
+    rt.frame(t);
+    assert!(rt.find(CONN_LIFECYCLE_CARD_KEY).is_none());
+    assert_within_window(&rt, &vp_key, win_w, win_h);
 }

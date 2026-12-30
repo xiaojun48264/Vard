@@ -832,15 +832,108 @@ pub fn format_command_alert_tooltip(alert: &TabCommandAlert) -> String {
     }
 }
 
-/// Visual severity tone for subtle terminal ergonomics toast notices (OSC 52 / OSC 133).
+/// Visual severity tone for floating Toast notifications across the desktop shell.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TerminalNoticeTone {
     Consent,
     Info,
+    Loading,
+    Success,
+    Error,
     Warning,
 }
 
-/// Non-blocking transient notice banner surfaced above the terminal workspace.
+/// Visual tone for unified async & status floating Toasts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToastTone {
+    Loading,
+    Success,
+    Error,
+    Warning,
+    Info,
+}
+
+pub const ASYNC_TOAST_UPDATER_SLOT: &str = "updater";
+pub const ASYNC_TOAST_SSH_KEYGEN_SLOT: &str = "ssh-keygen";
+pub const ASYNC_TOAST_SSH_DEPLOY_SLOT: &str = "ssh-deploy";
+pub const ASYNC_TOAST_KNOWN_HOSTS_SLOT: &str = "known-hosts";
+pub const ASYNC_TOAST_VAULT_SYNC_SLOT: &str = "vault-sync";
+pub const ASYNC_TOAST_VAULT_SECURITY_SLOT: &str = "vault-security";
+pub const ASYNC_TOAST_VAULT_BACKUP_SLOT: &str = "vault-backup";
+pub const ASYNC_TOAST_PLUGIN_INSTALLER_SLOT: &str = "plugin-installer";
+pub const ASYNC_TOAST_HOST_PROVIDERS_SLOT: &str = "host-providers";
+pub const ASYNC_TOAST_ADJACENT_SLOT: &str = "adjacent-session";
+
+pub const ASYNC_TOAST_SSH_KEYGEN_KEY: &str = "vard-async-toast-ssh-keygen";
+pub const ASYNC_TOAST_SSH_DEPLOY_KEY: &str = "vard-async-toast-ssh-deploy";
+pub const ASYNC_TOAST_KNOWN_HOSTS_KEY: &str = "vard-async-toast-known-hosts";
+pub const ASYNC_TOAST_VAULT_SYNC_KEY: &str = "vard-async-toast-vault-sync";
+pub const ASYNC_TOAST_VAULT_SECURITY_KEY: &str = "vard-async-toast-vault-security";
+pub const ASYNC_TOAST_VAULT_BACKUP_KEY: &str = "vard-async-toast-vault-backup";
+pub const ASYNC_TOAST_PLUGIN_INSTALLER_KEY: &str = "vard-async-toast-plugin-installer";
+pub const ASYNC_TOAST_HOST_PROVIDERS_KEY: &str = "vard-async-toast-host-providers";
+pub const ASYNC_TOAST_ADJACENT_KEY: &str = "vard-async-toast-adjacent-session";
+
+/// Keyed async operation Toast that stays resident while `Loading` and transitions in-place
+/// (reusing the exact same Rune element key / Toast instance) to `Success` or `Error` before
+/// auto-dismissing after `TERMINAL_NOTICE_LIFETIME_SECS`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AsyncToastEntry {
+    pub slot: &'static str,
+    pub key: &'static str,
+    pub tone: ToastTone,
+    pub badge: String,
+    pub message: String,
+    pub settled_at_secs: Option<f64>,
+}
+
+/// Resolved terminal state (`Success` / `Error`) shown in-place on `STATUS_BANNER_KEY` after a
+/// `Reconnecting` / `Connecting` Loading toast completes.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StatusToastResolved {
+    pub tone: ToastTone,
+    pub badge: String,
+    pub message: String,
+    pub created_at_secs: f64,
+}
+
+/// Live connection stage tracked per remote SSH **Host** for the Termius-style in-pane
+/// connection view rendered before the terminal becomes active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveConnectStep {
+    Dialing,
+    Authenticating,
+    OpeningPty,
+    Failed,
+}
+
+/// Observable per-**Host** SSH connection progress and timestamped trace log.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HostConnectionProgress {
+    pub started_at_secs: f64,
+    pub step: LiveConnectStep,
+    pub endpoint: String,
+    pub jump_label: Option<String>,
+    pub auth_hint: String,
+    pub log_lines: Vec<String>,
+    pub has_ever_connected: bool,
+}
+
+impl HostConnectionProgress {
+    pub fn push_log(&mut self, now_secs: f64, message: impl Into<String>) {
+        let elapsed = (now_secs - self.started_at_secs).max(0.0);
+        let line = format!("[{elapsed:.1}s] {}", message.into());
+        if self.log_lines.last().map(String::as_str) != Some(line.as_str()) {
+            self.log_lines.push(line);
+            if self.log_lines.len() > 24 {
+                let overflow = self.log_lines.len() - 24;
+                self.log_lines.drain(..overflow);
+            }
+        }
+    }
+}
+
+/// Non-blocking transient Toast notification surfaced in the top-right floating Toast stack.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TerminalErgonomicsNotice {
     pub pane_id: PaneId,
@@ -957,6 +1050,10 @@ pub struct AppState {
     pub plugin_runtime: PluginRuntime,
     pub auto_expect_notice: Option<AutoExpectNotice>,
     pub terminal_notice: Option<TerminalErgonomicsNotice>,
+    pub async_toasts: Vec<AsyncToastEntry>,
+    pub status_toast_resolved: Option<StatusToastResolved>,
+    pub status_toast_non_loading_since: Option<f64>,
+    pub status_toast_dismissed: bool,
     pub window_focused: bool,
     pub osc52_clipboard_policy: Osc52ClipboardPolicy,
     pub desktop_notify_on_command_finish: bool,
@@ -966,6 +1063,7 @@ pub struct AppState {
     pub last_transport_error: Option<String>,
     pub host_transport_states: BTreeMap<HostId, TransportSessionState>,
     pub host_transport_errors: BTreeMap<HostId, String>,
+    pub host_connection_progress: BTreeMap<HostId, HostConnectionProgress>,
     pub vault_status: VaultStatusProjection,
     pub vault_unlock_in_flight: bool,
     pub vault_password_input: RedactedString,
@@ -1032,6 +1130,7 @@ pub struct AppState {
     osc7_capable_panes: HashSet<PaneId>,
     pending_cwd_probe: Option<PendingCwdProbe>,
     last_sftp_sync_pane: Option<PaneId>,
+    auto_opened_transfer_ids: HashSet<app_kernel::SftpTransferId>,
 }
 
 impl AppState {
@@ -1068,6 +1167,10 @@ impl AppState {
                 .expect("bundled default Psychoscript plugins must always load"),
             auto_expect_notice: None,
             terminal_notice: None,
+            async_toasts: Vec::new(),
+            status_toast_resolved: None,
+            status_toast_non_loading_since: None,
+            status_toast_dismissed: false,
             window_focused: true,
             osc52_clipboard_policy: Osc52ClipboardPolicy::default(),
             desktop_notify_on_command_finish: true,
@@ -1076,6 +1179,7 @@ impl AppState {
             last_transport_error: None,
             host_transport_states: BTreeMap::new(),
             host_transport_errors: BTreeMap::new(),
+            host_connection_progress: BTreeMap::new(),
             vault_status: VaultStatusProjection {
                 lock_state: VaultLockState::Unlocked {
                     mode: VaultUnlockMode::Keyring,
@@ -1151,6 +1255,7 @@ impl AppState {
             osc7_capable_panes: HashSet::new(),
             pending_cwd_probe: None,
             last_sftp_sync_pane: layout.focused_pane_id,
+            auto_opened_transfer_ids: HashSet::new(),
         }
     }
 
@@ -1460,6 +1565,175 @@ impl AppState {
             .map(|probe| (probe.due_secs - now_secs).max(0.01))
     }
 
+    /// Creates or updates a keyed async Toast in place so the exact same Toast instance
+    /// transitions smoothly between `Loading` (persistent) and `Success`/`Error` (auto-dismiss).
+    pub fn upsert_async_toast(
+        &mut self,
+        slot: &'static str,
+        key: &'static str,
+        tone: ToastTone,
+        badge: impl Into<String>,
+        message: impl Into<String>,
+        now_secs: f64,
+    ) {
+        let settled_at_secs = if tone == ToastTone::Loading {
+            None
+        } else {
+            Some(now_secs)
+        };
+        let badge = badge.into();
+        let message = message.into();
+        if let Some(existing) = self.async_toasts.iter_mut().find(|e| e.slot == slot) {
+            existing.key = key;
+            existing.tone = tone;
+            existing.badge = badge;
+            existing.message = message;
+            existing.settled_at_secs = settled_at_secs;
+            return;
+        }
+        self.async_toasts.push(AsyncToastEntry {
+            slot,
+            key,
+            tone,
+            badge,
+            message,
+            settled_at_secs,
+        });
+    }
+
+    /// Dismisses a keyed async Toast slot (used by the Toast close button).
+    pub fn dismiss_async_toast(&mut self, slot: &str) -> bool {
+        let before = self.async_toasts.len();
+        self.async_toasts.retain(|entry| entry.slot != slot);
+        self.async_toasts.len() != before
+    }
+
+    /// Seconds until the earliest auto-dismissing Toast expires (`Loading` toasts stay resident
+    /// until transitioned to `Success`/`Error` or dismissed).
+    pub fn next_terminal_notice_wake_secs(&self, now_secs: f64) -> Option<f64> {
+        let mut min_rem: Option<f64> = None;
+        let mut consider = |created_at: f64| {
+            let rem = (TERMINAL_NOTICE_LIFETIME_SECS - (now_secs - created_at)).max(0.05);
+            min_rem = Some(match min_rem {
+                Some(cur) => cur.min(rem),
+                None => rem,
+            });
+        };
+        if let Some(notice) = self.terminal_notice.as_ref()
+            && notice.tone != TerminalNoticeTone::Loading
+        {
+            consider(notice.created_at_secs);
+        }
+        for toast in &self.async_toasts {
+            if toast.tone != ToastTone::Loading
+                && let Some(settled_at) = toast.settled_at_secs
+            {
+                consider(settled_at);
+            }
+        }
+        if let Some(rec) = self.shell_ui.recording_toast.as_ref() {
+            consider(rec.created_at_secs());
+        }
+        if let Some(ae) = self.auto_expect_notice.as_ref() {
+            consider(ae.triggered_at_secs);
+        }
+        if let Some(resolved) = self.status_toast_resolved.as_ref() {
+            consider(resolved.created_at_secs);
+        }
+        if let Some(since) = self.status_toast_non_loading_since
+            && !self.status_toast_dismissed
+        {
+            consider(since);
+        }
+        min_rem
+    }
+
+    /// Bounded wakeup cadence (`0.2s`) while any **Host** is actively establishing its initial SSH
+    /// connection so the in-pane elapsed timer updates smoothly without busy-spinning.
+    pub fn next_connecting_elapsed_wake_secs(&self) -> Option<f64> {
+        let active_connecting = self.host_connection_progress.values().any(|progress| {
+            !progress.has_ever_connected
+                && matches!(
+                    progress.step,
+                    LiveConnectStep::Dialing
+                        | LiveConnectStep::Authenticating
+                        | LiveConnectStep::OpeningPty
+                )
+        });
+        active_connecting.then_some(0.2)
+    }
+
+    /// Initializes or resets live connection progress for `host_id` so the Termius-style in-pane
+    /// connection view renders immediately before the terminal is shown.
+    pub fn begin_host_connection_progress(
+        &mut self,
+        host_id: HostId,
+        endpoint: String,
+        jump_label: Option<String>,
+        auth_hint: String,
+        now_secs: f64,
+    ) {
+        let has_ever_connected = self
+            .host_connection_progress
+            .get(&host_id)
+            .is_some_and(|p| p.has_ever_connected);
+        let mut progress = HostConnectionProgress {
+            started_at_secs: now_secs,
+            step: LiveConnectStep::Dialing,
+            endpoint: endpoint.clone(),
+            jump_label: jump_label.clone(),
+            auth_hint: auth_hint.clone(),
+            log_lines: Vec::new(),
+            has_ever_connected,
+        };
+        if let Some(jump) = jump_label.as_deref() {
+            progress.push_log(now_secs, format!("正在通过 {jump} 连接 {endpoint} ..."));
+        } else {
+            progress.push_log(now_secs, format!("正在建立到 {endpoint} 的 SSH 连接..."));
+        }
+        self.host_connection_progress.insert(host_id, progress);
+    }
+
+    /// Returns `true` when `pane_id` should display the Termius-style connection progress/error
+    /// view in place of its terminal viewport (before the first successful SSH connection, or
+    /// during explicit headless design scenes).
+    pub fn pane_shows_connection_canvas(
+        &self,
+        pane_id: PaneId,
+        summary: &app_kernel::PaneSummary,
+    ) -> bool {
+        if self.focused_pane_id == Some(pane_id)
+            && self.shell_ui.connection_stage.as_ref().is_some_and(|s| {
+                matches!(
+                    s,
+                    crate::ui_overlays::ConnectionUiStage::Connecting { .. }
+                        | crate::ui_overlays::ConnectionUiStage::Failed { .. }
+                )
+            })
+        {
+            return true;
+        }
+        if summary.is_local_transport() || summary.connected {
+            return false;
+        }
+        let has_ever_connected = self
+            .host_connection_progress
+            .get(&summary.host_id)
+            .is_some_and(|p| p.has_ever_connected);
+        if has_ever_connected {
+            return false;
+        }
+        let has_active_initial_progress = self
+            .host_connection_progress
+            .get(&summary.host_id)
+            .is_some_and(|p| !p.has_ever_connected);
+        let in_connecting_or_failed_state = matches!(
+            self.host_transport_states.get(&summary.host_id),
+            Some(TransportSessionState::Connecting | TransportSessionState::Disconnected)
+        );
+        has_active_initial_progress || in_connecting_or_failed_state
+    }
+
     /// Total backpressure drop counter aggregated across all live **Pane**s.
     pub fn total_backpressure_drops(&self) -> u64 {
         self.terminals
@@ -1630,6 +1904,27 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
     // While locked, drain and discard late backend events so SFTP UI state is never repopulated.
     if vault_unlocked {
         changed |= state.sftp.ingest(host);
+        let active_ids: HashSet<app_kernel::SftpTransferId> = state
+            .sftp
+            .active_transfers()
+            .into_iter()
+            .filter(|item| item.status.is_active())
+            .map(|item| item.id)
+            .collect();
+        state
+            .auto_opened_transfer_ids
+            .retain(|id| active_ids.contains(id));
+        let mut newly_active_transfer = false;
+        for id in active_ids {
+            if state.auto_opened_transfer_ids.insert(id) {
+                newly_active_transfer = true;
+            }
+        }
+        if newly_active_transfer {
+            state.shell_ui.metrics_popover_open = false;
+            state.shell_ui.transfer_popover_open = true;
+            changed = true;
+        }
         // Apply any probed terminal CWD updates immediately before Phase 2 (`Derive`) so
         // `PaneSummary.cwd` matches `SftpBrowserState::observed_pane_cwd` on the same tick
         // without marking the pane as OSC 7 capable.
@@ -1770,6 +2065,23 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
 
     for challenge in host.drain_auth_challenges() {
         if state.vault_status.lock_state.is_unlocked() {
+            let challenge_host_id = challenge.host_id;
+            let challenge_msg = match &challenge.kind {
+                ssh_core::AuthChallengeKind::HostKeyTofu { .. }
+                | ssh_core::AuthChallengeKind::HostKeyMismatch { .. } => "正在校验远端主机指纹...",
+                ssh_core::AuthChallengeKind::Passphrase { .. } => "等待输入私钥口令...",
+                ssh_core::AuthChallengeKind::KeyboardInteractive { .. } => "等待交互式身份验证...",
+                ssh_core::AuthChallengeKind::Totp => "等待动态验证码 (TOTP)...",
+                ssh_core::AuthChallengeKind::Fido2Touch { .. } => "等待硬件安全密钥触碰确认...",
+                ssh_core::AuthChallengeKind::Fido2Pin { .. } => "等待输入硬件安全密钥 PIN...",
+                _ => "等待身份验证确认...",
+            };
+            if let Some(progress) = state.host_connection_progress.get_mut(&challenge_host_id)
+                && !progress.has_ever_connected
+            {
+                progress.step = LiveConnectStep::Authenticating;
+                progress.push_log(frame.now_secs, challenge_msg);
+            }
             changed |= state.auth_dialog.enqueue(challenge);
         } else {
             let _ = challenge.reply.send(ssh_core::AuthResponse::Reject);
@@ -1827,15 +2139,55 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
                     ssh_target_pane,
                     next_state == TransportSessionState::Connected,
                 );
-                if next_state == TransportSessionState::Connected {
-                    state.host_transport_errors.remove(&host_id);
-                    if vault_unlocked && prev_state != Some(TransportSessionState::Connected) {
-                        arm_post_connect_bastion_for_host(state, host, host_id, ssh_target_pane);
+                match next_state {
+                    TransportSessionState::Connecting => {
+                        if let Some(progress) = state.host_connection_progress.get_mut(&host_id)
+                            && !progress.has_ever_connected
+                        {
+                            progress.step = LiveConnectStep::Dialing;
+                        }
                     }
+                    TransportSessionState::Connected => {
+                        state.host_transport_errors.remove(&host_id);
+                        if let Some(progress) = state.host_connection_progress.get_mut(&host_id) {
+                            if !progress.has_ever_connected {
+                                progress.step = LiveConnectStep::OpeningPty;
+                                progress.push_log(
+                                    frame.now_secs,
+                                    "传输通道已建立，正在分配远程终端...",
+                                );
+                            }
+                            progress.has_ever_connected = true;
+                        }
+                        if vault_unlocked && prev_state != Some(TransportSessionState::Connected) {
+                            arm_post_connect_bastion_for_host(
+                                state,
+                                host,
+                                host_id,
+                                ssh_target_pane,
+                            );
+                        }
+                    }
+                    TransportSessionState::Disconnected => {
+                        if let Some(progress) = state.host_connection_progress.get_mut(&host_id)
+                            && !progress.has_ever_connected
+                        {
+                            progress.step = LiveConnectStep::Failed;
+                            progress.push_log(frame.now_secs, "连接已中断");
+                        }
+                    }
+                    TransportSessionState::Reconnecting { .. } => {}
                 }
             }
             SshEvent::Error { host_id, message } => {
                 if vault_unlocked {
+                    let localized = ssh_core::localize_ssh_error_message(&message);
+                    if let Some(progress) = state.host_connection_progress.get_mut(&host_id)
+                        && !progress.has_ever_connected
+                    {
+                        progress.step = LiveConnectStep::Failed;
+                        progress.push_log(frame.now_secs, format!("错误：{localized}"));
+                    }
                     state.host_transport_errors.insert(host_id, message);
                 }
             }
@@ -1844,6 +2196,9 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
                     .host_transport_states
                     .insert(host_id, TransportSessionState::Connected);
                 state.host_transport_errors.remove(&host_id);
+                if let Some(progress) = state.host_connection_progress.get_mut(&host_id) {
+                    progress.has_ever_connected = true;
+                }
                 if let Some(pid) = pane_id {
                     host.set_pane_connected(pid, true);
                     if vault_unlocked {
@@ -1917,12 +2272,38 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         changed = true;
     }
 
-    changed |= sync_focused_transport_status(state, host);
+    changed |= sync_focused_transport_status(state, host, frame.now_secs);
 
     if let Some(reply) = host.poll_vault_sync()
         && vault_unlocked
     {
         state.shell_ui.vault_security.sync.complete(reply);
+        if let Some(err) = state.shell_ui.vault_security.sync.error.clone() {
+            state.upsert_async_toast(
+                ASYNC_TOAST_VAULT_SYNC_SLOT,
+                ASYNC_TOAST_VAULT_SYNC_KEY,
+                ToastTone::Error,
+                "凭据库同步",
+                err,
+                frame.now_secs,
+            );
+        } else {
+            let ok_msg = state
+                .shell_ui
+                .vault_security
+                .sync
+                .notice
+                .clone()
+                .unwrap_or_else(|| "凭据库同步完成".to_owned());
+            state.upsert_async_toast(
+                ASYNC_TOAST_VAULT_SYNC_SLOT,
+                ASYNC_TOAST_VAULT_SYNC_KEY,
+                ToastTone::Success,
+                "凭据库同步",
+                ok_msg,
+                frame.now_secs,
+            );
+        }
         changed = true;
     }
     if vault_unlocked {
@@ -1982,11 +2363,19 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         let completed = state.shell_ui.vault_security.pending_op.take();
         state.shell_ui.vault_security.clear_sensitive_inputs();
         if let Some(err) = state.vault_status.last_error.clone() {
-            state.shell_ui.vault_security.validation_error = Some(err);
+            state.shell_ui.vault_security.validation_error = Some(err.clone());
             state.shell_ui.vault_security.status_notice = None;
+            state.upsert_async_toast(
+                ASYNC_TOAST_VAULT_SECURITY_SLOT,
+                ASYNC_TOAST_VAULT_SECURITY_KEY,
+                ToastTone::Error,
+                "安全设置",
+                err,
+                frame.now_secs,
+            );
         } else {
             state.shell_ui.vault_security.validation_error = None;
-            state.shell_ui.vault_security.status_notice = completed.map(|op| {
+            let notice = completed.map(|op| {
                 match op {
                     crate::ui_overlays::VaultSecurityPendingOp::EnablePassword => {
                         "已启用主密码保护"
@@ -1998,6 +2387,17 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
                 }
                 .to_owned()
             });
+            if let Some(msg) = notice.clone() {
+                state.upsert_async_toast(
+                    ASYNC_TOAST_VAULT_SECURITY_SLOT,
+                    ASYNC_TOAST_VAULT_SECURITY_KEY,
+                    ToastTone::Success,
+                    "安全设置",
+                    msg,
+                    frame.now_secs,
+                );
+            }
+            state.shell_ui.vault_security.status_notice = notice;
         }
         changed = true;
     }
@@ -2006,7 +2406,15 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         let completed = state.shell_ui.vault_backup.pending_op.take();
         state.shell_ui.vault_backup.clear_sensitive_inputs();
         if let Some(err) = host.vault_last_backup_error() {
-            state.shell_ui.vault_backup.error = Some(err);
+            state.shell_ui.vault_backup.error = Some(err.clone());
+            state.upsert_async_toast(
+                ASYNC_TOAST_VAULT_BACKUP_SLOT,
+                ASYNC_TOAST_VAULT_BACKUP_KEY,
+                ToastTone::Error,
+                "凭据库备份",
+                err,
+                frame.now_secs,
+            );
         } else if let Some(op) = completed {
             let notice = match op {
                 crate::ui_overlays::VaultBackupPendingOp::Export { path } => {
@@ -2024,6 +2432,14 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
                     }
                 }
             };
+            state.upsert_async_toast(
+                ASYNC_TOAST_VAULT_BACKUP_SLOT,
+                ASYNC_TOAST_VAULT_BACKUP_KEY,
+                ToastTone::Success,
+                "凭据库备份",
+                notice.clone(),
+                frame.now_secs,
+            );
             state.shell_ui.vault_backup.close();
             state.shell_ui.vault_security.backup_error = None;
             state.shell_ui.vault_security.backup_notice = Some(notice);
@@ -2048,19 +2464,112 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         let keygen_in_flight = host.ssh_keygen_in_flight();
         if state.shell_ui.ssh_key_manager.keygen_in_flight != keygen_in_flight {
             state.shell_ui.ssh_key_manager.keygen_in_flight = keygen_in_flight;
-            if !keygen_in_flight {
+            if keygen_in_flight {
+                state.upsert_async_toast(
+                    ASYNC_TOAST_SSH_KEYGEN_SLOT,
+                    ASYNC_TOAST_SSH_KEYGEN_KEY,
+                    ToastTone::Loading,
+                    "生成密钥",
+                    "正在生成 Ed25519 SSH 密钥对...",
+                    frame.now_secs,
+                );
+            } else {
                 state.shell_ui.ssh_key_manager.clear_sensitive_inputs();
+                if let Some(err) = host.last_ssh_key_error() {
+                    state.upsert_async_toast(
+                        ASYNC_TOAST_SSH_KEYGEN_SLOT,
+                        ASYNC_TOAST_SSH_KEYGEN_KEY,
+                        ToastTone::Error,
+                        "生成密钥",
+                        err,
+                        frame.now_secs,
+                    );
+                } else {
+                    let msg = host
+                        .last_ssh_key_notice()
+                        .unwrap_or_else(|| "SSH 密钥对已生成".to_owned());
+                    state.upsert_async_toast(
+                        ASYNC_TOAST_SSH_KEYGEN_SLOT,
+                        ASYNC_TOAST_SSH_KEYGEN_KEY,
+                        ToastTone::Success,
+                        "生成密钥",
+                        msg,
+                        frame.now_secs,
+                    );
+                }
             }
             changed = true;
         }
         let deploy_in_flight = host.ssh_key_deploy_in_flight();
         if state.shell_ui.ssh_key_manager.deploy_in_flight != deploy_in_flight {
             state.shell_ui.ssh_key_manager.deploy_in_flight = deploy_in_flight;
+            if deploy_in_flight {
+                state.upsert_async_toast(
+                    ASYNC_TOAST_SSH_DEPLOY_SLOT,
+                    ASYNC_TOAST_SSH_DEPLOY_KEY,
+                    ToastTone::Loading,
+                    "部署公钥",
+                    "正在向远端主机部署 SSH 公钥...",
+                    frame.now_secs,
+                );
+            } else if let Some(err) = host.last_ssh_key_error() {
+                state.upsert_async_toast(
+                    ASYNC_TOAST_SSH_DEPLOY_SLOT,
+                    ASYNC_TOAST_SSH_DEPLOY_KEY,
+                    ToastTone::Error,
+                    "部署公钥",
+                    err,
+                    frame.now_secs,
+                );
+            } else {
+                let msg = host
+                    .last_ssh_key_notice()
+                    .unwrap_or_else(|| "SSH 公钥已部署至远端主机".to_owned());
+                state.upsert_async_toast(
+                    ASYNC_TOAST_SSH_DEPLOY_SLOT,
+                    ASYNC_TOAST_SSH_DEPLOY_KEY,
+                    ToastTone::Success,
+                    "部署公钥",
+                    msg,
+                    frame.now_secs,
+                );
+            }
             changed = true;
         }
         let known_hosts_in_flight = host.ssh_known_hosts_in_flight();
         if state.shell_ui.ssh_key_manager.known_hosts_in_flight != known_hosts_in_flight {
             state.shell_ui.ssh_key_manager.known_hosts_in_flight = known_hosts_in_flight;
+            if known_hosts_in_flight {
+                state.upsert_async_toast(
+                    ASYNC_TOAST_KNOWN_HOSTS_SLOT,
+                    ASYNC_TOAST_KNOWN_HOSTS_KEY,
+                    ToastTone::Loading,
+                    "信任主机",
+                    "正在更新 known_hosts 记录...",
+                    frame.now_secs,
+                );
+            } else if let Some(err) = host.last_known_hosts_error() {
+                state.upsert_async_toast(
+                    ASYNC_TOAST_KNOWN_HOSTS_SLOT,
+                    ASYNC_TOAST_KNOWN_HOSTS_KEY,
+                    ToastTone::Error,
+                    "信任主机",
+                    err,
+                    frame.now_secs,
+                );
+            } else {
+                let msg = host
+                    .last_known_hosts_notice()
+                    .unwrap_or_else(|| "known_hosts 记录已更新".to_owned());
+                state.upsert_async_toast(
+                    ASYNC_TOAST_KNOWN_HOSTS_SLOT,
+                    ASYNC_TOAST_KNOWN_HOSTS_KEY,
+                    ToastTone::Success,
+                    "信任主机",
+                    msg,
+                    frame.now_secs,
+                );
+            }
             changed = true;
         }
         let host_key_notice = host.last_ssh_key_notice();
@@ -2177,6 +2686,115 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
     }
     for update_ev in host.drain_update_events() {
         state.update_status.apply_event(&update_ev);
+        match &update_ev {
+            UpdateEvent::CheckStarted => {
+                state.upsert_async_toast(
+                    ASYNC_TOAST_UPDATER_SLOT,
+                    crate::ASYNC_LOADING_TOAST_KEY,
+                    ToastTone::Loading,
+                    "检查更新",
+                    "正在检查最新版本...",
+                    frame.now_secs,
+                );
+            }
+            UpdateEvent::DownloadProgress {
+                downloaded_bytes,
+                total_bytes,
+                ..
+            } => {
+                let msg = match total_bytes {
+                    Some(total) if *total > 0 => {
+                        let pct = ((*downloaded_bytes as f64 / *total as f64) * 100.0)
+                            .clamp(0.0, 100.0)
+                            .round() as u32;
+                        format!("正在下载更新包（{pct}%）...")
+                    }
+                    _ => "正在下载更新包...".to_owned(),
+                };
+                state.upsert_async_toast(
+                    ASYNC_TOAST_UPDATER_SLOT,
+                    crate::ASYNC_LOADING_TOAST_KEY,
+                    ToastTone::Loading,
+                    "下载更新",
+                    msg,
+                    frame.now_secs,
+                );
+            }
+            UpdateEvent::Verifying { .. } => {
+                state.upsert_async_toast(
+                    ASYNC_TOAST_UPDATER_SLOT,
+                    crate::ASYNC_LOADING_TOAST_KEY,
+                    ToastTone::Loading,
+                    "校验更新",
+                    "正在校验更新包完整性...",
+                    frame.now_secs,
+                );
+            }
+            UpdateEvent::UpToDate { .. } => {
+                if state
+                    .async_toasts
+                    .iter()
+                    .any(|t| t.slot == ASYNC_TOAST_UPDATER_SLOT)
+                {
+                    state.upsert_async_toast(
+                        ASYNC_TOAST_UPDATER_SLOT,
+                        crate::ASYNC_LOADING_TOAST_KEY,
+                        ToastTone::Success,
+                        "检查更新",
+                        "当前已是最新版本",
+                        frame.now_secs,
+                    );
+                }
+            }
+            UpdateEvent::UpdateAvailable {
+                version,
+                requires_launcher_upgrade,
+                ..
+            } => {
+                let (tone, badge, msg) = if *requires_launcher_upgrade {
+                    (
+                        ToastTone::Warning,
+                        "需要安装包更新",
+                        format!("发现新版本 v{version}，请前往设置使用安装包升级"),
+                    )
+                } else {
+                    (
+                        ToastTone::Success,
+                        "发现新版本",
+                        format!("发现新版本 v{version}，可在设置中下载更新"),
+                    )
+                };
+                state.upsert_async_toast(
+                    ASYNC_TOAST_UPDATER_SLOT,
+                    crate::ASYNC_LOADING_TOAST_KEY,
+                    tone,
+                    badge,
+                    msg,
+                    frame.now_secs,
+                );
+            }
+            UpdateEvent::StagedReady { version } => {
+                state.upsert_async_toast(
+                    ASYNC_TOAST_UPDATER_SLOT,
+                    crate::ASYNC_LOADING_TOAST_KEY,
+                    ToastTone::Success,
+                    "更新就绪",
+                    format!("版本 v{version} 已准备就绪，重启应用后生效"),
+                    frame.now_secs,
+                );
+            }
+            UpdateEvent::Failed { message } => {
+                state.upsert_async_toast(
+                    ASYNC_TOAST_UPDATER_SLOT,
+                    crate::ASYNC_LOADING_TOAST_KEY,
+                    ToastTone::Error,
+                    "更新失败",
+                    message.clone(),
+                    frame.now_secs,
+                );
+            }
+            UpdateEvent::RollbackDetected { .. } => {}
+        }
         TerminalHost::emit_event(host, AppEvent::UpdateEvent(update_ev));
         changed = true;
     }
@@ -2189,10 +2807,19 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
             PluginInstallerOutcome::Installed(info) => {
                 state.shell_ui.plugin_settings_ui.install_in_flight = false;
                 state.shell_ui.plugin_settings_ui.manager_error = None;
-                state.shell_ui.plugin_settings_ui.manager_notice = Some(format!(
+                let msg = format!(
                     "已安装扩展插件「{}」，请确认权限与 SHA-256 指纹后启用。",
                     info.name
-                ));
+                );
+                state.shell_ui.plugin_settings_ui.manager_notice = Some(msg.clone());
+                state.upsert_async_toast(
+                    ASYNC_TOAST_PLUGIN_INSTALLER_SLOT,
+                    ASYNC_TOAST_PLUGIN_INSTALLER_KEY,
+                    ToastTone::Success,
+                    "扩展插件",
+                    msg,
+                    frame.now_secs,
+                );
                 state
                     .shell_ui
                     .plugin_settings_ui
@@ -2211,8 +2838,16 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
             PluginInstallerOutcome::Uninstalled { plugin_id } => {
                 state.shell_ui.plugin_settings_ui.uninstall_in_flight = false;
                 state.shell_ui.plugin_settings_ui.manager_error = None;
-                state.shell_ui.plugin_settings_ui.manager_notice =
-                    Some(format!("已卸载扩展插件「{plugin_id}」。"));
+                let msg = format!("已卸载扩展插件「{plugin_id}」。");
+                state.shell_ui.plugin_settings_ui.manager_notice = Some(msg.clone());
+                state.upsert_async_toast(
+                    ASYNC_TOAST_PLUGIN_INSTALLER_SLOT,
+                    ASYNC_TOAST_PLUGIN_INSTALLER_KEY,
+                    ToastTone::Success,
+                    "扩展插件",
+                    msg,
+                    frame.now_secs,
+                );
                 if state
                     .shell_ui
                     .plugin_trust_dialog
@@ -2247,6 +2882,14 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
                 state.shell_ui.plugin_settings_ui.uninstall_in_flight = false;
                 state.shell_ui.plugin_settings_ui.manager_notice = None;
                 state.shell_ui.plugin_settings_ui.manager_error = Some(reason.clone());
+                state.upsert_async_toast(
+                    ASYNC_TOAST_PLUGIN_INSTALLER_SLOT,
+                    ASYNC_TOAST_PLUGIN_INSTALLER_KEY,
+                    ToastTone::Error,
+                    "扩展插件",
+                    reason.clone(),
+                    frame.now_secs,
+                );
                 TerminalHost::emit_event(
                     host,
                     AppEvent::PluginOperationFailed { plugin_id, reason },
@@ -2329,12 +2972,44 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
             let limits = state.plugin_runtime.vm_limits();
             changed |= host.sync_host_providers(providers, limits);
         }
-        changed |= host.ingest_host_providers();
+        if host.ingest_host_providers() {
+            changed = true;
+            if state
+                .async_toasts
+                .iter()
+                .any(|t| t.slot == ASYNC_TOAST_HOST_PROVIDERS_SLOT && t.tone == ToastTone::Loading)
+            {
+                let statuses = host.host_provider_statuses();
+                let failed_msg = statuses.iter().find_map(|s| s.last_error.clone());
+                let any_ok = statuses.iter().any(|s| s.last_error.is_none());
+                if let Some(err) = failed_msg
+                    && !any_ok
+                {
+                    state.upsert_async_toast(
+                        ASYNC_TOAST_HOST_PROVIDERS_SLOT,
+                        ASYNC_TOAST_HOST_PROVIDERS_KEY,
+                        ToastTone::Error,
+                        "主机同步",
+                        err,
+                        frame.now_secs,
+                    );
+                } else {
+                    state.upsert_async_toast(
+                        ASYNC_TOAST_HOST_PROVIDERS_SLOT,
+                        ASYNC_TOAST_HOST_PROVIDERS_KEY,
+                        ToastTone::Success,
+                        "主机同步",
+                        "外部主机来源已刷新",
+                        frame.now_secs,
+                    );
+                }
+            }
+        }
     }
     changed
 }
 
-fn sync_focused_transport_status(state: &mut AppState, host: &dyn TickHost) -> bool {
+fn sync_focused_transport_status(state: &mut AppState, host: &dyn TickHost, now_secs: f64) -> bool {
     let Some(focused_pane) = state.focused_pane_id.or_else(|| host.focused_pane()) else {
         return false;
     };
@@ -2347,7 +3022,44 @@ fn sync_focused_transport_status(state: &mut AppState, host: &dyn TickHost) -> b
         None => state.transport_state,
     };
     let next_err = state.host_transport_errors.get(&summary.host_id).cloned();
-    let changed = state.transport_state != next_state || state.last_transport_error != next_err;
+    let prev_state = state.transport_state;
+    let prev_err = state.last_transport_error.clone();
+    let changed = prev_state != next_state || prev_err != next_err;
+    if changed {
+        match next_state {
+            TransportSessionState::Connecting | TransportSessionState::Reconnecting { .. } => {
+                state.status_toast_dismissed = false;
+                state.status_toast_non_loading_since = None;
+                state.status_toast_resolved = None;
+            }
+            TransportSessionState::Connected => {
+                state.status_toast_non_loading_since = None;
+                if matches!(prev_state, TransportSessionState::Reconnecting { .. }) {
+                    state.status_toast_dismissed = false;
+                    state.status_toast_resolved = Some(StatusToastResolved {
+                        tone: ToastTone::Success,
+                        badge: "已重连".to_owned(),
+                        message: "SSH 连接已恢复".to_owned(),
+                        created_at_secs: now_secs,
+                    });
+                }
+            }
+            TransportSessionState::Disconnected => {
+                state.status_toast_resolved = None;
+                state.status_toast_dismissed = false;
+                state.status_toast_non_loading_since = Some(now_secs);
+            }
+        }
+        if next_err.is_some()
+            && !matches!(
+                next_state,
+                TransportSessionState::Connecting | TransportSessionState::Reconnecting { .. }
+            )
+        {
+            state.status_toast_dismissed = false;
+            state.status_toast_non_loading_since = Some(now_secs);
+        }
+    }
     state.transport_state = next_state;
     state.last_transport_error = next_err;
     changed
@@ -2390,7 +3102,7 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
     let effective_dark = state.shell_ui.theme_mode.resolve(frame.dark);
     changed |= derive_active_environment_tokens(state, host, effective_dark);
 
-    changed |= sync_focused_transport_status(state, host);
+    changed |= sync_focused_transport_status(state, host, frame.now_secs);
 
     if state.vault_status.lock_state.is_unlocked() {
         changed |= sync_plugin_commands(state, host);
@@ -2441,9 +3153,46 @@ pub fn phase_derive(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         changed |= sync_visible_plugin_hover_cards(state, host);
     }
     if let Some(notice) = state.terminal_notice.as_ref()
+        && notice.tone != TerminalNoticeTone::Loading
         && frame.now_secs - notice.created_at_secs >= TERMINAL_NOTICE_LIFETIME_SECS
     {
         state.terminal_notice = None;
+        changed = true;
+    }
+    let before_async_toasts = state.async_toasts.len();
+    state.async_toasts.retain(|entry| {
+        entry.tone == ToastTone::Loading
+            || entry
+                .settled_at_secs
+                .is_none_or(|t| frame.now_secs - t < TERMINAL_NOTICE_LIFETIME_SECS)
+    });
+    if state.async_toasts.len() != before_async_toasts {
+        changed = true;
+    }
+    if let Some(rec) = state.shell_ui.recording_toast.as_ref()
+        && frame.now_secs - rec.created_at_secs() >= TERMINAL_NOTICE_LIFETIME_SECS
+    {
+        state.shell_ui.recording_toast = None;
+        changed = true;
+    }
+    if let Some(ae) = state.auto_expect_notice.as_ref()
+        && frame.now_secs - ae.triggered_at_secs >= TERMINAL_NOTICE_LIFETIME_SECS
+    {
+        state.auto_expect_notice = None;
+        changed = true;
+    }
+    if let Some(resolved) = state.status_toast_resolved.as_ref()
+        && frame.now_secs - resolved.created_at_secs >= TERMINAL_NOTICE_LIFETIME_SECS
+    {
+        state.status_toast_resolved = None;
+        changed = true;
+    }
+    if let Some(since) = state.status_toast_non_loading_since
+        && !state.status_toast_dismissed
+        && frame.now_secs - since >= TERMINAL_NOTICE_LIFETIME_SECS
+    {
+        state.status_toast_dismissed = true;
+        state.status_toast_non_loading_since = None;
         changed = true;
     }
     state.plugin_derive_dirty = false;
@@ -2480,8 +3229,22 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
     let pending_adjacent = std::mem::take(&mut state.pending_adjacent_opens);
     if state.vault_status.lock_state.is_unlocked() {
         for opened in pending_adjacent {
+            let (badge, ok_msg) = match opened.kind {
+                AdjacentTransportKind::Container => ("容器终端", "容器终端已连接"),
+                AdjacentTransportKind::Serial => ("串口终端", "串口终端已连接"),
+            };
             match opened.outcome {
-                Ok(out) => changed |= apply_adjacent_terminal_tab_opened(state, host, out),
+                Ok(out) => {
+                    changed |= apply_adjacent_terminal_tab_opened(state, host, out);
+                    state.upsert_async_toast(
+                        ASYNC_TOAST_ADJACENT_SLOT,
+                        ASYNC_TOAST_ADJACENT_KEY,
+                        ToastTone::Success,
+                        badge,
+                        ok_msg,
+                        frame.now_secs,
+                    );
+                }
                 Err(err) => {
                     let mode = match opened.kind {
                         AdjacentTransportKind::Container => {
@@ -2497,8 +3260,16 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                         );
                     }
                     if let Some(modal) = state.shell_ui.adjacent_session.as_mut() {
-                        modal.error = Some(err);
+                        modal.error = Some(err.clone());
                     }
+                    state.upsert_async_toast(
+                        ASYNC_TOAST_ADJACENT_SLOT,
+                        ASYNC_TOAST_ADJACENT_KEY,
+                        ToastTone::Error,
+                        badge,
+                        err,
+                        frame.now_secs,
+                    );
                     changed = true;
                 }
             }
@@ -3453,11 +4224,29 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 if vault_unlocked {
                     host.record_vault_activity(frame.now_secs);
                     match host.open_container_exec_tab(config) {
-                        Ok(()) => {}
+                        Ok(()) => {
+                            state.upsert_async_toast(
+                                ASYNC_TOAST_ADJACENT_SLOT,
+                                ASYNC_TOAST_ADJACENT_KEY,
+                                ToastTone::Loading,
+                                "容器终端",
+                                "正在连接容器终端...",
+                                frame.now_secs,
+                            );
+                            changed = true;
+                        }
                         Err(err) => {
                             if let Some(modal) = state.shell_ui.adjacent_session.as_mut() {
-                                modal.error = Some(err);
+                                modal.error = Some(err.clone());
                             }
+                            state.upsert_async_toast(
+                                ASYNC_TOAST_ADJACENT_SLOT,
+                                ASYNC_TOAST_ADJACENT_KEY,
+                                ToastTone::Error,
+                                "容器终端",
+                                err,
+                                frame.now_secs,
+                            );
                             changed = true;
                         }
                     }
@@ -3467,11 +4256,29 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 if vault_unlocked {
                     host.record_vault_activity(frame.now_secs);
                     match host.open_serial_tab(config) {
-                        Ok(()) => {}
+                        Ok(()) => {
+                            state.upsert_async_toast(
+                                ASYNC_TOAST_ADJACENT_SLOT,
+                                ASYNC_TOAST_ADJACENT_KEY,
+                                ToastTone::Loading,
+                                "串口终端",
+                                "正在打开串口连接...",
+                                frame.now_secs,
+                            );
+                            changed = true;
+                        }
                         Err(err) => {
                             if let Some(modal) = state.shell_ui.adjacent_session.as_mut() {
-                                modal.error = Some(err);
+                                modal.error = Some(err.clone());
                             }
+                            state.upsert_async_toast(
+                                ASYNC_TOAST_ADJACENT_SLOT,
+                                ASYNC_TOAST_ADJACENT_KEY,
+                                ToastTone::Error,
+                                "串口终端",
+                                err,
+                                frame.now_secs,
+                            );
                             changed = true;
                         }
                     }
@@ -3481,7 +4288,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                 let form = &mut state.shell_ui.vault_security.sync;
                 if !form.busy && state.vault_status.lock_state.is_unlocked() {
                     let persisted = form.persisted_target();
-                    match form.request(test) {
+                    let sync_res = match form.request(test) {
                         Ok(request) => {
                             // Persist non-secret sync target BEFORE starting the sync worker so
                             // `current_data_mut()` never cancels the newly spawned sync job.
@@ -3493,11 +4300,45 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
                                     form.busy = true;
                                     form.error = None;
                                     form.notice = None;
+                                    Ok(())
                                 }
-                                Err(e) => form.error = Some(e),
+                                Err(e) => {
+                                    form.error = Some(e.clone());
+                                    Err(e)
+                                }
                             }
                         }
-                        Err(e) => form.error = Some(e),
+                        Err(e) => {
+                            form.error = Some(e.clone());
+                            Err(e)
+                        }
+                    };
+                    match sync_res {
+                        Ok(()) => {
+                            let msg = if test {
+                                "正在测试凭据库同步连接..."
+                            } else {
+                                "正在同步加密凭据库..."
+                            };
+                            state.upsert_async_toast(
+                                ASYNC_TOAST_VAULT_SYNC_SLOT,
+                                ASYNC_TOAST_VAULT_SYNC_KEY,
+                                ToastTone::Loading,
+                                "凭据库同步",
+                                msg,
+                                frame.now_secs,
+                            );
+                        }
+                        Err(err) => {
+                            state.upsert_async_toast(
+                                ASYNC_TOAST_VAULT_SYNC_SLOT,
+                                ASYNC_TOAST_VAULT_SYNC_KEY,
+                                ToastTone::Error,
+                                "凭据库同步",
+                                err,
+                                frame.now_secs,
+                            );
+                        }
                     }
                     changed = true;
                 }
@@ -3564,7 +4405,7 @@ fn drain_commands(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameCt
             break;
         }
         changed = true;
-        changed |= sync_post_command_dependents(state, host, frame.dark);
+        changed |= sync_post_command_dependents(state, host, frame);
     }
     changed
 }
@@ -3572,11 +4413,15 @@ fn drain_commands(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameCt
 /// Phase 3 (`React`): applies app-level command side effects that must settle within the same
 /// frame. Feature projections (`SFTP`, `Metrics`) are intentionally NOT derived here; the next
 /// frame's `phase_derive` computes them exactly once (`CODING_STANDARDS.md` §1).
-fn sync_post_command_dependents(state: &mut AppState, host: &mut dyn TickHost, dark: bool) -> bool {
+fn sync_post_command_dependents(
+    state: &mut AppState,
+    host: &mut dyn TickHost,
+    frame: &FrameCtx,
+) -> bool {
     let mut changed = false;
-    let effective_dark = state.shell_ui.theme_mode.resolve(dark);
+    let effective_dark = state.shell_ui.theme_mode.resolve(frame.dark);
     changed |= derive_active_environment_tokens(state, host, effective_dark);
-    changed |= sync_focused_transport_status(state, host);
+    changed |= sync_focused_transport_status(state, host, frame.now_secs);
     changed |= reconcile_auto_expect_output_streaming(state, host);
     changed
 }
@@ -4371,6 +5216,7 @@ fn reset_ui_on_vault_lock(state: &mut AppState) {
     state.pending_adjacent_opens.clear();
     state.pending_pty_outbound.clear();
     state.host_transport_errors.clear();
+    state.host_connection_progress.clear();
     state.last_transport_error = None;
     state.tmux_sync_pending = false;
     state.shell_ui.client_import.reset_on_vault_lock();
@@ -4398,6 +5244,11 @@ fn reset_ui_on_vault_lock(state: &mut AppState) {
     state.ai_assistant.reset_on_vault_lock();
     state.shell_ui.recording_toast = None;
     state.shell_ui.update_restart_confirm = None;
+    state.async_toasts.clear();
+    state.status_toast_resolved = None;
+    state.status_toast_non_loading_since = None;
+    state.status_toast_dismissed = false;
+    state.auto_opened_transfer_ids.clear();
     state.osc7_capable_panes.clear();
     state.pending_cwd_probe = None;
     state.last_sftp_sync_pane = None;
@@ -4650,10 +5501,52 @@ fn apply_adjacent_terminal_tab_opened(
     true
 }
 
+fn begin_host_progress_from_host(
+    state: &mut AppState,
+    host: &dyn TickHost,
+    host_id: HostId,
+    now_secs: f64,
+) {
+    let summary = host
+        .host_summaries()
+        .into_iter()
+        .find(|h| h.host_id == host_id);
+    let (endpoint, jump_label, auth_hint) = match summary {
+        Some(h) => {
+            let user = h
+                .user
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .unwrap_or("root");
+            let ep = format!("{user}@{}:{}", h.hostname, h.port);
+            let jump = if !h.jump_chain.is_empty() {
+                Some(h.jump_chain.join(" → "))
+            } else if h.proxy.mode != app_kernel::HostProxyMode::Direct {
+                Some(h.proxy.display_label())
+            } else {
+                None
+            };
+            let auth = match h.auth_mode {
+                app_kernel::HostAuthMode::Password => "密码认证",
+                app_kernel::HostAuthMode::PrivateKey => "私钥认证",
+                app_kernel::HostAuthMode::PasswordPrompt => "询问密码",
+                app_kernel::HostAuthMode::Fido2 => "硬件安全密钥",
+                app_kernel::HostAuthMode::Agent => "SSH Agent",
+            }
+            .to_owned();
+            (ep, jump, auth)
+        }
+        None => (format!("Host #{}", host_id.0), None, "SSH 认证".to_owned()),
+    };
+    state.begin_host_connection_progress(host_id, endpoint, jump_label, auth_hint, now_secs);
+}
+
 fn apply_opened_host_pane(
     state: &mut AppState,
     host: &mut dyn TickHost,
     out: OpenHostPaneOutcome,
+    now_secs: f64,
 ) -> bool {
     let visible = host.workspace_summary().active_tab_id == out.tab_id;
     let appearance = state.terminal_appearance.clone();
@@ -4677,10 +5570,17 @@ fn apply_opened_host_pane(
     host.mark_layout_dirty();
     state.shell_ui.launch_mode = false;
     state.shell_ui.connection_stage = None;
+    state.host_transport_errors.remove(&out.host_id);
     state
         .host_transport_states
         .entry(out.host_id)
         .or_insert(TransportSessionState::Connecting);
+    if !host
+        .pane_summary(out.pane_id)
+        .is_some_and(|s| s.connected || s.is_local_transport())
+    {
+        begin_host_progress_from_host(state, host, out.host_id, now_secs);
+    }
     if out.created_tab {
         init_new_tab_right_drawer(state, host, out.tab_id);
         TerminalHost::emit_event(
@@ -4709,6 +5609,7 @@ fn apply_opened_host_pane(
             pane_id: out.pane_id,
             path,
             copied: false,
+            created_at_secs: now_secs,
         });
     }
     TerminalHost::emit_event(
@@ -4759,7 +5660,7 @@ fn handle_sftp_tail_follow(
         None => match host.open_host_pane(host_id, OpenHostTarget::NewTab) {
             Ok(out) => {
                 let new_pane_id = out.pane_id;
-                apply_opened_host_pane(state, host, out);
+                apply_opened_host_pane(state, host, out, now_secs);
                 new_pane_id
             }
             Err(reason) => {
@@ -4855,7 +5756,7 @@ fn handle_sftp_cd_in_terminal(
         None => match host.open_host_pane(host_id, OpenHostTarget::NewTab) {
             Ok(out) => {
                 let new_pane_id = out.pane_id;
-                apply_opened_host_pane(state, host, out);
+                apply_opened_host_pane(state, host, out, now_secs);
                 new_pane_id
             }
             Err(reason) => {
@@ -5676,7 +6577,7 @@ fn route_command(
         }
         AppCommand::OpenHostPane { host_id, target } => {
             match host.open_host_pane(host_id, target) {
-                Ok(out) => apply_opened_host_pane(state, host, out),
+                Ok(out) => apply_opened_host_pane(state, host, out, now_secs),
                 Err(reason) => {
                     TerminalHost::emit_event(
                         host,
@@ -5834,6 +6735,7 @@ fn route_command(
                             pane_id,
                             path: next_path,
                             copied: false,
+                            created_at_secs: now_secs,
                         });
                 } else if let Some(saved_path) = prev_path {
                     state.shell_ui.recording_toast =
@@ -5841,6 +6743,7 @@ fn route_command(
                             pane_id,
                             path: saved_path,
                             copied: false,
+                            created_at_secs: now_secs,
                         });
                 }
             }
@@ -5934,6 +6837,14 @@ fn route_command(
                         state.shell_ui.vault_security.pending_op = Some(op);
                         state.shell_ui.vault_security.validation_error = None;
                         state.shell_ui.vault_security.status_notice = None;
+                        state.upsert_async_toast(
+                            ASYNC_TOAST_VAULT_SECURITY_SLOT,
+                            ASYNC_TOAST_VAULT_SECURITY_KEY,
+                            ToastTone::Loading,
+                            "安全设置",
+                            "正在更新凭据库保护方式...",
+                            now_secs,
+                        );
                     }
                 } else {
                     state.shell_ui.vault_security.in_flight = false;
@@ -5947,11 +6858,27 @@ fn route_command(
             if let Some(op) = pending_backup_op {
                 if host.vault_backup_in_flight() {
                     if handled {
+                        let loading_msg = match &op {
+                            crate::ui_overlays::VaultBackupPendingOp::Export { .. } => {
+                                "正在导出加密凭据库备份..."
+                            }
+                            crate::ui_overlays::VaultBackupPendingOp::Import { .. } => {
+                                "正在导入加密凭据库备份..."
+                            }
+                        };
                         state.shell_ui.vault_backup.in_flight = true;
                         state.shell_ui.vault_backup.pending_op = Some(op);
                         state.shell_ui.vault_backup.error = None;
                         state.shell_ui.vault_security.backup_notice = None;
                         state.shell_ui.vault_security.backup_error = None;
+                        state.upsert_async_toast(
+                            ASYNC_TOAST_VAULT_BACKUP_SLOT,
+                            ASYNC_TOAST_VAULT_BACKUP_KEY,
+                            ToastTone::Loading,
+                            "凭据库备份",
+                            loading_msg,
+                            now_secs,
+                        );
                     }
                 } else {
                     state.shell_ui.vault_backup.in_flight = false;
@@ -6158,7 +7085,20 @@ fn route_command(
                 }
                 other => other,
             };
+            let opens_transfer_popover = matches!(
+                cmd,
+                AppCommand::SftpUploadFiles { .. }
+                    | AppCommand::SftpDownloadFile { .. }
+                    | AppCommand::SftpDownloadDir { .. }
+                    | AppCommand::SftpTransferHostToHost { .. }
+                    | AppCommand::SftpResumeTransfer { .. }
+                    | AppCommand::SftpDownloadDirArchive { .. }
+            );
             let accepted = host.handle_sftp_command(cmd);
+            if accepted && opens_transfer_popover {
+                state.shell_ui.metrics_popover_open = false;
+                state.shell_ui.transfer_popover_open = true;
+            }
             if accepted && let Some((host_id, exec_dry_run, diff_rel)) = post_dispatch_sync_note {
                 if let Some(dry_run) = exec_dry_run {
                     state.sftp.note_sync_executing(host_id, dry_run);
@@ -6326,6 +7266,12 @@ fn route_command(
                                 .host_transport_states
                                 .entry(host_id)
                                 .or_insert(TransportSessionState::Connecting);
+                            if !host
+                                .pane_summary(pane_id)
+                                .is_some_and(|s| s.connected || s.is_local_transport())
+                            {
+                                begin_host_progress_from_host(state, host, host_id, now_secs);
+                            }
                         }
                         let _ = ensure_pane_read_only_lock(state, host, pane_id);
                     }
@@ -6609,6 +7555,17 @@ fn route_command(
         AppCommand::AiClearConversation => clear_ai_conversation_and_cancel_inflight(state, host),
         AppCommand::ReconnectHost { host_id } => {
             state.manual_reconnect_count = state.manual_reconnect_count.saturating_add(1);
+            state.host_transport_errors.remove(&host_id);
+            if let Some(progress) = state.host_connection_progress.get_mut(&host_id)
+                && !progress.has_ever_connected
+            {
+                progress.started_at_secs = now_secs;
+                progress.step = LiveConnectStep::Dialing;
+                progress.push_log(now_secs, "正在重试 SSH 连接...");
+                state
+                    .host_transport_states
+                    .insert(host_id, TransportSessionState::Connecting);
+            }
             let _ = host.trigger_manual_reconnect(host_id);
             TerminalHost::emit_event(host, AppEvent::HostReconnectRequested { host_id });
             true
@@ -7029,6 +7986,14 @@ fn route_command(
             state.shell_ui.plugin_settings_ui.manager_notice = None;
             if host.submit_plugin_install(source_path, user_plugins_dir) {
                 state.shell_ui.plugin_settings_ui.install_in_flight = true;
+                state.upsert_async_toast(
+                    ASYNC_TOAST_PLUGIN_INSTALLER_SLOT,
+                    ASYNC_TOAST_PLUGIN_INSTALLER_KEY,
+                    ToastTone::Loading,
+                    "扩展插件",
+                    "正在安装扩展插件...",
+                    now_secs,
+                );
                 true
             } else {
                 let reason = "无法提交后台插件安装任务，请稍后重试。".to_owned();
@@ -7081,6 +8046,14 @@ fn route_command(
             state.shell_ui.plugin_settings_ui.manager_notice = None;
             if host.submit_plugin_uninstall(plugin_id.clone(), user_plugins_dir) {
                 state.shell_ui.plugin_settings_ui.uninstall_in_flight = true;
+                state.upsert_async_toast(
+                    ASYNC_TOAST_PLUGIN_INSTALLER_SLOT,
+                    ASYNC_TOAST_PLUGIN_INSTALLER_KEY,
+                    ToastTone::Loading,
+                    "扩展插件",
+                    format!("正在卸载扩展插件「{plugin_id}」..."),
+                    now_secs,
+                );
                 true
             } else {
                 let reason = "无法提交后台插件卸载任务，请稍后重试。".to_owned();
@@ -7103,7 +8076,18 @@ fn route_command(
         AppCommand::RefreshHostProviders => {
             let providers = state.plugin_runtime.trusted_host_provider_inputs();
             let limits = state.plugin_runtime.vm_limits();
-            host.trigger_host_provider_refresh(providers, limits)
+            let started = host.trigger_host_provider_refresh(providers, limits);
+            if started {
+                state.upsert_async_toast(
+                    ASYNC_TOAST_HOST_PROVIDERS_SLOT,
+                    ASYNC_TOAST_HOST_PROVIDERS_KEY,
+                    ToastTone::Loading,
+                    "主机同步",
+                    "正在刷新外部主机来源...",
+                    now_secs,
+                );
+            }
+            started
         }
         AppCommand::PromoteProviderHostToVault { host_id } => {
             match host.promote_provider_host_to_vault(host_id) {
@@ -7144,9 +8128,33 @@ fn route_command(
             let next = state.terminal_appearance.apply_zoom(op);
             apply_terminal_appearance_command(state, host, next, now_secs)
         }
-        AppCommand::CheckForUpdates => host.handle_update_command(AppCommand::CheckForUpdates),
+        AppCommand::CheckForUpdates => {
+            let started = host.handle_update_command(AppCommand::CheckForUpdates);
+            if started {
+                state.upsert_async_toast(
+                    ASYNC_TOAST_UPDATER_SLOT,
+                    crate::ASYNC_LOADING_TOAST_KEY,
+                    ToastTone::Loading,
+                    "检查更新",
+                    "正在检查最新版本...",
+                    now_secs,
+                );
+            }
+            started
+        }
         AppCommand::DownloadAvailableUpdate => {
-            host.handle_update_command(AppCommand::DownloadAvailableUpdate)
+            let started = host.handle_update_command(AppCommand::DownloadAvailableUpdate);
+            if started {
+                state.upsert_async_toast(
+                    ASYNC_TOAST_UPDATER_SLOT,
+                    crate::ASYNC_LOADING_TOAST_KEY,
+                    ToastTone::Loading,
+                    "下载更新",
+                    "正在下载更新包...",
+                    now_secs,
+                );
+            }
+            started
         }
         AppCommand::SkipUpdateVersion { version } => {
             let trimmed = version.trim().to_owned();

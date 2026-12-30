@@ -45,11 +45,13 @@ pub use view::{
     SFTP_SYNC_DELETE_SWITCH_KEY, SFTP_SYNC_DIALOG_KEY, SFTP_SYNC_DIALOG_PANEL_KEY,
     SFTP_SYNC_DIFF_VIEW_KEY, SFTP_SYNC_DRY_RUN_BTN_KEY, SFTP_SYNC_ERROR_KEY,
     SFTP_SYNC_EXECUTE_BTN_KEY, SFTP_SYNC_REPORT_KEY, SFTP_SYNC_SUMMARY_KEY,
-    SFTP_TRANSFER_CLEAR_BTN_KEY, SFTP_TRANSFER_QUEUE_KEY, SFTP_UP_BTN_KEY, SftpContextHandler,
-    SftpContextTarget, build_sftp_chmod_overlay, build_sftp_diff_overlay, build_sftp_panel,
+    SFTP_TRANSFER_CLEAR_BTN_KEY, SFTP_TRANSFER_FOOTER_BTN_KEY, SFTP_TRANSFER_POPOVER_KEY,
+    SFTP_TRANSFER_QUEUE_KEY, SFTP_UP_BTN_KEY, SftpContextHandler, SftpContextTarget,
+    build_sftp_chmod_overlay, build_sftp_diff_overlay, build_sftp_panel,
     build_sftp_panel_with_context, build_sftp_preview_overlay,
-    build_sftp_sync_delete_confirm_overlay, build_sftp_sync_overlay, sftp_chmod_bit_key,
-    sftp_peer_host_btn_key, sftp_sync_delete_path_key, sftp_sync_entry_key,
+    build_sftp_sync_delete_confirm_overlay, build_sftp_sync_overlay, build_transfer_footer_trigger,
+    build_transfer_popover, sftp_chmod_bit_key, sftp_peer_host_btn_key, sftp_sync_delete_path_key,
+    sftp_sync_entry_key,
 };
 
 /// Secondary pane target when dual-pane SFTP mode is enabled (Local <-> Remote or Host A <-> Host B).

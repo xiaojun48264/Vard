@@ -1060,7 +1060,7 @@ fn selection_popover_redesign_geometry_and_theme_polish_in_dark_and_light() {
             "popover must stay inside the viewport: {body:?}"
         );
         assert!(
-            card[0] >= 400.0 && card[1] >= 150.0 && card[1] <= 210.0,
+            card[0] >= 400.0 && card[1] >= 120.0 && card[1] <= 210.0,
             "popover should hang close below the selected terminal row: dark={dark}, card={card:?}"
         );
 
