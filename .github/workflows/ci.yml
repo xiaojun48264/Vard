@@ -27,9 +27,10 @@ jobs:
           - name: Windows (x86_64-pc-windows-msvc)
             os: windows-latest
             target: x86_64-pc-windows-msvc
-          - name: macOS (aarch64-apple-darwin)
-            os: macos-latest
-            target: aarch64-apple-darwin
+          # Temporarily disabled due to GitHub-hosted macOS arm64 runner capacity timeouts.
+          # - name: macOS (aarch64-apple-darwin)
+          #   os: macos-latest
+          #   target: aarch64-apple-darwin
           - name: Linux (x86_64-unknown-linux-gnu)
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu

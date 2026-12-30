@@ -39,10 +39,12 @@ jobs:
             os: windows-latest
             target: x86_64-pc-windows-msvc
             artifact: dist-windows-x86_64
-          - name: macOS (arm64)
-            os: macos-latest
-            target: aarch64-apple-darwin
-            artifact: dist-macos-arm64
+          # Temporarily disabled due to GitHub-hosted macOS arm64 runner capacity timeouts.
+          # Re-enable this entry (and restore `--require-all-targets` below) when macOS builds are wanted.
+          # - name: macOS (arm64)
+          #   os: macos-latest
+          #   target: aarch64-apple-darwin
+          #   artifact: dist-macos-arm64
           - name: Linux (x86_64)
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
@@ -265,6 +267,7 @@ jobs:
       - name: Generate canonical latest.json update manifest
         run: |
           set -euo pipefail
+          # `--require-all-targets` is omitted while macOS is temporarily excluded from the matrix.
           node scripts/release-manifest.mjs generate \
             --assets-dir release-assets \
             --version "${{ steps.meta.outputs.version }}" \
@@ -272,7 +275,6 @@ jobs:
             --base-url "https://github.com/${{ github.repository }}/releases/download/${{ steps.meta.outputs.tag }}" \
             --checksums release-assets/SHA256SUMS.txt \
             --release-notes-file release-notes.md \
-            --require-all-targets \
             --out release-assets/latest.json
           cat release-assets/latest.json
 
