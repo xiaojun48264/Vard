@@ -124,6 +124,14 @@ $artifacts = @($zipPath, $runtimeZipPath)
 
 if (-not $SkipInstaller) {
     $makensis = Get-Command makensis -ErrorAction SilentlyContinue
+    if (-not $makensis) {
+        foreach ($candidate in @("C:\Program Files (x86)\NSIS\makensis.exe", "C:\Program Files\NSIS\makensis.exe")) {
+            if (Test-Path $candidate) {
+                $makensis = Get-Command $candidate -ErrorAction SilentlyContinue
+                break
+            }
+        }
+    }
     if ($makensis) {
         $setupExe = Join-Path $outRoot "$bundleName-setup.exe"
         $icoPath = Join-Path $RepoRoot "assets\brand\vard.ico"

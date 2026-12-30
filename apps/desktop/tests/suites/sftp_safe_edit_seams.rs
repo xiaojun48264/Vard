@@ -717,8 +717,13 @@ fn desktop_host_drop_cleans_up_remaining_safe_edit_temp_directories() {
     assert!(local_path.exists());
     assert!(session_dir.exists());
 
-    // Dropping DesktopApp / DesktopHost must delete all remaining safe-edit temp files & dirs!
+    // Dropping DesktopApp / DesktopHost must non-blockingly delete all remaining safe-edit temp
+    // files & dirs on a detached cleanup thread without blocking the UI thread.
     drop(app);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while (local_path.exists() || session_dir.exists()) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     assert!(
         !local_path.exists(),
         "DesktopHost::drop must delete active safe-edit temp file"

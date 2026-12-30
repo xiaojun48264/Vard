@@ -226,9 +226,11 @@ impl DesktopSftpRuntime {
     }
 
     /// Non-blockingly closes and cleans up all safe-edit sessions during app shutdown.
+    ///
+    /// Passes `None` for the Tokio handle so directory removal runs on a detached OS thread
+    /// rather than being cancelled when `DesktopSessionBridge::drop` calls `shutdown_background`.
     pub fn close_all_edit_sessions_nonblocking(&self) {
-        self.safe_edit
-            .close_all_nonblocking(self.tokio_handle.as_ref());
+        self.safe_edit.close_all_nonblocking(None);
     }
 
     /// Non-blockingly cancels all in-flight sync runs, streaming archive downloads, queued or
