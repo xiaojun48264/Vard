@@ -98,7 +98,7 @@ checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
 name = "app-kernel"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "regex",
@@ -114,7 +114,7 @@ dependencies = [
 
 [[package]]
 name = "app-kit"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "app-kernel",
  "rune",
@@ -1051,7 +1051,7 @@ checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
 
 [[package]]
 name = "feature-host-explorer"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "app-kernel",
  "app-kit",
@@ -1063,7 +1063,7 @@ dependencies = [
 
 [[package]]
 name = "feature-metrics-bar"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "app-kernel",
  "app-kit",
@@ -1073,7 +1073,7 @@ dependencies = [
 
 [[package]]
 name = "feature-port-forward"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "app-kernel",
  "app-kit",
@@ -1084,7 +1084,7 @@ dependencies = [
 
 [[package]]
 name = "feature-sftp-browser"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "app-kernel",
  "app-kit",
@@ -1095,7 +1095,7 @@ dependencies = [
 
 [[package]]
 name = "feature-snippets"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "app-kernel",
  "app-kit",
@@ -1107,7 +1107,7 @@ dependencies = [
 
 [[package]]
 name = "feature-terminal-surface"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "app-kernel",
  "app-kit",
@@ -2554,7 +2554,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "plugin-runtime"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "app-kernel",
  "crossbeam-channel",
@@ -4216,7 +4216,7 @@ dependencies = [
 
 [[package]]
 name = "sftp-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "app-kernel",
  "bytes",
@@ -4395,7 +4395,7 @@ dependencies = [
 
 [[package]]
 name = "ssh-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "app-kernel",
  "bytes",
@@ -4881,7 +4881,7 @@ checksum = "3a3b425286980a367278453f3b6d28cdcb134b574e5a35824a6ff5eebad50bb6"
 
 [[package]]
 name = "vard-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "app-kernel",
  "app-kit",
@@ -4921,11 +4921,11 @@ dependencies = [
 
 [[package]]
 name = "vard-desktop-thin"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "vault-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "aes-gcm 0.10.3",
  "app-kernel",
@@ -4953,7 +4953,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vt-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "bytes",
  "crossbeam-channel",
