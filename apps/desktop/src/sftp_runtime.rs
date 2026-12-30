@@ -24,19 +24,28 @@ use rune::Waker;
 use sftp_core::{
     DEFAULT_MAX_CONCURRENT_TRANSFERS, SafeEditConfig, SafeEditManager, SftpClient, SftpError,
     SftpTransferManager, SyncPlanOptions, TransferOptions, compute_sync_plan, execute_sync_plan,
-    spawn_startup_stale_edit_sweep, system_editor_launcher,
+    probe_linux_shell_cwd_on_transport, spawn_startup_stale_edit_sweep, system_editor_launcher,
 };
 use ssh_core::{PooledTransportHandle, SessionPool, SshConnectConfig};
 use tokio::sync::mpsc;
 
 const SFTP_EVENT_QUEUE_CAPACITY: usize = 256;
 
+#[derive(Clone)]
+struct CachedHostClient {
+    client: SftpClient,
+    home_dir: String,
+}
+
 /// Per-**Host** async client slot so a slow handshake/subsystem open on Host A never blocks SFTP
 /// operations on Host B.
-type HostClientSlot = Arc<tokio::sync::Mutex<Option<SftpClient>>>;
+type HostClientSlot = Arc<tokio::sync::Mutex<Option<CachedHostClient>>>;
 
 /// In-flight streaming archive cancellations keyed by `(host_id, normalized_remote_path)`.
 type ArchiveCancelMap = Arc<Mutex<HashMap<(HostId, String), Arc<AtomicBool>>>>;
+
+/// Per-`(host_id, pane_id)` generation counters coalescing async terminal CWD probes.
+type CwdProbeGenerationMap = Arc<Mutex<HashMap<(HostId, PaneId), Arc<AtomicU64>>>>;
 
 struct SyncExecuteSpec {
     host_id: HostId,
@@ -77,6 +86,8 @@ pub struct DesktopSftpRuntime {
     host_environments: Arc<Mutex<HashMap<HostId, Environment>>>,
     active_hosts: Arc<Mutex<HashSet<HostId>>>,
     clients: Arc<Mutex<HashMap<HostId, HostClientSlot>>>,
+    list_generations: Arc<Mutex<HashMap<HostId, Arc<AtomicU64>>>>,
+    cwd_probe_generations: CwdProbeGenerationMap,
     archive_cancels: ArchiveCancelMap,
     sync_cancels: Arc<Mutex<HashMap<HostId, Arc<AtomicBool>>>>,
     sync_previews: SyncPreviewMap,
@@ -110,6 +121,8 @@ impl DesktopSftpRuntime {
             host_environments: Arc::new(Mutex::new(HashMap::new())),
             active_hosts: Arc::new(Mutex::new(HashSet::new())),
             clients: Arc::new(Mutex::new(HashMap::new())),
+            list_generations: Arc::new(Mutex::new(HashMap::new())),
+            cwd_probe_generations: Arc::new(Mutex::new(HashMap::new())),
             archive_cancels: Arc::new(Mutex::new(HashMap::new())),
             sync_cancels: Arc::new(Mutex::new(HashMap::new())),
             sync_previews: Arc::new(Mutex::new(HashMap::new())),
@@ -148,6 +161,8 @@ impl DesktopSftpRuntime {
             host_environments: Arc::new(Mutex::new(HashMap::new())),
             active_hosts: Arc::new(Mutex::new(HashSet::new())),
             clients: Arc::new(Mutex::new(HashMap::new())),
+            list_generations: Arc::new(Mutex::new(HashMap::new())),
+            cwd_probe_generations: Arc::new(Mutex::new(HashMap::new())),
             archive_cancels: Arc::new(Mutex::new(HashMap::new())),
             sync_cancels: Arc::new(Mutex::new(HashMap::new())),
             sync_previews: Arc::new(Mutex::new(HashMap::new())),
@@ -249,6 +264,8 @@ impl DesktopSftpRuntime {
         }
         self.sync_previews.lock().clear();
         self.active_hosts.lock().clear();
+        self.list_generations.lock().clear();
+        self.cwd_probe_generations.lock().clear();
     }
 
     /// Synchronously closes and cleans up all active safe-edit sessions for an off-UI caller.
@@ -309,7 +326,10 @@ impl DesktopSftpRuntime {
                     if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
                         return;
                     }
-                    *guard = Some(client.clone());
+                    *guard = Some(CachedHostClient {
+                        client: client.clone(),
+                        home_dir: initial_path.clone(),
+                    });
                     drop(guard);
                     emit_async(
                         &tx,
@@ -449,6 +469,13 @@ impl DesktopSftpRuntime {
             AppCommand::SftpCancelTransfer { transfer_id } => {
                 self.transfer_manager.cancel_transfer(transfer_id)
             }
+            AppCommand::SftpClearTransfers { host_id } => {
+                self.transfer_manager.clear_inactive_for_host(host_id);
+                true
+            }
+            AppCommand::SftpProbeTerminalCwd { host_id, pane_id } => {
+                self.spawn_probe_terminal_cwd(host_id, pane_id)
+            }
             AppCommand::SftpOpenRemoteEdit {
                 host_id,
                 remote_path,
@@ -551,14 +578,21 @@ impl DesktopSftpRuntime {
             return false;
         };
         let clients = Arc::clone(&self.clients);
+        let gen_counter = {
+            let mut map = self.list_generations.lock();
+            Arc::clone(
+                map.entry(host_id)
+                    .or_insert_with(|| Arc::new(AtomicU64::new(0))),
+            )
+        };
+        let my_gen = gen_counter.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let tx = self.tx_events.clone();
         let wake = Arc::clone(&self.wake);
         let lock_epoch = self.vault_lock_epoch.load(Ordering::Acquire);
         let vault_lock_epoch = Arc::clone(&self.vault_lock_epoch);
         rt.spawn(async move {
-            let normalized = normalize_remote_path(&path);
             let result = async {
-                let client = get_or_open_client(
+                let (client, home_dir) = get_or_open_client_with_home(
                     &clients,
                     &pool,
                     &cfg,
@@ -568,30 +602,73 @@ impl DesktopSftpRuntime {
                     lock_epoch,
                 )
                 .await?;
-                if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+                if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch
+                    || gen_counter.load(Ordering::Acquire) != my_gen
+                {
                     return Err(SftpError::Cancelled);
                 }
-                let entries = client.list_dir(&normalized).await?;
-                Ok::<_, SftpError>(entries)
+
+                let trimmed = path.trim();
+                let resolved_path = if trimmed.is_empty() || trimmed == "." || trimmed == "~" {
+                    home_dir
+                } else if let Some(rest) = trimmed.strip_prefix("~/") {
+                    join_remote_path(&home_dir, rest)
+                } else {
+                    normalize_remote_path(trimmed)
+                };
+
+                if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch
+                    || gen_counter.load(Ordering::Acquire) != my_gen
+                {
+                    return Err(SftpError::Cancelled);
+                }
+
+                let entries = client.list_dir_raw(&resolved_path).await?;
+                Ok::<_, SftpError>((client, resolved_path, entries))
             }
             .await;
 
-            if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
+            if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch
+                || gen_counter.load(Ordering::Acquire) != my_gen
+            {
                 return;
             }
             match result {
-                Ok(entries) => {
+                Ok((client, resolved_path, mut entries)) => {
+                    let has_symlinks = entries
+                        .iter()
+                        .any(|e| e.kind == app_kernel::SftpEntryKind::Symlink);
                     emit_async(
                         &tx,
                         &wake,
                         SftpEvent::DirectoryListed {
                             host_id,
-                            path: normalized,
-                            entries,
+                            path: resolved_path.clone(),
+                            entries: entries.clone(),
                         },
                     )
                     .await;
+
+                    if has_symlinks
+                        && vault_lock_epoch.load(Ordering::Acquire) == lock_epoch
+                        && gen_counter.load(Ordering::Acquire) == my_gen
+                        && client.resolve_symlinks_concurrent(&mut entries).await
+                        && vault_lock_epoch.load(Ordering::Acquire) == lock_epoch
+                        && gen_counter.load(Ordering::Acquire) == my_gen
+                    {
+                        emit_async(
+                            &tx,
+                            &wake,
+                            SftpEvent::DirectoryListed {
+                                host_id,
+                                path: resolved_path,
+                                entries,
+                            },
+                        )
+                        .await;
+                    }
                 }
+                Err(SftpError::Cancelled) => {}
                 Err(err) => {
                     emit_async(
                         &tx,
@@ -604,6 +681,64 @@ impl DesktopSftpRuntime {
                     .await;
                 }
             }
+        });
+        true
+    }
+
+    fn spawn_probe_terminal_cwd(&self, host_id: HostId, pane_id: PaneId) -> bool {
+        let Some(rt) = self.tokio_handle.clone() else {
+            return false;
+        };
+        let Some(pool) = self.pool.clone() else {
+            return false;
+        };
+        let Some(cfg) = self.host_configs.lock().get(&host_id).cloned() else {
+            return false;
+        };
+        let gen_counter = {
+            let mut map = self.cwd_probe_generations.lock();
+            Arc::clone(
+                map.entry((host_id, pane_id))
+                    .or_insert_with(|| Arc::new(AtomicU64::new(0))),
+            )
+        };
+        let my_gen = gen_counter.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let tx = self.tx_events.clone();
+        let wake = Arc::clone(&self.wake);
+        let lock_epoch = self.vault_lock_epoch.load(Ordering::Acquire);
+        let vault_lock_epoch = Arc::clone(&self.vault_lock_epoch);
+        rt.spawn(async move {
+            if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch
+                || gen_counter.load(Ordering::Acquire) != my_gen
+            {
+                return;
+            }
+            let Ok(transport) = pool.acquire_session(&cfg).await else {
+                return;
+            };
+            if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch
+                || gen_counter.load(Ordering::Acquire) != my_gen
+            {
+                return;
+            }
+            let Some(cwd) = probe_linux_shell_cwd_on_transport(&transport).await else {
+                return;
+            };
+            if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch
+                || gen_counter.load(Ordering::Acquire) != my_gen
+            {
+                return;
+            }
+            emit_async(
+                &tx,
+                &wake,
+                SftpEvent::TerminalCwdProbed {
+                    host_id,
+                    pane_id,
+                    cwd,
+                },
+            )
+            .await;
         });
         true
     }
@@ -2167,6 +2302,20 @@ async fn get_or_open_client(
     vault_lock_epoch: &Arc<AtomicU64>,
     lock_epoch: u64,
 ) -> Result<SftpClient, SftpError> {
+    get_or_open_client_with_home(clients, pool, cfg, tx, wake, vault_lock_epoch, lock_epoch)
+        .await
+        .map(|(client, _)| client)
+}
+
+async fn get_or_open_client_with_home(
+    clients: &Arc<Mutex<HashMap<HostId, HostClientSlot>>>,
+    pool: &SessionPool,
+    cfg: &SshConnectConfig,
+    tx: &mpsc::Sender<SftpEvent>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+    vault_lock_epoch: &Arc<AtomicU64>,
+    lock_epoch: u64,
+) -> Result<(SftpClient, String), SftpError> {
     if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
         return Err(SftpError::Cancelled);
     }
@@ -2183,9 +2332,9 @@ async fn get_or_open_client(
         return Err(SftpError::Cancelled);
     }
     if let Some(existing) = guard.as_ref()
-        && !existing.is_transport_closed()
+        && !existing.client.is_transport_closed()
     {
-        return Ok(existing.clone());
+        return Ok((existing.client.clone(), existing.home_dir.clone()));
     }
 
     let transport = pool.acquire_session(cfg).await?;
@@ -2203,7 +2352,10 @@ async fn get_or_open_client(
     if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
         return Err(SftpError::Cancelled);
     }
-    *guard = Some(client.clone());
+    *guard = Some(CachedHostClient {
+        client: client.clone(),
+        home_dir: initial_path.clone(),
+    });
     drop(guard);
 
     emit_async(
@@ -2211,12 +2363,12 @@ async fn get_or_open_client(
         wake,
         SftpEvent::Connected {
             host_id: cfg.host_id,
-            initial_path,
+            initial_path: initial_path.clone(),
         },
     )
     .await;
 
-    Ok(client)
+    Ok((client, initial_path))
 }
 
 async fn emit_mutation_result(

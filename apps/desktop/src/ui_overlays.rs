@@ -637,6 +637,12 @@ pub enum ContextMenuAction {
     },
     SftpNewDir,
     SftpToggleShowHidden,
+    SftpToggleFollowCwd,
+    SftpCopyPath(String),
+    SftpCdInTerminal {
+        host_id: HostId,
+        remote_path: String,
+    },
     SftpSafeEdit {
         host_id: HostId,
         remote_path: String,

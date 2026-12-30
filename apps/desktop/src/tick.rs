@@ -928,6 +928,19 @@ impl AppState {
     }
 }
 
+/// Debounced remote Linux `/proc` CWD probe scheduled after pressing `Enter` in a non-OSC-7
+/// terminal **Pane** while SFTP Terminal -> SFTP sync (`follow_cwd`) is active.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct PendingCwdProbe {
+    host_id: HostId,
+    pane_id: PaneId,
+    due_secs: f64,
+}
+
+/// Delay after pressing `Enter` in a terminal **Pane** before dispatching the read-only `/proc`
+/// CWD probe so a `cd` command has time to execute on the remote shell.
+const CWD_PROBE_AFTER_ENTER_DELAY_SECS: f64 = 0.25;
+
 /// Root desktop state aggregating `app-kernel` derived state and Tier-2 feature slices across
 /// multiple **Tabs** and nested **Pane** splits.
 #[derive(Debug)]
@@ -1016,6 +1029,9 @@ pub struct AppState {
     post_connect_bastion_panes: HashSet<PaneId>,
     synced_output_line_enabled: BTreeMap<PaneId, bool>,
     synced_osc52_read_allowed: BTreeMap<PaneId, bool>,
+    osc7_capable_panes: HashSet<PaneId>,
+    pending_cwd_probe: Option<PendingCwdProbe>,
+    last_sftp_sync_pane: Option<PaneId>,
 }
 
 impl AppState {
@@ -1132,6 +1148,9 @@ impl AppState {
             post_connect_bastion_panes: HashSet::new(),
             synced_output_line_enabled: BTreeMap::new(),
             synced_osc52_read_allowed: BTreeMap::new(),
+            osc7_capable_panes: HashSet::new(),
+            pending_cwd_probe: None,
+            last_sftp_sync_pane: layout.focused_pane_id,
         }
     }
 
@@ -1434,6 +1453,13 @@ impl AppState {
             .min_by(f64::total_cmp)
     }
 
+    /// Seconds until a scheduled post-Enter terminal CWD probe becomes due, used to schedule a
+    /// bounded `Tx::wake_after` wakeup without busy spinning.
+    pub fn next_pending_cwd_probe_wake_secs(&self, now_secs: f64) -> Option<f64> {
+        self.pending_cwd_probe
+            .map(|probe| (probe.due_secs - now_secs).max(0.01))
+    }
+
     /// Total backpressure drop counter aggregated across all live **Pane**s.
     pub fn total_backpressure_drops(&self) -> u64 {
         self.terminals
@@ -1595,14 +1621,19 @@ pub fn phase_ingest(state: &mut AppState, host: &mut dyn TickHost, frame: &Frame
         changed |= surface.ingest(host);
     }
 
-    // Apply newly ingested OSC 7 CWD transitions immediately into WorkspaceHost metadata so
-    // Phase 2 (`Derive`) observes same-frame directory changes for SFTP auto-follow.
-    changed |= flush_ingested_cwd_updates(host);
+    // Apply newly ingested OSC 7 CWD transitions (and OSC 0/2 title CWD fallbacks for non-OSC-7
+    // servers) immediately into WorkspaceHost metadata so Phase 2 (`Derive`) observes same-frame
+    // directory changes for SFTP auto-follow.
+    changed |= flush_ingested_cwd_updates(state, host);
 
     // Non-blocking drain of SFTP directory listings, transfer progress, and error events.
     // While locked, drain and discard late backend events so SFTP UI state is never repopulated.
     if vault_unlocked {
         changed |= state.sftp.ingest(host);
+        // Apply any probed terminal CWD updates immediately before Phase 2 (`Derive`) so
+        // `PaneSummary.cwd` matches `SftpBrowserState::observed_pane_cwd` on the same tick
+        // without marking the pane as OSC 7 capable.
+        changed |= flush_probed_cwd_updates(host);
     } else {
         let _ = host.drain_sftp_events();
     }
@@ -2482,6 +2513,7 @@ pub fn phase_react(state: &mut AppState, host: &mut dyn TickHost, frame: &FrameC
 
     // Phase 3 (`React`): dispatch effects queued by pure Phase 2 (`Derive`) projections.
     changed |= react_feature_syncs(state, host);
+    changed |= reconcile_sftp_cwd_sync_probes(state, host, frame.now_secs);
     changed |= reconcile_auto_expect_output_streaming(state, host);
     changed |= reconcile_ai_context(state, host);
     changed |= reconcile_osc52_read_gates(state, host);
@@ -3886,6 +3918,16 @@ fn cleanup_closed_pane_ui_state(state: &mut AppState, pane_id: PaneId) {
     state.pane_unlock_countdowns.remove(&pane_id);
     state.ai_assistant.last_command_outputs.remove(&pane_id);
     state.ai_assistant.last_output_request.remove(&pane_id);
+    state.osc7_capable_panes.remove(&pane_id);
+    if state
+        .pending_cwd_probe
+        .is_some_and(|probe| probe.pane_id == pane_id)
+    {
+        state.pending_cwd_probe = None;
+    }
+    if state.last_sftp_sync_pane == Some(pane_id) {
+        state.last_sftp_sync_pane = None;
+    }
 }
 
 fn cleanup_closed_pane_plugin_state(state: &mut AppState, pane_id: PaneId) {
@@ -3975,7 +4017,44 @@ fn sync_focus_flags(state: &mut AppState, focused: Option<PaneId>) {
     }
 }
 
-fn flush_ingested_cwd_updates(host: &mut dyn TickHost) -> bool {
+fn flush_ingested_cwd_updates(state: &mut AppState, host: &mut dyn TickHost) -> bool {
+    let mut deferred = Vec::new();
+    let mut title_candidates: Vec<(PaneId, String)> = Vec::new();
+    let mut updated = false;
+    while let Some(cmd) = host.pop_command() {
+        match cmd {
+            AppCommand::UpdatePaneCwd { pane_id, cwd } => {
+                state.osc7_capable_panes.insert(pane_id);
+                host.update_pane_cwd(pane_id, cwd.clone());
+                TerminalHost::emit_event(host, AppEvent::PaneCwdChanged { pane_id, cwd });
+                updated = true;
+            }
+            AppCommand::UpdatePaneTitle { pane_id, title } => {
+                title_candidates.push((pane_id, title.clone()));
+                deferred.push(AppCommand::UpdatePaneTitle { pane_id, title });
+            }
+            other => deferred.push(other),
+        }
+    }
+    for (pane_id, title) in title_candidates {
+        if !state.osc7_capable_panes.contains(&pane_id)
+            && let Some(cwd) = app_kernel::extract_cwd_from_terminal_title(&title)
+            && host
+                .pane_summary(pane_id)
+                .is_some_and(|summary| summary.cwd.as_deref() != Some(cwd.as_str()))
+        {
+            host.update_pane_cwd(pane_id, cwd.clone());
+            TerminalHost::emit_event(host, AppEvent::PaneCwdChanged { pane_id, cwd });
+            updated = true;
+        }
+    }
+    for cmd in deferred {
+        TerminalHost::push_command(host, cmd);
+    }
+    updated
+}
+
+fn flush_probed_cwd_updates(host: &mut dyn TickHost) -> bool {
     let mut deferred = Vec::new();
     let mut updated = false;
     while let Some(cmd) = host.pop_command() {
@@ -3992,6 +4071,105 @@ fn flush_ingested_cwd_updates(host: &mut dyn TickHost) -> bool {
         TerminalHost::push_command(host, cmd);
     }
     updated
+}
+
+/// Extracts an unambiguous POSIX directory (`/…`, `~`, or `~/…`) from the cursor row of a
+/// primary-screen terminal snapshot (Layer 3 zero-RTT fallback when OSC 7 and OSC 0/2 are absent).
+fn infer_pane_cwd_from_snapshot(state: &AppState, pane_id: PaneId) -> Option<String> {
+    let surface = state.terminal(pane_id)?;
+    let snap = surface.snapshot();
+    if snap.is_alt_screen || !snap.grid.cursor.in_viewport {
+        return None;
+    }
+    let row_text = snap.grid.row_text(usize::from(snap.grid.cursor.row))?;
+    app_kernel::extract_cwd_from_prompt_line(&row_text)
+}
+
+fn can_probe_pane_cwd(state: &AppState, host: &dyn TickHost, pane_id: PaneId) -> Option<HostId> {
+    if !state.vault_status.lock_state.is_unlocked()
+        || !state.sftp.follow_cwd()
+        || state.osc7_capable_panes.contains(&pane_id)
+    {
+        return None;
+    }
+    let summary = host.pane_summary(pane_id)?;
+    if !summary.connected || summary.is_local_transport() {
+        return None;
+    }
+    Some(summary.host_id)
+}
+
+fn trigger_cwd_sync_probe(
+    state: &mut AppState,
+    host: &mut dyn TickHost,
+    pane_id: PaneId,
+    now_secs: f64,
+    delay_secs: Option<f64>,
+) -> bool {
+    let Some(host_id) = can_probe_pane_cwd(state, host, pane_id) else {
+        return false;
+    };
+    if let Some(delay) = delay_secs {
+        state.pending_cwd_probe = Some(PendingCwdProbe {
+            host_id,
+            pane_id,
+            due_secs: now_secs + delay,
+        });
+        return true;
+    }
+    if state
+        .pending_cwd_probe
+        .is_some_and(|probe| probe.pane_id == pane_id)
+    {
+        state.pending_cwd_probe = None;
+    }
+    if let Some(cwd) = infer_pane_cwd_from_snapshot(state, pane_id)
+        && host
+            .pane_summary(pane_id)
+            .is_some_and(|summary| summary.cwd.as_deref() != Some(cwd.as_str()))
+    {
+        host.update_pane_cwd(pane_id, cwd.clone());
+        TerminalHost::emit_event(host, AppEvent::PaneCwdChanged { pane_id, cwd });
+        let _ = derive_focused_sftp_target(state, &*host);
+        let _ = state.sftp.react_pending(host);
+    }
+    TerminalHost::push_command(host, AppCommand::SftpProbeTerminalCwd { host_id, pane_id });
+    true
+}
+
+fn reconcile_sftp_cwd_sync_probes(
+    state: &mut AppState,
+    host: &mut dyn TickHost,
+    now_secs: f64,
+) -> bool {
+    let mut changed = false;
+    if !state.vault_status.lock_state.is_unlocked() || !state.sftp.follow_cwd() {
+        state.pending_cwd_probe = None;
+        state.last_sftp_sync_pane = state.focused_pane_id;
+        return false;
+    }
+
+    if state.sftp.panel_open() {
+        if state.last_sftp_sync_pane != state.focused_pane_id {
+            state.last_sftp_sync_pane = state.focused_pane_id;
+            if let Some(pane_id) = state.focused_pane_id {
+                changed |= trigger_cwd_sync_probe(state, host, pane_id, now_secs, None);
+            }
+        }
+        if let Some(probe) = state.pending_cwd_probe
+            && now_secs >= probe.due_secs
+        {
+            state.pending_cwd_probe = None;
+            if state.focused_pane_id == Some(probe.pane_id) {
+                changed |= trigger_cwd_sync_probe(state, host, probe.pane_id, now_secs, None);
+            }
+        }
+    } else {
+        state.last_sftp_sync_pane = state.focused_pane_id;
+        state.pending_cwd_probe = None;
+    }
+
+    changed
 }
 
 fn reconcile_metrics_collection(state: &mut AppState, host: &mut dyn TickHost) -> bool {
@@ -4220,6 +4398,9 @@ fn reset_ui_on_vault_lock(state: &mut AppState) {
     state.ai_assistant.reset_on_vault_lock();
     state.shell_ui.recording_toast = None;
     state.shell_ui.update_restart_confirm = None;
+    state.osc7_capable_panes.clear();
+    state.pending_cwd_probe = None;
+    state.last_sftp_sync_pane = None;
 }
 
 /// Extracts the appropriate Vault unlock/initialization command for the current lock state,
@@ -4632,6 +4813,100 @@ fn handle_sftp_tail_follow(
         vec![pane_id],
         Bytes::from(command),
         CommandBatchSource::SftpTailFollow,
+        now_secs,
+    )
+}
+
+/// Switches a remote SSH terminal **Pane** to the specified SFTP directory by dispatching a
+/// POSIX-escaped `cd <path>` command through the central read-only lock, alt-screen guard, and
+/// **Danger Guard** pipeline.
+fn handle_sftp_cd_in_terminal(
+    state: &mut AppState,
+    host: &mut dyn TickHost,
+    host_id: HostId,
+    remote_path: &str,
+    now_secs: f64,
+) -> bool {
+    let mut candidate: Option<PaneId> = None;
+    for tab in &state.workspace_layout.tabs {
+        for pane_id in tab.pane_ids() {
+            if host
+                .pane_summary(pane_id)
+                .is_some_and(|summary| summary.host_id == host_id)
+            {
+                candidate = Some(pane_id);
+                break;
+            }
+        }
+        if candidate.is_some() {
+            break;
+        }
+    }
+    if let Some(focused) = state.focused_pane_id
+        && host
+            .pane_summary(focused)
+            .is_some_and(|summary| summary.host_id == host_id)
+    {
+        candidate = Some(focused);
+    }
+
+    let pane_id = match candidate {
+        Some(pane_id) => pane_id,
+        None => match host.open_host_pane(host_id, OpenHostTarget::NewTab) {
+            Ok(out) => {
+                let new_pane_id = out.pane_id;
+                apply_opened_host_pane(state, host, out);
+                new_pane_id
+            }
+            Err(reason) => {
+                TerminalHost::emit_event(host, AppEvent::HostPaneOpenFailed { host_id, reason });
+                return true;
+            }
+        },
+    };
+
+    if state.focused_pane_id != Some(pane_id) {
+        state.shell_ui.launch_mode = false;
+        state.shell_ui.zoomed_pane = None;
+        focus_pane_and_sync_visibility(state, host, pane_id);
+    }
+    let _ = ensure_pane_read_only_lock(state, host, pane_id);
+
+    if state.is_pane_write_locked(pane_id, now_secs) {
+        state.terminal_notice = Some(TerminalErgonomicsNotice {
+            pane_id,
+            tone: TerminalNoticeTone::Warning,
+            badge: "只读锁定".to_owned(),
+            message: "当前窗格已只读锁定，未自动切换终端目录；请先临时解锁写入后再重试。"
+                .to_owned(),
+            created_at_secs: now_secs,
+        });
+        return true;
+    }
+
+    if state
+        .terminal(pane_id)
+        .is_some_and(|surface| surface.snapshot().is_alt_screen)
+    {
+        state.terminal_notice = Some(TerminalErgonomicsNotice {
+            pane_id,
+            tone: TerminalNoticeTone::Warning,
+            badge: "全屏程序".to_owned(),
+            message:
+                "当前窗格正在运行全屏程序，未自动切换终端目录；请先退出全屏程序或新建终端后再试。"
+                    .to_owned(),
+            created_at_secs: now_secs,
+        });
+        return true;
+    }
+
+    let command = format!("{}\n", app_kernel::build_cd_command(remote_path));
+    dispatch_command_batch(
+        state,
+        host,
+        vec![pane_id],
+        Bytes::from(command),
+        CommandBatchSource::SftpCd,
         now_secs,
     )
 }
@@ -5060,7 +5335,26 @@ fn route_command(
         }
         AppCommand::UpdatePaneTitle { pane_id, title } => {
             host.update_pane_title(pane_id, title.clone());
-            TerminalHost::emit_event(host, AppEvent::PaneTitleChanged { pane_id, title });
+            TerminalHost::emit_event(
+                host,
+                AppEvent::PaneTitleChanged {
+                    pane_id,
+                    title: title.clone(),
+                },
+            );
+            if !state.osc7_capable_panes.contains(&pane_id)
+                && let Some(cwd) = app_kernel::extract_cwd_from_terminal_title(&title)
+                && host
+                    .pane_summary(pane_id)
+                    .is_some_and(|summary| summary.cwd.as_deref() != Some(cwd.as_str()))
+            {
+                host.update_pane_cwd(pane_id, cwd.clone());
+                TerminalHost::emit_event(host, AppEvent::PaneCwdChanged { pane_id, cwd });
+                if state.focused_pane_id == Some(pane_id) && state.sftp.follow_cwd() {
+                    let _ = derive_focused_sftp_target(state, &*host);
+                    let _ = state.sftp.react_pending(host);
+                }
+            }
             true
         }
         AppCommand::UpdatePaneCwd { pane_id, cwd } => {
@@ -5401,6 +5695,46 @@ fn route_command(
             }
             handle_sftp_tail_follow(state, host, host_id, &remote_path, now_secs)
         }
+        AppCommand::SftpCdInTerminal {
+            host_id,
+            remote_path,
+        } => {
+            if !state.vault_status.lock_state.is_unlocked() {
+                return false;
+            }
+            handle_sftp_cd_in_terminal(state, host, host_id, &remote_path, now_secs)
+        }
+        AppCommand::SftpCopyPath { path } => {
+            if !state.vault_status.lock_state.is_unlocked() {
+                return false;
+            }
+            let target_pane = state.focused_pane_id.unwrap_or(PaneId(0));
+            TerminalHost::emit_event(
+                host,
+                AppEvent::ClipboardCopyReady {
+                    pane_id: target_pane,
+                    text: path.clone(),
+                },
+            );
+            if let Some(pane_id) = state.focused_pane_id {
+                state.terminal_notice = Some(TerminalErgonomicsNotice {
+                    pane_id,
+                    tone: TerminalNoticeTone::Info,
+                    badge: "SFTP".to_owned(),
+                    message: format!("已复制路径：{path}"),
+                    created_at_secs: now_secs,
+                });
+            }
+            true
+        }
+        AppCommand::SftpClearTransfers { host_id } => {
+            if !state.vault_status.lock_state.is_unlocked() {
+                return false;
+            }
+            let removed = state.sftp.clear_transfers_for_host(host_id);
+            let handled = host.handle_sftp_command(AppCommand::SftpClearTransfers { host_id });
+            removed > 0 || handled
+        }
         AppCommand::OpenLocalShellTab => match host.open_local_shell_tab() {
             Ok(out) => {
                 let appearance = state.terminal_appearance.clone();
@@ -5668,7 +6002,15 @@ fn route_command(
             if !state.vault_status.lock_state.is_unlocked() {
                 return false;
             }
-            state.sftp.react_set_follow_cwd(enabled, host)
+            let changed = state.sftp.react_set_follow_cwd(enabled, host);
+            if enabled {
+                if let Some(pane_id) = state.focused_pane_id {
+                    let _ = trigger_cwd_sync_probe(state, host, pane_id, now_secs, None);
+                }
+            } else {
+                state.pending_cwd_probe = None;
+            }
+            changed
         }
         AppCommand::SftpRequestDelete {
             host_id,
@@ -5721,7 +6063,8 @@ fn route_command(
         | AppCommand::SftpConfirmSyncDelete { .. }
         | AppCommand::SftpQuickPreview { .. }
         | AppCommand::SftpSyncDiff { .. }
-        | AppCommand::SftpDownloadDirArchive { .. }) => {
+        | AppCommand::SftpDownloadDirArchive { .. }
+        | AppCommand::SftpProbeTerminalCwd { .. }) => {
             if !state.vault_status.lock_state.is_unlocked() {
                 return false;
             }
@@ -6996,9 +7339,18 @@ fn apply_right_drawer_tab(
     let want_sftp = target == Some(RightDrawerTab::Sftp);
     let want_tunnels = target == Some(RightDrawerTab::Tunnels);
     let want_snippets = target == Some(RightDrawerTab::Snippets);
+    let sftp_was_open = state.sftp.panel_open();
 
-    if state.sftp.panel_open() != want_sftp {
+    if sftp_was_open != want_sftp {
         state.sftp.react_toggle_panel(host);
+    }
+    if want_sftp && !sftp_was_open && state.sftp.follow_cwd() {
+        state.last_sftp_sync_pane = state.focused_pane_id;
+        if let Some(pane_id) = state.focused_pane_id {
+            let _ = trigger_cwd_sync_probe(state, host, pane_id, 0.0, None);
+        }
+    } else if !want_sftp {
+        state.pending_cwd_probe = None;
     }
     if state.port_forward.is_panel_open() != want_tunnels {
         state.port_forward.toggle_panel();
@@ -7807,6 +8159,20 @@ fn react_focused_terminal_key(
                 source: CommandBatchSource::TerminalEnter,
             },
         );
+        if state.sftp.follow_cwd()
+            && state.sftp.panel_open()
+            && state
+                .terminal(pane_id)
+                .is_some_and(|surface| !surface.snapshot().is_alt_screen)
+        {
+            let _ = trigger_cwd_sync_probe(
+                state,
+                host,
+                pane_id,
+                now_secs,
+                Some(CWD_PROBE_AFTER_ENTER_DELAY_SECS),
+            );
+        }
         return true;
     }
     if passes_to_terminal
@@ -8099,6 +8465,7 @@ fn dispatch_command_batch(
             | CommandBatchSource::AutoExpect
             | CommandBatchSource::AiFill
             | CommandBatchSource::SftpTailFollow
+            | CommandBatchSource::SftpCd
             | CommandBatchSource::FleetBatch => payload_text.clone().unwrap_or_default(),
         };
         let strict_prod_mode = state

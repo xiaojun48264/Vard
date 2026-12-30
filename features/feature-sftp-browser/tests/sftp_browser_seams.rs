@@ -46,7 +46,7 @@ fn derive_focused_pane_is_pure_and_react_dispatches_queued_navigation_effects() 
 
     assert!(state.derive_focused_pane(Some(&ctx)));
     assert_eq!(state.active_host_id(), Some(HostId(10)));
-    assert_eq!(state.current_path(), "/srv/app");
+    assert_eq!(state.current_path(), ".");
     assert!(
         host.commands.is_empty() && host.events.is_empty(),
         "Derive must not push SFTP commands or emit events directly"
@@ -57,14 +57,14 @@ fn derive_focused_pane_is_pure_and_react_dispatches_queued_navigation_effects() 
         host.commands,
         vec![AppCommand::SftpNavigate {
             host_id: HostId(10),
-            path: "/srv/app".to_owned(),
+            path: ".".to_owned(),
         }]
     );
     assert_eq!(
         host.events,
         vec![AppEvent::SftpTargetChanged {
             host_id: HostId(10),
-            path: "/srv/app".to_owned(),
+            path: ".".to_owned(),
             followed_cwd: false,
         }]
     );
@@ -76,11 +76,29 @@ fn derive_follows_focused_pane_osc7_cwd_when_enabled_and_ignores_when_disabled()
     let mut state = SftpBrowserState::new();
     let mut host = FakeSftpHost::default();
 
-    // 1. Initial focused pane binds SFTP target host and path.
+    // 0. Sync defaults to OFF: initial focused pane binds SFTP host and defaults to user home (".").
+    assert!(
+        !state.follow_cwd(),
+        "Terminal -> SFTP CWD sync must default to OFF"
+    );
     let ctx1 = target_ctx(1, 10, "prod-web-1", Some("/var/www"));
     assert!(state.derive_focused_pane(Some(&ctx1)));
     state.react_pending(&mut host);
     assert_eq!(state.active_host_id(), Some(HostId(10)));
+    assert_eq!(state.current_path(), ".");
+    assert_eq!(
+        host.commands,
+        vec![AppCommand::SftpNavigate {
+            host_id: HostId(10),
+            path: ".".to_owned(),
+        }]
+    );
+    host.commands.clear();
+    host.events.clear();
+
+    // 1. Enabling follow_cwd immediately syncs to the focused pane's observed CWD (/var/www).
+    assert!(state.react_set_follow_cwd(true, &mut host));
+    assert!(state.follow_cwd());
     assert_eq!(state.current_path(), "/var/www");
     assert_eq!(
         host.commands,
@@ -159,17 +177,16 @@ fn switching_focused_pane_switches_sftp_host_and_directory_context() {
     assert_eq!(state.entries().len(), 1);
     host.commands.clear();
 
-    // Switch focus to Pane 2 on a different Host (HostId(20)) even when follow_cwd is OFF.
-    state.react_set_follow_cwd(false, &mut host);
-    host.commands.clear();
-
+    // Switch focus to Pane 2 on a different Host (HostId(20)) while follow_cwd is OFF -> defaults
+    // to the new host's home directory (".") and clears stale entries from the previous host.
+    assert!(!state.follow_cwd());
     let pane2 = target_ctx(2, 20, "prod-db", Some("/var/lib/postgresql"));
     assert!(state.derive_focused_pane(Some(&pane2)));
     state.react_pending(&mut host);
     assert_eq!(state.active_pane_id(), Some(PaneId(2)));
     assert_eq!(state.active_host_id(), Some(HostId(20)));
     assert_eq!(state.active_host_label(), "prod-db");
-    assert_eq!(state.current_path(), "/var/lib/postgresql");
+    assert_eq!(state.current_path(), ".");
     assert!(
         state.entries().is_empty(),
         "stale entries from previous host must clear on host switch"
@@ -178,7 +195,22 @@ fn switching_focused_pane_switches_sftp_host_and_directory_context() {
         host.commands,
         vec![AppCommand::SftpNavigate {
             host_id: HostId(20),
-            path: "/var/lib/postgresql".to_owned(),
+            path: ".".to_owned(),
+        }]
+    );
+    host.commands.clear();
+
+    // With follow_cwd ON, switching back to Pane 1 immediately follows Pane 1's CWD.
+    assert!(state.react_set_follow_cwd(true, &mut host));
+    host.commands.clear();
+    assert!(state.derive_focused_pane(Some(&pane1)));
+    state.react_pending(&mut host);
+    assert_eq!(state.current_path(), "/srv/api");
+    assert_eq!(
+        host.commands,
+        vec![AppCommand::SftpNavigate {
+            host_id: HostId(10),
+            path: "/srv/api".to_owned(),
         }]
     );
 }
@@ -282,6 +314,7 @@ fn drop_upload_drag_download_and_mutations_emit_narrow_app_commands() {
     let ctx = target_ctx(1, 55, "prod", Some("/srv/app"));
     state.derive_focused_pane(Some(&ctx));
     state.react_pending(&mut host);
+    state.react_navigate("/srv/app", &mut host);
     host.commands.clear();
 
     // Drop local files onto SFTP panel -> SftpUploadFiles into /srv/app.
@@ -392,13 +425,14 @@ fn disconnected_pane_does_not_open_sftp_until_connected_and_panel_open() {
         host.commands
     );
 
-    // 3. Opening SFTP panel while connected triggers SftpRefresh on the reused Transport Session.
+    // 3. Opening SFTP panel while connected triggers SftpRefresh on the reused Transport Session
+    // defaulting to the current user's home directory (".").
     assert!(state.react_toggle_panel(&mut host));
     assert_eq!(
         host.commands,
         vec![AppCommand::SftpRefresh {
             host_id: HostId(77),
-            path: "/".to_owned(),
+            path: ".".to_owned(),
         }]
     );
     host.commands.clear();
@@ -425,7 +459,7 @@ fn disconnected_pane_does_not_open_sftp_until_connected_and_panel_open() {
         host.commands,
         vec![AppCommand::SftpNavigate {
             host_id: HostId(88),
-            path: "/srv/app".to_owned(),
+            path: ".".to_owned(),
         }]
     );
 }
@@ -495,6 +529,7 @@ fn inline_name_prompt_supports_create_dir_and_rename_with_keyboard_and_paste_cap
     let ctx = target_ctx(1, 91, "staging", Some("/srv/app"));
     state.derive_focused_pane(Some(&ctx));
     state.react_pending(&mut host);
+    state.react_navigate("/srv/app", &mut host);
     host.commands.clear();
 
     state.set_entries_for_test(vec![SftpEntry {
@@ -777,6 +812,7 @@ fn editable_breadcrumb_address_bar_navigates_on_enter_and_cancels_on_escape() {
     let ctx = target_ctx(1, 95, "staging", Some("/var/log"));
     state.derive_focused_pane(Some(&ctx));
     state.react_pending(&mut host);
+    state.react_navigate("/var/log", &mut host);
     host.commands.clear();
 
     assert!(!state.is_path_editing());
@@ -945,4 +981,335 @@ fn symlink_target_jump_resolves_relative_and_absolute_dir_and_file_targets() {
             path: "/srv/releases/v2".to_owned(),
         })
     );
+}
+
+#[test]
+fn opening_sftp_panel_syncs_terminal_cwd_when_follow_enabled_and_defaults_to_user_home() {
+    let mut state = SftpBrowserState::new();
+    let mut host = FakeSftpHost::default();
+
+    // Without OSC 7 CWD, initial target path defaults to "." (resolved to user home directory).
+    let ctx_no_cwd = target_ctx(1, 50, "linux-box", None);
+    state.derive_focused_pane(Some(&ctx_no_cwd));
+    state.react_pending(&mut host);
+    assert_eq!(state.current_path(), ".");
+
+    // Connected event updates "." to the resolved user home directory.
+    host.incoming.push(SftpEvent::Connected {
+        host_id: HostId(50),
+        initial_path: "/home/alice".to_owned(),
+    });
+    assert!(state.ingest(&mut host));
+    assert_eq!(state.current_path(), "/home/alice");
+    host.commands.clear();
+
+    // Terminal emits CWD /var/log/app while SFTP panel is closed and follow_cwd is OFF by default.
+    assert!(!state.follow_cwd());
+    let ctx_cwd = target_ctx(1, 50, "linux-box", Some("/var/log/app"));
+    state.derive_focused_pane(Some(&ctx_cwd));
+    state.react_pending(&mut host);
+    state.react_navigate("/etc", &mut host);
+    assert_eq!(state.current_path(), "/etc");
+    host.commands.clear();
+
+    // Opening SFTP panel with follow_cwd OFF (default) stays on /etc.
+    assert!(state.react_toggle_panel(&mut host));
+    assert!(state.panel_open());
+    assert_eq!(state.current_path(), "/etc");
+    assert_eq!(
+        host.commands,
+        vec![AppCommand::SftpRefresh {
+            host_id: HostId(50),
+            path: "/etc".to_owned(),
+        }]
+    );
+    host.commands.clear();
+
+    // Close panel, enable follow_cwd, browse to /tmp, re-open -> automatically switches to /var/log/app.
+    state.react_toggle_panel(&mut host);
+    assert!(state.react_set_follow_cwd(true, &mut host));
+    assert!(state.follow_cwd());
+    state.react_navigate("/tmp", &mut host);
+    assert_eq!(state.current_path(), "/tmp");
+    host.commands.clear();
+
+    assert!(state.react_toggle_panel(&mut host));
+    assert_eq!(state.current_path(), "/var/log/app");
+    assert_eq!(
+        host.commands,
+        vec![AppCommand::SftpNavigate {
+            host_id: HostId(50),
+            path: "/var/log/app".to_owned(),
+        }]
+    );
+}
+
+#[test]
+fn probed_terminal_cwd_resolves_home_and_syncs_one_way_terminal_to_sftp_only() {
+    let mut state = SftpBrowserState::new();
+    let mut host = FakeSftpHost::default();
+
+    let ctx = target_ctx(1, 60, "ubuntu-box", None);
+    state.derive_focused_pane(Some(&ctx));
+    state.react_pending(&mut host);
+    host.incoming.push(SftpEvent::Connected {
+        host_id: HostId(60),
+        initial_path: "/home/ubuntu".to_owned(),
+    });
+    assert!(state.ingest(&mut host));
+    assert_eq!(state.current_path(), "/home/ubuntu");
+    host.commands.clear();
+
+    // Enable Terminal -> SFTP sync.
+    assert!(state.react_set_follow_cwd(true, &mut host));
+    host.commands.clear();
+
+    // Probed CWD arrives as ~/projects -> resolved against host home dir and SFTP navigates.
+    host.incoming.push(SftpEvent::TerminalCwdProbed {
+        host_id: HostId(60),
+        pane_id: PaneId(1),
+        cwd: "~/projects".to_owned(),
+    });
+    assert!(state.ingest(&mut host));
+    assert_eq!(state.current_path(), "/home/ubuntu/projects");
+    assert!(host.commands.contains(&AppCommand::UpdatePaneCwd {
+        pane_id: PaneId(1),
+        cwd: "/home/ubuntu/projects".to_owned(),
+    }));
+    assert!(host.commands.contains(&AppCommand::SftpNavigate {
+        host_id: HostId(60),
+        path: "/home/ubuntu/projects".to_owned(),
+    }));
+    host.commands.clear();
+
+    // Navigating inside SFTP is strictly one-way (must NEVER emit SftpCdInTerminal or PTY bytes).
+    assert!(state.react_navigate("/etc/nginx", &mut host));
+    assert_eq!(state.current_path(), "/etc/nginx");
+    assert!(!host.commands.iter().any(|cmd| matches!(
+        cmd,
+        AppCommand::SftpCdInTerminal { .. }
+            | AppCommand::SendPtyBytes { .. }
+            | AppCommand::SendCommandBatch { .. }
+    )));
+}
+
+#[test]
+fn transfers_are_scoped_per_ssh_connection_and_clearable() {
+    let mut state = SftpBrowserState::new();
+    let mut host = FakeSftpHost::default();
+
+    let ctx_a = target_ctx(1, 10, "host-a", Some("/home/a"));
+    state.derive_focused_pane(Some(&ctx_a));
+    state.react_pending(&mut host);
+    host.commands.clear();
+
+    let make_transfer =
+        |id: u64, hid: u64, name: &str, status: SftpTransferStatus| SftpTransferItem {
+            id: SftpTransferId(id),
+            host_id: HostId(hid),
+            direction: SftpTransferDirection::Upload,
+            local_path: PathBuf::from(format!("/local/{name}")),
+            remote_path: format!("/remote/{name}"),
+            peer_host_id: None,
+            peer_remote_path: None,
+            bytes_transferred: 100,
+            total_bytes: Some(100),
+            resumed_from_offset: 0,
+            status,
+            is_recursive: false,
+            files_completed: 1,
+            total_files: Some(1),
+            current_file: None,
+        };
+
+    state.upsert_transfer_for_test(make_transfer(
+        1,
+        10,
+        "done-a.txt",
+        SftpTransferStatus::Completed,
+    ));
+    state.upsert_transfer_for_test(make_transfer(
+        2,
+        10,
+        "run-a.txt",
+        SftpTransferStatus::Running,
+    ));
+    state.upsert_transfer_for_test(make_transfer(
+        3,
+        20,
+        "done-b.txt",
+        SftpTransferStatus::Completed,
+    ));
+
+    // Active Host A sees ONLY Host A's transfers (2 items, not Host B's).
+    assert_eq!(state.active_transfers().len(), 2);
+    assert!(state.has_clearable_active_transfers());
+
+    // Switch to Host B -> Host A's transfers disappear, only Host B's transfer is visible.
+    let ctx_b = target_ctx(2, 20, "host-b", Some("/home/b"));
+    state.derive_focused_pane(Some(&ctx_b));
+    state.react_pending(&mut host);
+    assert_eq!(state.active_transfers().len(), 1);
+    assert_eq!(state.active_transfers()[0].id, SftpTransferId(3));
+
+    // Clearing Host B removes Host B's completed item while keeping Host A untouched.
+    host.commands.clear();
+    assert!(state.react_clear_transfers(&mut host));
+    assert!(state.active_transfers().is_empty());
+    assert_eq!(
+        host.commands,
+        vec![AppCommand::SftpClearTransfers {
+            host_id: HostId(20),
+        }]
+    );
+
+    // Switch back to Host A -> Host A still has its 2 transfers; clearing removes only Completed,
+    // preserving the Running transfer.
+    state.derive_focused_pane(Some(&ctx_a));
+    state.react_pending(&mut host);
+    assert_eq!(state.active_transfers().len(), 2);
+    assert_eq!(state.clear_transfers_for_host(HostId(10)), 1);
+    assert_eq!(state.active_transfers().len(), 1);
+    assert_eq!(state.active_transfers()[0].id, SftpTransferId(2));
+}
+
+#[test]
+fn directory_cache_serves_instant_entries_on_parent_child_navigation_and_formats_type_and_mtime() {
+    use feature_sftp_browser::{format_entry_type, format_modified_epoch};
+
+    let mut state = SftpBrowserState::new();
+    let mut host = FakeSftpHost::default();
+    let ctx = target_ctx(1, 33, "fast-sftp", Some("/srv"));
+    state.derive_focused_pane(Some(&ctx));
+    state.react_pending(&mut host);
+
+    let root_entries = vec![
+        SftpEntry {
+            name: "app".to_owned(),
+            path: "/srv/app".to_owned(),
+            kind: SftpEntryKind::Directory,
+            size: 0,
+            modified_epoch_secs: Some(1_700_000_000),
+            permissions: Some(0o755),
+            symlink_target: None,
+            symlink_target_is_dir: None,
+        },
+        SftpEntry {
+            name: "nginx.conf".to_owned(),
+            path: "/srv/nginx.conf".to_owned(),
+            kind: SftpEntryKind::File,
+            size: 512,
+            modified_epoch_secs: Some(1_700_000_120),
+            permissions: Some(0o644),
+            symlink_target: None,
+            symlink_target_is_dir: None,
+        },
+    ];
+    host.incoming.push(SftpEvent::DirectoryListed {
+        host_id: HostId(33),
+        path: "/srv".to_owned(),
+        entries: root_entries.clone(),
+    });
+    assert!(state.ingest(&mut host));
+    assert_eq!(state.visible_entries().len(), 2);
+
+    // Formatting checks for file type (strictly from POSIX metadata/kind, never extension) & mtime.
+    assert_eq!(format_entry_type(&root_entries[0]), "目录");
+    assert_eq!(format_entry_type(&root_entries[1]), "文件");
+    assert_eq!(
+        format_modified_epoch(Some(1_700_000_000)),
+        "2023-11-14 22:13"
+    );
+    assert_eq!(format_modified_epoch(None), "—");
+
+    // Special POSIX inode types (`S_IFMT` bits in `permissions`) resolve independently of filename.
+    let make_special = |name: &str, kind: SftpEntryKind, perms: Option<u32>| SftpEntry {
+        name: name.to_owned(),
+        path: format!("/dev/{name}"),
+        kind,
+        size: 0,
+        modified_epoch_secs: None,
+        permissions: perms,
+        symlink_target: None,
+        symlink_target_is_dir: None,
+    };
+    assert_eq!(
+        format_entry_type(&make_special(
+            "app.sock",
+            SftpEntryKind::Other,
+            Some(0o140_755)
+        )),
+        "套接字"
+    );
+    assert_eq!(
+        format_entry_type(&make_special(
+            "null.txt",
+            SftpEntryKind::Other,
+            Some(0o020_666)
+        )),
+        "字符设备"
+    );
+    assert_eq!(
+        format_entry_type(&make_special(
+            "sda.conf",
+            SftpEntryKind::Other,
+            Some(0o060_660)
+        )),
+        "块设备"
+    );
+    assert_eq!(
+        format_entry_type(&make_special(
+            "pipe.log",
+            SftpEntryKind::Other,
+            Some(0o010_644)
+        )),
+        "命名管道"
+    );
+    assert_eq!(
+        format_entry_type(&make_special(
+            "link.tar.gz",
+            SftpEntryKind::Symlink,
+            Some(0o120_777)
+        )),
+        "符号链接"
+    );
+
+    // Navigate into uncached child "/srv/app" -> stale parent rows clear immediately.
+    state.note_navigated_path(HostId(33), "/srv/app");
+    assert_eq!(state.current_path(), "/srv/app");
+    assert!(state.visible_entries().is_empty());
+
+    // Populate child directory.
+    host.incoming.push(SftpEvent::DirectoryListed {
+        host_id: HostId(33),
+        path: "/srv/app".to_owned(),
+        entries: vec![SftpEntry {
+            name: "server.rs".to_owned(),
+            path: "/srv/app/server.rs".to_owned(),
+            kind: SftpEntryKind::File,
+            size: 2048,
+            modified_epoch_secs: Some(1_700_000_500),
+            permissions: Some(0o644),
+            symlink_target: None,
+            symlink_target_is_dir: None,
+        }],
+    });
+    assert!(state.ingest(&mut host));
+    assert_eq!(state.visible_entries().len(), 1);
+    assert_eq!(format_entry_type(&state.visible_entries()[0]), "文件");
+
+    // Navigate back up to "/srv" -> cached entries render IMMEDIATELY before network replies!
+    state.note_navigated_path(HostId(33), "/srv");
+    assert_eq!(state.current_path(), "/srv");
+    assert_eq!(
+        state.visible_entries().len(),
+        2,
+        "cached parent directory entries must display immediately on navigate up"
+    );
+    assert_eq!(state.visible_entries()[0].name, "app");
+
+    // Vault lock must wipe directory cache completely.
+    state.reset_on_vault_lock();
+    state.derive_focused_pane(Some(&ctx));
+    assert!(state.visible_entries().is_empty());
 }

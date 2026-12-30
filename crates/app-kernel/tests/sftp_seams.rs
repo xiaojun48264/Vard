@@ -120,3 +120,109 @@ fn resolve_symlink_target_path_resolves_relative_and_absolute_targets() {
         "/etc/nginx/sites-available/app.conf"
     );
 }
+
+#[test]
+fn build_cd_command_handles_home_and_escapes_shell_metacharacters() {
+    use app_kernel::build_cd_command;
+
+    assert_eq!(build_cd_command("."), "cd ~");
+    assert_eq!(build_cd_command("~"), "cd ~");
+    assert_eq!(build_cd_command(""), "cd ~");
+    assert_eq!(build_cd_command("/var/log/nginx"), "cd '/var/log/nginx'");
+    assert_eq!(
+        build_cd_command("/srv/my app's/$dir;rm -rf /tmp"),
+        "cd '/srv/my app'\\''s/$dir;rm -rf /tmp'"
+    );
+}
+
+#[test]
+fn extract_cwd_from_terminal_title_parses_standard_linux_titles_and_rejects_noise() {
+    use app_kernel::extract_cwd_from_terminal_title;
+
+    assert_eq!(
+        extract_cwd_from_terminal_title("root@prod-01: /var/log/nginx"),
+        Some("/var/log/nginx".to_owned())
+    );
+    assert_eq!(
+        extract_cwd_from_terminal_title("ubuntu@ip-10-0-1-5: ~/app/releases/"),
+        Some("~/app/releases".to_owned())
+    );
+    assert_eq!(
+        extract_cwd_from_terminal_title("user@host:~"),
+        Some("~".to_owned())
+    );
+    assert_eq!(
+        extract_cwd_from_terminal_title("user@host: /srv/my project/app"),
+        Some("/srv/my project/app".to_owned())
+    );
+    assert_eq!(
+        extract_cwd_from_terminal_title("alpine:/etc/nginx"),
+        Some("/etc/nginx".to_owned())
+    );
+    assert_eq!(
+        extract_cwd_from_terminal_title("/opt/vard"),
+        Some("/opt/vard".to_owned())
+    );
+    assert_eq!(
+        extract_cwd_from_terminal_title("~/work"),
+        Some("~/work".to_owned())
+    );
+
+    // Reject program titles, URLs, bare basenames, traversal, and shell metacharacters.
+    assert_eq!(extract_cwd_from_terminal_title("vim /etc/hosts"), None);
+    assert_eq!(
+        extract_cwd_from_terminal_title("/usr/bin/vim /etc/hosts"),
+        None
+    );
+    assert_eq!(
+        extract_cwd_from_terminal_title("https://example.com/app"),
+        None
+    );
+    assert_eq!(extract_cwd_from_terminal_title("root@centos: nginx"), None);
+    assert_eq!(
+        extract_cwd_from_terminal_title("root@host: /tmp;rm -rf /"),
+        None
+    );
+    assert_eq!(extract_cwd_from_terminal_title("root@host: ~/../etc"), None);
+    assert_eq!(extract_cwd_from_terminal_title("vim: /etc/hosts"), None);
+}
+
+#[test]
+fn extract_cwd_from_prompt_line_parses_full_paths_and_defers_basenames() {
+    use app_kernel::extract_cwd_from_prompt_line;
+
+    assert_eq!(
+        extract_cwd_from_prompt_line("root@prod-01:/var/log/nginx# "),
+        Some("/var/log/nginx".to_owned())
+    );
+    assert_eq!(
+        extract_cwd_from_prompt_line("ubuntu@web-01:~/app$ ls -la /tmp"),
+        Some("~/app".to_owned())
+    );
+    assert_eq!(
+        extract_cwd_from_prompt_line("(venv) ubuntu@web-01:/srv/api$ "),
+        Some("/srv/api".to_owned())
+    );
+    assert_eq!(
+        extract_cwd_from_prompt_line("[root@centos /etc/nginx]# "),
+        Some("/etc/nginx".to_owned())
+    );
+    assert_eq!(
+        extract_cwd_from_prompt_line("[root@centos ~]$ "),
+        Some("~".to_owned())
+    );
+    assert_eq!(
+        extract_cwd_from_prompt_line("alpine:/tmp#"),
+        Some("/tmp".to_owned())
+    );
+
+    // CentOS default \W shows only basename ("nginx") — must return None so /proc probe resolves it.
+    assert_eq!(extract_cwd_from_prompt_line("[root@centos nginx]# "), None);
+    // Reject comments, non-prompt commands, and URLs.
+    assert_eq!(extract_cwd_from_prompt_line("# /etc/passwd"), None);
+    assert_eq!(extract_cwd_from_prompt_line("echo $PATH"), None);
+    assert_eq!(
+        extract_cwd_from_prompt_line("curl https://example.com/api$ "),
+        None
+    );
+}

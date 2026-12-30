@@ -1707,3 +1707,59 @@ fn plugin_provider_hosts_render_in_collapsible_readonly_section_and_route_refres
             })
     );
 }
+
+#[test]
+fn host_editor_new_host_defaults_user_to_root_and_requires_port_and_user() {
+    let mut host = FakeHostExplorerHost::new();
+    let mut explorer = HostExplorerState::new();
+    explorer.derive(&host);
+
+    assert!(explorer.react_action(
+        HostExplorerAction::OpenNewHostEditor { group_id: None },
+        &mut host,
+    ));
+    assert_eq!(explorer.editor().port, "22");
+    assert_eq!(explorer.editor().user, "root");
+    assert_eq!(explorer.editor().user_edit.text, "root");
+
+    // Fill required alias, hostname, and switch to Agent auth so only port/user validation is tested.
+    explorer.editor_mut().alias = "prod-web-new".to_owned();
+    explorer.editor_mut().hostname = "10.20.30.40".to_owned();
+    explorer.editor_mut().auth_mode = app_kernel::HostAuthMode::Agent;
+    explorer.editor_mut().sync_edits_from_strings();
+
+    // Empty port must be rejected.
+    explorer.editor_mut().port.clear();
+    explorer.editor_mut().sync_edits_from_strings();
+    let port_err = explorer
+        .editor()
+        .to_draft()
+        .expect_err("empty port must be rejected on new host");
+    assert!(
+        port_err.contains("端口"),
+        "expected port validation error, got: {port_err}"
+    );
+
+    // Restore port, clear username -> must be rejected.
+    explorer.editor_mut().port = "22".to_owned();
+    explorer.editor_mut().user.clear();
+    explorer.editor_mut().sync_edits_from_strings();
+    let user_err = explorer
+        .editor()
+        .to_draft()
+        .expect_err("empty username must be rejected on new host");
+    assert!(
+        user_err.contains("用户名"),
+        "expected username validation error, got: {user_err}"
+    );
+
+    // Restore root username -> valid draft with port = Some(22), user = Some("root").
+    explorer.editor_mut().user = "root".to_owned();
+    explorer.editor_mut().sync_edits_from_strings();
+    let draft = explorer
+        .editor()
+        .to_draft()
+        .expect("complete new host draft must succeed");
+    assert_eq!(draft.port, Some(22));
+    assert_eq!(draft.user.as_deref(), Some("root"));
+}

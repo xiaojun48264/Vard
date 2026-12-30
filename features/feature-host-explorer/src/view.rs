@@ -2668,9 +2668,19 @@ pub fn build_host_editor_overlay<S: 'static>(
                         .w(78.0)
                         .gap(4.0)
                         .child(
-                            text("端口")
-                                .font(TextStyle::new(11.0, 500.0))
-                                .color(tokens.fg_secondary),
+                            row()
+                                .gap(3.0)
+                                .items_center()
+                                .child(
+                                    text("端口")
+                                        .font(TextStyle::new(11.0, 500.0))
+                                        .color(tokens.fg_secondary),
+                                )
+                                .child(
+                                    text("*")
+                                        .font(TextStyle::new(11.0, 600.0))
+                                        .color(tokens.err_fg),
+                                ),
                         )
                         .child({
                             let rm_p = Rc::clone(&read_mut);
@@ -2719,7 +2729,7 @@ pub fn build_host_editor_overlay<S: 'static>(
                     "User",
                     HostEditorField::User,
                     "root",
-                    false,
+                    true,
                 )),
         )
         .child(

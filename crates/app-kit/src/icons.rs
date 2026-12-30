@@ -322,3 +322,17 @@ pub static AI_ASSISTANT: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M8 2.2l1.35 3.45L12.8 7l-3.45 1.35L8 11.8 6.65 8.35 3.2 7l3.45-1.35L8 2.2Z" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M12.2 10.4l.6 1.5 1.5.6-1.5.6-.6 1.5-.6-1.5-1.5-.6 1.5-.6.6-1.5Z" fill="currentColor"/>"#,
 };
+
+/// Copy-to-clipboard icon (two overlapping sheets).
+pub static COPY: Icon = Icon {
+    name: "vard-copy",
+    view: 16.0,
+    body: r#"<rect x="5.5" y="5.5" width="8" height="8" rx="1.4" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="M10.5 5.5V3.9A1.4 1.4 0 0 0 9.1 2.5H3.9A1.4 1.4 0 0 0 2.5 3.9v5.2a1.4 1.4 0 0 0 1.4 1.4h1.6" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/>"#,
+};
+
+/// Terminal prompt icon (`>_` for switching terminal CWD to current SFTP directory).
+pub static TERMINAL: Icon = Icon {
+    name: "vard-terminal",
+    view: 16.0,
+    body: r#"<rect x="2" y="2.5" width="12" height="11" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.35"/><path d="M4.8 6.2L7.3 8.2L4.8 10.2M8.4 10.4h2.8" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};

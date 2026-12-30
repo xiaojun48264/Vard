@@ -18,10 +18,11 @@ use rune::{
     col, el, icon, row, spacer, text,
 };
 use rune_kit::diff::{DiffMode, DiffView};
-use rune_kit::{Button, ButtonVariant, Cell, Dialog, Table, TableColumn, TextInput};
+use rune_kit::{Button, ButtonVariant, Cell, Dialog, Table, TableColumn, TableStyle, TextInput};
 
 use crate::{
-    SftpBrowserState, SftpEditSessionUi, SftpNamePromptKind, SftpPeerTarget, format_symbolic_mode,
+    SftpBrowserState, SftpEditSessionUi, SftpNamePromptKind, SftpPeerTarget, format_entry_type,
+    format_modified_epoch, format_symbolic_mode,
 };
 
 type CommandCallback<S> = Rc<dyn Fn(&mut S, AppCommand, &mut Tx)>;
@@ -60,6 +61,8 @@ pub fn sftp_chmod_bit_key(bit: u32) -> &'static str {
     }
 }
 pub const SFTP_REFRESH_BTN_KEY: &str = "vard-sftp-refresh-btn";
+pub const SFTP_COPY_PATH_BTN_KEY: &str = "vard-sftp-copy-path-btn";
+pub const SFTP_CD_TERMINAL_BTN_KEY: &str = "vard-sftp-cd-terminal-btn";
 pub const SFTP_SHOW_HIDDEN_BTN_KEY: &str = "vard-sftp-show-hidden-btn";
 pub const SFTP_FOLLOW_CWD_BTN_KEY: &str = "vard-sftp-follow-cwd-btn";
 pub const SFTP_DUAL_PANE_BTN_KEY: &str = "vard-sftp-dual-pane-btn";
@@ -84,6 +87,7 @@ pub const SFTP_DOWNLOAD_BTN_KEY: &str = "vard-sftp-download-btn";
 pub const SFTP_DELETE_BTN_KEY: &str = "vard-sftp-delete-btn";
 pub const SFTP_FILE_TABLE_KEY: &str = "vard-sftp-file-table";
 pub const SFTP_TRANSFER_QUEUE_KEY: &str = "vard-sftp-transfer-queue";
+pub const SFTP_TRANSFER_CLEAR_BTN_KEY: &str = "vard-sftp-transfer-clear-btn";
 pub const SFTP_DIFF_DIALOG_KEY: &str = "vard-sftp-diff";
 pub const SFTP_DIFF_DIALOG_PANEL_KEY: &str = "vard-sftp-diff-dialog";
 pub const SFTP_DIFF_VIEW_KEY: &str = "vard-sftp-diff-view";
@@ -318,7 +322,13 @@ pub fn build_sftp_panel_with_context<S: 'static>(
             .child(el().size(6.0, 6.0).radius(3.0).fill(status_dot_color));
 
         let segs: Vec<&str> = current_path.split('/').filter(|s| !s.is_empty()).collect();
-        if segs.is_empty() {
+        if current_path == "." || current_path == "~" {
+            bar = bar.child(
+                text("~")
+                    .font(TextStyle::new(11.0, 600.0).mono())
+                    .color(tokens.terminal_fg),
+            );
+        } else if segs.is_empty() {
             bar = bar.child(
                 text("/")
                     .font(TextStyle::new(11.0, 500.0).mono())
@@ -358,6 +368,7 @@ pub fn build_sftp_panel_with_context<S: 'static>(
                         .radius(3.0)
                         .hover_fill(tokens.active_bg)
                         .on_press(move |s: &mut S, tx: &mut Tx| {
+                            tx.instant();
                             if let Some(hid) = host_id {
                                 on_cmd_crumb(
                                     s,
@@ -388,13 +399,68 @@ pub fn build_sftp_panel_with_context<S: 'static>(
         bar.child(spacer())
     };
 
+    let path_for_copy = if current_path == "." {
+        "~".to_owned()
+    } else {
+        current_path.clone()
+    };
+    let on_cmd_copy_path = Rc::clone(&on_command);
+    let copy_path_btn = el()
+        .key(SFTP_COPY_PATH_BTN_KEY)
+        .role("button")
+        .label("复制当前路径")
+        .size(26.0, 26.0)
+        .radius(6.0)
+        .items_center()
+        .justify_center()
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .hover_fill(tokens.hover_bg)
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            on_cmd_copy_path(
+                s,
+                AppCommand::SftpCopyPath {
+                    path: path_for_copy.clone(),
+                },
+                tx,
+            );
+        })
+        .child(icon(&icons::COPY, 12.0).color(tokens.fg_secondary));
+
+    let path_for_cd = current_path.clone();
+    let on_cmd_cd_term = Rc::clone(&on_command);
+    let cd_terminal_btn = el()
+        .key(SFTP_CD_TERMINAL_BTN_KEY)
+        .role("button")
+        .label("将终端切换到当前目录")
+        .size(26.0, 26.0)
+        .radius(6.0)
+        .items_center()
+        .justify_center()
+        .fill(tokens.surface_bg)
+        .border(1.0, tokens.border_hairline)
+        .hover_fill(tokens.hover_bg)
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            if let Some(hid) = host_id {
+                on_cmd_cd_term(
+                    s,
+                    AppCommand::SftpCdInTerminal {
+                        host_id: hid,
+                        remote_path: path_for_cd.clone(),
+                    },
+                    tx,
+                );
+            }
+        })
+        .child(icon(&icons::TERMINAL, 12.0).color(tokens.fg_secondary));
+
     let on_cmd_follow = Rc::clone(&on_command);
     let follow_switch = app_kit::square_switch(follow_cwd, tokens)
         .key(SFTP_FOLLOW_CWD_BTN_KEY)
         .label(if follow_cwd {
-            "关闭终端目录跟随 (OSC 7)"
+            "关闭同步终端路径"
         } else {
-            "开启终端目录跟随 (OSC 7)"
+            "开启同步终端路径"
         })
         .hide_label()
         .on_toggle_tx(move |s: &mut S, tx: &mut Tx| {
@@ -403,20 +469,21 @@ pub fn build_sftp_panel_with_context<S: 'static>(
         .build(&tokens.kit);
     let follow_btn = row()
         .h(26.0)
-        .px(7.0)
-        .gap(5.0)
+        .px(6.0)
+        .gap(4.0)
         .radius(6.0)
         .items_center()
         .fill(tokens.surface_bg)
         .border(1.0, tokens.border_hairline)
         .child(
-            text("OSC 7")
-                .font(TextStyle::new(10.0, 500.0).mono())
+            text("同步")
+                .font(TextStyle::new(10.0, 500.0))
                 .color(if follow_cwd {
                     tokens.terminal_fg
                 } else {
                     tokens.fg_muted
-                }),
+                })
+                .single_line(),
         )
         .child(follow_switch);
 
@@ -432,7 +499,7 @@ pub fn build_sftp_panel_with_context<S: 'static>(
             "开启双栏传输"
         })
         .h(26.0)
-        .px(7.0)
+        .px(6.0)
         .radius(6.0)
         .items_center()
         .justify_center()
@@ -469,8 +536,10 @@ pub fn build_sftp_panel_with_context<S: 'static>(
     let path_header = row()
         .w_full()
         .items_center()
-        .gap(6.0)
+        .gap(4.0)
         .child(breadcrumb_row)
+        .child(copy_path_btn)
+        .child(cd_terminal_btn)
         .child(dual_pane_btn)
         .child(follow_btn);
 
@@ -479,6 +548,7 @@ pub fn build_sftp_panel_with_context<S: 'static>(
     let on_cmd_up = Rc::clone(&on_command);
     let up_btn = toolbar_icon_btn(SFTP_UP_BTN_KEY, "上级目录", &icons::FOLDER_UP, "..", tokens)
         .on_press(move |s: &mut S, tx: &mut Tx| {
+            tx.instant();
             if let Some(hid) = host_id {
                 on_cmd_up(
                     s,
@@ -754,9 +824,22 @@ pub fn build_sftp_panel_with_context<S: 'static>(
     let tokens_for_cell = tokens.clone();
     let on_ctx_row = on_context.clone();
 
-    let dir_count = sftp.visible_entries().iter().filter(|e| e.is_dir()).count();
-    let file_count = sftp.visible_entries().len().saturating_sub(dir_count);
-    let name_col_title = format!("名称 ({dir_count} 目录 · {file_count} 文件)");
+    let total_count = sftp.visible_entries().len();
+    let name_col_title = format!("名称 ({total_count})");
+
+    // Match Table's internal `bg_base` (used by sticky header) to `tokens.chrome_bg` so light/dark
+    // modes never show a mismatched white/black header or column strip, and unify every column's
+    // typography at 11.5px.
+    let mut table_kit = tokens.kit.clone();
+    table_kit.c.bg_base = tokens.chrome_bg;
+    let mut table_style = TableStyle::from_kit(&table_kit);
+    table_style.row_height = 28.0;
+    table_style.header_height = 28.0;
+    table_style.cell_pad = 8.0;
+    table_style.font = TextStyle::new(11.5, 400.0);
+    table_style.mono = TextStyle::new(11.5, 400.0).mono().features("'tnum' 1");
+    table_style.header_font = TextStyle::new(11.5, 500.0);
+    let row_hover_bg = tokens.hover_bg;
 
     let file_table = Table::new(
         move |s: &S| &get_table(s).file_table,
@@ -766,23 +849,36 @@ pub fn build_sftp_panel_with_context<S: 'static>(
     )
     .key(SFTP_FILE_TABLE_KEY)
     .name("远端 SFTP 文件")
-    .scroll_wide(false)
-    .frozen_columns(1)
+    .style(table_style)
+    .scroll_wide(true)
+    .frozen_columns(0)
     .zebra(false)
     .column(
         TableColumn::new("name", name_col_title)
-            .flex(2.4)
-            .min(160.0)
+            .width(156.0)
+            .min(130.0)
             .sortable(),
     )
-    .column(TableColumn::new("mode", "权限").width(58.0).min(48.0))
+    .column(
+        TableColumn::new("kind", "类型")
+            .width(64.0)
+            .min(54.0)
+            .sortable(),
+    )
     .column(
         TableColumn::new("size", "大小")
-            .width(70.0)
+            .width(68.0)
             .min(54.0)
             .align(Align::End)
             .sortable(),
     )
+    .column(
+        TableColumn::new("modified", "修改日期")
+            .width(134.0)
+            .min(126.0)
+            .sortable(),
+    )
+    .column(TableColumn::new("mode", "权限").width(54.0).min(48.0))
     .cell(move |s: &S, i, col_id| {
         let entry = &get_cell(s).visible_entries()[i];
         match col_id {
@@ -815,7 +911,7 @@ pub fn build_sftp_panel_with_context<S: 'static>(
                 {
                     name_row = name_row.child(
                         text(format!("-> {target}"))
-                            .font(TextStyle::new(10.5, 400.0).mono())
+                            .font(TextStyle::new(11.5, 400.0).mono())
                             .color(tokens_for_cell.fg_muted)
                             .truncate()
                             .shrink(),
@@ -823,6 +919,10 @@ pub fn build_sftp_panel_with_context<S: 'static>(
                 }
                 Cell::el(name_row)
             }
+            "kind" => Cell::text(format_entry_type(entry)).muted(),
+            "modified" => Cell::text(format_modified_epoch(entry.modified_epoch_secs))
+                .muted()
+                .mono(),
             "mode" => Cell::text(format_permissions(entry.permissions))
                 .muted()
                 .mono(),
@@ -839,6 +939,7 @@ pub fn build_sftp_panel_with_context<S: 'static>(
         get_mut_sort(s).react_sort(col_id, dir);
     })
     .on_open(move |s: &mut S, row_path, tx| {
+        tx.instant();
         let sftp_ref = get_open(s);
         let Some(hid) = sftp_ref.active_host_id() else {
             return;
@@ -880,6 +981,9 @@ pub fn build_sftp_panel_with_context<S: 'static>(
     .row(move |s: &S, i, mut row_el| {
         let sftp_ref = get_row(s);
         let entry = sftp_ref.visible_entries()[i].clone();
+        if !sftp_ref.file_table.is_selected(&entry.path) {
+            row_el = row_el.hover(Color::TRANSPARENT).hover_fill(row_hover_bg);
+        }
         if let Some(ctx_cb) = &on_ctx_row {
             let cb = Rc::clone(ctx_cb);
             let entry_for_ctx = entry.clone();
@@ -898,7 +1002,7 @@ pub fn build_sftp_panel_with_context<S: 'static>(
         let drag_path = entry.path;
         row_el.drag_out(move |_: &S| Some(DragItem::new().text(drag_path.clone())))
     })
-    .build(state, &tokens.kit)
+    .build(state, &table_kit)
     .grow(1.0)
     .min_h(0.0);
 
@@ -1074,9 +1178,11 @@ pub fn build_sftp_panel_with_context<S: 'static>(
         on_cmd_banner,
     );
 
-    // ---- Transfer Queue Footer ----
+    // ---- Transfer Queue Footer (scoped to active SSH connection + clearable) ----
+    let active_transfers = sftp.active_transfers();
     let transfer_section = build_transfer_queue(
-        sftp.transfers(),
+        &active_transfers,
+        host_id,
         tokens,
         Rc::clone(&on_command) as CommandCallback<S>,
     );
@@ -1124,6 +1230,24 @@ pub fn build_sftp_panel_with_context<S: 'static>(
                             .color(tokens.err_fg),
                     ),
             ),
+        );
+    }
+
+    if sftp.is_loading() && sftp.visible_entries().is_empty() && sftp.last_error().is_none() {
+        panel = panel.child(
+            row()
+                .key("vard-sftp-loading-bar")
+                .w_full()
+                .px(10.0)
+                .pb(6.0)
+                .gap(6.0)
+                .items_center()
+                .child(icon(&icons::SPINNER, 11.0).color(tokens.fg_muted))
+                .child(
+                    text("正在加载目录…")
+                        .font(TextStyle::new(10.5, 400.0))
+                        .color(tokens.fg_muted),
+                ),
         );
     }
 
@@ -2345,7 +2469,8 @@ fn toolbar_text_btn(key: &str, label: &str, glyph: &str, tokens: &EnvironmentTok
 }
 
 fn build_transfer_queue<S: 'static>(
-    transfers: &[SftpTransferItem],
+    transfers: &[&SftpTransferItem],
+    host_id: Option<app_kernel::HostId>,
     tokens: &EnvironmentTokens,
     on_command: CommandCallback<S>,
 ) -> El {
@@ -2365,6 +2490,45 @@ fn build_transfer_queue<S: 'static>(
                 .truncate(),
         );
     }
+
+    let has_clearable = transfers.iter().any(|item| !item.status.is_active());
+    let mut header_row = row()
+        .w_full()
+        .items_center()
+        .gap(6.0)
+        .child(
+            text(format!("传输列表 ({})", transfers.len()))
+                .font(TextStyle::new(10.0, 600.0))
+                .color(tokens.fg_muted),
+        )
+        .child(spacer());
+    if has_clearable && let Some(hid) = host_id {
+        let on_cmd_clear = Rc::clone(&on_command);
+        header_row = header_row.child(
+            el().key(SFTP_TRANSFER_CLEAR_BTN_KEY)
+                .role("button")
+                .label("清空当前连接的传输记录")
+                .h(20.0)
+                .px(6.0)
+                .radius(4.0)
+                .items_center()
+                .justify_center()
+                .fill(tokens.chrome_bg)
+                .border(1.0, tokens.border_hairline)
+                .hover_fill(tokens.hover_bg)
+                .on_press(move |s: &mut S, tx: &mut Tx| {
+                    tx.instant();
+                    on_cmd_clear(s, AppCommand::SftpClearTransfers { host_id: hid }, tx);
+                })
+                .child(
+                    text("清空")
+                        .font(TextStyle::new(10.0, 500.0))
+                        .color(tokens.fg_secondary)
+                        .single_line(),
+                ),
+        );
+    }
+    box_col = box_col.child(header_row);
 
     for item in transfers.iter().rev().take(3) {
         let dir_glyph = match item.direction {

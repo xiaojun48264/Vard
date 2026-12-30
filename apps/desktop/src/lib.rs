@@ -1227,6 +1227,25 @@ impl DesktopApp {
             ContextMenuAction::SftpToggleShowHidden => {
                 let _ = self.app_state.sftp.toggle_show_hidden();
             }
+            ContextMenuAction::SftpToggleFollowCwd => {
+                let next = !self.app_state.sftp.follow_cwd();
+                self.dispatch_input(TickInput::Command(AppCommand::SftpSetFollowCwd(next)), tx);
+            }
+            ContextMenuAction::SftpCopyPath(path) => {
+                self.dispatch_input(TickInput::Command(AppCommand::SftpCopyPath { path }), tx);
+            }
+            ContextMenuAction::SftpCdInTerminal {
+                host_id,
+                remote_path,
+            } => {
+                self.dispatch_input(
+                    TickInput::Command(AppCommand::SftpCdInTerminal {
+                        host_id,
+                        remote_path,
+                    }),
+                    tx,
+                );
+            }
             ContextMenuAction::SftpSafeEdit {
                 host_id,
                 remote_path,
@@ -1459,6 +1478,10 @@ pub fn poll(app: &mut DesktopApp, now: f64, tx: &mut Tx) -> bool {
     let mut changed = app.step_tick(now, app.last_dark);
     if let Some(remaining) = app.app_state.next_timed_unlock_wake_secs(now) {
         let step = remaining.clamp(0.05, 1.0);
+        tx.wake_after(std::time::Duration::from_secs_f64(step));
+    }
+    if let Some(remaining) = app.app_state.next_pending_cwd_probe_wake_secs(now) {
+        let step = remaining.clamp(0.01, 0.5);
         tx.wake_after(std::time::Duration::from_secs_f64(step));
     }
     if app.maybe_schedule_auto_update_check(now) {
@@ -3298,6 +3321,16 @@ fn build_unified_right_drawer(app: &DesktopApp, tokens: &EnvironmentTokens) -> E
                                     },
                                 });
                                 v.push(ContextMenuEntry::Action {
+                                    label: "将终端切换到此目录".to_owned(),
+                                    kbd: None,
+                                    danger: false,
+                                    disabled: false,
+                                    action: ContextMenuAction::SftpCdInTerminal {
+                                        host_id,
+                                        remote_path: entry.path.clone(),
+                                    },
+                                });
+                                v.push(ContextMenuEntry::Action {
                                     label: "下载目录到本地".to_owned(),
                                     kbd: None,
                                     danger: false,
@@ -3373,6 +3406,13 @@ fn build_unified_right_drawer(app: &DesktopApp, tokens: &EnvironmentTokens) -> E
                                     },
                                 });
                             }
+                            v.push(ContextMenuEntry::Action {
+                                label: "复制路径".to_owned(),
+                                kbd: None,
+                                danger: false,
+                                disabled: false,
+                                action: ContextMenuAction::SftpCopyPath(entry.path.clone()),
+                            });
                             if !is_symlink {
                                 v.push(ContextMenuEntry::Action {
                                     label: "修改权限".to_owned(),
@@ -3388,6 +3428,19 @@ fn build_unified_right_drawer(app: &DesktopApp, tokens: &EnvironmentTokens) -> E
                                 danger: false,
                                 disabled: false,
                                 action: ContextMenuAction::SftpRename(entry.path.clone()),
+                            });
+                            let follow_cwd = app.app_state.sftp.follow_cwd();
+                            v.push(ContextMenuEntry::Divider);
+                            v.push(ContextMenuEntry::Action {
+                                label: if follow_cwd {
+                                    "✓ 同步终端路径".to_owned()
+                                } else {
+                                    "同步终端路径".to_owned()
+                                },
+                                kbd: None,
+                                danger: false,
+                                disabled: false,
+                                action: ContextMenuAction::SftpToggleFollowCwd,
                             });
                             v.push(ContextMenuEntry::Divider);
                             v.push(ContextMenuEntry::Action {
@@ -3405,8 +3458,14 @@ fn build_unified_right_drawer(app: &DesktopApp, tokens: &EnvironmentTokens) -> E
                             });
                             v
                         }
-                        SftpContextTarget::EmptyViewport { .. } => {
+                        SftpContextTarget::EmptyViewport { current_path } => {
                             let show_hidden = app.app_state.sftp.show_hidden();
+                            let follow_cwd = app.app_state.sftp.follow_cwd();
+                            let display_path = if current_path == "." {
+                                "~".to_owned()
+                            } else {
+                                current_path.clone()
+                            };
                             vec![
                                 ContextMenuEntry::Action {
                                     label: "新建目录...".to_owned(),
@@ -3414,6 +3473,35 @@ fn build_unified_right_drawer(app: &DesktopApp, tokens: &EnvironmentTokens) -> E
                                     danger: false,
                                     disabled: false,
                                     action: ContextMenuAction::SftpNewDir,
+                                },
+                                ContextMenuEntry::Action {
+                                    label: "复制当前路径".to_owned(),
+                                    kbd: None,
+                                    danger: false,
+                                    disabled: false,
+                                    action: ContextMenuAction::SftpCopyPath(display_path),
+                                },
+                                ContextMenuEntry::Action {
+                                    label: "将终端切换到当前目录".to_owned(),
+                                    kbd: None,
+                                    danger: false,
+                                    disabled: false,
+                                    action: ContextMenuAction::SftpCdInTerminal {
+                                        host_id,
+                                        remote_path: current_path,
+                                    },
+                                },
+                                ContextMenuEntry::Divider,
+                                ContextMenuEntry::Action {
+                                    label: if follow_cwd {
+                                        "✓ 同步终端路径".to_owned()
+                                    } else {
+                                        "同步终端路径".to_owned()
+                                    },
+                                    kbd: None,
+                                    danger: false,
+                                    disabled: false,
+                                    action: ContextMenuAction::SftpToggleFollowCwd,
                                 },
                                 ContextMenuEntry::Action {
                                     label: if show_hidden {

@@ -16,8 +16,8 @@ pub use archive::{
 };
 pub use client::{
     HOST_TO_HOST_BUFFER_CHUNKS, HOST_TO_HOST_CHUNK_SIZE, HOST_TO_HOST_MAX_BUFFERED_BYTES,
-    HostToHostTransferMetrics, RecursiveTransferProgress, SftpClient, TransferOptions,
-    TransferProgress,
+    HostToHostTransferMetrics, LINUX_SHELL_CWD_PROBE_CMD, RecursiveTransferProgress, SftpClient,
+    TransferOptions, TransferProgress, parse_probed_cwd_output, probe_linux_shell_cwd_on_transport,
 };
 pub use error::SftpError;
 pub use safe_edit::{

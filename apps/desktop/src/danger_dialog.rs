@@ -149,6 +149,7 @@ pub fn build_danger_dialog<S: 'static>(
         CommandBatchSource::AutoExpect => "高危防护 · 自动应答",
         CommandBatchSource::AiFill => "高危防护 · AI 填入命令行",
         CommandBatchSource::SftpTailFollow => "高危防护 · 文件跟踪",
+        CommandBatchSource::SftpCd => "高危防护 · 终端切换目录",
         CommandBatchSource::FleetBatch => "高危防护 · 批量执行",
     };
 

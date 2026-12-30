@@ -1175,11 +1175,11 @@ impl VaultRuntime {
         };
         let data = self.current_data_mut()?;
 
-        // Update by explicit Vault HostId, or by matching existing Vault alias (prevents duplicate overrides).
+        // Update ONLY by explicit Vault HostId. Creating a new Host (`host_id: None`) must never
+        // silently replace an existing Vault Host that already owns the same alias.
         let existing_idx = draft
             .host_id
-            .and_then(|id| data.hosts.iter().position(|h| h.id == id))
-            .or_else(|| data.hosts.iter().position(|h| h.alias == alias));
+            .and_then(|id| data.hosts.iter().position(|h| h.id == id));
 
         if let Some(idx) = existing_idx {
             // Guard against renaming an existing Host to an alias already owned by another Host.
@@ -1257,6 +1257,11 @@ impl VaultRuntime {
             data.sync
                 .edited("host", entry.id.0, crate::vault_sync::now());
             return Ok(entry.id);
+        }
+
+        // Guard against creating a new Vault Host whose alias collides with an existing Host.
+        if data.hosts.iter().any(|h| h.alias == alias) {
+            return Err(format!("主机别名「{alias}」已存在于凭据库中，请更换别名"));
         }
 
         let auto_tmux_session = draft

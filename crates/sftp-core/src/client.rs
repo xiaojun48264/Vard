@@ -11,6 +11,7 @@ use app_kernel::{
     HostId, SessionId, SftpEntry, SftpEntryKind, join_remote_path, normalize_remote_path,
     sanitize_local_filename,
 };
+use russh::ChannelMsg;
 use russh_sftp::client::SftpSession;
 use russh_sftp::client::error::Error as RawSftpError;
 use russh_sftp::client::fs::Metadata;
@@ -46,6 +47,10 @@ pub struct HostToHostTransferMetrics {
 /// Maximum number of symbolic links eagerly resolved via SFTP `readlink` + `stat` in a single
 /// `list_dir` call so large system directories (e.g. `/usr/bin`) never stall the listing.
 pub const MAX_LIST_DIR_SYMLINK_RESOLUTIONS: usize = 128;
+
+/// Bounded concurrency ceiling for pipelined symlink `readlink` + `stat` resolution inside
+/// `list_dir` so directories with many symlinks resolve in ~1 RTT instead of `2N` sequential RTTs.
+const MAX_CONCURRENT_SYMLINK_RESOLUTIONS: usize = 32;
 
 /// Configuration for a single resumable file upload or download.
 #[derive(Clone, Debug)]
@@ -103,6 +108,103 @@ pub struct SftpClient {
     session_id: SessionId,
     transport: PooledTransportHandle,
     session: Arc<SftpSession>,
+}
+
+/// Maximum bytes buffered from stdout when probing the active Linux shell CWD via `/proc`.
+const CWD_PROBE_MAX_STDOUT_BYTES: usize = 4096;
+
+/// Hard timeout for the read-only Linux `/proc` CWD exec probe so slow/unresponsive hosts never
+/// pile up exec channels.
+const CWD_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Read-only POSIX `sh` one-liner that inspects `/proc/[0-9]*` for the current SSH user's most
+/// recently active interactive PTY shell (`/dev/pts/*` owned by `id -u`, breaking ties by highest
+/// PID so nested shells / `tmux` panes win) and prints `readlink "$p/cwd"`.
+///
+/// Produces zero PTY output, mutates nothing, and exits silently on non-Linux servers.
+pub const LINUX_SHELL_CWD_PROBE_CMD: &str = concat!(
+    "sh -c '",
+    "u=$(id -u 2>/dev/null); b=\"\"; bm=0; bp=0; ",
+    "for p in /proc/[0-9]*; do ",
+    "[ -r \"$p/comm\" ] || continue; ",
+    "c=$(cat \"$p/comm\" 2>/dev/null); ",
+    "case \"$c\" in ",
+    "bash|-bash|zsh|-zsh|sh|-sh|dash|-dash|ash|-ash|fish|-fish|ksh|-ksh|tcsh|-tcsh|csh|-csh|mksh|nu|elvish) ;; ",
+    "*) continue ;; ",
+    "esac; ",
+    "t=$(readlink \"$p/fd/0\" 2>/dev/null) || continue; ",
+    "case \"$t\" in /dev/pts/*) ;; *) continue ;; esac; ",
+    "o=$(stat -c %u \"$t\" 2>/dev/null) || continue; ",
+    "[ \"$o\" = \"$u\" ] || continue; ",
+    "m=$(stat -c %Y \"$t\" 2>/dev/null) || m=0; ",
+    "pid=${p#/proc/}; ",
+    "d=$(readlink \"$p/cwd\" 2>/dev/null) || continue; ",
+    "[ -n \"$d\" ] || continue; ",
+    "if [ \"$m\" -gt \"$bm\" ] || { [ \"$m\" -eq \"$bm\" ] && [ \"$pid\" -gt \"$bp\" ]; }; then ",
+    "bm=$m; bp=$pid; b=$d; ",
+    "fi; ",
+    "done; ",
+    "[ -n \"$b\" ] && printf \"%s\\n\" \"$b\"",
+    "'"
+);
+
+/// Validates and normalizes stdout returned by [`LINUX_SHELL_CWD_PROBE_CMD`].
+pub fn parse_probed_cwd_output(raw: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(raw).ok()?;
+    let line = text
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .find(|l| !l.is_empty())?;
+    if !line.starts_with('/') || line.len() > CWD_PROBE_MAX_STDOUT_BYTES {
+        return None;
+    }
+    if line.chars().any(char::is_control) {
+        return None;
+    }
+    Some(normalize_remote_path(line))
+}
+
+/// Runs a read-only, bounded, 2-second-timeout Linux `/proc` shell CWD probe over an already
+/// authenticated pooled SSH **Transport Session** (zero repeat auth, zero PTY writes).
+///
+/// Returns `None` silently on non-Linux hosts, exec rejection, timeout, or invalid output.
+pub async fn probe_linux_shell_cwd_on_transport(
+    transport: &PooledTransportHandle,
+) -> Option<String> {
+    if transport.is_closed() {
+        return None;
+    }
+    let fut = async {
+        let mut channel = transport
+            .open_exec_channel(LINUX_SHELL_CWD_PROBE_CMD)
+            .await
+            .ok()?;
+        let mut stdout = Vec::with_capacity(256);
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                ChannelMsg::Data { data } => {
+                    let remaining = CWD_PROBE_MAX_STDOUT_BYTES.saturating_sub(stdout.len());
+                    if remaining == 0 {
+                        break;
+                    }
+                    let take = data.len().min(remaining);
+                    stdout.extend_from_slice(&data[..take]);
+                    if stdout.contains(&b'\n') {
+                        break;
+                    }
+                }
+                ChannelMsg::Eof | ChannelMsg::Close => break,
+                ChannelMsg::Failure => return None,
+                _ => {}
+            }
+        }
+        let _ = channel.close().await;
+        parse_probed_cwd_output(&stdout)
+    };
+    tokio::time::timeout(CWD_PROBE_TIMEOUT, fut)
+        .await
+        .ok()
+        .flatten()
 }
 
 impl SftpClient {
@@ -214,7 +316,10 @@ impl SftpClient {
         Ok(normalize_remote_path(&canonical))
     }
 
-    pub(crate) async fn list_dir_raw(&self, path: &str) -> Result<Vec<SftpEntry>, SftpError> {
+    /// Lists immediate directory entries via SFTP `opendir`/`readdir` without waiting on per-symlink
+    /// `readlink`/`stat` probes. Callers that want progressive UI updates can render these entries
+    /// immediately and follow up with [`Self::resolve_symlinks_concurrent`].
+    pub async fn list_dir_raw(&self, path: &str) -> Result<Vec<SftpEntry>, SftpError> {
         let normalized_dir = normalize_remote_path(path);
         let read_dir = self.session.read_dir(normalized_dir.as_str()).await?;
         let mut entries = Vec::new();
@@ -230,35 +335,91 @@ impl SftpClient {
         Ok(entries)
     }
 
-    pub async fn list_dir(&self, path: &str) -> Result<Vec<SftpEntry>, SftpError> {
-        let mut entries = self.list_dir_raw(path).await?;
-        let mut resolved = 0usize;
-        for entry in &mut entries {
-            if entry.kind != SftpEntryKind::Symlink {
-                continue;
-            }
-            if resolved >= MAX_LIST_DIR_SYMLINK_RESOLUTIONS {
-                break;
-            }
-            resolved += 1;
-            match self.session.read_link(entry.path.as_str()).await {
-                Ok(target) if !target.is_empty() => {
-                    entry.symlink_target = Some(target);
-                    entry.symlink_target_is_dir = self
-                        .session
-                        .metadata(entry.path.as_str())
+    /// Concurrently resolves symlink targets (`readlink`) and target directory status (`stat`) for
+    /// up to [`MAX_LIST_DIR_SYMLINK_RESOLUTIONS`] symlinks with bounded concurrency. Returns `true`
+    /// if at least one symlink entry was enriched.
+    pub async fn resolve_symlinks_concurrent(&self, entries: &mut [SftpEntry]) -> bool {
+        let symlink_indices: Vec<(usize, String)> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.kind == SftpEntryKind::Symlink)
+            .take(MAX_LIST_DIR_SYMLINK_RESOLUTIONS)
+            .map(|(idx, e)| (idx, e.path.clone()))
+            .collect();
+        if symlink_indices.is_empty() {
+            return false;
+        }
+
+        let mut join_set = tokio::task::JoinSet::new();
+        let mut pending = symlink_indices.into_iter();
+        let mut any_updated = false;
+
+        let spawn_one = |set: &mut tokio::task::JoinSet<_>,
+                         idx: usize,
+                         path: String,
+                         session: Arc<SftpSession>| {
+            set.spawn(async move {
+                let meta_session = Arc::clone(&session);
+                let meta_path = path.clone();
+                let meta_handle = tokio::spawn(async move {
+                    meta_session
+                        .metadata(meta_path.as_str())
                         .await
                         .ok()
-                        .map(|meta| meta.file_type().is_dir());
+                        .map(|meta| meta.file_type().is_dir())
+                });
+                match session.read_link(path.as_str()).await {
+                    Ok(target) if !target.is_empty() => {
+                        let is_dir = meta_handle.await.ok().flatten();
+                        (idx, Ok(Some((target, is_dir))))
+                    }
+                    Err(RawSftpError::Status(status))
+                        if status.status_code == StatusCode::OpUnsupported =>
+                    {
+                        meta_handle.abort();
+                        (idx, Err(()))
+                    }
+                    _ => {
+                        meta_handle.abort();
+                        (idx, Ok(None))
+                    }
                 }
-                Err(RawSftpError::Status(status))
-                    if status.status_code == StatusCode::OpUnsupported =>
-                {
-                    break;
+            });
+        };
+
+        for _ in 0..MAX_CONCURRENT_SYMLINK_RESOLUTIONS {
+            let Some((idx, path)) = pending.next() else {
+                break;
+            };
+            spawn_one(&mut join_set, idx, path, Arc::clone(&self.session));
+        }
+
+        while let Some(res) = join_set.join_next().await {
+            if let Ok((idx, outcome)) = res {
+                match outcome {
+                    Ok(Some((target, is_dir))) => {
+                        entries[idx].symlink_target = Some(target);
+                        entries[idx].symlink_target_is_dir = is_dir;
+                        any_updated = true;
+                    }
+                    Err(()) => {
+                        join_set.abort_all();
+                        break;
+                    }
+                    Ok(None) => {}
                 }
-                _ => {}
+            }
+            if let Some((idx, path)) = pending.next() {
+                spawn_one(&mut join_set, idx, path, Arc::clone(&self.session));
             }
         }
+
+        any_updated
+    }
+
+    pub async fn list_dir(&self, path: &str) -> Result<Vec<SftpEntry>, SftpError> {
+        let mut entries = self.list_dir_raw(path).await?;
+        let _ = self.resolve_symlinks_concurrent(&mut entries).await;
         Ok(entries)
     }
 
@@ -1438,6 +1599,12 @@ impl SftpClient {
         };
         on_progress(done.clone());
         Ok(done)
+    }
+
+    /// Probes the active interactive Linux shell's working directory over this client's pooled
+    /// **Transport Session** via read-only `/proc` inspection (no OSC 7 required).
+    pub async fn probe_linux_shell_cwd(&self) -> Option<String> {
+        probe_linux_shell_cwd_on_transport(&self.transport).await
     }
 
     pub async fn close(&self) -> Result<(), SftpError> {

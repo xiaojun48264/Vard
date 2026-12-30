@@ -6,7 +6,7 @@
 mod view;
 
 use std::cmp::Ordering;
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -24,28 +24,29 @@ use rune_kit::{SortDir, TableState};
 use vt_core::{TerminalKey, TerminalModifiers};
 
 pub use view::{
-    SFTP_ARCHIVE_BANNER_KEY, SFTP_ARCHIVE_CANCEL_BTN_KEY, SFTP_CHMOD_CANCEL_BTN_KEY,
-    SFTP_CHMOD_CONFIRM_BTN_KEY, SFTP_CHMOD_ERROR_KEY, SFTP_CHMOD_MODAL_KEY,
-    SFTP_CHMOD_OCTAL_INPUT_KEY, SFTP_CHMOD_RECURSIVE_SWITCH_KEY, SFTP_DELETE_BTN_KEY,
-    SFTP_DIFF_CANCEL_BTN_KEY, SFTP_DIFF_CLOSE_SESSION_BTN_KEY, SFTP_DIFF_CONFIRM_BTN_KEY,
-    SFTP_DIFF_CONFLICT_BANNER_KEY, SFTP_DIFF_DIALOG_KEY, SFTP_DIFF_DIALOG_PANEL_KEY,
-    SFTP_DIFF_FORCE_BTN_KEY, SFTP_DIFF_MODE_BTN_KEY, SFTP_DIFF_RELOAD_BTN_KEY, SFTP_DIFF_VIEW_KEY,
-    SFTP_DOWNLOAD_BTN_KEY, SFTP_DUAL_PANE_BTN_KEY, SFTP_EDIT_BANNER_KEY, SFTP_EDIT_BTN_KEY,
-    SFTP_FILE_TABLE_KEY, SFTP_FILTER_BAR_KEY, SFTP_FILTER_CLEAR_BTN_KEY, SFTP_FILTER_INPUT_KEY,
-    SFTP_FOLLOW_CWD_BTN_KEY, SFTP_MKDIR_BTN_KEY, SFTP_NAME_PROMPT_CANCEL_BTN_KEY,
-    SFTP_NAME_PROMPT_CONFIRM_BTN_KEY, SFTP_NAME_PROMPT_INPUT_KEY, SFTP_NAME_PROMPT_KEY,
-    SFTP_PANEL_KEY, SFTP_PATH_BAR_KEY, SFTP_PATH_CANCEL_BTN_KEY, SFTP_PATH_INPUT_KEY,
-    SFTP_PEER_LOCAL_BTN_KEY, SFTP_PEER_PANE_KEY, SFTP_PEER_TRANSFER_IN_KEY,
-    SFTP_PEER_TRANSFER_OUT_KEY, SFTP_PEER_UP_BTN_KEY, SFTP_PREVIEW_BODY_KEY,
-    SFTP_PREVIEW_CLOSE_BTN_KEY, SFTP_PREVIEW_DIALOG_KEY, SFTP_PREVIEW_DIALOG_PANEL_KEY,
-    SFTP_PREVIEW_ERROR_KEY, SFTP_REFRESH_BTN_KEY, SFTP_RENAME_BTN_KEY, SFTP_SHOW_HIDDEN_BTN_KEY,
-    SFTP_SYNC_CANCEL_BTN_KEY, SFTP_SYNC_DELETE_CONFIRM_CANCEL_BTN_KEY,
-    SFTP_SYNC_DELETE_CONFIRM_KEY, SFTP_SYNC_DELETE_CONFIRM_OK_BTN_KEY,
-    SFTP_SYNC_DELETE_CONFIRM_PANEL_KEY, SFTP_SYNC_DELETE_SWITCH_KEY, SFTP_SYNC_DIALOG_KEY,
-    SFTP_SYNC_DIALOG_PANEL_KEY, SFTP_SYNC_DIFF_VIEW_KEY, SFTP_SYNC_DRY_RUN_BTN_KEY,
-    SFTP_SYNC_ERROR_KEY, SFTP_SYNC_EXECUTE_BTN_KEY, SFTP_SYNC_REPORT_KEY, SFTP_SYNC_SUMMARY_KEY,
-    SFTP_TRANSFER_QUEUE_KEY, SFTP_UP_BTN_KEY, SftpContextHandler, SftpContextTarget,
-    build_sftp_chmod_overlay, build_sftp_diff_overlay, build_sftp_panel,
+    SFTP_ARCHIVE_BANNER_KEY, SFTP_ARCHIVE_CANCEL_BTN_KEY, SFTP_CD_TERMINAL_BTN_KEY,
+    SFTP_CHMOD_CANCEL_BTN_KEY, SFTP_CHMOD_CONFIRM_BTN_KEY, SFTP_CHMOD_ERROR_KEY,
+    SFTP_CHMOD_MODAL_KEY, SFTP_CHMOD_OCTAL_INPUT_KEY, SFTP_CHMOD_RECURSIVE_SWITCH_KEY,
+    SFTP_COPY_PATH_BTN_KEY, SFTP_DELETE_BTN_KEY, SFTP_DIFF_CANCEL_BTN_KEY,
+    SFTP_DIFF_CLOSE_SESSION_BTN_KEY, SFTP_DIFF_CONFIRM_BTN_KEY, SFTP_DIFF_CONFLICT_BANNER_KEY,
+    SFTP_DIFF_DIALOG_KEY, SFTP_DIFF_DIALOG_PANEL_KEY, SFTP_DIFF_FORCE_BTN_KEY,
+    SFTP_DIFF_MODE_BTN_KEY, SFTP_DIFF_RELOAD_BTN_KEY, SFTP_DIFF_VIEW_KEY, SFTP_DOWNLOAD_BTN_KEY,
+    SFTP_DUAL_PANE_BTN_KEY, SFTP_EDIT_BANNER_KEY, SFTP_EDIT_BTN_KEY, SFTP_FILE_TABLE_KEY,
+    SFTP_FILTER_BAR_KEY, SFTP_FILTER_CLEAR_BTN_KEY, SFTP_FILTER_INPUT_KEY, SFTP_FOLLOW_CWD_BTN_KEY,
+    SFTP_MKDIR_BTN_KEY, SFTP_NAME_PROMPT_CANCEL_BTN_KEY, SFTP_NAME_PROMPT_CONFIRM_BTN_KEY,
+    SFTP_NAME_PROMPT_INPUT_KEY, SFTP_NAME_PROMPT_KEY, SFTP_PANEL_KEY, SFTP_PATH_BAR_KEY,
+    SFTP_PATH_CANCEL_BTN_KEY, SFTP_PATH_INPUT_KEY, SFTP_PEER_LOCAL_BTN_KEY, SFTP_PEER_PANE_KEY,
+    SFTP_PEER_TRANSFER_IN_KEY, SFTP_PEER_TRANSFER_OUT_KEY, SFTP_PEER_UP_BTN_KEY,
+    SFTP_PREVIEW_BODY_KEY, SFTP_PREVIEW_CLOSE_BTN_KEY, SFTP_PREVIEW_DIALOG_KEY,
+    SFTP_PREVIEW_DIALOG_PANEL_KEY, SFTP_PREVIEW_ERROR_KEY, SFTP_REFRESH_BTN_KEY,
+    SFTP_RENAME_BTN_KEY, SFTP_SHOW_HIDDEN_BTN_KEY, SFTP_SYNC_CANCEL_BTN_KEY,
+    SFTP_SYNC_DELETE_CONFIRM_CANCEL_BTN_KEY, SFTP_SYNC_DELETE_CONFIRM_KEY,
+    SFTP_SYNC_DELETE_CONFIRM_OK_BTN_KEY, SFTP_SYNC_DELETE_CONFIRM_PANEL_KEY,
+    SFTP_SYNC_DELETE_SWITCH_KEY, SFTP_SYNC_DIALOG_KEY, SFTP_SYNC_DIALOG_PANEL_KEY,
+    SFTP_SYNC_DIFF_VIEW_KEY, SFTP_SYNC_DRY_RUN_BTN_KEY, SFTP_SYNC_ERROR_KEY,
+    SFTP_SYNC_EXECUTE_BTN_KEY, SFTP_SYNC_REPORT_KEY, SFTP_SYNC_SUMMARY_KEY,
+    SFTP_TRANSFER_CLEAR_BTN_KEY, SFTP_TRANSFER_QUEUE_KEY, SFTP_UP_BTN_KEY, SftpContextHandler,
+    SftpContextTarget, build_sftp_chmod_overlay, build_sftp_diff_overlay, build_sftp_panel,
     build_sftp_panel_with_context, build_sftp_preview_overlay,
     build_sftp_sync_delete_confirm_overlay, build_sftp_sync_overlay, sftp_chmod_bit_key,
     sftp_peer_host_btn_key, sftp_sync_delete_path_key, sftp_sync_entry_key,
@@ -172,6 +173,10 @@ enum PendingSftpEffect {
     Event(AppEvent),
 }
 
+/// Maximum number of remote directory listings kept in the bounded in-memory stale-while-revalidate
+/// cache for instant parent/child SFTP navigation (cleared on Vault lock).
+const MAX_DIR_CACHE_ENTRIES: usize = 64;
+
 /// Private Tier-2 UI state for the virtualized SFTP browser and concurrent transfer queue.
 pub struct SftpBrowserState {
     pub panel_open: bool,
@@ -187,6 +192,9 @@ pub struct SftpBrowserState {
     last_error: Option<String>,
     entries: Vec<SftpEntry>,
     visible_entries: Vec<SftpEntry>,
+    dir_cache: HashMap<(HostId, String), Vec<SftpEntry>>,
+    dir_cache_order: VecDeque<(HostId, String)>,
+    host_home_dirs: HashMap<HostId, String>,
     show_hidden: bool,
     transfers: Vec<SftpTransferItem>,
     active_edits: Vec<SftpEditSessionUi>,
@@ -264,18 +272,21 @@ impl SftpBrowserState {
 
         Self {
             panel_open: false,
-            follow_cwd: true,
+            follow_cwd: false,
             active_pane_id: None,
             active_host_id: None,
             active_host_label: String::new(),
             active_connected: false,
-            current_path: "/".to_owned(),
+            current_path: ".".to_owned(),
             observed_pane_cwd: None,
             status: SftpConnectionStatus::Disconnected,
             loading: false,
             last_error: None,
             entries: Vec::new(),
             visible_entries: Vec::new(),
+            dir_cache: HashMap::new(),
+            dir_cache_order: VecDeque::new(),
+            host_home_dirs: HashMap::new(),
             show_hidden: false,
             transfers: Vec::new(),
             active_edits: Vec::new(),
@@ -638,6 +649,49 @@ impl SftpBrowserState {
 
     pub fn transfers(&self) -> &[SftpTransferItem] {
         &self.transfers
+    }
+
+    /// Returns transfers scoped strictly to the currently active SSH connection (`active_host_id`),
+    /// including Host-to-Host transfers where `active_host_id` is either source or destination.
+    pub fn active_transfers(&self) -> Vec<&SftpTransferItem> {
+        let Some(active_host_id) = self.active_host_id else {
+            return Vec::new();
+        };
+        self.transfers
+            .iter()
+            .filter(|item| {
+                item.host_id == active_host_id || item.peer_host_id == Some(active_host_id)
+            })
+            .collect()
+    }
+
+    /// Returns `true` when the active SSH connection has at least one finished, failed, cancelled,
+    /// or paused transfer that can be cleared without interrupting in-flight transfers.
+    pub fn has_clearable_active_transfers(&self) -> bool {
+        self.active_transfers()
+            .into_iter()
+            .any(|item| !item.status.is_active())
+    }
+
+    /// Clears all non-active (`Completed`, `Failed`, `Cancelled`, `Paused`) transfer entries
+    /// belonging to `host_id` while preserving any currently `Queued` or `Running` transfers.
+    pub fn clear_transfers_for_host(&mut self, host_id: HostId) -> usize {
+        let before = self.transfers.len();
+        self.transfers.retain(|item| {
+            let matches_host = item.host_id == host_id || item.peer_host_id == Some(host_id);
+            !(matches_host && !item.status.is_active())
+        });
+        before.saturating_sub(self.transfers.len())
+    }
+
+    /// Clears inactive transfers for the active SSH connection and notifies the SFTP runtime.
+    pub fn react_clear_transfers(&mut self, host: &mut dyn SftpHost) -> bool {
+        let Some(host_id) = self.active_host_id else {
+            return false;
+        };
+        let removed = self.clear_transfers_for_host(host_id);
+        host.push_sftp_command(AppCommand::SftpClearTransfers { host_id });
+        removed > 0
     }
 
     pub fn active_edit_sessions(&self) -> &[SftpEditSessionUi] {
@@ -1361,8 +1415,10 @@ impl SftpBrowserState {
         let host_id = self.active_host_id?;
         self.sync_path_edit();
         let raw = self.path_edit.text.trim();
-        let target = if raw.is_empty() {
-            "/".to_owned()
+        let target = if raw.is_empty() || raw == "~" || raw == "." {
+            ".".to_owned()
+        } else if raw.starts_with("~/") {
+            raw.to_owned()
         } else {
             normalize_remote_path(raw)
         };
@@ -1901,11 +1957,22 @@ impl SftpBrowserState {
     }
 
     /// Records a user-initiated navigation path without re-emitting an `AppCommand`.
+    /// Immediately serves cached directory entries (stale-while-revalidate) or clears stale rows
+    /// from the previous directory so double-clicking feels instant.
     pub fn note_navigated_path(&mut self, host_id: HostId, path: &str) {
         if self.active_host_id == Some(host_id) {
-            let normalized = normalize_remote_path(path);
-            if self.current_path != normalized {
+            let trimmed = path.trim();
+            let normalized = if trimmed.is_empty() || trimmed == "." || trimmed == "~" {
+                ".".to_owned()
+            } else if trimmed.starts_with("~/") {
+                trimmed.to_owned()
+            } else {
+                normalize_remote_path(trimmed)
+            };
+            let path_changed = self.current_path != normalized;
+            if path_changed {
                 self.clear_filter_state_only();
+                self.apply_cached_entries_or_clear(host_id, &normalized);
             }
             self.current_path = normalized;
             self.path_editing = false;
@@ -1928,6 +1995,36 @@ impl SftpBrowserState {
         self.upsert_transfer(item);
     }
 
+    fn resolve_host_path(&self, host_id: HostId, raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "." {
+            return self
+                .host_home_dirs
+                .get(&host_id)
+                .cloned()
+                .unwrap_or_else(|| ".".to_owned());
+        }
+        if trimmed == "~" {
+            return self
+                .host_home_dirs
+                .get(&host_id)
+                .cloned()
+                .unwrap_or_else(|| "~".to_owned());
+        }
+        if let Some(rest) = trimmed.strip_prefix("~/") {
+            if let Some(home) = self.host_home_dirs.get(&host_id) {
+                return join_remote_path(home, rest);
+            }
+            let norm = normalize_remote_path(rest);
+            return if norm == "." {
+                "~".to_owned()
+            } else {
+                format!("~/{norm}")
+            };
+        }
+        normalize_remote_path(trimmed)
+    }
+
     /// Phase 1 (`Ingest`): non-blockingly drains `SftpEvent`s from `host`.
     pub fn ingest(&mut self, host: &mut dyn SftpHost) -> bool {
         let mut changed = false;
@@ -1937,11 +2034,21 @@ impl SftpBrowserState {
                     host_id,
                     initial_path,
                 } => {
+                    let home = normalize_remote_path(&initial_path);
+                    self.host_home_dirs.insert(host_id, home.clone());
                     if self.active_host_id.is_none() || self.active_host_id == Some(host_id) {
                         self.active_host_id = Some(host_id);
                         self.status = SftpConnectionStatus::Ready;
-                        if self.current_path.is_empty() {
-                            self.current_path = normalize_remote_path(&initial_path);
+                        if self.current_path.is_empty()
+                            || self.current_path == "."
+                            || self.current_path == "~"
+                        {
+                            self.current_path = home.clone();
+                        } else if let Some(rest) = self.current_path.strip_prefix("~/") {
+                            self.current_path = join_remote_path(&home, rest);
+                        }
+                        if let Some(obs) = self.observed_pane_cwd.clone() {
+                            self.observed_pane_cwd = Some(self.resolve_host_path(host_id, &obs));
                         }
                         self.last_error = None;
                         changed = true;
@@ -1953,6 +2060,7 @@ impl SftpBrowserState {
                     entries,
                 } => {
                     let normalized = normalize_remote_path(&path);
+                    self.cache_dir_entries(host_id, &normalized, &entries);
                     let mut peer_matched = false;
                     if let SftpPeerTarget::Remote {
                         host_id: peer_hid,
@@ -1995,8 +2103,9 @@ impl SftpBrowserState {
                     host_id,
                     refresh_path,
                 } => {
+                    let path = normalize_remote_path(&refresh_path);
+                    self.invalidate_dir_cache(host_id, &path);
                     if self.active_host_id == Some(host_id) {
-                        let path = normalize_remote_path(&refresh_path);
                         self.loading = true;
                         host.push_sftp_command(AppCommand::SftpRefresh { host_id, path });
                         changed = true;
@@ -2005,7 +2114,6 @@ impl SftpBrowserState {
                     } = &self.peer_target
                         && *peer_hid == host_id
                     {
-                        let path = normalize_remote_path(&refresh_path);
                         self.peer_loading = true;
                         host.push_sftp_command(AppCommand::SftpRefresh { host_id, path });
                         changed = true;
@@ -2457,13 +2565,48 @@ impl SftpBrowserState {
                         changed = true;
                     }
                 }
+                SftpEvent::TerminalCwdProbed {
+                    host_id,
+                    pane_id,
+                    cwd,
+                } => {
+                    let resolved = self.resolve_host_path(host_id, &cwd);
+                    host.push_sftp_command(AppCommand::UpdatePaneCwd {
+                        pane_id,
+                        cwd: resolved.clone(),
+                    });
+                    if self.active_host_id == Some(host_id) && self.active_pane_id == Some(pane_id)
+                    {
+                        self.observed_pane_cwd = Some(resolved.clone());
+                        if self.follow_cwd && self.active_connected && self.current_path != resolved
+                        {
+                            self.clear_filter_state_only();
+                            self.path_editing = false;
+                            self.path_edit_focused = false;
+                            self.current_path = resolved.clone();
+                            self.apply_cached_entries_or_clear(host_id, &resolved);
+                            self.loading = true;
+                            self.last_error = None;
+                            host.push_sftp_command(AppCommand::SftpNavigate {
+                                host_id,
+                                path: resolved.clone(),
+                            });
+                            host.emit_sftp_event(AppEvent::SftpTargetChanged {
+                                host_id,
+                                path: resolved,
+                                followed_cwd: true,
+                            });
+                            changed = true;
+                        }
+                    }
+                }
             }
         }
         changed
     }
 
-    /// Phase 2 (`Derive`): synchronizes SFTP target **Host** and directory with the currently
-    /// focused **Pane** and its OSC 7 `CwdChanged` state.
+    /// Phase 2 (`Derive`): synchronizes SFTP target **Host** and (when `follow_cwd` is enabled)
+    /// one-way Terminal -> SFTP directory state with the currently focused **Pane**.
     ///
     /// Pure projection only: any navigation command or event is queued for Phase 3 (`React`)
     /// and emitted through [`Self::react_pending`].
@@ -2472,7 +2615,10 @@ impl SftpBrowserState {
             return false;
         };
 
-        let normalized_cwd = ctx.cwd.as_deref().map(normalize_remote_path);
+        let resolved_cwd = ctx
+            .cwd
+            .as_deref()
+            .map(|cwd| self.resolve_host_path(ctx.host_id, cwd));
         let pane_changed =
             self.active_pane_id != Some(ctx.pane_id) || self.active_host_id != Some(ctx.host_id);
 
@@ -2482,19 +2628,24 @@ impl SftpBrowserState {
             self.active_host_id = Some(ctx.host_id);
             self.active_host_label = ctx.host_label.clone();
             self.active_connected = ctx.connected;
-            self.observed_pane_cwd = normalized_cwd.clone();
+            self.observed_pane_cwd = resolved_cwd.clone();
 
-            let next_path = normalized_cwd.unwrap_or_else(|| "/".to_owned());
-            if self.current_path != next_path || host_changed {
+            let next_path = if self.follow_cwd {
+                resolved_cwd.unwrap_or_else(|| self.resolve_host_path(ctx.host_id, "."))
+            } else if host_changed {
+                self.resolve_host_path(ctx.host_id, ".")
+            } else {
+                self.current_path.clone()
+            };
+            let path_changed = self.current_path != next_path;
+            if path_changed || host_changed {
                 self.clear_filter_state_only();
                 self.path_editing = false;
                 self.path_edit_focused = false;
             }
             self.current_path = next_path.clone();
             if host_changed {
-                self.entries.clear();
-                self.visible_entries.clear();
-                self.file_table.clear_selection();
+                self.apply_cached_entries_or_clear(ctx.host_id, &next_path);
                 self.chmod_modal = None;
                 self.chmod_octal_focused = false;
                 self.last_error = None;
@@ -2506,18 +2657,22 @@ impl SftpBrowserState {
                 } else {
                     SftpConnectionStatus::Disconnected
                 };
+            } else if path_changed {
+                self.apply_cached_entries_or_clear(ctx.host_id, &next_path);
             }
             if ctx.connected {
-                self.loading = true;
-                self.queue_pending_command(AppCommand::SftpNavigate {
-                    host_id: ctx.host_id,
-                    path: next_path.clone(),
-                });
-                self.queue_pending_event(AppEvent::SftpTargetChanged {
-                    host_id: ctx.host_id,
-                    path: next_path,
-                    followed_cwd: false,
-                });
+                if host_changed || path_changed || self.status != SftpConnectionStatus::Ready {
+                    self.loading = true;
+                    self.queue_pending_command(AppCommand::SftpNavigate {
+                        host_id: ctx.host_id,
+                        path: next_path.clone(),
+                    });
+                    self.queue_pending_event(AppEvent::SftpTargetChanged {
+                        host_id: ctx.host_id,
+                        path: next_path,
+                        followed_cwd: false,
+                    });
+                }
             } else {
                 self.loading = false;
                 self.status = SftpConnectionStatus::Disconnected;
@@ -2534,8 +2689,8 @@ impl SftpBrowserState {
         }
 
         let mut navigated = false;
-        // Focused Pane remained the same: check for an OSC 7 CWD transition.
-        if let Some(new_cwd) = normalized_cwd
+        // Focused Pane remained the same: check for a terminal CWD transition.
+        if let Some(new_cwd) = resolved_cwd
             && self.observed_pane_cwd.as_deref() != Some(new_cwd.as_str())
         {
             self.observed_pane_cwd = Some(new_cwd.clone());
@@ -2544,6 +2699,7 @@ impl SftpBrowserState {
                 self.path_editing = false;
                 self.path_edit_focused = false;
                 self.current_path = new_cwd.clone();
+                self.apply_cached_entries_or_clear(ctx.host_id, &new_cwd);
                 if ctx.connected {
                     self.loading = true;
                     self.queue_pending_command(AppCommand::SftpNavigate {
@@ -2583,12 +2739,40 @@ impl SftpBrowserState {
     }
 
     /// Toggles whether the SFTP browser panel is visible.
+    ///
+    /// When opening the panel while `follow_cwd` is enabled and the focused terminal has a known
+    /// CWD differing from `current_path`, automatically switches SFTP to the terminal's current
+    /// directory.
     pub fn react_toggle_panel(&mut self, host: &mut dyn SftpHost) -> bool {
         self.panel_open = !self.panel_open;
         if self.panel_open
             && self.active_connected
             && let Some(host_id) = self.active_host_id
         {
+            if self.follow_cwd
+                && let Some(raw_cwd) = self.observed_pane_cwd.clone()
+            {
+                let pane_cwd = self.resolve_host_path(host_id, &raw_cwd);
+                if self.current_path != pane_cwd {
+                    self.clear_filter_state_only();
+                    self.path_editing = false;
+                    self.path_edit_focused = false;
+                    self.current_path = pane_cwd.clone();
+                    self.apply_cached_entries_or_clear(host_id, &pane_cwd);
+                    self.loading = true;
+                    self.last_error = None;
+                    host.push_sftp_command(AppCommand::SftpNavigate {
+                        host_id,
+                        path: pane_cwd.clone(),
+                    });
+                    host.emit_sftp_event(AppEvent::SftpTargetChanged {
+                        host_id,
+                        path: pane_cwd,
+                        followed_cwd: true,
+                    });
+                    return true;
+                }
+            }
             self.loading = true;
             host.push_sftp_command(AppCommand::SftpRefresh {
                 host_id,
@@ -2598,29 +2782,38 @@ impl SftpBrowserState {
         true
     }
 
-    /// Enables or disables automatic OSC 7 directory following. Re-enabling immediately syncs to
-    /// the focused **Pane**'s latest observed CWD if it differs from the current SFTP path.
+    /// Enables or disables automatic one-way Terminal -> SFTP directory synchronization.
+    /// Re-enabling immediately syncs to the focused **Pane**'s latest observed CWD if it differs
+    /// from the current SFTP path.
     pub fn react_set_follow_cwd(&mut self, enabled: bool, host: &mut dyn SftpHost) -> bool {
         if self.follow_cwd == enabled {
             return false;
         }
         self.follow_cwd = enabled;
         if enabled
-            && let (Some(host_id), Some(pane_cwd)) =
+            && let (Some(host_id), Some(raw_cwd)) =
                 (self.active_host_id, self.observed_pane_cwd.clone())
-            && self.current_path != pane_cwd
         {
-            self.current_path = pane_cwd.clone();
-            self.loading = true;
-            host.push_sftp_command(AppCommand::SftpNavigate {
-                host_id,
-                path: pane_cwd.clone(),
-            });
-            host.emit_sftp_event(AppEvent::SftpTargetChanged {
-                host_id,
-                path: pane_cwd,
-                followed_cwd: true,
-            });
+            let pane_cwd = self.resolve_host_path(host_id, &raw_cwd);
+            if self.current_path != pane_cwd {
+                self.clear_filter_state_only();
+                self.path_editing = false;
+                self.path_edit_focused = false;
+                self.current_path = pane_cwd.clone();
+                self.apply_cached_entries_or_clear(host_id, &pane_cwd);
+                if self.active_connected {
+                    self.loading = true;
+                    host.push_sftp_command(AppCommand::SftpNavigate {
+                        host_id,
+                        path: pane_cwd.clone(),
+                    });
+                    host.emit_sftp_event(AppEvent::SftpTargetChanged {
+                        host_id,
+                        path: pane_cwd,
+                        followed_cwd: true,
+                    });
+                }
+            }
         }
         true
     }
@@ -2632,6 +2825,7 @@ impl SftpBrowserState {
         let normalized = normalize_remote_path(path);
         if self.current_path != normalized {
             self.clear_filter_state_only();
+            self.apply_cached_entries_or_clear(host_id, &normalized);
         }
         self.current_path = normalized.clone();
         self.path_editing = false;
@@ -2662,12 +2856,11 @@ impl SftpBrowserState {
         let Some(host_id) = self.active_host_id else {
             return false;
         };
+        let cur = self.current_path.clone();
+        self.invalidate_dir_cache(host_id, &cur);
         self.loading = true;
         self.last_error = None;
-        host.push_sftp_command(AppCommand::SftpRefresh {
-            host_id,
-            path: self.current_path.clone(),
-        });
+        host.push_sftp_command(AppCommand::SftpRefresh { host_id, path: cur });
         true
     }
 
@@ -2942,7 +3135,7 @@ impl SftpBrowserState {
         self.active_host_id = None;
         self.active_host_label.clear();
         self.active_connected = false;
-        self.current_path = "/".to_owned();
+        self.current_path = ".".to_owned();
         self.observed_pane_cwd = None;
         self.status = SftpConnectionStatus::Disconnected;
         self.loading = false;
@@ -2960,6 +3153,9 @@ impl SftpBrowserState {
         }
         self.entries.clear();
         self.visible_entries.clear();
+        self.dir_cache.clear();
+        self.dir_cache_order.clear();
+        self.host_home_dirs.clear();
         self.peer_target = SftpPeerTarget::Local {
             path: self.default_download_dir.clone(),
         };
@@ -3065,6 +3261,7 @@ impl SftpBrowserState {
             let primary = match col {
                 "size" => a.size.cmp(&b.size),
                 "modified" => a.modified_epoch_secs.cmp(&b.modified_epoch_secs),
+                "kind" => format_entry_type(a).cmp(format_entry_type(b)),
                 _ => rune_kit::natural_cmp(&a.name, &b.name),
             };
             let directed = dir.apply(primary);
@@ -3075,6 +3272,42 @@ impl SftpBrowserState {
             }
         });
         self.rebuild_visible_entries();
+    }
+
+    fn cache_dir_entries(&mut self, host_id: HostId, path: &str, entries: &[SftpEntry]) {
+        let key = (host_id, path.to_owned());
+        if self.dir_cache.contains_key(&key) {
+            self.dir_cache_order.retain(|existing| existing != &key);
+        } else if self.dir_cache.len() >= MAX_DIR_CACHE_ENTRIES
+            && let Some(oldest) = self.dir_cache_order.pop_front()
+        {
+            self.dir_cache.remove(&oldest);
+        }
+        self.dir_cache.insert(key.clone(), entries.to_vec());
+        self.dir_cache_order.push_back(key);
+    }
+
+    fn invalidate_dir_cache(&mut self, host_id: HostId, path: &str) {
+        let key = (host_id, path.to_owned());
+        if self.dir_cache.remove(&key).is_some() {
+            self.dir_cache_order.retain(|existing| existing != &key);
+        }
+    }
+
+    /// Populates `entries` immediately from the per-host directory cache if present, or clears
+    /// stale entries from the previous directory so navigation transitions feel instantaneous.
+    fn apply_cached_entries_or_clear(&mut self, host_id: HostId, path: &str) -> bool {
+        self.file_table.clear_selection();
+        let key = (host_id, path.to_owned());
+        if let Some(cached) = self.dir_cache.get(&key).cloned() {
+            self.entries = cached;
+            self.apply_sort();
+            true
+        } else {
+            self.entries.clear();
+            self.visible_entries.clear();
+            false
+        }
     }
 
     fn clear_filter_state_only(&mut self) {
@@ -3143,4 +3376,62 @@ pub fn format_symbolic_mode(mode: u32) -> String {
         (false, false) => '-',
     });
     s
+}
+
+/// Formats a remote SFTP entry's filesystem type strictly from its POSIX `st_mode` (`S_IFMT`)
+/// metadata bits and SFTP `SftpEntryKind` (never guessing from filename extensions).
+pub fn format_entry_type(entry: &SftpEntry) -> &'static str {
+    const S_IFMT: u32 = 0o170_000;
+    const S_IFIFO: u32 = 0o010_000;
+    const S_IFCHR: u32 = 0o020_000;
+    const S_IFDIR: u32 = 0o040_000;
+    const S_IFBLK: u32 = 0o060_000;
+    const S_IFREG: u32 = 0o100_000;
+    const S_IFLNK: u32 = 0o120_000;
+    const S_IFSOCK: u32 = 0o140_000;
+
+    if let Some(mode) = entry.permissions {
+        match mode & S_IFMT {
+            S_IFDIR => return "目录",
+            S_IFREG => return "文件",
+            S_IFLNK => return "符号链接",
+            S_IFIFO => return "命名管道",
+            S_IFCHR => return "字符设备",
+            S_IFBLK => return "块设备",
+            S_IFSOCK => return "套接字",
+            _ => {}
+        }
+    }
+
+    match entry.kind {
+        SftpEntryKind::Directory => "目录",
+        SftpEntryKind::File => "文件",
+        SftpEntryKind::Symlink => "符号链接",
+        SftpEntryKind::Other => "其他",
+    }
+}
+
+/// Formats an optional Unix epoch timestamp (seconds) as `YYYY-MM-DD HH:MM` (UTC, zero extra crates).
+pub fn format_modified_epoch(secs: Option<u64>) -> String {
+    let Some(secs) = secs else {
+        return "—".to_owned();
+    };
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3_600;
+    let minute = (rem % 3_600) / 60;
+
+    // Howard Hinnant's civil_from_days algorithm.
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}")
 }

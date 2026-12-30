@@ -48,6 +48,8 @@ pub enum CommandBatchSource {
     AiFill,
     /// One-click SFTP `tail -f <escaped_path>` follow dispatched into a terminal **Pane**.
     SftpTailFollow,
+    /// One-click SFTP `cd <escaped_path>` directory switch dispatched into a terminal **Pane**.
+    SftpCd,
     /// Multi-**Host** Fleet Batch Run command dispatched over pooled exec **Channels**.
     FleetBatch,
 }

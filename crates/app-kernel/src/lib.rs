@@ -43,9 +43,10 @@ pub use sftp::{
     SftpEditId, SftpEditStatus, SftpEntry, SftpEntryKind, SftpEvent, SftpFilePreview, SftpHost,
     SftpSyncAction, SftpSyncDirection, SftpSyncEntry, SftpSyncPlan, SftpSyncProgress,
     SftpSyncReport, SftpTargetContext, SftpTransferDirection, SftpTransferId, SftpTransferItem,
-    SftpTransferStatus, build_tail_follow_command, join_remote_path, normalize_remote_path,
-    parent_remote_path, resolve_symlink_target_path, sanitize_filename_with_fallback,
-    sanitize_local_filename, shell_single_quote,
+    SftpTransferStatus, build_cd_command, build_tail_follow_command, extract_cwd_from_prompt_line,
+    extract_cwd_from_terminal_title, join_remote_path, normalize_remote_path, parent_remote_path,
+    resolve_symlink_target_path, sanitize_filename_with_fallback, sanitize_local_filename,
+    shell_single_quote,
 };
 
 pub mod totp;
@@ -539,6 +540,25 @@ pub enum AppCommand {
     },
     SftpCancelTransfer {
         transfer_id: SftpTransferId,
+    },
+    /// Clears finished, failed, cancelled, and paused SFTP transfers scoped to `host_id`.
+    SftpClearTransfers {
+        host_id: HostId,
+    },
+    /// Copies a remote SFTP path to the OS clipboard.
+    SftpCopyPath {
+        path: String,
+    },
+    /// Sends a POSIX-safe `cd <escaped_path>` command to the terminal **Pane** for `host_id`.
+    SftpCdInTerminal {
+        host_id: HostId,
+        remote_path: String,
+    },
+    /// Triggers an async read-only Linux `/proc` shell CWD probe over the pooled SSH connection
+    /// so Terminal -> SFTP sync works seamlessly on servers without OSC 7.
+    SftpProbeTerminalCwd {
+        host_id: HostId,
+        pane_id: PaneId,
     },
     SftpOpenRemoteEdit {
         host_id: HostId,

@@ -476,6 +476,13 @@ pub enum SftpEvent {
         remote_path: String,
         message: String,
     },
+    /// Completed async read-only Linux `/proc` shell CWD probe for a remote SSH **Pane**
+    /// (enables seamless Terminal -> SFTP directory sync on servers without OSC 7).
+    TerminalCwdProbed {
+        host_id: HostId,
+        pane_id: PaneId,
+        cwd: String,
+    },
 }
 
 /// Narrow non-generic host interface for `feature-sftp-browser` (`ADR-0003`).
@@ -513,6 +520,179 @@ pub fn shell_single_quote(raw: &str) -> String {
 pub fn build_tail_follow_command(remote_path: &str) -> String {
     let normalized = normalize_remote_path(remote_path);
     format!("tail -f {}", shell_single_quote(&normalized))
+}
+
+/// Builds a POSIX-safe `cd <shell-escaped-path>` command to switch a terminal's working directory
+/// to the current SFTP directory.
+pub fn build_cd_command(remote_path: &str) -> String {
+    let trimmed = remote_path.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == "~" {
+        return "cd ~".to_owned();
+    }
+    let normalized = normalize_remote_path(trimmed);
+    if normalized == "." {
+        "cd ~".to_owned()
+    } else {
+        format!("cd {}", shell_single_quote(&normalized))
+    }
+}
+
+/// Validates and normalizes an inferred terminal working directory candidate (`/` absolute path,
+/// `~`, or `~/...`), rejecting relative basenames, URLs, control characters, and shell syntax.
+fn normalize_inferred_cwd(candidate: &str, allow_spaces: bool) -> Option<String> {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 1024
+        || trimmed.contains("://")
+        || trimmed.contains(" - ")
+    {
+        return None;
+    }
+    if trimmed.chars().any(|ch| {
+        ch.is_control()
+            || matches!(
+                ch,
+                ';' | '|' | '&' | '$' | '`' | '"' | '\'' | '<' | '>' | '*' | '?' | '\t'
+            )
+            || (!allow_spaces && ch.is_whitespace())
+    }) {
+        return None;
+    }
+    if trimmed == "~" {
+        return Some("~".to_owned());
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if rest.split('/').any(|seg| seg == "..") {
+            return None;
+        }
+        let norm = normalize_remote_path(rest);
+        if norm == "." {
+            return Some("~".to_owned());
+        }
+        return Some(format!("~/{norm}"));
+    }
+    if trimmed.starts_with('/') {
+        if trimmed.split('/').any(|seg| seg == "..") {
+            return None;
+        }
+        return Some(normalize_remote_path(trimmed));
+    }
+    None
+}
+
+/// Extracts an unambiguous POSIX working directory (`/…`, `~`, or `~/…`) from a terminal window
+/// title emitted via OSC 0/2 (e.g. `root@prod-01: /var/log/nginx`, `ubuntu@web:~/app`, `/srv/app`).
+///
+/// Returns `None` for non-path titles, program titles (`vim /etc/hosts`), URLs, or bare basenames.
+pub fn extract_cwd_from_terminal_title(title: &str) -> Option<String> {
+    let trimmed = title.trim();
+    if trimmed.is_empty() || trimmed.len() > 1024 || trimmed.contains("://") {
+        return None;
+    }
+
+    if let Some(colon_idx) = trimmed.find(':') {
+        let prefix = trimmed[..colon_idx].trim();
+        let after = trimmed[colon_idx + 1..].trim();
+        if !prefix.is_empty() && !prefix.contains('/') && !prefix.chars().any(char::is_whitespace) {
+            if prefix.contains('@') {
+                return normalize_inferred_cwd(after, true);
+            }
+            let lower = prefix.to_ascii_lowercase();
+            let is_non_host_prefix = matches!(
+                lower.as_str(),
+                "http"
+                    | "https"
+                    | "file"
+                    | "ftp"
+                    | "ssh"
+                    | "sftp"
+                    | "vim"
+                    | "nvim"
+                    | "vi"
+                    | "nano"
+                    | "less"
+                    | "more"
+                    | "man"
+                    | "top"
+                    | "htop"
+                    | "sudo"
+                    | "error"
+                    | "warn"
+                    | "info"
+            );
+            if !is_non_host_prefix
+                && prefix
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_'))
+            {
+                return normalize_inferred_cwd(after, false);
+            }
+        }
+    }
+
+    if trimmed.starts_with('/') || trimmed == "~" || trimmed.starts_with("~/") {
+        return normalize_inferred_cwd(trimmed, false);
+    }
+
+    None
+}
+
+/// Extracts an unambiguous POSIX working directory (`/…`, `~`, or `~/…`) from a primary-screen
+/// shell prompt line (e.g. `root@host:/var/log# `, `[root@host /etc/nginx]# `, `ubuntu@web:~$ `).
+///
+/// Intentionally rejects bare basenames (e.g. CentOS `\W` `[root@host nginx]# `) and command
+/// arguments so the async `/proc` probe can resolve those accurately without guessing.
+pub fn extract_cwd_from_prompt_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('#')
+        || trimmed.starts_with("//")
+        || trimmed.starts_with("--")
+    {
+        return None;
+    }
+
+    // Locate the first prompt terminator (`#`, `$`, `%`, `❯`, `➜`) at end-of-line or followed by
+    // whitespace so anything typed after the prompt (e.g. `ls /tmp`) is ignored.
+    let mut delim_idx = None;
+    for (idx, ch) in trimmed.char_indices() {
+        if matches!(ch, '#' | '$' | '%' | '❯' | '➜') {
+            let next_start = idx + ch.len_utf8();
+            let at_boundary = next_start == trimmed.len()
+                || trimmed[next_start..]
+                    .chars()
+                    .next()
+                    .is_some_and(char::is_whitespace);
+            if at_boundary && idx > 0 {
+                delim_idx = Some(idx);
+                break;
+            }
+        }
+    }
+    let idx = delim_idx?;
+    let mut prefix = trimmed[..idx].trim_end();
+    if let Some(stripped) = prefix.strip_suffix(']') {
+        prefix = stripped.trim_end();
+    }
+    if prefix.is_empty() {
+        return None;
+    }
+
+    let raw_token = prefix.split_whitespace().last()?;
+    let token = raw_token.trim_matches(|ch: char| matches!(ch, '[' | ']' | '(' | ')' | '{' | '}'));
+    if token.is_empty() || token.contains("://") {
+        return None;
+    }
+
+    if let Some(colon_idx) = token.rfind(':') {
+        let host_part = &token[..colon_idx];
+        let path_part = &token[colon_idx + 1..];
+        if !host_part.is_empty() && !host_part.contains('/') && !path_part.starts_with("//") {
+            return normalize_inferred_cwd(path_part, false);
+        }
+    }
+
+    normalize_inferred_cwd(token, false)
 }
 
 /// Normalizes a remote POSIX path (also stripping `file://host` prefixes and decoding `%XX`

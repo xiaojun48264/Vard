@@ -292,6 +292,20 @@ impl SftpTransferManager {
         }
     }
 
+    /// Removes all non-active (`Completed`, `Failed`, `Cancelled`, `Paused`) transfers belonging
+    /// to `host_id` (as primary or peer host). Active (`Queued` / `Running`) transfers remain
+    /// untouched so clearing the transfer list never interrupts in-flight transfers.
+    pub fn clear_inactive_for_host(&self, host_id: HostId) -> usize {
+        let mut map = self.inner.transfers.lock();
+        let before = map.len();
+        map.retain(|_, entry| {
+            let matches_host =
+                entry.item.host_id == host_id || entry.item.peer_host_id == Some(host_id);
+            !(matches_host && !entry.item.status.is_active())
+        });
+        before.saturating_sub(map.len())
+    }
+
     /// Re-enqueues a paused, cancelled, or failed transfer with `resume = true` using the same
     /// [`SftpTransferId`] (also reusable by reconnect recovery).
     pub fn resume_transfer(

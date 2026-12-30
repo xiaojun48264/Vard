@@ -3880,7 +3880,8 @@ impl TickHost for DesktopHost {
             | AppCommand::SftpQuickPreview { host_id, .. }
             | AppCommand::SftpSyncDiff { host_id, .. }
             | AppCommand::SftpDownloadDirArchive { host_id, .. }
-            | AppCommand::SftpCancelArchiveDownload { host_id, .. } => vec![*host_id],
+            | AppCommand::SftpCancelArchiveDownload { host_id, .. }
+            | AppCommand::SftpProbeTerminalCwd { host_id, .. } => vec![*host_id],
             AppCommand::SftpTransferHostToHost {
                 source_host_id,
                 dest_host_id,

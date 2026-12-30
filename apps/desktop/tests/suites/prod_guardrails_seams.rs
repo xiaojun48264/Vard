@@ -1566,7 +1566,7 @@ fn vault_lock_clears_sftp_context_and_blocks_post_lock_async_resurrection() {
     run_tick(&mut state, &mut host, &frame(2.0));
 
     assert_eq!(state.sftp.active_host_id(), None);
-    assert_eq!(state.sftp.current_path(), "/");
+    assert_eq!(state.sftp.current_path(), ".");
     assert!(state.sftp.visible_entries().is_empty());
     assert!(state.sftp.transfers().is_empty());
     assert!(

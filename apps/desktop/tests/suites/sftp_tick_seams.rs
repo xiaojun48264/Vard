@@ -297,7 +297,8 @@ fn react_phase_never_derives_sftp_target_focused_projection() {
     );
     assert!(host.handled_sftp_commands.is_empty());
 
-    // The next Derive projects the new focused target and React emits queued navigation once.
+    // The next Derive projects the new focused target (defaulting to user home "." with follow_cwd OFF)
+    // and React emits queued navigation once.
     assert!(phase_derive(&mut state, &mut host, &frame));
     assert_eq!(state.sftp.active_host_id(), Some(HostId(202)));
     let _ = phase_react(&mut state, &mut host, &frame);
@@ -305,7 +306,7 @@ fn react_phase_never_derives_sftp_target_focused_projection() {
         host.handled_sftp_commands,
         vec![AppCommand::SftpNavigate {
             host_id: HostId(202),
-            path: "/srv/prod-api".to_owned(),
+            path: ".".to_owned(),
         }]
     );
 }
@@ -320,16 +321,32 @@ fn focused_pane_osc7_cwd_changed_auto_follows_in_single_tick_when_enabled_and_st
         dark: true,
     };
 
-    // Initial tick binds SFTP to focused Pane 1 (HostId(101), /home/dev).
+    // Initial tick binds SFTP to focused Pane 1 (HostId(101)) at user home "." (follow_cwd defaults OFF).
+    assert!(!state.sftp.follow_cwd());
     run_tick(&mut state, &mut host, &frame);
     assert_eq!(state.sftp.active_host_id(), Some(HostId(101)));
-    assert_eq!(state.sftp.current_path(), "/home/dev");
+    assert_eq!(state.sftp.current_path(), ".");
     assert_eq!(
         host.handled_sftp_commands,
         vec![AppCommand::SftpNavigate {
             host_id: HostId(101),
-            path: "/home/dev".to_owned(),
+            path: ".".to_owned(),
         }]
+    );
+    host.handled_sftp_commands.clear();
+    host.events.clear();
+
+    // Enable follow-CWD -> immediately syncs to Pane 1's observed CWD (/home/dev).
+    state.push_input(TickInput::Command(AppCommand::SftpSetFollowCwd(true)));
+    run_tick(&mut state, &mut host, &frame);
+    assert!(state.sftp.follow_cwd());
+    assert_eq!(state.sftp.current_path(), "/home/dev");
+    assert!(
+        host.handled_sftp_commands
+            .contains(&AppCommand::SftpNavigate {
+                host_id: HostId(101),
+                path: "/home/dev".to_owned(),
+            })
     );
     host.handled_sftp_commands.clear();
     host.events.clear();
@@ -390,7 +407,8 @@ fn focused_pane_osc7_cwd_changed_auto_follows_in_single_tick_when_enabled_and_st
         "SFTP must not navigate on OSC 7 when follow-CWD is disabled"
     );
 
-    // 4. Turn follow-CWD back ON -> next frame's Derive catches up to Pane 1's latest CWD.
+    // 4. Turn follow-CWD back ON -> catches up to Pane 1's latest CWD without firing /proc probe
+    //    because Pane 1 already proved OSC 7 capability.
     state.push_input(TickInput::Command(AppCommand::SftpSetFollowCwd(true)));
     run_tick(&mut state, &mut host, &frame);
     run_tick(&mut state, &mut host, &frame);
@@ -413,6 +431,8 @@ fn switching_focused_pane_updates_sftp_host_and_cwd_and_ingest_streams_transfer_
         dark: true,
     };
 
+    run_tick(&mut state, &mut host, &frame);
+    state.push_input(TickInput::Command(AppCommand::SftpSetFollowCwd(true)));
     run_tick(&mut state, &mut host, &frame);
     host.handled_sftp_commands.clear();
     host.events.clear();
@@ -654,7 +674,7 @@ fn sftp_inline_name_prompt_traps_keys_paste_and_ime_without_leaking_to_terminal(
         host.handled_sftp_commands,
         vec![AppCommand::SftpCreateDir {
             host_id: HostId(101),
-            parent_path: "/home/dev".to_owned(),
+            parent_path: ".".to_owned(),
             name: "logs-2026-prod".to_owned(),
         }]
     );
@@ -936,5 +956,286 @@ fn sftp_inline_path_edit_and_filter_trap_input_and_blur_cleanly_on_terminal_clic
     assert!(
         !host.pty_outbound.is_empty(),
         "typing after clicking terminal viewport must reach PTY losslessly"
+    );
+}
+
+#[test]
+fn sftp_copy_path_cd_in_terminal_and_clear_transfers_route_cleanly_in_tick() {
+    let mut host = MultiPaneSftpFakeHost::two_pane_split();
+    let mut state = AppState::from_layout(&host.layout);
+    let frame = FrameCtx {
+        now_secs: 1.0,
+        dark: true,
+    };
+    run_tick(&mut state, &mut host, &frame);
+    host.events.clear();
+    host.handled_sftp_commands.clear();
+    host.pty_outbound.clear();
+
+    // 1. Copy SFTP path emits ClipboardCopyReady and info notice.
+    state.push_input(TickInput::Command(AppCommand::SftpCopyPath {
+        path: "/var/log/nginx".to_owned(),
+    }));
+    run_tick(&mut state, &mut host, &frame);
+    assert!(host.events.iter().any(|ev| matches!(
+        ev,
+        AppEvent::ClipboardCopyReady { text, .. } if text == "/var/log/nginx"
+    )));
+
+    // 2. Quick-cd terminal to current SFTP path sends POSIX-escaped `cd '...'` to PTY.
+    state.push_input(TickInput::Command(AppCommand::SftpCdInTerminal {
+        host_id: HostId(101),
+        remote_path: "/srv/my app's/logs".to_owned(),
+    }));
+    run_tick(&mut state, &mut host, &frame);
+    let sent: Vec<u8> = host
+        .pty_outbound
+        .iter()
+        .filter_map(|(_, out)| match out {
+            PtyOutbound::Bytes(b) => Some(b.as_ref()),
+            _ => None,
+        })
+        .flatten()
+        .copied()
+        .collect();
+    assert_eq!(
+        String::from_utf8_lossy(&sent),
+        "cd '/srv/my app'\\''s/logs'\n"
+    );
+
+    // 3. Clearing transfers clears inactive transfers for HostId(101) and forwards command to host.
+    state.sftp.upsert_transfer_for_test(SftpTransferItem {
+        id: SftpTransferId(11),
+        host_id: HostId(101),
+        direction: SftpTransferDirection::Download,
+        local_path: PathBuf::from("/tmp/a.log"),
+        remote_path: "/var/log/a.log".to_owned(),
+        peer_host_id: None,
+        peer_remote_path: None,
+        bytes_transferred: 64,
+        total_bytes: Some(64),
+        resumed_from_offset: 0,
+        status: SftpTransferStatus::Completed,
+        is_recursive: false,
+        files_completed: 1,
+        total_files: Some(1),
+        current_file: None,
+    });
+    assert_eq!(state.sftp.active_transfers().len(), 1);
+    host.handled_sftp_commands.clear();
+
+    state.push_input(TickInput::Command(AppCommand::SftpClearTransfers {
+        host_id: HostId(101),
+    }));
+    run_tick(&mut state, &mut host, &frame);
+    assert!(state.sftp.active_transfers().is_empty());
+    assert!(
+        host.handled_sftp_commands
+            .contains(&AppCommand::SftpClearTransfers {
+                host_id: HostId(101),
+            })
+    );
+}
+
+#[test]
+fn seamless_linux_cwd_sync_works_via_osc_title_and_enter_triggered_proc_probe_without_osc7() {
+    use vt_core::{TerminalKey, TerminalModifiers};
+
+    let mut host = MultiPaneSftpFakeHost::two_pane_split();
+    // Simulate a standard Linux server whose initial pane summary has no OSC 7 CWD.
+    host.panes.get_mut(&PaneId(1)).unwrap().cwd = None;
+    let mut state = AppState::from_layout(&host.layout);
+    let mut t = 1.0;
+
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: t,
+            dark: true,
+        },
+    );
+    assert!(!state.sftp.follow_cwd());
+    assert_eq!(state.sftp.current_path(), ".");
+    host.handled_sftp_commands.clear();
+
+    // Open SFTP panel with follow_cwd OFF -> no CWD probe is dispatched.
+    state.push_input(TickInput::Command(AppCommand::SftpTogglePanel));
+    t += 0.1;
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: t,
+            dark: true,
+        },
+    );
+    assert!(state.sftp.panel_open());
+    assert!(
+        !host
+            .handled_sftp_commands
+            .iter()
+            .any(|cmd| matches!(cmd, AppCommand::SftpProbeTerminalCwd { .. }))
+    );
+    host.handled_sftp_commands.clear();
+
+    // 1. Enable Terminal -> SFTP sync -> immediately dispatches SftpProbeTerminalCwd.
+    state.push_input(TickInput::Command(AppCommand::SftpSetFollowCwd(true)));
+    t += 0.1;
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: t,
+            dark: true,
+        },
+    );
+    assert!(state.sftp.follow_cwd());
+    assert!(
+        host.handled_sftp_commands
+            .contains(&AppCommand::SftpProbeTerminalCwd {
+                host_id: HostId(101),
+                pane_id: PaneId(1),
+            }),
+        "enabling follow_cwd on a non-OSC-7 server must dispatch SftpProbeTerminalCwd; got {:?}",
+        host.handled_sftp_commands
+    );
+    host.handled_sftp_commands.clear();
+
+    // 2. Async /proc probe returns /etc/nginx -> SFTP navigates AND PaneSummary.cwd updates on
+    //    the same tick without bouncing back in Derive.
+    host.sftp_events.push(SftpEvent::TerminalCwdProbed {
+        host_id: HostId(101),
+        pane_id: PaneId(1),
+        cwd: "/etc/nginx".to_owned(),
+    });
+    t += 0.1;
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: t,
+            dark: true,
+        },
+    );
+    assert_eq!(state.sftp.current_path(), "/etc/nginx");
+    assert_eq!(
+        host.panes.get(&PaneId(1)).unwrap().cwd.as_deref(),
+        Some("/etc/nginx")
+    );
+    assert_eq!(
+        host.handled_sftp_commands,
+        vec![AppCommand::SftpNavigate {
+            host_id: HostId(101),
+            path: "/etc/nginx".to_owned(),
+        }]
+    );
+    host.handled_sftp_commands.clear();
+
+    // 3. Standard Linux OSC 0/2 title ("root@ubuntu: /var/log/nginx") updates SFTP in 0 RTT
+    //    without OSC 7.
+    host.vt_events
+        .entry(PaneId(1))
+        .or_default()
+        .push(VtEffectEvent::TitleChanged(
+            "root@ubuntu: /var/log/nginx".to_owned(),
+        ));
+    t += 0.1;
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: t,
+            dark: true,
+        },
+    );
+    assert_eq!(state.sftp.current_path(), "/var/log/nginx");
+    assert!(
+        host.handled_sftp_commands
+            .contains(&AppCommand::SftpNavigate {
+                host_id: HostId(101),
+                path: "/var/log/nginx".to_owned(),
+            })
+    );
+    host.handled_sftp_commands.clear();
+
+    // 4. Pressing Enter in the focused non-alt-screen terminal schedules a debounced /proc probe.
+    state.push_input(TickInput::Key {
+        key: TerminalKey::Enter,
+        mods: TerminalModifiers::default(),
+    });
+    t += 0.1;
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: t,
+            dark: true,
+        },
+    );
+    assert!(
+        state.next_pending_cwd_probe_wake_secs(t).is_some(),
+        "Enter in non-OSC-7 pane with follow_cwd+panel_open must schedule debounced CWD probe"
+    );
+    assert!(
+        !host
+            .handled_sftp_commands
+            .iter()
+            .any(|cmd| matches!(cmd, AppCommand::SftpProbeTerminalCwd { .. })),
+        "debounced probe must not fire before the 250ms delay"
+    );
+
+    // Advance past 250ms debounce -> SftpProbeTerminalCwd fires.
+    t += 0.30;
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: t,
+            dark: true,
+        },
+    );
+    assert!(
+        host.handled_sftp_commands
+            .contains(&AppCommand::SftpProbeTerminalCwd {
+                host_id: HostId(101),
+                pane_id: PaneId(1),
+            })
+    );
+    host.handled_sftp_commands.clear();
+
+    // 5. Once the pane proves OSC 7 support, Enter must no longer schedule /proc probes.
+    host.vt_events
+        .entry(PaneId(1))
+        .or_default()
+        .push(VtEffectEvent::CwdChanged("/opt/app".to_owned()));
+    t += 0.1;
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: t,
+            dark: true,
+        },
+    );
+    assert_eq!(state.sftp.current_path(), "/opt/app");
+    host.handled_sftp_commands.clear();
+
+    state.push_input(TickInput::Key {
+        key: TerminalKey::Enter,
+        mods: TerminalModifiers::default(),
+    });
+    t += 0.1;
+    run_tick(
+        &mut state,
+        &mut host,
+        &FrameCtx {
+            now_secs: t,
+            dark: true,
+        },
+    );
+    assert!(
+        state.next_pending_cwd_probe_wake_secs(t).is_none(),
+        "OSC 7 capable panes must skip redundant /proc CWD probes"
     );
 }

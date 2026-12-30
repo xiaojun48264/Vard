@@ -699,6 +699,56 @@ fn inline_proxyjump_hops_use_deterministic_endpoint_host_ids_and_upsert_rejects_
         dup_err.contains("已存在"),
         "expected Chinese duplicate alias error, got: {dup_err}"
     );
+
+    // 4. Creating a BRAND-NEW Host (`host_id: None`) with an existing Vault alias MUST be
+    // rejected and MUST NOT silently overwrite/replace the existing SSH Host!
+    let create_dup_err = host
+        .upsert_host(HostDraft {
+            host_id: None,
+            alias: "app-via-a".to_owned(),
+            label: Some("Should Not Replace".to_owned()),
+            hostname: "10.99.99.99".to_owned(),
+            port: Some(2222),
+            user: Some("root".to_owned()),
+            environment: Environment::Prod,
+            group_id: None,
+            tags: Vec::new(),
+            jump_chain: None,
+            auth_mode: app_kernel::HostAuthMode::Agent,
+            identity_file: None,
+            certificate_file: None,
+            fido2_application: None,
+            fido2_require_pin: false,
+            password: None,
+            passphrase: None,
+            totp_secret: None,
+            clear_totp_secret: false,
+            forward_agent: None,
+            export_to_ssh_config: true,
+            strict_danger_guard: false,
+            auto_expect: false,
+            auto_tmux_session: None,
+            tmux_control_mode: false,
+            proxy_mode: app_kernel::HostProxyMode::Direct,
+            proxy_host: None,
+            proxy_port: None,
+            proxy_username: None,
+            proxy_password: None,
+            clear_proxy_password: false,
+            proxy_command: None,
+        })
+        .expect_err("creating a new Host with duplicate alias must be rejected, not overwrite");
+    assert!(
+        create_dup_err.contains("已存在"),
+        "expected Chinese duplicate alias error on create, got: {create_dup_err}"
+    );
+    let preserved = host
+        .host_summaries()
+        .into_iter()
+        .find(|h| h.host_id == id_a)
+        .expect("original host must remain intact");
+    assert_eq!(preserved.hostname, "10.0.1.10");
+    assert_eq!(preserved.port, 22);
 }
 
 #[test]

@@ -216,7 +216,9 @@ fn headless_virtualized_sftp_browser_renders_large_directory_and_transfers_withi
     click_key(&mut rt, SFTP_NAME_PROMPT_CANCEL_BTN_KEY, &mut t);
     assert!(!rt.state.app_state.sftp.is_name_prompt_open());
 
-    // Click Follow-CWD toggle button -> flips follow_cwd from true -> false.
+    // Follow-CWD defaults to OFF; clicking toggle button flips false -> true -> false.
+    assert!(!rt.state.app_state.sftp.follow_cwd());
+    click_key(&mut rt, SFTP_FOLLOW_CWD_BTN_KEY, &mut t);
     assert!(rt.state.app_state.sftp.follow_cwd());
     click_key(&mut rt, SFTP_FOLLOW_CWD_BTN_KEY, &mut t);
     assert!(!rt.state.app_state.sftp.follow_cwd());
@@ -676,6 +678,8 @@ fn desktop_ssh_pane_osc7_auto_follows_and_opens_multiplexed_sftp_with_single_aut
     let mut app = DesktopApp::new_ssh(launch);
     app.app_state
         .push_input(TickInput::Command(AppCommand::SftpTogglePanel));
+    app.app_state
+        .push_input(TickInput::Command(AppCommand::SftpSetFollowCwd(true)));
 
     let deadline = Instant::now() + Duration::from_secs(6);
     let mut t = 0.0;
@@ -1858,4 +1862,128 @@ fn desktop_sftp_runtime_prod_delete_requires_runtime_verified_confirmation_and_e
 
     tofu_task.abort();
     server_task.abort();
+}
+
+#[test]
+fn headless_sftp_table_has_uniform_text_size_no_white_name_bg_and_full_row_hover_in_light_mode() {
+    let win_w = 1140.0;
+    let win_h = 740.0;
+    let mut rt = Runtime::new(
+        DesktopApp::new_loopback(),
+        view,
+        (win_w, win_h),
+        Env::new(false, 1.0),
+    );
+    rt.on_key = Some(on_key);
+    rt.state.app_state.shell_ui.theme_mode = vard_desktop::ui_overlays::ThemeMode::Light;
+    let mut t = 0.0;
+    rt.state.step_tick_for_test(t);
+    rt.frame(t);
+    t += 1.0 / 60.0;
+    rt.frame(t);
+
+    rt.state.app_state.sftp.set_entries_for_test(vec![
+        SftpEntry {
+            path: "/usr/bin".to_owned(),
+            name: "bin".to_owned(),
+            kind: SftpEntryKind::Directory,
+            size: 4096,
+            modified_epoch_secs: Some(1_772_960_000),
+            permissions: Some(0o755),
+            symlink_target: None,
+            symlink_target_is_dir: None,
+        },
+        SftpEntry {
+            path: "/usr/lib".to_owned(),
+            name: "lib".to_owned(),
+            kind: SftpEntryKind::Directory,
+            size: 4096,
+            modified_epoch_secs: Some(1_772_960_120),
+            permissions: Some(0o755),
+            symlink_target: None,
+            symlink_target_is_dir: None,
+        },
+    ]);
+
+    click_key(&mut rt, SFTP_TOGGLE_BUTTON_KEY, &mut t);
+    rt.settle_all();
+    t += 1.0 / 60.0;
+    rt.frame(t);
+
+    // Move pointer onto the second row ("/usr/lib") to verify full-row hover styling.
+    let [tx, ty, tw, _th] = assert_within_window(&rt, SFTP_FILE_TABLE_KEY, win_w, win_h);
+    let hover_x = tx + tw * 0.25;
+    let hover_y = ty + 28.0 + 28.0 + 14.0;
+    rt.pointer_move(hover_x, hover_y);
+    rt.settle_all();
+    t += 1.0 / 60.0;
+    rt.frame(t);
+
+    let elements = rt.elements();
+
+    // 1. Every rendered text element inside the SFTP file table must share the unified 11.5px size.
+    let table_prefix = format!("{SFTP_FILE_TABLE_KEY}/");
+    let mut text_sizes = Vec::new();
+    for el in &elements {
+        if el.path.contains(&table_prefix)
+            && let Some(ts) = &el.text_style
+            && el.text.as_deref().is_some_and(|s| !s.trim().is_empty())
+        {
+            text_sizes.push((el.text.clone().unwrap_or_default(), ts.size));
+        }
+    }
+    assert!(
+        !text_sizes.is_empty(),
+        "expected visible text elements inside SFTP file table"
+    );
+    for (label, size) in &text_sizes {
+        assert!(
+            (size - 11.5).abs() < 0.01,
+            "SFTP table text `{label}` must be 11.5px for visual uniformity, got {size}"
+        );
+    }
+
+    // 2. No gridcell in the SFTP file table may have an opaque pure-white fill masking row hover.
+    let white = rune::Color::srgb(0xFFFFFF);
+    for el in &elements {
+        if el.path.contains(&table_prefix) && el.role == "gridcell" {
+            let is_opaque_white = el.effective_fill.is_some_and(|c| {
+                c.a > 0.99
+                    && (c.r - white.r).abs() < 0.01
+                    && (c.g - white.g).abs() < 0.01
+                    && (c.b - white.b).abs() < 0.01
+            });
+            assert!(
+                !is_opaque_white,
+                "SFTP gridcell `{}` must not paint an opaque white fill over chrome_bg/hover",
+                el.path
+            );
+        }
+    }
+
+    // 3. The hovered data row at `(hover_x, hover_y)` must resolve a visible hover fill matching
+    // light `hover_bg` (not masked by a frozen white cell).
+    let hovered_row = elements
+        .iter()
+        .find(|el| {
+            el.path.contains(&table_prefix)
+                && el.role == "row"
+                && hover_y >= el.rect[1]
+                && hover_y <= el.rect[1] + el.rect[3]
+        })
+        .expect("expected hovered data row in SFTP table");
+    let expected_hover =
+        app_kit::EnvironmentTokens::for_environment(app_kernel::Environment::Dev, false).hover_bg;
+    let row_fill = hovered_row
+        .effective_fill
+        .expect("hovered SFTP row must resolve a visible hover fill");
+    assert!(
+        (row_fill.r - expected_hover.r).abs() < 0.02
+            && (row_fill.g - expected_hover.g).abs() < 0.02
+            && (row_fill.b - expected_hover.b).abs() < 0.02
+            && row_fill.a > 0.95,
+        "expected hovered row fill {:?}, got {:?}",
+        expected_hover,
+        row_fill
+    );
 }

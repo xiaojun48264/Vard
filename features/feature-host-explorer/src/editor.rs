@@ -149,7 +149,7 @@ impl HostEditorState {
             label: String::new(),
             hostname: String::new(),
             port: "22".to_owned(),
-            user: String::new(),
+            user: "root".to_owned(),
             environment: Environment::Dev,
             group_id,
             group_combobox: ComboboxState::default(),
@@ -626,17 +626,20 @@ impl HostEditorState {
             return Err("请输入主机别名".to_owned());
         }
 
+        let is_read_only_override = self
+            .editing_source
+            .as_ref()
+            .is_some_and(HostSource::is_read_only);
+
         let hostname = self.hostname.trim().to_owned();
-        if hostname.is_empty()
-            && !self
-                .editing_source
-                .as_ref()
-                .is_some_and(HostSource::is_read_only)
-        {
+        if hostname.is_empty() && !is_read_only_override {
             return Err("请输入主机地址或 IP".to_owned());
         }
 
         let port = if self.port.trim().is_empty() {
+            if !is_read_only_override {
+                return Err("请输入端口号".to_owned());
+            }
             None
         } else {
             let parsed = self
@@ -656,6 +659,9 @@ impl HostEditorState {
         };
         let user = {
             let trimmed = self.user.trim();
+            if trimmed.is_empty() && !is_read_only_override {
+                return Err("请输入用户名".to_owned());
+            }
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         };
         let (
