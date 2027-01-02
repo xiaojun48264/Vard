@@ -179,6 +179,16 @@ enum PendingSftpEffect {
 /// cache for instant parent/child SFTP navigation (cleared on Vault lock).
 const MAX_DIR_CACHE_ENTRIES: usize = 64;
 
+/// Cached directory snapshot with precomputed natural-sort name ranks and `path -> index` lookup
+/// so cache-hit navigation and incremental `FileTypesDetected` patches stay O(k) without
+/// re-running expensive natural string comparisons.
+#[derive(Clone)]
+struct CachedDirEntries {
+    entries: Vec<SftpEntry>,
+    name_ranks: Vec<usize>,
+    index_by_path: HashMap<String, usize>,
+}
+
 /// Private Tier-2 UI state for the virtualized SFTP browser and concurrent transfer queue.
 pub struct SftpBrowserState {
     pub panel_open: bool,
@@ -193,8 +203,10 @@ pub struct SftpBrowserState {
     loading: bool,
     last_error: Option<String>,
     entries: Vec<SftpEntry>,
-    visible_entries: Vec<SftpEntry>,
-    dir_cache: HashMap<(HostId, String), Vec<SftpEntry>>,
+    name_ranks: Vec<usize>,
+    entry_index_by_path: HashMap<String, usize>,
+    visible_indices: Vec<usize>,
+    dir_cache: HashMap<(HostId, String), CachedDirEntries>,
     dir_cache_order: VecDeque<(HostId, String)>,
     host_home_dirs: HashMap<HostId, String>,
     show_hidden: bool,
@@ -224,6 +236,8 @@ pub struct SftpBrowserState {
     dual_pane: bool,
     peer_target: SftpPeerTarget,
     peer_entries: Vec<SftpEntry>,
+    peer_index_by_path: HashMap<String, usize>,
+    pub peer_table: TableState,
     peer_selected_path: Option<String>,
     peer_loading: bool,
     peer_error: Option<String>,
@@ -266,6 +280,7 @@ impl SftpBrowserState {
             .key(SFTP_FILE_TABLE_KEY)
             .multi_select(true);
         file_table.set_sort("name", SortDir::Ascending);
+        let peer_table = TableState::new().key("vard-sftp-peer-table");
 
         let default_download_dir = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
@@ -285,7 +300,9 @@ impl SftpBrowserState {
             loading: false,
             last_error: None,
             entries: Vec::new(),
-            visible_entries: Vec::new(),
+            name_ranks: Vec::new(),
+            entry_index_by_path: HashMap::new(),
+            visible_indices: Vec::new(),
             dir_cache: HashMap::new(),
             dir_cache_order: VecDeque::new(),
             host_home_dirs: HashMap::new(),
@@ -318,6 +335,8 @@ impl SftpBrowserState {
                 path: default_download_dir.clone(),
             },
             peer_entries: Vec::new(),
+            peer_index_by_path: HashMap::new(),
+            peer_table,
             peer_selected_path: None,
             peer_loading: false,
             peer_error: None,
@@ -392,8 +411,28 @@ impl SftpBrowserState {
 
     pub fn set_peer_entries_for_test(&mut self, entries: Vec<SftpEntry>) {
         self.peer_entries = entries;
+        self.rebuild_peer_index();
         self.peer_loading = false;
         self.peer_error = None;
+    }
+
+    fn rebuild_peer_index(&mut self) {
+        self.peer_index_by_path.clear();
+        self.peer_index_by_path.reserve(self.peer_entries.len());
+        for (idx, entry) in self.peer_entries.iter().enumerate() {
+            self.peer_index_by_path.insert(entry.path.clone(), idx);
+        }
+    }
+
+    fn prune_stale_peer_selection(&mut self) {
+        let still_present = self
+            .peer_selected_path
+            .as_deref()
+            .is_some_and(|p| self.peer_index_by_path.contains_key(p));
+        if !still_present {
+            self.peer_selected_path = None;
+            self.peer_table.clear_selection();
+        }
     }
 
     /// Toggles optional dual-pane SFTP mode, returning the initial off-UI directory listing
@@ -412,6 +451,8 @@ impl SftpBrowserState {
         let next = path.unwrap_or_else(|| self.default_download_dir.clone());
         self.peer_target = SftpPeerTarget::Local { path: next.clone() };
         self.peer_entries.clear();
+        self.peer_index_by_path.clear();
+        self.peer_table.clear_selection();
         self.peer_selected_path = None;
         self.peer_loading = true;
         self.peer_error = None;
@@ -427,6 +468,8 @@ impl SftpBrowserState {
             path: path.clone(),
         };
         self.peer_entries.clear();
+        self.peer_index_by_path.clear();
+        self.peer_table.clear_selection();
         self.peer_selected_path = None;
         self.peer_loading = true;
         self.peer_error = None;
@@ -434,12 +477,23 @@ impl SftpBrowserState {
     }
 
     pub fn select_peer_entry(&mut self, path: String) {
+        self.peer_table.select(&path);
         self.peer_selected_path = Some(path);
     }
 
     pub fn selected_peer_entry(&self) -> Option<&SftpEntry> {
         let selected = self.peer_selected_path.as_deref()?;
+        if let Some(&idx) = self.peer_index_by_path.get(selected) {
+            return self.peer_entries.get(idx);
+        }
         self.peer_entries.iter().find(|e| e.path == selected)
+    }
+
+    pub fn peer_entry_by_path(&self, path: &str) -> Option<&SftpEntry> {
+        if let Some(&idx) = self.peer_index_by_path.get(path) {
+            return self.peer_entries.get(idx);
+        }
+        self.peer_entries.iter().find(|e| e.path == path)
     }
 
     pub fn peer_refresh_command(&mut self) -> Option<AppCommand> {
@@ -462,6 +516,7 @@ impl SftpBrowserState {
                 let parent = path.parent().map(Path::to_path_buf)?;
                 *path = parent.clone();
                 self.peer_selected_path = None;
+                self.peer_table.clear_selection();
                 self.peer_loading = true;
                 self.peer_error = None;
                 Some(AppCommand::SftpListLocalDir { path: parent })
@@ -470,6 +525,7 @@ impl SftpBrowserState {
                 let parent = parent_remote_path(path);
                 *path = parent.clone();
                 self.peer_selected_path = None;
+                self.peer_table.clear_selection();
                 self.peer_loading = true;
                 self.peer_error = None;
                 Some(AppCommand::SftpNavigate {
@@ -482,7 +538,7 @@ impl SftpBrowserState {
 
     pub fn peer_open_entry(&mut self, entry: &SftpEntry) -> Option<AppCommand> {
         if !entry.is_dir() {
-            self.peer_selected_path = Some(entry.path.clone());
+            self.select_peer_entry(entry.path.clone());
             return None;
         }
         match &mut self.peer_target {
@@ -490,6 +546,7 @@ impl SftpBrowserState {
                 let next = PathBuf::from(&entry.path);
                 *path = next.clone();
                 self.peer_selected_path = None;
+                self.peer_table.clear_selection();
                 self.peer_loading = true;
                 self.peer_error = None;
                 Some(AppCommand::SftpListLocalDir { path: next })
@@ -498,6 +555,7 @@ impl SftpBrowserState {
                 let next = normalize_remote_path(&entry.path);
                 *path = next.clone();
                 self.peer_selected_path = None;
+                self.peer_table.clear_selection();
                 self.peer_loading = true;
                 self.peer_error = None;
                 Some(AppCommand::SftpNavigate {
@@ -624,9 +682,28 @@ impl SftpBrowserState {
         &self.entries
     }
 
-    /// Entries currently visible in the SFTP file table after applying the hidden-files filter.
-    pub fn visible_entries(&self) -> &[SftpEntry] {
-        &self.visible_entries
+    /// Number of entries currently visible after hidden-file and inline search filters.
+    pub fn visible_len(&self) -> usize {
+        self.visible_indices.len()
+    }
+
+    /// Borrows the `idx`-th visible entry without cloning.
+    pub fn visible_entry(&self, idx: usize) -> &SftpEntry {
+        &self.entries[self.visible_indices[idx]]
+    }
+
+    /// Looks up an active entry by exact remote path in O(1).
+    pub fn entry_by_path(&self, path: &str) -> Option<&SftpEntry> {
+        let &idx = self.entry_index_by_path.get(path)?;
+        self.entries.get(idx)
+    }
+
+    /// Borrowed slice-view of entries currently visible in the SFTP file table (zero entry clones).
+    pub fn visible_entries(&self) -> Vec<&SftpEntry> {
+        self.visible_indices
+            .iter()
+            .map(|&idx| &self.entries[idx])
+            .collect()
     }
 
     /// Whether dot-prefixed hidden files and folders (e.g. `.env`, `.ssh`) are displayed.
@@ -1953,8 +2030,9 @@ impl SftpBrowserState {
 
     /// Returns the first currently selected entry in the virtualized `TableState`, if any.
     pub fn selected_entry(&self) -> Option<&SftpEntry> {
-        self.visible_entries
+        self.visible_indices
             .iter()
+            .map(|&idx| &self.entries[idx])
             .find(|entry| self.file_table.is_selected(&entry.path))
     }
 
@@ -1964,10 +2042,10 @@ impl SftpBrowserState {
     pub fn note_navigated_path(&mut self, host_id: HostId, path: &str) {
         if self.active_host_id == Some(host_id) {
             let trimmed = path.trim();
-            let normalized = if trimmed.is_empty() || trimmed == "." || trimmed == "~" {
-                ".".to_owned()
-            } else if trimmed.starts_with("~/") {
-                trimmed.to_owned()
+            let normalized = if trimmed.is_empty() || trimmed == "." {
+                self.resolve_host_path(host_id, ".")
+            } else if trimmed == "~" || trimmed.starts_with("~/") {
+                self.resolve_host_path(host_id, trimmed)
             } else {
                 normalize_remote_path(trimmed)
             };
@@ -1986,6 +2064,7 @@ impl SftpBrowserState {
 
     /// Replaces the displayed entry list directly (primarily for deterministic UI/headless tests).
     pub fn set_entries_for_test(&mut self, entries: Vec<SftpEntry>) {
+        self.name_ranks = compute_name_ranks(&entries);
         self.entries = entries;
         self.apply_sort();
         self.status = SftpConnectionStatus::Ready;
@@ -2059,46 +2138,140 @@ impl SftpBrowserState {
                 SftpEvent::DirectoryListed {
                     host_id,
                     path,
-                    entries,
+                    mut entries,
                 } => {
                     let normalized = normalize_remote_path(&path);
-                    self.cache_dir_entries(host_id, &normalized, &entries);
-                    let mut peer_matched = false;
+                    let is_peer_remote = matches!(
+                        &self.peer_target,
+                        SftpPeerTarget::Remote {
+                            host_id: peer_hid,
+                            ..
+                        } if *peer_hid == host_id && self.active_host_id != Some(host_id)
+                    );
+                    if is_peer_remote {
+                        self.merge_cached_entry_metadata(host_id, &normalized, &mut entries);
+                        self.cache_dir_entries(host_id, &normalized, &entries, None);
+                        if let SftpPeerTarget::Remote {
+                            path: peer_path, ..
+                        } = &mut self.peer_target
+                        {
+                            *peer_path = normalized;
+                        }
+                        self.peer_entries = entries;
+                        self.rebuild_peer_index();
+                        self.prune_stale_peer_selection();
+                        self.peer_loading = false;
+                        self.peer_error = None;
+                        changed = true;
+                    } else if self.active_host_id.is_none() || self.active_host_id == Some(host_id)
+                    {
+                        let entry_count = entries.len();
+                        let same_dir =
+                            self.active_host_id == Some(host_id) && self.current_path == normalized;
+                        let cache_warm =
+                            self.dir_cache.contains_key(&(host_id, normalized.clone()));
+
+                        // Fast-path revalidation: only skip full rebuild when the directory is
+                        // STILL cached (not invalidated by `react_refresh` / `MutationCompleted`)
+                        // and every entry matches `(path, kind, size, mtime, permissions)` with no
+                        // newly resolved symlink/type metadata.
+                        if same_dir && cache_warm && self.is_unchanged_active_listing(&entries) {
+                            self.status = SftpConnectionStatus::Ready;
+                            self.loading = false;
+                            self.last_error = None;
+                            host.emit_sftp_event(AppEvent::SftpDirectoryLoaded {
+                                host_id,
+                                path: normalized,
+                                entry_count,
+                            });
+                            changed = true;
+                        } else {
+                            self.merge_cached_entry_metadata(host_id, &normalized, &mut entries);
+                            if !same_dir {
+                                self.clear_filter_state_only();
+                            }
+                            self.active_host_id = Some(host_id);
+                            self.current_path = normalized.clone();
+                            self.name_ranks = compute_name_ranks(&entries);
+                            self.entries = entries;
+                            self.apply_sort();
+                            self.cache_active_dir(host_id, &normalized);
+                            self.status = SftpConnectionStatus::Ready;
+                            self.loading = false;
+                            self.last_error = None;
+                            host.emit_sftp_event(AppEvent::SftpDirectoryLoaded {
+                                host_id,
+                                path: normalized,
+                                entry_count,
+                            });
+                            changed = true;
+                        }
+                    }
+                }
+                SftpEvent::FileTypesDetected {
+                    host_id,
+                    path,
+                    updates,
+                } => {
+                    if updates.is_empty() {
+                        continue;
+                    }
+                    let normalized = normalize_remote_path(&path);
+
+                    // O(k) patch on dir_cache via precomputed path -> index map.
+                    if let Some(cached) = self.dir_cache.get_mut(&(host_id, normalized.clone())) {
+                        for (entry_path, ty) in &updates {
+                            if let Some(&idx) = cached.index_by_path.get(entry_path.as_str())
+                                && let Some(entry) = cached.entries.get_mut(idx)
+                            {
+                                entry.detected_type = Some(ty.clone());
+                            }
+                        }
+                    }
+
+                    // O(k) patch on peer remote pane via peer_index_by_path.
                     if let SftpPeerTarget::Remote {
                         host_id: peer_hid,
                         path: peer_path,
                         ..
-                    } = &mut self.peer_target
+                    } = &self.peer_target
                         && *peer_hid == host_id
-                        && self.active_host_id != Some(host_id)
+                        && *peer_path == normalized
                     {
-                        *peer_path = normalized.clone();
-                        self.peer_entries = entries.clone();
-                        self.peer_loading = false;
-                        self.peer_error = None;
-                        peer_matched = true;
-                        changed = true;
-                    }
-                    if !peer_matched
-                        && (self.active_host_id.is_none() || self.active_host_id == Some(host_id))
-                    {
-                        let entry_count = entries.len();
-                        if self.current_path != normalized {
-                            self.clear_filter_state_only();
+                        let mut peer_updated = false;
+                        for (entry_path, ty) in &updates {
+                            if let Some(&idx) = self.peer_index_by_path.get(entry_path.as_str())
+                                && let Some(entry) = self.peer_entries.get_mut(idx)
+                                && entry.detected_type.as_deref() != Some(ty.as_str())
+                            {
+                                entry.detected_type = Some(ty.clone());
+                                peer_updated = true;
+                            }
                         }
-                        self.active_host_id = Some(host_id);
-                        self.current_path = normalized.clone();
-                        self.entries = entries;
-                        self.apply_sort();
-                        self.status = SftpConnectionStatus::Ready;
-                        self.loading = false;
-                        self.last_error = None;
-                        host.emit_sftp_event(AppEvent::SftpDirectoryLoaded {
-                            host_id,
-                            path: normalized,
-                            entry_count,
-                        });
-                        changed = true;
+                        if peer_updated {
+                            changed = true;
+                        }
+                    }
+
+                    // O(k) patch on active directory via entry_index_by_path; `visible_indices`
+                    // references `self.entries` directly so visible rows reflect updates immediately.
+                    if self.active_host_id == Some(host_id) && self.current_path == normalized {
+                        let mut active_updated = false;
+                        for (entry_path, ty) in &updates {
+                            if let Some(&idx) = self.entry_index_by_path.get(entry_path.as_str())
+                                && let Some(entry) = self.entries.get_mut(idx)
+                                && entry.detected_type.as_deref() != Some(ty.as_str())
+                            {
+                                entry.detected_type = Some(ty.clone());
+                                active_updated = true;
+                            }
+                        }
+                        if active_updated {
+                            if self.sort_col == "kind" {
+                                self.apply_sort();
+                            }
+                            changed = true;
+                        }
                     }
                 }
                 SftpEvent::MutationCompleted {
@@ -2355,9 +2528,31 @@ impl SftpBrowserState {
                     if let SftpPeerTarget::Local { path: current } = &mut self.peer_target {
                         *current = path;
                         self.peer_entries = entries;
+                        self.rebuild_peer_index();
+                        self.prune_stale_peer_selection();
                         self.peer_loading = false;
                         self.peer_error = None;
                         changed = true;
+                    }
+                }
+                SftpEvent::LocalFileTypesDetected { path, updates } => {
+                    if let SftpPeerTarget::Local { path: current } = &self.peer_target
+                        && *current == path
+                        && !updates.is_empty()
+                    {
+                        let mut local_updated = false;
+                        for (entry_path, ty) in &updates {
+                            if let Some(&idx) = self.peer_index_by_path.get(entry_path.as_str())
+                                && let Some(entry) = self.peer_entries.get_mut(idx)
+                                && entry.detected_type.as_deref() != Some(ty.as_str())
+                            {
+                                entry.detected_type = Some(ty.clone());
+                                local_updated = true;
+                            }
+                        }
+                        if local_updated {
+                            changed = true;
+                        }
                     }
                 }
                 SftpEvent::LocalError { message, .. } => {
@@ -3154,7 +3349,9 @@ impl SftpBrowserState {
             }
         }
         self.entries.clear();
-        self.visible_entries.clear();
+        self.name_ranks.clear();
+        self.entry_index_by_path.clear();
+        self.visible_indices.clear();
         self.dir_cache.clear();
         self.dir_cache_order.clear();
         self.host_home_dirs.clear();
@@ -3163,6 +3360,8 @@ impl SftpBrowserState {
         };
         self.peer_loading = false;
         self.peer_entries.clear();
+        self.peer_index_by_path.clear();
+        self.peer_table.clear_selection();
         self.peer_selected_path = None;
         self.file_table.clear_selection();
         if let Some(archive) = self.archive.take()
@@ -3245,9 +3444,19 @@ impl SftpBrowserState {
     }
 
     fn apply_sort(&mut self) {
+        let len = self.entries.len();
+        if self.name_ranks.len() != len {
+            self.name_ranks = compute_name_ranks(&self.entries);
+        }
         let col = self.sort_col.as_str();
         let dir = self.sort_dir;
-        self.entries.sort_by(|a, b| {
+        let entries = &self.entries;
+        let name_ranks = &self.name_ranks;
+
+        let mut perm: Vec<usize> = (0..len).collect();
+        perm.sort_by(|&ia, &ib| {
+            let a = &entries[ia];
+            let b = &entries[ib];
             // Keep directories grouped ahead of files regardless of sort column.
             let kind_ord = match (
                 a.kind == SftpEntryKind::Directory,
@@ -3264,19 +3473,129 @@ impl SftpBrowserState {
                 "size" => a.size.cmp(&b.size),
                 "modified" => a.modified_epoch_secs.cmp(&b.modified_epoch_secs),
                 "kind" => format_entry_type(a).cmp(format_entry_type(b)),
-                _ => rune_kit::natural_cmp(&a.name, &b.name),
+                _ => name_ranks[ia].cmp(&name_ranks[ib]),
             };
             let directed = dir.apply(primary);
             if directed != Ordering::Equal {
                 directed
             } else {
-                rune_kit::natural_cmp(&a.name, &b.name)
+                name_ranks[ia].cmp(&name_ranks[ib])
             }
         });
+
+        let already_sorted = perm.iter().enumerate().all(|(i, &p)| i == p);
+        if !already_sorted {
+            let mut slots: Vec<Option<SftpEntry>> = self.entries.drain(..).map(Some).collect();
+            let old_ranks = std::mem::take(&mut self.name_ranks);
+            self.entries.reserve(len);
+            self.name_ranks.reserve(len);
+            for p in perm {
+                if let Some(entry) = slots[p].take() {
+                    self.entries.push(entry);
+                    self.name_ranks.push(old_ranks[p]);
+                }
+            }
+        }
+        self.rebuild_entry_index();
         self.rebuild_visible_entries();
     }
 
-    fn cache_dir_entries(&mut self, host_id: HostId, path: &str, entries: &[SftpEntry]) {
+    fn rebuild_entry_index(&mut self) {
+        self.entry_index_by_path.clear();
+        self.entry_index_by_path.reserve(self.entries.len());
+        for (idx, entry) in self.entries.iter().enumerate() {
+            self.entry_index_by_path.insert(entry.path.clone(), idx);
+        }
+    }
+
+    fn is_unchanged_active_listing(&self, incoming: &[SftpEntry]) -> bool {
+        if incoming.len() != self.entries.len() {
+            return false;
+        }
+        for entry in incoming {
+            let Some(&idx) = self.entry_index_by_path.get(entry.path.as_str()) else {
+                return false;
+            };
+            let cur = &self.entries[idx];
+            if cur.kind != entry.kind
+                || cur.size != entry.size
+                || cur.modified_epoch_secs != entry.modified_epoch_secs
+                || cur.permissions != entry.permissions
+            {
+                return false;
+            }
+            if entry.detected_type.is_some() && entry.detected_type != cur.detected_type {
+                return false;
+            }
+            if entry.symlink_target.is_some()
+                && (entry.symlink_target != cur.symlink_target
+                    || entry.symlink_target_is_dir != cur.symlink_target_is_dir)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn merge_cached_entry_metadata(&self, host_id: HostId, path: &str, entries: &mut [SftpEntry]) {
+        let key = (host_id, path.to_owned());
+        let Some(cached) = self.dir_cache.get(&key) else {
+            return;
+        };
+        for entry in entries.iter_mut() {
+            let Some(&idx) = cached.index_by_path.get(entry.path.as_str()) else {
+                continue;
+            };
+            let prev = &cached.entries[idx];
+            if prev.kind != entry.kind
+                || prev.size != entry.size
+                || prev.modified_epoch_secs != entry.modified_epoch_secs
+            {
+                continue;
+            }
+            if entry.detected_type.is_none() && prev.detected_type.is_some() {
+                entry.detected_type = prev.detected_type.clone();
+            }
+            if entry.symlink_target.is_none() && prev.symlink_target.is_some() {
+                entry.symlink_target = prev.symlink_target.clone();
+                entry.symlink_target_is_dir = prev.symlink_target_is_dir;
+            }
+        }
+    }
+
+    fn cache_active_dir(&mut self, host_id: HostId, path: &str) {
+        let snapshot = CachedDirEntries {
+            entries: self.entries.clone(),
+            name_ranks: self.name_ranks.clone(),
+            index_by_path: self.entry_index_by_path.clone(),
+        };
+        self.insert_cached_dir(host_id, path, snapshot);
+    }
+
+    fn cache_dir_entries(
+        &mut self,
+        host_id: HostId,
+        path: &str,
+        entries: &[SftpEntry],
+        precomputed_ranks: Option<Vec<usize>>,
+    ) {
+        let name_ranks = precomputed_ranks.unwrap_or_else(|| compute_name_ranks(entries));
+        let mut index_by_path = HashMap::with_capacity(entries.len());
+        for (idx, entry) in entries.iter().enumerate() {
+            index_by_path.insert(entry.path.clone(), idx);
+        }
+        self.insert_cached_dir(
+            host_id,
+            path,
+            CachedDirEntries {
+                entries: entries.to_vec(),
+                name_ranks,
+                index_by_path,
+            },
+        );
+    }
+
+    fn insert_cached_dir(&mut self, host_id: HostId, path: &str, snapshot: CachedDirEntries) {
         let key = (host_id, path.to_owned());
         if self.dir_cache.contains_key(&key) {
             self.dir_cache_order.retain(|existing| existing != &key);
@@ -3285,7 +3604,7 @@ impl SftpBrowserState {
         {
             self.dir_cache.remove(&oldest);
         }
-        self.dir_cache.insert(key.clone(), entries.to_vec());
+        self.dir_cache.insert(key.clone(), snapshot);
         self.dir_cache_order.push_back(key);
     }
 
@@ -3302,12 +3621,16 @@ impl SftpBrowserState {
         self.file_table.clear_selection();
         let key = (host_id, path.to_owned());
         if let Some(cached) = self.dir_cache.get(&key).cloned() {
-            self.entries = cached;
+            self.entries = cached.entries;
+            self.name_ranks = cached.name_ranks;
+            self.entry_index_by_path = cached.index_by_path;
             self.apply_sort();
             true
         } else {
             self.entries.clear();
-            self.visible_entries.clear();
+            self.name_ranks.clear();
+            self.entry_index_by_path.clear();
+            self.visible_indices.clear();
             false
         }
     }
@@ -3319,13 +3642,27 @@ impl SftpBrowserState {
 
     fn rebuild_visible_entries(&mut self) {
         let query = self.filter_query.trim().to_ascii_lowercase();
-        self.visible_entries = self
-            .entries
-            .iter()
-            .filter(|e| self.show_hidden || !e.name.starts_with('.'))
-            .filter(|e| query.is_empty() || e.name.to_ascii_lowercase().contains(&query))
-            .cloned()
-            .collect();
+        self.visible_indices.clear();
+        self.visible_indices.reserve(self.entries.len());
+        if query.is_empty() {
+            if self.show_hidden {
+                self.visible_indices.extend(0..self.entries.len());
+            } else {
+                for (idx, e) in self.entries.iter().enumerate() {
+                    if !e.name.starts_with('.') {
+                        self.visible_indices.push(idx);
+                    }
+                }
+            }
+        } else {
+            for (idx, e) in self.entries.iter().enumerate() {
+                if (self.show_hidden || !e.name.starts_with('.'))
+                    && e.name.to_ascii_lowercase().contains(&query)
+                {
+                    self.visible_indices.push(idx);
+                }
+            }
+        }
     }
 
     fn upsert_transfer(&mut self, item: SftpTransferItem) {
@@ -3335,6 +3672,16 @@ impl SftpBrowserState {
             self.transfers.push(item);
         }
     }
+}
+
+fn compute_name_ranks(entries: &[SftpEntry]) -> Vec<usize> {
+    let mut order: Vec<usize> = (0..entries.len()).collect();
+    order.sort_by(|&a, &b| rune_kit::natural_cmp(&entries[a].name, &entries[b].name));
+    let mut ranks = vec![0usize; entries.len()];
+    for (rank, idx) in order.into_iter().enumerate() {
+        ranks[idx] = rank;
+    }
+    ranks
 }
 
 /// Parses a strict 3- or 4-digit POSIX octal permission string (`"755"`, `"0755"`, `"4755"`).
@@ -3380,9 +3727,10 @@ pub fn format_symbolic_mode(mode: u32) -> String {
     s
 }
 
-/// Formats a remote SFTP entry's filesystem type strictly from its POSIX `st_mode` (`S_IFMT`)
-/// metadata bits and SFTP `SftpEntryKind` (never guessing from filename extensions).
-pub fn format_entry_type(entry: &SftpEntry) -> &'static str {
+/// Formats a remote SFTP entry's real type from POSIX `st_mode` (`S_IFMT`) / `SftpEntryKind`
+/// and content-probed `detected_type` (Magic Bytes / MIME; never guessing from filename
+/// extensions).
+pub fn format_entry_type(entry: &SftpEntry) -> &str {
     const S_IFMT: u32 = 0o170_000;
     const S_IFIFO: u32 = 0o010_000;
     const S_IFCHR: u32 = 0o020_000;
@@ -3392,10 +3740,18 @@ pub fn format_entry_type(entry: &SftpEntry) -> &'static str {
     const S_IFLNK: u32 = 0o120_000;
     const S_IFSOCK: u32 = 0o140_000;
 
+    let regular_file_label = || {
+        entry
+            .detected_type
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("未知类型")
+    };
+
     if let Some(mode) = entry.permissions {
         match mode & S_IFMT {
-            S_IFDIR => return "目录",
-            S_IFREG => return "文件",
+            S_IFDIR => return "文件夹",
+            S_IFREG => return regular_file_label(),
             S_IFLNK => return "符号链接",
             S_IFIFO => return "命名管道",
             S_IFCHR => return "字符设备",
@@ -3406,8 +3762,8 @@ pub fn format_entry_type(entry: &SftpEntry) -> &'static str {
     }
 
     match entry.kind {
-        SftpEntryKind::Directory => "目录",
-        SftpEntryKind::File => "文件",
+        SftpEntryKind::Directory => "文件夹",
+        SftpEntryKind::File => regular_file_label(),
         SftpEntryKind::Symlink => "符号链接",
         SftpEntryKind::Other => "其他",
     }

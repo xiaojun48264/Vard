@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use app_kernel::{
-    HostId, SessionId, SftpEntry, SftpEntryKind, join_remote_path, normalize_remote_path,
-    sanitize_local_filename,
+    FILE_TYPE_PROBE_MAX_BYTES, HostId, SessionId, SftpEntry, SftpEntryKind,
+    detect_file_type_from_bytes, join_remote_path, normalize_remote_path, sanitize_local_filename,
 };
 use russh::ChannelMsg;
 use russh_sftp::client::SftpSession;
@@ -51,6 +51,74 @@ pub const MAX_LIST_DIR_SYMLINK_RESOLUTIONS: usize = 128;
 /// Bounded concurrency ceiling for pipelined symlink `readlink` + `stat` resolution inside
 /// `list_dir` so directories with many symlinks resolve in ~1 RTT instead of `2N` sequential RTTs.
 const MAX_CONCURRENT_SYMLINK_RESOLUTIONS: usize = 32;
+
+/// Maximum number of regular files whose leading header bytes are probed in a single `list_dir`
+/// enrichment pass so huge directories (e.g. `/usr/bin`) never stall the SFTP channel.
+pub const MAX_LIST_DIR_TYPE_PROBES: usize = 128;
+
+/// Viewport-first cap when falling back to pure SFTP per-file probing (when `exec` batch probing
+/// is unavailable on the server), minimizing single-channel `sftp-server` contention.
+pub const SFTP_FALLBACK_INITIAL_PROBES: usize = 32;
+
+/// Low-pressure bounded concurrency ceiling for background SFTP header reads so interactive
+/// `opendir`/`readdir` navigation is never queued behind a burst of probe RPCs on the shared
+/// single-threaded `sftp-server` channel.
+const MAX_CONCURRENT_TYPE_PROBES: usize = 2;
+
+/// Maximum cumulative stdout bytes accepted from one read-only remote batch header probe (`1 MiB`,
+/// Red Line #3).
+const MAX_BATCH_PROBE_STDOUT_BYTES: usize = 1024 * 1024;
+
+/// Maximum bytes buffered for one `<idx>:<base64>\n` response line from the batch header probe.
+const MAX_BATCH_PROBE_LINE_BYTES: usize = 8192;
+
+/// Hard wall-clock timeout for one read-only remote batch header probe exec channel.
+const BATCH_HEADER_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Outcome of [`SftpClient::probe_file_types_batch_exec_streaming`], cleanly distinguishing true
+/// server incompatibility from transient cancellation or timeout so callers never permanently
+/// poison `exec_probe_supported` on transient errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BatchExecProbeOutcome {
+    /// Batch exec completed normally and processed `usize` target lines.
+    Completed(usize),
+    /// Caller cancelled the probe mid-flight after processing `usize` target lines.
+    Cancelled(usize),
+    /// Remote shell timed out after processing `usize` target lines.
+    TimedOut(usize),
+    /// Server rejected `exec` or lacked required POSIX utilities (`dd`, `base64`, `tr`).
+    Unsupported,
+}
+
+/// Static, read-only POSIX `sh` script that reads newline-delimited absolute file paths from
+/// stdin (ZERO filename interpolation in the command string) and streams `<idx>:<base64>\n`
+/// containing up to `4096` leading bytes of each readable non-symlink regular file.
+///
+/// Runs on an independent SSH2 `exec` channel over the pooled **Transport Session** so the
+/// interactive SFTP channel remains 100% idle for `opendir`/`readdir` navigation.
+pub const REMOTE_BATCH_HEADER_PROBE_CMD: &str = concat!(
+    "sh -c '",
+    "command -v dd >/dev/null 2>&1 && command -v base64 >/dev/null 2>&1 && command -v tr >/dev/null 2>&1 || exit 127; ",
+    "i=0; ",
+    "while IFS= read -r p; do ",
+    "if [ -f \"$p\" ] && [ ! -L \"$p\" ] && [ -r \"$p\" ]; then ",
+    "d=$(dd if=\"$p\" bs=4096 count=1 2>/dev/null | base64 2>/dev/null | tr -d \"\\r\\n\"); ",
+    "printf \"%d:%s\\n\" \"$i\" \"$d\"; ",
+    "else ",
+    "printf \"%d:\\n\" \"$i\"; ",
+    "fi; ",
+    "i=$((i+1)); ",
+    "done",
+    "'"
+);
+
+/// Candidate regular file scheduled for low-priority asynchronous header inspection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileTypeProbeTarget {
+    pub path: String,
+    pub size: u64,
+    pub modified_epoch_secs: Option<u64>,
+}
 
 /// Configuration for a single resumable file upload or download.
 #[derive(Clone, Debug)]
@@ -417,9 +485,344 @@ impl SftpClient {
         any_updated
     }
 
+    /// Selects up to [`MAX_LIST_DIR_TYPE_PROBES`] unprobed regular files from `entries` in
+    /// visible-first order (non-hidden files first, sorted by name) for asynchronous probing.
+    pub fn collect_type_probe_targets(entries: &[SftpEntry]) -> Vec<FileTypeProbeTarget> {
+        let mut candidates: Vec<&SftpEntry> = entries
+            .iter()
+            .filter(|e| is_probable_regular_file(e))
+            .collect();
+        candidates.sort_by(|a, b| {
+            a.name
+                .starts_with('.')
+                .cmp(&b.name.starts_with('.'))
+                .then_with(|| {
+                    a.name
+                        .to_ascii_lowercase()
+                        .cmp(&b.name.to_ascii_lowercase())
+                })
+        });
+        candidates
+            .into_iter()
+            .take(MAX_LIST_DIR_TYPE_PROBES)
+            .map(|e| FileTypeProbeTarget {
+                path: e.path.clone(),
+                size: e.size,
+                modified_epoch_secs: e.modified_epoch_secs,
+            })
+            .collect()
+    }
+
+    /// Fast-path remote batch header probe over an independent read-only SSH2 `exec` channel on
+    /// the shared **Transport Session** (zero repeat auth, zero SFTP channel contention, zero
+    /// `sftp_subsystem_count` increase).
+    ///
+    /// Streams `<idx>:<base64>\n` lines concurrently with stdin writing (avoiding pipe/window
+    /// deadlocks on large path lists), responds immediately to `should_cancel()` even while the
+    /// remote shell is blocked, drains `ExitStatus` arriving after `Eof` (RFC 4254 §6.10), and
+    /// explicitly closes the channel on cancel or timeout.
+    pub async fn probe_file_types_batch_exec_streaming<C, F>(
+        &self,
+        targets: &[FileTypeProbeTarget],
+        should_cancel: C,
+        mut on_result: F,
+    ) -> BatchExecProbeOutcome
+    where
+        C: Fn() -> bool + Send + Sync,
+        F: FnMut(&FileTypeProbeTarget, Option<&'static str>),
+    {
+        if targets.is_empty() {
+            return BatchExecProbeOutcome::Completed(0);
+        }
+        if should_cancel() || self.transport.is_closed() {
+            return BatchExecProbeOutcome::Cancelled(0);
+        }
+        // Only send paths free of newline/NUL bytes over line-delimited stdin.
+        let safe_targets: Vec<&FileTypeProbeTarget> = targets
+            .iter()
+            .filter(|t| !t.path.bytes().any(|b| matches!(b, b'\n' | b'\r' | 0)))
+            .collect();
+        if safe_targets.is_empty() {
+            return BatchExecProbeOutcome::Completed(0);
+        }
+
+        let mut stdin_payload = String::with_capacity(safe_targets.len() * 48);
+        for target in &safe_targets {
+            stdin_payload.push_str(&target.path);
+            stdin_payload.push('\n');
+        }
+
+        let deadline = tokio::time::Instant::now() + BATCH_HEADER_PROBE_TIMEOUT;
+        let open_res = tokio::time::timeout_at(
+            deadline,
+            self.transport
+                .open_exec_channel(REMOTE_BATCH_HEADER_PROBE_CMD),
+        )
+        .await;
+        let channel = match open_res {
+            Ok(Ok(ch)) => ch,
+            Ok(Err(_)) => return BatchExecProbeOutcome::Unsupported,
+            Err(_) => return BatchExecProbeOutcome::TimedOut(0),
+        };
+
+        let (mut read_half, write_half) = channel.split();
+        let write_half = Arc::new(write_half);
+        if should_cancel() {
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(250), write_half.close())
+                .await;
+            return BatchExecProbeOutcome::Cancelled(0);
+        }
+
+        // Write stdin concurrently so large path lists can never deadlock against streaming stdout.
+        let writer_handle = {
+            let wh = Arc::clone(&write_half);
+            tokio::spawn(async move {
+                for chunk in stdin_payload.as_bytes().chunks(4096) {
+                    if wh.data(chunk).await.is_err() {
+                        return;
+                    }
+                }
+                let _ = wh.eof().await;
+            })
+        };
+
+        struct AbortOnDrop(tokio::task::AbortHandle);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        let _writer_guard = AbortOnDrop(writer_handle.abort_handle());
+
+        let mut line_buf: Vec<u8> = Vec::with_capacity(1024);
+        let mut total_bytes: usize = 0;
+        let mut probed: usize = 0;
+        let mut exit_status: Option<u32> = None;
+        let mut rejected = false;
+        let mut cancelled = false;
+        let mut timed_out = false;
+
+        loop {
+            if should_cancel() {
+                cancelled = true;
+                break;
+            }
+            let maybe_msg = tokio::select! {
+                biased;
+                _ = wait_for_cancel_poll(&should_cancel) => {
+                    cancelled = true;
+                    break;
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    timed_out = true;
+                    break;
+                }
+                msg = read_half.wait() => msg,
+            };
+            let Some(msg) = maybe_msg else {
+                break;
+            };
+            match msg {
+                ChannelMsg::Data { data } => {
+                    total_bytes = total_bytes.saturating_add(data.len());
+                    if total_bytes > MAX_BATCH_PROBE_STDOUT_BYTES {
+                        break;
+                    }
+                    for &b in data.as_ref() {
+                        if b == b'\n' {
+                            if let Some((idx, detected)) =
+                                parse_batch_probe_line(&line_buf, safe_targets.len())
+                            {
+                                on_result(safe_targets[idx], detected);
+                                probed += 1;
+                            }
+                            line_buf.clear();
+                        } else if line_buf.len() < MAX_BATCH_PROBE_LINE_BYTES {
+                            line_buf.push(b);
+                        }
+                    }
+                }
+                ChannelMsg::ExtendedData { .. } => {}
+                ChannelMsg::ExitStatus {
+                    exit_status: status,
+                } => {
+                    exit_status = Some(status);
+                }
+                // RFC 4254 §6.10 allows `Eof` before `ExitStatus`; keep draining until `Close`.
+                ChannelMsg::Eof => {}
+                ChannelMsg::Close => break,
+                ChannelMsg::Failure => {
+                    rejected = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+
+        if !cancelled
+            && !timed_out
+            && !rejected
+            && !line_buf.is_empty()
+            && let Some((idx, detected)) = parse_batch_probe_line(&line_buf, safe_targets.len())
+        {
+            on_result(safe_targets[idx], detected);
+            probed += 1;
+        }
+
+        drop(_writer_guard);
+        let _ =
+            tokio::time::timeout(std::time::Duration::from_millis(250), write_half.close()).await;
+
+        if cancelled {
+            return BatchExecProbeOutcome::Cancelled(probed);
+        }
+        if timed_out {
+            return BatchExecProbeOutcome::TimedOut(probed);
+        }
+        if rejected || (probed == 0 && exit_status != Some(0)) {
+            return BatchExecProbeOutcome::Unsupported;
+        }
+        BatchExecProbeOutcome::Completed(probed)
+    }
+
+    /// Streams low-priority background header probes (`<= 4 KiB`) for `targets`, invoking
+    /// `on_result(target, detected)` as each file finishes.
+    ///
+    /// Uses cooperative cancellation without `JoinSet::abort_all()` so opened remote SFTP file
+    /// handles are ALWAYS closed cleanly (zero handle leaks) and stops scheduling new probes the
+    /// instant `should_cancel()` becomes `true`.
+    pub async fn probe_file_types_streaming<C, F>(
+        &self,
+        targets: Vec<FileTypeProbeTarget>,
+        should_cancel: C,
+        on_result: F,
+    ) where
+        C: Fn() -> bool + Send + Sync + 'static,
+        F: FnMut(FileTypeProbeTarget, Option<&'static str>),
+    {
+        self.probe_file_types_streaming_with_pause(targets, should_cancel, || false, on_result)
+            .await;
+    }
+
+    /// Same as [`Self::probe_file_types_streaming`], yielding briefly whenever `should_pause()`
+    /// returns `true` (e.g. while an interactive `list_dir_raw` navigation is in flight on the
+    /// same SFTP channel).
+    pub async fn probe_file_types_streaming_with_pause<C, P, F>(
+        &self,
+        targets: Vec<FileTypeProbeTarget>,
+        should_cancel: C,
+        should_pause: P,
+        mut on_result: F,
+    ) where
+        C: Fn() -> bool + Send + Sync + 'static,
+        P: Fn() -> bool + Send + Sync + 'static,
+        F: FnMut(FileTypeProbeTarget, Option<&'static str>),
+    {
+        if targets.is_empty() || should_cancel() {
+            return;
+        }
+
+        let cancel_fn: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(should_cancel);
+        let pause_fn: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(should_pause);
+        let mut join_set = tokio::task::JoinSet::new();
+        let mut pending = targets.into_iter();
+
+        let spawn_one = |set: &mut tokio::task::JoinSet<_>,
+                         target: FileTypeProbeTarget,
+                         session: Arc<SftpSession>,
+                         cancel: Arc<dyn Fn() -> bool + Send + Sync>| {
+            set.spawn(async move {
+                let outcome =
+                    probe_remote_file_type(&session, target.path.as_str(), target.size, &*cancel)
+                        .await;
+                (target, outcome)
+            });
+        };
+
+        while pause_fn() && !cancel_fn() {
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+
+        for _ in 0..MAX_CONCURRENT_TYPE_PROBES {
+            if cancel_fn() {
+                break;
+            }
+            let Some(target) = pending.next() else {
+                break;
+            };
+            spawn_one(
+                &mut join_set,
+                target,
+                Arc::clone(&self.session),
+                Arc::clone(&cancel_fn),
+            );
+        }
+
+        while let Some(res) = join_set.join_next().await {
+            if let Ok((target, Some(detected))) = res {
+                on_result(target, detected);
+            }
+            while pause_fn() && !cancel_fn() {
+                tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+            }
+            if !cancel_fn()
+                && let Some(target) = pending.next()
+            {
+                spawn_one(
+                    &mut join_set,
+                    target,
+                    Arc::clone(&self.session),
+                    Arc::clone(&cancel_fn),
+                );
+            }
+        }
+    }
+
+    /// Concurrently probes leading header bytes (`<= 4 KiB`) of up to
+    /// [`MAX_LIST_DIR_TYPE_PROBES`] regular files to detect their real format via Magic Bytes /
+    /// content inspection (never inferring from filename extensions). Returns `true` if at least
+    /// one entry was enriched.
+    pub async fn detect_file_types_concurrent(&self, entries: &mut [SftpEntry]) -> bool {
+        self.detect_file_types_concurrent_with_cancel(entries, || false)
+            .await
+    }
+
+    /// Same as [`Self::detect_file_types_concurrent`], cooperatively stopping new probes whenever
+    /// `should_cancel()` returns `true` while closing any already-open remote handles cleanly.
+    pub async fn detect_file_types_concurrent_with_cancel<F>(
+        &self,
+        entries: &mut [SftpEntry],
+        should_cancel: F,
+    ) -> bool
+    where
+        F: Fn() -> bool + Send + Sync + 'static,
+    {
+        let targets = Self::collect_type_probe_targets(entries);
+        if targets.is_empty() {
+            return false;
+        }
+        let mut index_by_path: std::collections::HashMap<String, usize> = entries
+            .iter()
+            .enumerate()
+            .map(|(idx, e)| (e.path.clone(), idx))
+            .collect();
+        let mut any_updated = false;
+        self.probe_file_types_streaming(targets, should_cancel, |target, detected| {
+            if let Some(kind) = detected
+                && let Some(idx) = index_by_path.remove(&target.path)
+            {
+                entries[idx].detected_type = Some(kind.to_owned());
+                any_updated = true;
+            }
+        })
+        .await;
+        any_updated
+    }
+
     pub async fn list_dir(&self, path: &str) -> Result<Vec<SftpEntry>, SftpError> {
         let mut entries = self.list_dir_raw(path).await?;
         let _ = self.resolve_symlinks_concurrent(&mut entries).await;
+        let _ = self.detect_file_types_concurrent(&mut entries).await;
         Ok(entries)
     }
 
@@ -1622,6 +2025,155 @@ fn is_unsafe_remote_entry_name(name: &str) -> bool {
         || name.contains('\0')
 }
 
+async fn wait_for_cancel_poll<C: Fn() -> bool>(should_cancel: &C) {
+    while !should_cancel() {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+}
+
+/// Parses one `<idx>:<base64>` output line from [`REMOTE_BATCH_HEADER_PROBE_CMD`].
+fn parse_batch_probe_line(line: &[u8], max_len: usize) -> Option<(usize, Option<&'static str>)> {
+    let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+    let colon = trimmed.iter().position(|&b| b == b':')?;
+    let idx_str = std::str::from_utf8(&trimmed[..colon]).ok()?;
+    let idx: usize = idx_str.parse().ok()?;
+    if idx >= max_len {
+        return None;
+    }
+    let b64 = &trimmed[colon + 1..];
+    if b64.is_empty() {
+        return Some((idx, None));
+    }
+    let decoded = decode_base64_bounded(b64, FILE_TYPE_PROBE_MAX_BYTES)?;
+    Some((idx, detect_file_type_from_bytes(&decoded)))
+}
+
+/// Zero-dependency strict RFC 4648 base64 decoder bounded at `max_bytes`.
+fn decode_base64_bounded(input: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(((input.len() / 4) * 3).min(max_bytes));
+    let mut vals = [0u8; 4];
+    let mut count = 0usize;
+    let mut padding = 0usize;
+    let mut seen_padding = false;
+
+    for &b in input {
+        if b.is_ascii_whitespace() {
+            continue;
+        }
+        if seen_padding {
+            return None;
+        }
+        if b == b'=' {
+            // Standard base64 padding may only appear in positions 2 and 3 of the final quantum.
+            if count < 2 {
+                return None;
+            }
+            vals[count] = 0;
+            count += 1;
+            padding += 1;
+        } else {
+            if padding > 0 {
+                return None;
+            }
+            let v = match b {
+                b'A'..=b'Z' => b - b'A',
+                b'a'..=b'z' => b - b'a' + 26,
+                b'0'..=b'9' => b - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return None,
+            };
+            vals[count] = v;
+            count += 1;
+        }
+        if count == 4 {
+            let b0 = (vals[0] << 2) | (vals[1] >> 4);
+            if out.len() < max_bytes {
+                out.push(b0);
+            }
+            if padding < 2 && out.len() < max_bytes {
+                let b1 = (vals[1] << 4) | (vals[2] >> 2);
+                out.push(b1);
+            }
+            if padding == 0 && out.len() < max_bytes {
+                let b2 = (vals[2] << 6) | vals[3];
+                out.push(b2);
+            }
+            if padding > 0 {
+                seen_padding = true;
+            }
+            count = 0;
+            padding = 0;
+            if out.len() >= max_bytes {
+                break;
+            }
+        }
+    }
+    if count != 0 {
+        return None;
+    }
+    Some(out)
+}
+
+fn is_probable_regular_file(entry: &SftpEntry) -> bool {
+    const S_IFMT: u32 = 0o170_000;
+    const S_IFREG: u32 = 0o100_000;
+    if entry.kind != SftpEntryKind::File || entry.size == 0 || entry.detected_type.is_some() {
+        return false;
+    }
+    if let Some(mode) = entry.permissions {
+        let fmt = mode & S_IFMT;
+        if fmt != 0 && fmt != S_IFREG {
+            return false;
+        }
+    }
+    true
+}
+
+/// Probes up to `min(expected_size, FILE_TYPE_PROBE_MAX_BYTES)` leading bytes of `path`.
+///
+/// Returns:
+/// - `None` when cancelled before completing (caller should not cache the result),
+/// - `Some(None)` when probed/unreadable and confirmed unknown,
+/// - `Some(Some(kind))` when a concrete format was identified.
+async fn probe_remote_file_type(
+    session: &SftpSession,
+    path: &str,
+    expected_size: u64,
+    should_cancel: &(dyn Fn() -> bool + Send + Sync),
+) -> Option<Option<&'static str>> {
+    if should_cancel() {
+        return None;
+    }
+    let mut remote_file = match session.open(path).await {
+        Ok(file) => file,
+        Err(_) => return Some(None),
+    };
+    if should_cancel() {
+        let _ = remote_file.close().await;
+        return None;
+    }
+    let target_len = expected_size.min(FILE_TYPE_PROBE_MAX_BYTES as u64).max(1) as usize;
+    let mut buf = [0u8; FILE_TYPE_PROBE_MAX_BYTES];
+    let mut filled = 0usize;
+    while filled < target_len {
+        if should_cancel() {
+            let _ = remote_file.close().await;
+            return None;
+        }
+        match remote_file.read(&mut buf[filled..target_len]).await {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(_) => {
+                let _ = remote_file.close().await;
+                return Some(None);
+            }
+        }
+    }
+    let _ = remote_file.close().await;
+    Some(detect_file_type_from_bytes(&buf[..filled]))
+}
+
 fn entry_from_metadata(name: String, path: String, meta: &Metadata) -> SftpEntry {
     let kind = match meta.file_type() {
         FileType::Dir => SftpEntryKind::Directory,
@@ -1638,5 +2190,30 @@ fn entry_from_metadata(name: String, path: String, meta: &Metadata) -> SftpEntry
         permissions: meta.permissions,
         symlink_target: None,
         symlink_target_is_dir: None,
+        detected_type: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_base64_bounded_enforces_strict_padding_and_bounds() {
+        assert_eq!(
+            decode_base64_bounded(b"iVBORw0KGgo=", 64),
+            Some(b"\x89PNG\r\n\x1A\n".to_vec())
+        );
+        assert_eq!(decode_base64_bounded(b"Zg==", 64), Some(b"f".to_vec()));
+        assert_eq!(decode_base64_bounded(b"Zm8=", 64), Some(b"fo".to_vec()));
+        assert_eq!(decode_base64_bounded(b"Zm9v", 2), Some(b"fo".to_vec()));
+
+        // Reject malformed padding and trailing data after padding.
+        assert_eq!(decode_base64_bounded(b"====", 64), None);
+        assert_eq!(decode_base64_bounded(b"===", 64), None);
+        assert_eq!(decode_base64_bounded(b"A===", 64), None);
+        assert_eq!(decode_base64_bounded(b"AA==AAAA", 64), None);
+        assert_eq!(decode_base64_bounded(b"AA=A", 64), None);
+        assert_eq!(decode_base64_bounded(b"ABC", 64), None);
     }
 }

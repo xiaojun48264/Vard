@@ -1517,6 +1517,7 @@ fn vault_lock_clears_sftp_context_and_blocks_post_lock_async_resurrection() {
                 permissions: Some(0o600),
                 symlink_target: None,
                 symlink_target_is_dir: None,
+                detected_type: None,
             }],
         });
     host.queued_sftp_events
@@ -1561,6 +1562,7 @@ fn vault_lock_clears_sftp_context_and_blocks_post_lock_async_resurrection() {
                 permissions: Some(0o600),
                 symlink_target: None,
                 symlink_target_is_dir: None,
+                detected_type: None,
             }],
         });
     run_tick(&mut state, &mut host, &frame(2.0));

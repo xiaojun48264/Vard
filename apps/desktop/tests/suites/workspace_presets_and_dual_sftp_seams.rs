@@ -459,6 +459,7 @@ fn dual_pane_sftp_supports_local_and_host_to_host_transfer_commands_cleanly() {
             permissions: Some(0o644),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: None,
         }],
     });
     host.events.push(SftpEvent::DirectoryListed {
@@ -473,6 +474,7 @@ fn dual_pane_sftp_supports_local_and_host_to_host_transfer_commands_cleanly() {
             permissions: Some(0o644),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: None,
         }],
     });
     assert!(state.ingest(&mut host));
@@ -584,6 +586,7 @@ fn wave7_review_security_and_integration_invariants_hold() {
             permissions: None,
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: None,
         }],
     });
     sftp_host.events.push(SftpEvent::DirectoryListed {

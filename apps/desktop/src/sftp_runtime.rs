@@ -8,10 +8,10 @@
 //! - Multiplexing: reuses `ssh_core::SessionPool` to open SFTP **Channels** over the already
 //!   authenticated **Transport Session** (zero repeat authentication).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use app_kernel::{
@@ -30,6 +30,118 @@ use ssh_core::{PooledTransportHandle, SessionPool, SshConnectConfig};
 use tokio::sync::mpsc;
 
 const SFTP_EVENT_QUEUE_CAPACITY: usize = 256;
+const MAX_FILE_TYPE_CACHE_ENTRIES: usize = 4096;
+const TYPE_PROBE_GRACE_DELAY: Duration = Duration::from_millis(50);
+const TYPE_PROBE_BATCH_SIZE: usize = 4;
+const TYPE_PROBE_FLUSH_INTERVAL: Duration = Duration::from_millis(80);
+
+struct ActiveListingGuard(Arc<AtomicUsize>);
+
+impl ActiveListingGuard {
+    fn enter(counter: Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter)
+    }
+}
+
+impl Drop for ActiveListingGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct CachedFileType {
+    size: u64,
+    modified_epoch_secs: Option<u64>,
+    detected_type: Option<String>,
+}
+
+/// Bounded in-memory cache of content-probed remote file types keyed by `(HostId, path)` and
+/// validated against `(size, modified_epoch_secs)` so revisiting directories displays real file
+/// types immediately with zero SFTP probe RPCs (cleared on Vault lock).
+#[derive(Default)]
+struct FileTypeCache {
+    map: HashMap<(HostId, String), CachedFileType>,
+    order: VecDeque<(HostId, String)>,
+}
+
+impl FileTypeCache {
+    fn lookup(
+        &self,
+        host_id: HostId,
+        path: &str,
+        size: u64,
+        modified_epoch_secs: Option<u64>,
+    ) -> Option<Option<&str>> {
+        let entry = self.map.get(&(host_id, path.to_owned()))?;
+        if entry.size == size && entry.modified_epoch_secs == modified_epoch_secs {
+            Some(entry.detected_type.as_deref())
+        } else {
+            None
+        }
+    }
+
+    fn insert(
+        &mut self,
+        host_id: HostId,
+        path: String,
+        size: u64,
+        modified_epoch_secs: Option<u64>,
+        detected_type: Option<String>,
+    ) {
+        let key = (host_id, path);
+        if !self.map.contains_key(&key) {
+            if self.map.len() >= MAX_FILE_TYPE_CACHE_ENTRIES
+                && let Some(oldest) = self.order.pop_front()
+            {
+                self.map.remove(&oldest);
+            }
+            self.order.push_back(key.clone());
+        }
+        self.map.insert(
+            key,
+            CachedFileType {
+                size,
+                modified_epoch_secs,
+                detected_type,
+            },
+        );
+    }
+
+    fn invalidate_path(&mut self, host_id: HostId, path: &str) {
+        let normalized = normalize_remote_path(path);
+        let key = (host_id, normalized);
+        if self.map.remove(&key).is_some() {
+            self.order.retain(|existing| existing != &key);
+        }
+    }
+
+    fn invalidate_dir(&mut self, host_id: HostId, dir_path: &str) {
+        let normalized = normalize_remote_path(dir_path);
+        let prefix = if normalized == "/" {
+            "/".to_owned()
+        } else {
+            format!("{normalized}/")
+        };
+        let mut removed_any = false;
+        self.map.retain(|(hid, p), _| {
+            let matches = *hid == host_id && (p == &normalized || p.starts_with(&prefix));
+            if matches {
+                removed_any = true;
+            }
+            !matches
+        });
+        if removed_any {
+            self.order.retain(|k| self.map.contains_key(k));
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+}
 
 #[derive(Clone)]
 struct CachedHostClient {
@@ -87,6 +199,10 @@ pub struct DesktopSftpRuntime {
     active_hosts: Arc<Mutex<HashSet<HostId>>>,
     clients: Arc<Mutex<HashMap<HostId, HostClientSlot>>>,
     list_generations: Arc<Mutex<HashMap<HostId, Arc<AtomicU64>>>>,
+    active_listings: Arc<Mutex<HashMap<HostId, Arc<AtomicUsize>>>>,
+    exec_probe_supported: Arc<Mutex<HashMap<app_kernel::SessionId, bool>>>,
+    local_list_generation: Arc<AtomicU64>,
+    file_type_cache: Arc<Mutex<FileTypeCache>>,
     cwd_probe_generations: CwdProbeGenerationMap,
     archive_cancels: ArchiveCancelMap,
     sync_cancels: Arc<Mutex<HashMap<HostId, Arc<AtomicBool>>>>,
@@ -122,6 +238,10 @@ impl DesktopSftpRuntime {
             active_hosts: Arc::new(Mutex::new(HashSet::new())),
             clients: Arc::new(Mutex::new(HashMap::new())),
             list_generations: Arc::new(Mutex::new(HashMap::new())),
+            active_listings: Arc::new(Mutex::new(HashMap::new())),
+            exec_probe_supported: Arc::new(Mutex::new(HashMap::new())),
+            local_list_generation: Arc::new(AtomicU64::new(0)),
+            file_type_cache: Arc::new(Mutex::new(FileTypeCache::default())),
             cwd_probe_generations: Arc::new(Mutex::new(HashMap::new())),
             archive_cancels: Arc::new(Mutex::new(HashMap::new())),
             sync_cancels: Arc::new(Mutex::new(HashMap::new())),
@@ -162,6 +282,10 @@ impl DesktopSftpRuntime {
             active_hosts: Arc::new(Mutex::new(HashSet::new())),
             clients: Arc::new(Mutex::new(HashMap::new())),
             list_generations: Arc::new(Mutex::new(HashMap::new())),
+            active_listings: Arc::new(Mutex::new(HashMap::new())),
+            exec_probe_supported: Arc::new(Mutex::new(HashMap::new())),
+            local_list_generation: Arc::new(AtomicU64::new(0)),
+            file_type_cache: Arc::new(Mutex::new(FileTypeCache::default())),
             cwd_probe_generations: Arc::new(Mutex::new(HashMap::new())),
             archive_cancels: Arc::new(Mutex::new(HashMap::new())),
             sync_cancels: Arc::new(Mutex::new(HashMap::new())),
@@ -265,6 +389,10 @@ impl DesktopSftpRuntime {
         self.sync_previews.lock().clear();
         self.active_hosts.lock().clear();
         self.list_generations.lock().clear();
+        self.active_listings.lock().clear();
+        self.exec_probe_supported.lock().clear();
+        self.local_list_generation.fetch_add(1, Ordering::AcqRel);
+        self.file_type_cache.lock().clear();
         self.cwd_probe_generations.lock().clear();
     }
 
@@ -369,6 +497,45 @@ impl DesktopSftpRuntime {
     pub fn drain_events(&mut self) -> Vec<SftpEvent> {
         let mut out = Vec::new();
         while let Ok(ev) = self.rx_events.try_recv() {
+            match &ev {
+                SftpEvent::EditUploadCompleted {
+                    host_id,
+                    remote_path,
+                    ..
+                } => {
+                    self.file_type_cache
+                        .lock()
+                        .invalidate_path(*host_id, remote_path);
+                }
+                SftpEvent::TransferUpdated(item)
+                    if item.status == app_kernel::SftpTransferStatus::Completed =>
+                {
+                    match item.direction {
+                        app_kernel::SftpTransferDirection::Upload => {
+                            if item.is_recursive {
+                                self.file_type_cache
+                                    .lock()
+                                    .invalidate_dir(item.host_id, &item.remote_path);
+                            } else {
+                                self.file_type_cache
+                                    .lock()
+                                    .invalidate_path(item.host_id, &item.remote_path);
+                            }
+                        }
+                        app_kernel::SftpTransferDirection::HostToHost => {
+                            if let (Some(dest_hid), Some(dest_path)) =
+                                (item.peer_host_id, item.peer_remote_path.as_deref())
+                            {
+                                self.file_type_cache
+                                    .lock()
+                                    .invalidate_path(dest_hid, dest_path);
+                            }
+                        }
+                        app_kernel::SftpTransferDirection::Download => {}
+                    }
+                }
+                _ => {}
+            }
             out.push(ev);
         }
         out
@@ -398,8 +565,8 @@ impl DesktopSftpRuntime {
         on_delete: impl FnOnce() + Send + 'static,
     ) -> bool {
         match cmd {
-            AppCommand::SftpNavigate { host_id, path }
-            | AppCommand::SftpRefresh { host_id, path } => self.spawn_list_dir(host_id, path),
+            AppCommand::SftpNavigate { host_id, path } => self.spawn_list_dir(host_id, path, false),
+            AppCommand::SftpRefresh { host_id, path } => self.spawn_list_dir(host_id, path, true),
             AppCommand::SftpCreateDir {
                 host_id,
                 parent_path,
@@ -573,7 +740,7 @@ impl DesktopSftpRuntime {
         Some((rt, pool, cfg))
     }
 
-    fn spawn_list_dir(&self, host_id: HostId, path: String) -> bool {
+    fn spawn_list_dir(&self, host_id: HostId, path: String, force_reprobe: bool) -> bool {
         let Some((rt, pool, cfg)) = self.host_dispatch_context(host_id) else {
             return false;
         };
@@ -585,13 +752,24 @@ impl DesktopSftpRuntime {
                     .or_insert_with(|| Arc::new(AtomicU64::new(0))),
             )
         };
+        let active_listing_counter = {
+            let mut map = self.active_listings.lock();
+            Arc::clone(
+                map.entry(host_id)
+                    .or_insert_with(|| Arc::new(AtomicUsize::new(0))),
+            )
+        };
+        let exec_probe_supported = Arc::clone(&self.exec_probe_supported);
         let my_gen = gen_counter.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let tx = self.tx_events.clone();
         let wake = Arc::clone(&self.wake);
         let lock_epoch = self.vault_lock_epoch.load(Ordering::Acquire);
         let vault_lock_epoch = Arc::clone(&self.vault_lock_epoch);
+        let file_type_cache = Arc::clone(&self.file_type_cache);
+        let rt_bg = rt.clone();
         rt.spawn(async move {
             let result = async {
+                let _listing_guard = ActiveListingGuard::enter(Arc::clone(&active_listing_counter));
                 let (client, home_dir) = get_or_open_client_with_home(
                     &clients,
                     &pool,
@@ -635,9 +813,39 @@ impl DesktopSftpRuntime {
             }
             match result {
                 Ok((client, resolved_path, mut entries)) => {
+                    if force_reprobe {
+                        file_type_cache.lock().invalidate_dir(host_id, &resolved_path);
+                    }
+                    // Hydrate already-probed file types from memory before emitting so revisited
+                    // directories render real file types on frame 1 with zero probe RPCs.
+                    let probe_targets: Vec<sftp_core::FileTypeProbeTarget> = {
+                        let cache = file_type_cache.lock();
+                        let mut already_known = HashSet::new();
+                        for entry in &mut entries {
+                            if entry.kind == app_kernel::SftpEntryKind::File
+                                && entry.size > 0
+                                && let Some(cached) = cache.lookup(
+                                    host_id,
+                                    &entry.path,
+                                    entry.size,
+                                    entry.modified_epoch_secs,
+                                )
+                            {
+                                entry.detected_type = cached.map(str::to_owned);
+                                already_known.insert(entry.path.clone());
+                            }
+                        }
+                        SftpClient::collect_type_probe_targets(&entries)
+                            .into_iter()
+                            .filter(|t| !already_known.contains(&t.path))
+                            .collect()
+                    };
+
                     let has_symlinks = entries
                         .iter()
                         .any(|e| e.kind == app_kernel::SftpEntryKind::Symlink);
+
+                    // Emit raw directory listing immediately without waiting on symlink or type probes.
                     emit_async(
                         &tx,
                         &wake,
@@ -649,23 +857,233 @@ impl DesktopSftpRuntime {
                     )
                     .await;
 
-                    if has_symlinks
-                        && vault_lock_epoch.load(Ordering::Acquire) == lock_epoch
-                        && gen_counter.load(Ordering::Acquire) == my_gen
-                        && client.resolve_symlinks_concurrent(&mut entries).await
-                        && vault_lock_epoch.load(Ordering::Acquire) == lock_epoch
-                        && gen_counter.load(Ordering::Acquire) == my_gen
-                    {
-                        emit_async(
-                            &tx,
-                            &wake,
-                            SftpEvent::DirectoryListed {
-                                host_id,
-                                path: resolved_path,
-                                entries,
-                            },
-                        )
-                        .await;
+                    if has_symlinks {
+                        let client_sym = client.clone();
+                        let tx_sym = tx.clone();
+                        let wake_sym = Arc::clone(&wake);
+                        let epoch_sym = Arc::clone(&vault_lock_epoch);
+                        let gen_sym = Arc::clone(&gen_counter);
+                        let path_sym = resolved_path.clone();
+                        rt_bg.spawn(async move {
+                            if epoch_sym.load(Ordering::Acquire) != lock_epoch
+                                || gen_sym.load(Ordering::Acquire) != my_gen
+                            {
+                                return;
+                            }
+                            if client_sym.resolve_symlinks_concurrent(&mut entries).await
+                                && epoch_sym.load(Ordering::Acquire) == lock_epoch
+                                && gen_sym.load(Ordering::Acquire) == my_gen
+                            {
+                                emit_async(
+                                    &tx_sym,
+                                    &wake_sym,
+                                    SftpEvent::DirectoryListed {
+                                        host_id,
+                                        path: path_sym,
+                                        entries,
+                                    },
+                                )
+                                .await;
+                            }
+                        });
+                    }
+
+                    if !probe_targets.is_empty() {
+                        let client_probe = client;
+                        let tx_probe = tx;
+                        let wake_probe = wake;
+                        let epoch_probe = vault_lock_epoch;
+                        let gen_probe = gen_counter;
+                        let cache_probe = file_type_cache;
+                        let path_probe = resolved_path;
+                        rt_bg.spawn(async move {
+                            // Short grace delay: rapid double-clicks through nested directories
+                            // cancel intermediate tasks before a single probe RPC is issued.
+                            tokio::time::sleep(TYPE_PROBE_GRACE_DELAY).await;
+                            if epoch_probe.load(Ordering::Acquire) != lock_epoch
+                                || gen_probe.load(Ordering::Acquire) != my_gen
+                            {
+                                return;
+                            }
+                            let mut pending_updates: Vec<(String, String)> =
+                                Vec::with_capacity(TYPE_PROBE_BATCH_SIZE);
+                            let mut last_flush = Instant::now();
+                            let session_id = client_probe.transport_session_id();
+                            let try_exec = exec_probe_supported
+                                .lock()
+                                .get(&session_id)
+                                .copied()
+                                .unwrap_or(true);
+
+                            let mut probed_by_exec: HashSet<String> = HashSet::new();
+                            let mut run_sftp_fallback = !try_exec;
+                            if try_exec {
+                                let epoch_exec_cancel = Arc::clone(&epoch_probe);
+                                let gen_exec_cancel = Arc::clone(&gen_probe);
+                                let exec_outcome = client_probe
+                                    .probe_file_types_batch_exec_streaming(
+                                        &probe_targets,
+                                        move || {
+                                            epoch_exec_cancel.load(Ordering::Acquire) != lock_epoch
+                                                || gen_exec_cancel.load(Ordering::Acquire) != my_gen
+                                        },
+                                        |target, detected| {
+                                            probed_by_exec.insert(target.path.clone());
+                                            cache_probe.lock().insert(
+                                                host_id,
+                                                target.path.clone(),
+                                                target.size,
+                                                target.modified_epoch_secs,
+                                                detected.map(str::to_owned),
+                                            );
+                                            if let Some(kind) = detected {
+                                                pending_updates
+                                                    .push((target.path.clone(), kind.to_owned()));
+                                                if (pending_updates.len() >= TYPE_PROBE_BATCH_SIZE
+                                                    || last_flush.elapsed()
+                                                        >= TYPE_PROBE_FLUSH_INTERVAL)
+                                                    && epoch_probe.load(Ordering::Acquire)
+                                                        == lock_epoch
+                                                {
+                                                    let updates =
+                                                        std::mem::take(&mut pending_updates);
+                                                    match tx_probe.try_send(
+                                                        SftpEvent::FileTypesDetected {
+                                                            host_id,
+                                                            path: path_probe.clone(),
+                                                            updates,
+                                                        },
+                                                    ) {
+                                                        Ok(()) => {
+                                                            (wake_probe)();
+                                                            last_flush = Instant::now();
+                                                        }
+                                                        Err(
+                                                            tokio::sync::mpsc::error::TrySendError::Full(
+                                                                SftpEvent::FileTypesDetected {
+                                                                    updates: returned,
+                                                                    ..
+                                                                },
+                                                            ),
+                                                        ) => {
+                                                            pending_updates = returned;
+                                                        }
+                                                        Err(_) => {}
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    )
+                                    .await;
+                                match exec_outcome {
+                                    sftp_core::BatchExecProbeOutcome::Completed(_) => {
+                                        exec_probe_supported.lock().insert(session_id, true);
+                                        // Only run SFTP fallback for any rare newline-containing
+                                        // filenames skipped by line-delimited stdin.
+                                        run_sftp_fallback =
+                                            probed_by_exec.len() < probe_targets.len();
+                                    }
+                                    sftp_core::BatchExecProbeOutcome::Cancelled(_) => {
+                                        run_sftp_fallback = false;
+                                    }
+                                    sftp_core::BatchExecProbeOutcome::TimedOut(_) => {
+                                        // Do not poison `exec_probe_supported` on a transient timeout.
+                                        run_sftp_fallback = false;
+                                    }
+                                    sftp_core::BatchExecProbeOutcome::Unsupported => {
+                                        exec_probe_supported.lock().insert(session_id, false);
+                                        run_sftp_fallback = true;
+                                    }
+                                }
+                            }
+
+                            if run_sftp_fallback
+                                && epoch_probe.load(Ordering::Acquire) == lock_epoch
+                                && gen_probe.load(Ordering::Acquire) == my_gen
+                            {
+                                // Fallback to low-pressure SFTP probing for unprobed viewport-first
+                                // files while pausing whenever an interactive listing runs.
+                                let fallback_targets: Vec<sftp_core::FileTypeProbeTarget> =
+                                    probe_targets
+                                        .into_iter()
+                                        .filter(|t| !probed_by_exec.contains(&t.path))
+                                        .take(sftp_core::SFTP_FALLBACK_INITIAL_PROBES)
+                                        .collect();
+                                let epoch_cancel = Arc::clone(&epoch_probe);
+                                let gen_cancel = Arc::clone(&gen_probe);
+                                let listing_pause = Arc::clone(&active_listing_counter);
+                                client_probe
+                                    .probe_file_types_streaming_with_pause(
+                                        fallback_targets,
+                                        move || {
+                                            epoch_cancel.load(Ordering::Acquire) != lock_epoch
+                                                || gen_cancel.load(Ordering::Acquire) != my_gen
+                                        },
+                                        move || listing_pause.load(Ordering::Acquire) > 0,
+                                        |target, detected| {
+                                            cache_probe.lock().insert(
+                                                host_id,
+                                                target.path.clone(),
+                                                target.size,
+                                                target.modified_epoch_secs,
+                                                detected.map(str::to_owned),
+                                            );
+                                            if let Some(kind) = detected {
+                                                pending_updates
+                                                    .push((target.path, kind.to_owned()));
+                                                if (pending_updates.len() >= TYPE_PROBE_BATCH_SIZE
+                                                    || last_flush.elapsed()
+                                                        >= TYPE_PROBE_FLUSH_INTERVAL)
+                                                    && epoch_probe.load(Ordering::Acquire)
+                                                        == lock_epoch
+                                                {
+                                                    let updates =
+                                                        std::mem::take(&mut pending_updates);
+                                                    match tx_probe.try_send(
+                                                        SftpEvent::FileTypesDetected {
+                                                            host_id,
+                                                            path: path_probe.clone(),
+                                                            updates,
+                                                        },
+                                                    ) {
+                                                        Ok(()) => {
+                                                            (wake_probe)();
+                                                            last_flush = Instant::now();
+                                                        }
+                                                        Err(
+                                                            tokio::sync::mpsc::error::TrySendError::Full(
+                                                                SftpEvent::FileTypesDetected {
+                                                                    updates: returned,
+                                                                    ..
+                                                                },
+                                                            ),
+                                                        ) => {
+                                                            pending_updates = returned;
+                                                        }
+                                                        Err(_) => {}
+                                                    }
+                                                }
+                                            }
+                                        },
+                                    )
+                                    .await;
+                            }
+
+                            if !pending_updates.is_empty()
+                                && epoch_probe.load(Ordering::Acquire) == lock_epoch
+                            {
+                                emit_async(
+                                    &tx_probe,
+                                    &wake_probe,
+                                    SftpEvent::FileTypesDetected {
+                                        host_id,
+                                        path: path_probe,
+                                        updates: pending_updates,
+                                    },
+                                )
+                                .await;
+                            }
+                        });
                     }
                 }
                 Err(SftpError::Cancelled) => {}
@@ -791,6 +1209,7 @@ impl DesktopSftpRuntime {
             return false;
         };
         let clients = Arc::clone(&self.clients);
+        let file_type_cache = Arc::clone(&self.file_type_cache);
         let tx = self.tx_events.clone();
         let wake = Arc::clone(&self.wake);
         let lock_epoch = self.vault_lock_epoch.load(Ordering::Acquire);
@@ -817,6 +1236,11 @@ impl DesktopSftpRuntime {
             if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
                 return;
             }
+            if res.is_ok() {
+                let mut cache = file_type_cache.lock();
+                cache.invalidate_dir(host_id, &old_path);
+                cache.invalidate_dir(host_id, &new_path);
+            }
             emit_mutation_result(&tx, &wake, host_id, refresh_path, res).await;
         });
         true
@@ -834,6 +1258,7 @@ impl DesktopSftpRuntime {
             return false;
         };
         let clients = Arc::clone(&self.clients);
+        let file_type_cache = Arc::clone(&self.file_type_cache);
         let tx = self.tx_events.clone();
         let wake = Arc::clone(&self.wake);
         let lock_epoch = self.vault_lock_epoch.load(Ordering::Acquire);
@@ -865,6 +1290,11 @@ impl DesktopSftpRuntime {
                 return;
             }
             if res.is_ok() {
+                if is_dir {
+                    file_type_cache.lock().invalidate_dir(host_id, &path);
+                } else {
+                    file_type_cache.lock().invalidate_path(host_id, &path);
+                }
                 on_delete();
             }
             emit_mutation_result(&tx, &wake, host_id, refresh_path, res).await;
@@ -877,6 +1307,7 @@ impl DesktopSftpRuntime {
             return false;
         };
         let clients = Arc::clone(&self.clients);
+        let file_type_cache = Arc::clone(&self.file_type_cache);
         let tx = self.tx_events.clone();
         let wake = Arc::clone(&self.wake);
         let lock_epoch = self.vault_lock_epoch.load(Ordering::Acquire);
@@ -906,6 +1337,13 @@ impl DesktopSftpRuntime {
             .await;
             if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
                 return;
+            }
+            if res.is_ok() {
+                if recursive {
+                    file_type_cache.lock().invalidate_dir(host_id, &path);
+                } else {
+                    file_type_cache.lock().invalidate_path(host_id, &path);
+                }
             }
             emit_mutation_result(&tx, &wake, host_id, refresh_path, res).await;
         });
@@ -1331,28 +1769,208 @@ impl DesktopSftpRuntime {
         let wake = Arc::clone(&self.wake);
         let lock_epoch = self.vault_lock_epoch.load(Ordering::Acquire);
         let vault_lock_epoch = Arc::clone(&self.vault_lock_epoch);
-        let run_blocking = move || {
-            if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
-                return;
-            }
-            let result = read_local_dir_entries(&path);
-            if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch {
-                return;
-            }
-            let event = match result {
-                Ok(entries) => SftpEvent::LocalDirectoryListed { path, entries },
-                Err(err) => SftpEvent::LocalError {
-                    path,
-                    message: format!("无法读取本地目录：{}", SftpError::Io(err).user_message()),
-                },
-            };
-            let _ = tx.try_send(event);
-            (wake)();
-        };
-        if let Some(rt) = &self.tokio_handle {
-            rt.spawn_blocking(run_blocking);
+        let local_gen = Arc::clone(&self.local_list_generation);
+        let my_gen = local_gen.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+
+        if let Some(rt) = self.tokio_handle.clone() {
+            rt.spawn(async move {
+                if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch
+                    || local_gen.load(Ordering::Acquire) != my_gen
+                {
+                    return;
+                }
+                let dir_for_list = path.clone();
+                let list_res =
+                    tokio::task::spawn_blocking(move || read_local_dir_entries_raw(&dir_for_list))
+                        .await;
+                if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch
+                    || local_gen.load(Ordering::Acquire) != my_gen
+                {
+                    return;
+                }
+                let entries = match list_res {
+                    Ok(Ok(entries)) => entries,
+                    Ok(Err(err)) => {
+                        emit_async(
+                            &tx,
+                            &wake,
+                            SftpEvent::LocalError {
+                                path,
+                                message: format!(
+                                    "无法读取本地目录：{}",
+                                    SftpError::Io(err).user_message()
+                                ),
+                            },
+                        )
+                        .await;
+                        return;
+                    }
+                    Err(err) => {
+                        emit_async(
+                            &tx,
+                            &wake,
+                            SftpEvent::LocalError {
+                                path,
+                                message: format!("无法读取本地目录：{err}"),
+                            },
+                        )
+                        .await;
+                        return;
+                    }
+                };
+                let probe_targets: Vec<(String, u64)> = entries
+                    .iter()
+                    .filter(|e| e.kind == app_kernel::SftpEntryKind::File && e.size > 0)
+                    .take(256)
+                    .map(|e| (e.path.clone(), e.size))
+                    .collect();
+                emit_async(
+                    &tx,
+                    &wake,
+                    SftpEvent::LocalDirectoryListed {
+                        path: path.clone(),
+                        entries,
+                    },
+                )
+                .await;
+
+                if probe_targets.is_empty() {
+                    return;
+                }
+                for chunk in probe_targets.chunks(8) {
+                    if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch
+                        || local_gen.load(Ordering::Acquire) != my_gen
+                    {
+                        return;
+                    }
+                    let dir_root = path.clone();
+                    let chunk_owned = chunk.to_vec();
+                    let epoch_chk = Arc::clone(&vault_lock_epoch);
+                    let gen_chk = Arc::clone(&local_gen);
+                    let updates = tokio::task::spawn_blocking(move || {
+                        let mut out = Vec::with_capacity(chunk_owned.len());
+                        for (file_path, file_size) in chunk_owned {
+                            if epoch_chk.load(Ordering::Acquire) != lock_epoch
+                                || gen_chk.load(Ordering::Acquire) != my_gen
+                            {
+                                break;
+                            }
+                            if let Some(kind) = probe_local_file_type(
+                                &dir_root,
+                                std::path::Path::new(&file_path),
+                                file_size,
+                            ) {
+                                out.push((file_path, kind));
+                            }
+                        }
+                        out
+                    })
+                    .await
+                    .unwrap_or_default();
+                    if !updates.is_empty()
+                        && vault_lock_epoch.load(Ordering::Acquire) == lock_epoch
+                        && local_gen.load(Ordering::Acquire) == my_gen
+                    {
+                        emit_async(
+                            &tx,
+                            &wake,
+                            SftpEvent::LocalFileTypesDetected {
+                                path: path.clone(),
+                                updates,
+                            },
+                        )
+                        .await;
+                    }
+                }
+            });
             true
         } else {
+            let run_blocking = move || {
+                if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch
+                    || local_gen.load(Ordering::Acquire) != my_gen
+                {
+                    return;
+                }
+                let result = read_local_dir_entries_raw(&path);
+                if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch
+                    || local_gen.load(Ordering::Acquire) != my_gen
+                {
+                    return;
+                }
+                let entries = match result {
+                    Ok(entries) => entries,
+                    Err(err) => {
+                        emit_off_ui_retry(
+                            &tx,
+                            &wake,
+                            SftpEvent::LocalError {
+                                path,
+                                message: format!(
+                                    "无法读取本地目录：{}",
+                                    SftpError::Io(err).user_message()
+                                ),
+                            },
+                        );
+                        return;
+                    }
+                };
+                let probe_targets: Vec<(String, u64)> = entries
+                    .iter()
+                    .filter(|e| e.kind == app_kernel::SftpEntryKind::File && e.size > 0)
+                    .take(256)
+                    .map(|e| (e.path.clone(), e.size))
+                    .collect();
+                emit_off_ui_retry(
+                    &tx,
+                    &wake,
+                    SftpEvent::LocalDirectoryListed {
+                        path: path.clone(),
+                        entries,
+                    },
+                );
+                if probe_targets.is_empty() {
+                    return;
+                }
+                let mut batch: Vec<(String, String)> = Vec::with_capacity(8);
+                let mut last_flush = Instant::now();
+                for (file_path, file_size) in probe_targets {
+                    if vault_lock_epoch.load(Ordering::Acquire) != lock_epoch
+                        || local_gen.load(Ordering::Acquire) != my_gen
+                    {
+                        return;
+                    }
+                    if let Some(kind) =
+                        probe_local_file_type(&path, std::path::Path::new(&file_path), file_size)
+                    {
+                        batch.push((file_path, kind));
+                        if batch.len() >= 8 || last_flush.elapsed() >= TYPE_PROBE_FLUSH_INTERVAL {
+                            let updates = std::mem::take(&mut batch);
+                            emit_off_ui_retry(
+                                &tx,
+                                &wake,
+                                SftpEvent::LocalFileTypesDetected {
+                                    path: path.clone(),
+                                    updates,
+                                },
+                            );
+                            last_flush = Instant::now();
+                        }
+                    }
+                }
+                if !batch.is_empty()
+                    && vault_lock_epoch.load(Ordering::Acquire) == lock_epoch
+                    && local_gen.load(Ordering::Acquire) == my_gen
+                {
+                    emit_off_ui_retry(
+                        &tx,
+                        &wake,
+                        SftpEvent::LocalFileTypesDetected {
+                            path,
+                            updates: batch,
+                        },
+                    );
+                }
+            };
             std::thread::Builder::new()
                 .name("vard-sftp-local-ls".into())
                 .spawn(run_blocking)
@@ -1830,6 +2448,7 @@ impl DesktopSftpRuntime {
             ..
         } = spec;
         let clients = Arc::clone(&self.clients);
+        let file_type_cache = Arc::clone(&self.file_type_cache);
         let tx = self.tx_events.clone();
         let wake = Arc::clone(&self.wake);
         let cancel = Arc::new(AtomicBool::new(false));
@@ -1945,6 +2564,9 @@ impl DesktopSftpRuntime {
                 Ok(report) => {
                     let executed_remote = !report.dry_run
                         && direction == app_kernel::SftpSyncDirection::LocalToRemote;
+                    if executed_remote {
+                        file_type_cache.lock().invalidate_dir(host_id, &remote_root);
+                    }
                     emit_async(&tx, &wake, SftpEvent::SyncExecuted { host_id, report }).await;
                     if executed_remote {
                         emit_async(
@@ -2413,7 +3035,57 @@ async fn emit_async(
     wake();
 }
 
-fn read_local_dir_entries(path: &std::path::Path) -> std::io::Result<Vec<app_kernel::SftpEntry>> {
+/// Reliably delivers an event from a non-Tokio background OS thread (without using `blocking_send`,
+/// preserving Red Line #4 static checks) by retrying briefly if the bounded channel is momentarily full.
+fn emit_off_ui_retry(
+    tx: &mpsc::Sender<SftpEvent>,
+    wake: &Arc<dyn Fn() + Send + Sync>,
+    mut event: SftpEvent,
+) {
+    for _ in 0..40 {
+        match tx.try_send(event) {
+            Ok(()) => {
+                wake();
+                return;
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(returned)) => {
+                event = returned;
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => return,
+        }
+    }
+}
+
+fn probe_local_file_type(
+    dir_root: &std::path::Path,
+    path: &std::path::Path,
+    expected_size: u64,
+) -> Option<String> {
+    use std::io::Read as _;
+
+    // TOCTOU-safe open rejecting symlinks, junctions, and special files (FIFOs/devices).
+    let (mut file, meta) =
+        app_kernel::fs_guard::open_regular_file_no_follow_within(Some(dir_root), path).ok()?;
+    let target_len = expected_size
+        .min(meta.len())
+        .min(app_kernel::FILE_TYPE_PROBE_MAX_BYTES as u64)
+        .max(1) as usize;
+    let mut buf = [0u8; app_kernel::FILE_TYPE_PROBE_MAX_BYTES];
+    let mut filled = 0usize;
+    while filled < target_len {
+        match file.read(&mut buf[filled..target_len]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(_) => return None,
+        }
+    }
+    app_kernel::detect_file_type_from_bytes(&buf[..filled]).map(str::to_owned)
+}
+
+fn read_local_dir_entries_raw(
+    path: &std::path::Path,
+) -> std::io::Result<Vec<app_kernel::SftpEntry>> {
     let mut entries = Vec::new();
     for entry in std::fs::read_dir(path)? {
         let Ok(entry) = entry else { continue };
@@ -2422,16 +3094,24 @@ fn read_local_dir_entries(path: &std::path::Path) -> std::io::Result<Vec<app_ker
             continue;
         }
         let full_path = entry.path();
-        let meta = match entry.metadata() {
+        let meta = match std::fs::symlink_metadata(&full_path) {
             Ok(m) => m,
             Err(_) => continue,
         };
-        let kind = if meta.is_dir() {
+        let is_symlink = sftp_core::is_symlink_or_junction(&meta);
+        let kind = if is_symlink {
+            app_kernel::SftpEntryKind::Symlink
+        } else if meta.is_dir() {
             app_kernel::SftpEntryKind::Directory
         } else if meta.is_file() {
             app_kernel::SftpEntryKind::File
         } else {
             app_kernel::SftpEntryKind::Other
+        };
+        let size = if meta.is_dir() || is_symlink {
+            0
+        } else {
+            meta.len()
         };
         let modified_epoch_secs = meta
             .modified()
@@ -2442,11 +3122,12 @@ fn read_local_dir_entries(path: &std::path::Path) -> std::io::Result<Vec<app_ker
             name,
             path: full_path.to_string_lossy().into_owned(),
             kind,
-            size: if meta.is_dir() { 0 } else { meta.len() },
+            size,
             modified_epoch_secs,
             permissions: None,
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: None,
         });
     }
     entries.sort_by(|a, b| {

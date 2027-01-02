@@ -3812,3 +3812,259 @@ async fn remote_to_local_sync_skips_local_symlink_subdirectory_without_escaping_
     pool.disconnect_all().await;
     server_task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn list_dir_detects_real_file_types_from_content_ignoring_spoofed_extensions() {
+    let remote_root = TempDir::new().expect("remote tempdir");
+    fs::create_dir(remote_root.path().join("subdir")).expect("subdir");
+    fs::write(
+        remote_root.path().join("avatar.txt"),
+        b"\x89PNG\r\n\x1A\n\x00\x00\x00\x0DIHDR\x00\x00\x00\x01",
+    )
+    .expect("png disguised as txt");
+    fs::write(
+        remote_root.path().join("report.bin"),
+        b"%PDF-1.7\n%\xE2\xE3\xCF\xD3\n",
+    )
+    .expect("pdf disguised as bin");
+    fs::write(
+        remote_root.path().join("deploy.jpg"),
+        b"#!/usr/bin/env bash\necho ok\n",
+    )
+    .expect("shell script disguised as jpg");
+    fs::write(
+        remote_root.path().join("config.png"),
+        b"{\"env\": \"prod\", \"port\": 443}",
+    )
+    .expect("json disguised as png");
+    fs::write(
+        remote_root.path().join("notes"),
+        "plain utf-8 text without extension\n",
+    )
+    .expect("extensionless text");
+    fs::write(
+        remote_root.path().join("mystery.pdf"),
+        b"\x01\x02\x00\xFF\xAA\xBB\xCC",
+    )
+    .expect("unknown binary disguised as pdf");
+    fs::write(remote_root.path().join("empty.txt"), b"").expect("empty file");
+
+    let (addr, _metrics, server_task) = start_sftp_server(remote_root.path()).await;
+    let kh_dir = TempDir::new().expect("kh tempdir");
+    let mut cfg = SshConnectConfig::new(
+        HostId(998),
+        addr.ip().to_string(),
+        addr.port(),
+        "ops",
+        SshAuthMethod::Password("secret".to_owned()),
+    );
+    cfg.known_hosts_path = Some(kh_dir.path().join("known_hosts"));
+
+    let (pool, feed) = SessionPool::new(|| {});
+    spawn_auto_tofu(feed.rx_auth_challenges);
+
+    let transport = pool.acquire_session(&cfg).await.expect("acquire transport");
+    let sftp = SftpClient::open_from_transport(&transport)
+        .await
+        .expect("open sftp");
+
+    let entries = sftp.list_dir("/").await.expect("list_dir");
+    let by_name: HashMap<&str, Option<&str>> = entries
+        .iter()
+        .map(|e| (e.name.as_str(), e.detected_type.as_deref()))
+        .collect();
+
+    assert_eq!(by_name.get("subdir").copied(), Some(None));
+    assert_eq!(by_name.get("avatar.txt").copied(), Some(Some("PNG")));
+    assert_eq!(by_name.get("report.bin").copied(), Some(Some("PDF")));
+    assert_eq!(by_name.get("deploy.jpg").copied(), Some(Some("SH")));
+    assert_eq!(by_name.get("config.png").copied(), Some(Some("JSON")));
+    assert_eq!(by_name.get("notes").copied(), Some(Some("TXT")));
+    assert_eq!(by_name.get("mystery.pdf").copied(), Some(None));
+    assert_eq!(by_name.get("empty.txt").copied(), Some(None));
+
+    sftp.close().await.expect("close sftp");
+    pool.disconnect_all().await;
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batch_exec_header_probe_streams_types_without_touching_sftp_channel_and_falls_back_when_unavailable()
+ {
+    let remote_root = TempDir::new().expect("remote tempdir");
+    fs::write(remote_root.path().join("a.txt"), b"hello").expect("write a");
+
+    // 1. Exec returns framed `<idx>:<base64>\n` lines (PNG, PDF, JSON, empty/unknown):
+    //    - 0: PNG header (`\x89PNG\r\n\x1a\n` -> `iVBORw0KGgo=`)
+    //    - 1: PDF header (`%PDF-1.7\n` -> `JVBERi0xLjcK`)
+    //    - 2: JSON (`{"ok":true}` -> `eyJvayI6dHJ1ZX0=`)
+    //    - 3: empty/unreadable (``)
+    let payload = b"0:iVBORw0KGgo=\n1:JVBERi0xLjcK\n2:eyJvayI6dHJ1ZX0=\n3:\n".to_vec();
+    let exec_commands = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let (addr, metrics, server_task) = start_sftp_server_full(
+        remote_root.path(),
+        SftpTestServerOpts {
+            exec_behavior: ExecBehavior::Stream {
+                payload: Arc::new(payload),
+                chunk_size: 13,
+                delay_ms: 0,
+            },
+            exec_commands: Arc::clone(&exec_commands),
+            ..Default::default()
+        },
+    )
+    .await;
+
+    let kh_dir = TempDir::new().expect("kh tempdir");
+    let mut cfg = SshConnectConfig::new(
+        HostId(997),
+        addr.ip().to_string(),
+        addr.port(),
+        "ops",
+        SshAuthMethod::Password("secret".to_owned()),
+    );
+    cfg.known_hosts_path = Some(kh_dir.path().join("known_hosts"));
+    let (pool, feed) = SessionPool::new(|| {});
+    spawn_auto_tofu(feed.rx_auth_challenges);
+    let transport = pool.acquire_session(&cfg).await.expect("acquire transport");
+    let sftp = SftpClient::open_from_transport(&transport)
+        .await
+        .expect("open sftp");
+
+    let targets = vec![
+        sftp_core::FileTypeProbeTarget {
+            path: "/fake.txt".to_owned(),
+            size: 8,
+            modified_epoch_secs: None,
+        },
+        sftp_core::FileTypeProbeTarget {
+            path: "/doc.bin".to_owned(),
+            size: 9,
+            modified_epoch_secs: None,
+        },
+        sftp_core::FileTypeProbeTarget {
+            path: "/cfg.png".to_owned(),
+            size: 11,
+            modified_epoch_secs: None,
+        },
+        sftp_core::FileTypeProbeTarget {
+            path: "/unreadable.dat".to_owned(),
+            size: 100,
+            modified_epoch_secs: None,
+        },
+    ];
+    let mut seen = HashMap::new();
+    let count = sftp
+        .probe_file_types_batch_exec_streaming(
+            &targets,
+            || false,
+            |t, kind| {
+                seen.insert(t.path.clone(), kind);
+            },
+        )
+        .await;
+
+    assert_eq!(count, sftp_core::BatchExecProbeOutcome::Completed(4));
+    assert_eq!(seen.get("/fake.txt").copied(), Some(Some("PNG")));
+    assert_eq!(seen.get("/doc.bin").copied(), Some(Some("PDF")));
+    assert_eq!(seen.get("/cfg.png").copied(), Some(Some("JSON")));
+    assert_eq!(seen.get("/unreadable.dat").copied(), Some(None));
+    assert_eq!(
+        metrics.sftp_subsystem_count.load(Ordering::SeqCst),
+        1,
+        "batch exec probe must never open a second SFTP subsystem channel"
+    );
+
+    sftp.close().await.expect("close sftp");
+    pool.disconnect_all().await;
+    server_task.abort();
+
+    // 2. When exec is unavailable (exit 127), batch exec returns Unsupported so caller falls back.
+    let (addr2, _metrics2, server_task2) = start_sftp_server_full(
+        remote_root.path(),
+        SftpTestServerOpts {
+            exec_behavior: ExecBehavior::Unavailable,
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut cfg2 = SshConnectConfig::new(
+        HostId(996),
+        addr2.ip().to_string(),
+        addr2.port(),
+        "ops",
+        SshAuthMethod::Password("secret".to_owned()),
+    );
+    cfg2.known_hosts_path = Some(kh_dir.path().join("known_hosts2"));
+    let (pool2, feed2) = SessionPool::new(|| {});
+    spawn_auto_tofu(feed2.rx_auth_challenges);
+    let transport2 = pool2.acquire_session(&cfg2).await.expect("transport2");
+    let sftp2 = SftpClient::open_from_transport(&transport2)
+        .await
+        .expect("sftp2");
+    let fallback_res = sftp2
+        .probe_file_types_batch_exec_streaming(&targets, || false, |_, _| {})
+        .await;
+    assert_eq!(fallback_res, sftp_core::BatchExecProbeOutcome::Unsupported);
+
+    sftp2.close().await.expect("close sftp2");
+    pool2.disconnect_all().await;
+    server_task2.abort();
+
+    // 3. Cancellation while remote exec stream is stalled aborts promptly with Cancelled (never
+    //    Unsupported) and does not block for the 5s timeout.
+    let slow_payload = b"0:iVBORw0KGgo=\n1:JVBERi0xLjcK\n".to_vec();
+    let (addr3, _metrics3, server_task3) = start_sftp_server_full(
+        remote_root.path(),
+        SftpTestServerOpts {
+            exec_behavior: ExecBehavior::Stream {
+                payload: Arc::new(slow_payload),
+                chunk_size: 4,
+                delay_ms: 400,
+            },
+            ..Default::default()
+        },
+    )
+    .await;
+    let mut cfg3 = SshConnectConfig::new(
+        HostId(995),
+        addr3.ip().to_string(),
+        addr3.port(),
+        "ops",
+        SshAuthMethod::Password("secret".to_owned()),
+    );
+    cfg3.known_hosts_path = Some(kh_dir.path().join("known_hosts3"));
+    let (pool3, feed3) = SessionPool::new(|| {});
+    spawn_auto_tofu(feed3.rx_auth_challenges);
+    let transport3 = pool3.acquire_session(&cfg3).await.expect("transport3");
+    let sftp3 = SftpClient::open_from_transport(&transport3)
+        .await
+        .expect("sftp3");
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancel_trigger = Arc::clone(&cancel_flag);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        cancel_trigger.store(true, Ordering::Release);
+    });
+    let started = std::time::Instant::now();
+    let cancel_res = sftp3
+        .probe_file_types_batch_exec_streaming(
+            &targets,
+            move || cancel_flag.load(Ordering::Acquire),
+            |_, _| {},
+        )
+        .await;
+    assert!(
+        matches!(cancel_res, sftp_core::BatchExecProbeOutcome::Cancelled(_)),
+        "expected Cancelled, got {cancel_res:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "cancellation must interrupt stalled exec stream promptly, elapsed={:?}",
+        started.elapsed()
+    );
+
+    sftp3.close().await.expect("close sftp3");
+    pool3.disconnect_all().await;
+    server_task3.abort();
+}

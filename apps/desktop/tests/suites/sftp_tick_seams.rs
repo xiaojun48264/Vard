@@ -475,6 +475,7 @@ fn switching_focused_pane_updates_sftp_host_and_cwd_and_ingest_streams_transfer_
             permissions: Some(0o640),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: None,
         }],
     });
     host.sftp_events
@@ -791,6 +792,7 @@ fn sftp_chmod_modal_blocks_prod_pane_input_and_routes_sftp_chmod_command() {
         permissions: Some(0o644),
         symlink_target: None,
         symlink_target_is_dir: None,
+        detected_type: None,
     }]);
 
     assert!(
@@ -912,6 +914,7 @@ fn sftp_inline_path_edit_and_filter_trap_input_and_blur_cleanly_on_terminal_clic
             permissions: Some(0o644),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: None,
         },
         SftpEntry {
             name: "mime.types".to_owned(),
@@ -922,6 +925,7 @@ fn sftp_inline_path_edit_and_filter_trap_input_and_blur_cleanly_on_terminal_clic
             permissions: Some(0o644),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: None,
         },
     ]);
     state.sftp.set_filter_focused(true);

@@ -347,6 +347,7 @@ fn seed_sftp_panel_with_entries(app: &mut DesktopApp) {
             permissions: Some(0o755),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: None,
         },
         SftpEntry {
             path: "/etc/nginx/nginx.conf".to_owned(),
@@ -357,6 +358,7 @@ fn seed_sftp_panel_with_entries(app: &mut DesktopApp) {
             permissions: Some(0o644),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: Some("TXT".to_owned()),
         },
         SftpEntry {
             path: "/etc/nginx/mime.types".to_owned(),
@@ -367,6 +369,7 @@ fn seed_sftp_panel_with_entries(app: &mut DesktopApp) {
             permissions: Some(0o644),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: Some("TXT".to_owned()),
         },
     ]);
 }
@@ -1273,6 +1276,7 @@ pub fn scene_design_drawer_sftp(app: &mut DesktopApp) {
             permissions: Some(0o755),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: None,
         },
         SftpEntry {
             path: "/etc/nginx/nginx.conf".to_owned(),
@@ -1283,6 +1287,7 @@ pub fn scene_design_drawer_sftp(app: &mut DesktopApp) {
             permissions: Some(0o644),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: Some("TXT".to_owned()),
         },
         SftpEntry {
             path: "/etc/nginx/ssl-prod.key".to_owned(),
@@ -1293,6 +1298,7 @@ pub fn scene_design_drawer_sftp(app: &mut DesktopApp) {
             permissions: Some(0o600),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: Some("PEM".to_owned()),
         },
         SftpEntry {
             path: "/etc/nginx/.env.local".to_owned(),
@@ -1303,6 +1309,7 @@ pub fn scene_design_drawer_sftp(app: &mut DesktopApp) {
             permissions: Some(0o600),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: Some("TXT".to_owned()),
         },
         SftpEntry {
             path: "/etc/nginx/backup-2026.tar.gz".to_owned(),
@@ -1313,6 +1320,7 @@ pub fn scene_design_drawer_sftp(app: &mut DesktopApp) {
             permissions: Some(0o644),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: Some("GZ".to_owned()),
         },
         SftpEntry {
             path: "/etc/nginx/README.md".to_owned(),
@@ -1323,6 +1331,7 @@ pub fn scene_design_drawer_sftp(app: &mut DesktopApp) {
             permissions: Some(0o644),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: Some("TXT".to_owned()),
         },
     ]);
     app.app_state
@@ -2243,6 +2252,7 @@ pub fn scene_design_sftp_dual_pane(app: &mut DesktopApp) {
             permissions: Some(0o755),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: None,
         },
         SftpEntry {
             name: "pg-dump-2026.sql.gz".to_owned(),
@@ -2253,6 +2263,7 @@ pub fn scene_design_sftp_dual_pane(app: &mut DesktopApp) {
             permissions: Some(0o640),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: None,
         },
     ]);
     app.step_tick_for_test(4.0 / 60.0);

@@ -171,6 +171,7 @@ fn switching_focused_pane_switches_sftp_host_and_directory_context() {
             permissions: Some(0o644),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: None,
         }],
     });
     assert!(state.ingest(&mut host));
@@ -238,6 +239,7 @@ fn ingest_updates_directory_entries_and_transfer_progress_non_blockingly() {
                 permissions: Some(0o644),
                 symlink_target: None,
                 symlink_target_is_dir: None,
+                detected_type: None,
             },
             SftpEntry {
                 name: "bin".to_owned(),
@@ -248,6 +250,7 @@ fn ingest_updates_directory_entries_and_transfer_progress_non_blockingly() {
                 permissions: Some(0o755),
                 symlink_target: None,
                 symlink_target_is_dir: None,
+                detected_type: None,
             },
             SftpEntry {
                 name: "alpha.conf".to_owned(),
@@ -258,6 +261,7 @@ fn ingest_updates_directory_entries_and_transfer_progress_non_blockingly() {
                 permissions: Some(0o600),
                 symlink_target: None,
                 symlink_target_is_dir: None,
+                detected_type: None,
             },
         ],
     });
@@ -514,6 +518,7 @@ fn download_destination_sanitizes_malicious_traversal_names_within_download_dir(
         permissions: Some(0o644),
         symlink_target: None,
         symlink_target_is_dir: None,
+        detected_type: None,
     };
     let dest = state.download_path_for_entry(&evil_entry);
     assert_eq!(dest.parent(), Some(dl_dir.as_path()));
@@ -541,6 +546,7 @@ fn inline_name_prompt_supports_create_dir_and_rename_with_keyboard_and_paste_cap
         permissions: Some(0o644),
         symlink_target: None,
         symlink_target_is_dir: None,
+        detected_type: None,
     }]);
 
     // 1. +Dir inline prompt -> type + paste -> Enter emits SftpCreateDir.
@@ -615,6 +621,7 @@ fn selected_directory_download_and_delete_emit_recursive_download_and_confirmati
             permissions: Some(0o755),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: None,
         },
         SftpEntry {
             name: "config.toml".to_owned(),
@@ -625,6 +632,7 @@ fn selected_directory_download_and_delete_emit_recursive_download_and_confirmati
             permissions: Some(0o644),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: None,
         },
     ]);
 
@@ -708,6 +716,7 @@ fn chmod_modal_synchronizes_rwx_bits_octal_input_special_bits_and_recursive_flag
             permissions: Some(0o104644),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: None,
         },
         SftpEntry {
             name: "releases".to_owned(),
@@ -718,6 +727,7 @@ fn chmod_modal_synchronizes_rwx_bits_octal_input_special_bits_and_recursive_flag
             permissions: Some(0o040755),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: None,
         },
     ]);
 
@@ -863,6 +873,7 @@ fn inline_directory_filter_filters_live_case_insensitively_with_show_hidden_and_
             permissions: Some(0o644),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: None,
         },
         SftpEntry {
             name: "Sites-Enabled".to_owned(),
@@ -873,6 +884,7 @@ fn inline_directory_filter_filters_live_case_insensitively_with_show_hidden_and_
             permissions: Some(0o755),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: None,
         },
         SftpEntry {
             name: ".env.nginx".to_owned(),
@@ -883,6 +895,7 @@ fn inline_directory_filter_filters_live_case_insensitively_with_show_hidden_and_
             permissions: Some(0o600),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: None,
         },
     ]);
 
@@ -938,6 +951,7 @@ fn symlink_target_jump_resolves_relative_and_absolute_dir_and_file_targets() {
         permissions: Some(0o777),
         symlink_target: Some("../releases/v2".to_owned()),
         symlink_target_is_dir: Some(true),
+        detected_type: None,
     };
     let file_link = SftpEntry {
         name: "active.conf".to_owned(),
@@ -948,6 +962,7 @@ fn symlink_target_jump_resolves_relative_and_absolute_dir_and_file_targets() {
         permissions: Some(0o777),
         symlink_target: Some("/etc/nginx/sites-available/prod.conf".to_owned()),
         symlink_target_is_dir: Some(false),
+        detected_type: None,
     };
     let unknown_link = SftpEntry {
         name: "dangling".to_owned(),
@@ -958,6 +973,7 @@ fn symlink_target_jump_resolves_relative_and_absolute_dir_and_file_targets() {
         permissions: Some(0o777),
         symlink_target: Some("../shared/missing.txt".to_owned()),
         symlink_target_is_dir: None,
+        detected_type: None,
     };
 
     assert_eq!(
@@ -1193,6 +1209,7 @@ fn directory_cache_serves_instant_entries_on_parent_child_navigation_and_formats
             permissions: Some(0o755),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: None,
         },
         SftpEntry {
             name: "nginx.conf".to_owned(),
@@ -1203,6 +1220,7 @@ fn directory_cache_serves_instant_entries_on_parent_child_navigation_and_formats
             permissions: Some(0o644),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: Some("TXT".to_owned()),
         },
     ];
     host.incoming.push(SftpEvent::DirectoryListed {
@@ -1213,9 +1231,22 @@ fn directory_cache_serves_instant_entries_on_parent_child_navigation_and_formats
     assert!(state.ingest(&mut host));
     assert_eq!(state.visible_entries().len(), 2);
 
-    // Formatting checks for file type (strictly from POSIX metadata/kind, never extension) & mtime.
-    assert_eq!(format_entry_type(&root_entries[0]), "目录");
-    assert_eq!(format_entry_type(&root_entries[1]), "文件");
+    // Formatting checks for file type (folders stay "文件夹", regular files use content-probed
+    // detected_type and fall back to "未知类型", never "文件" or filename extension) & mtime.
+    assert_eq!(format_entry_type(&root_entries[0]), "文件夹");
+    assert_eq!(format_entry_type(&root_entries[1]), "TXT");
+    let spoofed_png = SftpEntry {
+        name: "photo.txt".to_owned(),
+        path: "/srv/photo.txt".to_owned(),
+        kind: SftpEntryKind::File,
+        size: 128,
+        modified_epoch_secs: None,
+        permissions: Some(0o100_644),
+        symlink_target: None,
+        symlink_target_is_dir: None,
+        detected_type: Some("PNG".to_owned()),
+    };
+    assert_eq!(format_entry_type(&spoofed_png), "PNG");
     assert_eq!(
         format_modified_epoch(Some(1_700_000_000)),
         "2023-11-14 22:13"
@@ -1232,6 +1263,7 @@ fn directory_cache_serves_instant_entries_on_parent_child_navigation_and_formats
         permissions: perms,
         symlink_target: None,
         symlink_target_is_dir: None,
+        detected_type: None,
     };
     assert_eq!(
         format_entry_type(&make_special(
@@ -1279,7 +1311,7 @@ fn directory_cache_serves_instant_entries_on_parent_child_navigation_and_formats
     assert_eq!(state.current_path(), "/srv/app");
     assert!(state.visible_entries().is_empty());
 
-    // Populate child directory.
+    // Populate child directory with an undetected regular file -> renders "未知类型" (never "文件").
     host.incoming.push(SftpEvent::DirectoryListed {
         host_id: HostId(33),
         path: "/srv/app".to_owned(),
@@ -1292,11 +1324,12 @@ fn directory_cache_serves_instant_entries_on_parent_child_navigation_and_formats
             permissions: Some(0o644),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: None,
         }],
     });
     assert!(state.ingest(&mut host));
     assert_eq!(state.visible_entries().len(), 1);
-    assert_eq!(format_entry_type(&state.visible_entries()[0]), "文件");
+    assert_eq!(format_entry_type(state.visible_entries()[0]), "未知类型");
 
     // Navigate back up to "/srv" -> cached entries render IMMEDIATELY before network replies!
     state.note_navigated_path(HostId(33), "/srv");
@@ -1307,9 +1340,239 @@ fn directory_cache_serves_instant_entries_on_parent_child_navigation_and_formats
         "cached parent directory entries must display immediately on navigate up"
     );
     assert_eq!(state.visible_entries()[0].name, "app");
+    assert_eq!(format_entry_type(state.visible_entries()[1]), "TXT");
+
+    // Raw revalidation with matching size/mtime preserves cached detected_type without flicker.
+    host.incoming.push(SftpEvent::DirectoryListed {
+        host_id: HostId(33),
+        path: "/srv".to_owned(),
+        entries: vec![
+            root_entries[0].clone(),
+            SftpEntry {
+                detected_type: None,
+                ..root_entries[1].clone()
+            },
+        ],
+    });
+    assert!(state.ingest(&mut host));
+    assert_eq!(format_entry_type(state.visible_entries()[1]), "TXT");
+
+    // Changing size invalidates the cached detected_type so stale types are never kept.
+    host.incoming.push(SftpEvent::DirectoryListed {
+        host_id: HostId(33),
+        path: "/srv".to_owned(),
+        entries: vec![
+            root_entries[0].clone(),
+            SftpEntry {
+                size: 1024,
+                detected_type: None,
+                ..root_entries[1].clone()
+            },
+        ],
+    });
+    assert!(state.ingest(&mut host));
+    assert_eq!(format_entry_type(state.visible_entries()[1]), "未知类型");
 
     // Vault lock must wipe directory cache completely.
     state.reset_on_vault_lock();
     state.derive_focused_pane(Some(&ctx));
     assert!(state.visible_entries().is_empty());
+}
+
+#[test]
+fn incremental_file_types_detected_patches_visible_rows_and_cache_without_disrupting_selection() {
+    use feature_sftp_browser::format_entry_type;
+
+    let mut state = SftpBrowserState::new();
+    let mut host = FakeSftpHost::default();
+    let ctx = target_ctx(1, 44, "async-types", Some("/srv"));
+    state.derive_focused_pane(Some(&ctx));
+    state.react_pending(&mut host);
+
+    host.incoming.push(SftpEvent::DirectoryListed {
+        host_id: HostId(44),
+        path: "/srv".to_owned(),
+        entries: vec![
+            SftpEntry {
+                name: "sub".to_owned(),
+                path: "/srv/sub".to_owned(),
+                kind: SftpEntryKind::Directory,
+                size: 0,
+                modified_epoch_secs: Some(1_700_000_000),
+                permissions: Some(0o755),
+                symlink_target: None,
+                symlink_target_is_dir: None,
+                detected_type: None,
+            },
+            SftpEntry {
+                name: "photo.txt".to_owned(),
+                path: "/srv/photo.txt".to_owned(),
+                kind: SftpEntryKind::File,
+                size: 256,
+                modified_epoch_secs: Some(1_700_000_100),
+                permissions: Some(0o644),
+                symlink_target: None,
+                symlink_target_is_dir: None,
+                detected_type: None,
+            },
+            SftpEntry {
+                name: "report.bin".to_owned(),
+                path: "/srv/report.bin".to_owned(),
+                kind: SftpEntryKind::File,
+                size: 512,
+                modified_epoch_secs: Some(1_700_000_200),
+                permissions: Some(0o644),
+                symlink_target: None,
+                symlink_target_is_dir: None,
+                detected_type: None,
+            },
+        ],
+    });
+    assert!(state.ingest(&mut host));
+    host.events.clear();
+    state.file_table.select("/srv/photo.txt");
+    assert_eq!(format_entry_type(state.visible_entries()[1]), "未知类型");
+    assert_eq!(format_entry_type(state.visible_entries()[2]), "未知类型");
+
+    // First async batch updates photo.txt in-place without clearing selection or emitting reload.
+    host.incoming.push(SftpEvent::FileTypesDetected {
+        host_id: HostId(44),
+        path: "/srv".to_owned(),
+        updates: vec![("/srv/photo.txt".to_owned(), "PNG".to_owned())],
+    });
+    assert!(state.ingest(&mut host));
+    assert!(host.events.is_empty());
+    assert!(state.file_table.is_selected("/srv/photo.txt"));
+    assert_eq!(format_entry_type(state.visible_entries()[1]), "PNG");
+    assert_eq!(format_entry_type(state.visible_entries()[2]), "未知类型");
+
+    // Navigate into /srv/sub; a late FileTypesDetected for /srv still warms its dir_cache.
+    state.note_navigated_path(HostId(44), "/srv/sub");
+    host.incoming.push(SftpEvent::FileTypesDetected {
+        host_id: HostId(44),
+        path: "/srv".to_owned(),
+        updates: vec![("/srv/report.bin".to_owned(), "PDF".to_owned())],
+    });
+    let _ = state.ingest(&mut host);
+
+    // Navigating back to /srv immediately renders both cached types on frame 1.
+    state.note_navigated_path(HostId(44), "/srv");
+    assert_eq!(format_entry_type(state.visible_entries()[1]), "PNG");
+    assert_eq!(format_entry_type(state.visible_entries()[2]), "PDF");
+}
+
+#[test]
+fn refresh_repopulates_dir_cache_kind_sort_updates_on_async_types_and_peer_selection_stays_synced()
+{
+    use feature_sftp_browser::format_entry_type;
+
+    let mut state = SftpBrowserState::new();
+    let mut host = FakeSftpHost::default();
+    let ctx = target_ctx(1, 55, "review-fixes", Some("/srv"));
+    state.derive_focused_pane(Some(&ctx));
+    state.react_pending(&mut host);
+
+    let initial = vec![
+        SftpEntry {
+            name: "alpha.dat".to_owned(),
+            path: "/srv/alpha.dat".to_owned(),
+            kind: SftpEntryKind::File,
+            size: 100,
+            modified_epoch_secs: Some(1_700_000_000),
+            permissions: Some(0o100_644),
+            symlink_target: None,
+            symlink_target_is_dir: None,
+            detected_type: Some("TXT".to_owned()),
+        },
+        SftpEntry {
+            name: "beta.dat".to_owned(),
+            path: "/srv/beta.dat".to_owned(),
+            kind: SftpEntryKind::File,
+            size: 200,
+            modified_epoch_secs: Some(1_700_000_000),
+            permissions: Some(0o100_644),
+            symlink_target: None,
+            symlink_target_is_dir: None,
+            detected_type: Some("PNG".to_owned()),
+        },
+    ];
+    host.incoming.push(SftpEvent::DirectoryListed {
+        host_id: HostId(55),
+        path: "/srv".to_owned(),
+        entries: initial.clone(),
+    });
+    assert!(state.ingest(&mut host));
+
+    // Explicit refresh invalidates dir_cache; subsequent unchanged DirectoryListed must clear
+    // stale detected_type and repopulate dir_cache (not skip caching via unchanged fast-path).
+    assert!(state.react_refresh(&mut host));
+    let raw_after_refresh: Vec<SftpEntry> = initial
+        .iter()
+        .map(|e| SftpEntry {
+            detected_type: None,
+            ..e.clone()
+        })
+        .collect();
+    host.incoming.push(SftpEvent::DirectoryListed {
+        host_id: HostId(55),
+        path: "/srv".to_owned(),
+        entries: raw_after_refresh,
+    });
+    assert!(state.ingest(&mut host));
+    assert_eq!(format_entry_type(state.visible_entries()[0]), "未知类型");
+
+    // Sort by "kind" ascending: once FileTypesDetected arrives ("ZIP" vs "JSON"), rows re-sort!
+    state.react_sort("kind", SortDir::Ascending);
+    host.incoming.push(SftpEvent::FileTypesDetected {
+        host_id: HostId(55),
+        path: "/srv".to_owned(),
+        updates: vec![
+            ("/srv/alpha.dat".to_owned(), "ZIP".to_owned()),
+            ("/srv/beta.dat".to_owned(), "JSON".to_owned()),
+        ],
+    });
+    assert!(state.ingest(&mut host));
+    assert_eq!(state.visible_entries()[0].name, "beta.dat");
+    assert_eq!(format_entry_type(state.visible_entries()[0]), "JSON");
+    assert_eq!(state.visible_entries()[1].name, "alpha.dat");
+    assert_eq!(format_entry_type(state.visible_entries()[1]), "ZIP");
+
+    // Navigating away and back proves dir_cache was repopulated and updated by FileTypesDetected.
+    state.note_navigated_path(HostId(55), "/tmp");
+    assert!(state.visible_entries().is_empty());
+    state.note_navigated_path(HostId(55), "/srv");
+    assert_eq!(state.visible_entries().len(), 2);
+    assert_eq!(format_entry_type(state.visible_entries()[0]), "JSON");
+
+    // Dual-pane peer_table selection stays synced with peer_selected_path across LocalFileTypesDetected
+    // and peer_navigate_up.
+    let local_dir = std::path::PathBuf::from("/local/dir");
+    let _ = state.select_peer_local(Some(local_dir.clone()));
+    host.incoming.push(SftpEvent::LocalDirectoryListed {
+        path: local_dir.clone(),
+        entries: vec![SftpEntry {
+            name: "doc.bin".to_owned(),
+            path: "/local/dir/doc.bin".to_owned(),
+            kind: SftpEntryKind::File,
+            size: 64,
+            modified_epoch_secs: None,
+            permissions: None,
+            symlink_target: None,
+            symlink_target_is_dir: None,
+            detected_type: None,
+        }],
+    });
+    assert!(state.ingest(&mut host));
+    host.incoming.push(SftpEvent::LocalFileTypesDetected {
+        path: local_dir,
+        updates: vec![("/local/dir/doc.bin".to_owned(), "PDF".to_owned())],
+    });
+    assert!(state.ingest(&mut host));
+    assert_eq!(format_entry_type(&state.peer_entries()[0]), "PDF");
+
+    state.select_peer_entry("/local/dir/doc.bin".to_owned());
+    assert!(state.peer_table.is_selected("/local/dir/doc.bin"));
+    let _ = state.peer_navigate_up();
+    assert!(state.peer_selected_path().is_none());
+    assert!(!state.peer_table.is_selected("/local/dir/doc.bin"));
 }

@@ -61,6 +61,10 @@ pub struct SftpEntry {
     pub permissions: Option<u32>,
     pub symlink_target: Option<String>,
     pub symlink_target_is_dir: Option<bool>,
+    /// Real file type label detected strictly from file header/content bytes (Magic Bytes / MIME),
+    /// never inferred from filename extensions. `None` when not yet probed, empty, unreadable,
+    /// unrecognized binary, or not a regular file.
+    pub detected_type: Option<String>,
 }
 
 impl SftpEntry {
@@ -329,6 +333,13 @@ pub enum SftpEvent {
         path: String,
         entries: Vec<SftpEntry>,
     },
+    /// Incremental asynchronous content-probed file type updates (`(entry_path, detected_type)`)
+    /// emitted off the UI thread after `DirectoryListed` so navigation is never blocked.
+    FileTypesDetected {
+        host_id: HostId,
+        path: String,
+        updates: Vec<(String, String)>,
+    },
     MutationCompleted {
         host_id: HostId,
         refresh_path: String,
@@ -396,6 +407,11 @@ pub enum SftpEvent {
     LocalDirectoryListed {
         path: PathBuf,
         entries: Vec<SftpEntry>,
+    },
+    /// Incremental asynchronous content-probed file type updates for dual-pane local browsing.
+    LocalFileTypesDetected {
+        path: PathBuf,
+        updates: Vec<(String, String)>,
     },
     /// Off-UI local filesystem listing error for dual-pane Local <-> Remote SFTP mode.
     LocalError {

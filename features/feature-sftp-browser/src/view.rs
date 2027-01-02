@@ -145,6 +145,17 @@ pub enum SftpContextTarget {
     EmptyViewport { current_path: String },
 }
 
+fn has_ext_ignore_ascii_case(name: &str, exts: &[&str]) -> bool {
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() {
+        return false;
+    }
+    exts.iter()
+        .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+}
+
 fn sftp_entry_icon(entry: &SftpEntry, tokens: &EnvironmentTokens) -> (&'static rune::Icon, Color) {
     if entry.kind == SftpEntryKind::Symlink {
         let dev = EnvironmentTokens::badge_for(Environment::Dev, tokens.dark);
@@ -154,31 +165,17 @@ fn sftp_entry_icon(entry: &SftpEntry, tokens: &EnvironmentTokens) -> (&'static r
         let dev = EnvironmentTokens::badge_for(Environment::Dev, tokens.dark);
         return (&icons::FOLDER, dev.dot);
     }
-    let lower = entry.name.to_ascii_lowercase();
-    if lower.ends_with(".pem")
-        || lower.ends_with(".key")
-        || lower.ends_with(".crt")
-        || lower.ends_with(".pub")
-    {
+    if has_ext_ignore_ascii_case(&entry.name, &["pem", "key", "crt", "pub"]) {
         let stg = EnvironmentTokens::badge_for(Environment::Staging, tokens.dark);
         return (&icons::FILE_KEY, stg.dot);
     }
-    if lower.starts_with('.') {
+    if entry.name.starts_with('.') {
         return (&icons::FILE_HIDDEN, tokens.fg_muted);
     }
-    if lower.ends_with(".conf")
-        || lower.ends_with(".yaml")
-        || lower.ends_with(".yml")
-        || lower.ends_with(".json")
-        || lower.ends_with(".toml")
-    {
+    if has_ext_ignore_ascii_case(&entry.name, &["conf", "yaml", "yml", "json", "toml"]) {
         return (&icons::FILE_CONFIG, tokens.ok_fg);
     }
-    if lower.ends_with(".gz")
-        || lower.ends_with(".tar")
-        || lower.ends_with(".zip")
-        || lower.ends_with(".bak")
-    {
+    if has_ext_ignore_ascii_case(&entry.name, &["gz", "tar", "zip", "bak"]) {
         return (&icons::FILE_ARCHIVE, tokens.fg_secondary);
     }
     (&icons::FILE_TEXT, tokens.fg_secondary)
@@ -825,10 +822,11 @@ pub fn build_sftp_panel_with_context<S: 'static>(
     let get_open = Rc::clone(&get);
     let on_cmd_open = Rc::clone(&on_command);
     let get_row = Rc::clone(&get);
+    let get_row_ctx = Rc::clone(&get);
     let tokens_for_cell = tokens.clone();
     let on_ctx_row = on_context.clone();
 
-    let total_count = sftp.visible_entries().len();
+    let total_count = sftp.visible_len();
     let name_col_title = format!("名称 ({total_count})");
 
     // Match Table's internal `bg_base` (used by sticky header) to `tokens.chrome_bg` so light/dark
@@ -848,8 +846,8 @@ pub fn build_sftp_panel_with_context<S: 'static>(
     let file_table = Table::new(
         move |s: &S| &get_table(s).file_table,
         move |s: &mut S| &mut get_table_mut(s).file_table,
-        move |s: &S| get_len(s).visible_entries().len(),
-        move |s: &S, i| Cow::Borrowed(get_row_id(s).visible_entries()[i].path.as_str()),
+        move |s: &S| get_len(s).visible_len(),
+        move |s: &S, i| Cow::Borrowed(get_row_id(s).visible_entry(i).path.as_str()),
     )
     .key(SFTP_FILE_TABLE_KEY)
     .name("远端 SFTP 文件")
@@ -865,8 +863,8 @@ pub fn build_sftp_panel_with_context<S: 'static>(
     )
     .column(
         TableColumn::new("kind", "类型")
-            .width(64.0)
-            .min(54.0)
+            .width(76.0)
+            .min(60.0)
             .sortable(),
     )
     .column(
@@ -884,7 +882,7 @@ pub fn build_sftp_panel_with_context<S: 'static>(
     )
     .column(TableColumn::new("mode", "权限").width(54.0).min(48.0))
     .cell(move |s: &S, i, col_id| {
-        let entry = &get_cell(s).visible_entries()[i];
+        let entry = get_cell(s).visible_entry(i);
         match col_id {
             "name" => {
                 let (ic, ic_color) = sftp_entry_icon(entry, &tokens_for_cell);
@@ -923,7 +921,7 @@ pub fn build_sftp_panel_with_context<S: 'static>(
                 }
                 Cell::el(name_row)
             }
-            "kind" => Cell::text(format_entry_type(entry)).muted(),
+            "kind" => Cell::text(format_entry_type(entry).to_owned()).muted(),
             "modified" => Cell::text(format_modified_epoch(entry.modified_epoch_secs))
                 .muted()
                 .mono(),
@@ -948,11 +946,7 @@ pub fn build_sftp_panel_with_context<S: 'static>(
         let Some(hid) = sftp_ref.active_host_id() else {
             return;
         };
-        if let Some(entry) = sftp_ref
-            .visible_entries()
-            .iter()
-            .find(|e| e.path == row_path)
-        {
+        if let Some(entry) = sftp_ref.entry_by_path(row_path) {
             if entry.is_dir() {
                 let path = entry.path.clone();
                 on_cmd_open(s, AppCommand::SftpNavigate { host_id: hid, path }, tx);
@@ -984,26 +978,26 @@ pub fn build_sftp_panel_with_context<S: 'static>(
     })
     .row(move |s: &S, i, mut row_el| {
         let sftp_ref = get_row(s);
-        let entry = sftp_ref.visible_entries()[i].clone();
-        if !sftp_ref.file_table.is_selected(&entry.path) {
+        let entry = sftp_ref.visible_entry(i);
+        let is_dir = entry.is_dir();
+        let entry_path = entry.path.as_str();
+        if !sftp_ref.file_table.is_selected(entry_path) {
             row_el = row_el.hover(Color::TRANSPARENT).hover_fill(row_hover_bg);
         }
         if let Some(ctx_cb) = &on_ctx_row {
             let cb = Rc::clone(ctx_cb);
-            let entry_for_ctx = entry.clone();
+            let get_ctx = Rc::clone(&get_row_ctx);
+            let path_for_ctx = entry_path.to_owned();
             row_el = row_el.on_secondary_press(move |s: &mut S, p: PointerPress, tx: &mut Tx| {
-                cb(
-                    s,
-                    SftpContextTarget::Entry(entry_for_ctx.clone()),
-                    [p.x, p.y],
-                    tx,
-                );
+                if let Some(target_entry) = get_ctx(s).entry_by_path(&path_for_ctx).cloned() {
+                    cb(s, SftpContextTarget::Entry(target_entry), [p.x, p.y], tx);
+                }
             });
         }
-        if entry.is_dir() {
+        if is_dir {
             return row_el;
         }
-        let drag_path = entry.path;
+        let drag_path = entry_path.to_owned();
         row_el.drag_out(move |_: &S| Some(DragItem::new().text(drag_path.clone())))
     })
     .build(state, &table_kit)
@@ -1184,6 +1178,7 @@ pub fn build_sftp_panel_with_context<S: 'static>(
 
     let peer_pane_section = if sftp.dual_pane() {
         Some(build_peer_pane(
+            state,
             sftp,
             tokens,
             Rc::clone(&get) as Rc<dyn Fn(&S) -> &SftpBrowserState>,
@@ -1228,7 +1223,7 @@ pub fn build_sftp_panel_with_context<S: 'static>(
         );
     }
 
-    if sftp.is_loading() && sftp.visible_entries().is_empty() && sftp.last_error().is_none() {
+    if sftp.is_loading() && sftp.visible_len() == 0 && sftp.last_error().is_none() {
         panel = panel.child(
             row()
                 .key("vard-sftp-loading-bar")
@@ -1325,6 +1320,7 @@ pub fn build_sftp_panel_with_context<S: 'static>(
 }
 
 fn build_peer_pane<S: 'static>(
+    state: &S,
     sftp: &SftpBrowserState,
     tokens: &EnvironmentTokens,
     get: Rc<dyn Fn(&S) -> &SftpBrowserState>,
@@ -1521,95 +1517,131 @@ fn build_peer_pane<S: 'static>(
         .child(out_btn)
         .child(in_btn);
 
-    let mut list_col = col()
-        .w_full()
-        .h(0.0)
-        .grow(1.0)
-        .min_h(0.0)
-        .gap(1.0)
-        .scroll(ScrollSpec::default());
-    if let Some(err) = sftp.peer_error() {
-        list_col = list_col.child(
+    let list_col: El = if let Some(err) = sftp.peer_error() {
+        col().w_full().h(0.0).grow(1.0).min_h(0.0).child(
             text(err.to_owned())
                 .font(TextStyle::new(10.0, 400.0))
                 .color(tokens.err_fg)
                 .w_full()
                 .wrap(),
-        );
+        )
     } else if sftp.peer_loading() && sftp.peer_entries().is_empty() {
-        list_col = list_col.child(
+        col().w_full().h(0.0).grow(1.0).min_h(0.0).child(
             text("正在读取对端目录…")
                 .font(TextStyle::new(10.5, 400.0))
                 .color(tokens.fg_muted),
-        );
+        )
     } else if sftp.peer_entries().is_empty() {
-        list_col = list_col.child(
+        col().w_full().h(0.0).grow(1.0).min_h(0.0).child(
             text("目录为空")
                 .font(TextStyle::new(10.5, 400.0))
                 .color(tokens.fg_muted),
-        );
+        )
     } else {
-        for (idx, entry) in sftp.peer_entries().iter().take(200).enumerate() {
-            let selected = sftp.peer_selected_path() == Some(entry.path.as_str());
-            let entry_clone = entry.clone();
-            let get_mut_row = Rc::clone(&get_mut);
-            let on_cmd_row = Rc::clone(&on_command);
-            let (glyph, glyph_color) = sftp_entry_icon(entry, tokens);
-            list_col = list_col.child(
-                row()
-                    .key(format!("vard-sftp-peer-row-{idx}"))
-                    .role("button")
-                    .label(entry.name.clone())
-                    .w_full()
-                    .h(23.0)
-                    .px(6.0)
-                    .gap(6.0)
-                    .items_center()
-                    .radius(4.0)
-                    .fill(if selected {
-                        tokens.active_bg
+        let mut peer_kit = tokens.kit.clone();
+        peer_kit.c.bg_base = tokens.chrome_bg;
+        let mut peer_style = TableStyle::from_kit(&peer_kit);
+        peer_style.row_height = 24.0;
+        peer_style.header_height = 24.0;
+        peer_style.cell_pad = 6.0;
+        peer_style.font = TextStyle::new(10.5, 400.0);
+        peer_style.mono = TextStyle::new(10.5, 400.0).mono().features("'tnum' 1");
+        peer_style.header_font = TextStyle::new(10.5, 500.0);
+        let peer_hover_bg = tokens.hover_bg;
+
+        let get_pt = Rc::clone(&get);
+        let get_pt_mut = Rc::clone(&get_mut);
+        let get_plen = Rc::clone(&get);
+        let get_pid = Rc::clone(&get);
+        let get_pcell = Rc::clone(&get);
+        let get_prow = Rc::clone(&get);
+        let get_pmut_sel = Rc::clone(&get_mut);
+        let get_pmut_open = Rc::clone(&get_mut);
+        let on_cmd_popen = Rc::clone(&on_command);
+        let tokens_pcell = tokens.clone();
+
+        let peer_count = sftp.peer_entries().len();
+        Table::new(
+            move |s: &S| &get_pt(s).peer_table,
+            move |s: &mut S| &mut get_pt_mut(s).peer_table,
+            move |s: &S| get_plen(s).peer_entries().len(),
+            move |s: &S, i| Cow::Borrowed(get_pid(s).peer_entries()[i].path.as_str()),
+        )
+        .key("vard-sftp-peer-table")
+        .name("对端目录文件")
+        .style(peer_style)
+        .scroll_wide(true)
+        .frozen_columns(0)
+        .zebra(false)
+        .column(
+            TableColumn::new("name", format!("对端名称 ({peer_count})"))
+                .width(156.0)
+                .min(110.0),
+        )
+        .column(TableColumn::new("kind", "类型").width(68.0).min(54.0))
+        .column(
+            TableColumn::new("size", "大小")
+                .width(64.0)
+                .min(48.0)
+                .align(Align::End),
+        )
+        .cell(move |s: &S, i, col_id| {
+            let entry = &get_pcell(s).peer_entries()[i];
+            match col_id {
+                "name" => {
+                    let (glyph, glyph_color) = sftp_entry_icon(entry, &tokens_pcell);
+                    Cell::el(
+                        row()
+                            .w_full()
+                            .gap(5.0)
+                            .items_center()
+                            .min_w(0.0)
+                            .child(icon(glyph, 11.0).color(glyph_color))
+                            .child(
+                                text(entry.name.clone())
+                                    .font(TextStyle::new(10.5, 400.0).mono())
+                                    .color(tokens_pcell.terminal_fg)
+                                    .truncate()
+                                    .shrink(),
+                            ),
+                    )
+                }
+                "kind" => Cell::text(format_entry_type(entry).to_owned()).muted(),
+                _ => {
+                    if entry.is_dir() {
+                        Cell::text("— ›").muted().mono()
                     } else {
-                        Color::TRANSPARENT
-                    })
-                    .hover_fill(tokens.hover_bg)
-                    .on_press(move |s: &mut S, tx: &mut Tx| {
-                        let st = get_mut_row(s);
-                        if entry_clone.is_dir()
-                            && st.peer_selected_path() == Some(entry_clone.path.as_str())
-                        {
-                            if let Some(cmd) = st.peer_open_entry(&entry_clone) {
-                                on_cmd_row(s, cmd, tx);
-                            }
-                        } else {
-                            st.select_peer_entry(entry_clone.path.clone());
-                        }
-                    })
-                    .child(icon(glyph, 11.0).color(glyph_color))
-                    .child(
-                        text(entry.name.clone())
-                            .font(TextStyle::new(10.5, 400.0).mono())
-                            .color(tokens.terminal_fg)
-                            .truncate()
-                            .w(0.0)
-                            .grow(1.0)
-                            .min_w(0.0),
-                    ),
-            );
-        }
-        if sftp.peer_entries().len() > 200 {
-            list_col = list_col.child(
-                text(format!(
-                    "仅展示前 200 项（共 {} 项）",
-                    sftp.peer_entries().len()
-                ))
-                .key("vard-sftp-peer-truncated-notice")
-                .font(TextStyle::new(10.0, 400.0))
-                .color(tokens.fg_muted)
-                .px(6.0)
-                .py(3.0),
-            );
-        }
-    }
+                        Cell::text(format_bytes(entry.size)).muted().mono()
+                    }
+                }
+            }
+        })
+        .on_select(move |s: &mut S, row_path, _| {
+            get_pmut_sel(s).select_peer_entry(row_path.to_owned());
+        })
+        .on_open(move |s: &mut S, row_path, tx| {
+            tx.instant();
+            let st = get_pmut_open(s);
+            if let Some(entry) = st.peer_entry_by_path(row_path).cloned()
+                && let Some(cmd) = st.peer_open_entry(&entry)
+            {
+                on_cmd_popen(s, cmd, tx);
+            }
+        })
+        .row(move |s: &S, i, mut row_el| {
+            let sftp_ref = get_prow(s);
+            let entry = &sftp_ref.peer_entries()[i];
+            if sftp_ref.peer_selected_path() != Some(entry.path.as_str()) {
+                row_el = row_el.hover(Color::TRANSPARENT).hover_fill(peer_hover_bg);
+            }
+            row_el
+        })
+        .build(state, &peer_kit)
+        .w_full()
+        .h(0.0)
+        .grow(1.0)
+        .min_h(0.0)
+    };
 
     col()
         .key(SFTP_PEER_PANE_KEY)

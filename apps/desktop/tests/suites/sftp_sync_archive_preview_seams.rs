@@ -658,6 +658,7 @@ fn headless_sync_preview_prod_delete_guard_diffview_quick_preview_and_context_me
             permissions: Some(0o755),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: None,
         },
         SftpEntry {
             path: "/srv/app/app.log".to_owned(),
@@ -668,6 +669,7 @@ fn headless_sync_preview_prod_delete_guard_diffview_quick_preview_and_context_me
             permissions: Some(0o644),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: None,
         },
     ]);
     t += 1.0 / 60.0;

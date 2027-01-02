@@ -105,6 +105,7 @@ fn headless_virtualized_sftp_browser_renders_large_directory_and_transfers_withi
             permissions: Some(if is_dir { 0o755 } else { 0o644 }),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: None,
         });
     }
     // Include dot-prefixed hidden file & folder to verify hidden-file filtering toggle.
@@ -117,6 +118,7 @@ fn headless_virtualized_sftp_browser_renders_large_directory_and_transfers_withi
         permissions: Some(0o600),
         symlink_target: None,
         symlink_target_is_dir: None,
+        detected_type: None,
     });
     large_entries.push(SftpEntry {
         path: "/workspace/.ssh".to_owned(),
@@ -127,6 +129,7 @@ fn headless_virtualized_sftp_browser_renders_large_directory_and_transfers_withi
         permissions: Some(0o700),
         symlink_target: None,
         symlink_target_is_dir: None,
+        detected_type: None,
     });
     rt.state.app_state.sftp.set_entries_for_test(large_entries);
     rt.state
@@ -883,6 +886,7 @@ fn headless_sftp_toolbar_delete_opens_confirm_modal_and_renders_recursive_transf
             permissions: Some(0o755),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: None,
         },
         SftpEntry {
             name: "app.conf".to_owned(),
@@ -893,6 +897,7 @@ fn headless_sftp_toolbar_delete_opens_confirm_modal_and_renders_recursive_transf
             permissions: Some(0o644),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: None,
         },
     ]);
     rt.state
@@ -1215,6 +1220,7 @@ fn headless_sftp_chmod_modal_editable_path_filter_and_symlink_context_menu() {
             permissions: Some(0o755),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: None,
         },
         SftpEntry {
             name: "app.conf".to_owned(),
@@ -1225,6 +1231,7 @@ fn headless_sftp_chmod_modal_editable_path_filter_and_symlink_context_menu() {
             permissions: Some(0o644),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: None,
         },
         SftpEntry {
             name: "current".to_owned(),
@@ -1235,6 +1242,7 @@ fn headless_sftp_chmod_modal_editable_path_filter_and_symlink_context_menu() {
             permissions: Some(0o777),
             symlink_target: Some("../releases/v2".to_owned()),
             symlink_target_is_dir: Some(true),
+            detected_type: None,
         },
     ]);
 
@@ -1411,6 +1419,7 @@ fn headless_sftp_chmod_modal_editable_path_filter_and_symlink_context_menu() {
                 modified_epoch_secs: Some(1_700_000_000),
                 symlink_target: None,
                 symlink_target_is_dir: None,
+                detected_type: None,
             }]);
         assert!(
             short_rt
@@ -1923,6 +1932,7 @@ fn headless_sftp_table_has_uniform_text_size_no_white_name_bg_and_full_row_hover
             permissions: Some(0o755),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: None,
         },
         SftpEntry {
             path: "/usr/lib".to_owned(),
@@ -1933,6 +1943,7 @@ fn headless_sftp_table_has_uniform_text_size_no_white_name_bg_and_full_row_hover
             permissions: Some(0o755),
             symlink_target: None,
             symlink_target_is_dir: None,
+            detected_type: None,
         },
     ]);
 

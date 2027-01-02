@@ -4,8 +4,11 @@
 pub mod ai;
 pub mod audit;
 mod binds;
+pub mod file_type;
 pub mod fs_guard;
 pub mod layout;
+
+pub use file_type::{FILE_TYPE_PROBE_MAX_BYTES, detect_file_type_from_bytes};
 
 pub use ai::{
     AiChatMessage, AiChatRole, AiContextChip, AiContextChipKind, AiProviderProjection,
